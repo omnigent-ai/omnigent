@@ -2635,6 +2635,21 @@ def test_compat_yaml_tool_groups_typo_fails_the_load(tmp_path: Path) -> None:
         load(yaml_path)
 
 
+def test_compat_yaml_tool_groups_ignores_retired_gadgets_group(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A retired group key loads with a warning and never maps to its renamed group."""
+    from omnigent.spec._omnigent_compat import load_omnigent_yaml
+
+    yaml_path = _write_single_file_yaml(tmp_path, {"tool_groups": {"gadgets": False}})
+
+    with caplog.at_level("WARNING", logger="omnigent.spec.parser"):
+        spec = load_omnigent_yaml(yaml_path)
+
+    assert spec.tool_groups.spaces is True
+    assert "tool_groups.gadgets has been retired; ignoring it" in caplog.text
+
+
 def test_compat_yaml_tool_groups_discovery_needs_spawn_off(tmp_path: Path) -> None:
     """The adapter checks ``agent_discovery`` against the YAML's own ``spawn:``."""
     from omnigent.spec._omnigent_compat import load_omnigent_yaml

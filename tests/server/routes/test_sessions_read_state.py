@@ -1,9 +1,10 @@
 """Tests for the per-user read-state feature:
 
   * ``PUT /v1/sessions/{session_id}/read-state`` — set the caller's
-    read-state for one session (returns ``204``).
-  * ``viewer_last_seen`` / ``viewer_unread`` embedded per-user in the
-    ``GET /v1/sessions`` list items (built by ``_build_session_list_item``).
+    read-state for one session (204 with the revision in a response header).
+  * ``viewer_last_seen`` / ``viewer_unread`` / ``viewer_read_state_revision``
+    embedded per-user in the ``GET /v1/sessions`` list items (built by
+    ``_build_session_list_item``).
 
 Read state is per-user and in-memory on the server (module-level dicts in
 ``omnigent.server.routes.sessions``); each test resets those globals so
@@ -21,9 +22,11 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from starlette.testclient import TestClient
 
+from omnigent.db.db_models import workspace_scope
 from omnigent.entities import Conversation
 from omnigent.errors import OmnigentError
 from omnigent.server.routes import sessions as sessions_mod
+from omnigent.server.routes._sessions import helpers as session_helpers
 from omnigent.server.routes.sessions import create_sessions_router
 
 
@@ -93,15 +96,20 @@ def _build_item(user_id: str | None, conv: Conversation) -> object:
 @pytest.fixture(autouse=True)
 def _reset_read_state() -> Iterator[None]:
     """Clear the module-level read-state caches around each test."""
-    sessions_mod._read_last_seen.clear()
-    sessions_mod._read_explicit_unread.clear()
+    caches = (
+        sessions_mod._read_last_seen,
+        sessions_mod._read_explicit_unread,
+        sessions_mod._read_state_revision,
+    )
+    for cache in caches:
+        cache.clear()
     yield
-    sessions_mod._read_last_seen.clear()
-    sessions_mod._read_explicit_unread.clear()
+    for cache in caches:
+        cache.clear()
 
 
-def test_put_mark_unread_returns_204_and_updates_cache() -> None:
-    """Marking unread persists the baseline + override and returns 204."""
+def test_put_mark_unread_updates_cache_and_returns_revision() -> None:
+    """Marking unread persists the baseline and override with the legacy empty response."""
     client = TestClient(_build_app())
 
     resp = client.put(
@@ -116,16 +124,26 @@ def test_put_mark_unread_returns_204_and_updates_cache() -> None:
     assert "conv_a" in sessions_mod._read_explicit_unread[key]
 
 
-def test_put_mark_seen_clears_unread_and_advances_baseline() -> None:
-    """Marking seen (unread=false) drops the override and moves last_seen up."""
+def test_put_mark_seen_clears_unread_and_advances_baseline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Read transitions advance revisions even at one clock tick and expose them cross-origin."""
+    monkeypatch.setattr(session_helpers, "now_epoch_us", lambda: 1_000)
     client = TestClient(_build_app())
-    client.put("/v1/sessions/conv_a/read-state", json={"last_seen": 4_999, "unread": True})
+    first = client.put("/v1/sessions/conv_a/read-state", json={"last_seen": 4_999, "unread": True})
 
     resp = client.put(
         "/v1/sessions/conv_a/read-state",
         json={"last_seen": 9_000, "unread": False},
+        headers={"Origin": "https://client.example.test"},
     )
     assert resp.status_code == 204, resp.text
+    assert resp.content == b""
+    assert (
+        int(first.headers["X-Omnigent-Read-State-Revision"]),
+        int(resp.headers["X-Omnigent-Read-State-Revision"]),
+    ) == (1_000, 1_001)
+    assert resp.headers["Access-Control-Expose-Headers"] == "X-Omnigent-Read-State-Revision"
     key = sessions_mod._discovery_key(None)
     assert sessions_mod._read_last_seen[key]["conv_a"] == 9_000
     assert "conv_a" not in sessions_mod._read_explicit_unread.get(key, set())
@@ -163,6 +181,29 @@ def test_list_item_reports_a_booting_session_as_running() -> None:
     assert _build_item("u1", conv).status == "idle"  # type: ignore[attr-defined]
 
 
+@pytest.mark.parametrize(
+    ("startup", "live_status", "expected"),
+    [
+        ("pending", None, "running"),
+        ("pending", "failed", "failed"),
+        ("ready", None, "idle"),
+        ("failed", None, "idle"),
+        ("withdrawn", None, "idle"),
+        ("cancelled", None, "idle"),
+    ],
+)
+def test_list_item_reports_a_launching_sandbox_session_as_running(
+    startup: str, live_status: str | None, expected: str
+) -> None:
+    """A startup still waiting on its sandbox reads as ``running`` without local launch state."""
+    from omnigent.server.startup_inputs import STARTUP_LABEL
+
+    conv = _make_conversation("conv_launch")
+    conv.labels[STARTUP_LABEL] = startup
+    conv.live_status = live_status
+    assert _build_item("u1", conv).status == expected  # type: ignore[attr-defined]
+
+
 def test_list_item_defaults_when_user_never_saw_session() -> None:
     """A session the user never touched has no baseline and reads as seen."""
     item = _build_item(None, _make_conversation("conv_untouched"))
@@ -185,6 +226,7 @@ def test_read_state_is_scoped_per_user() -> None:
     assert alice_item.viewer_unread is True  # type: ignore[attr-defined]
     assert bob_item.viewer_unread is False  # type: ignore[attr-defined]
     assert bob_item.viewer_last_seen is None  # type: ignore[attr-defined]
+    assert bob_item.viewer_read_state_revision is None  # type: ignore[attr-defined]
     del client, app
 
 
@@ -192,12 +234,23 @@ def test_prune_clears_read_state_across_all_users() -> None:
     """Pruning a session drops its read-state from every user's caches."""
     sessions_mod._set_read_state("alice@example.com", "conv_a", 4_999, True)
     sessions_mod._set_read_state("bob@example.com", "conv_a", 100, False)
-    sessions_mod._set_read_state("alice@example.com", "conv_b", 200, True)  # untouched
+    revision_b = sessions_mod._set_read_state("alice@example.com", "conv_b", 200, True)
+    with workspace_scope(1):
+        other_workspace_revision = sessions_mod._set_read_state(
+            "alice@example.com", "conv_a", 300, True
+        )
 
     sessions_mod._prune_session_read_state("conv_a")
+    assert sessions_mod._read_state_revision.get("conv_a") is None
 
     # conv_a is gone for both users...
-    assert sessions_mod._read_state_entry("alice@example.com", "conv_a") == (None, False)
-    assert sessions_mod._read_state_entry("bob@example.com", "conv_a") == (None, False)
+    assert sessions_mod._read_state_entry("alice@example.com", "conv_a") == (None, False, None)
+    assert sessions_mod._read_state_entry("bob@example.com", "conv_a") == (None, False, None)
     # ...but other sessions are untouched.
-    assert sessions_mod._read_state_entry("alice@example.com", "conv_b") == (200, True)
+    assert sessions_mod._read_state_entry("alice@example.com", "conv_b") == (200, True, revision_b)
+    with workspace_scope(1):
+        assert sessions_mod._read_state_entry("alice@example.com", "conv_a") == (
+            300,
+            True,
+            other_workspace_revision,
+        )

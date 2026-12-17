@@ -1,3 +1,4 @@
+// @vitest-environment node
 // Tests for the client-side schedule text + next-run derivation, and the RRULE
 // builder + validation that feed them. Covers every shape the create form can
 // produce: the simple presets (Hourly/Daily/Weekdays/Weekly) and all five
@@ -199,6 +200,79 @@ describe("validateSchedule — 1-hour floor + required selections", () => {
 });
 
 describe("describeSchedule", () => {
+  it("describes a withheld trigger rule as nothing", () => {
+    expect(describeSchedule(null)).toBe("");
+  });
+
+  it("describes a one-time rule as once", () => {
+    expect(
+      describeSchedule(
+        "FREQ=YEARLY;BYMONTH=11;BYMONTHDAY=12;BYHOUR=23;BYMINUTE=0;BYSECOND=0;COUNT=1",
+      ),
+    ).toBe("Once on November 12 at 11:00 PM");
+    const reminder = "FREQ=YEARLY;BYMONTH=11;BYMONTHDAY=12;BYHOUR=23;BYMINUTE=0;BYSECOND=0;COUNT=1";
+    // With its task's zone the time can't be mistaken for the viewer's local time.
+    expect(describeSchedule(reminder, "UTC")).toBe("Once on November 12 at 11:00 PM UTC");
+    expect(describeSchedule(reminder, "Asia/Tokyo")).toBe(
+      "Once on November 12 at 11:00 PM (Asia/Tokyo)",
+    );
+    // Recurring schedules read as before.
+    expect(describeSchedule("FREQ=DAILY;BYHOUR=9;BYMINUTE=0", "UTC")).toBe("Every day at 9:00 AM");
+    for (const rule of [
+      "FREQ=DAILY;BYHOUR=9;BYMINUTE=0;COUNT=1",
+      "COUNT=1;FREQ=DAILY;BYHOUR=9;BYMINUTE=0",
+      "RRULE:COUNT=1;FREQ=DAILY;BYHOUR=9;BYMINUTE=0",
+    ]) {
+      expect(describeSchedule(rule)).toBe("Once: Every day at 9:00 AM");
+    }
+    // These name no single literal moment, so they keep the recurrence wording.
+    for (const rule of [
+      "FREQ=YEARLY;BYMONTH=11;BYMONTHDAY=-1;BYHOUR=9;BYMINUTE=0;COUNT=1",
+      "FREQ=YEARLY;BYMONTH=11;BYMONTHDAY=12;BYHOUR=9,17;BYMINUTE=0;COUNT=1",
+    ]) {
+      const text = describeSchedule(rule);
+      expect(text.startsWith("Once: ")).toBe(true);
+      expect(text).not.toMatch(/^Once on /);
+      expect(text).not.toContain("November -1");
+    }
+  });
+
+  it.each([
+    [1, "Every minute"],
+    [10, "Every 10 minutes"],
+  ])("renders unrestricted minute intervals of %i", (interval, summary) => {
+    expect(describeSchedule(`FREQ=MINUTELY;INTERVAL=${interval}`)).toBe(summary);
+  });
+
+  it.each([
+    "FREQ=MINUTELY;INTERVAL=10;BYDAY=MO",
+    "FREQ=MINUTELY;INTERVAL=10;BYMONTH=3",
+    "FREQ=MINUTELY;INTERVAL=60;BYDAY=MO",
+    "FREQ=MINUTELY;INTERVAL=60;BYMONTH=3",
+    "FREQ=MINUTELY;INTERVAL=10;BYSECOND=30",
+  ])("preserves filters the library omits from minute summaries: %s", (rule) => {
+    expect(describeSchedule(rule)).toBe(rule);
+  });
+
+  it.each([
+    "FREQ=HOURLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=9,10,11,12,13,14,15,16,17;BYMINUTE=0",
+    "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=9,10,11,12,13,14,15,16,17;BYMINUTE=0",
+    "FREQ=DAILY;BYHOUR=9;BYMINUTE=0,30",
+    "FREQ=DAILY;BYDAY=MO;BYHOUR=9;BYMINUTE=0",
+    "FREQ=MONTHLY;BYDAY=1MO;BYHOUR=9;BYMINUTE=0",
+    "FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1;BYHOUR=9;BYMINUTE=0",
+    "FREQ=MONTHLY;BYMONTHDAY=-1;BYHOUR=9;BYMINUTE=0",
+    "FREQ=MONTHLY;BYMONTH=1,4,7,10;BYMONTHDAY=1;BYHOUR=9;BYMINUTE=0",
+    "FREQ=YEARLY;BYMONTHDAY=1;BYHOUR=9;BYMINUTE=0",
+    "FREQ=YEARLY;BYMONTH=1,13;BYMONTHDAY=1;BYHOUR=9;BYMINUTE=0",
+    "FREQ=YEARLY;BYWEEKNO=1;BYDAY=MO;BYHOUR=9;BYMINUTE=0",
+    "FREQ=YEARLY;BYEASTER=0;BYHOUR=9;BYMINUTE=0",
+    "FREQ=DAILY;BYHOUR=9;BYMINUTE=0;BYSECOND=30",
+    "FREQ=WEEKLY;INTERVAL=2;WKST=SU;BYDAY=SU,MO;BYHOUR=9;BYMINUTE=0",
+  ])("shows a rule its phrases can't state exactly as written: %s", (rule) => {
+    expect(describeSchedule(rule)).toBe(rule);
+  });
+
   it("collapses the Mon–Fri set to Weekdays", () => {
     expect(describeSchedule("FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=8;BYMINUTE=0")).toBe(
       "Weekdays at 8:00 AM",
@@ -284,6 +358,10 @@ describe("describeSchedule", () => {
 });
 
 describe("nextRunAtMs", () => {
+  it("has no next run without a rule", () => {
+    expect(nextRunAtMs(null, "UTC")).toBeNull();
+  });
+
   it("computes the next daily occurrence after now", () => {
     // 2026-01-01 06:00 UTC; a 9:00 UTC daily rule fires later the same day.
     const now = new Date("2026-01-01T06:00:00Z");
@@ -527,6 +605,26 @@ describe("describeRunFailure", () => {
     expect(describeRunFailure("runner_start_failed", "failed").stage).toBe("Runner");
     expect(describeRunFailure("startup_expired", "failed").stage).toBe("Startup");
     expect(describeRunFailure("incomplete", "failed").stage).toBe("Running");
+  });
+
+  it("says why a retry never started", () => {
+    expect(describeRunFailure("retry_superseded", "skipped")).toEqual({
+      stage: "Retry",
+      reason: "The automation's next run came due before this retry started.",
+    });
+    expect(describeRunFailure("task_paused", "skipped").reason).toContain("paused");
+    expect(describeRunFailure("retry_cancelled", "skipped").reason).toContain("turned off");
+  });
+
+  it("says a skipped run waited on the previous one", () => {
+    expect(describeRunFailure("previous_run_active", "skipped")).toEqual({
+      stage: "Schedule",
+      reason: "The previous run was still going.",
+    });
+    expect(describeRunFailure("queue_full", "skipped")).toEqual({
+      stage: "Schedule",
+      reason: "Another run was already queued behind the previous run.",
+    });
   });
 
   it("points settings failures at editing the automation", () => {
