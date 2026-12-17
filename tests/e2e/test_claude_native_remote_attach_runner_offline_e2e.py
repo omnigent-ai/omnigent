@@ -21,6 +21,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import socket
 import socketserver
 import subprocess
@@ -60,6 +61,126 @@ def _claude_stub(path: Path) -> None:
         "while :; do sleep 60; done\n"
     )
     path.chmod(0o755)
+
+
+# Runs the wrapper module as ``python -m omnigent.cli`` does, plus test-only diagnostics that
+# change no behavior: SIGUSR1 dumps every thread's stack, SIGUSR2 dumps every asyncio task's
+# stack, and the attach's WebSocket close and terminal probes are logged with monotonic times.
+_WRAPPER_BOOTSTRAP = r"""
+import asyncio, faulthandler, json, runpy, signal, sys, time
+from pathlib import Path
+
+diagnostics_dir = Path(sys.argv[1])
+sys.argv = ["omnigent", *sys.argv[2:]]
+diagnostics_dir.mkdir(parents=True, exist_ok=True)
+thread_dump = (diagnostics_dir / "wrapper-threads.log").open("w", buffering=1)
+faulthandler.register(signal.SIGUSR1, file=thread_dump, all_threads=True)
+events = (diagnostics_dir / "wrapper-attach-events.log").open("w", buffering=1)
+
+
+def _record(event, **fields):
+    entry = {"monotonic": round(time.monotonic(), 3), "event": event, **fields}
+    events.write(json.dumps(entry, default=str) + "\n")
+
+
+def _dump_tasks(signum, frame):
+    with (diagnostics_dir / "wrapper-tasks.log").open("w") as out:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            out.write("no event loop is running in the main thread\n")
+        else:
+            for task in asyncio.all_tasks(loop):
+                out.write(f"--- task {task.get_name()} done={task.done()}\n")
+                task.print_stack(file=out)
+        out.write("end of task dump\n")
+
+
+signal.signal(signal.SIGUSR2, _dump_tasks)
+
+import omnigent.harnesses.claude_native.main as claude_main
+
+_original_websocket_to_stdout = claude_main._websocket_to_stdout
+
+
+async def _traced_websocket_to_stdout(ws, stdout_fd):
+    _record("ws_to_stdout_started")
+    try:
+        await _original_websocket_to_stdout(ws, stdout_fd)
+    except BaseException as exc:
+        _record(
+            "ws_to_stdout_raised",
+            error=f"{type(exc).__name__}: {exc}",
+            close_code=getattr(ws, "close_code", None),
+            close_reason=getattr(ws, "close_reason", None),
+        )
+        raise
+    _record(
+        "ws_to_stdout_returned",
+        close_code=getattr(ws, "close_code", None),
+        close_reason=getattr(ws, "close_reason", None),
+    )
+
+
+claude_main._websocket_to_stdout = _traced_websocket_to_stdout
+
+_original_terminal_gone = claude_main._is_terminal_resource_gone
+
+
+async def _traced_terminal_gone(*args, **kwargs):
+    gone = await _original_terminal_gone(*args, **kwargs)
+    _record("terminal_probe", gone=gone)
+    return gone
+
+
+claude_main._is_terminal_resource_gone = _traced_terminal_gone
+
+runpy.run_module("omnigent.cli", run_name="__main__", alter_sys=True)
+"""
+
+
+def _request_wrapper_stacks(child: pexpect.spawn, diagnostics_dir: Path) -> str:
+    """Ask the wrapper for its thread and task stacks and return the report, or why none came."""
+    tasks_file = diagnostics_dir / "wrapper-tasks.log"
+    threads_file = diagnostics_dir / "wrapper-threads.log"
+    if not child.isalive():
+        return "the wrapper had already exited, so it has no stacks to report"
+    for signum in (signal.SIGUSR1, signal.SIGUSR2):
+        os.kill(child.pid, signum)
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        tasks_done = tasks_file.exists() and "end of task dump" in tasks_file.read_text()
+        if tasks_done and threads_file.exists() and threads_file.stat().st_size:
+            break
+        time.sleep(0.1)
+    return (
+        f"--- wrapper asyncio tasks ({tasks_file}) ---\n"
+        + (tasks_file.read_text()[-6000:] if tasks_file.exists() else "(no task dump)\n")
+        + f"\n--- wrapper threads ({threads_file}) ---\n"
+        + (threads_file.read_text()[-4000:] if threads_file.exists() else "(no thread dump)\n")
+    )
+
+
+def _wrapper_events_since(diagnostics_dir: Path, since: float) -> tuple[str, dict | None]:
+    """The wrapper's attach events at or after *since*, and the first WebSocket close it saw."""
+    path = diagnostics_dir / "wrapper-attach-events.log"
+    if not path.exists():
+        return "(no wrapper attach events were logged)", None
+    lines, close = [], None
+    for raw in path.read_text().splitlines():
+        try:
+            entry = json.loads(raw)
+        except ValueError:
+            continue
+        if entry.get("monotonic", 0.0) < since:
+            continue
+        lines.append(raw)
+        if close is None and entry.get("event") in {
+            "ws_to_stdout_returned",
+            "ws_to_stdout_raised",
+        }:
+            close = {**entry, "after_kill_s": round(entry["monotonic"] - since, 3)}
+    return "\n".join(lines) or "(no wrapper attach events after the kill)", close
 
 
 class _RemoteRunnerDoor:
@@ -299,9 +420,20 @@ def test_remote_attach_waits_calmly_while_the_runner_is_offline(tmp_path: Path) 
         wrapper_home = tmp_path / "laptop-home"
         wrapper_home.mkdir()
         env = isolated_process_env(wrapper_home, {"PATH": path, "TERM": "xterm-256color"}, None)
+        # Under the wrapper's own log directory, so the CI log upload picks the files up.
+        diagnostics_dir = wrapper_home / ".omnigent" / "logs" / "remote-attach-diagnostics"
         child = pexpect.spawn(
             sys.executable,
-            ["-m", "omnigent.cli", "claude", "--server", door.url, "--resume", session_id],
+            [
+                "-c",
+                _WRAPPER_BOOTSTRAP,
+                str(diagnostics_dir),
+                "claude",
+                "--server",
+                door.url,
+                "--resume",
+                session_id,
+            ],
             env=env,
             cwd=str(workspace),
             dimensions=(50, 200),
@@ -315,7 +447,8 @@ def test_remote_attach_waits_calmly_while_the_runner_is_offline(tmp_path: Path) 
                 timeout=90.0,
                 describe=lambda: (
                     f"the wrapper never showed Claude's pane over the WebSocket attach "
-                    f"(dials {len(door.dials)})\n{screen.text()[-3000:]}"
+                    f"(dials {len(door.dials)})\n{screen.text()[-3000:]}\n"
+                    + _request_wrapper_stacks(child, diagnostics_dir)
                 ),
             )
             healthy_start = time.monotonic()
@@ -324,6 +457,7 @@ def test_remote_attach_waits_calmly_while_the_runner_is_offline(tmp_path: Path) 
 
             # The runner goes offline: its host and every process the host started.
             killed = find_leaked_omnigent_processes(stack.runner_home / ".omnigent")
+            killed_at = time.monotonic()
             for proc in killed:
                 with contextlib.suppress(Exception):
                     proc.kill()
@@ -333,6 +467,12 @@ def test_remote_attach_waits_calmly_while_the_runner_is_offline(tmp_path: Path) 
             offline_dials, offline_reads = door.counts_between(offline_start, offline_end)
             offline_text = screen.text(offline_start)
             status_lines = len(re.findall(r"reconnect", offline_text, flags=re.IGNORECASE))
+            wrapper_events, close_observed = _wrapper_events_since(diagnostics_dir, killed_at)
+            stacks = _request_wrapper_stacks(child, diagnostics_dir)
+            diagnostics = (
+                f"--- wrapper attach events since the kill ({diagnostics_dir}) ---\n"
+                f"{wrapper_events[-6000:]}\n{stacks}"
+            )
             summary = {
                 "healthy_terminal_reads": healthy_reads,
                 "healthy_window_s": _HEALTHY_WINDOW_S,
@@ -342,6 +482,7 @@ def test_remote_attach_waits_calmly_while_the_runner_is_offline(tmp_path: Path) 
                 "offline_status_lines": status_lines,
                 "offline_window_s": _OFFLINE_WINDOW_S,
                 "wrapper_alive": child.isalive(),
+                "wrapper_ws_close_observed": close_observed,
             }
             print(json.dumps(summary))
 
@@ -349,9 +490,11 @@ def test_remote_attach_waits_calmly_while_the_runner_is_offline(tmp_path: Path) 
             assert killed, "no host or runner process was found to stop"
             assert "runner is not connected" in offline_text, (
                 f"the server never refused an attach for the offline runner: {summary}\n"
-                f"{offline_text[-3000:]}"
+                f"{offline_text[-3000:]}\n{diagnostics}"
             )
-            assert child.isalive(), f"the wrapper exited instead of waiting: {summary}"
+            assert child.isalive(), (
+                f"the wrapper exited instead of waiting: {summary}\n{diagnostics}"
+            )
             problems = []
             if healthy_reads > _HEALTHY_WINDOW_S * 0.75:
                 problems.append(
@@ -368,7 +511,7 @@ def test_remote_attach_waits_calmly_while_the_runner_is_offline(tmp_path: Path) 
             assert not problems, (
                 "the remote attach kept hammering an offline runner: "
                 + "; ".join(problems)
-                + f"\n{summary}"
+                + f"\n{summary}\n{diagnostics}"
             )
         finally:
             child.terminate(force=True)
