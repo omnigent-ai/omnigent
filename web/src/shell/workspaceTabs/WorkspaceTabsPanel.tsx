@@ -1548,8 +1548,14 @@ function WorkspaceTabsPanelImpl({
                 })
               }
               onOpen={(link, openOptions) => {
-                void openWorkspaceLink(conversationId, link, openOptions).then(reportRefusal);
+                const opened = openWorkspaceLink(conversationId, link, openOptions).then(
+                  (result) => {
+                    reportRefusal(result);
+                    return result.ok;
+                  },
+                );
                 onReveal?.();
+                return opened;
               }}
               files={{
                 sort: filesPanelSort,

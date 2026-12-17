@@ -108,8 +108,8 @@ export interface WorkspacePlaceViewProps {
   /** Move this tab to `place`: a step in its history, or a correction with `replace`. */
   /** Resolves whether the tab moved there; unsaved edits the reader keeps hold it where it is. */
   onNavigate: (place: WorkspacePlace, options: { replace: boolean }) => Promise<boolean>;
-  /** Open a place elsewhere through the tab store's open rules. */
-  onOpen: (link: WorkspaceLink, options: OpenOptions) => void;
+  /** Open a place elsewhere through the tab store's open rules; resolves whether it opened. */
+  onOpen: (link: WorkspaceLink, options: OpenOptions) => Promise<boolean>;
   /** Open a file to start a comment on a selection made here, such as in the Changes review. */
   onCommentOnFile?: (request: CommentSelectionRequest) => void;
   files: PlaceViewFileSettings;
@@ -327,12 +327,13 @@ function FilesPlaceView({
         ? treeFileChosen(path, { newTab: options?.newTab, tabId })
         : fileTabFileChosen(place, path),
     );
-  // The path's / shows every file: the Files tab's list from the working folder, once the file
-  // is left, since the reader may keep its unsaved edits instead.
+  // The path's / shows every file: the Files tab's list from the working folder, once that tab
+  // shows it, since a reader may keep the unsaved edits it would leave instead.
   const showAllFiles = async () => {
-    if (filesTab && !(await onNavigate({ kind: "files" }, { replace: false }))) return;
-    rememberBrowseLocation(conversationId, null);
-    if (!filesTab) onOpen({ place: { kind: "files" } }, { opener: "user" });
+    const shown = filesTab
+      ? await onNavigate({ kind: "files" }, { replace: false })
+      : await onOpen({ place: { kind: "files" } }, { opener: "user" });
+    if (shown) rememberBrowseLocation(conversationId, null);
   };
   return (
     <WorkspaceSidebarLayout
