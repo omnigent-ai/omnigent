@@ -23,7 +23,7 @@ import {
   SquareDashedMousePointerIcon,
   WrenchIcon,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
   ADDRESS_BAR_KEYS,
@@ -32,6 +32,7 @@ import {
   shortcutText,
 } from "@/components/KeyboardShortcut";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
   Dialog,
   DialogContent,
@@ -226,6 +227,16 @@ function cookieScopeName(scope: string): string {
   return scope === CHROME_COOKIE_ALL_SITES_SCOPE ? "all websites" : scope;
 }
 
+/** Host of the site the tab was opened to, when a redirect left it. */
+function openedSiteHost(preview: ChromeCookiePreviewResult | null): string | null {
+  if (!preview?.openedUrl) return null;
+  try {
+    return new URL(preview.openedUrl).hostname || null;
+  } catch {
+    return null;
+  }
+}
+
 export interface BrowserPaneProps {
   /** Native view key: the session ID or a session-scoped browser tab ID. */
   conversationId: string;
@@ -295,6 +306,8 @@ export function BrowserPane({
   const [cookieProfileId, setCookieProfileId] = useState("");
   const [cookieScope, setCookieScope] = useState("");
   const [cookieBusy, setCookieBusy] = useState(false);
+  const [openSiteAfterImport, setOpenSiteAfterImport] = useState(true);
+  const openSiteCheckboxId = useId();
 
   // Switching profiles can drop the scope the previous one offered; keep the
   // state (and therefore the import request) on a scope that is still offered.
@@ -406,42 +419,49 @@ export function BrowserPane({
 
   // ── Toolbar handlers ─────────────────────────────────────────────────────
 
-  // Submit the URL bar. Normalize the typed value (add scheme) and reuse the
-  // relay's own navigate path with force:true so it reloads even if the typed
-  // URL matches the current one (explicit "go there" intent).
+  // Reuse the relay's own navigate path with force:true so it reloads even if
+  // the URL matches the current one (explicit "go there" intent).
+  const openUrl = useCallback(
+    (navUrl: string) => {
+      const bridge = getBridge();
+      if (!bridge?.browserOpenOrNavigate) return;
+      setNavigationError(null);
+      const sequence = ++submitSequenceRef.current;
+      void fetchSessionHostId(browserViewOwnerId(conversationId))
+        .then(async (hostId) => {
+          const options = await previewHostOptions(hostId, navUrl);
+          return withPreviewHostRetry(
+            browserViewOwnerId(conversationId),
+            hostId,
+            async (retryOptions) => {
+              if (sequence !== submitSequenceRef.current) return null;
+              return bridge.browserOpenOrNavigate!(conversationId, navUrl, undefined, {
+                force: true,
+                ...options,
+                ...retryOptions,
+              });
+            },
+          );
+        })
+        .then((result) => {
+          if (!result || sequence !== submitSequenceRef.current) return;
+          if (result.ok) setCurrentUrl(navUrl);
+          else setNavigationError(result.error ?? "Unable to open this page.");
+        })
+        .catch(() => {
+          if (sequence === submitSequenceRef.current) {
+            setNavigationError("Unable to open this page.");
+          }
+        });
+    },
+    [conversationId],
+  );
+
+  // Submit the URL bar, normalizing the typed value (add scheme).
   const submitUrl = useCallback(() => {
-    const bridge = getBridge();
-    if (!bridge?.browserOpenOrNavigate) return;
     const raw = currentUrl.trim();
-    if (!raw) return;
-    const navUrl = normalizeTypedUrl(raw);
-    setNavigationError(null);
-    const sequence = ++submitSequenceRef.current;
-    void fetchSessionHostId(browserViewOwnerId(conversationId))
-      .then(async (hostId) => {
-        const options = await previewHostOptions(hostId, navUrl);
-        return withPreviewHostRetry(
-          browserViewOwnerId(conversationId),
-          hostId,
-          async (retryOptions) => {
-            if (sequence !== submitSequenceRef.current) return null;
-            return bridge.browserOpenOrNavigate!(conversationId, navUrl, undefined, {
-              force: true,
-              ...options,
-              ...retryOptions,
-            });
-          },
-        );
-      })
-      .then((result) => {
-        if (!result || sequence !== submitSequenceRef.current) return;
-        if (result.ok) setCurrentUrl(navUrl);
-        else setNavigationError(result.error ?? "Unable to open this page.");
-      })
-      .catch(() => {
-        if (sequence === submitSequenceRef.current) setNavigationError("Unable to open this page.");
-      });
-  }, [conversationId, currentUrl]);
+    if (raw) openUrl(normalizeTypedUrl(raw));
+  }, [currentUrl, openUrl]);
 
   const handleBack = useCallback(() => {
     const bridge = getBridge();
@@ -559,6 +579,7 @@ export function BrowserPane({
       setCookieProfileId(preferred.id);
       // Every website when the shell offers it, else this page's own site.
       setCookieScope(cookieScopeOptions(preview, preferred.id)[0] ?? preview.host);
+      setOpenSiteAfterImport(true);
       setCookiePreview({ ...preview, profiles });
     } catch {
       toast.error("Couldn't look for Chrome cookies.");
@@ -567,8 +588,8 @@ export function BrowserPane({
     }
   }, [conversationId]);
 
-  // Step 2: the user confirmed in the dialog — copy and reload so the site
-  // picks the session up immediately.
+  // Step 2: the user confirmed in the dialog — copy, then reload so the site picks
+  // the session up, or return to the site a sign-in redirect left.
   const handleImportChromeCookies = useCallback(async () => {
     const bridge = getBridge();
     const preview = cookiePreview;
@@ -604,13 +625,16 @@ export function BrowserPane({
       toast.success(
         `Imported ${imported} ${suffix} from Chrome${unusable > 0 ? ` (${unusable} couldn't be used)` : ""}.`,
       );
-      void bridge.browserReload?.(conversationId);
+      // Reloading a sign-in page only challenges again; the site it left can use the session.
+      const openedUrl = openedSiteHost(preview) ? preview.openedUrl : undefined;
+      if (openSiteAfterImport && openedUrl) openUrl(openedUrl);
+      else void bridge.browserReload?.(conversationId);
     } catch {
       toast.error("Couldn't import cookies from Chrome.");
     } finally {
       setCookieBusy(false);
     }
-  }, [conversationId, cookiePreview, cookieProfileId, cookieScope]);
+  }, [conversationId, cookiePreview, cookieProfileId, cookieScope, openSiteAfterImport, openUrl]);
 
   // If the view goes away (closed) while design mode is on, drop the pressed
   // state so the button doesn't lie — the injected picker died with the view.
@@ -782,6 +806,7 @@ export function BrowserPane({
   const cookieScopes = cookieScopeOptions(cookiePreview, selectedCookieProfile?.id ?? "");
   const activeCookieScope = cookieScope || cookieScopes[0] || "";
   const allSitesCookieScope = activeCookieScope === CHROME_COOKIE_ALL_SITES_SCOPE;
+  const openedHost = openedSiteHost(cookiePreview);
   /** Cookies the selected profile holds for one scope. */
   const countForScope = (scope: string) =>
     cookieCountFor(cookiePreview, selectedCookieProfile?.id ?? "", scope);
@@ -1010,6 +1035,19 @@ export function BrowserPane({
                 </span>
               )}
             </div>
+            {openedHost ? (
+              <div className="flex items-center gap-2">
+                <Checkbox
+                  id={openSiteCheckboxId}
+                  checked={openSiteAfterImport}
+                  onCheckedChange={(checked) => setOpenSiteAfterImport(checked === true)}
+                  disabled={cookieBusy}
+                />
+                <label htmlFor={openSiteCheckboxId} className="cursor-pointer break-all text-sm">
+                  Then open {openedHost}
+                </label>
+              </div>
+            ) : null}
           </div>
           <p className="text-sm text-muted-foreground">
             In Keychain, choose <strong className="text-foreground">Allow</strong>, not Always

@@ -1609,6 +1609,40 @@ describe("browserIpc — Chrome cookie import", () => {
     ]);
   });
 
+  for (const [storeKind, makeStore] of [
+    ["one site", stubStore],
+    ["every website", stubAllSitesStore],
+  ]) {
+    it(`names the site a redirect left in a ${storeKind} preview`, async () => {
+      const wc = makeWebContents({ url: "https://idp.example.org/signin/verify" });
+      const { ipcMain, event, registry } = setup({
+        chromeCookieStore: makeStore(),
+        webContents: wc,
+      });
+      const preview = () =>
+        ipcMain.invoke("omnigent:browser-chrome-cookie-preview", event, {
+          conversationId: "conv_1",
+        });
+      registry.get("conv_1").lastRequestedUrl = "https://Workspace.example.com/?o=1#jobs";
+      const redirected = await preview();
+      assert.equal(redirected.host, "idp.example.org");
+      assert.equal(redirected.openedUrl, "https://workspace.example.com/?o=1#jobs");
+
+      for (const requested of [
+        "https://idp.example.org/start",
+        "about:blank",
+        "file:///etc/hosts",
+        "",
+        "not a url",
+      ]) {
+        registry.get("conv_1").lastRequestedUrl = requested;
+        // oxlint-disable-next-line no-await-in-loop -- Each preview reads the URL set just before it.
+        const unchanged = await preview();
+        assert.equal("openedUrl" in unchanged, false, requested);
+      }
+    });
+  }
+
   it("leaves every website out of the preview when the store can't read it", async () => {
     const { ipcMain, event } = setup({ chromeCookieStore: stubStore() });
     const r = await ipcMain.invoke("omnigent:browser-chrome-cookie-preview", event, {
