@@ -3801,6 +3801,14 @@ def _drains_pending_inputs(item: NewConversationItem) -> bool:
     )
 
 
+def _prepare_stripped_echo(
+    session_id: str, content: list[dict[str, Any]]
+) -> tuple[str, pending_inputs.EchoForms]:
+    """Join a stripped echo's text and prepare its matching forms, off the event loop."""
+    text = _message_text(content) or ""
+    return text, pending_inputs.prepare_echo(session_id, text, normalize_person_text)
+
+
 async def _persist_external_conversation_item(
     session_id: str,
     conv: Conversation,
@@ -4042,12 +4050,8 @@ async def _persist_external_conversation_item_unlocked(
                     update={"data": item.data.model_copy(update={"content": stripped})}
                 )
             if live:
-                stripped_text = _message_text(stripped) or ""
-                stripped_forms = await asyncio.to_thread(
-                    pending_inputs.prepare_echo,
-                    session_id,
-                    stripped_text,
-                    normalize_person_text,
+                stripped_text, stripped_forms = await asyncio.to_thread(
+                    _prepare_stripped_echo, session_id, stripped
                 )
                 _restore_drained_inputs(session_id, [*matched.skipped, *matched.uncertain], None)
                 matched = pending_inputs.resolve_matching_text(

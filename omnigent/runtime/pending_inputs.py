@@ -1092,10 +1092,13 @@ def prepare_echo(
 
     with _lock:
         queued_by_id = dict(_pending.get(conversation_id) or {})
-        queued = list(queued_by_id.values())
-        missing = [entry for entry in queued if text_normalizer not in entry.comparable_texts]
-        counts = {_attachment_count(entry.content) for entry in queued} - {0}
-    for entry in missing:
+    # A queued entry's content never changes, so it is scanned outside the lock; two
+    # threads filling the same form compute the same value, and the first one stored wins.
+    queued = list(queued_by_id.values())
+    counts = {_attachment_count(entry.content) for entry in queued} - {0}
+    for entry in queued:
+        if text_normalizer in entry.comparable_texts:
+            continue
         form = comparable(_content_text(entry.content))
         with _lock:
             entry.comparable_texts.setdefault(text_normalizer, form)
