@@ -1,3 +1,4 @@
+import { FactoryApprovalPolicyEditor } from "./FactoryApprovalPolicyEditor";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { toast } from "sonner";
 import { create } from "zustand";
@@ -184,9 +185,13 @@ function showSetupError() {
 export function FactorySetupProject({
   projectId,
   placement,
+  owner = false,
+  approvalPolicyAvailable = false,
 }: {
   projectId: string;
   placement: "board" | "chat";
+  owner?: boolean;
+  approvalPolicyAvailable?: boolean;
 }) {
   const leadSession = useFactoryLeadSession();
   const starting = useFactoryLeadStart(projectId).starting;
@@ -210,20 +215,29 @@ export function FactorySetupProject({
 
   const busy = starting || run.target !== null;
   return (
-    <section
-      aria-label="Set up this project"
-      className={cn(
-        "flex flex-wrap items-center gap-3 rounded-lg border bg-card",
-        placement === "board" ? "mx-4 mb-3 px-4 py-3" : "px-3 py-2",
+    <>
+      <section
+        aria-label="Set up this project"
+        className={cn(
+          "flex flex-wrap items-center gap-3 rounded-lg border bg-card",
+          placement === "board" ? "mx-4 mb-3 px-4 py-3" : "px-3 py-2",
+        )}
+      >
+        <p className="min-w-0 flex-1 text-sm text-pretty text-muted-foreground">
+          The Lead can draft this project’s goals and scope, and set up its team, with you.
+          {approvalPolicyAvailable &&
+            " Choose approval requirements and signers in Rules → Who approves what; no approval preset is saved automatically."}
+        </p>
+        <Button size="sm" loading={busy} onClick={() => void setUp()}>
+          Set up my project
+        </Button>
+      </section>
+      {owner && approvalPolicyAvailable && (
+        <div className={placement === "board" ? "mx-4 mb-3" : "px-3 pb-3"}>
+          <FactoryApprovalPolicyEditor projectId={projectId} owner active available />
+        </div>
       )}
-    >
-      <p className="min-w-0 flex-1 text-sm text-pretty text-muted-foreground">
-        The Lead can draft this project’s goals and scope, and set up its team, with you.
-      </p>
-      <Button size="sm" loading={busy} onClick={() => void setUp()}>
-        Set up my project
-      </Button>
-    </section>
+    </>
   );
 }
 

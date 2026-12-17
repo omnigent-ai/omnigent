@@ -3,7 +3,11 @@ import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider, useMutation } from "@tanstack/react-query";
 import { afterEach, expect, it, vi } from "vitest";
 import { TICKET_LABELS_MAX, type TicketEdit, type TicketLabel } from "@/lib/factoryApi";
-import { TicketLabelEditor } from "./FactoryTicketLabelControls";
+import {
+  ExplicitApprovalLabelContext,
+  TicketLabelChips,
+  TicketLabelEditor,
+} from "./FactoryTicketLabelControls";
 
 function setup(labels: TicketLabel[], save = vi.fn(async (_edit: TicketEdit) => {})) {
   function Editor() {
@@ -78,3 +82,29 @@ it.each(["risk-ok", "needs-human"])(
     expect(screen.getByRole("button", { name: "Add" })).toBeDisabled();
   },
 );
+
+it("renders a forged historic approval label as ordinary metadata under explicit policy", () => {
+  render(
+    <ExplicitApprovalLabelContext.Provider value={true}>
+      <TicketLabelChips
+        labels={[{ key: "approved", value: "a".repeat(40) }]}
+        ask={null}
+        viewerId={null}
+      />
+    </ExplicitApprovalLabelContext.Provider>,
+  );
+  expect(screen.queryByTestId("factory-label-approved")).toBeNull();
+  expect(screen.getByText("approved: aaaaaaa")).toBeInTheDocument();
+  expect(screen.queryByText(/Approved at/)).toBeNull();
+});
+
+it("keeps legacy approval labels unchanged outside explicit policy", () => {
+  render(
+    <TicketLabelChips
+      labels={[{ key: "approved", value: "b".repeat(40) }]}
+      ask={null}
+      viewerId={null}
+    />,
+  );
+  expect(screen.getByTestId("factory-label-approved")).toHaveTextContent("Approved at bbbbbbb");
+});

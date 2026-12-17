@@ -199,6 +199,7 @@ def evaluate_approvals(
     kind_id = normalize_kind(ticket.kind or "")
     kind_known = bool(kind_id) and (kind_id in configured_kinds)
     matched: dict[str, list[str]] = {}
+    explanations: dict[str, list[str]] = {}
     unknown: set[str] = set()
     for row in requirements:
         condition = row.when
@@ -218,6 +219,24 @@ def evaluate_approvals(
         if uncertain:
             unknown.add(row.approval_id)
         matched.setdefault(row.approval_id, []).append(row.id)
+        reasons = []
+        if condition.kinds:
+            reasons.append("kind is " + " or ".join(condition.kinds))
+        if condition.risk != "any":
+            reasons.append("risk label is " + condition.risk)
+        if condition.requesters:
+            names = {
+                "project_owner": "the project owner",
+                "member": "another identified requester",
+                "external": "an external reference",
+                "unknown": "unknown",
+            }
+            reasons.append(
+                "requester is " + " or ".join(names[value] for value in condition.requesters)
+            )
+        explanations.setdefault(row.approval_id, []).append(
+            " and ".join(reasons) or "Required for all tickets"
+        )
     resolved = []
     for definition in definitions:
         reasons = matched.get(definition.id)
@@ -287,7 +306,7 @@ def evaluate_approvals(
                     "name": definition.name,
                     "scope": definition.scope,
                     "rule_ids": reasons,
-                    "reasons": [f"Configured requirement {reason}" for reason in reasons],
+                    "reasons": explanations[definition.id],
                     "status": status,
                     "target_id": target_id,
                     "revision": target.revision if target else None,
@@ -304,6 +323,7 @@ def evaluate_approvals(
     invalid_references = set(matched) - {item.id for item in definitions}
     return {
         "requirements": resolved,
+        "invalid_references": sorted(invalid_references),
         "satisfied": available
         and not invalid_references
         and all(item["status"] == "satisfied" for item in resolved),

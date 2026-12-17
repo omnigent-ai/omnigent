@@ -134,12 +134,17 @@ async def test_explicit_ticket_sign_off_routes(server: Any, db_uri: str) -> None
     assert (await client.post(action, json=submission, headers=AS_BOB)).status_code == 403
 
     # The same action boundary supports explicit non-Git approvals after owner conversion.
+    from omnigent.server.feature_flags import resolve_feature_flags
+
+    _app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory,factory_configurable_approvals"}
+    )
     from omnigent.db.db_models import SqlUser
     from omnigent.factory.project_settings import factory_settings
     from omnigent.factory.work_rules import work_rules_fingerprint
 
     _share(db_uri, project, LEVEL_EDIT)
-    settings = SqlAlchemyFactorySettingsStore(db_uri)
+    settings = SqlAlchemyFactorySettingsStore(db_uri, approval_policies_enabled=lambda: True)
     with settings._session("seed_approval_route_accounts") as session:
         for index, person in enumerate((ALICE, BOB)):
             user = session.get(SqlUser, (0, person))
@@ -1052,7 +1057,7 @@ async def test_work_rules_settings_keep_authority_and_profile_history(
     project = projects.get(project_id, user_id=ALICE)
     assert project is not None
     config = project.config
-    config["factory"]["work_rules"]["format"] = 99
+    config["factory"]["work_rules"]["unexpected"] = True
     with projects._session_immediate("seed_invalid_work_rules") as session:
         row = session.get(SqlProject, (0, project_id))
         row.config = encode_config(config)
@@ -1083,6 +1088,70 @@ async def test_work_rules_settings_keep_authority_and_profile_history(
     repaired = await client.patch(url, json={"work_rules": rules}, headers=AS_ALICE)
     assert repaired.status_code == 200, repaired.text
     assert repaired.json()["work_rules"] == rules
+
+
+@pytest.mark.asyncio
+async def test_explicit_approval_settings_require_owner_conversion_and_current_etag(
+    server: Any, db_uri: str
+) -> None:
+    from omnigent.server.feature_flags import resolve_feature_flags
+
+    client, _provider, app = await server("factory")
+    project_id = await _project(client, db_uri)
+    _share(db_uri, project_id, LEVEL_MANAGE)
+    url = f"/v1/projects/{project_id}/factory"
+    opened = await client.get(url, headers=AS_ALICE)
+    assert opened.json()["approval_policy_available"] is False
+    document = {
+        "format": 2,
+        "kinds": [
+            {"id": "docs", "name": "Docs", "land": {"owner": {"allowed": True}, "non_owner": None}}
+        ],
+        "approvals": [],
+        "requirements": [],
+    }
+    body = {"work_rules": document, "confirm_approval_conversion": True}
+    off = await client.patch(
+        f"{url}/settings", json=body, headers={**AS_ALICE, "If-Match": opened.headers["ETag"]}
+    )
+    assert off.status_code == 409 and "unavailable" in off.text
+    app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory,factory_configurable_approvals"}
+    )
+    assert (await client.get(url, headers=AS_ALICE)).json()["approval_policy_available"] is True
+    for headers in (AS_BOB, _from_agent(db_uri, ALICE), _token_only(ALICE)):
+        refused = await client.patch(f"{url}/settings", json=body, headers=headers)
+        assert refused.status_code == 403, refused.text
+    for payload, headers in (
+        (body, AS_ALICE),
+        ({"work_rules": document}, {**AS_ALICE, "If-Match": opened.headers["ETag"]}),
+    ):
+        refused = await client.patch(f"{url}/settings", json=payload, headers=headers)
+        assert refused.status_code == 409, refused.text
+    invalid = await client.patch(
+        f"{url}/settings", json={**body, "confirm_approval_conversion": "yes"}, headers=AS_ALICE
+    )
+    assert invalid.status_code == 422, invalid.text
+    saved = await client.patch(
+        f"{url}/settings", json=body, headers={**AS_ALICE, "If-Match": opened.headers["ETag"]}
+    )
+    assert saved.status_code == 200, saved.text
+    policy = saved.json()["work_rules"]
+    assert saved.json()["work_rules_state"] == "explicit_empty"
+    assert policy["save_revision"] == policy["semantic_revision"] == 1
+    assert len(policy["policy_lineage"]) == 32
+    stale = await client.patch(
+        f"{url}/settings", json=body, headers={**AS_ALICE, "If-Match": opened.headers["ETag"]}
+    )
+    assert stale.status_code == 409, stale.text
+    current = await client.get(url, headers=AS_ALICE)
+    assert current.json()["work_rules"] == policy
+    refused = await client.patch(
+        f"{url}/settings",
+        json={"work_rules": default_work_rules().document()},
+        headers={**AS_ALICE, "If-Match": current.headers["ETag"]},
+    )
+    assert refused.status_code == 409, refused.text
 
 
 class _CountingKeyService:

@@ -1,9 +1,8 @@
 """Versioned Factory work rules, kept separate from ticket action enforcement.
 
-The settings API and advisory policy readers share this document. Ticket filing,
-classification authority and stage moves remain independent of it. Start rules
-are guidance text. Sign-off authority and risk/outside-requester gates are never
-configurable here.
+The settings API and policy readers share this document. Legacy format keeps its
+cumulative protections. Explicit policies pair visible requirements with selected
+human authority; ticket filing and stage moves remain independent of approvals.
 """
 
 from __future__ import annotations
@@ -380,6 +379,19 @@ def validate_work_rules(document: object) -> WorkRules | ApprovalWorkRules:
     return rules
 
 
+def _stored_work_rules(document: object) -> WorkRules | ApprovalWorkRules:
+    rules = validate_work_rules(document)
+    if isinstance(rules, ApprovalWorkRules) and (
+        min(rules.save_revision, rules.semantic_revision, rules.authority_generation) < 1
+        or len(rules.policy_lineage) != 32
+        or any(character not in "0123456789abcdef" for character in rules.policy_lineage)
+    ):
+        raise OmnigentError(
+            "Stored approval policy history is unavailable", code=ErrorCode.INVALID_INPUT
+        )
+    return rules
+
+
 def default_work_rules() -> WorkRules:
     """Describe today's nine kinds without changing filing or landing enforcement."""
     return WorkRules(
@@ -425,7 +437,7 @@ def inspect_work_rules(settings: Mapping[str, Any]) -> WorkRulesState:
             error=f"Unsupported work_rules format {version}; policy evaluation is unavailable",
         )
     try:
-        rules = validate_work_rules(document)
+        rules = _stored_work_rules(document)
     except OmnigentError as exc:
         return WorkRulesState(status="invalid", error=exc.message)
     return WorkRulesState(
@@ -451,9 +463,18 @@ def project_work_rules(
         return default_work_rules()
     document = settings[WORK_RULES_SETTING]
     try:
-        return validate_work_rules(document)
+        return _stored_work_rules(document)
     except OmnigentError as exc:
         _log_invalid(work_rules_fingerprint(settings)[:16])
+        if (
+            isinstance(document, Mapping)
+            and type(document.get("format")) is int
+            and document["format"] >= 2
+        ):
+            return InvalidWorkRules(
+                f"{exc}; approval evaluation is unavailable. Preserve its history "
+                "and use a supported policy; ordinary labels cannot substitute for grants."
+            )
         return InvalidWorkRules(
             f"{exc}; the owner must repair work_rules with a complete valid document. "
             "Without a valid prior policy, every profile must be blocked, require all four "

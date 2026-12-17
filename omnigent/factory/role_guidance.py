@@ -460,6 +460,28 @@ def helper_limit_section(limit: int) -> str:
 def kind_section(settings: Mapping[str, Any]) -> str:
     """Router classification guidance from the same policy used by sign-off decisions."""
     rules = project_work_rules(settings)
+    from omnigent.factory.work_rules import ApprovalWorkRules
+
+    if isinstance(rules, ApprovalWorkRules):
+        lines = [
+            "### Kind",
+            "The owner selected an explicit approval policy. Only configured requirements apply; "
+            "ordinary labels never grant approval.",
+        ]
+        for definition in rules.approvals:
+            lines.append(
+                f"- {definition.name} ({definition.id}): {definition.scope}; "
+                "signers and conditions are visible in Rules."
+            )
+        if not rules.requirements:
+            lines.append("The owner explicitly selected no approval requirements.")
+        lines.append(
+            "Use the ticket's formal approval view for requirements, reasons and current "
+            "giver/revision evidence. Ask the owner to repair unavailable policy; "
+            "never substitute historic label rules."
+        )
+        return "\n".join(lines)
+
     if rules.error:
         return (
             "### Kind\nStored work_rules is invalid. Ask the owner to repair it; "
@@ -535,6 +557,43 @@ def home_space_section(home_space_id: str | None) -> str:
     )
 
 
+def _explicit_approval_guidance(text: str, settings: Mapping[str, Any] | None) -> str:
+    from omnigent.factory.work_rules import ApprovalWorkRules
+
+    rules = project_work_rules(settings or {})
+    if not isinstance(rules, ApprovalWorkRules):
+        return text
+    summary = (
+        "### Sign-offs\nThe project owner selected an explicit approval policy. "
+        "Only its visible conditions and scopes create requirements; ordinary labels "
+        "never grant approval. Use the ticket approval view for current requirements, "
+        "eligible human signers, giver and revision evidence. Agents provide evidence "
+        "and never give human signatures. Only the owner edits approval policy in person."
+    )
+    if not rules.requirements:
+        summary += " The owner explicitly selected no approval requirements."
+    for definition in rules.approvals:
+        summary += f"\n- {definition.name} ({definition.id}), scope: {definition.scope}."
+    start = text.find("### Sign-offs\n")
+    end = text.find("### Finishing a ticket", start)
+    if start >= 0 and end >= 0:
+        text = text[:start] + summary + "\n\n" + text[end:]
+    else:
+        text += "\n\n" + summary
+    text = text.replace(
+        "ran. Only the owner in person or the project's current Reviewer sets\n"
+        "`approved`, naming that SHA, and a newer commit\nneeds a new review.",
+        "ran. Review evidence does not itself grant an approval. The owner-selected "
+        "formal approval policy determines required signers and revision scope.",
+    )
+    legacy = kind_section(settings or {}).splitlines()[-1]
+    if "Risk always adds risk-ok" in legacy:
+        text = text.replace(
+            legacy, "Only the explicit approval policy adds approval requirements."
+        )
+    return text
+
+
 def for_session(
     identity: ProjectIdentity | None,
     *,
@@ -551,7 +610,7 @@ def for_session(
     other editors, since the Space is built only for a project its owner works alone in.
     """
     if identity is None:
-        return TICKET_WORK_INSTRUCTIONS
+        return _explicit_approval_guidance(TICKET_WORK_INSTRUCTIONS, settings)
     if identity.is_lead:
         text = _kind_policy_applied(LEAD_SKILL, settings)
         if spaces_on and not project_shared:
@@ -561,4 +620,5 @@ def for_session(
         text = _kind_policy_applied(ROUTER_GUIDANCE, settings)
     else:
         text = TICKET_WORK_INSTRUCTIONS
+    text = _explicit_approval_guidance(text, settings)
     return f"{text}\n\n{helper_limit_section(max_concurrent_helpers(settings or {}))}"

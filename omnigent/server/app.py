@@ -3913,6 +3913,10 @@ def create_app(
             factory_tables_ready=project_store.factory_tables_ready,
             sql_grants_ready=project_store.sql_grants_ready,
             ticket_numbers_ready=project_store.ticket_numbers_ready,
+            approval_policies_enabled=lambda: deployment_gate_enabled(
+                lambda: app.state.feature_flags.enabled(Feature.FACTORY_CONFIGURABLE_APPROVALS),
+                "factory_configurable_approvals",
+            ),
             owner_handoffs_enabled=lambda: deployment_gate_enabled(
                 lambda: app.state.feature_flags.enabled(Feature.FACTORY_OWNER_HANDOFFS),
                 "factory_owner_handoffs",

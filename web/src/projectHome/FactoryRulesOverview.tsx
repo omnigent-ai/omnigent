@@ -1,5 +1,6 @@
 import { useEffect, useSyncExternalStore, type ReactNode } from "react";
 import { skipToken, useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
+import { FactoryApprovalPolicyEditor } from "./FactoryApprovalPolicyEditor";
 import { sharingUnsupported } from "./FactoryShareDialog";
 import { Button } from "@/components/ui/button";
 import {
@@ -185,7 +186,7 @@ export function FactoryRulesOverview({
   const reviewers =
     head?.reviewer_identity_ids ??
     (head?.reviewer_identity_id ? [head.reviewer_identity_id] : undefined);
-  const work = settings.work_rules?.format === 1 ? settings.work_rules : undefined;
+  const work = [1, 2].includes(settings.work_rules?.format ?? 0) ? settings.work_rules : undefined;
   function copyProjectUrl() {
     const url = getShareableAppLink(
       pathname,
@@ -268,82 +269,133 @@ export function FactoryRulesOverview({
       </div>
       <div hidden={selected !== "approvals"} className="space-y-4">
         <h3 className="text-lg font-medium">Who approves what</h3>
-        <p className="text-muted-foreground">
-          Effective sign-off policy: Not available yet. The configured requirements below do not
-          resolve the policy for an individual ticket.
-        </p>
-        <dl className="grid gap-4 @min-[36rem]/rules:grid-cols-2">
-          {workRuleSignOffs.map(({ name: title, label }) => (
-            <div
-              key={label}
-              className="space-y-4 rounded-2xl border border-border/60 bg-background p-4 shadow-sm"
-            >
-              <dt className="flex items-center gap-3 font-medium">
-                <BadgeCheckIcon aria-hidden className="size-5 text-brand-accent" />
-                {title}
-              </dt>
-              <dd className="rounded-lg bg-muted/40 p-3">
-                Ticket label: <code>{label}</code>
-              </dd>
-              <dd className="text-muted-foreground">
-                See the configured landing requirements for when this sign-off is needed.
-              </dd>
-            </div>
-          ))}
-        </dl>
-        <details className="rounded-2xl border border-border/60 p-4 shadow-sm">
-          <summary className="cursor-pointer text-muted-foreground">Ticket labels</summary>
-          <p className="mt-2">Each sign-off is recorded as a label on its ticket.</p>
-        </details>
-        <Section title="Product approvers">
-          <p>Product-approver configuration is not available yet in these settings.</p>
-        </Section>
-        <Section title="Ticket kinds and configured work rules">
-          <p className="text-muted-foreground">
-            Configured values only. This view does not calculate filing permissions, landing
-            decisions or the effective sign-off policy for a ticket.
-          </p>
-          {owner && work && !settings.work_rules_error && (
-            <FactoryWorkRulesEditor
-              key={projectId}
-              projectId={projectId}
-              rules={work}
-              active={active && selected === "approvals"}
-            />
-          )}
-          {!work ? (
+        <FactoryApprovalPolicyEditor
+          projectId={projectId}
+          owner={owner}
+          active={active && selected === "approvals"}
+          available={settings.approval_policy_available === true}
+        />
+        {work?.format === 2 ? (
+          <Section title="Configured approval policy">
             <p>
-              {settings.work_rules_error
-                ? owner
-                  ? settings.work_rules_error
-                  : "Stored work rules are invalid. Ask the project owner to repair them."
-                : "Work rules are not available on this server."}
+              {work.requirements?.length
+                ? "Requirements apply only under the conditions below."
+                : "Explicitly empty requirements: no approvals are required."}
             </p>
-          ) : (
-            work.kinds.map((kind) => (
-              <div key={kind.id} className="space-y-1 border-t pt-3">
-                <h4 className="font-medium">
-                  {kind.name} <span className="font-normal text-muted-foreground">({kind.id})</span>
-                </h4>
+            <p>
+              Only the project owner edits this policy. Ordinary ticket labels do not count as
+              grants.
+            </p>
+            {work.approvals?.map((approval) => (
+              <div key={approval.id} className="border-t pt-2">
+                <p className="font-medium">
+                  {approval.name} ({approval.id})
+                </p>
                 <p>
-                  Filing:{" "}
-                  {kind.file_by === "owner"
-                    ? "Owner"
-                    : kind.file_by === "existing_editors"
-                      ? "Existing Editors"
-                      : "Not available yet"}
+                  Scope:{" "}
+                  {approval.scope === "ticket"
+                    ? "Whole ticket, without a Git commit"
+                    : "Specific deliverable revision"}
                 </p>
-                <p className="whitespace-pre-wrap">
-                  {kind.start?.instructions === undefined
-                    ? "Start guidance: Not available yet"
-                    : kind.start.instructions || "No start guidance configured."}
+                <p>
+                  Owner {approval.authority.owner_included ? "included" : "excluded"}; named
+                  members: {approval.authority.member_ids.join(", ") || "none"}; exact human roles:{" "}
+                  {approval.authority.project_roles.join(", ") || "none"} (excluding owner).
                 </p>
-                <p>Owner landing profile (configured): {profile(kind.land?.owner)}</p>
-                <p>Non-owner landing profile (configured): {profile(kind.land?.non_owner)}</p>
               </div>
-            ))
-          )}
-        </Section>
+            ))}
+            {work.requirements?.map((row) => (
+              <p key={row.id}>
+                {row.approval_id}: kinds {row.when.kinds.join(", ") || "any"}; risk {row.when.risk};
+                requester {row.when.requesters.join(", ") || "any"}.
+              </p>
+            ))}
+            <p>
+              The ticket approval view shows applicable requirements, trusted giver and revision,
+              and reasons an action is unavailable.
+            </p>
+          </Section>
+        ) : (
+          <>
+            <p className="text-muted-foreground">
+              Effective sign-off policy: Not available yet. The configured requirements below do not
+              resolve the policy for an individual ticket.
+            </p>
+            <dl className="grid gap-4 @min-[36rem]/rules:grid-cols-2">
+              {workRuleSignOffs.map(({ name: title, label }) => (
+                <div
+                  key={label}
+                  className="space-y-4 rounded-2xl border border-border/60 bg-background p-4 shadow-sm"
+                >
+                  <dt className="flex items-center gap-3 font-medium">
+                    <BadgeCheckIcon aria-hidden className="size-5 text-brand-accent" />
+                    {title}
+                  </dt>
+                  <dd className="rounded-lg bg-muted/40 p-3">
+                    Ticket label: <code>{label}</code>
+                  </dd>
+                  <dd className="text-muted-foreground">
+                    See the configured landing requirements for when this sign-off is needed.
+                  </dd>
+                </div>
+              ))}
+            </dl>
+            <details className="rounded-2xl border border-border/60 p-4 shadow-sm">
+              <summary className="cursor-pointer text-muted-foreground">Ticket labels</summary>
+              <p className="mt-2">Each sign-off is recorded as a label on its ticket.</p>
+            </details>
+            <Section title="Product approvers">
+              <p>Product-approver configuration is not available yet in these settings.</p>
+            </Section>
+            <Section title="Ticket kinds and configured work rules">
+              <p className="text-muted-foreground">
+                Configured values only. This view does not calculate filing permissions, landing
+                decisions or the effective sign-off policy for a ticket.
+              </p>
+              {owner && work && !settings.work_rules_error && (
+                <FactoryWorkRulesEditor
+                  key={projectId}
+                  projectId={projectId}
+                  rules={work}
+                  active={active && selected === "approvals"}
+                />
+              )}
+              {!work ? (
+                <p>
+                  {settings.work_rules_error
+                    ? owner
+                      ? settings.work_rules_error
+                      : "Stored work rules are invalid. Ask the project owner to repair them."
+                    : "Work rules are not available on this server."}
+                </p>
+              ) : (
+                work.kinds.map((kind) => (
+                  <div key={kind.id} className="space-y-1 border-t pt-3">
+                    <h4 className="font-medium">
+                      {kind.name}{" "}
+                      <span className="font-normal text-muted-foreground">({kind.id})</span>
+                    </h4>
+                    <p>
+                      Filing:{" "}
+                      {kind.file_by === "owner"
+                        ? "Owner"
+                        : kind.file_by === "existing_editors"
+                          ? "Existing Editors"
+                          : "Not available yet"}
+                    </p>
+                    <p className="whitespace-pre-wrap">
+                      {kind.start?.instructions === undefined
+                        ? "Start guidance: Not available yet"
+                        : kind.start.instructions || "No start guidance configured."}
+                    </p>
+                    <p>Owner landing profile (configured): {profile(kind.land?.owner)}</p>
+                    <p>Non-owner landing profile (configured): {profile(kind.land?.non_owner)}</p>
+                  </div>
+                ))
+              )}
+            </Section>
+          </>
+        )}
         <Section
           title="Reviewers, roles and routing"
           edit={manage ? { label: "Edit team and routing", open: onTeam } : undefined}

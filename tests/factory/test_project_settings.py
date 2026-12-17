@@ -69,7 +69,7 @@ def projects(db_uri: str) -> SqlAlchemyProjectStore:
 
 @pytest.fixture
 def settings(db_uri: str) -> SqlAlchemyFactorySettingsStore:
-    return SqlAlchemyFactorySettingsStore(db_uri)
+    return SqlAlchemyFactorySettingsStore(db_uri, approval_policies_enabled=lambda: True)
 
 
 @pytest.fixture
@@ -1459,7 +1459,15 @@ def test_approval_epoch_encoding_failure_keeps_the_locked_config_unchanged(monke
     from omnigent.factory.project_settings import advance_approval_authority_generation
 
     document = work_rules.default_work_rules().document()
-    document.update(format=2, approvals=[], requirements=[], authority_generation=9)
+    document.update(
+        format=2,
+        approvals=[],
+        requirements=[],
+        authority_generation=9,
+        save_revision=1,
+        semantic_revision=1,
+        policy_lineage="a" * 32,
+    )
     for kind in document["kinds"]:
         for profile in kind["land"].values():
             if profile is not None:

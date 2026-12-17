@@ -28,6 +28,7 @@ from omnigent.factory.stages import Stage
 from omnigent.factory.ticket_kinds import DEFAULT_LANDING_KINDS, normalize_kind
 from omnigent.factory.work_rules import (
     WORK_RULES_SETTING,
+    ApprovalWorkRules,
     has_default_landing,
     landing_policy,
     project_work_rules,
@@ -72,6 +73,28 @@ def pending_sign_offs(
     """The sign-offs a ticket still owes, in :data:`GATE_LABELS` order."""
     values = label_values(labels)
     policy_settings = settings or {}
+    configured = project_work_rules(policy_settings)
+    if isinstance(configured, ApprovalWorkRules):
+        from omnigent.factory.approval_policy import (
+            SignerFacts,
+            TicketApprovalFacts,
+            evaluate_approvals,
+        )
+
+        evaluation = evaluate_approvals(
+            configured.approvals,
+            configured.requirements,
+            policy_revision=configured.semantic_revision,
+            policy_lineage=configured.policy_lineage,
+            configured_kinds=frozenset(kind.id for kind in configured.kinds),
+            authority_generation=configured.authority_generation,
+            ticket=TicketApprovalFacts(
+                owner, requested_by, values.get(KIND_LABEL), values.get(RISK_LABEL), 0, ""
+            ),
+            signers={},
+            caller=SignerFacts(None, False, None, False),
+        )
+        return list(dict.fromkeys(item["key"] for item in evaluation["requirements"]))
     # Unreadable policy cannot remove the human gates that predate work rules.
     if project_work_rules(policy_settings).error:
         policy_settings = {}
@@ -127,6 +150,10 @@ def given_sign_offs(
         raise _forbidden(
             f"Only the project owner, a Manager, the Lead or the reviewer can set {KIND_LABEL}"
         )
+    from omnigent.factory.project_settings import factory_settings
+
+    if isinstance(project_work_rules(factory_settings(caller.project.config)), ApprovalWorkRules):
+        return []
     for key in given:
         if key in MANAGER_SIGN_OFFS:
             if not person:
@@ -167,6 +194,23 @@ def land_gate(
     The labels are trusted as written, since each write checks who gives a sign-off.
     """
     values = label_values(labels)
+    configured = project_work_rules(settings or {})
+    if isinstance(configured, ApprovalWorkRules):
+        reasons = []
+        if stage is None or stage.is_complete:
+            reasons.append("The ticket stage does not allow landing")
+        if NEEDS_HUMAN_LABEL in values:
+            reasons.append("The ticket is waiting on a person")
+        try:
+            kind = configured.kind(values.get(KIND_LABEL, ""))
+            profile = kind.land.owner if requested_by == owner else kind.land.non_owner
+            if profile is None or not profile.allowed:
+                reasons.append("Work rules block landing for this kind and requester")
+        except OmnigentError:
+            reasons.append("Choose a configured ticket kind")
+        if pending_sign_offs(labels, requested_by=requested_by, owner=owner, settings=settings):
+            reasons.append("Required approvals need the trusted ticket approval evaluation")
+        return LandDecision(not reasons, tuple(reasons))
     approved = values.get(APPROVED_LABEL)
     commit = sha or approved
     reasons: list[str] = []

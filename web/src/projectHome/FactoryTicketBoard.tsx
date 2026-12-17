@@ -8,6 +8,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type ComponentProps,
   type ReactNode,
 } from "react";
 import {
@@ -37,6 +38,7 @@ import {
   ScrollTextIcon,
 } from "lucide-react";
 import { toast } from "sonner";
+import { ExplicitApprovalLabelContext } from "./FactoryTicketLabelControls";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { tabsListVariants, tabsTriggerClassName } from "@/components/ui/tabs";
@@ -190,6 +192,17 @@ function FactoryBoardPlaceholder({
   );
 }
 /** The ticket board for a Factory project; any other project keeps its sessions board. */
+function ApprovalAwareToolsRail({
+  explicitApprovals,
+  ...props
+}: ComponentProps<typeof FactoryProjectToolsRail> & { explicitApprovals: boolean }) {
+  return (
+    <ExplicitApprovalLabelContext.Provider value={explicitApprovals}>
+      <FactoryProjectToolsRail {...props} />
+    </ExplicitApprovalLabelContext.Provider>
+  );
+}
+
 export function FactoryProjectGate({
   projectName,
   searchQuery,
@@ -750,7 +763,11 @@ function FactoryProjectHome({
   const level = settings.data.permission_level;
   const reviewWorkflow = hasReviewWorkflow(settings.data.review_stage);
   return (
-    <FactoryProjectToolsRail
+    <ApprovalAwareToolsRail
+      explicitApprovals={
+        settings.data.work_rules?.format === 2 ||
+        ["invalid", "unsupported"].includes(settings.data.work_rules_state ?? "")
+      }
       boardAndTicketRef={boardAndTicketRef}
       innerRef={splitRef}
       tabsRef={toolTabs}
@@ -839,7 +856,12 @@ function FactoryProjectHome({
               // With the Lead's chat open, the prompt moves into it, so one shows at a time.
               setupPrompt={
                 setupVisible && !sessionPanelIdentity?.is_lead ? (
-                  <FactorySetupProject projectId={projectId} placement="board" />
+                  <FactorySetupProject
+                    projectId={projectId}
+                    placement="board"
+                    owner={owner}
+                    approvalPolicyAvailable={settings.data.approval_policy_available === true}
+                  />
                 ) : null
               }
               viewerId={viewerId}
@@ -972,7 +994,12 @@ function FactoryProjectHome({
             panelTitle={sessionPanelIdentity.name}
             notice={
               setupVisible && sessionPanelIdentity.is_lead && leadTranscriptEmpty ? (
-                <FactorySetupProject projectId={projectId} placement="chat" />
+                <FactorySetupProject
+                  projectId={projectId}
+                  placement="chat"
+                  owner={owner}
+                  approvalPolicyAvailable={settings.data.approval_policy_available === true}
+                />
               ) : undefined
             }
             onClose={closeSessionPanel}
@@ -1112,7 +1139,7 @@ function FactoryProjectHome({
           }}
         />
       )}
-    </FactoryProjectToolsRail>
+    </ApprovalAwareToolsRail>
   );
 }
 

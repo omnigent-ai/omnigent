@@ -376,3 +376,25 @@ def test_the_router_gets_no_home_space_guidance() -> None:
     router = SimpleNamespace(id="router-id", is_lead=False)
     text = for_session(router, router_id="router-id", spaces_on=True, project_shared=False)
     assert HOME_SPACE_HEADING not in text
+
+
+def test_explicit_approval_guidance_has_no_historic_name_or_commit_requirements() -> None:
+    from omnigent.factory.work_rules import default_work_rules, prepare_approval_work_rules
+
+    document = default_work_rules().document()
+    document.update(format=2, approvals=[], requirements=[])
+    for kind in document["kinds"]:
+        for profile in kind["land"].values():
+            if profile is not None:
+                profile.pop("requires")
+    document = prepare_approval_work_rules({}, document).document()
+    worker = SimpleNamespace(id="worker", is_lead=False)
+    router = SimpleNamespace(id="router", is_lead=False)
+    for identity in (None, LEAD, worker, router):
+        text = for_session(identity, router_id="router", settings={"work_rules": document})
+        assert "explicitly selected no approval requirements" in text
+        assert "Agents never add `product-ok`" not in text
+        assert "Risk always adds risk-ok" not in text
+        assert "project's Reviewer sets `approved`" not in text
+        assert "naming the exact commit reviewed" not in text
+        assert "ordinary labels" in text

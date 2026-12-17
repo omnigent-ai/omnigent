@@ -89,6 +89,7 @@ export interface FactoryLandingProfile {
 
 /** `GET /v1/projects/{id}/factory`: the settings, as the caller's level sees them. */
 export interface FactorySettings {
+  approval_policy_available?: boolean;
   /** Completion identity from the same normalized stage settings as the final-result read. */
   stage_settings_fingerprint?: string;
   enabled: boolean;
@@ -1355,6 +1356,8 @@ export interface TicketApprovalRequirement {
 }
 
 export interface TicketSignOffs {
+  satisfied?: boolean;
+  invalid_references?: string[];
   policy_state?: "explicit_empty" | "configured";
   can_withdraw_grants?: boolean;
   can_register_target?: boolean;

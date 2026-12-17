@@ -95,6 +95,7 @@ class Feature(StrEnum):
     FACTORY_FORWARDED_TURN_CAPS = "factory_forwarded_turn_caps"
     FACTORY_OWNER_HANDOFFS = "factory_owner_handoffs"
     FACTORY_HOME_IDEAS = "factory_home_ideas"
+    FACTORY_CONFIGURABLE_APPROVALS = "factory_configurable_approvals"
     TERMINAL_THEME_COLORS = "terminal_theme_colors"
     TERMINAL_FILE_UPLOAD = "terminal_file_upload"
     WORKING_COPY_SNAPSHOT = "working_copy_snapshot"
@@ -663,6 +664,16 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
     FeatureDefinition(
         feature=Feature.FACTORY_OUTBOX_ELECTION,
         description="Elect a timed notification scanner where replicas can save remote turns",
+        owner="server",
+        review_by_release="0.30.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.FACTORY_CONFIGURABLE_APPROVALS,
+        description=(
+            "Allow explicit approval conversion only after all ticket and sharing writers "
+            "preserve approval generations; retain that compatible writer floor on rollback"
+        ),
         owner="server",
         review_by_release="0.30.0",
         frontend_visible=False,

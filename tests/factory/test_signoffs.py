@@ -28,6 +28,7 @@ def board(db_uri: str) -> Iterator[tuple[FactoryRuntime, str]]:
     factory = FactoryRuntime(
         db_uri,
         enabled_for=lambda _owner: True,
+        approval_policies_enabled=lambda: True,
         access_provider=SqlProjectShareProvider(db_uri),
         project_store=SqlAlchemyProjectStore(db_uri),
         conversation_store=SqlAlchemyConversationStore(db_uri),
@@ -803,3 +804,49 @@ def test_configured_kind_policy_grid(board: tuple[FactoryRuntime, str]) -> None:
                 settings={"work_rules": strict},
             )
             assert not decision.may_land
+
+
+def test_explicit_approval_gate_pauses_actions_without_state_reads_or_resurrection(
+    board: tuple[FactoryRuntime, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.factory.approval_actions import ticket_approval_action
+
+    _explicit_approval_policy(board)
+    factory, _project = board
+    owner, editor = _caller(board, OWNER), _caller(board, EDITOR)
+    ticket = tickets.create_ticket(factory, owner, title="Approval availability")["id"]
+    view = sign_off_actions.get_sign_offs(factory, editor, ticket)
+    granted = sign_off_actions.approve_sign_off(
+        factory, editor, ticket, key="legal-review", snapshot=view["snapshot"]
+    )
+    assert granted["satisfied"]
+    live = {"enabled": True}
+    monkeypatch.setattr(factory, "_approval_policies_enabled", lambda: live["enabled"])
+    live["enabled"] = False
+    with monkeypatch.context() as blocked:
+
+        def unexpected_read(*args, **kwargs):
+            pytest.fail("Paused approval dispatch must not access approval state")
+
+        blocked.setattr(factory.tickets, "read_approval_context", unexpected_read)
+        blocked.setattr(factory.tickets, "list_events_of_kind", unexpected_read)
+        blocked.setattr(factory.tickets, "edit_ticket", unexpected_read)
+        with pytest.raises(OmnigentError, match="unavailable"):
+            sign_off_actions.get_sign_offs(factory, editor, ticket)
+        for action in ("approve", "revoke", "register_target"):
+            with pytest.raises(OmnigentError, match="unavailable"):
+                sign_off_actions.approve_sign_off(
+                    factory,
+                    editor,
+                    ticket,
+                    key="legal-review",
+                    action=action,
+                    snapshot=granted["snapshot"],
+                )
+    with pytest.raises(OmnigentError, match="unavailable"):
+        tickets.update_ticket(factory, owner, ticket, title="Changed while paused")
+    live["enabled"] = True
+    resumed = ticket_approval_action(factory, editor, ticket)
+    assert resumed["satisfied"]
+    assert resumed["grants"] == granted["grants"]

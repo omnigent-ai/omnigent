@@ -33,6 +33,7 @@ from omnigent.factory.signoffs import (
     pending_sign_offs,
 )
 from omnigent.factory.ticket_store import TicketEvent
+from omnigent.factory.work_rules import ApprovalWorkRules, project_work_rules
 from omnigent.server.auth import LEVEL_MANAGE
 
 ASK_EVENT = "ask"
@@ -131,7 +132,11 @@ def route_ask(
     :param question: What it asks: the comment that raises it, else the label's value.
     :param roles: The project's role names, which an ``@`` mention of names a role.
     """
-    pending = pending_sign_offs(labels, requested_by=requested_by, owner=owner, settings=settings)
+    pending = (
+        []
+        if isinstance(project_work_rules(settings or {}), ApprovalWorkRules)
+        else pending_sign_offs(labels, requested_by=requested_by, owner=owner, settings=settings)
+    )
     text = normalize_question(question)
     # The owner is a member at MANAGE, so leads this list too.
     managers = [user for user, level in members.items() if level >= LEVEL_MANAGE]
@@ -190,7 +195,11 @@ def open_ask(
         return None
     if latest is not None:
         return Ask.from_event(latest)
-    pending = pending_sign_offs(labels, requested_by=requested_by, owner=owner, settings=settings)
+    pending = (
+        []
+        if isinstance(project_work_rules(settings or {}), ApprovalWorkRules)
+        else pending_sign_offs(labels, requested_by=requested_by, owner=owner, settings=settings)
+    )
     reason = next(
         (key for key in pending if key in (PRODUCT_OK_LABEL, RISK_OK_LABEL)),
         QUESTION,

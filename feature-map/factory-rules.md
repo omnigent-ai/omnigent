@@ -29,8 +29,10 @@ identity/share pages. Only project owners can edit work rules inline under
   levels, or every level when those aren't known. A saved value the lists lack
   still shows. With no model list available to the viewer, the model dropdown
   says so and offers only Agent default and the saved model.
-  Rules does not infer effective sign-off policy
-  or product approvers; unsupported fields are explicitly unavailable.
+  Rules shows the selected approval definitions, conditions, scopes and signers.
+  The ticket's formal approval view evaluates which requirements currently apply.
+  Missing policy, explicitly empty requirements, configured policy and invalid or
+  unsupported settings are shown separately.
   Invalid stored work rules are shown as needing owner repair, separately from an
   older server that does not return work rules.
 - `team`: Roles, router and ordered reviewers use identities pages of at most 100,
@@ -63,8 +65,29 @@ identity/share pages. Only project owners can edit work rules inline under
   (`rulesDialog` and `teamDialogMember`), and the header’s ⋯ menu also opens Share.
   Rules hosts the existing Stages, project settings and dedicated Mandate
   dialogs. The header also opens the Mandate dialog.
-- Only owners can use **Rules → Who approves what → Edit work rules**.
-  Once saved, tighter filing, landing and sign-off requirements cannot be undone.
+- `legacy-rules`: Only owners can use **Rules → Who approves what → Edit work rules**
+  on a legacy policy. Its existing monotonic restrictions remain until deliberate conversion.
+- `approval-policy`: Explicit policy editing requires the server deployment gate
+  `factory_configurable_approvals` (default off); existing legacy editing remains available.
+  The owner opens **Configure approval policy**, which reads fresh settings.
+  Choose custom approvals, explicitly no requirements, or preview the optional development
+  preset. Nothing is saved by opening, choosing a preview or cancelling. Review the legacy
+  protections and confirm the requirements/signers/scopes before saving a conversion.
+  Stable approval IDs survive name changes. Conditions combine kind, risk-label presence
+  and requester class; requester and ticket owner are distinct from project owner.
+  Ticket-wide approvals need no Git commit. Deliverable approvals bind one registered
+  revision; registration does not fetch a URL or verify a repository head.
+- `approval-authority`: Initial signatures come only from people with current Edit access
+  or higher who match the owner's explicit selection. Owner inclusion is a checkbox;
+  named members and exact Editor/Manager role choices do not include the owner implicitly.
+  Signing grants no policy-edit access. Member choices load in explicit bounded pages.
+  Unsupported identity-lifecycle evidence leaves actions unavailable; labels cannot substitute.
+- `approval-history`: Policy and effective membership changes invalidate old grants;
+  renames and no-op share saves preserve them. Availability pauses can resume otherwise
+  current grants. Material ticket edits or revision changes invalidate relevant acceptance,
+  including changing content back. The ticket view shows giver, revision and the reason
+  an action is unavailable. Ordinary matching labels remain metadata. Concurrent policy
+  saves fail with a retained draft and a reload/review instruction; they are not replayed.
 - `refusals`: An identities 401/403/404 hides cached Rules values and latches an unavailable
   state until reload. Sharing refusals hide only cached shared access and refresh
   the caller's access; an unsupported sharing route also hides only shared access. Other
@@ -79,7 +102,8 @@ identity/share pages. Only project owners can edit work rules inline under
 Open an enabled Factory project and select Rules. Choose a section in Rules'
 navigation, or use Copy URL in Ownership & access to share that section. A role's
 **Edit** on the Lead's team card in chat opens that role in Agent teams.
-Under **Who approves what**, owners can choose **Edit work rules**. Switch views with an
+Under **Who approves what**, owners can choose **Edit work rules** for the current legacy
+model, or **Configure approval policy** to review an explicit replacement. Switch views with an
 unsent ticket comment or chat message, then return: the open panel and draft remain.
 Use ticket search in the board controls row to return to matching tickets on Board.
 
@@ -123,8 +147,9 @@ URL feedback; `shareLink.test.ts` covers deployment and embedded routing.
 
 ## Gotchas
 
-Configured landing profiles do not resolve a particular ticket's current sign-off
-policy. Missing fields are not empty policy. Board readers are owner-only and
+Legacy landing profiles alone do not resolve a particular ticket's approval state.
+Use the ticket formal approval view for trusted requirements and grant evidence.
+Missing fields are not empty policy. Board readers are owner-only and
 shares exclude the owner. The optional owner-only Home Space tab (`?tab=home`,
 configured from the owner's ⋯ menu **Home space** dialog when both `factory` and
 `spaces` are enabled) sits beside Board, Summary and Rules and clears `tab=home`

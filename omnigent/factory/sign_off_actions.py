@@ -94,6 +94,11 @@ def get_sign_offs(
     """Report requirements and caller eligibility, independently of an open question."""
     tickets.require_level(caller, LEVEL_READ)
     if _uses_approval_policy(caller):
+        if not factory.approval_policies_enabled():
+            raise OmnigentError(
+                "Explicit approval policies are unavailable on this deployment",
+                code=ErrorCode.CONFLICT,
+            )
         from omnigent.factory.approval_actions import ticket_approval_action
 
         return ticket_approval_action(factory, caller, ticket_id)
@@ -121,6 +126,11 @@ def approve_sign_off(
     """Give one still-pending ticket-wide sign-off, or refuse a changed view atomically."""
     tickets.require_level(caller, LEVEL_READ if action == "revoke" else LEVEL_EDIT)
     if _uses_approval_policy(caller):
+        if not factory.approval_policies_enabled():
+            raise OmnigentError(
+                "Explicit approval policies are unavailable on this deployment",
+                code=ErrorCode.CONFLICT,
+            )
         from omnigent.factory.approval_actions import ticket_approval_action
 
         return ticket_approval_action(

@@ -40,7 +40,8 @@ def _policy() -> dict:
 
 def test_explicit_empty_is_valid_without_relaxing_legacy_or_inventing_requirements():
     document = _policy()
-    state = inspect_work_rules({"work_rules": document})
+    saved = prepare_approval_work_rules({}, document).document()
+    state = inspect_work_rules({"work_rules": saved})
     assert state.status == "explicit_empty"
     assert state.rules.requirements == []
     assert default_work_rules().kind("feature").land.owner.requires == ["approved"]
@@ -223,8 +224,7 @@ def test_unsupported_approval_history_cannot_reset_to_revision_one():
 
 @pytest.mark.parametrize("required", [True, False])
 def test_legacy_landing_reader_blocks_configured_approvals_without_trusted_grants(required):
-    from omnigent.factory.signoffs import land_gate
-    from omnigent.factory.stages import default_stages
+    from omnigent.factory.work_rules import landing_policy
 
     document = _policy()
     document["approvals"] = [
@@ -235,14 +235,33 @@ def test_legacy_landing_reader_blocks_configured_approvals_without_trusted_grant
             "authority": {"owner_included": True, "member_ids": [], "project_roles": []},
         }
     ]
-    document["requirements"] = [{"id": "all-work", "approval_id": "legal"}]
-    if not required:
-        document["requirements"] = []
-    decision = land_gate(
-        [{"key": "kind", "value": "feature"}, {"key": "approved", "value": "a" * 40}],
-        stage=default_stages().initial,
-        requested_by=OWNER,
-        owner=OWNER,
-        settings={"work_rules": document},
+    document["requirements"] = [{"id": "all-work", "approval_id": "legal"}] if required else []
+    saved = prepare_approval_work_rules({}, document).document()
+    profile, issue = landing_policy("feature", OWNER, OWNER, {"work_rules": saved})
+    assert not profile.allowed
+    assert "trusted ticket approval evaluation" in issue
+
+
+def test_draft_or_damaged_history_never_reports_a_saved_empty_policy():
+    document = _policy()
+    assert inspect_work_rules({"work_rules": document}).status == "invalid"
+    saved = prepare_approval_work_rules({}, document).document()
+    saved["policy_lineage"] = "wrong"
+    assert inspect_work_rules({"work_rules": saved}).status == "invalid"
+
+
+def test_unknown_required_approval_is_named_and_never_satisfied():
+    result = evaluate_approvals(
+        [],
+        [ApprovalRequirement(id="legal-row", approval_id="missing-legal")],
+        policy_revision=1,
+        policy_lineage="policy",
+        authority_generation=1,
+        ticket=TicketApprovalFacts(OWNER, EDITOR, "docs", None, 1, "lineage"),
+        signers={},
+        caller=SignerFacts(EDITOR, True, LEVEL_EDIT, True, "registration"),
+        configured_kinds=frozenset({"docs"}),
     )
-    assert not decision.may_land
+    assert not result["satisfied"]
+    assert result["requirements"] == []
+    assert result["invalid_references"] == ["missing-legal"]

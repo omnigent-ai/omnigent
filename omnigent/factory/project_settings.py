@@ -509,9 +509,14 @@ class SqlAlchemyFactorySettingsStore:
     """
 
     def __init__(
-        self, storage_location: str, *, session_ids: SessionIdCodec = UUID_SESSION_IDS
+        self,
+        storage_location: str,
+        *,
+        session_ids: SessionIdCodec = UUID_SESSION_IDS,
+        approval_policies_enabled: Callable[[], bool] | None = None,
     ) -> None:
         self._session_ids = session_ids
+        self._approval_policies_enabled = approval_policies_enabled or (lambda: False)
         self._identities = SqlAlchemyProjectIdentityStore(
             storage_location, session_ids=session_ids
         )
@@ -723,6 +728,11 @@ class SqlAlchemyFactorySettingsStore:
                         code=ErrorCode.CONFLICT,
                     )
                 if replacement:
+                    if not self._approval_policies_enabled():
+                        raise OmnigentError(
+                            "Explicit approval policies are unavailable on this deployment",
+                            code=ErrorCode.CONFLICT,
+                        )
                     if expected_work_rules is None:
                         raise OmnigentError(
                             "Reload the policy before saving; its revision is required",

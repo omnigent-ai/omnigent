@@ -56,6 +56,18 @@ the owner can reply "looks good" or change only one answer:
 Ask anything else only if the mandate can't be written without it. If the
 owner says "looks good", use your defaults. Don't ask the same question twice.
 
+## Approval policy
+
+If Factory settings reports `approval_policy_available=true`, explain that the
+project owner configures approval requirements and signers in
+Rules → Who approves what. Offer explicit choices: no approval requirements,
+custom ticket-wide or deliverable-revision approvals, or an optional development
+preset. A non-development project does not need a Git commit. Definitions, simple
+risk/kind/requester conditions, scope and who may approve are all owner-visible.
+Do not save a preset or edit approval settings for the owner. Existing projects
+keep their current protections until the owner deliberately reviews and saves a
+conversion. A missing or unreadable policy is not an empty policy.
+
 ## 3. Propose the mandate
 
 Write the whole mandate. A proposal replaces the current mandate entirely, so

@@ -2,7 +2,7 @@
 // for Editors a label editor and an assignee picker. Every change is an ordinary
 // ticket edit, so the server keeps deciding who may add a sign-off, `kind` or `risk`.
 
-import { useRef, useState, type ReactNode } from "react";
+import { createContext, useContext, useRef, useState, type ReactNode } from "react";
 import type { UseMutationResult } from "@tanstack/react-query";
 import { CircleCheckIcon, HandIcon, PlusIcon, TagIcon, UserRoundIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -49,6 +49,9 @@ import {
   ticketAssignee,
 } from "./factoryTicketLabels";
 
+/** Explicit-policy labels are metadata; only the formal grant view shows acceptance. */
+export const ExplicitApprovalLabelContext = createContext(false);
+
 const LABEL_KEY_MAX_CHARS = 64;
 const LABEL_VALUE_MAX_CHARS = 256;
 /** The picker's value for a ticket with no assignee, which the default role takes. */
@@ -86,6 +89,7 @@ function LabelChip({
   ask: TicketAsk | null | undefined;
   viewerId: string | null;
 }) {
+  const explicit = useContext(ExplicitApprovalLabelContext);
   if (label.key === NEEDS_HUMAN_LABEL) {
     const { text, mine } = needsChip(ask, viewerId);
     return (
@@ -122,7 +126,7 @@ function LabelChip({
       </Badge>
     );
   }
-  if (label.key === APPROVED_LABEL) {
+  if (label.key === APPROVED_LABEL && !explicit) {
     return (
       <Badge
         variant="secondary"
@@ -228,11 +232,13 @@ function CompactLabel({
   ask: TicketAsk | null | undefined;
   viewerId: string | null;
 }) {
+  const explicit = useContext(ExplicitApprovalLabelContext);
   let text = `${label.key}${label.value ? `: ${label.value}` : ""}${label.retired ? " (retired)" : ""}`;
   if (label.key === NEEDS_HUMAN_LABEL)
     text = `${needsChip(ask, viewerId).text}${label.value ? `: ${label.value}` : ""}`;
-  else if (label.key === APPROVED_LABEL) text = approvedText(label);
-  const Icon = LABEL_ICONS.get(label.key) ?? TagIcon;
+  else if (label.key === APPROVED_LABEL && !explicit) text = approvedText(label);
+  const Icon =
+    explicit && label.key === APPROVED_LABEL ? TagIcon : (LABEL_ICONS.get(label.key) ?? TagIcon);
   return (
     <TooltipProvider delayDuration={0}>
       <Tooltip>
@@ -242,7 +248,9 @@ function CompactLabel({
             aria-label={text}
             className={cn(
               "inline-flex size-6 shrink-0 items-center justify-center gap-1 rounded-md pointer-coarse:h-auto pointer-coarse:w-auto pointer-coarse:max-w-full pointer-coarse:px-1.5 pointer-coarse:py-1",
-              label.key === APPROVED_LABEL ? APPROVED_TINT : "bg-muted/60 text-muted-foreground",
+              label.key === APPROVED_LABEL && !explicit
+                ? APPROVED_TINT
+                : "bg-muted/60 text-muted-foreground",
             )}
           >
             <Icon aria-hidden className="size-3.5 shrink-0" />

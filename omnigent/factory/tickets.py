@@ -34,6 +34,7 @@ from urllib.parse import unquote
 
 from sqlalchemy.orm import Session
 
+from omnigent.db.account_authority import require_active_account
 from omnigent.db.db_models import SqlProjectIdentity, current_workspace_id
 from omnigent.db.envelope import (
     FACTORY_ENVELOPE_DOMAIN,
@@ -127,7 +128,7 @@ from omnigent.factory.ticket_store import (
     ticket_cursor,
     ticket_filter,
 )
-from omnigent.factory.work_rules import project_work_rules
+from omnigent.factory.work_rules import ApprovalWorkRules, InvalidWorkRules, project_work_rules
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 
 logger = logging.getLogger(__name__)
@@ -975,6 +976,37 @@ def create_ticket(
     return _with_ask(factory, current, ticket)
 
 
+def _explicit_approval_context(project: Project) -> bool:
+    rules = project_work_rules(factory_settings(project.config))
+    stored = factory_settings(project.config).get("work_rules")
+    if (
+        isinstance(rules, InvalidWorkRules)
+        and isinstance(stored, Mapping)
+        and stored.get("format") != 1
+    ):
+        raise OmnigentError(
+            "Approval policy is unreadable; owner repair is required", code=ErrorCode.CONFLICT
+        )
+    return isinstance(rules, ApprovalWorkRules)
+
+
+def _approval_write_context(
+    factory: FactoryRuntime, project: Project, *, account_locked: bool
+) -> bool:
+    explicit = _explicit_approval_context(project)
+    if explicit and not factory.approval_policies_enabled():
+        raise OmnigentError(
+            "Explicit approval policies are unavailable; retry after availability is restored",
+            code=ErrorCode.CONFLICT,
+        )
+    if explicit and not account_locked:
+        raise OmnigentError(
+            "Approval policy changed; reload before editing the ticket",
+            code=ErrorCode.CONFLICT,
+        )
+    return explicit
+
+
 def update_ticket(
     factory: FactoryRuntime,
     caller: FactoryCaller,
@@ -1119,15 +1151,50 @@ def update_ticket(
             events=(*_ask_events(settled, redacted=ask_redacted), *linked),
         )
 
+    def edit_with_approvals(
+        _session: Session,
+        project: Project,
+        ticket: Ticket,
+        latest_state: TicketEvent | None,
+        latest_ask: TicketEvent | None,
+    ) -> TicketChange:
+        nonlocal current, current_reads
+        explicit_policy = _explicit_approval_context(project)
+        if explicit_policy:
+            current, current_reads = _approval_context(
+                factory, caller, project, _session, added, removed
+            )
+        else:
+            current = replace(current, project=project)
+        change = edit(project, ticket, latest_ask)
+        if explicit_policy:
+            from omnigent.factory.approval_actions import material_approval_change
+
+            return material_approval_change(ticket, change, latest_state)
+        return change
+
+    account_locked = False
+
+    def before_lock(session: Session) -> None:
+        nonlocal account_locked
+        account_locked = False
+        if factory.approval_policies_enabled() and _explicit_approval_context(caller.project):
+            require_active_account(session, caller.principal_id)
+            account_locked = True
+
     with _store_errors():
         written = factory.tickets.edit_ticket(
             caller.project.id,
             ticket_key,
             actor=caller.actor,
-            edit=edit,
-            lock_project=stage_id is not None or final or approving,
+            edit_approval=edit_with_approvals,
+            read_ask=explicit or _answerable(caller, posted, audience) is not None,
+            before_lock=before_lock,
+            approval_enabled=lambda project: _approval_write_context(
+                factory, project, account_locked=account_locked
+            ),
+            lock_project=True,
             check_project=check_project if approving else None,
-            latest_kind=ASK_EVENT if explicit else _answerable(caller, posted, audience),
         )
     if written is None:
         raise _ticket_not_found()
@@ -1310,12 +1377,40 @@ def reassign_owner(
             },
         )
 
+    def edit_with_approvals(
+        _session: Session,
+        project: Project,
+        ticket: Ticket,
+        latest_state: TicketEvent | None,
+        latest_ask: TicketEvent | None,
+    ) -> TicketChange:
+        change = edit(project, ticket, latest_ask)
+        if _explicit_approval_context(project):
+            from omnigent.factory.approval_actions import material_approval_change
+
+            return material_approval_change(ticket, change, latest_state)
+        return change
+
+    account_locked = False
+
+    def before_lock(session: Session) -> None:
+        nonlocal account_locked
+        account_locked = False
+        if factory.approval_policies_enabled() and _explicit_approval_context(caller.project):
+            require_active_account(session, caller.principal_id)
+            account_locked = True
+
     with _store_errors():
         result = factory.tickets.edit_ticket(
             caller.project.id,
             ticket_id,
             actor=caller.actor,
-            edit=edit,
+            edit_approval=edit_with_approvals,
+            read_ask=False,
+            before_lock=before_lock,
+            approval_enabled=lambda project: _approval_write_context(
+                factory, project, account_locked=account_locked
+            ),
             lock_project=True,
             check_project=check_project,
         )
