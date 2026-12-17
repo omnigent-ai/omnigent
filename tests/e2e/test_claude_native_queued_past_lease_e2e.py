@@ -145,7 +145,11 @@ def test_message_queued_past_its_lease_settles_without_a_lost_neighbour(
         "TERM": "xterm-256color",
         "PYTHONPATH": str(_REPO),
     }
-    base_env = {key: value for key, value in os.environ.items() if key in {"PATH", "LANG"}}
+    base_env = {
+        key: value
+        for key, value in os.environ.items()
+        if key in {"PATH", "LANG", "OMNIGENT_HARNESS_TMP_PARENT"}
+    }
     with (
         ExitStack() as cleanup,
         server_runner(

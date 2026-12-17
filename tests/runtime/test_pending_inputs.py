@@ -686,15 +686,40 @@ def test_cap_drops_retained_correlation_first_without_counting_it(
 ) -> None:
     now = [1000.0]
     monkeypatch.setattr(pending_inputs, "_now", lambda: now[0])
+    # An older input whose lease the runner renewed stays ahead in insertion order.
+    renewed = pending_inputs.record("conv_a", [_text_block("renewed")], stable_id="a" * 32)
     retained = pending_inputs.record("conv_a", [_text_block("retained")])
     pending_inputs.mark_delivery_stage("conv_a", retained, "forward_accepted")
-    now[0] += pending_inputs._TTL_S + 1
+    now[0] += pending_inputs._TTL_S - 1
+    pending_inputs.mark_delivery_held("conv_a", "a" * 32)
+    now[0] += 2
     waiting = [
         pending_inputs.record("conv_a", [_text_block(f"m{index}")])
-        for index in range(pending_inputs._MAX_ENTRIES_PER_CONVERSATION)
+        for index in range(pending_inputs._MAX_ENTRIES_PER_CONVERSATION - 1)
     ]
     assert pending_inputs.dropped_count("conv_a") == 0
-    assert [e["pending_id"] for e in pending_inputs.snapshot_for("conv_a")] == waiting
+    assert [e["pending_id"] for e in pending_inputs.snapshot_for("conv_a")] == [renewed, *waiting]
+    assert pending_inputs.resolve_matching_text("conv_a", "retained").matched is None
+
+
+@pytest.mark.parametrize("hold", [False, True])
+def test_rollback_of_a_retained_message_does_not_reactivate_it(
+    monkeypatch: pytest.MonkeyPatch, hold: bool
+) -> None:
+    now = [1000.0]
+    monkeypatch.setattr(pending_inputs, "_now", lambda: now[0])
+    retained = pending_inputs.record("conv_a", [_text_block("retained")])
+    pending_inputs.mark_delivery_stage("conv_a", retained, "forward_accepted")
+    now[0] += pending_inputs._NATIVE_MIRROR_RETENTION_S - 1
+    drained = pending_inputs.resolve_matching_text("conv_a", "retained", hold=hold).matched
+    assert drained is not None and drained.pending_id == retained
+    # The retention window ends while the persist is in flight, then the persist fails.
+    now[0] += 2
+    pending_inputs.snapshot_for("conv_a")
+    pending_inputs.restore("conv_a", drained)
+    assert not pending_inputs.has_pending("conv_a")
+    assert pending_inputs.snapshot_for("conv_a") == []
+    assert pending_inputs.resolve_oldest("conv_a") is None
     assert pending_inputs.resolve_matching_text("conv_a", "retained").matched is None
 
 

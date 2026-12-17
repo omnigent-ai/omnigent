@@ -206,6 +206,8 @@ _DELIVERY_STAGES = frozenset(
 _HANDED_OFF_STAGES = frozenset(
     {"native_turn_started", "native_turn_accepted", "native_turn_completed"}
 )
+# Stages at which the runner has accepted an input, so the agent may still record it.
+_ACCEPTED_STAGES = frozenset({"forward_accepted", *_HANDED_OFF_STAGES})
 _DISPOSITION_CODE_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 _DISPOSITION_ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,256}")
 
@@ -399,7 +401,7 @@ def _awaits_native_mirror(entry: _Entry, now: float) -> bool:
         not entry.interrupted
         and not entry.retired
         and not _shell_command_text(entry.content)
-        and entry.last_delivery_stage in {"forward_accepted", *_HANDED_OFF_STAGES}
+        and entry.last_delivery_stage in _ACCEPTED_STAGES
         and now - entry.created_at <= _NATIVE_MIRROR_RETENTION_S
     )
 
@@ -1020,9 +1022,18 @@ def restore(conversation_id: str, drained: DrainedInput) -> None:
         reason_code=drained.reason_code,
         native_turn_id=drained.native_turn_id,
         lifecycle_response_id=drained.lifecycle_response_id,
+        # Retained correlation keeps its clock: a rollback must not reactivate it.
         created_at=(
             drained.created_at
-            if _shell_command_text(drained.content) and drained.created_at is not None
+            if drained.created_at is not None
+            and (
+                _shell_command_text(drained.content)
+                or (
+                    drained.last_delivery_stage in _ACCEPTED_STAGES
+                    and not drained.interrupted
+                    and _now() - drained.created_at > _TTL_S
+                )
+            )
             else _now()
         ),
         recorded_at=drained.recorded_at if drained.recorded_at is not None else _now(),
