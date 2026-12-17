@@ -202,12 +202,11 @@ _DELIVERY_STAGES = frozenset(
         "unknown",
     }
 )
-# Stages at which the native agent has accepted an input into a turn.
-_HANDED_OFF_STAGES = frozenset(
-    {"native_turn_started", "native_turn_accepted", "native_turn_completed"}
-)
+# Stages at which the native agent has accepted an input into a turn. A started
+# runner turn may still be waiting to deliver it (startup, a running shell command).
+_HANDED_OFF_STAGES = frozenset({"native_turn_accepted", "native_turn_completed"})
 # Stages at which the runner has accepted an input, so the agent may still record it.
-_ACCEPTED_STAGES = frozenset({"forward_accepted", *_HANDED_OFF_STAGES})
+_ACCEPTED_STAGES = frozenset({"forward_accepted", "native_turn_started", *_HANDED_OFF_STAGES})
 _DISPOSITION_CODE_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 _DISPOSITION_ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,256}")
 
