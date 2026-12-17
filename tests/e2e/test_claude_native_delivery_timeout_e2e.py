@@ -17,12 +17,16 @@ private socket advertised through the production ``write_tmux_target``, and a
 fake Claude TUI that renders the framed chat composer, visibly commits the
 pasted draft, then STALLS (stops reading stdin, queueing input in the pty)
 well past the legacy 10s give-up before recovering and processing the queued
-submit. Delivery must succeed:
+submit. A second case stalls past the whole submit window: Claude has not
+read the queued Enter yet, so the bridge keeps waiting instead of reporting
+the message undelivered moments before it runs. Delivery must succeed:
 
 - ``inject_user_message`` -- the public bridge delivery call -- returns
   instead of raising the delivery-timeout ``RuntimeError``.
 - ``ClaudeNativeExecutor.run_turn`` yields ``TurnComplete`` -- not the
   ``ExecutorError`` failed turn -- and never logs the delivery failure.
+- No extra Enter reaches the TUI after the submit: re-sent Enters that queued
+  behind the unread one would replay into the turn the message started.
 
 Runs with no LLM, no ``claude`` binary and no server -- only ``tmux``::
 
@@ -64,10 +68,19 @@ _MESSAGE = "deliver me despite a slow tui"
 # of the current submit ceiling so a healthy recovery lands inside it.
 _TUI_STALL_S = 13.0
 
+# A stall past the whole submit window, as Claude Code shows on a starved host.
+_LONG_TUI_STALL_S = _SUBMIT_VERIFY_TIMEOUT_S + 10.0
+
 # Upper bound on how long a single delivery may take: the submit ceiling plus
 # slack for tmux/readiness overhead and queued-input replay. Tied to the
 # ceiling constant so this bound tracks it if the window is later tuned.
 _DELIVERY_BOUND_S = _SUBMIT_VERIFY_TIMEOUT_S + 5.0
+
+
+def _delivery_bound_s(stall_s: float) -> float:
+    """Upper bound on one delivery into a TUI that stalls for *stall_s*."""
+    return max(_DELIVERY_BOUND_S, stall_s + 10.0)
+
 
 # The fake Claude TUI. It renders the framed composer Claude Code shows -- a
 # box rule, a prompt row, a closing rule -- so the bridge's readiness gate and
@@ -85,10 +98,11 @@ STALL_TRIGGER = sys.argv[1]
 STALL_S = float(sys.argv[2])
 
 
-def render(draft, transcript):
+def render(draft, transcript, empty_enters):
     sys.stdout.write("\\x1b[2J\\x1b[H")
     for line in transcript:
         sys.stdout.write(line + "\\r\\n")
+    sys.stdout.write("empty enters: " + str(empty_enters) + "\\r\\n")
     sys.stdout.write(RULE + "\\r\\n")
     sys.stdout.write(PROMPT_GLYPH + " " + draft + "\\r\\n")
     sys.stdout.write(RULE + "\\r\\n")
@@ -102,7 +116,8 @@ def main():
     chars = []
     transcript = []
     stalled = False
-    render("", transcript)
+    empty_enters = 0
+    render("", transcript, empty_enters)
     try:
         while True:
             data = os.read(fd, 1)
@@ -115,14 +130,16 @@ def main():
                 if chars:
                     transcript.append("sent: " + "".join(chars))
                     chars = []
-                    render("", transcript)
+                else:
+                    empty_enters += 1
+                render("", transcript, empty_enters)
                 continue
             if byte < 0x20:
                 # Other control bytes (Escape, Ctrl-A/Ctrl-K, the ESC of
                 # bracketed-paste markers) are swallowed.
                 continue
             chars.append(chr(byte))
-            render("".join(chars), transcript)
+            render("".join(chars), transcript, empty_enters)
             if not stalled and STALL_TRIGGER in "".join(chars):
                 # The draft has visibly committed; go unresponsive past the
                 # legacy fixed submit window while input queues in the pty.
@@ -137,14 +154,15 @@ main()
 
 
 @pytest.fixture
-def stalling_claude_pane() -> Iterator[tuple[Path, str]]:
+def stalling_claude_pane(request: pytest.FixtureRequest) -> Iterator[tuple[Path, str]]:
     """A claude-native bridge dir advertising a real tmux pane whose fake TUI
-    commits the pasted draft, stalls past the legacy submit window, then
-    accepts the queued submit.
+    commits the pasted draft, stalls (``request.param`` seconds, else
+    :data:`_TUI_STALL_S`), then accepts the queued submit.
 
     Yields the bridge dir and the tmux socket path. The tmux server is always
     killed on teardown, even when the test body raises.
     """
+    stall_s = getattr(request, "param", _TUI_STALL_S)
     work = Path(tempfile.mkdtemp(prefix="slowtui-"))
     # Keep the socket path short: a long path overflows the AF_UNIX limit.
     socket_path = work / "t.sock"
@@ -167,7 +185,7 @@ def stalling_claude_pane() -> Iterator[tuple[Path, str]]:
             sys.executable,
             str(tui_path),
             _MESSAGE,
-            str(_TUI_STALL_S),
+            str(stall_s),
         ],
         check=True,
         timeout=30.0,
@@ -199,12 +217,17 @@ def stalling_claude_pane() -> Iterator[tuple[Path, str]]:
             work.rmdir()
 
 
+@pytest.mark.parametrize(
+    "stalling_claude_pane", [_TUI_STALL_S, _LONG_TUI_STALL_S], indirect=True, ids=["short", "long"]
+)
 def test_inject_user_message_delivers_despite_stalled_submit(
     stalling_claude_pane: tuple[Path, str],
+    request: pytest.FixtureRequest,
 ) -> None:
     """The bridge delivery call out-waits a transiently unresponsive TUI and
-    the committed draft is submitted -- not abandoned as undelivered."""
+    the committed draft is submitted once -- not abandoned as undelivered."""
     bridge_dir, socket_path = stalling_claude_pane
+    stall_s = request.node.callspec.params["stalling_claude_pane"]
 
     start = time.monotonic()
     inject_user_message(bridge_dir, content=_MESSAGE)
@@ -212,26 +235,39 @@ def test_inject_user_message_delivers_despite_stalled_submit(
 
     # The delivery must actually have out-waited the stall (a fixture whose
     # TUI never stalled would trivially pass) and still land within the ceiling.
-    assert _TUI_STALL_S - 2.0 <= elapsed <= _DELIVERY_BOUND_S, elapsed
+    assert stall_s - 2.0 <= elapsed <= _delivery_bound_s(stall_s), elapsed
 
-    # The message left the input box and landed in the transcript.
+    # The message left the input box and landed in the transcript, and no
+    # re-sent Enter replayed after it once the TUI caught up.
+    _assert_submitted_once(socket_path)
+
+
+def _assert_submitted_once(socket_path: str) -> None:
+    """Assert the fake TUI shows the message sent and read no Enter after it."""
+    deadline = time.monotonic() + 3.0
     pane = _capture_pane(socket_path, "claude")
+    while time.monotonic() < deadline:
+        # Let any Enter still queued behind the submit reach the TUI.
+        time.sleep(0.5)
+        pane = _capture_pane(socket_path, "claude")
     assert "sent: " in pane and _MESSAGE[:20] in pane, pane
+    assert "empty enters: 0" in pane, pane
 
 
+@pytest.mark.parametrize("stalling_claude_pane", [_LONG_TUI_STALL_S], indirect=True)
 async def test_run_turn_completes_despite_stalled_submit(
     stalling_claude_pane: tuple[Path, str],
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """``ClaudeNativeExecutor.run_turn`` completes the turn once the stalled
-    TUI catches up -- it must not log ``failed to deliver message to harness``
-    or yield the ``ExecutorError`` the runner would surface to the web UI as a
-    failed turn."""
-    bridge_dir, _socket_path = stalling_claude_pane
+    """``ClaudeNativeExecutor.run_turn`` completes the turn once a TUI stalled
+    past the whole submit window catches up -- it must not report the message
+    undelivered or yield the ``ExecutorError`` the runner would surface to the
+    web UI as a failed turn."""
+    bridge_dir, socket_path = stalling_claude_pane
     executor = ClaudeNativeExecutor(bridge_dir=bridge_dir)
 
     events = []
-    with caplog.at_level("ERROR", logger="omnigent.inner.claude_native_executor"):
+    with caplog.at_level("WARNING", logger="omnigent.inner.claude_native_executor"):
         start = time.monotonic()
         async for event in executor.run_turn(
             messages=[{"role": "user", "content": _MESSAGE}],
@@ -245,8 +281,11 @@ async def test_run_turn_completes_despite_stalled_submit(
     assert len(events) == 1, events
     assert not isinstance(events[0], ExecutorError), events[0]
     assert isinstance(events[0], TurnComplete), events[0]
-    assert _TUI_STALL_S - 2.0 <= elapsed <= _DELIVERY_BOUND_S, elapsed
+    assert _LONG_TUI_STALL_S - 2.0 <= elapsed <= _delivery_bound_s(_LONG_TUI_STALL_S), elapsed
 
+    messages = [record.getMessage() for record in caplog.records]
     assert not any(
-        "failed to deliver message to harness" in record.getMessage() for record in caplog.records
-    ), [record.getMessage() for record in caplog.records]
+        "failed to deliver message to harness" in message or "not delivered" in message
+        for message in messages
+    ), messages
+    _assert_submitted_once(socket_path)

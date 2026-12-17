@@ -455,6 +455,10 @@ _PASTE_COMMIT_TIMEOUT_S = 5.0
 # at 20s was recorded as a 10s failure). The slow-accept log below now
 # records real recovery times, so tune this from that distribution.
 _SUBMIT_VERIFY_TIMEOUT_S = 20.0
+# Total ceiling on the submit wait while Claude Code has not read its terminal
+# input. A stalled TUI leaves the submit Enter queued in the pty and submits it
+# once it recovers, so that time does not count toward the window above.
+_SUBMIT_UNREAD_INPUT_TIMEOUT_S = 120.0
 # How long the draft may verifiably sit unaccepted before a warning is
 # logged that the TUI is slow (delivery keeps retrying). Also the point
 # past which a recovery is logged with its elapsed time — the signal
@@ -836,6 +840,10 @@ class ClaudeMessageNotAccepted(RuntimeError):
 
 class ClaudeComposerNotCleared(ClaudeMessageNotAccepted):
     """A draft left in Claude's input box could not be cleared, so nothing was sent."""
+
+
+class ClaudeInputUnread(RuntimeError):
+    """Claude Code had still not read the submit Enter, which may run when it recovers."""
 
 
 class ClaudeSubmitBlockedUnconfirmed(RuntimeError):
@@ -5877,6 +5885,9 @@ def _verify_submit_accepted(
     Enter retries back off exponentially (each retry into a stalled TUI
     queues in the pty and replays on recovery, so fewer is safer), and
     only after :data:`_SUBMIT_VERIFY_TIMEOUT_S` does the caller fail.
+    While the pane's pty still holds unread input, Claude has not read the
+    Enter yet: no Enter is re-sent and that time does not count toward the
+    window, up to :data:`_SUBMIT_UNREAD_INPUT_TIMEOUT_S` in total.
 
     :param socket_path: Absolute path to the tmux socket.
     :param tmux_target: tmux pane target string, e.g. ``"main"``.
@@ -5890,6 +5901,8 @@ def _verify_submit_accepted(
         ``False`` when it is still there after the full window.
     :raises ClaudeSubmitBlockedUnconfirmed: A fresh matching refusal appeared;
         ownership of the web input remains unconfirmed.
+    :raises ClaudeInputUnread: Claude still had not read the submit Enter
+        at the total ceiling; it may run the message when it recovers.
     :raises RuntimeError: Pane capture remains unavailable after submitting;
         delivery cannot be confirmed safely.
     """
@@ -5900,10 +5913,22 @@ def _verify_submit_accepted(
     retries = 0
     polls = 0
     pane = ""
-    while time.monotonic() - start < _SUBMIT_VERIFY_TIMEOUT_S:
+    pane_tty = _pane_tty(socket_path, tmux_target)
+    input_unread = False
+    unread_s = 0.0
+    last_poll = start
+    while (
+        time.monotonic() - start - unread_s < _SUBMIT_VERIFY_TIMEOUT_S
+        and time.monotonic() - start < _SUBMIT_UNREAD_INPUT_TIMEOUT_S
+    ):
         time.sleep(_CLAUDE_READY_POLL_INTERVAL_S)
         pane = _capture_pane(socket_path, tmux_target)
         polls += 1
+        poll_time = time.monotonic()
+        if input_unread:
+            unread_s += poll_time - last_poll
+        last_poll = poll_time
+        input_unread = bool(_unread_input_bytes(pane_tty))
         delivery_diagnostics.record_submit_composer(pane=pane, box_reader=_composer_box)
         if (
             bridge_dir is not None
@@ -5956,6 +5981,11 @@ def _verify_submit_accepted(
                 _SUBMIT_SLOW_ACCEPT_WARN_S,
                 _SUBMIT_VERIFY_TIMEOUT_S,
             )
+        if input_unread:
+            # The last Enter is still queued; another would replay after it.
+            # Once it is read, allow a full interval for the repaint.
+            last_enter = now
+            continue
         if now - last_enter >= retry_interval:
             _raise_if_user_prompt_pending(bridge_dir, pane)
             _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
@@ -5972,6 +6002,13 @@ def _verify_submit_accepted(
         retries=retries,
         polls=polls,
     )
+    delivery_diagnostics.record_details(submit_unread_input_ms=round(unread_s * 1000))
+    if input_unread:
+        raise ClaudeInputUnread(
+            f"Claude Code had still not read its terminal input after "
+            f"{_SUBMIT_UNREAD_INPUT_TIMEOUT_S:.0f}s, so the {what} is queued there and "
+            "may run when Claude recovers. Check the terminal before resending it."
+        )
     if not pane.strip():
         raise RuntimeError(
             f"Claude Code {what} delivery could not be confirmed within "
@@ -7244,6 +7281,60 @@ def _capture_pane(socket_path: str, tmux_target: str, *, join_wrapped: bool = Fa
     except (subprocess.SubprocessError, OSError):
         return ""
     return proc.stdout if proc.returncode == 0 else ""
+
+
+def _pane_tty(socket_path: str, tmux_target: str) -> str | None:
+    """
+    Return the pane's terminal device path, or ``None`` when it is unknown.
+
+    :param socket_path: Absolute path to the tmux socket.
+    :param tmux_target: tmux pane target string, e.g. ``"main"``.
+    :returns: Device path such as ``"/dev/pts/3"``, or ``None``.
+    """
+    import subprocess
+
+    if IS_WINDOWS:
+        return None
+    try:
+        proc = subprocess.run(
+            ["tmux", "-S", socket_path, "display-message", "-p", "-t", tmux_target, "#{pane_tty}"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=_TMUX_SEND_TIMEOUT_S,
+        )
+    except (subprocess.SubprocessError, OSError):
+        return None
+    path = proc.stdout.strip() if proc.returncode == 0 else ""
+    return path if path.startswith("/dev/") else None
+
+
+def _unread_input_bytes(pane_tty: str | None) -> int:
+    """
+    Count the keystroke bytes queued in a pane's pty that its program has not read.
+
+    A positive count means the TUI has not read the input sent to it yet.
+
+    :param pane_tty: Device path from :func:`_pane_tty`, or ``None``.
+    :returns: Unread byte count; ``0`` when it cannot be read.
+    """
+    if pane_tty is None:
+        return 0
+    import fcntl
+    import struct
+    import termios
+
+    try:
+        descriptor = os.open(pane_tty, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
+    except OSError:
+        return 0
+    try:
+        raw = fcntl.ioctl(descriptor, termios.FIONREAD, b"\0\0\0\0")
+        return max(0, struct.unpack("i", raw)[0])
+    except OSError:
+        return 0
+    finally:
+        os.close(descriptor)
 
 
 class _ClaudePaneState(NamedTuple):
