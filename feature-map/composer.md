@@ -214,8 +214,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   the reset keywords and Fusion pairings are left out — plus a **Default** row
   where the session can go back to the agent's model. The current model is
   checked (not while Smart Routing is on). Typing filters, with an exact id or
-  name first, then prefixes, then substrings. Nothing is highlighted until an
-  exact match or an arrow (or Ctrl-N/Ctrl-P) picks a row. Enter on a highlighted
+  name first, then prefixes, then substrings. A typed filter highlights the
+  first row; with no filter nothing is highlighted until an arrow (or
+  Ctrl-N/Ctrl-P) picks a row. Enter on a highlighted
   row runs `/model <id>` exactly as typing it would; with nothing highlighted it
   submits the typed text. Tab fills the draft without submitting, and Esc hides
   the list until the draft changes. There are three ways in: typing `/model `
