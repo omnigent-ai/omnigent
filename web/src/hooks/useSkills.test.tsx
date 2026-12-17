@@ -257,6 +257,70 @@ describe("useSkills", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
+  it.each([{ catalog: skills }, { catalog: [] }])(
+    "refreshes a complete session catalog every five minutes: $catalog",
+    async ({ catalog }) => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      fetchMock.mockImplementation(() => response(catalog));
+      const { result } = renderHook(() => useSkills({ target: { sessionId: "session-a" } }), {
+        wrapper,
+      });
+      await waitFor(() => expect(result.current.skillsStatus).toBe("ready"));
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(240_000);
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60_000);
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(result.current.skills).toEqual(catalog);
+
+      await act(async () => {
+        await result.current.refetch();
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+    },
+  );
+
+  it("retries an incomplete session catalog every minute until discovery recovers", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const warning = "Some skill sources are unavailable";
+    fetchMock
+      .mockResolvedValueOnce(response([], 200, [warning]))
+      .mockResolvedValueOnce(response([], 200, [warning]))
+      .mockImplementation(() => response());
+    const { result } = renderHook(() => useSkills({ target: { sessionId: "session-a" } }), {
+      wrapper,
+    });
+    await waitFor(() => expect(result.current.skillsWarnings).toEqual([warning]));
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(result.current.skillsWarnings).toEqual([warning]);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(result.current.skillsWarnings).toEqual([]);
+    expect(result.current.skills).toEqual(skills);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(240_000);
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+  });
+
   it.each([target, { sessionId: "session-a" }])(
     "recovers from a transient offline host without starting another session: %j",
     async (discoveryTarget) => {
@@ -275,6 +339,11 @@ describe("useSkills", () => {
 
       await act(async () => {
         await vi.advanceTimersByTimeAsync(60_000);
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(240_000);
       });
       expect(fetchMock).toHaveBeenCalledTimes("sessionId" in discoveryTarget ? 3 : 2);
     },

@@ -10686,6 +10686,56 @@ def test_provider_config_for_native_claude_attributes_a_unity_gateway(
     ]
 
 
+@pytest.mark.parametrize(
+    ("window", "inherited", "expected"),
+    [(None, None, None), (250_000, None, "250000"), (250_000, "90000", None)],
+)
+def test_auto_compact_window_yields_to_an_explicit_launch_env(
+    window: int | None,
+    inherited: str | None,
+    expected: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A role's window applies unless the launch env sets one; no window keeps Claude's own."""
+    monkeypatch.delenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW", raising=False)
+    if inherited is not None:
+        monkeypatch.setenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW", inherited)
+    window_kwargs = {} if window is None else {"auto_compact_window": window}
+    terminal_env = claude_native.build_native_claude_terminal_env(None, **window_kwargs)
+    assert terminal_env.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW") == expected
+
+
+def test_a_legacy_window_label_without_the_identity_binding_sets_no_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An ordinary session's copied window label never reaches Claude's environment."""
+    from omnigent.stores.conversation_store import (
+        AUTO_COMPACT_WINDOW_LABEL_KEY,
+        auto_compact_window_from_labels,
+    )
+
+    monkeypatch.delenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW", raising=False)
+    legacy = {AUTO_COMPACT_WINDOW_LABEL_KEY: "120000"}
+    window = auto_compact_window_from_labels(legacy)
+    terminal_env = claude_native.build_native_claude_terminal_env(None, auto_compact_window=window)
+    assert "CLAUDE_CODE_AUTO_COMPACT_WINDOW" not in terminal_env
+
+
+def test_the_terminal_ensure_request_window_reaches_the_claude_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A recreated terminal gets the window the server sent with its ensure, if valid."""
+    from omnigent.runner.resource_routes import _requested_auto_compact_window
+
+    monkeypatch.delenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW", raising=False)
+    terminal_env = claude_native.build_native_claude_terminal_env(
+        None, auto_compact_window=_requested_auto_compact_window({"auto_compact_window": 120_000})
+    )
+    assert terminal_env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "120000"
+    assert _requested_auto_compact_window({"auto_compact_window": 999}) is None
+    assert _requested_auto_compact_window({"auto_compact_window": True}) is None
+
+
 def test_bedrock_config_for_native_claude_static_key(monkeypatch: pytest.MonkeyPatch) -> None:
     """A ``bedrock`` provider sets the Bedrock env trio and no apiKeyHelper.
 
@@ -11198,6 +11248,60 @@ class _capture_warnings:
         return False
 
 
+@pytest.mark.parametrize("history_kind", ["ordinary", "compacted_api", "compacted_native"])
+@pytest.mark.parametrize("is_meta", [None, False, True])
+def test_claude_transcript_records_preserve_hidden_user_context(
+    tmp_path: Path, history_kind: str, is_meta: bool | None
+) -> None:
+    """Replayed context stays available to Claude without becoming a user bubble."""
+    from omnigent.harnesses.claude_native.bridge import read_transcript_items_since
+
+    # Plain text: the reader drops an all-<system-reminder> message on its own.
+    reminder = "Codebase and user instructions"
+    messages: list[dict[str, Any]] = [
+        {
+            "type": "message",
+            "role": "user",
+            "content": (
+                reminder
+                if history_kind == "compacted_native"
+                else [{"type": "input_text", "text": reminder}]
+            ),
+            **({"is_meta": is_meta} if is_meta is not None else {}),
+        },
+        {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "Continue the task"}],
+        },
+    ]
+    items = (
+        messages
+        if history_kind == "ordinary"
+        else [{"type": "compaction", "compacted_messages": messages}]
+    )
+    records = claude_native._claude_transcript_records_from_session_items(
+        items,
+        session_id="conv_test",
+        external_session_id="02857840-6362-408f-b41f-309e396ed7c6",
+        cwd=tmp_path,
+        bridge_dir=tmp_path / "bridge",
+    )
+    user_records = [record for record in records if record["type"] == "user"]
+    assert len(user_records) == 2
+    assert user_records[0]["message"] == {"role": "user", "content": reminder}
+    transcript_path = tmp_path / "session.jsonl"
+    transcript_path.write_text(
+        "".join(json.dumps(record) + "\n" for record in records), encoding="utf-8"
+    )
+    _, _, replayed = read_transcript_items_since(transcript_path, 0, agent_name="claude-native-ui")
+    assert [item.data["content"][0]["text"] for item in replayed] == (
+        ["Continue the task"] if is_meta else [reminder, "Continue the task"]
+    )
+    assert user_records[0].get("isMeta", False) is bool(is_meta)
+    assert "isMeta" not in user_records[1]
+
+
 def test_claude_transcript_records_handles_compaction_item() -> None:
     """Compaction items replace prior records with compacted_messages."""
     items: list[dict[str, Any]] = [
@@ -11540,7 +11644,7 @@ def test_transcript_records_fence_copied_history_that_reaches_the_model(
 
     if copied_item.get("is_meta") is True:
         expected = [
-            ("Use the parent's skill to run the checks.", False),
+            ("Use the parent's skill to run the checks.", True),
             ("Inherited history is reference only.", True),
             ("Hi", False),
         ]

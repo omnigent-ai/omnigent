@@ -35,9 +35,10 @@ function page(
 }
 
 function setup(
-  respond: (url: URL, method: string) => Reply | Promise<Reply>,
+  respond: (url: URL, method: string, signal?: AbortSignal | null) => Reply | Promise<Reply>,
   permissionLevel = LEVEL_READ,
   cached = false,
+  view: { embedded?: boolean; active?: boolean } = {},
 ) {
   const requested: { path: string; method: string }[] = [];
   vi.stubGlobal(
@@ -46,7 +47,7 @@ function setup(
       const url = new URL(String(input), "https://example.test");
       const method = init?.method ?? "GET";
       requested.push({ path: `${url.pathname}${url.search}`, method });
-      const [status, body, headers = {}] = await respond(url, method);
+      const [status, body, headers = {}] = await respond(url, method, init?.signal);
       return new Response(JSON.stringify(body), {
         status,
         headers: { "Content-Type": "application/json", ...headers },
@@ -64,12 +65,12 @@ function setup(
       pageParams: [null],
     });
   }
-  render(
+  const rendered = render(
     <QueryClientProvider client={client}>
-      <FactoryProjectPrMetrics projectId={PROJECT} permissionLevel={permissionLevel} />
+      <FactoryProjectPrMetrics projectId={PROJECT} permissionLevel={permissionLevel} {...view} />
     </QueryClientProvider>,
   );
-  return { client, requested };
+  return { client, requested, ...rendered };
 }
 
 const emptyStats: Reply = [200, { items: [], next_cursor: null, unreadable: 0 }];
@@ -555,7 +556,6 @@ it("Stop sends no further step, and unmount sends none either", async () => {
   fireEvent.click(rebuildButton());
   await tick();
   expect(rebuildPosts(requested)).toHaveLength(2);
-  fireEvent.click(screen.getByRole("button", { name: "Stop" }));
   cleanup();
   await tick(10_000);
   expect(rebuildPosts(requested)).toHaveLength(2);
@@ -572,9 +572,12 @@ it("retries busy refreshes at 1, 2 and 4 s, spends six retries, then pauses with
   fireEvent.click(rebuildButton());
   await tick();
   expect(rebuildPosts(requested)).toHaveLength(1);
-  await [1_000, 2_000, 4_000, 4_000, 4_000, 4_000].reduce(async (previous, delay) => {
+  await [1_000, 2_000, 4_000, 4_000, 4_000, 4_000].reduce(async (previous, delay, index) => {
     await previous;
-    await tick(delay);
+    await tick(delay - 1);
+    expect(rebuildPosts(requested)).toHaveLength(index + 1);
+    await tick(1);
+    expect(rebuildPosts(requested)).toHaveLength(index + 2);
   }, Promise.resolve());
   await tick();
   expect(rebuildPosts(requested)).toHaveLength(7);
@@ -694,7 +697,7 @@ it("a Stop leaves the build paused, and a reload reads another Editor's finished
   expect(rebuildPosts(requested)).toHaveLength(1);
 });
 
-it("closing the dialog stops the loop before its next step", async () => {
+it("closing the dialog pauses the loop, and reopening waits for Continue", async () => {
   vi.useFakeTimers();
   const { requested } = setup(
     (url, method) =>
@@ -705,9 +708,21 @@ it("closing the dialog stops the loop before its next step", async () => {
   await tick();
   fireEvent.click(rebuildButton());
   await tick();
+  expect(screen.getByRole("dialog")).toBeVisible();
+  expect(screen.getByRole("button", { name: "Rebuilding…" })).toBeDisabled();
   fireEvent.click(screen.getByRole("button", { name: "Close" }));
   await tick(10_000);
+  expect(screen.queryByRole("dialog")).toBeNull();
   expect(rebuildPosts(requested)).toHaveLength(1);
+  fireEvent.click(screen.getByRole("button", { name: "PR metrics · Beta" }));
+  await tick(10_000);
+  expect(screen.getByRole("dialog")).toBeVisible();
+  expect(screen.getByText("Stopped after 1 step — Continue")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Continue rebuild" })).toBeEnabled();
+  expect(rebuildPosts(requested)).toHaveLength(1);
+  fireEvent.click(rebuildButton());
+  await tick();
+  expect(rebuildPosts(requested)).toHaveLength(2);
 });
 
 it("a Retry-After that would pass the ninety-second budget pauses without sending", async () => {
@@ -771,4 +786,109 @@ it("a completed list read from before the click does not end a pause whose refre
   fireEvent.click(screen.getByRole("button", { name: "Stop" }));
   await tick();
   expect(screen.getByText("Stopped after 1 step — Continue")).toBeInTheDocument();
+});
+
+it.each([
+  [401, STATS, "pending"],
+  [403, PR, "gap"],
+  [404, STATS, "backoff"],
+] as const)(
+  "a %i refusal from %s aborts an embedded rebuild during %s",
+  async (status, source, phase) => {
+    vi.useFakeTimers();
+    let refused = false;
+    let rebuildSignal: AbortSignal | null | undefined;
+    let finishStep: (reply: Reply) => void = () => {};
+    const pendingStep = new Promise<Reply>((resolve) => {
+      finishStep = resolve;
+    });
+    const { client, requested } = setup(
+      (url, method, signal) => {
+        if (method === "POST") {
+          rebuildSignal = signal;
+          return phase === "pending" ? pendingStep : phase === "backoff" ? BUSY : stepped(4);
+        }
+        if (refused && url.pathname === source)
+          return [status, { error: { code: "forbidden", message: "Unavailable" } }];
+        return url.pathname === PR ? BUILDING_WITHOUT_SNAPSHOT : emptyStats;
+      },
+      LEVEL_EDIT,
+      false,
+      { embedded: true },
+    );
+    await tick();
+    fireEvent.click(rebuildButton());
+    await tick();
+    expect(rebuildPosts(requested)).toHaveLength(1);
+    expect(rebuildSignal?.aborted).toBe(false);
+    const requestsBeforeRefusal = requested.length;
+    refused = true;
+    await act(async () => {
+      await client.invalidateQueries({
+        queryKey: source === PR ? factoryKeys.mergedPrs(PROJECT) : factoryKeys.lineStats(PROJECT),
+        exact: true,
+      });
+    });
+    await tick();
+    expect(screen.getByText(/Pull requests are unavailable/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
+    expect(rebuildSignal?.aborted).toBe(true);
+    await act(async () => finishStep(stepped(8)));
+    await tick(100_000);
+    expect(rebuildPosts(requested)).toHaveLength(1);
+    expect(requested).toHaveLength(requestsBeforeRefusal + 1);
+    expect(screen.getByText(/Pull requests are unavailable/)).toBeInTheDocument();
+  },
+);
+
+it("deactivating the embedded section aborts a pending step and reactivation waits for Continue", async () => {
+  vi.useFakeTimers();
+  let rebuildSignal: AbortSignal | null | undefined;
+  let finishStep: (reply: Reply) => void = () => {};
+  const pendingStep = new Promise<Reply>((resolve) => {
+    finishStep = resolve;
+  });
+  const { client, requested, rerender } = setup(
+    (url, method, signal) => {
+      if (method === "POST") {
+        rebuildSignal = signal;
+        return pendingStep;
+      }
+      return url.pathname === PR ? BUILDING_WITHOUT_SNAPSHOT : emptyStats;
+    },
+    LEVEL_EDIT,
+    false,
+    { embedded: true },
+  );
+  await tick();
+  fireEvent.click(rebuildButton());
+  await tick();
+  expect(rebuildSignal?.aborted).toBe(false);
+  rerender(
+    <QueryClientProvider client={client}>
+      <FactoryProjectPrMetrics
+        projectId={PROJECT}
+        permissionLevel={LEVEL_EDIT}
+        embedded
+        active={false}
+      />
+    </QueryClientProvider>,
+  );
+  await tick();
+  expect(rebuildSignal?.aborted).toBe(true);
+  await act(async () => finishStep(stepped(8)));
+  await tick(10_000);
+  expect(rebuildPosts(requested)).toHaveLength(1);
+  rerender(
+    <QueryClientProvider client={client}>
+      <FactoryProjectPrMetrics projectId={PROJECT} permissionLevel={LEVEL_EDIT} embedded active />
+    </QueryClientProvider>,
+  );
+  await tick(10_000);
+  expect(screen.getByText("Stopped after 0 steps — Continue")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Continue rebuild" })).toBeEnabled();
+  expect(rebuildPosts(requested)).toHaveLength(1);
+  fireEvent.click(rebuildButton());
+  await tick();
+  expect(rebuildPosts(requested)).toHaveLength(2);
 });

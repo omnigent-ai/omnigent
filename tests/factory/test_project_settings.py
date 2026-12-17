@@ -29,6 +29,7 @@ from omnigent.factory.helper_limit import (
 from omnigent.factory.identity_store import (
     EXTRA_REVIEWERS_SETTING,
     LEAD_IDENTITY_UUID,
+    REVIEWER_CHOICE_OPEN_SETTING,
     REVIEWER_SETTING,
     SqlAlchemyProjectIdentityStore,
 )
@@ -133,12 +134,11 @@ def test_generic_config_writes_keep_the_factory_namespace(
         user_id=OWNER,
         config={"model": "m2", "factory": {"enabled": False, "mandate": "stale"}},
     )
-    assert replaced is not None and replaced.config == {
-        "model": "m2",
-        "factory": {"enabled": True, "mandate": "M"},
-    }
+    # Turning Factory on first also opens the Lead's one choice of reviewers.
+    stored = {"enabled": True, "mandate": "M", REVIEWER_CHOICE_OPEN_SETTING: True}
+    assert replaced is not None and replaced.config == {"model": "m2", "factory": stored}
     cleared = projects.update(project_id, user_id=OWNER, config={})
-    assert cleared is not None and cleared.config == {"factory": {"enabled": True, "mandate": "M"}}
+    assert cleared is not None and cleared.config == {"factory": stored}
     from concurrent.futures import ThreadPoolExecutor
     from contextvars import copy_context
     from threading import Event
@@ -253,7 +253,10 @@ def test_identity_settings_name_the_projects_identities_and_stay_bounded(
         assert identities.delete_identity(project_id, identity_id, actor_user_id=OWNER)
         assert not identities.identity_exists(project_id, identity_id)
     stored = projects.get(project_id, user_id=OWNER)
-    assert stored is not None and stored.config["factory"] == {"enabled": True}
+    assert stored is not None and stored.config["factory"] == {
+        "enabled": True,
+        REVIEWER_CHOICE_OPEN_SETTING: True,
+    }
 
 
 def test_a_retired_identity_keeps_its_name_and_slot_and_needs_room_to_be_recorded(
@@ -720,7 +723,10 @@ def test_writes_change_only_the_keys_they_name(
         settings.update(project_id, actor_user_id=OWNER, changes={"unknown_setting": True})
     assert refused.value.code == ErrorCode.INVALID_INPUT
     cleared = settings.update(project_id, actor_user_id=OWNER, changes={"mandate": None})
-    assert cleared is not None and factory_settings(cleared.config) == {"enabled": True}
+    assert cleared is not None and factory_settings(cleared.config) == {
+        "enabled": True,
+        REVIEWER_CHOICE_OPEN_SETTING: True,
+    }
     # A key only another server knows can't be written here, by anyone.
     for actor in (OWNER, MANAGER):
         with pytest.raises(OmnigentError) as unknown:
@@ -754,6 +760,7 @@ def test_writes_change_only_the_keys_they_name(
     )
     assert edited is not None and factory_settings(edited.config) == {
         "enabled": True,
+        REVIEWER_CHOICE_OPEN_SETTING: True,
         "from_a_newer_server": {"keep": 1},
         "mandate": "Be.",
     }
@@ -789,6 +796,7 @@ def test_manager_settings_need_manage_from_anyone_but_the_owner(
         "router_identity": LEVEL_MANAGE,
         REVIEWER_SETTING: LEVEL_MANAGE,
         EXTRA_REVIEWERS_SETTING: LEVEL_MANAGE,
+        REVIEWER_CHOICE_OPEN_SETTING: LEVEL_MANAGE,
         "retired_roles": LEVEL_MANAGE,
         MAX_CONCURRENT_HELPERS_SETTING: LEVEL_MANAGE,
     }
@@ -808,6 +816,7 @@ def test_manager_settings_need_manage_from_anyone_but_the_owner(
             }
         },
         {MAX_CONCURRENT_HELPERS_SETTING: 4},
+        {REVIEWER_CHOICE_OPEN_SETTING: None},
     ):
         if allowed:
             assert settings.update(
@@ -1222,7 +1231,7 @@ def test_absent_work_rules_preserve_the_legacy_kind_and_landing_contract() -> No
     digest = hashlib.sha256(
         json.dumps(rows, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
-    assert digest == "00f6348ec7834f515adb6d2c60fdb105b85e47c55c1a87fc7e73b39ae0e5c19e"
+    assert digest == "f69dbd0b02b1cccfc03860a87d873570ce537bb92493850ef047fccab0836ed8"
 
     # Review/SHA diagnostics belong to landing, not the human question's routing.
     for approved in (None, "b" * 40):
