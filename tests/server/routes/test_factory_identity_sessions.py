@@ -4299,19 +4299,35 @@ async def test_default_agent_checks_modes_until_suppressed(
 
 
 @pytest.mark.parametrize(
-    ("stored_overrides", "proposed_overrides"),
+    ("stored_overrides", "proposed_overrides", "expected_harness"),
     [
-        ({}, {"harness": "auto"}),
-        ({"harness": "auto"}, {"harness": "auto", "permission_mode": "plan"}),
+        ({}, {"harness": "auto"}, None),
+        ({"harness": "auto"}, {"harness": "auto", "permission_mode": "plan"}, None),
+        ({}, {"cost_control": "on", "permission_mode": "plan"}, None),
+        (
+            {},
+            {"cost_control": "on", "harness": "codex-native", "permission_mode": "read-only"},
+            "codex-native",
+        ),
     ],
-    ids=["save-smart-routing", "change-mode-with-smart-routing"],
+    ids=["save-smart-routing", "change-mode-with-smart-routing", "spec-auto", "pinned-harness"],
 )
 async def test_smart_routing_role_settings_wait_for_a_concrete_harness(
     client_for: Any,
     db_uri: str,
     stored_overrides: dict[str, Any],
     proposed_overrides: dict[str, Any],
+    expected_harness: str | None,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    agent_id = NATIVE_AGENT_ID
+    if "cost_control" in proposed_overrides:
+        agent_id = uuid.uuid4().hex
+        monkeypatch.setitem(
+            AGENT_SPECS,
+            agent_id,
+            ("routing-agent", "harness: claude-native\n    smart_routing_harness: auto"),
+        )
     client = client_for("factory")
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
     identities = SqlAlchemyProjectIdentityStore(db_uri)
@@ -4319,7 +4335,7 @@ async def test_smart_routing_role_settings_wait_for_a_concrete_harness(
         project_id,
         identity_id,
         actor_user_id=ALICE,
-        agent_id=NATIVE_AGENT_ID,
+        agent_id=agent_id,
         session_overrides=stored_overrides,
     )
     saved = await client.patch(
@@ -4330,14 +4346,20 @@ async def test_smart_routing_role_settings_wait_for_a_concrete_harness(
     assert saved.status_code == 200, saved.text
     stored = identities.get_identity(project_id, identity_id)
     assert stored is not None and stored.session_overrides == proposed_overrides
-    listing = await client.get(f"/v1/projects/{project_id}/identities", headers=HEADERS)
+    with recorded_statements(db_uri) as statements:
+        listing = await client.get(f"/v1/projects/{project_id}/identities", headers=HEADERS)
     assert listing.status_code == 200, listing.text
+    assert len([sql for sql in statements if "FROM agents" in sql]) == 1
     role = next(item for item in listing.json()["data"] if item["id"] == identity_id)
     for view in (saved.json(), role):
         assert view["saved_permission_mode"] == proposed_overrides.get("permission_mode")
-        assert view["effective_harness"] is None
-        assert view["effective_permission_mode"] is None
-        assert view["available_permission_modes"] == []
+        assert view["effective_harness"] == expected_harness
+        if expected_harness is None:
+            assert view["effective_permission_mode"] is None
+            assert view["available_permission_modes"] == []
+        else:
+            assert view["effective_permission_mode"] == "read-only"
+            assert "read-only" in view["available_permission_modes"]
 
 
 @pytest.mark.parametrize(

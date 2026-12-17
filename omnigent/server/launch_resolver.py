@@ -74,6 +74,56 @@ def require_harness_override_executor(
         )
 
 
+#: ``executor.config`` key by which a spec hands its brain harness to Smart
+#: Routing. ``auto`` is the only accepted value.
+SMART_ROUTING_HARNESS_CONFIG_KEY = "smart_routing_harness"
+
+
+def _validated_spec_smart_routing_harness(spec: AgentSpec) -> str | None:
+    """Read the spec's Smart Routing opt-in. Only an Omnigent executor may set it to ``auto``."""
+    from omnigent.spec._omnigent_compat import OMNIGENT_EXECUTOR_TYPE
+
+    value = spec.executor.config.get(SMART_ROUTING_HARNESS_CONFIG_KEY)
+    if value is None:
+        return None
+    key = f"executor.config.{SMART_ROUTING_HARNESS_CONFIG_KEY}"
+    if value != AUTO_HARNESS_SENTINEL:
+        raise OmnigentError(
+            f"invalid {key}: must be {AUTO_HARNESS_SENTINEL!r}, got {value!r}",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    if spec.executor.type != OMNIGENT_EXECUTOR_TYPE:
+        raise OmnigentError(
+            f"{key} only applies to executor.type {OMNIGENT_EXECUTOR_TYPE!r} "
+            f"agents; this spec declares executor.type {spec.executor.type!r}",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    return AUTO_HARNESS_SENTINEL
+
+
+def _spec_routes_its_own_harness(
+    spec: AgentSpec | None,
+    *,
+    cost_control_mode_override: str | None,
+    harness_override: str | None,
+    model_override: str | None,
+    parent_session_id: str | None = None,
+    sub_agent_name: str | None = None,
+) -> bool:
+    """Whether Smart Routing should choose the harness for a top-level session.
+
+    Explicit harness and model choices take precedence over the spec's opt-in.
+    Child and named sub-agent sessions use the parent’s routing state at spawn or turn time.
+    """
+    if cost_control_mode_override != "on":
+        return False
+    if harness_override is not None or model_override is not None:
+        return False
+    if parent_session_id is not None or sub_agent_name is not None:
+        return False
+    return spec is not None and _validated_spec_smart_routing_harness(spec) is not None
+
+
 def resolve_launch_harness(
     agent: Agent, harness_override: str | None, spec: AgentSpec | None
 ) -> str | None:

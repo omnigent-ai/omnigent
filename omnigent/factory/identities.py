@@ -77,6 +77,7 @@ from omnigent.server.launch_resolver import (
     AUTO_HARNESS_SENTINEL,
     _derive_terminal_launch_args_from_spec,
     _spec_harness,
+    _spec_routes_its_own_harness,
     canonical_harness_override,
     require_harness_override_executor,
     resolve_launch_harness,
@@ -288,6 +289,13 @@ class _RoleAgents:
             )
         spec = self.spec(agent, memory_only=memory_only)
         override = settings.get("harness")
+        if _spec_routes_its_own_harness(
+            spec,
+            cost_control_mode_override=settings.get("cost_control"),
+            harness_override=override,
+            model_override=settings.get("model"),
+        ):
+            override = AUTO_HARNESS_SENTINEL
         if override is not None:
             if not isinstance(override, str):
                 raise OmnigentError(
