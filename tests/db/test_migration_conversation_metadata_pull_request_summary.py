@@ -48,31 +48,45 @@ def database(tmp_path: Path) -> Iterator[tuple[str, sa.Engine]]:
         clear_engine_cache()
 
 
-def test_model_declares_a_deferred_bounded_compressed_column() -> None:
+def test_model_and_migration_declare_the_same_bounded_column() -> None:
+    migration = importlib.import_module(
+        "omnigent.db.migrations.versions."
+        "6b0151858a64_add_pull_request_summary_to_conversation_metadata"
+    )
     column = SqlConversationMetadata.__table__.c.pull_request_summary
     assert column.nullable
     assert isinstance(column.type, CompressedText)
     assert column.type.max_stored_bytes == PULL_REQUEST_SUMMARY_MAX_STORED_BYTES
     assert column.server_default is None
     assert SqlConversationMetadata.pull_request_summary.property.deferred
-    mysql_type = column.type.load_dialect_impl(mysql.dialect())
-    assert mysql_type.compile(dialect=mysql.dialect()) == (
-        f"VARBINARY({PULL_REQUEST_SUMMARY_MAX_STORED_BYTES})"
-    )
-
-
-def test_migration_declares_the_same_bounded_mysql_type() -> None:
-    migration = importlib.import_module(
-        "omnigent.db.migrations.versions."
-        "6b0151858a64_add_pull_request_summary_to_conversation_metadata"
-    )
     mysql_dialect = mysql.dialect()
-    assert migration._COLUMN_TYPE.compile(dialect=mysql_dialect) == (
-        f"VARBINARY({PULL_REQUEST_SUMMARY_MAX_STORED_BYTES})"
-    )
+    expected = f"VARBINARY({PULL_REQUEST_SUMMARY_MAX_STORED_BYTES})"
+    assert column.type.load_dialect_impl(mysql_dialect).compile(dialect=mysql_dialect) == expected
+    assert migration._COLUMN_TYPE.compile(dialect=mysql_dialect) == expected
+    # SQLite and D1 enforce no length, so the model and migration bound it with one CHECK.
+    checks = {
+        constraint.name
+        for constraint in SqlConversationMetadata.__table__.constraints
+        if isinstance(constraint, sa.CheckConstraint)
+    }
+    assert migration._SIZE_CHECK in checks
+    assert migration._MAX_STORED_BYTES == PULL_REQUEST_SUMMARY_MAX_STORED_BYTES
 
 
-def test_upgrade_adds_the_column_and_keeps_rows(database: tuple[str, sa.Engine]) -> None:
+def _set_summary(engine: sa.Engine, value: bytes) -> None:
+    with engine.begin() as conn:
+        conn.execute(
+            sa.text(f"UPDATE {_TABLE} SET {_COLUMN} = :value WHERE id = :id"),
+            {"value": value, "id": _SESSION_ID},
+        )
+
+
+def _stamp(engine: sa.Engine, revision: str) -> None:
+    with engine.begin() as conn:
+        conn.execute(sa.text("UPDATE alembic_version SET version_num = :rev"), {"rev": revision})
+
+
+def test_upgrade_adds_a_bounded_column_and_keeps_rows(database: tuple[str, sa.Engine]) -> None:
     uri, engine = database
     _migrate(uri, engine, "upgrade", _PREVIOUS)
     with engine.begin() as conn:
@@ -93,23 +107,48 @@ def test_upgrade_adds_the_column_and_keeps_rows(database: tuple[str, sa.Engine])
     with engine.connect() as conn:
         row = conn.execute(sa.text(f"SELECT git_branch, {_COLUMN} FROM {_TABLE}")).one()
     assert tuple(row) == ("main", None)
+    # Raw writes, which skip the application cap, are bounded by the CHECK.
+    widest = b"x" * PULL_REQUEST_SUMMARY_MAX_STORED_BYTES
+    _set_summary(engine, widest)
+    with pytest.raises(sa.exc.IntegrityError):
+        _set_summary(engine, widest + b"x")
+    with engine.connect() as conn:
+        stored = conn.execute(sa.text(f"SELECT {_COLUMN} FROM {_TABLE}")).scalar_one()
+    assert bytes(stored) == widest
 
 
-def test_upgrade_skips_an_existing_column(database: tuple[str, sa.Engine]) -> None:
+def test_retries_after_a_lost_version_stamp_and_downgrade_keeps_the_document(
+    database: tuple[str, sa.Engine],
+) -> None:
     uri, engine = database
-    _migrate(uri, engine, "upgrade", _PREVIOUS)
+    _migrate(uri, engine, "upgrade", _REVISION)
     with engine.begin() as conn:
-        conn.execute(sa.text(f"ALTER TABLE {_TABLE} ADD COLUMN {_COLUMN} BLOB"))
+        conn.execute(
+            sa.text(
+                f"INSERT INTO {_TABLE} (workspace_id, id, kind, pull_requests, {_COLUMN}) "
+                "VALUES (0, :id, 1, :document, :summary)"
+            ),
+            {"id": _SESSION_ID, "document": b"document", "summary": b"summary"},
+        )
+    # The schema change committed, and its version stamp did not.
+    _stamp(engine, _PREVIOUS)
 
     _migrate(uri, engine, "upgrade", _REVISION)
 
-    assert _COLUMN in _columns(engine)
+    with engine.connect() as conn:
+        assert conn.execute(sa.text(f"SELECT {_COLUMN} FROM {_TABLE}")).scalar_one() == b"summary"
 
-
-def test_downgrade_drops_the_column(database: tuple[str, sa.Engine]) -> None:
-    uri, engine = database
-    _migrate(uri, engine, "upgrade", _REVISION)
-
+    _migrate(uri, engine, "downgrade", _PREVIOUS)
+    _stamp(engine, _REVISION)
     _migrate(uri, engine, "downgrade", _PREVIOUS)
 
     assert _COLUMN not in _columns(engine)
+    with engine.connect() as conn:
+        assert conn.execute(sa.text(f"SELECT pull_requests FROM {_TABLE}")).scalar_one() == (
+            b"document"
+        )
+    # The dropped column's CHECK goes with it, so the table still takes writes.
+    with engine.begin() as conn:
+        conn.execute(
+            sa.text(f"UPDATE {_TABLE} SET pull_requests = :document"), {"document": b"x" * 4_096}
+        )
