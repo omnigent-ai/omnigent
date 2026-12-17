@@ -58,8 +58,9 @@ identity/share pages; edits remain in the existing dialogs.
   owner-only here. Rules opens Share and Team from the board’s own state
   (`rulesDialog` and `teamDialogMember`), and the header’s ⋯ menu also opens Share.
   Rules hosts the existing Stages, project settings and dedicated Mandate
-  dialogs; the header also opens the Mandate dialog. Work-rule editing and
-  effective-policy explanations are unavailable.
+  dialogs. The header also opens the Mandate dialog.
+- Only owners can use **Rules → Who approves what → Edit work rules**.
+  Once saved, tighter filing, landing and sign-off requirements cannot be undone.
 - `refusals`: An identities 401/403/404 hides cached Rules values and latches an unavailable
   state until reload. Sharing refusals hide only cached shared access and refresh
   the caller's access; an unsupported sharing route also hides only shared access. Other

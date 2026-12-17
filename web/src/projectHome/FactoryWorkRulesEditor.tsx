@@ -12,6 +12,7 @@ import {
   type FactoryLandingProfile,
   type FactoryWorkRules,
 } from "@/lib/factoryApi";
+import { readFactorySettings } from "./useFactoryProject";
 
 export const workRuleSignOffs = [
   { name: "Review", label: "approved" },
@@ -108,6 +109,7 @@ export function FactoryWorkRulesEditor({
   // Factory settings expand defaults. Only the owner's project config distinguishes a saved registry.
   const config = useProjectConfig(active ? projectId : null);
   const factory = config.data && "factory" in config.data ? config.data.factory : null;
+  const [loadState, setLoadState] = useState<"idle" | "loading" | "error">("idle");
   const [draft, setDraft] = useState<{
     index: number;
     kind: Kind;
@@ -124,10 +126,28 @@ export function FactoryWorkRulesEditor({
     },
   });
 
-  function select(index: number) {
+  function select(original: FactoryWorkRules, index: number) {
     if (save.isError) save.reset();
-    setDraft({ index, original: rules, kind: rules.kinds[index] ?? { id: "", name: "" } });
+    setDraft({ index, original, kind: original.kinds[index] ?? { id: "", name: "" } });
   }
+
+  async function openEditor() {
+    setLoadState("loading");
+    try {
+      // Saving replaces the entire registry, so every edit starts with a fresh read.
+      const settings = await client.fetchQuery({
+        queryKey: factoryKeys.settings(projectId),
+        queryFn: () => readFactorySettings(projectId),
+        staleTime: 0,
+      });
+      if (settings.work_rules?.format === 1 && !settings.work_rules_error)
+        select(settings.work_rules, 0);
+      setLoadState("idle");
+    } catch {
+      setLoadState("error");
+    }
+  }
+
   const source = (
     <p className="text-muted-foreground">
       {save.isSuccess || (factory && typeof factory === "object" && "work_rules" in factory)
@@ -143,8 +163,17 @@ export function FactoryWorkRulesEditor({
     return (
       <div className="flex flex-wrap items-center justify-between gap-2">
         {source}
-        <Button variant="outline" size="sm" onClick={() => select(0)}>
-          Edit work rules
+        {loadState === "error" && (
+          <p role="alert" className="text-destructive">
+            Couldn’t load work rules.
+          </p>
+        )}
+        <Button variant="outline" size="sm" disabled={loadState === "loading"} onClick={openEditor}>
+          {loadState === "loading"
+            ? "Loading work rules…"
+            : loadState === "error"
+              ? "Try again"
+              : "Edit work rules"}
         </Button>
       </div>
     );
@@ -157,7 +186,7 @@ export function FactoryWorkRulesEditor({
   const bytes = new TextEncoder().encode(instructions).length;
   const problem = stale
     ? "Work rules changed elsewhere. Cancel and reopen to see the latest rules."
-    : kindProblem(kind, rules.kinds, !saved, bytes);
+    : kindProblem(kind, original.kinds, !saved, bytes);
 
   function edit(change: Partial<Kind>) {
     if (save.isError) save.reset();
@@ -172,7 +201,7 @@ export function FactoryWorkRulesEditor({
           className={selectStyle}
           value={index}
           disabled={changed || stale}
-          onChange={(event) => select(Number(event.target.value))}
+          onChange={(event) => select(original, Number(event.target.value))}
         >
           {original.kinds.map((item, position) => (
             <option key={item.id} value={position}>
@@ -250,9 +279,9 @@ export function FactoryWorkRulesEditor({
           size="sm"
           disabled={!changed || !!problem || save.isPending}
           onClick={() => {
-            const kinds = [...rules.kinds];
+            const kinds = [...original.kinds];
             kinds[index] = kind;
-            save.mutate({ ...rules, kinds });
+            save.mutate({ ...original, kinds });
           }}
         >
           Save work rules
