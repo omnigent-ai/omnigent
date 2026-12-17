@@ -339,16 +339,38 @@ def test_prompt_steered_into_a_turn_interrupted_in_the_terminal_is_not_reported_
                 interval_s=0.1,
             )
 
-            command = f"while [ ! -f {shlex.quote(str(release))} ]; do sleep 0.1; done"
-            send_user_text(client, session_id=session_id, text=f"!{command}")
-            poll_until(
-                lambda: (
-                    (state := read_bridge_state(bridge)) is not None
-                    and state.active_turn_id is not None
-                ),
-                timeout_s=60,
-                interval_s=0.1,
+            # The model runs a tool that blocks, so the turn stays busy and steerable.
+            started = stack.workspace / "tool-started"
+            command = (
+                f"touch {shlex.quote(str(started))}; "
+                f"while [ ! -f {shlex.quote(str(release))} ]; do sleep 0.1; done"
             )
+            busy = f"BUSY_TOOL_{uuid.uuid4().hex}"
+            # Codex versions expose either the legacy shell or the unified exec tool.
+            for tool_name, arguments in (
+                ("shell_command", {"command": command, "timeout_ms": 120000}),
+                ("exec_command", {"cmd": command, "yield_time_ms": 30000}),
+            ):
+                configure_mock_llm(
+                    mock_llm_server_url,
+                    [
+                        {
+                            "tool_calls": [
+                                {
+                                    "call_id": "busy_tool",
+                                    "name": tool_name,
+                                    "arguments": json.dumps(arguments),
+                                }
+                            ]
+                        },
+                        {"text": busy},
+                    ],
+                    key=f"busy-{tool_name}",
+                    match=busy,
+                    required_tools=[tool_name],
+                )
+            send_user_text(client, session_id=session_id, text=f"Run the busy tool {busy}")
+            poll_until(started.exists, timeout_s=60, interval_s=0.1)
             # Codex queues the steer behind the running command until the turn samples again.
             cancelled = f"CANCELLED_{uuid.uuid4().hex}"
             configure_reply(cancelled)
