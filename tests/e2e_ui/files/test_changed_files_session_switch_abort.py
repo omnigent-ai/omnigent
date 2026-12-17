@@ -34,7 +34,7 @@ import time
 
 from playwright.sync_api import Page, Request, Route, expect
 
-from tests.e2e_ui.conftest import open_right_rail
+from tests.e2e_ui.conftest import open_session_tool
 
 # How long the prior session's request may stay in flight after the switch
 # before it counts as leaked. Cancellation lands immediately when the signal
@@ -113,11 +113,11 @@ def test_session_switch_cancels_pending_changed_files_request(
     # Show the panel the request feeds so the journey matches what a user
     # sees (the Changes tab sits on its loading state while the request is
     # held). The fetch itself already fired from the session shell.
-    open_right_rail(page)
-    rail = page.get_by_role("complementary", name="Workspace")
-    changes_tab = rail.get_by_role("tab", name=re.compile("^Changes"))
-    changes_tab.click()
-    expect(changes_tab).to_have_attribute("aria-selected", "true")
+    changes_tab = page.get_by_role("toolbar", name="Session tools").get_by_role(
+        "button", name="Changes", exact=True
+    )
+    open_session_tool(page, "Changes")
+    expect(changes_tab).to_have_attribute("aria-pressed", "true")
 
     # The changed-files GET fires once the environment probe reports the
     # workspace available; it then parks on the stalled route, still pending.

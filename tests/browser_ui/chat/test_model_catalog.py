@@ -14,6 +14,7 @@ from tests.browser_ui.chat.session_contract import (
     list_payload,
     model_option,
 )
+from tests.e2e_ui.conftest import open_right_rail
 
 
 def _open_models(page: Page) -> None:
@@ -641,9 +642,7 @@ def test_side_chat_model_settings_before_and_after_first_message(
         page.get_by_role("menuitem", name="Side chats", exact=True).click()
         page.get_by_role("button", name="New side chat", exact=True).click()
     else:
-        toggle = page.get_by_role("button", name="Expand right panel")
-        if toggle.is_visible():
-            toggle.click()
+        open_right_rail(page)
         page.get_by_role("complementary", name="Workspace").get_by_role(
             "button", name="Open new", exact=True
         ).click()

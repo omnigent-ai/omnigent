@@ -413,17 +413,21 @@ describe("chord results in Settings search", () => {
     const everything = settingsSearchTargets(
       [...SETTINGS_ENTRIES, ...shortcutSettingsEntries(groups)],
       [
-        { id: "appearance", label: "Appearance" },
+        { id: "general", label: "General" },
         { id: "shortcuts", label: "Keyboard shortcuts" },
       ],
       SHOWN,
     );
     const ids = (query: string) =>
       searchSettings(query, everything, matchers).map((result) => result.target.entry.id);
-    // "tab" finds the Default Workspace tab setting before the Tab key's shortcut rows.
-    const tab = ids("tab");
-    expect(tab.indexOf("default-workspace-tab")).toBeGreaterThanOrEqual(0);
-    expect(tab.indexOf("default-workspace-tab")).toBeLessThan(tab.indexOf("shortcut.slash.apply"));
+    for (const query of ["Sidebar tabs", "Default Workspace tab"]) {
+      expect(ids(query)).not.toContain("workspace-tabs");
+      expect(ids(query)).not.toContain("default-workspace-tab");
+    }
+    const enter = ids("enter");
+    const submitSetting = enter.indexOf("submit-with-mod-enter");
+    expect(submitSetting).toBeGreaterThanOrEqual(0);
+    expect(enter.indexOf("shortcut.composer.send")).toBeGreaterThan(submitSetting);
     expect(ids("down")).toContain("shortcut.slash.previous");
     // A chord with a modifier still ranks first.
     expect(ids("cmd k")[0]).toBe("shortcut.palette.commands");

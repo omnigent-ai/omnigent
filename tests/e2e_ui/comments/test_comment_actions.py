@@ -50,7 +50,7 @@ import httpx
 import pytest
 from playwright.sync_api import Browser, Page, expect
 
-from tests.e2e_ui.conftest import open_right_rail
+from tests.e2e_ui.conftest import open_session_tool
 
 # ---------------------------------------------------------------------------
 # Test constants
@@ -223,7 +223,7 @@ def _open_comments_panel(page: Page, base_url: str, session_id: str) -> object:
     page.goto(f"{base_url}/c/{session_id}")
     # The rail defaults open but is remembered per session; ensure it is open so
     # the changed-files panel (and its file-open button) are reachable.
-    open_right_rail(page)
+    open_session_tool(page, "Files")
 
     file_button = page.get_by_role("button", name=re.compile(re.escape(_FILE_PATH))).filter(
         has_text=_FILE_PATH

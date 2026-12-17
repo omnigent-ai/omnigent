@@ -38,7 +38,7 @@ from tests._helpers.polling import poll_until
 from tests._helpers.pull_request_ui import open_session_pull_requests
 from tests._helpers.server_runner import server_runner
 from tests.e2e_ui.chat.test_tasks_preview import _PLAN, _publish_todos
-from tests.e2e_ui.conftest import _BUILD_OUTPUT, open_right_rail
+from tests.e2e_ui.conftest import _BUILD_OUTPUT, open_right_rail, open_session_tool
 from tests.e2e_ui.files.test_file_autosave import (
     _cleanup_session_workdir,
     _seed_file,
@@ -159,11 +159,13 @@ def _expect_within(item: Locator, container: Locator) -> None:
 
 
 def _open_app(page: Page, sidebar: Locator, app: str) -> None:
-    """Open ``app`` in a new tab from the strip's "+", as a person would."""
-    sidebar.get_by_role("button", name="New tab", exact=True).click()
+    """Open ``app`` with the New workspace tab shortcut."""
+    page.keyboard.press("ControlOrMeta+Alt+Shift+KeyN")
     picker = sidebar.get_by_role("combobox", name="Open an app in this tab")
     expect(picker).to_be_focused(timeout=10_000)
-    sidebar.get_by_role("option", name=re.compile(rf"^{re.escape(app)}", re.IGNORECASE)).click()
+    # Opening the rail through Files can also put a Files row under Recent.
+    label = "Files Browse" if app == "Files" else app
+    sidebar.get_by_role("option", name=re.compile(rf"^{re.escape(label)}", re.IGNORECASE)).click()
 
 
 def test_tabs_sidebar_files_history_and_pull_request(
@@ -241,7 +243,7 @@ def test_tabs_sidebar_files_history_and_pull_request(
     )
 
     # The PR's page and ⌘K both show the session's list in a tab of its own.
-    list_tab = sidebar.get_by_role("tab", name=re.compile(r"^Pull requests"))
+    list_tab = sidebar.get_by_role("tab", name=re.compile(r"^All pull requests"))
     sidebar.get_by_role("button", name="All pull requests").click()
     expect(list_tab).to_have_attribute("aria-selected", "true", timeout=30_000)
     pr_tab.click()
@@ -255,9 +257,9 @@ def test_tabs_sidebar_files_history_and_pull_request(
 
     # From another tab, the composer's link to its one PR shows that PR's tab again; it
     # waits for the selection to move, so the click's effect has landed.
-    file_tab.click()
-    expect(pr_tab).to_have_attribute("aria-selected", "false")
     open_tabs = sidebar.locator("[data-workspace-tab-id]").count()
+    open_session_tool(page, "Files")
+    expect(file_tab).to_have_attribute("aria-selected", "true")
     page.get_by_test_id("composer-pr-link").click()
     expect(pr_tab).to_have_attribute("aria-selected", "true")
     expect(sidebar.locator("[data-workspace-tab-id]")).to_have_count(open_tabs)
@@ -319,6 +321,18 @@ def test_switch_app_puts_a_new_tab_in_the_tabs_place(
     expect(selected).to_have_attribute("data-workspace-tab-id", new_tab)
 
 
+def _search_tabs(page: Page, *, modifier: str = "ControlOrMeta") -> Locator:
+    """The strip shows one tool at a time. Search tabs lists all open tabs."""
+    page.keyboard.press(f"{modifier}+k")
+    palette = page.get_by_test_id("command-palette-input")
+    expect(palette).to_be_focused(timeout=10_000)
+    palette.fill("Search tabs")
+    page.get_by_role("option", name=re.compile("^Search tabs")).click()
+    tabs = page.get_by_role("listbox", name="Search tabs")
+    expect(tabs).to_be_visible()
+    return tabs
+
+
 def test_all_tabs_groups_the_tabs_and_closes_them_by_row_and_by_group(
     page: Page, workspace_session: tuple[str, str]
 ) -> None:
@@ -341,11 +355,10 @@ def test_all_tabs_groups_the_tabs_and_closes_them_by_row_and_by_group(
     sidebar.get_by_role("button", name=re.compile(rf"#{_PR_NUMBER}\b")).first.click()
     pr_tab = sidebar.get_by_role("tab", name=re.compile(rf"#{_PR_NUMBER}"))
     expect(pr_tab).to_have_attribute("aria-selected", "true", timeout=30_000)
-    sidebar.get_by_role("button", name="New tab", exact=True).click()
+    page.keyboard.press("ControlOrMeta+Alt+Shift+KeyN")
     expect(sidebar.get_by_role("combobox", name="Open an app in this tab")).to_be_focused()
 
-    sidebar.get_by_role("button", name="All tabs").click()
-    tab_list = page.get_by_role("listbox", name="Search tabs")
+    tab_list = _search_tabs(page)
     other = tab_list.get_by_role("group", name=re.compile(r"^Other"))
     expect(other.get_by_role("option", name=re.compile("Current"))).to_have_count(1)
     files = tab_list.get_by_role("group", name=re.compile(r"^Files 1"))
@@ -383,9 +396,10 @@ def test_a_new_strip_starts_on_the_settings_pinned_pages(
     files_tab = sidebar.get_by_role("tab", name=re.compile(r"^Files"))
     expect(files_tab).to_have_attribute("aria-selected", "true", timeout=30_000)
     # Pull Requests and Tasks join only where the session offers them.
+    tabs = _search_tabs(page)
     for page_name in ("Diffs", "Agents"):
-        expect(sidebar.get_by_role("tab", name=re.compile(rf"^{page_name}"))).to_have_count(1)
-    expect(sidebar.get_by_role("tab", name="New tab", exact=True)).to_have_count(0)
+        expect(tabs.get_by_role("option", name=re.compile(rf"^{page_name}"))).to_have_count(1)
+    expect(tabs.get_by_role("option", name=re.compile("^New tab"))).to_have_count(0)
 
 
 def test_full_screen_chord_opens_the_sidebar_full_screen_and_leaves_it(
@@ -402,7 +416,7 @@ def test_full_screen_chord_opens_the_sidebar_full_screen_and_leaves_it(
     expect(sidebar).to_have_count(0)
     # The session remembers the closed rail, so it reloads without the sidebar ever showing.
     page.reload()
-    expect(page.get_by_role("button", name="Expand right panel")).to_be_visible(timeout=60_000)
+    expect(page.get_by_role("toolbar", name="Session tools")).to_be_visible(timeout=60_000)
     expect(sidebar).to_have_count(0)
 
     maximized = page.locator("[data-maximized]")
@@ -484,7 +498,8 @@ def test_file_link_opens_its_comment_in_a_full_screen_sidebar(
     expect(page.locator("[data-maximized]")).to_have_count(1)
     # The link is handed to the tab, so a reload doesn't open it again.
     expect(page).not_to_have_url(re.compile(r"[?&](?:file|comment|fullscreen)="))
-    expect(sidebar.get_by_role("tab", name=re.compile(r"^Agents"))).to_have_count(1)
+    expect(_search_tabs(page).get_by_role("option", name=re.compile("^Agents"))).to_have_count(1)
+    page.keyboard.press("Escape")
     file_tab = sidebar.get_by_role("tab", name=re.compile(rf"^{re.escape(_FILE)}"))
     expect(file_tab).to_have_attribute("aria-selected", "true")
     expect(viewer).to_contain_text("Say goodbye too")
@@ -621,9 +636,8 @@ def test_flag_off_keeps_the_classic_sidebar(
         expect(drawer).to_have_attribute("data-state", "open", timeout=30_000)
         expect(drawer.get_by_text(_PR_TITLE)).to_be_visible(timeout=30_000)
     else:
-        open_right_rail(page)
+        open_session_tool(page, "Pull Requests")
         rail = page.get_by_role("complementary", name="Workspace")
-        rail.get_by_role("tab", name="Pull Requests").click()
         expect(rail.get_by_text(_PR_TITLE)).to_be_visible(timeout=30_000)
         expect(rail.get_by_role("group", name="Workspace history")).to_have_count(0)
     _expect_no_tabs_code(page, scripts)
@@ -1074,8 +1088,7 @@ def test_diffs_folder_name_picks_a_worktree_that_files_follows(
     )
 
     # Back to the workspace from ⌘K while Diffs is on screen, and Files follows.
-    strip = sidebar.get_by_role("tablist", name="Workspace tabs")
-    strip.get_by_role("tab", name=re.compile(r"^Diffs")).click()
+    open_session_tool(page, "Diffs")
     page.keyboard.press("ControlOrMeta+k")
     palette = page.get_by_test_id("command-palette-input")
     expect(palette).to_be_focused(timeout=10_000)
@@ -1083,7 +1096,7 @@ def test_diffs_folder_name_picks_a_worktree_that_files_follows(
     page.get_by_role("option", name=re.compile("Show repository in Diffs")).first.click()
     expect(folder).to_have_text("repository", timeout=30_000)
     expect(_changed(sidebar, "only_in_workspace.txt")).to_be_visible(timeout=30_000)
-    strip.get_by_role("tab", name="Files", exact=True).click()
+    open_session_tool(page, "Files")
     expect(
         sidebar.get_by_role("treeitem", name="only_in_workspace.txt", exact=True)
     ).to_be_visible(timeout=30_000)
@@ -1130,13 +1143,12 @@ def test_back_and_reload_bring_diffs_back_to_a_visits_worktree(
     expect(_changed(sidebar, "only_in_worktree.txt")).to_be_visible(timeout=30_000)
 
     # A folder Files picks afterwards stays: Diffs follows it, and nothing pulls it back.
-    strip = sidebar.get_by_role("tablist", name="Workspace tabs")
-    strip.get_by_role("tab", name="Files", exact=True).click()
+    open_session_tool(page, "Files")
     sidebar.get_by_role("button", name="Back to working folder").click()
     expect(
         sidebar.get_by_role("treeitem", name="only_in_workspace.txt", exact=True)
     ).to_be_visible(timeout=30_000)
-    strip.get_by_role("tab", name=re.compile(r"^Diffs")).click()
+    open_session_tool(page, "Diffs")
     expect(folder).to_have_text("repository", timeout=30_000)
     expect(_changed(sidebar, "only_in_workspace.txt")).to_be_visible(timeout=30_000)
 

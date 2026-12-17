@@ -198,44 +198,6 @@ export const WORKSPACE_PANEL_DEFAULT_ENTRY = settingsEntry({
   choices: ["Open", "Collapsed"],
 });
 
-export const WORKSPACE_TABS_ENTRY = settingsEntry({
-  id: "workspace-tabs",
-  section: "appearance",
-  label: "Sidebar tabs",
-  description: "Pin the pages you use most. Everything else stays in the + menu.",
-  keywords: [
-    "pin",
-    "tabs",
-    "workspace",
-    "sidebar",
-    "files",
-    "changes",
-    "pull requests",
-    "agents",
-    "tasks",
-  ],
-  parts: {
-    pinFiles: "Pin Files",
-    pinChanges: "Pin Changes",
-    pinPullRequests: "Pin Pull Requests",
-    pinAgents: "Pin Agents",
-    pinTasks: "Pin Tasks",
-  },
-  focus: "pinFiles",
-});
-
-export const DEFAULT_WORKSPACE_TAB_ENTRY = settingsEntry({
-  id: "default-workspace-tab",
-  section: "appearance",
-  label: "Default Workspace tab",
-  description:
-    "Open this tab first, including in existing chats after reopening or refreshing. Later choices are remembered; file links still open their target.",
-  keywords: ["workspace", "tab", "default", "first"],
-  choices: ["Files", "Changes", "Pull Requests", "Agents", "Tasks"],
-  // Shown only while a tab is pinned; until then, its reveal goes to the pins.
-  revealedBy: "workspace-tabs",
-});
-
 export const SESSION_ROW_QUICK_ACTIONS_ENTRY = settingsEntry({
   id: "session-row-quick-actions",
   section: "appearance",
@@ -280,8 +242,6 @@ export const APPEARANCE_SETTINGS = [
   SHOW_FINAL_ANSWER_ENTRY,
   PEER_SESSION_MESSAGES_ENTRY,
   WORKSPACE_PANEL_DEFAULT_ENTRY,
-  WORKSPACE_TABS_ENTRY,
-  DEFAULT_WORKSPACE_TAB_ENTRY,
   SESSION_ROW_QUICK_ACTIONS_ENTRY,
   PROJECT_FOLDER_PAGINATION_ENTRY,
   NESTED_AGENTS_PLACEMENT_ENTRY,

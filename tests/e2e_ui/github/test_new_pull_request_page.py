@@ -305,7 +305,7 @@ def _open_pull_requests_app(page: Page) -> Locator:
     open_right_rail(page)
     sidebar = page.get_by_role("complementary", name="Workspace")
     expect(sidebar.get_by_role("group", name="Workspace history")).to_be_visible(timeout=60_000)
-    sidebar.get_by_role("button", name="New tab", exact=True).click()
+    page.keyboard.press("ControlOrMeta+Alt+Shift+KeyN")
     picker = sidebar.get_by_role("combobox", name="Open an app in this tab")
     expect(picker).to_be_focused(timeout=10_000)
     # The app's card, not the recent-pages row for the same page.
@@ -313,12 +313,14 @@ def _open_pull_requests_app(page: Page) -> Locator:
     return sidebar
 
 
-def _open_pull_request_list(page: Page, session: PullRequestSession) -> Locator:
+def _open_pull_request_list(
+    page: Page, session: PullRequestSession, *, width: int = 1440
+) -> Locator:
     """Open the session, then its Pull Requests app's list; return the sidebar.
 
     The app opens a session's only PR; its way back asks for the list, as a reader would.
     """
-    page.set_viewport_size({"width": 1440, "height": 900})
+    page.set_viewport_size({"width": width, "height": 900})
     page.goto(f"{session.base_url}/c/{session.session_id}")
     sidebar = _open_pull_requests_app(page)
     back = sidebar.get_by_role("button", name="Pull requests", exact=True).filter(visible=True)
@@ -782,7 +784,8 @@ def test_a_section_tab_shows_keyboard_focus_as_a_soft_ring_alone(
     without the solid border and outline that framed it."""
     page.emulate_media(color_scheme=color_scheme)
     with _pull_request_stack(tmp_path) as session:
-        sidebar = _open_pull_request_list(page, session)
+        # Leave room for the tool strip alongside the 620px rail and the chat.
+        sidebar = _open_pull_request_list(page, session, width=1488)
         _open_listed_pull_request(sidebar, _NUMBER)
         # A rail wide enough for the sections to show as tabs.
         set_rail_width(page, sidebar, 620)
@@ -1760,7 +1763,7 @@ def _open_classic_pull_requests_app(page: Page) -> Locator:
     open_right_rail(page)
     sidebar = page.get_by_role("complementary", name="Workspace")
     expect(sidebar.get_by_role("group", name="Workspace history")).to_be_visible(timeout=60_000)
-    sidebar.get_by_role("button", name="New tab", exact=True).click()
+    page.keyboard.press("ControlOrMeta+Alt+Shift+KeyN")
     picker = sidebar.get_by_role("combobox", name="Open an app in this tab")
     expect(picker).to_be_focused(timeout=10_000)
     sidebar.get_by_role("option", name=re.compile(r"^Pull Requests Review")).click()

@@ -332,7 +332,7 @@ def test_a_tabs_sidebar_shell_splits_keeps_both_shells_through_a_reload_and_clos
     open_right_rail(page)
     sidebar = page.get_by_role("complementary", name="Workspace")
     expect(sidebar.get_by_role("group", name="Workspace history")).to_be_visible(timeout=60_000)
-    sidebar.get_by_role("button", name="New tab", exact=True).click()
+    page.keyboard.press("Meta+Alt+Shift+KeyN")
     expect(sidebar.get_by_role("combobox", name="Open an app in this tab")).to_be_focused(
         timeout=10_000
     )

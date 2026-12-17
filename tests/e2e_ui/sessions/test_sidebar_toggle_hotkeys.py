@@ -91,7 +91,11 @@ def test_sidebar_toggle_hotkeys(
     # The chord brings it back with focus on its tab strip.
     page.keyboard.press(_RIGHT_CHORD)
     expect(workspace).to_be_visible()
-    expect(workspace.locator("[data-workspace-tab]:focus")).to_have_count(1)
+    expect(
+        page.get_by_role("toolbar", name="Session tools").locator(
+            'button[aria-pressed="true"]:focus'
+        )
+    ).to_have_count(1)
 
 
 def test_sidebar_click_cancels_pending_peek(

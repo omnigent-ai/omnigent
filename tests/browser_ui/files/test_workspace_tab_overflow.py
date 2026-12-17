@@ -67,6 +67,8 @@ def test_workspace_tabs_shrink_before_showing_icons(
     })""")
 
 
+# The classic tab picker remains available on wide touch clients.
+@pytest.mark.browser_context_args(has_touch=True)
 @pytest.mark.parametrize("width", [240, 360, 472, 900])
 def test_workspace_tab_overflow(page: Page, seeded_session: BrowserSession, width: int) -> None:
     # Enough tabs that even icon-only tabs (about 34px each) overflow the 900px rail by

@@ -3,12 +3,13 @@
 // It opens from the layers button after ‹ › or from ⌘K's "Search tabs…", which share one command.
 
 import { ChevronDownIcon, LayersIcon, type LucideIcon, RotateCcwIcon, XIcon } from "lucide-react";
-import { useState } from "react";
+import { type RefObject, useState } from "react";
 
 import { Button } from "@/components/ui/button";
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import type { QuickPickGroupAction, QuickPickItem } from "@/components/ui/quick-pick/model";
 import { QuickPick } from "@/components/ui/quick-pick/QuickPick";
+import { closingDialogFocus } from "@/lib/automaticFocus";
 import { type PullRequestStatus, pullRequestStatusPresentation } from "@/lib/pullRequestStatus";
 import type { Chord } from "@/lib/shortcuts/chord";
 import { cn } from "@/lib/utils";
@@ -165,8 +166,11 @@ export function WorkspaceTabSearch({
   reopen,
   closing,
   onChoose,
+  anchorRef,
   trailing = false,
 }: {
+  /** The focusable toolbar anchors searches opened from the command palette. */
+  anchorRef?: RefObject<HTMLElement | null>;
   /**
    * In the wide strip the button ends it: it shows a chevron, and the list lines up
    * with its end. The strip that places it decides, so a drawer keeps the classic button.
@@ -181,22 +185,40 @@ export function WorkspaceTabSearch({
 }) {
   return (
     <Popover open={open} onOpenChange={onOpenChange}>
-      <WorkspaceTabTooltip label="All tabs">
-        <PopoverTrigger asChild>
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon-xs"
-            className="size-6 shrink-0 text-muted-foreground hover:text-foreground"
-            aria-label="All tabs"
-          >
-            {/* The wide strip opens the list from a chevron, as a menu of the tabs. */}
-            {trailing ? <ChevronDownIcon className="size-4" /> : <LayersIcon className="size-4" />}
-          </Button>
-        </PopoverTrigger>
-      </WorkspaceTabTooltip>
+      {anchorRef ? (
+        <PopoverAnchor virtualRef={anchorRef} />
+      ) : (
+        <WorkspaceTabTooltip label="All tabs">
+          <PopoverTrigger asChild>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-xs"
+              className="size-6 shrink-0 text-muted-foreground hover:text-foreground"
+              aria-label="All tabs"
+            >
+              {/* The wide strip opens the list from a chevron, as a menu of the tabs. */}
+              {trailing ? (
+                <ChevronDownIcon className="size-4" />
+              ) : (
+                <LayersIcon className="size-4" />
+              )}
+            </Button>
+          </PopoverTrigger>
+        </WorkspaceTabTooltip>
+      )}
       <PopoverContent
-        align={trailing ? "end" : "start"}
+        aria-label="Search tabs"
+        align={anchorRef || trailing ? "end" : "start"}
+        onCloseAutoFocus={(event) => {
+          if (!anchorRef) return;
+          event.preventDefault();
+          const { movedOn, restore } = closingDialogFocus(
+            anchorRef.current,
+            '[role="dialog"][aria-label="Search tabs"]',
+          );
+          if (!movedOn) restore?.focus({ preventScroll: true });
+        }}
         className="w-[min(35rem,calc(100vw-2rem))] p-0"
       >
         <SuppressBrowserView />
