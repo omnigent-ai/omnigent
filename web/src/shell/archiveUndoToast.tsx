@@ -137,14 +137,17 @@ export function showArchiveUndoToast(
   );
   const count = batched.length;
   const generation = batchGeneration;
-  const clearThisBatch = () => {
-    if (generation === batchGeneration) clearBatch();
+  // A closing pill stays clickable while it animates out, so only the current
+  // batch's pill may act.
+  const forThisBatch = (run: () => void) => () => {
+    if (generation === batchGeneration) run();
   };
+  const clearThisBatch = forThisBatch(clearBatch);
   toast(`Archived ${count} ${count === 1 ? "session" : "sessions"}`, {
     id: batchToastId(generation),
     duration: remaining,
-    action: { label: "Undo", onClick: runUndo },
-    cancel: { label: "View archived", onClick: runViewArchived },
+    action: { label: "Undo", onClick: forThisBatch(runUndo) },
+    cancel: { label: "View archived", onClick: forThisBatch(runViewArchived) },
     closeButton: true,
     testId: "archive-undo-toast-item",
     onAutoClose: clearThisBatch,

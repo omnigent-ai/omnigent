@@ -1,7 +1,7 @@
 // Tests for the post-archive Undo toast. The batch is module state, so it's
 // reset and leftover toasts are dismissed between cases.
 
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter } from "react-router-dom";
 import { QueryClient } from "@tanstack/react-query";
@@ -248,6 +248,13 @@ describe("showArchiveUndoToast", () => {
       await vi.advanceTimersByTimeAsync(50);
     });
     await show(["c"]);
+    // The leaving pill's Undo must not act on the new batch.
+    const leavingPill = screen.getByText("Archived 2 sessions").closest("li");
+    expect(leavingPill).not.toBeNull();
+    act(() => {
+      fireEvent.click(within(leavingPill!).getByRole("button", { name: "Undo" }));
+    });
+    expect(mocks.undoArchiveConversations).not.toHaveBeenCalled();
     await act(async () => {
       await vi.advanceTimersByTimeAsync(100);
     });
