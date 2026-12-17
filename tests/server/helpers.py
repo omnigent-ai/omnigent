@@ -114,13 +114,16 @@ class SessionStreamCollector:
     queue: asyncio.Queue[dict[str, Any]]
     task: asyncio.Task[None]
 
-    async def next_event(self, timeout: float = 2.0) -> dict[str, Any]:
+    async def next_event(self, timeout: float | None = None) -> dict[str, Any]:
         """
         Await the next published event.
 
-        :param timeout: Seconds before failing the test, e.g. ``2.0``.
+        :param timeout: Explicit seconds before failing; defaults to ``budget(2.0)``.
+            Caller-supplied timeouts are not scaled again.
         :returns: The event dict as published.
         """
+        if timeout is None:
+            timeout = budget(2.0)
         return await asyncio.wait_for(self.queue.get(), timeout)
 
     async def assert_no_event(self, within: float) -> None:
