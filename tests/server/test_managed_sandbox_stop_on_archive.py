@@ -24,6 +24,7 @@ from omnigent.server.routes._sessions import orchestration
 from omnigent.server.scheduled.schedule import continued_sandbox_host_id
 from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY,
+    PROJECT_IDENTITY_LABEL_KEY,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -200,16 +201,43 @@ async def test_keeps_a_sandbox_a_side_chat_or_sub_agent_runs_on(db_uri, archived
     assert fake.stopped == []
 
 
-async def test_archived_host_handoff_requires_exclusive_unchanged_binding(db_uri):
-    _, hosts, conversations, previous = await _archived_session_on_a_sandbox(db_uri)
+@pytest.mark.parametrize("mismatch", ["owner", "identity", "project"])
+async def test_stopped_role_sandbox_rejects_mismatch(db_uri, mismatch):
+    labels = {PROJECT_IDENTITY_LABEL_KEY: "a" * 32}
+    _, hosts, conversations, old = await _archived_session_on_a_sandbox(db_uri, labels=labels)
+    conversations.set_conversation_project(old.id, "b" * 32)
+    successor = conversations.create_conversation(
+        project_id="c" * 32 if mismatch == "project" else "b" * 32,
+        labels={PROJECT_IDENTITY_LABEL_KEY: "d" * 32} if mismatch == "identity" else labels,
+    )
+    owner = "other@example.com" if mismatch == "owner" else _OWNER
+    candidate = orchestration._stopped_role_sandbox(old.id, successor, owner, conversations, hosts)
+    assert candidate is None
+
+
+@pytest.mark.parametrize("race", ["shared", "generation", "undo", "archived"])
+async def test_archived_host_handoff_requires_exclusive_unchanged_binding(db_uri, race):
+    from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
+    from tests.factory.test_session_ids import _project
+
+    project = _project(db_uri)
+    labels = {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID}
+    _, hosts, conversations, previous = await _archived_session_on_a_sandbox(db_uri, labels=labels)
+    conversations.set_conversation_project(previous.id, project)
+    previous = conversations.get_conversation(previous.id)
     host = hosts.get_host(previous.host_id)
-    successor = conversations.create_conversation()
-    other = conversations.create_conversation(host_id=previous.host_id, workspace="/other")
-    assert not conversations.handoff_archived_host(previous, successor, host, reuse=True)
-    conversations.clear_host_binding(other.id)
-    stale = replace(host, sandbox_id="previous-generation")
-    assert not conversations.handoff_archived_host(previous, successor, stale, reuse=True)
-    conversations.update_conversation(previous.id, archived=False)
+    successor = conversations.create_conversation(project_id=project, labels=labels)
+    assert SqlAlchemyProjectIdentityStore(db_uri).set_active_session(
+        project, LEAD_IDENTITY_UUID, successor.id
+    )
+    if race == "shared":
+        conversations.create_conversation(host_id=previous.host_id, workspace="/other")
+    elif race == "generation":
+        host = replace(host, sandbox_id="previous-generation")
+    elif race == "undo":
+        conversations.update_conversation(previous.id, archived=False)
+    else:
+        conversations.update_conversation(successor.id, archived=True)
     assert not conversations.handoff_archived_host(previous, successor, host, reuse=True)
     assert conversations.get_conversation(previous.id).host_id == host.host_id
     assert conversations.get_conversation(successor.id).host_id is None

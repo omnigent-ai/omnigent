@@ -65,6 +65,7 @@ from omnigent.server.session_instructions import register_session_instructions_p
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store import (
+    ARCHIVED_AT_LABEL_KEY,
     AUTO_COMPACT_WINDOW_LABEL_KEY,
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
     FACTORY_STARTED_BY_LABEL_KEY,
@@ -5674,35 +5675,55 @@ async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
         assert launches == []
 
 
-@pytest.mark.parametrize("state", ["healthy", "offline", "release-fails"])
+@pytest.mark.parametrize(
+    "state", ["healthy", "offline", "release-fails", "agent-changed", "undo-grace", "concurrent"]
+)
 async def test_restart_stopped_role_sandbox(
     client_for: Any, db_uri: str, state: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from omnigent.server.managed_hosts import ManagedSandboxConfig, ManagedSandboxDeployment
+    from omnigent.server.routes.sessions import routes_core
     from tests.server.helpers import FakeSandboxLauncher
-    from tests.server.scheduled.test_fire import _drain_managed_launches
     from tests.server.test_managed_hosts import _registering_host
 
     client = client_for("factory")
     app = client._transport.app
     factory = app.state.factory
+    store = factory.conversation_store
     hosts = app.state.host_store
-    launcher = FakeSandboxLauncher(on_host_start=_registering_host(hosts))
+    launches = []
+    schedule = routes_core._start_managed_launch_task
+
+    def track(*args, **kwargs):
+        task = schedule(*args, **kwargs)
+        launches.append(task)
+        return task
+
+    monkeypatch.setattr(routes_core, "_start_managed_launch_task", track)
+
+    def register(invocation):
+        if state == "agent-changed" and len(launcher.provisioned_names) == 2:
+            heartbeat = hosts.get_host(old.host_id).updated_at + 30
+            hosts.heartbeat(old.host_id, observed_at=heartbeat)
+        _registering_host(hosts)(invocation)
+
+    launcher = FakeSandboxLauncher(on_host_start=register)
     app.state.sandbox_config = ManagedSandboxDeployment.single(
         ManagedSandboxConfig(
             "https://sandbox.example.test", lambda: launcher, 3600, provider="modal"
         )
     )
     project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
-    SqlAlchemyProjectStore(db_uri).update(
+    projects = SqlAlchemyProjectStore(db_uri)
+    projects.update(
         project_id, config={"host_type": "managed", "agent_id": PROJECT_AGENT_ID}, user_id=ALICE
     )
 
     async def start():
         response = await _start(client, project_id, "orchestrator")
         assert response.status_code == 200, response.text
-        await _drain_managed_launches()
-        session = factory.conversation_store.get_conversation(response.json()["session_id"])
+        await asyncio.gather(*launches)
+        session = store.get_conversation(response.json()["session_id"])
         assert session.host_id and hosts.get_host(session.host_id)
         return session
 
@@ -5711,25 +5732,61 @@ async def test_restart_stopped_role_sandbox(
             f"/v1/projects/{project_id}/identities/orchestrator/session/stop", headers=HEADERS
         )
         assert stopped.json()["stopped"]
+        if state != "undo-grace":
+            store.set_labels(stopped.json()["session_id"], {ARCHIVED_AT_LABEL_KEY: "1"})
 
     old = await start()
+    if state == "undo-grace":
+        store.set_runner_id(old.id, "old-runner")
     await stop()
-    if state != "healthy":
+    if state == "agent-changed":
+        projects.update(
+            project_id,
+            config={"host_type": "managed", "agent_id": IDENTITY_AGENT_ID},
+            user_id=ALICE,
+        )
+    if state in {"offline", "release-fails"}:
         hosts.set_offline(old.host_id)
     released = []
 
     def terminate(sandbox_id: str) -> None:
         active = factory.identities.get_identity(project_id, "orchestrator").active_session_id
-        released.append(
-            (sandbox_id, active, factory.conversation_store.get_conversation(active).host_id)
-        )
+        released.append((sandbox_id, active, store.get_conversation(active).host_id))
         if state == "release-fails":
             raise RuntimeError("provider unavailable")
 
     monkeypatch.setattr(launcher, "terminate", terminate)
+    if state == "concurrent":
+        # Two independent creators. The HTTP loser stays unarchived and launches first.
+        _use_role_form(client, "http")
+        peer = client_for("factory")
+        peer._transport.app.state.sandbox_config = app.state.sandbox_config
+        create = app.state.role_sessions.create
+        launch = routes_core._run_managed_launch
+        winner = None
+
+        async def race(request):
+            nonlocal winner
+            winner = await _start(peer, project_id, "orchestrator")
+            return await create(request)
+
+        async def launch_loser_first(**kwargs):
+            if kwargs["host_store"] is not hosts:
+                await asyncio.wait_for(loser_done.wait(), timeout=5)
+            await launch(**kwargs)
+            loser_done.set()
+
+        loser_done = asyncio.Event()
+        monkeypatch.setattr(app.state.role_sessions, "create", race)
+        monkeypatch.setattr(routes_core, "_run_managed_launch", launch_loser_first)
     new = await start()
     assert new.id != old.id
-    if state == "healthy":
+    if state == "concurrent":
+        assert len(launcher.provisioned_names) == 2
+        assert new.id == winner.json()["session_id"]
+        assert new.host_id == old.host_id
+        assert released == []
+    elif state == "healthy":
         assert len(launcher.provisioned_names) == 1
         assert (new.host_id, new.workspace) == (old.host_id, old.workspace)
         await stop()

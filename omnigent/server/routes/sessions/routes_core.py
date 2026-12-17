@@ -1485,9 +1485,7 @@ def register_core_routes(
             host_id=requested_host_id,
             sandbox_profiles=profile_catalog,
             held_runner_id=held_runner_id,
-            role_restart=(request.app.state.factory, stopped_session_id)
-            if stopped_session_id
-            else None,
+            stopped_session_id=stopped_session_id,
         )
         _start_managed_launch_task(
             session_id,

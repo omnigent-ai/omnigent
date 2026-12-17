@@ -56,6 +56,7 @@ from omnigent.db.db_models import (
     SqlPolicy,
     SqlPreference,
     SqlProject,
+    SqlProjectIdentity,
     SqlSessionPermission,
     SqlUser,
     SqlUserDailyCost,
@@ -7673,7 +7674,6 @@ class SqlAlchemyConversationStore(ConversationStore):
                 or row.sandbox_id != host.sandbox_id
                 or row.sandbox_provider != host.sandbox_provider
                 or row.status != encode_host_status(host.status)
-                or (not reuse and row.updated_at != host.updated_at)
                 or host_has_bindings_in_session(session, row, except_conversation_id=previous.id)
             ):
                 return False
@@ -7694,18 +7694,37 @@ class SqlAlchemyConversationStore(ConversationStore):
                 or (not reuse and target.host_id in (None, host.host_id))
             ):
                 return False
+            active = session.scalar(
+                select(SqlProjectIdentity.active_session_id)
+                .where(
+                    SqlProjectIdentity.workspace_id == workspace,
+                    SqlProjectIdentity.project_id == target.project_id,
+                    SqlProjectIdentity.id == successor.labels.get(PROJECT_IDENTITY_LABEL_KEY),
+                )
+                .with_for_update()
+            )
+            if active != target.id:
+                return False
             with self._profile_label_session(
                 session, operation="handoff_archived_host"
             ) as conversations:
-                archived = conversations.get(
-                    SqlConversation, (workspace, previous.id), with_for_update=True
+                archived = dict(
+                    conversations.execute(
+                        select(SqlConversation.id, SqlConversation.archived)
+                        .where(
+                            SqlConversation.workspace_id == workspace,
+                            SqlConversation.id.in_((source.id, target.id)),
+                        )
+                        .with_for_update()
+                    )
+                    .tuples()
+                    .all()
                 )
-                if archived is None or not archived.archived:
+                if archived.get(source.id) is not True or archived.get(target.id) is not False:
                     return False
                 if reuse:
                     target.host_id, target.workspace = source.host_id, source.workspace
                     target.git_branch = source.git_branch
-                # Keep the old runner addressable for its deferred archive teardown.
                 source.host_id = source.workspace = source.git_branch = None
                 return True
 

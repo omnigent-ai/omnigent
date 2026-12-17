@@ -35,6 +35,7 @@ from omnigent.db.db_models import current_workspace_id
 from omnigent.db.utils import (
     generate_agent_id,
     generate_task_id,
+    now_epoch,
     rollback_shared_reads,
     shared_read_scope,
 )
@@ -512,6 +513,7 @@ from omnigent.spec.types import (
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.conversation_store import (
+    ARCHIVED_AT_LABEL_KEY,
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
     CREATED_BY_SESSION_LABEL_KEY,
     MUTED_LABEL_KEY,
@@ -5844,6 +5846,7 @@ def _stopped_role_sandbox(
     previous = conversations.get_conversation(
         stopped_session_id,
         label_keys=(
+            ARCHIVED_AT_LABEL_KEY,
             PROJECT_IDENTITY_LABEL_KEY,
             MANAGED_REPO_LABEL_KEY,
             f"{MANAGED_REPO_LABEL_KEY}.0",
@@ -5882,8 +5885,16 @@ def _can_reuse_role_sandbox(
     provider: str | None,
     profile: dict[str, Any] | None,
 ) -> bool:
+    from omnigent.server.routes import sessions as _facade
     from omnigent.stores.sandbox_profile_store import profile_from_labels, same_profile_identity
 
+    # Archive defers runner teardown through Undo. The label truncates to whole seconds.
+    archived_at = previous.labels.get(ARCHIVED_AT_LABEL_KEY, "")
+    if (
+        not archived_at.isdigit()
+        or now_epoch() - int(archived_at) <= _facade._ARCHIVE_STOP_UNDO_GRACE_S
+    ):
+        return False
     saved = profile_from_labels(previous.labels)
     return bool(
         host_is_live(host)
@@ -5921,7 +5932,7 @@ async def _run_managed_launch(
     held_runner_id: str | None = None,
     adopt_default_profile: bool = False,
     keyed_wake: bool | None = None,
-    role_restart: tuple[FactoryRuntime, str] | None = None,
+    stopped_session_id: str | None = None,
 ) -> None:
     """
     Provision a managed sandbox for a session in the background.
@@ -5993,7 +6004,7 @@ async def _run_managed_launch(
     :param adopt_default_profile: Whether a relaunch whose host has no
         recorded profile takes the provider's default, as a scheduled
         fire's session reset does.
-    :param role_restart: Factory and the stopped session whose sandbox may be reused.
+    :param stopped_session_id: The stopped Factory role session whose sandbox may be reused.
     :param keyed_wake: On a relaunch, whether the host routes by its own id (see
         :func:`_managed_wake_is_keyed`), or ``None`` to read it from the session's labels.
     """
@@ -6108,8 +6119,7 @@ async def _run_managed_launch(
         )
     reused = None
     stale = None
-    if role_restart is not None and saved_conversation is not None:
-        factory, stopped_session_id = role_restart
+    if stopped_session_id is not None and saved_conversation is not None:
         try:
             candidate = await asyncio.to_thread(
                 _stopped_role_sandbox,
@@ -6128,7 +6138,7 @@ async def _run_managed_launch(
                     provider or sandbox_config.default.provider,
                     profile,
                 ):
-                    stale = factory, previous, host
+                    stale = candidate
                 elif previous.workspace and await asyncio.to_thread(
                     conversation_store.handoff_archived_host,
                     previous,
@@ -6191,26 +6201,17 @@ async def _run_managed_launch(
             held_runner_id=held_runner_id,
             reused=reused is not None,
         )
-        if stale is not None and saved_conversation is not None and saved_conversation.project_id:
+        if stale is not None and saved_conversation is not None:
             from omnigent.server.managed_hosts import terminate_managed_host
 
-            factory, previous, host = stale
+            previous, host = stale
             try:
-                identity = await asyncio.to_thread(
-                    factory.identities.get_identity,
-                    saved_conversation.project_id,
-                    saved_conversation.labels[PROJECT_IDENTITY_LABEL_KEY],
-                )
-                if (
-                    identity is not None
-                    and identity.active_session_id == session_id
-                    and await asyncio.to_thread(
-                        conversation_store.handoff_archived_host,
-                        previous,
-                        saved_conversation,
-                        host,
-                        reuse=False,
-                    )
+                if await asyncio.to_thread(
+                    conversation_store.handoff_archived_host,
+                    previous,
+                    saved_conversation,
+                    host,
+                    reuse=False,
                 ):
                     await terminate_managed_host(
                         host, host_store, sandbox_config, keep_if_bound=True
