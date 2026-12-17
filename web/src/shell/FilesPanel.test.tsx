@@ -1713,6 +1713,7 @@ describe("FilesPanel browse location", () => {
     fireEvent.pointerDown(up);
     fireEvent.click(up);
     expect(screen.getByRole("tooltip")).toHaveTextContent(SANDBOXED_REASON);
+    expect(screen.getByText("proj")).toBeInTheDocument();
     expect(useAllFilesMock).not.toHaveBeenCalledWith(
       "conv_confined",
       expect.anything(),

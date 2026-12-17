@@ -35,6 +35,8 @@ from playwright.sync_api import Page, Route, expect
 
 from tests.e2e_ui.conftest import fetch_with_retry, open_right_rail
 
+_HOSTLESS_REASON = "Only a session with a host can browse outside its workspace."
+
 
 def _seed_file(base_url: str, session_id: str, path: str) -> None:
     response = httpx.put(
@@ -139,7 +141,8 @@ def test_files_panel_double_click_opens_a_folder_as_the_working_folder(
     Finder's contract, driven through the real server, runner, and filesystem:
     the panel asks for the folder, the runner lists it, and the tree redraws at
     the new root. A single click must still only expand the row, or the tree
-    would be unusable.
+    would be unusable. Back at the root, the up-arrow explains why it can't
+    leave the workspace of a session with no host.
 
     The wire form this navigation uses (relative, so a non-owner is not refused)
     is pinned separately, by the collaborator test in
@@ -189,51 +192,20 @@ def test_files_panel_double_click_opens_a_folder_as_the_working_folder(
     expect(row).to_be_visible(timeout=30_000)
     expect(rail.get_by_text(root.name, exact=True)).to_be_visible()
 
-
-def test_files_panel_parent_button_explains_why_it_is_unavailable_at_the_workspace_root(
-    seeded_session: tuple[str, str],
-    request: pytest.FixtureRequest,
-) -> None:
-    """At the root of a session that cannot browse outside its workspace, the
-    dimmed up-arrow stays put but tells the user why when pointed at.
-
-    A disabled button takes no pointer events, so whether its tooltip can open
-    is a real-browser distinction rather than a jsdom one.
-    """
-    base_url, session_id = seeded_session
-    _seed_file(base_url, session_id, "parent-button-demo/inside.txt")
-    request.addfinalizer(
-        lambda: _delete_seeded(base_url, session_id, "parent-button-demo/inside.txt")
-    )
-    env = httpx.get(
-        f"{base_url}/v1/sessions/{session_id}/resources/environments/default", timeout=10.0
-    )
-    env.raise_for_status()
-    root_name = Path(env.json()["metadata"]["root"]).name
-
-    page: Page = request.getfixturevalue("page")
-    page.goto(f"{base_url}/c/{session_id}")
-    open_right_rail(page)
-    rail = page.get_by_role("complementary", name="Workspace")
-    rail.get_by_role("tab", name=re.compile("^Files")).click()
-
-    row = rail.get_by_role("button", name="parent-button-demo/", exact=True)
-    expect(row).to_be_visible(timeout=30_000)
-    expect(rail.get_by_text(root_name, exact=True)).to_be_visible()
-    up = rail.get_by_role("button", name="Go to parent folder")
+    # With no host, the root's up-arrow stays put and says why, before and after a click.
+    # A disabled button takes no pointer events, so this needs a real browser.
     expect(up).to_be_disabled()
-
+    row.hover()
     # Raw mouse input, because Playwright's actionability checks refuse a disabled target.
     box = up.bounding_box()
     assert box is not None
-    x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
-    page.mouse.move(x, y)
-    page.mouse.click(x, y)
-
+    page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
     tooltip = page.locator('[data-slot="tooltip-content"]')
-    expect(tooltip).to_be_visible(timeout=5_000)
-    expect(tooltip).not_to_have_text("Back one folder")
-    expect(rail.get_by_text(root_name, exact=True)).to_be_visible()
+    expect(tooltip).to_contain_text(_HOSTLESS_REASON, timeout=5_000)
+    page.mouse.down()
+    page.mouse.up()
+    expect(tooltip).to_contain_text(_HOSTLESS_REASON)
+    expect(rail.get_by_text(root.name, exact=True)).to_be_visible()
     expect(row).to_be_visible()
 
 
