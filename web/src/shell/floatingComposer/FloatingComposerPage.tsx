@@ -49,13 +49,12 @@ function sayReady() {
 }
 
 /**
- * Holds back interval refetches until the panel is first shown. The shell builds the panel hidden
- * ahead of the first open, and a hidden window it never showed still reports itself visible, so
- * without this every poll ran for a panel nobody opened. Queries still fetch once as they mount,
- * so the first open shows loaded data; from then on polling follows the document's visibility,
- * as in any tab.
+ * Holds interval refetches back until the panel is shown: the shell builds it hidden, and a window
+ * it never showed still reports itself visible. Once shown, polling follows visibility again.
  */
 function pausePollingUntilShown() {
+  // Shown and focused before this page mounted, so the shell's word was lost: nothing to hold.
+  if (document.hasFocus()) return;
   focusManager.setFocused(false);
   let stopShown: (() => void) | undefined;
   const release = () => {
@@ -64,8 +63,7 @@ function pausePollingUntilShown() {
     focusManager.setFocused(undefined);
   };
   stopShown = floatingComposerBridge()?.onShown?.(release);
-  // An older shell never says it showed the panel, and a word sent while this page loaded is
-  // lost; the window taking the focus stands in.
+  // An older shell never says it showed the panel; taking the focus stands in.
   window.addEventListener("focus", release);
   return release;
 }

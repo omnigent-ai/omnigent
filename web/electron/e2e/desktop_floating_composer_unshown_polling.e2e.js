@@ -2,7 +2,8 @@
 // may fetch what it needs once, but must not keep polling the server; once shown, it polls as usual.
 //
 // The real shell builds the panel only on macOS, so a preload reports macOS to main.js and keeps
-// the ⇧⌘Space handler; the test presses the shortcut through it. Everything else is real: main.js,
+// the ⇧⌘Space handler; the test presses the shortcut through it. Another turns off Playwright's
+// focus emulation for the panel, so its page sees its real focus. Everything else is real: main.js,
 // the panel window's options and preload, the server and its built SPA.
 //
 // Run from web/electron after building the SPA:
@@ -26,6 +27,8 @@ const SHORTCUT = "CommandOrControl+Shift+Space";
 const INITIAL_FETCH_MS = 15_000;
 /** Longer than the SPA's slowest poll here (hosts, inbox and projects refetch every 60 s). */
 const WATCH_MS = 80_000;
+/** A query the panel polls, checked for its first fetch and for polling once shown. */
+const POLLED_ROUTE = "GET /v1/hosts";
 
 function sleep(ms) {
   return new Promise((resolve) => {
@@ -77,8 +80,11 @@ async function panelState(electronApp, panelPage) {
         .map((win) => win.isVisible()),
     PANEL_PATH,
   );
-  const visibility = await panelPage.evaluate(() => document.visibilityState);
-  return { windowVisible: visible, visibility };
+  const page = await panelPage.evaluate(() => ({
+    visibility: document.visibilityState,
+    focused: document.hasFocus(),
+  }));
+  return { windowVisible: visible, ...page };
 }
 
 function panelRequestsBetween(requests, from, to) {
@@ -109,7 +115,9 @@ it(
         recordDir: path.join(tmpDir, "pages"),
         userDataDir: path.join(tmpDir, "profile"),
         displayCapture: false,
-        preload: [path.join(__dirname, "fixtures", "reportMacPlatform.cjs")],
+        preload: ["reportMacPlatform.cjs", "realPanelFocus.cjs"].map((fixture) =>
+          path.join(__dirname, "fixtures", fixture),
+        ),
       });
       const { electronApp } = app;
       requests = recordRequests(electronApp);
@@ -125,6 +133,10 @@ it(
       const built = await panelState(electronApp, panelPage);
       console.log("panel built:", built);
       assert.equal(built.windowVisible, false, "the panel is built hidden");
+      assert.ok(
+        requests.some(({ window, route }) => window === "panel" && route === POLLED_ROUTE),
+        "the panel fetched what it shows before its first open",
+      );
 
       await sleep(WATCH_MS);
       marks.shown = Date.now();
@@ -139,12 +151,21 @@ it(
         marks.shown,
       );
       console.log("unshown panel, after its first fetches:", countByRoute(unshownPolls));
+      assert.deepEqual(
+        countByRoute(unshownPolls),
+        {},
+        "a panel nobody has opened polls the server",
+      );
 
       // ⇧⌘Space, through main.js's own handler.
-      await electronApp.evaluate(
-        (_electron, shortcut) => global.omnigentTestShortcutPresses.get(shortcut)(),
-        SHORTCUT,
-      );
+      await electronApp.evaluate((_electron, shortcut) => {
+        const press = global.omnigentTestShortcutPresses.get(shortcut);
+        if (!press) {
+          const registered = [...global.omnigentTestShortcutPresses.keys()].join(", ");
+          throw new Error(`main.js registered no ${shortcut}; it registered: ${registered}`);
+        }
+        press();
+      }, SHORTCUT);
       await eventually(
         async () => (await panelState(electronApp, panelPage)).windowVisible,
         "the panel on screen",
@@ -156,12 +177,10 @@ it(
       const shownPolls = panelRequestsBetween(requests, marks.shown + INITIAL_FETCH_MS, marks.end);
       console.log("shown panel, after its first 15 s:", countByRoute(shownPolls));
 
-      assert.deepEqual(
-        countByRoute(unshownPolls),
-        {},
-        "a panel nobody has opened polls the server",
+      assert.ok(
+        shownPolls.some(({ route }) => route === POLLED_ROUTE),
+        "an open panel keeps polling",
       );
-      assert.ok(shownPolls.length > 0, "an open panel keeps its data fresh");
     } finally {
       if (RECORD_DIR) {
         fs.mkdirSync(RECORD_DIR, { recursive: true });

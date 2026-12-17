@@ -1,7 +1,7 @@
-import { focusManager } from "@tanstack/react-query";
+import { focusManager, QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { useEffect, useState } from "react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const bridge = vi.hoisted(() => ({
   openInMainWindow: vi.fn(),
@@ -197,32 +197,84 @@ describe("FloatingComposerPage", () => {
     }
   });
 
-  it("holds back polling in a panel built hidden until the shell shows it", () => {
-    try {
-      const page = render(<FloatingComposerPage />);
-      // Built ahead and never shown: interval refetches skip their ticks.
-      expect(focusManager.isFocused()).toBe(false);
-      for (const [listener] of vi.mocked(bridge.onShown).mock.calls) act(() => listener());
-      // Shown: polling follows the document's visibility again, as in any tab.
-      expect(focusManager.isFocused()).toBe(true);
-      page.unmount();
-    } finally {
-      focusManager.setFocused(undefined);
+  describe("polling", () => {
+    // A query polling every second alongside the panel, like the composer's hosts and models.
+    function renderWithPoll() {
+      const poll = vi.fn(async () => poll.mock.calls.length);
+      function Poll() {
+        useQuery({ queryKey: ["poll"], queryFn: poll, refetchInterval: 1_000 });
+        return null;
+      }
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const page = render(
+        <QueryClientProvider client={client}>
+          <FloatingComposerPage />
+          <Poll />
+        </QueryClientProvider>,
+      );
+      return { poll, page };
     }
-  });
 
-  it("lets polling resume when an older shell's panel takes the focus", () => {
-    const onShown = bridge.onShown;
-    try {
-      Reflect.deleteProperty(bridge, "onShown");
-      render(<FloatingComposerPage />);
-      expect(focusManager.isFocused()).toBe(false);
-      act(() => window.dispatchEvent(new Event("focus")));
-      expect(focusManager.isFocused()).toBe(true);
-    } finally {
-      Object.assign(bridge, { onShown });
-      focusManager.setFocused(undefined);
+    async function wait(ms: number) {
+      await act(() => vi.advanceTimersByTimeAsync(ms));
     }
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+      focusManager.setFocused(undefined);
+    });
+
+    it("fetches once in a panel built hidden, and polls once the shell shows it", async () => {
+      vi.spyOn(document, "hasFocus").mockReturnValue(false);
+      const { poll } = renderWithPoll();
+      await wait(5_000);
+      expect(poll).toHaveBeenCalledTimes(1);
+      for (const [shown] of vi.mocked(bridge.onShown).mock.calls) act(() => shown());
+      await wait(3_000);
+      expect(poll.mock.calls.length).toBeGreaterThanOrEqual(3);
+    });
+
+    it("polls once an older shell's panel takes the focus", async () => {
+      const onShown = bridge.onShown;
+      try {
+        Reflect.deleteProperty(bridge, "onShown");
+        vi.spyOn(document, "hasFocus").mockReturnValue(false);
+        const { poll } = renderWithPoll();
+        await wait(5_000);
+        expect(poll).toHaveBeenCalledTimes(1);
+        act(() => window.dispatchEvent(new Event("focus")));
+        await wait(3_000);
+        expect(poll.mock.calls.length).toBeGreaterThanOrEqual(3);
+      } finally {
+        Object.assign(bridge, { onShown });
+      }
+    });
+
+    it("polls in a panel already shown and focused when its page mounts", async () => {
+      // The shell's word came before this page could hear it, and no other comes.
+      vi.spyOn(document, "hasFocus").mockReturnValue(true);
+      const { poll } = renderWithPoll();
+      await wait(3_000);
+      expect(poll.mock.calls.length).toBeGreaterThanOrEqual(3);
+    });
+
+    it("lets the rest of the app poll again if the page goes away before it's shown", async () => {
+      vi.spyOn(document, "hasFocus").mockReturnValue(false);
+      const stopShown = vi.fn();
+      vi.mocked(bridge.onShown)
+        .mockReturnValueOnce(() => {})
+        .mockReturnValueOnce(stopShown);
+      const { page } = renderWithPoll();
+      expect(focusManager.isFocused()).toBe(false);
+      page.unmount();
+      expect(focusManager.isFocused()).toBe(true);
+      expect(stopShown).toHaveBeenCalledTimes(1);
+    });
   });
 
   it("hides on Escape and keeps what was typed", () => {
