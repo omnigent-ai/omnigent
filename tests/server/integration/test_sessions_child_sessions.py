@@ -3002,6 +3002,7 @@ async def test_side_chat_settings_support_follows_parent_runner_handshake(
     from unittest.mock import AsyncMock
 
     from omnigent.harnesses.codex_native.side_chat import CAP_SIDE_CHAT_SETTINGS
+    from tests._helpers.statements import recorded_statements
 
     registry = app.state.tunnel_registry
     monkeypatch.setattr(sessions_module, "_get_runner_client", AsyncMock(return_value=None))
@@ -3034,11 +3035,17 @@ async def test_side_chat_settings_support_follows_parent_runner_handshake(
     assert child.status_code == 202, child.text
     child_id = child.json()["child_session_id"]
     store.set_runner_id(child_id, "runner_stale")
-    response = await client.get(f"/v1/sessions/{child_id}")
+    with recorded_statements(db_uri, own_work_only=True) as statements:
+        response = await client.get(f"/v1/sessions/{child_id}")
     assert response.status_code == 200, response.text
     assert response.json()["side_chat_settings_supported"] is supported
     resume_label = "omnigent.codex_native.side_chat_resume"
     assert response.json()["labels"][resume_label] == str(supported).lower()
+    # One point read for the child, one for both parent capabilities.
+    reads = [
+        sql for sql in statements if "FROM conversations" in sql and "conversations.id =" in sql
+    ]
+    assert len(reads) == 2, reads
     assert resume_label not in store.get_conversation(child_id).labels
     assert (await client.get(f"/v1/sessions/{parent['id']}")).json()[
         "side_chat_settings_supported"

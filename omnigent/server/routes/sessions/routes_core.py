@@ -5559,9 +5559,15 @@ def register_core_routes(
             and (model_override is not None or clear_model or effort is not None or clear_effort)
         ):
             assert conv is not None
-            if not await _runner_supports_side_chat_settings(
-                conv, conversation_store, getattr(request.app.state, "tunnel_registry", None)
-            ):
+            registry = getattr(request.app.state, "tunnel_registry", None)
+            parent = (
+                await asyncio.to_thread(
+                    conversation_store.get_conversation, conv.parent_conversation_id
+                )
+                if registry is not None and conv.parent_conversation_id
+                else None
+            )
+            if not _runner_supports_side_chat_settings(parent, registry):
                 raise OmnigentError(
                     "This runner cannot apply side-chat settings. Update the host and restart the session.",
                     code=ErrorCode.RUNNER_UNAVAILABLE,

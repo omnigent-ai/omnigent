@@ -6787,27 +6787,16 @@ def _codex_side_chat_resume_supported(
     return host is not None and CAP_CODEX_SIDE_CHAT_RESUME in host.hello.capabilities
 
 
-async def _runner_supports_side_chat_settings(
-    conv: Conversation,
-    conversation_store: ConversationStore,
+def _runner_supports_side_chat_settings(
+    parent: Conversation | None,
     tunnel_registry: TunnelRegistry | None,
 ) -> bool:
-    """Read the parent runner's advertised support; a child's runner binding may be stale."""
+    """Use the parent runner's advertised support; a child's runner binding may be stale."""
     from omnigent.harnesses.codex_native.side_chat import CAP_SIDE_CHAT_SETTINGS
 
-    if (
-        tunnel_registry is None
-        or not _is_codex_native_subagent(conv)
-        or not is_side_chat_child(conv.labels)
-        or not conv.parent_conversation_id
-    ):
+    if tunnel_registry is None or parent is None or not parent.runner_id:
         return False
-    parent = await asyncio.to_thread(
-        conversation_store.get_conversation, conv.parent_conversation_id
-    )
-    connection = (
-        tunnel_registry.get(parent.runner_id) if parent is not None and parent.runner_id else None
-    )
+    connection = tunnel_registry.get(parent.runner_id)
     return connection is not None and CAP_SIDE_CHAT_SETTINGS in connection.hello.capabilities
 
 

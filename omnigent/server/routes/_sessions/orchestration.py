@@ -17547,9 +17547,6 @@ async def _get_session_snapshot(
             and response.family.representative_id == conv.id
         ):
             response.labels[PINNED_LABEL_KEY] = response.family.pinned_at or "1"
-    response.side_chat_settings_supported = await _runner_supports_side_chat_settings(
-        conv, conv_store, getattr(request.app.state, "tunnel_registry", None) if request else None
-    )
     from omnigent.harnesses.codex_native.side_chat import is_side_chat_child
 
     if (
@@ -17558,6 +17555,9 @@ async def _get_session_snapshot(
         and conv.parent_conversation_id is not None
     ):
         parent = await asyncio.to_thread(conv_store.get_conversation, conv.parent_conversation_id)
+        response.side_chat_settings_supported = _runner_supports_side_chat_settings(
+            parent, getattr(request.app.state, "tunnel_registry", None) if request else None
+        )
         supported = _codex_side_chat_resume_supported(
             parent,
             getattr(request.app.state, "runner_router", None) if request else None,
