@@ -802,18 +802,23 @@ async def test_only_a_persons_own_top_level_create_may_skip_approval(
         )
 
 
+@pytest.mark.parametrize("via", ["agent", "config-path"])
 @pytest.mark.parametrize(
     ("parent_mode", "child_mode"),
     [("acceptEdits", "acceptEdits"), ("bypassPermissions", "bypassPermissions"), ("plan", None)],
 )
 async def test_acp_sub_agent_starts_in_its_parents_mode(
-    client: httpx.AsyncClient, parent_mode: str, child_mode: str | None
+    client: httpx.AsyncClient, parent_mode: str, child_mode: str | None, via: str
 ) -> None:
     """A child with no mode of its own takes its parent's, Skip permissions included.
 
     Plan stays with the parent, as for native children, so its child keeps the agent default.
+    A child from an agent or from an uploaded config (``config_path``) inherits alike.
     """
+    import json
+
     from omnigent.runtime import get_conversation_store
+    from tests.server.helpers import build_agent_bundle
 
     agent = await create_test_agent(client)
     parent = await client.post(
@@ -828,16 +833,30 @@ async def test_acp_sub_agent_starts_in_its_parents_mode(
     # The child shares its parent's runner, so it runs on the parent's host.
     get_conversation_store().set_runner_id(parent.json()["id"], "runner-parent")
 
-    child = await client.post(
-        "/v1/sessions",
-        json={
-            "agent_id": agent["id"],
-            "harness_override": "antigravity-acp",
-            "parent_session_id": parent.json()["id"],
-        },
-    )
+    if via == "agent":
+        child = await client.post(
+            "/v1/sessions",
+            json={
+                "agent_id": agent["id"],
+                "harness_override": "antigravity-acp",
+                "parent_session_id": parent.json()["id"],
+            },
+        )
+    else:
+        bundle = build_agent_bundle(
+            name="acp-child",
+            executor={"type": "omnigent", "config": {"harness": "antigravity-acp"}},
+            include_llm=False,
+        )
+        child = await client.post(
+            "/v1/sessions",
+            data={"metadata": json.dumps({"parent_session_id": parent.json()["id"]})},
+            files={"bundle": ("agent.tar.gz", bundle, "application/gzip")},
+        )
     assert child.status_code == 201, child.text
-    assert child.json()["labels"].get(ACP_PERMISSION_MODE_LABEL_KEY) == child_mode
+    child_id = child.json().get("id") or child.json()["session_id"]
+    labels = get_conversation_store().get_conversation(child_id).labels
+    assert labels.get(ACP_PERMISSION_MODE_LABEL_KEY) == child_mode
 
 
 async def test_acp_create_without_a_mode_keeps_the_label_absent(
