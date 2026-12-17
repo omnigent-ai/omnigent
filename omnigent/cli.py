@@ -7922,14 +7922,18 @@ def import_session_command(
             )
 
         trimmed = imported.trimmed
+        trimmed_item_count = imported.trimmed_item_count
         try:
             response = _post(imported.items)
             # A deployment's request-size cap can sit below the server's own limits.
-            suffix = (
-                from_last_compaction(imported.items)
-                if _import_rejected_as_too_large(response)
-                else None
-            )
+            suffix: tuple[NewConversationItem, ...] | None = None
+            if _import_rejected_as_too_large(response):
+                # A compaction the item cap cut off is found in the full history instead.
+                if imported.resend_items is not None:
+                    suffix = imported.resend_items
+                    trimmed_item_count = imported.resend_trimmed_item_count
+                else:
+                    suffix = from_last_compaction(imported.items)
             if suffix is not None:
                 response = _post(suffix)
                 trimmed = True
@@ -8017,7 +8021,7 @@ def import_session_command(
             "imported",
             item_count=item_count,
             link=conversation_url(base_url, session_id),
-            trimmed_item_count=imported.trimmed_item_count,
+            trimmed_item_count=trimmed_item_count,
             later_history_omitted=imported.later_history_omitted,
             trimmed=trimmed,
         )

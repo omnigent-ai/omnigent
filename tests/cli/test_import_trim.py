@@ -215,5 +215,122 @@ class CliTrimTest(LoaderTrimTestCase):
         post.assert_not_called()
 
 
+def write_pi_transcript(home: Path, session_id: str, entries: list[tuple[str, str]]) -> None:
+    """A Pi session whose branch holds ``entries``: prompts and compactions, as ``(kind, text)``.
+
+    A compaction keeps the transcript from its first entry, so its item carries every
+    prompt before it, as Pi's own resume does.
+    """
+    records: list[dict[str, Any]] = [
+        {"type": "session", "version": 3, "id": session_id, "cwd": "/repo"}
+    ]
+    parent: str | None = None
+    for n, (kind, text) in enumerate(entries):
+        entry_id = f"e{n}"
+        if kind == "compaction":
+            record: dict[str, Any] = {
+                "type": "compaction",
+                "id": entry_id,
+                "parentId": parent,
+                "summary": text,
+                "firstKeptEntryId": "e0",
+            }
+        else:
+            record = {
+                "type": "message",
+                "id": entry_id,
+                "parentId": parent,
+                "message": {"role": "user", "content": [{"type": "text", "text": text}]},
+            }
+        records.append(record)
+        parent = entry_id
+    path = home / ".pi" / "agent" / "sessions" / "project" / f"{session_id}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(json.dumps(record) for record in records) + "\n", encoding="utf-8")
+
+
+_PI_ID = "pi-resend-session"
+
+
+class CliResendTest(LoaderTrimTestCase):
+    """A request the server refuses as too large is re-sent from the last compaction.
+
+    The first request is refused here whatever it holds, as a proxy's size cap would
+    refuse it. The cap is 10 items, so a compaction the cap cut off is the case the
+    resend must find in the full history.
+    """
+
+    def _import_refusing_the_first_request(self) -> tuple[list[dict[str, Any]], Any]:
+        posts: list[dict[str, Any]] = []
+
+        def _post(url: str, *, json: dict[str, Any], **kwargs: Any) -> httpx.Response:
+            posts.append(json)
+            request = httpx.Request("POST", url)
+            if len(posts) == 1:
+                return httpx.Response(413, text="request too large", request=request)
+            body = {
+                "session_id": "conv_new",
+                "status": "imported",
+                "item_count": len(json["items"]),
+            }
+            return httpx.Response(201, json=body, request=request)
+
+        self.enterContext(mock.patch("omnigent.cli._resolve_attach_server", return_value=_BASE))
+        self.enterContext(mock.patch("httpx.post", side_effect=_post))
+        result = CliRunner().invoke(
+            cli,
+            ["import", "--harness", "pi", "--session", _PI_ID],
+            env={"HOME": str(self.home), "OMNIGENT_CONFIG_HOME": str(self.home / ".omnigent")},
+        )
+        assert result.exit_code == 0, result.output
+        return posts, result
+
+    def test_resend_from_a_compaction_the_cap_cut_off_sends_it(self) -> None:
+        # Items 0-8 are prompts, the compaction is item 9 (cut off), then three prompts.
+        entries = [("prompt", f"p{n}") for n in range(9)]
+        entries += [("compaction", "earlier work"), ("prompt", "p9"), ("prompt", "p10")]
+        entries += [("prompt", "p11")]
+        write_pi_transcript(self.home, _PI_ID, entries)
+        posts, result = self._import_refusing_the_first_request()
+        assert len(posts) == 2
+        resent = posts[1]["items"]
+        assert [item["type"] for item in resent] == ["compaction", "message", "message", "message"]
+        assert "Imported 4 item(s) into" in result.output
+        assert "left out" not in result.output
+        assert "history from the last compaction onward" in result.output
+
+    def test_resend_counts_what_it_left_out_of_the_suffix(self) -> None:
+        # The compaction is item 10, so the suffix (26 items) is over the cap by 16 items.
+        entries = [("prompt", f"p{n}") for n in range(10)]
+        entries += [("compaction", "earlier work")]
+        entries += [("prompt", f"q{n}") for n in range(25)]
+        write_pi_transcript(self.home, _PI_ID, entries)
+        posts, result = self._import_refusing_the_first_request()
+        resent = posts[1]["items"]
+        assert len(resent) == 10
+        assert resent[0]["type"] == "compaction"
+        assert resent[-1]["type"] == "error"
+        assert "the 17 later items were left out" in resent[-1]["data"]["message"]
+        assert (
+            "Imported 10 item(s) (later 17 left out: too long to import in full) into"
+            in result.output
+        )
+
+    def test_a_compaction_still_inside_the_cap_resends_as_before(self) -> None:
+        # The compaction is item 8, inside the cap, so the resend is the capped history's
+        # suffix from it, as it always was.
+        entries = [("prompt", f"p{n}") for n in range(8)]
+        entries += [("compaction", "earlier work")]
+        entries += [("prompt", f"q{n}") for n in range(5)]
+        write_pi_transcript(self.home, _PI_ID, entries)
+        posts, result = self._import_refusing_the_first_request()
+        resent = posts[1]["items"]
+        assert [item["type"] for item in resent] == ["compaction", "error"]
+        assert (
+            "Imported 2 item(s) (later 5 left out: too long to import in full) into"
+            in result.output
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -107,6 +107,12 @@ class LocalSessionImport:
     # uncounted amount of later history was left out; see
     # ``omnigent.session_import.local.IMPORT_READ_BUDGET_BYTES``.
     later_history_omitted: bool = False
+    # The history a resend from the last compaction sends, when the item cap cut that
+    # compaction off, already capped with its own notice (``None`` when
+    # ``from_last_compaction(items)`` is exact). ``resend_trimmed_item_count`` counts the
+    # items that resend left out.
+    resend_items: tuple[NewConversationItem, ...] | None = None
+    resend_trimmed_item_count: int = 0
 
     @property
     def title(self) -> str | None:

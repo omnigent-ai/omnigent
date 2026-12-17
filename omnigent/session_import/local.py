@@ -151,11 +151,38 @@ def cap_import_items(
 
 
 def _cap_session_items(session: LocalSessionImport) -> LocalSessionImport:
-    """Apply :func:`cap_import_items`."""
+    """Apply :func:`cap_import_items`, keeping the resend a too-large refusal needs.
+
+    The resend is computed from the whole history, before the cap drops anything.
+    """
     items, dropped = cap_import_items(session.items, max_items=IMPORT_MAX_ITEMS)
     if dropped == 0:
         return session
-    return dataclasses.replace(session, items=items, trimmed_item_count=dropped)
+    resend_items, resend_dropped = _resend_past_cap(session.items)
+    return dataclasses.replace(
+        session,
+        items=items,
+        trimmed_item_count=dropped,
+        resend_items=resend_items,
+        resend_trimmed_item_count=resend_dropped,
+    )
+
+
+def _resend_past_cap(
+    items: Sequence[NewConversationItem],
+) -> tuple[tuple[NewConversationItem, ...] | None, int]:
+    """The history from the latest compaction that the cap cut off, capped for a resend.
+
+    A request the server refuses as too large is re-sent from the last compaction.
+    The capped items keep that compaction only when it falls within the cap, so a
+    later one is cut off and the resend would fall back to an older compaction.
+    Returns ``(items, dropped)`` for the suffix from the full history's compaction,
+    or ``(None, 0)`` when the capped items already hold it and the resend is exact.
+    """
+    suffix = from_last_compaction(items)
+    if suffix is None or len(items) - len(suffix) < IMPORT_MAX_ITEMS - 1:
+        return None, 0
+    return cap_import_items(suffix, max_items=IMPORT_MAX_ITEMS)
 
 
 def _exceeds_compaction_trim_size(path: Path) -> bool:
