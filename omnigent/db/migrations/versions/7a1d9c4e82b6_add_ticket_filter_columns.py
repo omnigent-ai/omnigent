@@ -20,6 +20,7 @@ import sqlalchemy as sa
 from alembic import op
 
 from omnigent.db.db_models import Uuid16
+from omnigent.db.dialects import is_sqlite_family
 
 revision: str = "7a1d9c4e82b6"
 down_revision: str | None = "e65ac7910b42"
@@ -28,7 +29,6 @@ depends_on: tuple[str, ...] | None = None
 
 _TABLE = "project_tickets"
 _COLUMNS = (("owner_id", sa.String(256)), ("assignee_id", Uuid16()), ("kind", sa.String(64)))
-_SQLITE_FAMILY = frozenset({"sqlite", "cloudflare_d1"})
 _SQLITE_BOUNDS = {
     "owner_id": ("bytes", "<= 1024"),
     "assignee_id": ("uuid", "= 16"),
@@ -70,7 +70,7 @@ def upgrade() -> None:
     _publish_schema_changes()
     for name, column_type in _COLUMNS:
         if name not in {c["name"] for c in sa.inspect(op.get_bind()).get_columns(_TABLE)}:
-            if op.get_bind().dialect.name in _SQLITE_FAMILY:
+            if is_sqlite_family(op.get_bind()):
                 suffix, bound = _SQLITE_BOUNDS[name]
                 sql_type = "BLOB" if name == "assignee_id" else str(column_type)
                 # Inline checks preserve the table and match sqlite_value_checks.
