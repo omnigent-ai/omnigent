@@ -275,7 +275,10 @@ def test_large_json_patch_arguments_survive_the_policy_route(shape: str) -> None
     )
     encoded = json.dumps(arguments)
     assert len(encoded) > 64 * 1024
-    request = {"event": {"data": {"name": "apply_patch", "arguments": encoded, "cwd": _CWD}}}
+    # The Codex hook receives the tool input as the JSON string it was encoded into.
+    payload = {"hook_event_name": "PreToolUse", "cwd": _CWD, "tool_name": "apply_patch"}
+    request = hook_payload_to_evaluation_request("PreToolUse", {**payload, "tool_input": encoded})
+    assert request is not None
     event = _through_the_server(request)
     assert event["data"]["arguments"] == arguments
     assert _result(worktree_guard()(event, {})) == "ALLOW"

@@ -23,12 +23,41 @@ from omnigent.native import native_policy_hook
 from omnigent.native.native_policy_hook import (
     TOOL_FAILED_PAYLOAD_KEY,
     _is_login_redirect_or_unauthorized,
+    decode_json_object_arguments,
     evaluation_response_to_hook_output,
     fail_ask_hook_output,
     fail_closed_hook_output,
     hook_payload_to_evaluation_request,
     post_evaluate_with_retry,
 )
+
+# Valid JSON nested deeper than the decoder's recursion limit.
+_DEEPLY_NESTED_JSON = '{"path": ' + "[" * 10_000 + "]" * 10_000 + "}"
+
+
+@pytest.mark.parametrize(
+    ("arguments", "expected"),
+    [
+        ('{"command": "ls"}', {"command": "ls"}),
+        ('{"changes": [{"path": "a.py"}]}', {"changes": [{"path": "a.py"}]}),
+        ("*** Begin Patch\n*** End Patch\n", "*** Begin Patch\n*** End Patch\n"),
+        ('"just a string"', '"just a string"'),
+        ('["not", "an", "object"]', '["not", "an", "object"]'),
+        (_DEEPLY_NESTED_JSON, _DEEPLY_NESTED_JSON),
+        ({"command": "ls"}, {"command": "ls"}),
+    ],
+    ids=[
+        "json-object-decodes",
+        "nested-json-object-decodes",
+        "freeform-text-unchanged",
+        "json-string-unchanged",
+        "json-array-unchanged",
+        "deep-nesting-unchanged",
+        "dict-unchanged",
+    ],
+)
+def test_decode_json_object_arguments(arguments: object, expected: object) -> None:
+    assert decode_json_object_arguments(arguments) == expected
 
 
 def test_pre_tool_use_maps_to_phase_tool_call() -> None:

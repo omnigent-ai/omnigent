@@ -311,6 +311,26 @@ def _is_login_redirect_or_unauthorized(response: httpx.Response) -> bool:
     return "/oidc/" in location or "/.auth/" in location
 
 
+def decode_json_object_arguments(arguments: object) -> object:
+    """
+    Decode a JSON-object argument string; return anything else unchanged.
+
+    Producers call this before posting a ``PHASE_TOOL_CALL`` so structured
+    arguments travel as a dict in the body the server parses once. Free-form
+    text (e.g. Codex's patch text) and invalid or deeply nested JSON stay strings.
+
+    :param arguments: A tool call's ``arguments``, e.g. ``'{"command": "ls"}'``.
+    :returns: The decoded dict, or ``arguments`` itself.
+    """
+    if not isinstance(arguments, str):
+        return arguments
+    try:
+        decoded = json.loads(arguments)
+    except (ValueError, RecursionError):
+        return arguments
+    return decoded if isinstance(decoded, dict) else arguments
+
+
 def hook_payload_to_evaluation_request(
     hook_event: str,
     payload: dict[str, object],
@@ -367,7 +387,10 @@ def hook_payload_to_evaluation_request(
         return None
     tool_input = payload.get("tool_input") or {}
     if hook_event == _PRE_TOOL_USE:
-        data: dict[str, object] = {"name": tool_name, "arguments": tool_input}
+        data: dict[str, object] = {
+            "name": tool_name,
+            "arguments": decode_json_object_arguments(tool_input),
+        }
         # Codex's apply_patch names files by absolute path; the hook's cwd places them.
         cwd = payload.get("cwd")
         if isinstance(cwd, str):
