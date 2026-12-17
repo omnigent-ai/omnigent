@@ -222,3 +222,57 @@ def test_login_with_wrong_password_on_stdin_fails_and_stores_nothing(
     assert result.returncode != 0
     assert "Invalid username or password" in result.stdout + result.stderr
     assert not (home / ".omnigent" / "auth_tokens.json").exists()
+
+
+def test_host_signs_itself_in_from_the_environment(accounts_server: str, tmp_path: Path) -> None:
+    """``omnigent host`` with the login variables set connects with no stored login.
+
+    This is all a container has to start: there is no separate
+    ``omnigent login`` step and no terminal.
+    """
+    home = tmp_path / "home"
+    home.mkdir()
+    env = _client_env(home)
+    host_env = {
+        **env,
+        "OMNIGENT_LOGIN_USERNAME": _ADMIN_USERNAME,
+        "OMNIGENT_LOGIN_PASSWORD": _ADMIN_PASSWORD,
+    }
+    log_path = tmp_path / "host.log"
+
+    with open(log_path, "w") as log_handle:
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "omnigent.cli",
+                "host",
+                "--server",
+                accounts_server,
+                "--non-interactive",
+            ],
+            env=host_env,
+            cwd=str(_REPO_ROOT),
+            stdin=subprocess.DEVNULL,
+            stdout=log_handle,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        try:
+            deadline = time.monotonic() + _LOGIN_TIMEOUT_S
+            while time.monotonic() < deadline and proc.poll() is None:
+                if "Connected as" in log_path.read_text():
+                    break
+                time.sleep(0.5)
+            output = log_path.read_text()
+            assert "Connected as" in output, output[-3000:]
+            assert f"Logged in as {_ADMIN_USERNAME}" in output
+            _assert_stored_token_is_accepted(accounts_server, env)
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGTERM)
+                try:
+                    proc.wait(timeout=20)
+                except subprocess.TimeoutExpired:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    proc.wait(timeout=5)

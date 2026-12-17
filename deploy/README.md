@@ -295,8 +295,16 @@ printf '%s' "$PASSWORD" | omnigent login --username alice --password-stdin https
 
 `OMNIGENT_LOGIN_USERNAME` and `OMNIGENT_LOGIN_PASSWORD` do the same without
 stdin. No option takes the password itself, because command-line arguments are
-visible to other processes. Then start the host with
-`omnigent host https://your-host --non-interactive`.
+visible to other processes.
+
+With `OMNIGENT_LOGIN_PASSWORD` set, `omnigent host` also signs itself in when
+it holds no login the server still accepts, and waits for the server if it is
+not up yet, so a container only has to start the host:
+
+```bash
+OMNIGENT_LOGIN_USERNAME=alice OMNIGENT_LOGIN_PASSWORD=... \
+  omnigent host https://your-host --non-interactive
+```
 
 ### OIDC login client upgrades
 

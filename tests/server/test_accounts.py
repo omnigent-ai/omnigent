@@ -2094,6 +2094,176 @@ def test_cli_accounts_login_empty_password_stdin_fails_before_request(
     assert seen == []
 
 
+def _fake_me_probe(
+    monkeypatch: pytest.MonkeyPatch, status_code: int, body: dict[str, object]
+) -> list[dict[str, str]]:
+    """Fake the ``/v1/me`` probe and return the headers of each request to it.
+
+    :param monkeypatch: The test's monkeypatch fixture.
+    :param status_code: The status the probe answers with, e.g. ``401``.
+    :param body: The JSON body the probe answers with.
+    :returns: A list that receives the headers of every probe request.
+    """
+    import httpx as _httpx
+
+    probes: list[dict[str, str]] = []
+
+    class _FakeResponse:
+        def __init__(self) -> None:
+            self.status_code = status_code
+
+        def json(self) -> dict[str, object]:
+            return body
+
+    def fake_get(url: str, **kw: object) -> _FakeResponse:
+        assert url.endswith("/v1/me")
+        headers = kw["headers"]
+        assert isinstance(headers, dict)
+        probes.append(headers)
+        return _FakeResponse()
+
+    monkeypatch.setattr(_httpx, "get", fake_get)
+    return probes
+
+
+def test_host_env_login_does_nothing_without_password(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without ``OMNIGENT_LOGIN_PASSWORD`` the host pre-flight sends no request at all."""
+    from omnigent import cli as cli_mod
+
+    monkeypatch.delenv("OMNIGENT_LOGIN_PASSWORD", raising=False)
+    probes = _fake_me_probe(monkeypatch, 401, {"login_url": "/login"})
+    logins: list[str] = []
+    monkeypatch.setattr(cli_mod, "_accounts_login", lambda server, **_kw: logins.append(server))
+
+    cli_mod._ensure_accounts_login_from_env("http://localhost:8000")
+
+    assert probes == []
+    assert logins == []
+
+
+def test_host_env_login_signs_in_when_no_login_is_stored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An accounts server that answers 401 gets a sign in with the environment's username."""
+    from omnigent import cli as cli_mod
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("OMNIGENT_LOGIN_USERNAME", "alice")
+    monkeypatch.setenv("OMNIGENT_LOGIN_PASSWORD", "alice-pw-1234")
+    probes = _fake_me_probe(monkeypatch, 401, {"user_id": None, "login_url": "/login"})
+    logins: list[tuple[str, object]] = []
+    monkeypatch.setattr(
+        cli_mod,
+        "_accounts_login",
+        lambda server, **kw: logins.append((server, kw.get("username"))),
+    )
+
+    cli_mod._ensure_accounts_login_from_env("http://localhost:8000")
+
+    assert len(probes) == 1
+    assert logins == [("http://localhost:8000", "alice")]
+
+
+def test_host_env_login_keeps_a_login_the_server_accepts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stored token the server answers 200 to is sent on the probe and kept."""
+    import time
+
+    from omnigent import cli as cli_mod
+    from omnigent import cli_auth
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("OMNIGENT_LOGIN_PASSWORD", "alice-pw-1234")
+    cli_auth.store_token(
+        server_url="http://localhost:8000",
+        token="stored.jwt.token",
+        user_id="alice",
+        expires_at=time.time() + 3600,
+    )
+    probes = _fake_me_probe(monkeypatch, 200, {"user_id": "alice"})
+    logins: list[str] = []
+    monkeypatch.setattr(cli_mod, "_accounts_login", lambda server, **_kw: logins.append(server))
+
+    cli_mod._ensure_accounts_login_from_env("http://localhost:8000")
+
+    assert [p.get("Authorization") for p in probes] == ["Bearer stored.jwt.token"]
+    assert logins == []
+
+
+def test_host_env_login_leaves_other_auth_modes_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A 401 that does not point at the accounts login page (OIDC) is not signed in to."""
+    from omnigent import cli as cli_mod
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("OMNIGENT_LOGIN_PASSWORD", "alice-pw-1234")
+    _fake_me_probe(monkeypatch, 401, {"user_id": None, "login_url": "/auth/login"})
+    logins: list[str] = []
+    monkeypatch.setattr(cli_mod, "_accounts_login", lambda server, **_kw: logins.append(server))
+
+    cli_mod._ensure_accounts_login_from_env("http://localhost:8000")
+
+    assert logins == []
+
+
+def test_host_env_login_fails_when_the_server_is_unreachable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unreachable server is an error, so a supervisor restarts the host and retries."""
+    import click
+    import httpx as _httpx
+
+    from omnigent import cli as cli_mod
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("OMNIGENT_LOGIN_PASSWORD", "alice-pw-1234")
+
+    def fake_get(url: str, **_kw: object) -> None:
+        raise _httpx.ConnectError("connection refused")
+
+    monkeypatch.setattr(_httpx, "get", fake_get)
+
+    with pytest.raises(click.ClickException, match="Could not reach"):
+        cli_mod._ensure_accounts_login_from_env("http://localhost:8000")
+
+
+def test_host_env_login_waits_for_the_server_when_asked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With ``wait_for_server`` an unreachable server is retried until it answers."""
+    import httpx as _httpx
+
+    from omnigent import cli as cli_mod
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("OMNIGENT_LOGIN_PASSWORD", "alice-pw-1234")
+    monkeypatch.setattr(cli_mod, "_ENV_LOGIN_RETRY_SECONDS", 0.0)
+    attempts = {"n": 0}
+
+    class _FakeResponse:
+        status_code = 401
+
+        def json(self) -> dict[str, object]:
+            return {"user_id": None, "login_url": "/login"}
+
+    def fake_get(url: str, **_kw: object) -> _FakeResponse:
+        attempts["n"] += 1
+        if attempts["n"] < 3:
+            raise _httpx.ConnectError("connection refused")
+        return _FakeResponse()
+
+    monkeypatch.setattr(_httpx, "get", fake_get)
+    logins: list[str] = []
+    monkeypatch.setattr(cli_mod, "_accounts_login", lambda server, **_kw: logins.append(server))
+
+    cli_mod._ensure_accounts_login_from_env("http://localhost:8000", wait_for_server=True)
+
+    assert attempts["n"] == 3
+    assert logins == ["http://localhost:8000"]
+
+
 def test_cli_accounts_login_wrong_password_surfaces_clean_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

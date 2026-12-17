@@ -4360,6 +4360,71 @@ def _ensure_databricks_server_auth(server: str, *, non_interactive: bool = False
     )
 
 
+_ENV_LOGIN_RETRY_SECONDS = 5.0
+
+
+def _ensure_accounts_login_from_env(server: str, *, wait_for_server: bool = False) -> None:
+    """Sign in to an accounts server from the environment when no usable login is stored.
+
+    A host in a container or under a service manager has nobody to run
+    ``omnigent login`` for it. When ``OMNIGENT_LOGIN_PASSWORD`` is set, the
+    host signs itself in before it connects, with ``OMNIGENT_LOGIN_USERNAME``
+    (default ``"admin"``), so the host command is the only thing such a
+    deployment has to start. A stored login the server still accepts is
+    kept, and so is every server that is not in accounts mode. Without the
+    variable this does nothing.
+
+    :param server: Remote server base URL without a trailing slash, e.g.
+        ``"http://omnigent:8000"``.
+    :param wait_for_server: When ``True``, keep trying while the server
+        cannot be reached instead of failing. A foreground host started
+        together with its server, as in a compose file, is usually up
+        first.
+    :raises click.ClickException: When the server cannot be reached and
+        ``wait_for_server`` is not set, or when it rejects the username
+        and password.
+    """
+    if not os.environ.get(_LOGIN_PASSWORD_ENV_VAR):
+        return
+
+    import httpx as _httpx
+
+    from omnigent.cli_auth import load_token
+
+    headers = _client_identity_headers()
+    token = load_token(server)
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    announced = False
+    while True:
+        try:
+            probe = _httpx.get(
+                f"{server}/v1/me",
+                headers=headers,
+                timeout=10.0,
+                trust_env=_trust_env_for(server),
+            )
+            break
+        except _httpx.HTTPError as exc:
+            if not wait_for_server:
+                raise click.ClickException(
+                    f"Could not reach {server}/v1/me: {exc}\nIs the server running?"
+                ) from exc
+            if not announced:
+                click.echo(f"Waiting for {server} to sign in: {exc}")
+                announced = True
+            time.sleep(_ENV_LOGIN_RETRY_SECONDS)
+    if probe.status_code != 401:
+        return
+    try:
+        login_url = probe.json().get("login_url")
+    except ValueError:
+        return
+    if login_url != "/login":
+        return
+    _accounts_login(server, username=os.environ.get(_LOGIN_USERNAME_ENV_VAR) or None)
+
+
 def _ensure_backend(server: str | None) -> str:
     """Ensure the host daemon is running and return the Omnigent server URL.
 
@@ -10726,6 +10791,7 @@ def _run_background_host(
     """
     if server:
         _ensure_databricks_server_auth(server, non_interactive=non_interactive)
+        _ensure_accounts_login_from_env(server)
     target = _normalize_daemon_target(server)
     previous = _find_daemon_record(target)
     _ensure_host_daemon(server or None)
@@ -11050,6 +11116,7 @@ def host(
             from omnigent.host.daemon_lifecycle import resolve_daemon_workspace_id
 
             _ensure_databricks_server_auth(server, non_interactive=non_interactive)
+            _ensure_accounts_login_from_env(server, wait_for_server=True)
             from omnigent.cli_auth import pin_databricks_org_id
             from omnigent.util.server_url import is_workspace_hosted_url
 
@@ -15300,11 +15367,15 @@ def _remember_default_server(server: str) -> None:
     click.echo(f"Set {display_server_url(server)} as your default server.")
 
 
+_LOGIN_USERNAME_ENV_VAR = "OMNIGENT_LOGIN_USERNAME"
+_LOGIN_PASSWORD_ENV_VAR = "OMNIGENT_LOGIN_PASSWORD"
+
+
 @cli.command("login")
 @click.argument("server_url")
 @click.option(
     "--username",
-    envvar="OMNIGENT_LOGIN_USERNAME",
+    envvar=_LOGIN_USERNAME_ENV_VAR,
     default=None,
     help="Accounts mode: sign in as this user instead of prompting for the username.",
 )
@@ -15604,9 +15675,6 @@ def _proxy_interference_hint(base_url: str) -> str:
         "answering instead of the server; add the server host to NO_PROXY "
         "to bypass it."
     )
-
-
-_LOGIN_PASSWORD_ENV_VAR = "OMNIGENT_LOGIN_PASSWORD"
 
 
 def _accounts_login(
