@@ -18,7 +18,10 @@ import {
   useActiveFileRevealRequests,
 } from "@/shell/fileTree/revealActiveFile";
 import { showTreeRoot } from "@/shell/fileTree/treeRoot";
-import { rememberBrowseLocation } from "@/shell/filesPane/browseLocations";
+import {
+  rememberBrowseLocation,
+  rememberedBrowseLocation,
+} from "@/shell/filesPane/browseLocations";
 import type * as SessionPullRequestsModule from "@/hooks/useSessionPullRequests";
 import type * as WorkspaceChangedFilesModule from "@/hooks/useWorkspaceChangedFiles";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
@@ -356,6 +359,26 @@ describe("Files tab", () => {
     cleanup();
     const fileTab = renderView({ kind: "files", path: "b.ts" }, { filesTab: false });
     captured.viewer!.onClose();
+    expect(fileTab.onOpen).toHaveBeenCalledWith({ place: { kind: "files" } }, { opener: "user" });
+  });
+
+  it("shows every file from the path's /, rooting the tree back only once the file is left", async () => {
+    rememberBrowseLocation("conv_1", "/work/repo/src");
+    const files = renderView({ kind: "files", path: "src/a.ts" });
+    // The reader keeps their unsaved edits: the file and the tree's folder stay.
+    files.onNavigate.mockResolvedValueOnce(false);
+    await act(() => captured.viewer!.onShowAllFiles!());
+    expect(files.onNavigate).toHaveBeenCalledWith({ kind: "files" }, { replace: false });
+    expect(rememberedBrowseLocation("conv_1")).toBe("/work/repo/src");
+    files.onNavigate.mockResolvedValueOnce(true);
+    await act(() => captured.viewer!.onShowAllFiles!());
+    expect(rememberedBrowseLocation("conv_1")).toBeNull();
+    cleanup();
+    // A file tab stays as it is and opens the Files tab, from the working folder.
+    rememberBrowseLocation("conv_1", "/work/repo/src");
+    const fileTab = renderView({ kind: "files", path: "b.ts" }, { filesTab: false });
+    await act(() => captured.viewer!.onShowAllFiles!());
+    expect(rememberedBrowseLocation("conv_1")).toBeNull();
     expect(fileTab.onOpen).toHaveBeenCalledWith({ place: { kind: "files" } }, { opener: "user" });
   });
 

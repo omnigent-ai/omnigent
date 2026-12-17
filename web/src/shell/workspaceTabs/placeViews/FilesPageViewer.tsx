@@ -52,7 +52,6 @@ import { FileBreadcrumbs } from "@/shell/FileBreadcrumbs";
 import { FileViewer } from "@/shell/FileViewer";
 import { type FilePosition, useWorkspacePaths } from "@/shell/FileViewerContext";
 import { SaveStatusChip } from "@/shell/SaveStatusChip";
-import { rememberBrowseLocation } from "@/shell/filesPane/browseLocations";
 import { useMarkdownCommentRemap } from "@/shell/useMarkdownCommentRemap";
 
 import { WORKSPACE_SIDEBAR_LAYOUT, WORKSPACE_TOOLBAR_CLASS } from "../WorkspaceSidebarLayout";
@@ -77,6 +76,8 @@ export interface FilesPageViewerProps {
   onShowChanges?: () => void;
   /** Opens a file picked from the path's breadcrumbs; without it they only show the path. */
   onOpenFile?: (path: string) => void;
+  /** Leaves the file for the list of every file, from its path's leading `/`. */
+  onShowAllFiles?: () => void;
   /** Registers the question the tab asks before it leaves unsaved edits; returns the unregister. */
   registerLeaveGuard?: (guard: FilesPageLeaveGuard) => () => void;
   /** The session's permission level, which limits the app's viewer as it does elsewhere. */
@@ -107,6 +108,7 @@ export function FilesPageViewer({
   onClose,
   onShowChanges,
   onOpenFile,
+  onShowAllFiles,
   registerLeaveGuard,
   permissionLevel,
   commentId,
@@ -122,10 +124,7 @@ export function FilesPageViewer({
         workspaceName={workspaceFolderName(workspaceRoot)}
         onOpenFile={onOpenFile}
         canBrowseOutside={isOwnerLevel(permissionLevel ?? null)}
-        onShowAllFiles={() => {
-          rememberBrowseLocation(conversationId, null);
-          onClose();
-        }}
+        onShowAllFiles={onShowAllFiles}
       />
     </TooltipProvider>
   );

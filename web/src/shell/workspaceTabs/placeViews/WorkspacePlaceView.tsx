@@ -15,6 +15,7 @@ import { requestFileFinder, useFileFinderAvailable } from "@/store/fileFinder";
 import { useShowIgnoredFiles, writeShowIgnoredFiles } from "@/lib/filesTreeIgnoredPreferences";
 import type { ChangedSort } from "@/lib/changedSort";
 import type { CommentSelectionRequest } from "@/shell/commentSelectionHandoff";
+import { rememberBrowseLocation } from "@/shell/filesPane/browseLocations";
 import { useFilesTreePageCommands } from "@/shell/fileTree/useFilesTreePageCommands";
 import { useFilesTreeShowRequests } from "@/shell/fileTree/treeRoot";
 import { isFilePositionPending } from "@/shell/filePositionState";
@@ -105,7 +106,8 @@ export interface WorkspacePlaceViewProps {
   /** Whether app-wide shortcuts and ⌘K rows act here, as the panel's keyboard target. */
   keyboardTarget?: boolean;
   /** Move this tab to `place`: a step in its history, or a correction with `replace`. */
-  onNavigate: (place: WorkspacePlace, options: { replace: boolean }) => void;
+  /** Resolves whether the tab moved there; unsaved edits the reader keeps hold it where it is. */
+  onNavigate: (place: WorkspacePlace, options: { replace: boolean }) => Promise<boolean>;
   /** Open a place elsewhere through the tab store's open rules. */
   onOpen: (link: WorkspaceLink, options: OpenOptions) => void;
   /** Open a file to start a comment on a selection made here, such as in the Changes review. */
@@ -325,6 +327,13 @@ function FilesPlaceView({
         ? treeFileChosen(path, { newTab: options?.newTab, tabId })
         : fileTabFileChosen(place, path),
     );
+  // The path's / shows every file: the Files tab's list from the working folder, once the file
+  // is left, since the reader may keep its unsaved edits instead.
+  const showAllFiles = async () => {
+    if (filesTab && !(await onNavigate({ kind: "files" }, { replace: false }))) return;
+    rememberBrowseLocation(conversationId, null);
+    if (!filesTab) onOpen({ place: { kind: "files" } }, { opener: "user" });
+  };
   return (
     <WorkspaceSidebarLayout
       data-testid="workspace-files-place"
@@ -395,6 +404,7 @@ function FilesPlaceView({
             onNavigate({ kind: "files", path: place.path, comment }, { replace: false })
           }
           onOpenFile={(path) => openPickedFile(path)}
+          onShowAllFiles={showAllFiles}
           // A Files tab closes its file back to the tree; another file tab goes to the Files tab
           // used last.
           onClose={() =>
