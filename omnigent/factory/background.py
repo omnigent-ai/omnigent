@@ -4,9 +4,11 @@ import sys
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 
+from omnigent.db.account_authority import account_authority_scope
 from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.db.envelope import EnvelopeCipherUnavailableError, EnvelopeWorkspaceError
 
+OwnsProject = Callable[[str], bool]
 BackgroundScope = Callable[[int], AbstractContextManager[None]]
 _provider: BackgroundScope | None = None
 
@@ -50,3 +52,10 @@ def background_scope(workspace_id: int) -> Iterator[None]:
             raise
         else:
             scope.__exit__(None, None, None)
+
+
+@contextmanager
+def project_background_scope(workspace_id: int, owner_id: str | None) -> Iterator[None]:
+    """Run in the project's workspace as its owner without loading an account generation."""
+    with background_scope(workspace_id), account_authority_scope(owner_id, None):
+        yield

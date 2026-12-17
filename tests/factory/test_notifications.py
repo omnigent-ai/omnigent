@@ -450,11 +450,12 @@ async def test_unavailable_digest_recipient_backs_off_until_original_expiry(
     assert batch is not None
     started_at = clock[0]
     attempts = 0
+    retry_key = (batch.workspace_id, batch.project_id, batch.input_id)
     for elapsed in range(0, 3601, 30):
         clock[0] = started_at + elapsed
-        before = board.worker._retry_at.get(batch.input_id)
+        before = board.worker._retry_at.get(retry_key)
         await board.worker.run_pass()
-        attempts += board.worker._retry_at.get(batch.input_id) != before
+        attempts += board.worker._retry_at.get(retry_key) != before
     old_attempts = 3600 // 30 + 1
     assert 2 < attempts < old_attempts // 3
     assert all(
@@ -1689,11 +1690,8 @@ async def test_each_project_is_read_and_delivered_in_its_workspace_as_its_owner(
     assert set(decoded_workspaces) == {0, 7}
     delivered = {(turn.session_id, turn.workspace_id, turn.account) for turn in board.sent.turns}
     assert delivered == {(home_lead, 0, OWNER), (away_lead, 7, "away@example.com")}
-    # The initial project lookup warms the beta gate before owner-scoped delivery checks.
     assert set(board.flag_reads) == {
-        (OWNER, 0, None),
         (OWNER, 0, OWNER),
-        ("away@example.com", 7, None),
         ("away@example.com", 7, "away@example.com"),
     }
 
@@ -2316,6 +2314,105 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
         await receiver.stop()
         await inputs.shutdown()
         other.factory.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("throws", [False, True])
+async def test_project_owners_split_delivery(board: _Board, throws: bool) -> None:
+    first, second = board.project("1" * 32), board.project("2" * 32)
+    first_lead, second_lead = board.lead(first), board.lead(second)
+    board.comment(first, board.ticket(first), "First")
+    tickets.create_ticket(board.factory, board.person(second), title="Second")
+    checked = []
+
+    def owns_second(project_id: str) -> bool:
+        checked.append(project_id)
+        if throws and project_id == first.id:
+            raise RuntimeError("ownership unavailable")
+        return project_id == second.id
+
+    other = _Sessions()
+    worker = FactoryNotifications(
+        board.factory, other, owns_project=owns_second, batch_writes_enabled=lambda: True
+    )
+    with recorded_statements(board.db_uri, own_work_only=True) as statements:
+        await worker.run_pass()
+    assert other.to() == [second_lead]
+    assert checked == [first.id, second.id]
+    assert sum("FROM projects " in sql for sql in statements) == 2  # immediate and digest
+    replica = FactoryNotifications(
+        board.factory, board.sent, owns_project=lambda key: key == first.id
+    )
+    await replica.run_pass()
+    assert board.sent.to() == [first_lead]
+
+
+@pytest.mark.asyncio
+async def test_quiet_project_loss_and_gate(board: _Board) -> None:
+    checked = []
+    worker = FactoryNotifications(
+        board.factory, board.sent, owns_project=lambda key: checked.append(key) or key == "kept"
+    )
+    lost, kept = (0, "lost", "input"), (0, "kept", "input")
+    for key in (lost, kept):
+        worker._defer_batch(key)
+        worker._latest_delivery[key] = False
+        worker._candidate_cursors[key] = "cursor"
+    worker._enabled = lambda: False
+    with recorded_statements(engines=[sa.Engine]) as statements:
+        await worker.run_pass()
+    assert statements == checked == []
+    worker._enabled = lambda: True
+    await worker.run_pass()
+    assert sorted(checked) == ["kept", "lost"]
+    for cache in (worker._retry_at, worker._latest_delivery, worker._candidate_cursors):
+        assert list(cache) == [kept]
+
+
+@pytest.mark.asyncio
+async def test_foreign_page_advances_without_retry(board: _Board, monkeypatch: pytest.MonkeyPatch):
+    project = board.project()
+    ticket = board.ticket(project)
+    for text in ("one", "two"):
+        board.comment(project, ticket, text)
+    store = board.factory.tickets
+    monkeypatch.setattr(
+        store, "pending_notifications", partial(store.pending_notifications, limit=1)
+    )
+    monkeypatch.setattr(notifications, "PAGES_PER_PASS", 1)
+    worker = FactoryNotifications(board.factory, board.sent, owns_project=lambda _: False)
+    assert not await worker.run_pass()
+    assert worker._lane_cursors[0] is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("digests, scans", [(False, 5), (True, 7)])
+async def test_project_poll_skips_outbox_election(board, monkeypatch, digests, scans):
+    interval = asyncio.get_running_loop().create_future()
+
+    async def sleep(seconds):
+        interval.set_result(seconds)
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(
+        notifications, "asyncio", SimpleNamespace(**(vars(asyncio) | {"sleep": sleep}))
+    )
+    worker = FactoryNotifications(
+        board.factory,
+        board.sent,
+        owns_project=lambda _: True,
+        elect_scanner=lambda: True,
+        batch_writes_enabled=lambda: digests,
+    )
+    try:
+        with recorded_statements(engines=[sa.Engine]) as statements:
+            worker.start(turn_end_enabled=lambda: True)
+            worker.wake()
+            assert await asyncio.wait_for(interval, 5) == 60
+        assert sum("project_ticket_events" in sql for sql in statements) == scans
+        assert sum("beta_factory_queue" in sql for sql in statements) == (2 if digests else 0)
+    finally:
+        await worker.stop()
 
 
 @pytest.mark.asyncio
@@ -3340,12 +3437,13 @@ async def test_digest_does_not_send_the_router_its_own_edits(
         NOTIFICATION_SKIPPED,
         ticket_store.NOTIFICATION_BATCH_PENDING,
     ]
-    (input_id,) = board.worker._retry_at
-    assert board.worker._retry_at[input_id] == (1, clock[0] + notifications.RETRY_SECONDS)
+    (retry_key,) = board.worker._retry_at
+    input_id = retry_key[2]
+    assert board.worker._retry_at[retry_key] == (1, clock[0] + notifications.RETRY_SECONDS)
     board.sent.refused.clear()
     await board.worker.run_pass()
     assert board.sent.turns == []
-    assert board.worker._retry_at[input_id] == (1, clock[0] + notifications.RETRY_SECONDS)
+    assert board.worker._retry_at[retry_key] == (1, clock[0] + notifications.RETRY_SECONDS)
     clock[0] += notifications.RETRY_SECONDS
     await board.worker.run_pass()
     assert board.sent.to() == [router]
