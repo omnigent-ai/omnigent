@@ -183,17 +183,22 @@ def router_identity(
 
 
 def agent_is_role_copy(project: Project, identity: ProjectIdentity) -> bool:
-    """Whether the identity's agent is the one its role was given.
+    """Whether the identity's agent is the one its role was given: a copy of
+    the default the project names NOW.
 
-    A role created without a choice gets a copy of the project's default, an
-    agent whose id the role itself derives — so the comparison is a pure
-    derivation, no agent read at all, and no other agent can collide with
-    it: a fork, or another role's copy chosen by reference, never carries
-    this id. The view marks the copy so the board can tell the project's
-    default, which is no choice at all, from a real one.
+    The comparison is a pure derivation from the role and that current
+    default — no agent read at all — so nothing else can collide with it: a
+    chosen agent, a fork, another role's copy never carries this id. A role
+    still on its copy of a default the project has since replaced reads as a
+    choice too, which is what it runs; the view marks only the default's own
+    copy, so the board can tell the project's default, which is no choice
+    at all, from a real one.
     """
-    return identity.agent_id is not None and identity.agent_id == role_agent_id(
-        current_workspace_id(), project.id, identity.id
+    configured = project.config.get("agent_id")
+    if not isinstance(configured, str) or identity.agent_id is None:
+        return False
+    return identity.agent_id == role_agent_id(
+        current_workspace_id(), project.id, identity.id, configured
     )
 
 
@@ -382,25 +387,20 @@ def create_identity(
 
 
 def _own_copy_for_reset(factory: FactoryRuntime, project: Project, identity_id: str) -> str | None:
-    """The role's own copy of the project's default, for a reset to it.
+    """The role's own copy of the default the project names NOW, for a reset
+    to "Project default".
 
-    The copy the role derives is reused when it still exists — a retained one,
-    or one minted at creation — and minted when it does not, by the same
-    prepare-and-insert path creation uses. ``None`` when the project names no
-    copyable default, or the mint fails: the reset then means plain
-    inheritance, as it always did.
+    The copy is reused when it already exists and minted when it does not, by
+    the one helper that resolves the current default, derives the role's id
+    from it and stores the copy — so a default that changed gives the role a
+    copy of the new one, never a retained copy of the old. ``None`` when the
+    project names no copyable default, or the role does not exist: the reset
+    then means plain inheritance, as it always did.
     """
     key = identity_key(identity_id)
-    if (
-        key is None
-        or factory.agent_store is None
-        or factory.identities.get_identity(project.id, key) is None
-    ):
-        # No role to reset, or nowhere to keep its copy; the update answers.
+    if key is None or factory.identities.get_identity(project.id, key) is None:
+        # No role to reset; its update answers, not this.
         return None
-    derived = role_agent_id(current_workspace_id(), project.id, key)
-    if factory.agent_store.get_for_factory(derived) is not None:
-        return derived
     return minted_role_agent_id(factory, project, key)
 
 
