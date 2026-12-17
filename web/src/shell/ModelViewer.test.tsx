@@ -757,6 +757,24 @@ function glbFixture(): ArrayBuffer {
   ]);
 }
 
+/**
+ * Serves data: URLs (the loader fetches embedded buffers too) and refuses any
+ * other request, returning the network URLs the loader asked for.
+ */
+function stubNetworkFetch(): () => string[] {
+  const fetchSpy = vi.spyOn(globalThis, "fetch");
+  fetchSpy.mockClear().mockImplementation(async (input) => {
+    const url = input instanceof Request ? input.url : String(input);
+    if (!url.startsWith("data:")) throw new Error("network disabled in tests");
+    const payload = atob(url.slice(url.indexOf(",") + 1));
+    return new Response(Uint8Array.from(payload, (char) => char.charCodeAt(0)));
+  });
+  return () =>
+    fetchSpy.mock.calls
+      .map(([input]) => (input instanceof Request ? input.url : String(input)))
+      .filter((url) => !url.startsWith("data:"));
+}
+
 describe("ModelViewer real GLTFLoader fixtures", () => {
   async function loadRealParser() {
     vi.resetModules();
@@ -804,24 +822,33 @@ describe("ModelViewer real GLTFLoader fixtures", () => {
     ["a second buffer without a uri", { extraBuffer: { byteLength: 4 } }],
     ["an image with a relative uri", { images: [{ uri: "texture.png" }] }],
     ["an image with neither uri nor bufferView", { images: [{ mimeType: "image/png" }] }],
+    // Only an image a material samples reaches three's image loader.
+    ["a textured material with an https image", { texturedImage: "https://example.com/t.png" }],
   ])("refuses a glTF with %s and fetches nothing", async (_label, change) => {
-    // A spy left from an earlier case keeps its calls; count only this one.
-    const fetchSpy = vi.spyOn(globalThis, "fetch");
-    fetchSpy.mockClear().mockRejectedValue(new Error("network disabled in tests"));
+    const networkRequests = stubNetworkFetch();
     const parseModel = await loadRealParser();
     const document = JSON.parse(new TextDecoder().decode(embeddedGltfFixture())) as {
       buffers: unknown[];
       images?: unknown[];
+      meshes: { primitives: Record<string, unknown>[] }[];
+      materials?: unknown[];
+      textures?: unknown[];
     };
     if ("buffers" in change) document.buffers = change.buffers;
     if ("extraBuffer" in change) document.buffers.push(change.extraBuffer);
     if ("images" in change) document.images = change.images;
+    if ("texturedImage" in change) {
+      document.meshes[0].primitives[0].material = 0;
+      document.materials = [{ pbrMetallicRoughness: { baseColorTexture: { index: 0 } } }];
+      document.textures = [{ source: 0 }];
+      document.images = [{ uri: change.texturedImage }];
+    }
     const bytes = new TextEncoder().encode(JSON.stringify(document)).buffer;
 
     await expect(parseModel("gltf", bytes, modelViewerTheme("light"))).rejects.toThrow(
       /references external files/,
     );
-    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(networkRequests()).toEqual([]);
   });
 
   // GLTFLoader keeps the last JSON chunk it reads, so every GLB layout other
@@ -829,6 +856,7 @@ describe("ModelViewer real GLTFLoader fixtures", () => {
   it.each([
     [
       "a second JSON chunk with an external buffer",
+      /exactly one JSON chunk/,
       () => {
         const binary = modelBinary();
         return glbBytes([
@@ -845,6 +873,7 @@ describe("ModelViewer real GLTFLoader fixtures", () => {
     ],
     [
       "its JSON chunk after the BIN chunk",
+      /exactly one JSON chunk/,
       () => {
         const binary = modelBinary();
         return glbBytes([
@@ -860,6 +889,7 @@ describe("ModelViewer real GLTFLoader fixtures", () => {
     ],
     [
       "a second buffer without a uri",
+      /references external files/,
       () => {
         const binary = modelBinary();
         const document = gltfDocument({ byteLength: binary.byteLength });
@@ -867,13 +897,15 @@ describe("ModelViewer real GLTFLoader fixtures", () => {
         return glbBytes([jsonChunk(document), { type: GLB_BIN, data: binary }]);
       },
     ],
-  ])("refuses a GLB with %s and fetches nothing", async (_label, fixture) => {
-    const fetchSpy = vi.spyOn(globalThis, "fetch");
-    fetchSpy.mockClear().mockRejectedValue(new Error("network disabled in tests"));
+  ])("refuses a GLB with %s and fetches nothing", async (_label, expectedError, fixture) => {
+    const networkRequests = stubNetworkFetch();
     const parseModel = await loadRealParser();
 
-    await expect(parseModel("gltf", fixture(), modelViewerTheme("light"))).rejects.toThrow();
-    expect(fetchSpy).not.toHaveBeenCalled();
+    // The check's own error proves the refusal came before the loader ran.
+    await expect(parseModel("gltf", fixture(), modelViewerTheme("light"))).rejects.toThrow(
+      expectedError,
+    );
+    expect(networkRequests()).toEqual([]);
   });
 });
 
