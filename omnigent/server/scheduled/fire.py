@@ -3758,6 +3758,8 @@ def _make_managed_sandbox_start(deps: FireDeps) -> ManagedLaunchStart:
             conv.id,
             _launch(),
             conversation_store=deps.conversation_store,
+            host_store=deps.host_store,
+            sandbox_config=deps.sandbox_config,
             tracker=tracker,
             startup=deps.startup_inputs,
             sandbox_profiles=getattr(deps.app_state, "sandbox_profiles", None),

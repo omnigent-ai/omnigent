@@ -1489,6 +1489,8 @@ def register_core_routes(
             session_id,
             launch,
             conversation_store=conversation_store,
+            host_store=host_store_for_managed,
+            sandbox_config=sandbox_config,
             tracker=managed_launches,
             startup=getattr(request.app.state, "startup_inputs", None),
             held_runner_id=held_runner_id,
@@ -4692,6 +4694,7 @@ def register_core_routes(
         expected_runner: Conversation | None = None,
         expected_identity: tuple[str, str] | None = None,
         stopped_by: str | None = None,
+        withdraw_startup: bool = False,
     ) -> bool:
         """Persist archive state and schedule teardown only after a successful write."""
         if expected_runner is not None:
@@ -4700,6 +4703,8 @@ def register_core_routes(
                 if expected_identity is not None
                 else {}
             )
+            if withdraw_startup:
+                archive_options["withdraw_startup"] = True
             updated = await asyncio.to_thread(
                 conversation_store.archive_conversation_if_runner,
                 session_id,
@@ -4753,6 +4758,7 @@ def register_core_routes(
         expected_runner: Conversation | None = None,
         expected_identity: tuple[str, str] | None = None,
         stopped_by: str | None = None,
+        withdraw_startup: bool = False,
     ) -> bool:
         """Archive a session for a verified owner through the normal lifecycle path."""
         await _require_access(
@@ -4766,6 +4772,7 @@ def register_core_routes(
             expected_runner=expected_runner,
             expected_identity=expected_identity,
             stopped_by=stopped_by,
+            withdraw_startup=withdraw_startup,
         ):
             return False
         await asyncio.to_thread(
