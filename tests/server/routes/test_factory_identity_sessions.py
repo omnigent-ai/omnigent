@@ -5527,6 +5527,7 @@ async def test_first_run_role_start_resolves_an_agent_after_a_host_connects(
         ("override", True),
         ("override", False),
         ("managed-override", True),
+        ("managed-project", True),
         ("project", True),
         ("local-project", True),
         ("unregistered", False),
@@ -5536,6 +5537,7 @@ async def test_first_run_role_start_resolves_an_agent_after_a_host_connects(
         "next-fits",
         "none-fit",
         "managed-override",
+        "managed-project",
         "project",
         "local-project",
         "unregistered",
@@ -5554,11 +5556,28 @@ async def test_role_default_agent_matches_the_target_hosts_harnesses(
         AGENT_SPECS, codex_agent_id, (CODEX_NATIVE_AGENT_NAME, "harness: codex-native")
     )
     local = placement_source == "local-project"
-    inherited = placement_source in {"project", "local-project"}
+    managed = placement_source == "managed-project"
+    inherited = placement_source in {"project", "local-project", "managed-project"}
     project_owner = None if local else ALICE
     host_owner = RESERVED_USER_LOCAL if local else ALICE
     client = client_for("factory", authenticated=not local)
     app = client._transport.app
+    launches: list[dict[str, Any]] = []
+    if managed:
+        from omnigent.server.managed_hosts import parse_sandbox_config
+        from omnigent.server.routes.sessions import routes_core
+
+        app.state.sandbox_config = parse_sandbox_config(
+            {
+                "server_url": "https://sandbox.example.test",
+                "providers": [{"provider": "modal"}],
+            }
+        )
+
+        async def record_launch(**kwargs: Any) -> None:
+            launches.append(kwargs)
+
+        monkeypatch.setattr(routes_core, "_run_managed_launch", record_launch)
     project_id, identity_id = await _project_without_agents(client, db_uri, owner=project_owner)
     host_id = _online_host(app, monkeypatch, owner=host_owner)
     app.state.host_store.upsert_on_connect(
@@ -5572,6 +5591,8 @@ async def test_role_default_agent_matches_the_target_hosts_harnesses(
         project_config.update(host_type="managed", host_id="__sandbox__")
     elif inherited:
         project_config["host_id"] = host_id
+        if managed:
+            project_config["host_type"] = "managed"
     else:
         project_host_id = _online_host(app, monkeypatch)
         app.state.host_store.update_harness_readiness(
@@ -5600,28 +5621,36 @@ async def test_role_default_agent_matches_the_target_hosts_harnesses(
 
         monkeypatch.setattr(agent_store, "get_by_name", unavailable_default)
 
-    if local:
+    harness = "claude-native" if managed else "codex-native"
+    mode = "plan" if managed else "read-only"
+    incompatible_mode = "read-only" if managed else "plan"
+    if local or managed:
         url = f"/v1/projects/{project_id}/identities/{identity_id}"
-        settings = (await client.get(url)).json()
-        assert settings["effective_harness"] == "codex-native"
-        assert "read-only" in settings["available_permission_modes"]
-        assert "plan" not in settings["available_permission_modes"]
-        refused = await client.patch(url, json={"session_overrides": {"permission_mode": "plan"}})
-        assert refused.status_code == 400 and "codex-native" in refused.text
+        settings = (await client.get(url, headers=HEADERS)).json()
+        assert settings["effective_harness"] == harness
+        assert mode in settings["available_permission_modes"]
+        assert incompatible_mode not in settings["available_permission_modes"]
+        refused = await client.patch(
+            url,
+            json={"session_overrides": {"permission_mode": incompatible_mode}},
+            headers=HEADERS,
+        )
+        assert refused.status_code == 400 and harness in refused.text
         saved = await client.patch(
-            url, json={"session_overrides": {"permission_mode": "read-only"}}
+            url, json={"session_overrides": {"permission_mode": mode}}, headers=HEADERS
         )
         assert saved.status_code == 200, saved.text
-        assert saved.json()["effective_harness"] == "codex-native"
-        assert saved.json()["effective_permission_mode"] == "read-only"
-    else:
+        assert saved.json()["effective_harness"] == harness
+        assert saved.json()["effective_permission_mode"] == mode
+    if not local:
         placement = await client.get(
             f"/v1/projects/{project_id}/factory/identities/{identity_id}/placement",
             headers=HEADERS,
         )
         assert placement.status_code == 200, placement.text
         if codex_available:
-            assert placement.json()["agent_name"] == f"{CODEX_NATIVE_AGENT_NAME} (server default)"
+            agent_name = CLAUDE_NATIVE_AGENT_NAME if managed else CODEX_NATIVE_AGENT_NAME
+            assert placement.json()["agent_name"] == f"{agent_name} (server default)"
         else:
             assert "agent" in placement.json()["unavailable"]
     started = await _start(client, project_id, identity_id)
@@ -5629,21 +5658,26 @@ async def test_role_default_agent_matches_the_target_hosts_harnesses(
         with recorded_statements(db_uri) as statements:
             listing = await client.get(f"/v1/projects/{project_id}/identities", headers=HEADERS)
         [role] = [item for item in listing.json()["data"] if item["id"] == identity_id]
-        assert role["effective_harness"] == "codex-native"
-        assert role["effective_permission_mode"] == ("read-only" if local else "approve-for-me")
+        assert role["effective_harness"] == harness
+        assert role["effective_permission_mode"] == (
+            mode if local or managed else "approve-for-me"
+        )
         assert len([sql for sql in statements if "FROM agents" in sql]) <= 2
         assert started.status_code == 200, started.text
         session = app.state.factory.conversation_store.get_conversation(
             started.json()["session_id"]
         )
         assert session is not None
-        assert (session.host_id, session.agent_id) == (host_id, codex_agent_id)
-        if local:
+        assert (session.host_id, session.agent_id) == (
+            (None, NATIVE_AGENT_ID) if managed else (host_id, codex_agent_id)
+        )
+        if local or managed:
             from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 
-            assert (
-                session.terminal_launch_args == PERMISSION_LAUNCH_ARGS["codex-native"]["read-only"]
-            )
+            assert session.terminal_launch_args == PERMISSION_LAUNCH_ARGS[harness][mode]
+        if managed:
+            await poll_until_async(lambda: launches, timeout_s=5)
+            assert len(launches) == 1
     else:
         assert started.status_code == 400, started.text
         error = started.json()["error"]

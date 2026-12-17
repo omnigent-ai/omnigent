@@ -65,7 +65,7 @@ from omnigent.factory.role_launch import (
     role_permission_args,
 )
 from omnigent.factory.runtime import FactoryRuntime
-from omnigent.factory.session_overlay import with_project_defaults
+from omnigent.factory.session_overlay import uses_sandbox_placement, with_project_defaults
 from omnigent.factory.ticket_store import parse_id
 from omnigent.native.permission_modes import (
     APPROVAL_SKIPPING_PERMISSION_MODES,
@@ -223,19 +223,23 @@ class _RoleAgents:
             )
         ):
             return
-        settings = with_project_defaults(proposed, self.project.config)
-        harness, _ = self.launch(selected if isinstance(selected, str) else None, settings, name)
+        harness, _ = self.launch(selected if isinstance(selected, str) else None, proposed, name)
         if mode is not None:
             role_create_permission_args(harness, mode)
 
     def launch(
         self,
         agent_id: str | None,
-        settings: Mapping[str, Any],
+        overrides: Mapping[str, Any],
         name: str,
         *,
         memory_only: bool = False,
     ) -> tuple[str | None, AgentSpec | None]:
+        settings = with_project_defaults(
+            overrides,
+            self.project.config,
+            managed=uses_sandbox_placement(overrides, self.project.config),
+        )
         agent = self.resolve(agent_id, settings)
         if agent is None:
             raise OmnigentError(
@@ -272,7 +276,7 @@ class _RoleAgents:
         try:
             settings = with_project_defaults(identity.session_overrides, self.project.config)
             harness, spec = self.launch(
-                identity.agent_id, settings, identity.name, memory_only=True
+                identity.agent_id, identity.session_overrides, identity.name, memory_only=True
             )
             # An override is unverified until the executor type is known.
             if spec is None and settings.get("harness") is not None:
