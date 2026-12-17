@@ -22,7 +22,7 @@ import uuid
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from fastapi import Request
+from fastapi import HTTPException, Request
 from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import current_workspace_id
@@ -123,14 +123,22 @@ class _RoleAgents:
             return None
         if host_id not in self.defaults:
             hosts = getattr(self.request.app.state, "host_store", None) if self.request else None
-            host = hosts.get_host(host_id) if hosts and host_id else None
+            host = None
+            if hosts is not None and host_id:
+                from omnigent.server.routes._host_launch import resolve_host_owner
+
+                try:
+                    host = resolve_host_owner(
+                        user_id=self.project.user_id, host_id=host_id, host_store=hosts
+                    )
+                except HTTPException:
+                    self.defaults[host_id] = None
+                    return None
             agent, _ = default_project_agent(
                 self.request,
                 self.factory,
                 host_id,
-                configured_harnesses=host.configured_harnesses
-                if host and host.user_id == self.project.user_id
-                else None,
+                configured_harnesses=host.configured_harnesses if host else None,
                 by_name=self.by_name,
             )
             self.defaults[host_id] = agent

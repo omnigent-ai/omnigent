@@ -56,6 +56,7 @@ from omnigent.server.auth import (
     LEVEL_MANAGE,
     LEVEL_OWNER,
     LEVEL_READ,
+    RESERVED_USER_LOCAL,
     UnifiedAuthProvider,
 )
 from omnigent.server.feature_flags import Feature, FeatureFlags, resolve_feature_flags
@@ -200,7 +201,7 @@ async def client_for(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIt
 
 
 async def _project_with_identity(
-    client: httpx.AsyncClient, db_uri: str, *, factory_on: bool
+    client: httpx.AsyncClient, db_uri: str, *, factory_on: bool, owner: str | None = ALICE
 ) -> tuple[str, str]:
     response = await client.post(
         "/v1/projects",
@@ -211,11 +212,11 @@ async def _project_with_identity(
     project_id = response.json()["id"]
     if factory_on:
         SqlAlchemyFactorySettingsStore(db_uri).update(
-            project_id, actor_user_id=ALICE, changes={"enabled": True}
+            project_id, actor_user_id=owner, changes={"enabled": True}
         )
     identity = SqlAlchemyProjectIdentityStore(db_uri).create_identity(
         project_id,
-        actor_user_id=ALICE,
+        actor_user_id=owner,
         name="Reviewer",
         agent_id=IDENTITY_AGENT_ID,
         session_overrides={"workspace": "/work/reviewer"},
@@ -4081,20 +4082,20 @@ async def test_a_delete_between_the_row_and_label_reads_is_not_a_ready_session(
     assert reads[1] is None
 
 
-def _online_host(app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> str:
-    """A host of Alice's that answers workspace checks and launches."""
+def _online_host(app: FastAPI, monkeypatch: pytest.MonkeyPatch, *, owner: str = ALICE) -> str:
+    """A host that answers workspace checks and launches."""
     from omnigent.host.frames import HostRunnerStatusFrame, decode_host_frame
     from tests.server.helpers import register_test_runner
     from tests.server.integration.test_session_orchestration import _answer_workspace_and_launch
     from tests.server.integration.test_sessions_permissions import _register_online_host
 
     host_id = uuid.uuid4().hex
-    _register_online_host(app, host_id, ALICE)
+    _register_online_host(app, host_id, owner)
 
     def answer(connection, payload):
         frame = decode_host_frame(payload)
         if isinstance(frame, HostRunnerStatusFrame):
-            register_test_runner(app, frame.runner_id, owner=ALICE)
+            register_test_runner(app, frame.runner_id, owner=owner)
             connection.pending_runner_status[frame.request_id].set_result({"status": "alive"})
         else:
             _answer_workspace_and_launch(connection, payload)
@@ -4191,9 +4192,13 @@ async def test_an_identity_session_takes_no_mode_from_whoever_starts_it(
     assert await start() == (["--permission-mode", "acceptEdits"], "/work/reviewer")
 
 
-async def _project_without_agents(client: Any, db_uri: str) -> tuple[str, str]:
+async def _project_without_agents(
+    client: Any, db_uri: str, *, owner: str | None = ALICE
+) -> tuple[str, str]:
     """A project and role neither of which names an agent, so launch would pick a default."""
-    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    project_id, identity_id = await _project_with_identity(
+        client, db_uri, factory_on=True, owner=owner
+    )
     patched = await client.patch(
         f"/v1/projects/{project_id}",
         json={"config": {"workspace": "/work/p"}},
@@ -4203,7 +4208,7 @@ async def _project_without_agents(client: Any, db_uri: str) -> tuple[str, str]:
     SqlAlchemyProjectIdentityStore(db_uri).update_identity(
         project_id,
         identity_id,
-        actor_user_id=ALICE,
+        actor_user_id=owner,
         agent_id=None,
         session_overrides={"workspace": "/work/reviewer"},
     )
@@ -5511,10 +5516,19 @@ async def test_first_run_role_start_resolves_an_agent_after_a_host_connects(
         ("override", False),
         ("managed-override", True),
         ("project", True),
+        ("local-project", True),
         ("unregistered", False),
         ("non-operator", False),
     ],
-    ids=["next-fits", "none-fit", "managed-override", "project", "unregistered", "non-operator"],
+    ids=[
+        "next-fits",
+        "none-fit",
+        "managed-override",
+        "project",
+        "local-project",
+        "unregistered",
+        "non-operator",
+    ],
 )
 async def test_role_default_agent_matches_the_target_hosts_harnesses(
     client_for: Any,
@@ -5527,20 +5541,24 @@ async def test_role_default_agent_matches_the_target_hosts_harnesses(
     monkeypatch.setitem(
         AGENT_SPECS, codex_agent_id, (CODEX_NATIVE_AGENT_NAME, "harness: codex-native")
     )
-    client = client_for("factory")
+    local = placement_source == "local-project"
+    inherited = placement_source in {"project", "local-project"}
+    project_owner = None if local else ALICE
+    host_owner = RESERVED_USER_LOCAL if local else ALICE
+    client = client_for("factory", authenticated=not local)
     app = client._transport.app
-    project_id, identity_id = await _project_without_agents(client, db_uri)
-    host_id = _online_host(app, monkeypatch)
+    project_id, identity_id = await _project_without_agents(client, db_uri, owner=project_owner)
+    host_id = _online_host(app, monkeypatch, owner=host_owner)
     app.state.host_store.upsert_on_connect(
         host_id,
         "Role host",
-        ALICE,
+        host_owner,
         configured_harnesses={"claude-native": "binary-missing", "codex-native": codex_available},
     )
     project_config = {"workspace": "/work/p"}
     if placement_source == "managed-override":
         project_config.update(host_type="managed", host_id="__sandbox__")
-    elif placement_source == "project":
+    elif inherited:
         project_config["host_id"] = host_id
     else:
         project_host_id = _online_host(app, monkeypatch)
@@ -5548,14 +5566,14 @@ async def test_role_default_agent_matches_the_target_hosts_harnesses(
             project_host_id, {"claude-native": True, "codex-native": False}
         )
         project_config["host_id"] = project_host_id
-    SqlAlchemyProjectStore(db_uri).update(project_id, user_id=ALICE, config=project_config)
+    SqlAlchemyProjectStore(db_uri).update(project_id, user_id=project_owner, config=project_config)
     SqlAlchemyProjectIdentityStore(db_uri).update_identity(
         project_id,
         identity_id,
-        actor_user_id=ALICE,
+        actor_user_id=project_owner,
         session_overrides={
             "workspace": "/work/reviewer",
-            **({"host_id": host_id} if placement_source != "project" else {}),
+            **({} if inherited else {"host_id": host_id}),
         },
     )
     if placement_source in {"unregistered", "non-operator"}:
@@ -5570,27 +5588,51 @@ async def test_role_default_agent_matches_the_target_hosts_harnesses(
 
         monkeypatch.setattr(agent_store, "get_by_name", unavailable_default)
 
-    placement = await client.get(
-        f"/v1/projects/{project_id}/factory/identities/{identity_id}/placement", headers=HEADERS
-    )
-    assert placement.status_code == 200, placement.text
+    if local:
+        url = f"/v1/projects/{project_id}/identities/{identity_id}"
+        settings = (await client.get(url)).json()
+        assert settings["effective_harness"] == "codex-native"
+        assert "read-only" in settings["available_permission_modes"]
+        assert "plan" not in settings["available_permission_modes"]
+        refused = await client.patch(url, json={"session_overrides": {"permission_mode": "plan"}})
+        assert refused.status_code == 400 and "codex-native" in refused.text
+        saved = await client.patch(
+            url, json={"session_overrides": {"permission_mode": "read-only"}}
+        )
+        assert saved.status_code == 200, saved.text
+        assert saved.json()["effective_harness"] == "codex-native"
+        assert saved.json()["effective_permission_mode"] == "read-only"
+    else:
+        placement = await client.get(
+            f"/v1/projects/{project_id}/factory/identities/{identity_id}/placement",
+            headers=HEADERS,
+        )
+        assert placement.status_code == 200, placement.text
+        if codex_available:
+            assert placement.json()["agent_name"] == f"{CODEX_NATIVE_AGENT_NAME} (server default)"
+        else:
+            assert "agent" in placement.json()["unavailable"]
     started = await _start(client, project_id, identity_id)
     if codex_available:
         with recorded_statements(db_uri) as statements:
             listing = await client.get(f"/v1/projects/{project_id}/identities", headers=HEADERS)
         [role] = [item for item in listing.json()["data"] if item["id"] == identity_id]
         assert role["effective_harness"] == "codex-native"
-        assert role["effective_permission_mode"] == "approve-for-me"
+        assert role["effective_permission_mode"] == ("read-only" if local else "approve-for-me")
         assert len([sql for sql in statements if "FROM agents" in sql]) <= 2
-        assert placement.json()["agent_name"] == f"{CODEX_NATIVE_AGENT_NAME} (server default)"
         assert started.status_code == 200, started.text
         session = app.state.factory.conversation_store.get_conversation(
             started.json()["session_id"]
         )
         assert session is not None
         assert (session.host_id, session.agent_id) == (host_id, codex_agent_id)
+        if local:
+            from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
+
+            assert (
+                session.terminal_launch_args == PERMISSION_LAUNCH_ARGS["codex-native"]["read-only"]
+            )
     else:
-        assert "agent" in placement.json()["unavailable"]
         assert started.status_code == 400, started.text
         error = started.json()["error"]
         assert error["code"] == "factory_role_agent_required"
