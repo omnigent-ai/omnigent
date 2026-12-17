@@ -66,6 +66,15 @@ def _runs_schema_ddl(node: pytest.Item) -> bool:
     )
 
 
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Mark the schema-DDL tests so CI can run them in a lane of their own."""
+    if not _uses_cockroachdb():
+        return
+    for item in items:
+        if _runs_schema_ddl(item):
+            item.add_marker(pytest.mark.crdb_schema_ddl)
+
+
 @pytest.hookimpl(hookwrapper=True, tryfirst=True)
 def pytest_runtest_protocol(item: pytest.Item) -> Iterator[None]:
     if not _uses_cockroachdb() or not _runs_schema_ddl(item):

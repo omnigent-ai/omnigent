@@ -28,6 +28,7 @@ from omnigent.stores.conversation_store import (
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HostStore
+from tests.budgets import budget
 from tests.server.helpers import FakeSandboxLauncher, HostStartInvocation
 
 pytestmark = pytest.mark.asyncio
@@ -84,15 +85,22 @@ async def _stop(fake, host_store, conversations, conv, **deployment) -> bool:
     )
 
 
-async def test_stops_the_sandbox_of_its_only_session_and_the_next_message_resumes_it(db_uri):
+@pytest.mark.parametrize("session_hook", [False, True], ids=["legacy", "session-aware"])
+async def test_stops_the_sandbox_of_its_only_session_and_the_next_message_resumes_it(
+    db_uri, monkeypatch, session_hook
+):
     fake, host_store, conversations, conv = await _archived_session_on_a_sandbox(db_uri)
     sandbox_id = host_store.get_host(conv.host_id).sandbox_id
+    session_ids: list[str] = []
+    if session_hook:
+        monkeypatch.setattr(fake, "set_session_id", session_ids.append, raising=False)
 
     assert await _stop(fake, host_store, conversations, conv) is True
+    assert session_ids == ([conv.id] if session_hook else [])
     assert fake.stopped == [sandbox_id] and fake.terminated == []
     # The host row stays, so an unarchived session's next message wakes it.
     host_store.set_offline(conv.host_id)
-    await resume_managed_host(conv.host_id, host_store, _deployment(fake))
+    await resume_managed_host(conv.host_id, host_store, _deployment(fake), session_id=conv.id)
     assert fake.resumed == [sandbox_id]
 
 
@@ -404,7 +412,7 @@ async def test_an_undo_during_the_new_grace_keeps_the_sandbox(db_uri, monkeypatc
     monkeypatch.setattr(asyncio, "sleep", gated_sleep)
 
     await _launch_for(conversations, host_store, fake, conv.id)
-    await asyncio.wait_for(in_grace.wait(), timeout=5)
+    await asyncio.wait_for(in_grace.wait(), timeout=budget(5))
     # Undo on another replica: only the persisted flag changes.
     conversations.update_conversation(conv.id, archived=False)
     release.set()
@@ -474,11 +482,11 @@ async def test_a_turn_that_may_be_running_finishes_before_the_teardown(
 
     await _launch_for(conversations, host_store, fake, conv.id)
     teardown = orchestration._pending_archive_stops[conv.id]
-    await asyncio.wait_for(polled.wait(), timeout=5)
+    await asyncio.wait_for(polled.wait(), timeout=budget(5))
     assert not teardown.done() and fake.stopped == []
 
     conversations.set_session_live_status(conv.id, "idle")
-    await asyncio.wait_for(teardown, timeout=5)
+    await asyncio.wait_for(teardown, timeout=budget(5))
     assert len(fake.stopped) == 1
 
 

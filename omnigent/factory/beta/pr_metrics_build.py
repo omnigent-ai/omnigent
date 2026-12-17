@@ -20,6 +20,7 @@ from omnigent.factory.beta import pr_metrics as metrics
 from omnigent.factory.beta.store import (
     BetaCapError,
     BetaRateLimitError,
+    BetaRefreshBusyError,
     BetaRevisionConflictError,
     BetaStoreError,
     WorkerLease,
@@ -629,7 +630,7 @@ def step(runtime: FactoryRuntime, project: Project) -> dict[str, Any]:
     with workspace_scope(DEFAULT_WORKSPACE_ID):
         saved = store.acquire_lease(name, holder, 60)
     if saved is None:
-        raise BetaRevisionConflictError("A refresh is already running")
+        raise BetaRefreshBusyError("A refresh is already running")
     lease, completed = WorkerLease(name, holder), False
     builder: Builder | None = None
     try:

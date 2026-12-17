@@ -385,12 +385,40 @@ describe("terminalKeyEventPayload", () => {
   });
 
   it("maps macOS Cmd line shortcuts to their readline control bytes", () => {
-    // WHY: Option+key works because xterm encodes Alt as ESC-prefixes, but
-    // Cmd (metaKey) combos reach neither xterm nor the PTY — native-terminal
+    // WHY: Cmd (metaKey) combos reach neither xterm nor the PTY — native-terminal
     // line editing (delete to start / home / end) silently did nothing.
     expect(terminalKeyEventPayload(keyEvent({ key: "Backspace", metaKey: true }))).toBe("\x15");
     expect(terminalKeyEventPayload(keyEvent({ key: "ArrowLeft", metaKey: true }))).toBe("\x01");
     expect(terminalKeyEventPayload(keyEvent({ key: "ArrowRight", metaKey: true }))).toBe("\x05");
+  });
+
+  it("moves a word on macOS Option+Left/Right, as Ghostty and iTerm send ESC b and ESC f", () => {
+    // xterm.js encodes Option+Left as ESC [1;3D, which a default zsh or bash prompt doesn't bind.
+    const mac = true;
+    expect(terminalKeyEventPayload(keyEvent({ key: "ArrowLeft", altKey: true }), mac)).toBe(
+      "\x1bb",
+    );
+    expect(terminalKeyEventPayload(keyEvent({ key: "ArrowRight", altKey: true }), mac)).toBe(
+      "\x1bf",
+    );
+  });
+
+  it("leaves Option+arrows with another modifier, and Alt+arrows off macOS, to xterm", () => {
+    const mac = true;
+    // Option+Shift+Left/Right move a workspace tab; Option+Up/Down have no word meaning.
+    for (const init of [
+      { key: "ArrowLeft", altKey: true, shiftKey: true },
+      { key: "ArrowRight", altKey: true, ctrlKey: true },
+      { key: "ArrowUp", altKey: true },
+      { key: "ArrowDown", altKey: true },
+    ]) {
+      expect(terminalKeyEventPayload(keyEvent(init), mac)).toBeNull();
+    }
+    // Linux and Windows terminals send the modified cursor key, as xterm.js does.
+    expect(terminalKeyEventPayload(keyEvent({ key: "ArrowLeft", altKey: true }), false)).toBeNull();
+    expect(
+      terminalKeyEventPayload(keyEvent({ key: "ArrowRight", altKey: true }), false),
+    ).toBeNull();
   });
 
   it("keeps browser-owned Cmd combos off the mapping", () => {
@@ -926,6 +954,22 @@ describe("TerminalSession", () => {
       socket.close();
       session.pasteCommand("pwd", onResult);
       expect(inputFrames(socket)).toHaveLength(1);
+      session.dispose();
+    });
+
+    it("presses Enter after the paste when submitting", async () => {
+      const { socket, session } = makeSession();
+      const term = (session as unknown as { term: Terminal }).term;
+      const onResult = vi.fn();
+      socket.open();
+      session.pasteCommand("pwd\n", onResult, { submit: true });
+      expect(inputFrames(socket)).toEqual(["pwd", "\r"]);
+      session.pasteCommand("printf hello\npwd", onResult, { submit: true });
+      await new Promise<void>((resolve) => {
+        term.write("\x1b[?2004h", resolve);
+      });
+      expect(inputFrames(socket).slice(2)).toEqual(["\x1b[200~printf hello\rpwd\x1b[201~", "\r"]);
+      expect(onResult).toHaveBeenCalledTimes(2);
       session.dispose();
     });
 

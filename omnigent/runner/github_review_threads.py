@@ -6,6 +6,7 @@ import json
 import time
 from typing import Any
 
+from omnigent.runner import github_etag_reads
 from omnigent.runner import github_resource as github
 from omnigent.runner.github_review_fields import database_id, reactions
 from omnigent.runner.session_prs import PullRequestRef
@@ -30,20 +31,24 @@ def _graphql(root: str, reference: PullRequestRef, query: str, **variables: Any)
     token = github._pr_token(root, reference)
     if github._gh_timed_out.get():
         raise ValueError("GitHub authentication timed out. Refresh to retry.")
-    _, output, _ = github._pr_json_write(
-        root,
-        host=host,
-        token=token,
-        method="POST",
-        endpoint="graphql",
-        fields={"query": query, "variables": variables},
-    )
+    with github.watch_rate_limit() as watch:
+        _, output, _ = github._pr_json_write(
+            root,
+            host=host,
+            token=token,
+            method="POST",
+            endpoint="graphql",
+            fields={"query": query, "variables": variables},
+        )
     try:
         response = json.loads(output)
     except ValueError as exc:
+        github.raise_if_rate_limited(watch)
         raise ValueError("GitHub could not load review conversations. Refresh to retry.") from exc
     if not isinstance(response, dict):
         raise ValueError("GitHub returned an unexpected review response.")
+    if response.get("data") is None:
+        github.raise_if_rate_limited(watch)
     return response
 
 
@@ -116,6 +121,21 @@ def _threads(pr: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+# A kept first page stands in for at most this long: what no probe sees, such as a thread
+# resolved by someone else, is at most this old.
+REUSE_SECONDS = 60.0
+
+
+def _probed_endpoints(reference: PullRequestRef) -> list[str]:
+    """The PR's issue, which moves on a push or a review, and its review comments, most
+    recently changed first, so a new, edited or reacted-to comment changes the first page."""
+    repository, number = reference.repository, reference.number
+    return [
+        f"repos/{repository}/issues/{number}",
+        f"repos/{repository}/pulls/{number}/comments?per_page=100&sort=updated&direction=desc",
+    ]
+
+
 def read_threads(
     root: str,
     reference: PullRequestRef,
@@ -124,7 +144,40 @@ def read_threads(
     head_sha: str = "",
     base_sha: str = "",
 ) -> dict[str, Any]:
-    """Read published threads; pagination must match the displayed revision."""
+    """Read published threads; pagination must match the displayed revision.
+
+    With ``github_etag_reads`` on, the first page is kept, and stands in for a later read of
+    it while GitHub's REST API answers 304 for :func:`_probed_endpoints` and it is under
+    :data:`REUSE_SECONDS` old. A later page always reads.
+    """
+    if after:
+        return _read_threads(root, reference, after=after, head_sha=head_sha, base_sha=base_sha)
+    with github.etag_read_pass(
+        root,
+        reference,
+        kind="review_threads",
+        endpoints=_probed_endpoints(reference),
+        reuse_seconds=REUSE_SECONDS,
+    ) as read:
+        if read is not None and read.data is not None:
+            return read.data
+        result = _read_threads(root, reference)
+    if read is not None:
+        # A page GitHub answered only in part must not stand in for a whole one.
+        github_etag_reads.keep(
+            read, result, result.get("head_sha"), reusable="warning" not in result, checks=False
+        )
+    return result
+
+
+def _read_threads(
+    root: str,
+    reference: PullRequestRef,
+    *,
+    after: str = "",
+    head_sha: str = "",
+    base_sha: str = "",
+) -> dict[str, Any]:
     owner, name = reference.repository.split("/", 1)
     query = f"""query($owner: String!, $name: String!, $number: Int!, $after: String) {{
       repository(owner: $owner, name: $name) {{ pullRequest(number: $number) {{
@@ -146,6 +199,9 @@ def read_threads(
     if not isinstance(pr, dict):
         raise ValueError("GitHub could not load review conversations.")
     if after and (pr.get("headRefOid") != head_sha or pr.get("baseRefOid") != base_sha):
+        if github_etag_reads.enabled():
+            # The kept first page names the old revision; the refresh this asks for must read.
+            github_etag_reads.forget(reference.url)
         raise ValueError("The pull request changed; refresh before loading more conversations.")
     result = _threads(pr)
     if response.get("errors"):

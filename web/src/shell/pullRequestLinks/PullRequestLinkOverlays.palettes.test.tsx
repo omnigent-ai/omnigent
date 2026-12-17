@@ -28,7 +28,7 @@ vi.mock("@/hooks/useConversations", async (importOriginal) => ({
 // A session whose host serves the new page.
 vi.mock("@/pullRequestPage/pullRequestPageRoute", async (importOriginal) => ({
   ...(await importOriginal<object>()),
-  usePullRequestPageRoute: () => ({ route: "server", key: "server", served: new Set<string>() }),
+  usePullRequestNewPage: () => true,
 }));
 vi.mock("../linkPullRequestAvailability", async (importOriginal) => ({
   ...(await importOriginal<object>()),

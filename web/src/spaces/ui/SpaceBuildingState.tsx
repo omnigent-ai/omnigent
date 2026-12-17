@@ -47,12 +47,15 @@ function StateBlock({
  */
 export function SpaceBuildingState({
   spaceId,
+  active,
   canPublish,
   besideSession,
   onOpenSession,
   onPublished,
 }: {
   spaceId: string;
+  /** The side panel and Factory Home can stay mounted off screen. */
+  active: boolean;
   /** Whether the viewer can edit the space (and so build it). */
   canPublish: boolean;
   /** Whether it is shown beside a session, rather than beside New session. */
@@ -64,16 +67,18 @@ export function SpaceBuildingState({
   const session = useQuery({
     queryKey: [...SPACES_KEY, "session-status", spaceId],
     queryFn: ({ signal }) => getSpaceSessionStatus(spaceId, signal),
+    enabled: active,
     refetchInterval: (query) => (isBusy(query.state.data?.status) ? BUSY_POLL_MS : IDLE_POLL_MS),
   });
   const published = useQuery({
     queryKey: [...SPACES_KEY, "publish-check", spaceId],
     queryFn: async ({ signal }) => (await getSpace(spaceId, signal)).published_revision,
+    enabled: active,
     refetchInterval: isBusy(session.data?.status) ? BUSY_POLL_MS : IDLE_POLL_MS,
   });
   useEffect(() => {
-    if (published.data) onPublished();
-  }, [published.data, onPublished]);
+    if (active && published.data) onPublished();
+  }, [active, published.data, onPublished]);
 
   const status = session.data?.status;
   if (status === "interrupted") {

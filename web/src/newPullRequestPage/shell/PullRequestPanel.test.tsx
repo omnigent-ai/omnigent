@@ -26,6 +26,7 @@ import {
 import { toast } from "sonner";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import type * as CapabilitiesModule from "@/lib/capabilities";
 
 import type * as StackReadModule from "@/pullRequestPage/usePullRequestStack";
 import type * as StackDiffModule from "@/pullRequestPage/stackDiff/usePullRequestStackDiff";
@@ -154,6 +155,12 @@ const state = vi.hoisted(() => ({
 }));
 
 vi.mock("@/hooks/useViewerId", () => ({ useViewerId: () => "alice" }));
+// The server's `github_read_budget` flag; off unless a test turns it on, as before server info loads.
+const readBudget = vi.hoisted(() => ({ on: false }));
+vi.mock("@/lib/capabilities", async (importOriginal) => ({
+  ...(await importOriginal<typeof CapabilitiesModule>()),
+  githubReadBudgetEnabled: () => readBudget.on,
+}));
 
 // The commit list reads for real; it also notes where the page's secondary reads wait now.
 
@@ -2405,6 +2412,37 @@ describe("PullRequestPanel", () => {
     expect(within(byReviewer).queryByText("Author")).toBeNull();
   });
 
+  it("shows a github.com commenter's picture, and initials elsewhere or for a bot", () => {
+    // jsdom never loads images; a finished one lets the avatar swap its initial for it.
+    vi.stubGlobal(
+      "Image",
+      class {
+        complete = true;
+        naturalWidth = 64;
+        addEventListener() {}
+        removeEventListener() {}
+      },
+    );
+    state.info!.data!.pr!.url = "https://github.com/acme/app/pull/6000";
+    state.info!.data!.pr!.comments = [
+      { author: "octocat", body: "Looks good", created_at: null, url: null },
+      { author: "renovate[bot]", body: "Rebased", created_at: null, url: null },
+    ];
+    const { unmount } = renderComments();
+    const [human, bot] = screen.getAllByRole("listitem");
+    expect(
+      within(human).getByTestId("pull-request-author-avatar").querySelector("img"),
+    ).toHaveAttribute("src", "https://avatars.githubusercontent.com/octocat?s=64");
+    expect(bot.querySelector("img")).toBeNull();
+    expect(within(bot).getByText("R")).toBeInTheDocument();
+    unmount();
+
+    state.info!.data!.pr!.url = "https://gitlab.example.com/acme/app/-/merge_requests/6000";
+    renderComments();
+    expect(screen.queryByTestId("pull-request-author-avatar")).toBeNull();
+    expect(screen.getAllByRole("listitem")[0]!.querySelector("img")).toBeNull();
+  });
+
   it("marks incomplete checks and comments without claiming they are empty", () => {
     state.info!.data!.pr!.checks = {
       passing: 0,
@@ -2693,6 +2731,66 @@ describe("PullRequestPanel", () => {
       expect(account).toBeNull();
     }
   });
+
+  it.each([
+    ["not_found", "GitHub says this pull request doesn’t exist, or the account can’t see it."],
+    ["<b>x</b>", "GitHub couldn’t open this pull request."],
+  ])(
+    "shows the host's reason %s for a refused first read, with the account picker",
+    (reason, copy) => {
+      const info = state.info!.data!;
+      info.pr = null;
+      info.authenticated = false;
+      info.pr_read = "failed";
+      info.pr_read_reason = reason;
+      info.accounts = ["personal", "work"].map((login) => ({
+        login,
+        active: login === "personal",
+        state: "success",
+        host: "github.com",
+      }));
+      info.selected_account = "personal";
+      renderPanel();
+      const emptyState = screen.getByText("Couldn’t open this pull request").parentElement!;
+      expect(emptyState).toHaveTextContent(`${copy} Check again, or pick another account.`);
+      expect(emptyState).toContainElement(screen.getByRole("combobox", { name: "GitHub account" }));
+      expect(screen.queryByText(/may not have access/)).toBeNull();
+      expect(screen.queryByText("Couldn’t open this repository")).toBeNull();
+      expect(document.body.innerHTML).not.toContain("<b>x</b>");
+      expect(document.body).not.toHaveTextContent("<b>x</b>");
+    },
+  );
+
+  it.each([1, 2])(
+    "says GitHub is rate limiting a first read, with the account picker for %i accounts",
+    (count) => {
+      readBudget.on = true;
+      onTestFinished(() => {
+        readBudget.on = false;
+      });
+      const info = state.info!.data!;
+      info.pr = null;
+      info.authenticated = false;
+      info.pr_read = "no_answer";
+      info.pr_read_reason = "rate_limited";
+      info.rate_limited = { kind: "primary", host: "github.com" };
+      info.accounts = ["personal", "work"].slice(0, count).map((login) => ({
+        login,
+        active: login === "personal",
+        state: "success",
+        host: "github.com",
+      }));
+      info.selected_account = "personal";
+      renderPanel();
+      const emptyState = screen.getByText(
+        "GitHub is rate limiting the session’s host",
+      ).parentElement!;
+      expect(emptyState).toHaveTextContent("Pull requests load again shortly.");
+      const account = screen.queryByRole("combobox", { name: "GitHub account" });
+      if (count > 1) expect(emptyState).toContainElement(account);
+      else expect(account).toBeNull();
+    },
+  );
 
   it("hides the account selector when the provider can't switch accounts", () => {
     const info = state.info!.data!;
@@ -3034,6 +3132,7 @@ describe("PullRequestPanel", () => {
       // The session's PR reads, its own and the shared records of its PRs, by one predicate.
       undefined,
       ["session-pull-requests", "conv_1"],
+      ["branch-pull-request", "conv_1"],
       // The desktop shell's account checks and commit lists; commit diffs never change.
       ["github-fast-track", "account_status"],
       ["github-fast-track", "pull_request_commits"],
@@ -3189,6 +3288,35 @@ describe("PullRequestPanel", () => {
 
 describe("on the new pull request page", () => {
   beforeEach(() => pageV2.set(true));
+
+  it("shows the diff size and file count from the PR's first read, before its files load", () => {
+    Object.assign(state.info!.data!.pr!, { additions: 120, deletions: 7, changed_files: 4 });
+    state.changes = { data: undefined, isLoading: true, error: null, isFetching: true };
+    renderPanel();
+    expect(screen.getByRole("tab", { name: /^Changes/ })).toHaveTextContent("4");
+    const overview = screen.getByRole("tabpanel", { name: "Overview" });
+    expect(within(overview).getByText("+120")).toBeVisible();
+    expect(within(overview).getByText("−7")).toBeVisible();
+  });
+
+  it("keeps GitHub's totals once the files load, and sums the files where a host has none", () => {
+    Object.assign(state.info!.data!.pr!, { additions: 120, deletions: 7, changed_files: 4 });
+    renderPanel();
+    // The two listed files sum to +4 −1; the PR's own totals win.
+    expect(screen.getByRole("tab", { name: /^Changes/ })).toHaveTextContent("4");
+    const overview = () => screen.getByRole("tabpanel", { name: "Overview" });
+    expect(within(overview()).getByText("+120")).toBeVisible();
+    expect(within(overview()).queryByText("+4")).toBeNull();
+    cleanup();
+
+    delete state.info!.data!.pr!.additions;
+    delete state.info!.data!.pr!.deletions;
+    delete state.info!.data!.pr!.changed_files;
+    renderPanel();
+    expect(screen.getByRole("tab", { name: /^Changes/ })).toHaveTextContent("2");
+    expect(within(overview()).getByText("+4")).toBeVisible();
+    expect(within(overview()).getByText("−1")).toBeVisible();
+  });
 
   it("opens the Link a PR field in the empty state's place, not the picker", async () => {
     const user = userEvent.setup();
@@ -4550,6 +4678,54 @@ describe("on the new pull request page", () => {
     });
   });
 
+  it("keeps the PR and a half-written comment through a read that comes back without it", async () => {
+    state.realPrHooks = true;
+    const url = state.info!.data!.pr!.url;
+    const loaded = {
+      ...state.info!.data!,
+      selected_pr_url: url,
+      capabilities: {
+        account_switching: true,
+        base_remote_selection: true,
+        line_counts: true,
+        linked_pr_diff: true,
+        comment_posting: true,
+      },
+    };
+    // What the host answers once `gh pr view` fails, as when gh is rate limited: its account
+    // still checks out, but the repository didn't open.
+    const account = { login: "octocat", host: "github.com", active: true, state: "success" };
+    const unopened = { ...loaded, authenticated: false, accounts: [account], pr: null };
+    let answer: object = loaded;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => Promise.resolve(new Response(JSON.stringify(answer)))),
+    );
+    const { client } = renderPanel();
+    fireEvent.click(await screen.findByRole("button", { name: "Add a comment…" }));
+    const box = await screen.findByRole("textbox", { name: "New PR comment" });
+    fireEvent.change(box, { target: { value: "Looks good once CI passes" } });
+
+    answer = unopened;
+    await act(() => client.refetchQueries({ queryKey: ["pr-page-github-info", "conv_1"] }));
+
+    await waitFor(() =>
+      expect(
+        screen
+          .getAllByRole("alert")
+          .some((alert) =>
+            /^Couldn’t update this pull request: .+ Showing what was loaded before\.$/.test(
+              alert.textContent ?? "",
+            ),
+          ),
+      ).toBe(true),
+    );
+    expect(screen.queryByText("Couldn’t open this repository")).toBeNull();
+    // The same editor, never remounted: a restored copy would be a new node.
+    expect(screen.getByRole("textbox", { name: "New PR comment" })).toBe(box);
+    expect(box).toHaveValue("Looks good once CI passes");
+  });
+
   it("keeps a half-written comment when the page switches", async () => {
     state.info!.data!.selected_pr_url = "https://github.com/acme/app/pull/6000";
     state.info!.data!.capabilities = {
@@ -5556,7 +5732,10 @@ describe("session PR selection", () => {
       renderPanel();
 
       expect(await screen.findByText(message)).toBeInTheDocument();
-      expect(screen.getByText(/No open PR for/)).toBeInTheDocument();
+      expect(screen.getByText("No PR linked to this session")).toBeInTheDocument();
+      expect(screen.getByText(/Workspace checkout:/)).toHaveTextContent(
+        "Workspace checkout: test/pr-view",
+      );
       expect(screen.queryByRole("button", { name: /Link a PR/ })).toBeNull();
     },
   );
@@ -9881,8 +10060,11 @@ describe("pull requests while the session's machine comes back", () => {
     });
   });
 
-  /** Let reads, retries and renders run for `ms`. */
-  const wait = (ms = 0) => act(() => vi.advanceTimersByTimeAsync(ms));
+  /** Let reads and retries run, then flush their queued notifications. */
+  const wait = async (ms = 0) => {
+    await act(() => vi.advanceTimersByTimeAsync(ms));
+    await act(() => vi.advanceTimersByTimeAsync(1));
+  };
   const blamesAccess = () => screen.queryByText(/can’t see|may not have access/);
 
   it("walks a resumed machine from asleep to its pull request without blaming access", async () => {
@@ -10014,6 +10196,83 @@ describe("pull requests while the session's machine comes back", () => {
     expect(screen.getByText("Checking GitHub timed out")).toBeVisible();
     expect(screen.queryByText(/sign-in/i)).toBeNull();
   });
+});
+
+describe("going back to the account that worked after GitHub refuses the next one", () => {
+  it.each([
+    ["refuses its sign-in", { pr_read: "failed", pr_read_reason: "bad_credentials" }],
+    ["rate limits it", { pr_read: "no_answer", pr_read_reason: "rate_limited" }],
+  ])(
+    "picks the first account again where GitHub %s",
+    async (_case, refusal) => {
+      state.realPrHooks = true;
+      state.storesPrs = false;
+      const actual = await vi.importActual<typeof UsePullRequestsModule>(
+        "@/newPullRequestPage/hooks/usePullRequests",
+      );
+      vi.mocked(usePullRequestInfo).mockImplementation(actual.usePullRequestInfo);
+      const loaded = state.info!.data!;
+      const auth = (selected: string) => ({
+        authenticated: true,
+        hint: null,
+        cli: { name: "gh", available: true },
+        accounts: ["personal", "work"].map((login) => ({
+          login,
+          active: login === "personal",
+          state: "success",
+          host: "github.com",
+        })),
+        selected_account: selected,
+      });
+      const capabilities = { ...loaded.capabilities, account_switching: true };
+      // The first account reads the PR; the second gets only GitHub's refusal.
+      const answerFor = (account: string) =>
+        account === "personal"
+          ? { ...loaded, auth: auth(account), capabilities }
+          : { ...loaded, pr: null, repo: null, auth: auth(account), capabilities, ...refusal };
+      let selected = "personal";
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const path = new URL(String(input), "http://localhost").pathname;
+          if (path.endsWith("/preferences")) {
+            selected = (JSON.parse(String(init?.body)) as { account: string }).account;
+            return new Response(JSON.stringify(answerFor(selected)));
+          }
+          if (path.endsWith("/resources/github")) {
+            return new Response(JSON.stringify(answerFor(selected)));
+          }
+          return new Response("{}", { status: 404 });
+        }),
+      );
+      const { client } = renderPanel();
+      const showsThePullRequest = () =>
+        waitFor(() => expect(document.body).toHaveTextContent(loaded.pr!.title), {
+          timeout: 5_000,
+        });
+      await showsThePullRequest();
+
+      // Switched to the second account: the choice's reply is that account's read, as
+      // useSetPullRequestPreference writes it; the page's next reads are that account's too.
+      selected = "work";
+      act(() => {
+        client.setQueryData(["pr-page-github-info", "conv_1"], answerFor(selected));
+      });
+      const picker = await screen.findByRole(
+        "combobox",
+        { name: "GitHub account" },
+        { timeout: 5_000 },
+      );
+      expect(document.body).not.toHaveTextContent(loaded.pr!.title);
+      expect(document.body).toHaveTextContent("Or pick another account.");
+
+      fireEvent.click(picker);
+      fireEvent.click(await screen.findByRole("option", { name: /^personal/ }));
+      await showsThePullRequest();
+      expect(selected).toBe("personal");
+    },
+    20_000,
+  );
 });
 
 describe("switching the merge account from a PR still loading its own read", () => {

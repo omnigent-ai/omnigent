@@ -45,6 +45,7 @@ if TYPE_CHECKING:
     from sqlalchemy.sql.compiler import DDLCompiler
     from sqlalchemy.sql.ddl import BaseDDLElement
     from sqlalchemy.sql.schema import SchemaItem
+    from sqlalchemy.sql.type_api import _ResultProcessorType
 
 # 32-byte sha256 digest column. LargeBinary → BYTEA (Postgres) / BLOB (SQLite),
 # but MySQL cannot index a BLOB without a key-prefix length, so use fixed-length
@@ -54,6 +55,15 @@ _CKSUM32 = LargeBinary(32).with_variant(MySQLBinary(32), "mysql")
 # MySQL stores these documents as BLOB (at most 65,535 bytes), so writes that
 # compress past that fail before reaching MySQL. Other dialects keep the uncapped codec.
 _MYSQL_BLOB_TEXT = CompressedText().with_variant(CompressedText(max_stored_bytes=65_535), "mysql")
+
+
+def _id_bytes_to_hex(value: bytes | memoryview | str | None) -> str | None:
+    """Convert a stored 16-byte id to bare hex; see :class:`Uuid16`."""
+    if type(value) is bytes:  # what drivers normally return, so no copy is needed
+        return value.hex()
+    if value is None or isinstance(value, str):
+        return value
+    return bytes(value).hex()
 
 
 class Uuid16(TypeDecorator[str]):
@@ -91,11 +101,13 @@ class Uuid16(TypeDecorator[str]):
         self, value: bytes | memoryview | str | None, dialect: object
     ) -> str | None:
         del dialect
-        if value is None:
-            return None
-        if isinstance(value, str):
-            return value
-        return bytes(value).hex()
+        return _id_bytes_to_hex(value)
+
+    def result_processor(self, dialect: Dialect, coltype: Any) -> _ResultProcessorType[str]:
+        # Runs once per row for every id column, so hand SQLAlchemy the converter
+        # itself instead of its per-value wrapper around process_result_value.
+        del dialect, coltype
+        return _id_bytes_to_hex
 
 
 class OmnigentBase(DeclarativeBase):
@@ -200,9 +212,10 @@ class SqlAgent(OmnigentBase):
         column existed (an unowned session-scoped agent is admin-only to
         mutate).
     :param project_id: The project a project-scoped agent belongs to, or
-        ``None`` for a personal or server agent. Only Factory code uses it, and
-        some databases don't have the column yet, so ordinary agent queries
-        must never name it. The column is deferred: agent reads don't select
+        ``None`` for a personal or server agent. Some databases don't have the
+        column yet, so agent queries name it only under the Factory gate, which
+        promises it exists: Factory code, and the personal listing's project
+        filter. The column is deferred: agent reads don't select
         it, Factory code loads it with ``undefer``, and reading it without
         loading it raises an error instead of running another query. It has no
         default, and ``evaluates_none()`` leaves it out of an INSERT when it
@@ -925,6 +938,13 @@ class SqlConversationMetadata(OmnigentBase):
             "id",
         ),
         Index("ix_conversation_metadata_family_id", "workspace_id", "family_id", "id"),
+        # Session import dedupes against a prior import or native run of one session.
+        Index(
+            "ix_conversation_metadata_external_session_id",
+            "workspace_id",
+            "external_session_id",
+            "id",
+        ),
     )
 
 
@@ -950,6 +970,8 @@ class SqlProject(OmnigentBase):
     :param user_id: Owning user, or ``None`` in single-user mode.
     :param created_at: Unix epoch seconds at row creation.
     :param updated_at: Unix epoch seconds of the last write, or ``None``.
+    :param owner_team: The team that owns the project, while ``user_id`` stays its
+        creator. ``None`` when no team owns it.
     """
 
     __tablename__ = "projects"
@@ -977,8 +999,15 @@ class SqlProject(OmnigentBase):
     # can always override. Opaque and never SQL-filtered — stored compressed
     # (CompressedText).
     config: Mapped[str | None] = mapped_column(CompressedText, nullable=True)
+    # The team that owns the project; user_id stays its creator. Sized like user_id.
+    # Deferred, like project_tickets' filter columns, so a project read never names it
+    # unless asked, and a database migrated before it keeps serving project reads.
+    owner_team: Mapped[str | None] = mapped_column(
+        String(128), nullable=True, deferred=True, deferred_raiseload=True
+    )
 
     __table_args__ = (
+        *sqlite_value_checks("projects", text_chars={"owner_team": 128}),
         # "list my projects" — prefix scan on (workspace_id, user_id) with
         # created_at in the key so the ORDER BY created_at, id is served by the
         # index (no filesort). Personal display order lives in preferences.
@@ -1019,6 +1048,7 @@ PROJECT_TICKET_SESSION_INVOLVEMENT_MAX_STORED_BYTES = 2_048
 PROJECT_IDENTITY_NAME_MAX_STORED_BYTES = 1_024
 PROJECT_IDENTITY_INSTRUCTIONS_MAX_STORED_BYTES = 16_383
 PROJECT_IDENTITY_SESSION_OVERRIDES_MAX_STORED_BYTES = 16_383
+SCHEDULED_TASK_POLICIES_MAX_STORED_BYTES = 8_191
 
 
 class SqlProjectTicket(OmnigentBase):
@@ -1661,11 +1691,10 @@ class SqlConversationLabel(ConversationBase):
         regardless of what the YAML author wrote — the parser
         coerces scalar / list values during spec load
         (POLICIES.md §14).
-    :param updated_at: Unix epoch seconds of the last write.
-        Single timestamp for each row; on UPSERT the row's
-        timestamp is refreshed even when the value is
-        unchanged (matches omnigent parity and keeps
-        debugging timelines accurate).
+    :param updated_at: Unix epoch seconds of the last value change.
+        A label set to its current value is not rewritten, except keys
+        whose timestamp readers treat as an event time (see
+        ``_label_stamp_is_read`` in the conversation store).
     """
 
     __tablename__ = "conversation_labels"
@@ -2144,6 +2173,10 @@ class SqlScheduledTask(OmnigentBase):
         own schedule arithmetic and delivery.
     :param smart_routing: Whether the task's runs use Smart Routing instead of
         a fixed model: on (1) or off (2). ``None`` until the owner chooses.
+    :param policies: The policies every session a run starts is given, as a
+        compressed JSON list of policy specs. ``None`` means none.
+    :param owner_team: The team that owns the task, while ``user_id`` stays its
+        creator. ``None`` when no team owns it.
     :param notifications: Whether the sessions the task's runs start notify its
         owner; ``False`` starts them muted. Defaults to ``True``.
     :param max_retries: How many times a run whose startup failed is started
@@ -2183,6 +2216,8 @@ class SqlScheduledTask(OmnigentBase):
     # session_permissions.user_id (the column the LEVEL_OWNER grant is
     # written into) and every other user-identity column in this schema.
     user_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # The team that owns the task; user_id stays its creator. Sized like user_id.
+    owner_team: Mapped[str | None] = mapped_column(String(128), nullable=True)
     # Relates to agents.id. No DB foreign key (Rule R032); cascade is app-owned.
     agent_id: Mapped[str] = mapped_column(Uuid16, nullable=False)
     # Per-task overrides — None means fall back to the agent default. Widths
@@ -2198,6 +2233,14 @@ class SqlScheduledTask(OmnigentBase):
     # Per-firing cost budget in USD. When set, the fire path attaches a
     # cost_budget policy to each spawned session. NULL = no per-firing cap.
     max_cost_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # Compressed JSON list of the policies every fired session is given. Never
+    # SQL-filtered. NULL = none.
+    policies: Mapped[str | None] = mapped_column(
+        CompressedText(
+            max_stored_bytes=SCHEDULED_TASK_POLICIES_MAX_STORED_BYTES, bounded_binary=True
+        ),
+        nullable=True,
+    )
     workspace: Mapped[str | None] = mapped_column(String(2048), nullable=True)
     # Git base ref a firing branches from when it creates a worktree at fire
     # time (mirrors session-create's git.base_branch input). None when unset.
@@ -2263,6 +2306,11 @@ class SqlScheduledTask(OmnigentBase):
         CheckConstraint(
             "typeof(max_retries) = 'integer'", name="ck_scheduled_tasks_max_retries_integer"
         ).ddl_if(callable_=_on_sqlite_family),
+        *sqlite_value_checks(
+            "scheduled_tasks",
+            text_chars={"owner_team": 128},
+            binary_bytes={"policies": SCHEDULED_TASK_POLICIES_MAX_STORED_BYTES},
+        ),
         Index("ix_scheduled_tasks_due", "state", "next_run_at", "workspace_id", "id"),
         # Covers a user's task listing ordered by creation time.
         Index(

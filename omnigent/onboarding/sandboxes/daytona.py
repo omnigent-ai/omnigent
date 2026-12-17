@@ -71,9 +71,9 @@ from omnigent.server.feature_flags import Feature, deployment_gate_enabled
 if TYPE_CHECKING:
     from pathlib import Path
 
-    import daytona as daytona_sdk
-    from daytona._sync.sandbox import Sandbox as DaytonaSandbox
-    from daytona.handle.pty_handle import PtyHandle
+    from daytona.v0 import Sandbox as DaytonaSandbox
+    from daytona.v0._sync.daytona import Daytona as DaytonaClient
+    from daytona.v0.handle.pty_handle import PtyHandle
 
 
 # ── Constants ──────────────────────────────────────────
@@ -104,6 +104,11 @@ to its gateway inside the sandbox. The gateway connects to the configured
 upstream proxy and holds its credentials. The proxy can only be set at
 sandbox creation; a resumed sandbox keeps the proxy it was created with, so
 changing it requires a replacement sandbox."""
+
+# SDK 2.x ignores this variable and always connects to Daytona Cloud.
+_API_URL_ENV_VAR: str = "DAYTONA_API_URL"
+_LEGACY_API_URL_ENV_VAR: str = "DAYTONA_SERVER_URL"
+_CLOUD_API_URL: str = "https://app.daytona.io/api"
 
 # Clients need both the proxy address and its CA to use mounted secrets over HTTPS.
 _SANDBOX_PROXY_ENV_VARS: tuple[str, ...] = (
@@ -171,23 +176,25 @@ class _CreateOptions(TypedDict):
 
 def _ensure_sdk() -> None:
     """
-    Verify the Daytona SDK is importable, with an install hint when not.
+    Verify the Daytona SDK's v0 namespace is importable, with an install hint when not.
 
     Called at the top of every launcher entry point because the SDK is
     an optional dependency — the base ``omnigent`` install does not
-    pull it in.
+    pull it in. Importing a name covers an SDK 0.x install, which has no
+    ``daytona.v0``, and an SDK 2.x install without the ``v0-sdk`` extra,
+    whose ``daytona.v0`` raises on first use.
 
-    :raises click.ClickException: When the ``daytona`` package is not
-        installed.
+    :raises click.ClickException: When SDK 2.x with the ``v0-sdk`` extra
+        is not installed.
     """
     try:
-        import daytona  # noqa: F401  # presence probe only
+        from daytona.v0 import Sandbox  # noqa: F401  # presence probe only
     except ImportError as exc:
         raise click.ClickException(
-            "The Daytona SDK is required for the 'daytona' sandbox "
-            "provider. Install it with `pip install 'omnigent[daytona]'`, "
-            "then set DAYTONA_API_KEY (create a key at "
-            "https://app.daytona.io)."
+            "The Daytona SDK 2.x with its v0 namespace is required for the "
+            "'daytona' sandbox provider. Install it with "
+            "`pip install 'omnigent[daytona]'`, then set DAYTONA_API_KEY "
+            "(create a key at https://app.daytona.io)."
         ) from exc
 
 
@@ -239,13 +246,13 @@ def _unusable_state_error(
     handle: DaytonaSandbox, sandbox_id: str, transition: str
 ) -> click.ClickException:
     """Explain why a sandbox's state blocks it from being ``transition`` (e.g. ``"stopped"``)."""
-    import daytona
+    import daytona.v0 as daytona_v0
 
-    if handle.state == daytona.SandboxState.DESTROYING:
+    if handle.state == daytona_v0.SandboxState.DESTROYING:
         return click.ClickException(
             f"Daytona sandbox '{sandbox_id}' is being deleted; retry later."
         )
-    if handle.state == daytona.SandboxState.DESTROYED:
+    if handle.state == daytona_v0.SandboxState.DESTROYED:
         return SandboxGoneError(f"Daytona sandbox '{sandbox_id}' no longer exists")
     state = getattr(handle.state, "value", handle.state)
     reason = getattr(handle, "error_reason", None)
@@ -397,27 +404,40 @@ class DaytonaSandboxLauncher(SandboxLauncher):
         self._auto_stop_minutes = auto_stop_minutes or _AUTO_STOP_DISABLED
         self._auto_delete_interval = auto_delete_interval
         self._secrets = dict(secrets) if secrets is not None else None
-        self._client: daytona_sdk.Daytona | None = None
+        self._client: DaytonaClient | None = None
         self._sandboxes: dict[str, DaytonaSandbox] = {}
 
     def bind_snapshot_reactivation(self, enabled: Callable[[], bool] | None) -> None:
         """Read the deployment's live gate before issuing snapshot requests."""
         self._snapshot_reactivation_enabled = enabled
 
-    def _daytona(self) -> daytona_sdk.Daytona:
+    def _daytona(self) -> DaytonaClient:
         """
         Return the (lazily created) Daytona API client.
 
-        The client reads ``DAYTONA_API_KEY`` / ``DAYTONA_API_URL`` /
-        ``DAYTONA_TARGET`` from the process environment — the same
-        12-factor posture as the Modal launcher's credentials.
+        The client reads ``DAYTONA_API_KEY`` / ``DAYTONA_TARGET`` from the
+        process environment — the same 12-factor posture as the Modal
+        launcher's credentials.
 
         :returns: The shared client instance.
+        :raises click.ClickException: When the configured endpoint is not Daytona Cloud.
         """
         if self._client is None:
             import daytona
 
-            self._client = daytona.Daytona()
+            url_var = (
+                _API_URL_ENV_VAR if os.environ.get(_API_URL_ENV_VAR) else _LEGACY_API_URL_ENV_VAR
+            )
+            api_url = os.environ.get(url_var, "")
+            if api_url and api_url.strip().rstrip("/") != _CLOUD_API_URL:
+                # SDK 2.x ignores the URL and would send this API key to Daytona Cloud.
+                raise click.ClickException(
+                    f"{url_var} points at a Daytona other than Daytona Cloud, "
+                    "but Daytona SDK 2.x connects only to Daytona Cloud. For a "
+                    "self-hosted Daytona, use Omnigent 0.25, the last release on "
+                    "Daytona SDK 0.x."
+                )
+            self._client = daytona.Daytona().v0
         return self._client
 
     def _resolve(self, sandbox_id: str, *, refresh: bool = False) -> DaytonaSandbox:
@@ -437,11 +457,11 @@ class DaytonaSandboxLauncher(SandboxLauncher):
         _ensure_sdk()
         handle = self._sandboxes.get(sandbox_id)
         if handle is None or refresh:
-            import daytona
+            import daytona.v0 as daytona_v0
 
             try:
                 handle = self._daytona().get(sandbox_id)
-            except daytona.DaytonaNotFoundError as exc:
+            except daytona_v0.DaytonaNotFoundError as exc:
                 raise click.ClickException(
                     f"Daytona sandbox '{sandbox_id}' not found — it may have "
                     "been deleted. Managed sessions provision a replacement "
@@ -522,7 +542,7 @@ class DaytonaSandboxLauncher(SandboxLauncher):
         :returns: The sandbox id (a UUID string).
         """
         _ensure_sdk()
-        import daytona
+        import daytona.v0 as daytona_v0
 
         source = (
             self._snapshot
@@ -552,14 +572,14 @@ class DaytonaSandboxLauncher(SandboxLauncher):
             if self._snapshot is not None:
                 remaining = self._ensure_snapshot_active(self._snapshot)
                 handle = self._daytona().create(
-                    daytona.CreateSandboxFromSnapshotParams(snapshot=self._snapshot, **options),
+                    daytona_v0.CreateSandboxFromSnapshotParams(snapshot=self._snapshot, **options),
                     timeout=remaining,
                 )
             else:
                 handle = self._daytona().create(
-                    daytona.CreateSandboxFromImageParams(
+                    daytona_v0.CreateSandboxFromImageParams(
                         image=source,
-                        resources=daytona.Resources(
+                        resources=daytona_v0.Resources(
                             cpu=self._cpu, memory=self._memory, disk=self._disk
                         ),
                         **options,
@@ -569,7 +589,7 @@ class DaytonaSandboxLauncher(SandboxLauncher):
                     # slow cold create is visibly progressing in the server log.
                     on_snapshot_create_logs=click.echo,
                 )
-        except daytona.DaytonaError as exc:
+        except daytona_v0.DaytonaError as exc:
             # SDK boundary: surface the provider's reason (quota, image
             # pull failure, "verify your email" account suspensions, …)
             # as the launcher-contract error type so the managed-launch
@@ -644,12 +664,12 @@ class DaytonaSandboxLauncher(SandboxLauncher):
 
     def _wait_for_archive(self, handle: DaytonaSandbox, sandbox_id: str) -> None:
         """Wait for Daytona's archive transition, which has no SDK wait primitive."""
-        import daytona
+        import daytona.v0 as daytona_v0
 
         deadline = time.monotonic() + _RESUME_TIMEOUT_S
-        while handle.state == daytona.SandboxState.ARCHIVING:
+        while handle.state == daytona_v0.SandboxState.ARCHIVING:
             handle.refresh_data()
-            if handle.state != daytona.SandboxState.ARCHIVING:
+            if handle.state != daytona_v0.SandboxState.ARCHIVING:
                 return
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -660,30 +680,30 @@ class DaytonaSandboxLauncher(SandboxLauncher):
 
     def _start_existing(self, handle: DaytonaSandbox, sandbox_id: str) -> None:
         """Bring a persisted sandbox to ``STARTED`` without conflicting transitions."""
-        import daytona
+        import daytona.v0 as daytona_v0
 
-        if handle.state == daytona.SandboxState.STARTED:
+        if handle.state == daytona_v0.SandboxState.STARTED:
             return
         if handle.state in {
-            daytona.SandboxState.STARTING,
-            daytona.SandboxState.RESTORING,
+            daytona_v0.SandboxState.STARTING,
+            daytona_v0.SandboxState.RESTORING,
         }:
             click.echo(f"  → waiting for sandbox (state: {handle.state.value})")
             handle.wait_for_sandbox_start(timeout=_RESUME_TIMEOUT_S)
             return
-        if handle.state == daytona.SandboxState.STOPPING:
+        if handle.state == daytona_v0.SandboxState.STOPPING:
             click.echo("  → waiting for sandbox to stop")
             handle.wait_for_sandbox_stop(timeout=_RESUME_TIMEOUT_S)
             self._start_existing(handle, sandbox_id)
             return
-        if handle.state == daytona.SandboxState.ARCHIVING:
+        if handle.state == daytona_v0.SandboxState.ARCHIVING:
             click.echo("  → waiting for sandbox to archive")
             self._wait_for_archive(handle, sandbox_id)
             self._start_existing(handle, sandbox_id)
             return
         if handle.state in {
-            daytona.SandboxState.STOPPED,
-            daytona.SandboxState.ARCHIVED,
+            daytona_v0.SandboxState.STOPPED,
+            daytona_v0.SandboxState.ARCHIVED,
         }:
             click.echo(f"  → starting sandbox (state: {handle.state.value})")
             handle.start(timeout=_RESUME_TIMEOUT_S)
@@ -692,34 +712,34 @@ class DaytonaSandboxLauncher(SandboxLauncher):
 
     def _stop_existing(self, handle: DaytonaSandbox, sandbox_id: str) -> None:
         """Bring a persisted sandbox to a stopped state without deleting it."""
-        import daytona
+        import daytona.v0 as daytona_v0
 
         if handle.state in {
-            daytona.SandboxState.STOPPED,
-            daytona.SandboxState.ARCHIVED,
+            daytona_v0.SandboxState.STOPPED,
+            daytona_v0.SandboxState.ARCHIVED,
         }:
             return
-        if handle.state == daytona.SandboxState.STOPPING:
+        if handle.state == daytona_v0.SandboxState.STOPPING:
             click.echo("  → waiting for sandbox to stop")
             # The SDK wait also returns once the sandbox is destroyed.
             handle.wait_for_sandbox_stop(timeout=_RESUME_TIMEOUT_S)
             self._stop_existing(handle, sandbox_id)
             return
-        if handle.state == daytona.SandboxState.ARCHIVING:
+        if handle.state == daytona_v0.SandboxState.ARCHIVING:
             click.echo("  → waiting for sandbox to archive")
             self._wait_for_archive(handle, sandbox_id)
             self._stop_existing(handle, sandbox_id)
             return
         if handle.state in {
-            daytona.SandboxState.STARTING,
-            daytona.SandboxState.RESTORING,
+            daytona_v0.SandboxState.STARTING,
+            daytona_v0.SandboxState.RESTORING,
         }:
             # Daytona rejects a stop while a start is in flight.
             click.echo(f"  → waiting for sandbox (state: {handle.state.value})")
             handle.wait_for_sandbox_start(timeout=_RESUME_TIMEOUT_S)
             self._stop_existing(handle, sandbox_id)
             return
-        if handle.state == daytona.SandboxState.STARTED:
+        if handle.state == daytona_v0.SandboxState.STARTED:
             handle.stop(timeout=_RESUME_TIMEOUT_S)
             self._stop_existing(handle, sandbox_id)
             return
@@ -742,12 +762,12 @@ class DaytonaSandboxLauncher(SandboxLauncher):
         # _resolve runs first and owns the missing-SDK preflight, so the
         # function-local import below can only succeed.
         handle = self._resolve(sandbox_id)
-        import daytona
+        import daytona.v0 as daytona_v0
 
         try:
             handle.refresh_data()
             self._start_existing(handle, sandbox_id)
-        except daytona.DaytonaError as exc:
+        except daytona_v0.DaytonaError as exc:
             # SDK boundary: surface the provider's reason (e.g. a
             # sandbox stuck in ERROR state) through the launcher
             # contract instead of a raw SDK traceback.
@@ -758,7 +778,7 @@ class DaytonaSandboxLauncher(SandboxLauncher):
     def resume(self, sandbox_id: str) -> None:
         """Start a stopped or archived sandbox without replacing its filesystem."""
         _ensure_sdk()
-        import daytona
+        import daytona.v0 as daytona_v0
 
         try:
             # Always resolve from the provider: managed wake constructs a new
@@ -767,10 +787,10 @@ class DaytonaSandboxLauncher(SandboxLauncher):
             self._sandboxes[sandbox_id] = handle
             click.echo(f"▸ Resuming Daytona sandbox '{sandbox_id}'")
             self._start_existing(handle, sandbox_id)
-        except daytona.DaytonaNotFoundError as exc:
+        except daytona_v0.DaytonaNotFoundError as exc:
             self._sandboxes.pop(sandbox_id, None)
             raise SandboxGoneError(f"Daytona sandbox '{sandbox_id}' no longer exists") from exc
-        except daytona.DaytonaError as exc:
+        except daytona_v0.DaytonaError as exc:
             raise click.ClickException(
                 f"Could not resume Daytona sandbox '{sandbox_id}': {exc}"
             ) from exc
@@ -778,17 +798,17 @@ class DaytonaSandboxLauncher(SandboxLauncher):
     def stop(self, sandbox_id: str) -> None:
         """Stop a sandbox's compute and keep its filesystem for a later :meth:`resume`."""
         _ensure_sdk()
-        import daytona
+        import daytona.v0 as daytona_v0
 
         try:
             handle = self._daytona().get(sandbox_id)
             self._sandboxes[sandbox_id] = handle
             click.echo(f"▸ Stopping Daytona sandbox '{sandbox_id}'")
             self._stop_existing(handle, sandbox_id)
-        except daytona.DaytonaNotFoundError as exc:
+        except daytona_v0.DaytonaNotFoundError as exc:
             self._sandboxes.pop(sandbox_id, None)
             raise SandboxGoneError(f"Daytona sandbox '{sandbox_id}' no longer exists") from exc
-        except daytona.DaytonaError as exc:
+        except daytona_v0.DaytonaError as exc:
             raise click.ClickException(
                 f"Could not stop Daytona sandbox '{sandbox_id}': {exc}"
             ) from exc
@@ -810,7 +830,7 @@ class DaytonaSandboxLauncher(SandboxLauncher):
         # _resolve runs first and owns the missing-SDK preflight, so the
         # function-local import below can only succeed.
         handle = self._resolve(sandbox_id, refresh=bool(self._auto_stop_minutes))
-        import daytona
+        import daytona.v0 as daytona_v0
 
         if self._auto_stop_minutes:
             try:
@@ -820,7 +840,7 @@ class DaytonaSandboxLauncher(SandboxLauncher):
                 floor = min(self._auto_stop_minutes, minimum_auto_stop_minutes())
                 if interval is not None and 0 < interval < floor:
                     handle.set_autostop_interval(floor)
-            except daytona.DaytonaError as exc:
+            except daytona_v0.DaytonaError as exc:
                 ui.console.print(
                     f"  → warning: could not keep sandbox '{sandbox_id}' alive ({exc}); "
                     "the sandbox may stop before the next keepalive.",
@@ -831,7 +851,7 @@ class DaytonaSandboxLauncher(SandboxLauncher):
             return None
         try:
             handle.set_autostop_interval(_AUTO_STOP_DISABLED)
-        except daytona.DaytonaError as exc:
+        except daytona_v0.DaytonaError as exc:
             ui.console.print(
                 f"  → warning: could not disable idle auto-stop on "
                 f"'{sandbox_id}' ({exc}); the sandbox may stop after "
@@ -860,12 +880,12 @@ class DaytonaSandboxLauncher(SandboxLauncher):
         :raises click.ClickException: If *check* is ``True`` and the
             command exits non-zero.
         """
-        import daytona
+        import daytona.v0 as daytona_v0
 
         handle = self._resolve(sandbox_id)
         try:
             response = handle.process.exec(command)
-        except daytona.DaytonaError as exc:
+        except daytona_v0.DaytonaError as exc:
             # SDK boundary: a stopped/deleted sandbox or toolbox outage
             # must surface its provider reason through the launcher
             # contract, not as a raw SDK exception the managed flow
@@ -898,11 +918,11 @@ class DaytonaSandboxLauncher(SandboxLauncher):
         # _resolve runs first and owns the missing-SDK preflight, so the
         # function-local import below can only succeed.
         handle = self._resolve(sandbox_id)
-        import daytona
+        import daytona.v0 as daytona_v0
 
         try:
             handle.fs.upload_file(str(local_path), remote_path)
-        except daytona.DaytonaError as exc:
+        except daytona_v0.DaytonaError as exc:
             # SDK boundary: a stopped sandbox or toolbox outage must
             # surface its provider reason through the launcher contract.
             raise click.ClickException(
@@ -935,14 +955,14 @@ class DaytonaSandboxLauncher(SandboxLauncher):
         # _resolve runs first and owns the missing-SDK preflight, so the
         # function-local import below can only succeed.
         handle = self._resolve(sandbox_id)
-        import daytona
+        import daytona.v0 as daytona_v0
 
         # PTY session ids must be unique within the sandbox; a fresh
         # suffix per call lets connect be re-run after a detach.
         session_id = f"oa-foreground-{uuid.uuid4().hex[:8]}"
         try:
             pty = handle.process.create_pty_session(id=session_id)
-        except daytona.DaytonaError as exc:
+        except daytona_v0.DaytonaError as exc:
             raise click.ClickException(
                 f"Could not open a PTY session on sandbox '{sandbox_id}': {exc}"
             ) from exc
@@ -974,12 +994,12 @@ class DaytonaSandboxLauncher(SandboxLauncher):
         not-found on a later attempt.
 
         :param sandbox_id: The sandbox to delete.
-        :raises daytona.DaytonaError: When the delete still conflicts
+        :raises daytona.v0.DaytonaError: When the delete still conflicts
             after the retries (callers in the managed teardown path
             are best-effort and log it).
         """
         _ensure_sdk()
-        import daytona
+        import daytona.v0 as daytona_v0
 
         # Hand-rolled bounded retry on purpose: the retry condition is
         # one provider-specific exception in one place, and tenacity is
@@ -988,12 +1008,12 @@ class DaytonaSandboxLauncher(SandboxLauncher):
         for attempt in range(_TERMINATE_CONFLICT_RETRIES):
             try:
                 handle = self._daytona().get(sandbox_id)
-            except daytona.DaytonaNotFoundError:
+            except daytona_v0.DaytonaNotFoundError:
                 break
             try:
                 self._daytona().delete(handle)
                 break
-            except daytona.DaytonaConflictError:
+            except daytona_v0.DaytonaConflictError:
                 if attempt == _TERMINATE_CONFLICT_RETRIES - 1:
                     raise
                 time.sleep(_TERMINATE_CONFLICT_BACKOFF_S)

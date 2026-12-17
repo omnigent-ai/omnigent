@@ -15,6 +15,7 @@ session.fork | Fork current session | group=general | chords=- | keys=- | aria=-
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=mod+key:Enter | keys=⌘ ↵ | aria=Meta+Enter | editor=Mod-Enter | matches=true
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+shift+key:Enter | keys=⌘ ⇧ ↵ | aria=Meta+Shift+Enter | editor=Mod-Shift-Enter | matches=true
+composer.interruptAndSend | Interrupt the agent and send now | group=chats | chords=mod+alt+key:Enter | keys=⌘ ⌥ ↵ | aria=Meta+Alt+Enter | editor=Mod-Alt-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=⌥ ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
@@ -30,6 +31,7 @@ composer.cyclePermissionMode | Cycle permission mode (in session) | group=chats 
 composer.focus | Focus chat input | group=chats | chords=ctrl+shift+code:KeyL | keys=⌃ ⇧ L | aria=Control+Shift+L | editor=Ctrl-Shift-l | matches=true
 dictation.toggle | Toggle voice dictation | group=chats | chords=mod+alt+code:KeyV | keys=⌘ ⌥ V | aria=Meta+Alt+V | editor=Mod-Alt-v | matches=true
 response.stop | Stop response | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
+response.runInBackground | Run task in background | group=chats | chords=ctrl+key:b | keys=⌃ B | aria=Control+B | editor=Ctrl-b | matches=true
 message.previous | Go to previous message | group=chats | chords=mod+alt+key:ArrowUp+exact+altgr mod+alt+shift+key:ArrowUp+exact+altgr | keys=⌘ ⌥ ↑ | aria=Meta+Alt+ArrowUp | editor=Mod-Alt-ArrowUp Mod-Alt-Shift-ArrowUp | matches=true true
 message.next | Go to next message | group=chats | chords=mod+alt+key:ArrowDown+exact+altgr mod+alt+shift+key:ArrowDown+exact+altgr | keys=⌘ ⌥ ↓ | aria=Meta+Alt+ArrowDown | editor=Mod-Alt-ArrowDown Mod-Alt-Shift-ArrowDown | matches=true true
 session.next | Next session | group=navigation | chords=ctrl+key:Tab+exact ctrl+alt+shift+key:ArrowDown+exact | keys=⌃ Tab | aria=Control+Tab | editor=Ctrl-Tab Ctrl-Alt-Shift-ArrowDown | matches=true true
@@ -126,6 +128,7 @@ session.fork | search=session.fork
 app.quit | search=app.quit
 composer.send | search=approval.accept,composer.send
 composer.sendWithQueue | search=composer.sendWithQueue
+composer.interruptAndSend | search=composer.interruptAndSend
 composer.newLine | search=composer.newLine,question.next
 composer.newLineWithAlt | search=composer.newLine
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
@@ -141,6 +144,7 @@ composer.cyclePermissionMode | search=composer.cyclePermissionMode
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
 response.stop | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
+response.runInBackground | search=response.runInBackground
 message.previous | search=- -
 message.next | search=- -
 session.next | search=session.next,sessions.recent session.next
@@ -189,6 +193,7 @@ session.fork | Fork current session | group=general | chords=- | keys=- | aria=-
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+key:Enter | keys=⌘ ↵ | aria=Meta+Enter | editor=Mod-Enter | matches=true
+composer.interruptAndSend | Interrupt the agent and send now | group=chats | chords=mod+alt+key:Enter | keys=⌘ ⌥ ↵ | aria=Meta+Alt+Enter | editor=Mod-Alt-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=shift+key:Enter | keys=⇧ ↵ | aria=Shift+Enter | editor=Shift-Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=⌥ ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
@@ -204,6 +209,7 @@ composer.cyclePermissionMode | Cycle permission mode (in session) | group=chats 
 composer.focus | Focus chat input | group=chats | chords=ctrl+shift+code:KeyL | keys=⌃ ⇧ L | aria=Control+Shift+L | editor=Ctrl-Shift-l | matches=true
 dictation.toggle | Toggle voice dictation | group=chats | chords=mod+alt+code:KeyV | keys=⌘ ⌥ V | aria=Meta+Alt+V | editor=Mod-Alt-v | matches=true
 response.stop | Stop response | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
+response.runInBackground | Run task in background | group=chats | chords=ctrl+key:b | keys=⌃ B | aria=Control+B | editor=Ctrl-b | matches=true
 message.previous | Go to previous message | group=chats | chords=mod+alt+key:ArrowUp+exact+altgr mod+alt+shift+key:ArrowUp+exact+altgr | keys=⌘ ⌥ ↑ | aria=Meta+Alt+ArrowUp | editor=Mod-Alt-ArrowUp Mod-Alt-Shift-ArrowUp | matches=true true
 message.next | Go to next message | group=chats | chords=mod+alt+key:ArrowDown+exact+altgr mod+alt+shift+key:ArrowDown+exact+altgr | keys=⌘ ⌥ ↓ | aria=Meta+Alt+ArrowDown | editor=Mod-Alt-ArrowDown Mod-Alt-Shift-ArrowDown | matches=true true
 session.next | Next session | group=navigation | chords=ctrl+key:Tab+exact ctrl+alt+shift+key:ArrowDown+exact | keys=⌃ Tab | aria=Control+Tab | editor=Ctrl-Tab Ctrl-Alt-Shift-ArrowDown | matches=true true
@@ -300,6 +306,7 @@ session.fork | search=session.fork
 app.quit | search=app.quit
 composer.send | search=composer.send,question.next
 composer.sendWithQueue | search=approval.accept,composer.sendWithQueue
+composer.interruptAndSend | search=composer.interruptAndSend
 composer.newLine | search=composer.newLine
 composer.newLineWithAlt | search=composer.newLine
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
@@ -315,6 +322,7 @@ composer.cyclePermissionMode | search=composer.cyclePermissionMode
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
 response.stop | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
+response.runInBackground | search=response.runInBackground
 message.previous | search=- -
 message.next | search=- -
 session.next | search=session.next,sessions.recent session.next
@@ -363,6 +371,7 @@ session.fork | Fork current session | group=general | chords=mod+alt+code:KeyF |
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=mod+key:Enter | keys=⌘ ↵ | aria=Meta+Enter | editor=Mod-Enter | matches=true
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+shift+key:Enter | keys=⌘ ⇧ ↵ | aria=Meta+Shift+Enter | editor=Mod-Shift-Enter | matches=true
+composer.interruptAndSend | Interrupt the agent and send now | group=chats | chords=mod+alt+key:Enter | keys=⌘ ⌥ ↵ | aria=Meta+Alt+Enter | editor=Mod-Alt-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=⌥ ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
@@ -378,6 +387,7 @@ composer.cyclePermissionMode | Cycle permission mode (in session) | group=chats 
 composer.focus | Focus chat input | group=chats | chords=ctrl+shift+code:KeyL | keys=⌃ ⇧ L | aria=Control+Shift+L | editor=Ctrl-Shift-l | matches=true
 dictation.toggle | Toggle voice dictation | group=chats | chords=mod+alt+code:KeyV | keys=⌘ ⌥ V | aria=Meta+Alt+V | editor=Mod-Alt-v | matches=true
 response.stop | Stop response | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
+response.runInBackground | Run task in background | group=chats | chords=ctrl+key:b | keys=⌃ B | aria=Control+B | editor=Ctrl-b | matches=true
 message.previous | Go to previous message | group=chats | chords=mod+alt+key:ArrowUp+exact+altgr mod+alt+shift+key:ArrowUp+exact+altgr | keys=⌘ ⌥ ↑ | aria=Meta+Alt+ArrowUp | editor=Mod-Alt-ArrowUp Mod-Alt-Shift-ArrowUp | matches=true true
 message.next | Go to next message | group=chats | chords=mod+alt+key:ArrowDown+exact+altgr mod+alt+shift+key:ArrowDown+exact+altgr | keys=⌘ ⌥ ↓ | aria=Meta+Alt+ArrowDown | editor=Mod-Alt-ArrowDown Mod-Alt-Shift-ArrowDown | matches=true true
 session.next | Next session | group=navigation | chords=ctrl+key:Tab+exact ctrl+alt+shift+key:ArrowDown+exact | keys=⌃ Tab | aria=Control+Tab | editor=Ctrl-Tab Ctrl-Alt-Shift-ArrowDown | matches=true true
@@ -474,6 +484,7 @@ session.fork | search=session.fork
 app.quit | search=-
 composer.send | search=approval.accept,composer.send
 composer.sendWithQueue | search=composer.sendWithQueue
+composer.interruptAndSend | search=composer.interruptAndSend
 composer.newLine | search=composer.newLine,question.next
 composer.newLineWithAlt | search=composer.newLine
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
@@ -489,6 +500,7 @@ composer.cyclePermissionMode | search=composer.cyclePermissionMode
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
 response.stop | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
+response.runInBackground | search=response.runInBackground
 message.previous | search=- -
 message.next | search=- -
 session.next | search=session.next,sessions.recent session.next
@@ -537,6 +549,7 @@ session.fork | Fork current session | group=general | chords=mod+alt+code:KeyF |
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+key:Enter | keys=⌘ ↵ | aria=Meta+Enter | editor=Mod-Enter | matches=true
+composer.interruptAndSend | Interrupt the agent and send now | group=chats | chords=mod+alt+key:Enter | keys=⌘ ⌥ ↵ | aria=Meta+Alt+Enter | editor=Mod-Alt-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=shift+key:Enter | keys=⇧ ↵ | aria=Shift+Enter | editor=Shift-Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=⌥ ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
@@ -552,6 +565,7 @@ composer.cyclePermissionMode | Cycle permission mode (in session) | group=chats 
 composer.focus | Focus chat input | group=chats | chords=ctrl+shift+code:KeyL | keys=⌃ ⇧ L | aria=Control+Shift+L | editor=Ctrl-Shift-l | matches=true
 dictation.toggle | Toggle voice dictation | group=chats | chords=mod+alt+code:KeyV | keys=⌘ ⌥ V | aria=Meta+Alt+V | editor=Mod-Alt-v | matches=true
 response.stop | Stop response | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
+response.runInBackground | Run task in background | group=chats | chords=ctrl+key:b | keys=⌃ B | aria=Control+B | editor=Ctrl-b | matches=true
 message.previous | Go to previous message | group=chats | chords=mod+alt+key:ArrowUp+exact+altgr mod+alt+shift+key:ArrowUp+exact+altgr | keys=⌘ ⌥ ↑ | aria=Meta+Alt+ArrowUp | editor=Mod-Alt-ArrowUp Mod-Alt-Shift-ArrowUp | matches=true true
 message.next | Go to next message | group=chats | chords=mod+alt+key:ArrowDown+exact+altgr mod+alt+shift+key:ArrowDown+exact+altgr | keys=⌘ ⌥ ↓ | aria=Meta+Alt+ArrowDown | editor=Mod-Alt-ArrowDown Mod-Alt-Shift-ArrowDown | matches=true true
 session.next | Next session | group=navigation | chords=ctrl+key:Tab+exact ctrl+alt+shift+key:ArrowDown+exact | keys=⌃ Tab | aria=Control+Tab | editor=Ctrl-Tab Ctrl-Alt-Shift-ArrowDown | matches=true true
@@ -648,6 +662,7 @@ session.fork | search=session.fork
 app.quit | search=-
 composer.send | search=composer.send,question.next
 composer.sendWithQueue | search=approval.accept,composer.sendWithQueue
+composer.interruptAndSend | search=composer.interruptAndSend
 composer.newLine | search=composer.newLine
 composer.newLineWithAlt | search=composer.newLine
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
@@ -663,6 +678,7 @@ composer.cyclePermissionMode | search=composer.cyclePermissionMode
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
 response.stop | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
+response.runInBackground | search=response.runInBackground
 message.previous | search=- -
 message.next | search=- -
 session.next | search=session.next,sessions.recent session.next
@@ -711,6 +727,7 @@ session.fork | Fork current session | group=general | chords=- | keys=- | aria=-
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=mod+key:Enter | keys=⌘ ↵ | aria=Meta+Enter | editor=Mod-Enter | matches=true
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+shift+key:Enter | keys=⌘ ⇧ ↵ | aria=Meta+Shift+Enter | editor=Mod-Shift-Enter | matches=true
+composer.interruptAndSend | Interrupt the agent and send now | group=chats | chords=mod+alt+key:Enter | keys=⌘ ⌥ ↵ | aria=Meta+Alt+Enter | editor=Mod-Alt-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=⌥ ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
@@ -726,6 +743,7 @@ composer.cyclePermissionMode | Cycle permission mode (in session) | group=chats 
 composer.focus | Focus chat input | group=chats | chords=ctrl+shift+code:KeyL | keys=⌃ ⇧ L | aria=Control+Shift+L | editor=Ctrl-Shift-l | matches=true
 dictation.toggle | Toggle voice dictation | group=chats | chords=mod+alt+code:KeyV | keys=⌘ ⌥ V | aria=Meta+Alt+V | editor=Mod-Alt-v | matches=true
 response.stop | Stop response | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
+response.runInBackground | Run task in background | group=chats | chords=ctrl+key:b | keys=⌃ B | aria=Control+B | editor=Ctrl-b | matches=true
 message.previous | Go to previous message | group=chats | chords=mod+alt+key:ArrowUp+exact+altgr mod+alt+shift+key:ArrowUp+exact+altgr | keys=⌘ ⌥ ↑ | aria=Meta+Alt+ArrowUp | editor=Mod-Alt-ArrowUp Mod-Alt-Shift-ArrowUp | matches=true true
 message.next | Go to next message | group=chats | chords=mod+alt+key:ArrowDown+exact+altgr mod+alt+shift+key:ArrowDown+exact+altgr | keys=⌘ ⌥ ↓ | aria=Meta+Alt+ArrowDown | editor=Mod-Alt-ArrowDown Mod-Alt-Shift-ArrowDown | matches=true true
 session.next | Next session | group=navigation | chords=ctrl+alt+shift+key:ArrowDown+exact ctrl+key:Tab+exact | keys=⌃ ⌥ ⇧ ↓ | aria=Control+Alt+Shift+ArrowDown | editor=Ctrl-Alt-Shift-ArrowDown Ctrl-Tab | matches=true true
@@ -822,6 +840,7 @@ session.fork | search=session.fork
 app.quit | search=app.quit
 composer.send | search=approval.accept,composer.send
 composer.sendWithQueue | search=composer.sendWithQueue
+composer.interruptAndSend | search=composer.interruptAndSend
 composer.newLine | search=composer.newLine,question.next
 composer.newLineWithAlt | search=composer.newLine
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
@@ -837,6 +856,7 @@ composer.cyclePermissionMode | search=composer.cyclePermissionMode
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
 response.stop | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
+response.runInBackground | search=response.runInBackground
 message.previous | search=- -
 message.next | search=- -
 session.next | search=session.next session.next,sessions.recent
@@ -885,6 +905,7 @@ session.fork | Fork current session | group=general | chords=- | keys=- | aria=-
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+key:Enter | keys=⌘ ↵ | aria=Meta+Enter | editor=Mod-Enter | matches=true
+composer.interruptAndSend | Interrupt the agent and send now | group=chats | chords=mod+alt+key:Enter | keys=⌘ ⌥ ↵ | aria=Meta+Alt+Enter | editor=Mod-Alt-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=shift+key:Enter | keys=⇧ ↵ | aria=Shift+Enter | editor=Shift-Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=⌥ ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
@@ -900,6 +921,7 @@ composer.cyclePermissionMode | Cycle permission mode (in session) | group=chats 
 composer.focus | Focus chat input | group=chats | chords=ctrl+shift+code:KeyL | keys=⌃ ⇧ L | aria=Control+Shift+L | editor=Ctrl-Shift-l | matches=true
 dictation.toggle | Toggle voice dictation | group=chats | chords=mod+alt+code:KeyV | keys=⌘ ⌥ V | aria=Meta+Alt+V | editor=Mod-Alt-v | matches=true
 response.stop | Stop response | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
+response.runInBackground | Run task in background | group=chats | chords=ctrl+key:b | keys=⌃ B | aria=Control+B | editor=Ctrl-b | matches=true
 message.previous | Go to previous message | group=chats | chords=mod+alt+key:ArrowUp+exact+altgr mod+alt+shift+key:ArrowUp+exact+altgr | keys=⌘ ⌥ ↑ | aria=Meta+Alt+ArrowUp | editor=Mod-Alt-ArrowUp Mod-Alt-Shift-ArrowUp | matches=true true
 message.next | Go to next message | group=chats | chords=mod+alt+key:ArrowDown+exact+altgr mod+alt+shift+key:ArrowDown+exact+altgr | keys=⌘ ⌥ ↓ | aria=Meta+Alt+ArrowDown | editor=Mod-Alt-ArrowDown Mod-Alt-Shift-ArrowDown | matches=true true
 session.next | Next session | group=navigation | chords=ctrl+alt+shift+key:ArrowDown+exact ctrl+key:Tab+exact | keys=⌃ ⌥ ⇧ ↓ | aria=Control+Alt+Shift+ArrowDown | editor=Ctrl-Alt-Shift-ArrowDown Ctrl-Tab | matches=true true
@@ -996,6 +1018,7 @@ session.fork | search=session.fork
 app.quit | search=app.quit
 composer.send | search=composer.send,question.next
 composer.sendWithQueue | search=approval.accept,composer.sendWithQueue
+composer.interruptAndSend | search=composer.interruptAndSend
 composer.newLine | search=composer.newLine
 composer.newLineWithAlt | search=composer.newLine
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
@@ -1011,6 +1034,7 @@ composer.cyclePermissionMode | search=composer.cyclePermissionMode
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
 response.stop | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
+response.runInBackground | search=response.runInBackground
 message.previous | search=- -
 message.next | search=- -
 session.next | search=session.next session.next,sessions.recent
@@ -1059,6 +1083,7 @@ session.fork | Fork current session | group=general | chords=mod+alt+code:KeyF |
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=mod+key:Enter | keys=⌘ ↵ | aria=Meta+Enter | editor=Mod-Enter | matches=true
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+shift+key:Enter | keys=⌘ ⇧ ↵ | aria=Meta+Shift+Enter | editor=Mod-Shift-Enter | matches=true
+composer.interruptAndSend | Interrupt the agent and send now | group=chats | chords=mod+alt+key:Enter | keys=⌘ ⌥ ↵ | aria=Meta+Alt+Enter | editor=Mod-Alt-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=⌥ ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
@@ -1074,6 +1099,7 @@ composer.cyclePermissionMode | Cycle permission mode (in session) | group=chats 
 composer.focus | Focus chat input | group=chats | chords=ctrl+shift+code:KeyL | keys=⌃ ⇧ L | aria=Control+Shift+L | editor=Ctrl-Shift-l | matches=true
 dictation.toggle | Toggle voice dictation | group=chats | chords=mod+alt+code:KeyV | keys=⌘ ⌥ V | aria=Meta+Alt+V | editor=Mod-Alt-v | matches=true
 response.stop | Stop response | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
+response.runInBackground | Run task in background | group=chats | chords=ctrl+key:b | keys=⌃ B | aria=Control+B | editor=Ctrl-b | matches=true
 message.previous | Go to previous message | group=chats | chords=mod+alt+key:ArrowUp+exact+altgr mod+alt+shift+key:ArrowUp+exact+altgr | keys=⌘ ⌥ ↑ | aria=Meta+Alt+ArrowUp | editor=Mod-Alt-ArrowUp Mod-Alt-Shift-ArrowUp | matches=true true
 message.next | Go to next message | group=chats | chords=mod+alt+key:ArrowDown+exact+altgr mod+alt+shift+key:ArrowDown+exact+altgr | keys=⌘ ⌥ ↓ | aria=Meta+Alt+ArrowDown | editor=Mod-Alt-ArrowDown Mod-Alt-Shift-ArrowDown | matches=true true
 session.next | Next session | group=navigation | chords=ctrl+alt+shift+key:ArrowDown+exact ctrl+key:Tab+exact | keys=⌃ ⌥ ⇧ ↓ | aria=Control+Alt+Shift+ArrowDown | editor=Ctrl-Alt-Shift-ArrowDown Ctrl-Tab | matches=true true
@@ -1170,6 +1196,7 @@ session.fork | search=session.fork
 app.quit | search=-
 composer.send | search=approval.accept,composer.send
 composer.sendWithQueue | search=composer.sendWithQueue
+composer.interruptAndSend | search=composer.interruptAndSend
 composer.newLine | search=composer.newLine,question.next
 composer.newLineWithAlt | search=composer.newLine
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
@@ -1185,6 +1212,7 @@ composer.cyclePermissionMode | search=composer.cyclePermissionMode
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
 response.stop | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
+response.runInBackground | search=response.runInBackground
 message.previous | search=- -
 message.next | search=- -
 session.next | search=session.next session.next,sessions.recent
@@ -1233,6 +1261,7 @@ session.fork | Fork current session | group=general | chords=mod+alt+code:KeyF |
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+key:Enter | keys=⌘ ↵ | aria=Meta+Enter | editor=Mod-Enter | matches=true
+composer.interruptAndSend | Interrupt the agent and send now | group=chats | chords=mod+alt+key:Enter | keys=⌘ ⌥ ↵ | aria=Meta+Alt+Enter | editor=Mod-Alt-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=shift+key:Enter | keys=⇧ ↵ | aria=Shift+Enter | editor=Shift-Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=⌥ ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
@@ -1248,6 +1277,7 @@ composer.cyclePermissionMode | Cycle permission mode (in session) | group=chats 
 composer.focus | Focus chat input | group=chats | chords=ctrl+shift+code:KeyL | keys=⌃ ⇧ L | aria=Control+Shift+L | editor=Ctrl-Shift-l | matches=true
 dictation.toggle | Toggle voice dictation | group=chats | chords=mod+alt+code:KeyV | keys=⌘ ⌥ V | aria=Meta+Alt+V | editor=Mod-Alt-v | matches=true
 response.stop | Stop response | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
+response.runInBackground | Run task in background | group=chats | chords=ctrl+key:b | keys=⌃ B | aria=Control+B | editor=Ctrl-b | matches=true
 message.previous | Go to previous message | group=chats | chords=mod+alt+key:ArrowUp+exact+altgr mod+alt+shift+key:ArrowUp+exact+altgr | keys=⌘ ⌥ ↑ | aria=Meta+Alt+ArrowUp | editor=Mod-Alt-ArrowUp Mod-Alt-Shift-ArrowUp | matches=true true
 message.next | Go to next message | group=chats | chords=mod+alt+key:ArrowDown+exact+altgr mod+alt+shift+key:ArrowDown+exact+altgr | keys=⌘ ⌥ ↓ | aria=Meta+Alt+ArrowDown | editor=Mod-Alt-ArrowDown Mod-Alt-Shift-ArrowDown | matches=true true
 session.next | Next session | group=navigation | chords=ctrl+alt+shift+key:ArrowDown+exact ctrl+key:Tab+exact | keys=⌃ ⌥ ⇧ ↓ | aria=Control+Alt+Shift+ArrowDown | editor=Ctrl-Alt-Shift-ArrowDown Ctrl-Tab | matches=true true
@@ -1344,6 +1374,7 @@ session.fork | search=session.fork
 app.quit | search=-
 composer.send | search=composer.send,question.next
 composer.sendWithQueue | search=approval.accept,composer.sendWithQueue
+composer.interruptAndSend | search=composer.interruptAndSend
 composer.newLine | search=composer.newLine
 composer.newLineWithAlt | search=composer.newLine
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
@@ -1359,6 +1390,7 @@ composer.cyclePermissionMode | search=composer.cyclePermissionMode
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
 response.stop | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
+response.runInBackground | search=response.runInBackground
 message.previous | search=- -
 message.next | search=- -
 session.next | search=session.next session.next,sessions.recent
@@ -1407,6 +1439,7 @@ session.fork | Fork current session | group=general | chords=- | keys=- | aria=-
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=mod+key:Enter | keys=Ctrl ↵ | aria=Control+Enter | editor=Mod-Enter | matches=true
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+shift+key:Enter | keys=Ctrl ⇧ ↵ | aria=Control+Shift+Enter | editor=Mod-Shift-Enter | matches=true
+composer.interruptAndSend | Interrupt the agent and send now | group=chats | chords=mod+alt+key:Enter | keys=Ctrl Alt ↵ | aria=Control+Alt+Enter | editor=Mod-Alt-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=Alt ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
@@ -1422,6 +1455,7 @@ composer.cyclePermissionMode | Cycle permission mode (in session) | group=chats 
 composer.focus | Focus chat input | group=chats | chords=ctrl+shift+code:KeyL | keys=Ctrl ⇧ L | aria=Control+Shift+L | editor=Ctrl-Shift-l | matches=true
 dictation.toggle | Toggle voice dictation | group=chats | chords=mod+alt+code:KeyV | keys=Ctrl Alt V | aria=Control+Alt+V | editor=Mod-Alt-v | matches=true
 response.stop | Stop response | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
+response.runInBackground | Run task in background | group=chats | chords=ctrl+key:b | keys=Ctrl B | aria=Control+B | editor=Ctrl-b | matches=true
 message.previous | Go to previous message | group=chats | chords=mod+alt+key:ArrowUp+exact | keys=Ctrl Alt ↑ | aria=Control+Alt+ArrowUp | editor=Mod-Alt-ArrowUp | matches=true
 message.next | Go to next message | group=chats | chords=mod+alt+key:ArrowDown+exact | keys=Ctrl Alt ↓ | aria=Control+Alt+ArrowDown | editor=Mod-Alt-ArrowDown | matches=true
 session.next | Next session | group=navigation | chords=ctrl+key:Tab+exact ctrl+alt+shift+key:ArrowDown+exact | keys=Ctrl Tab | aria=Control+Tab | editor=Ctrl-Tab Ctrl-Alt-Shift-ArrowDown | matches=true true
@@ -1518,6 +1552,7 @@ session.fork | search=session.fork
 app.quit | search=app.quit
 composer.send | search=approval.accept,composer.send
 composer.sendWithQueue | search=composer.sendWithQueue
+composer.interruptAndSend | search=composer.interruptAndSend
 composer.newLine | search=composer.newLine,question.next
 composer.newLineWithAlt | search=composer.newLine
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
@@ -1533,6 +1568,7 @@ composer.cyclePermissionMode | search=composer.cyclePermissionMode
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
 response.stop | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
+response.runInBackground | search=response.runInBackground,sidebar.left
 message.previous | search=-
 message.next | search=-
 session.next | search=session.next,sessions.recent session.next
@@ -1544,7 +1580,7 @@ session.number | search=session.number session.number session.number session.num
 session.recent | search=-
 session.recentReverse | search=-
 view.mode | search=view.mode
-sidebar.left | search=sidebar.left
+sidebar.left | search=response.runInBackground,sidebar.left
 sidebar.right | search=sidebar.right
 workspace.searchContents | search=workspace.searchContents
 workspace.tab | search=workspace.tab workspace.tab workspace.tab workspace.tab workspace.tab workspace.tab workspace.tab workspace.tab workspace.tab
@@ -1581,6 +1617,7 @@ session.fork | Fork current session | group=general | chords=- | keys=- | aria=-
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+key:Enter | keys=Ctrl ↵ | aria=Control+Enter | editor=Mod-Enter | matches=true
+composer.interruptAndSend | Interrupt the agent and send now | group=chats | chords=mod+alt+key:Enter | keys=Ctrl Alt ↵ | aria=Control+Alt+Enter | editor=Mod-Alt-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=shift+key:Enter | keys=⇧ ↵ | aria=Shift+Enter | editor=Shift-Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=Alt ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
@@ -1596,6 +1633,7 @@ composer.cyclePermissionMode | Cycle permission mode (in session) | group=chats 
 composer.focus | Focus chat input | group=chats | chords=ctrl+shift+code:KeyL | keys=Ctrl ⇧ L | aria=Control+Shift+L | editor=Ctrl-Shift-l | matches=true
 dictation.toggle | Toggle voice dictation | group=chats | chords=mod+alt+code:KeyV | keys=Ctrl Alt V | aria=Control+Alt+V | editor=Mod-Alt-v | matches=true
 response.stop | Stop response | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
+response.runInBackground | Run task in background | group=chats | chords=ctrl+key:b | keys=Ctrl B | aria=Control+B | editor=Ctrl-b | matches=true
 message.previous | Go to previous message | group=chats | chords=mod+alt+key:ArrowUp+exact | keys=Ctrl Alt ↑ | aria=Control+Alt+ArrowUp | editor=Mod-Alt-ArrowUp | matches=true
 message.next | Go to next message | group=chats | chords=mod+alt+key:ArrowDown+exact | keys=Ctrl Alt ↓ | aria=Control+Alt+ArrowDown | editor=Mod-Alt-ArrowDown | matches=true
 session.next | Next session | group=navigation | chords=ctrl+key:Tab+exact ctrl+alt+shift+key:ArrowDown+exact | keys=Ctrl Tab | aria=Control+Tab | editor=Ctrl-Tab Ctrl-Alt-Shift-ArrowDown | matches=true true
@@ -1692,6 +1730,7 @@ session.fork | search=session.fork
 app.quit | search=app.quit
 composer.send | search=composer.send,question.next
 composer.sendWithQueue | search=approval.accept,composer.sendWithQueue
+composer.interruptAndSend | search=composer.interruptAndSend
 composer.newLine | search=composer.newLine
 composer.newLineWithAlt | search=composer.newLine
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
@@ -1707,6 +1746,7 @@ composer.cyclePermissionMode | search=composer.cyclePermissionMode
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
 response.stop | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
+response.runInBackground | search=response.runInBackground,sidebar.left
 message.previous | search=-
 message.next | search=-
 session.next | search=session.next,sessions.recent session.next
@@ -1718,7 +1758,7 @@ session.number | search=session.number session.number session.number session.num
 session.recent | search=-
 session.recentReverse | search=-
 view.mode | search=view.mode
-sidebar.left | search=sidebar.left
+sidebar.left | search=response.runInBackground,sidebar.left
 sidebar.right | search=sidebar.right
 workspace.searchContents | search=workspace.searchContents
 workspace.tab | search=workspace.tab workspace.tab workspace.tab workspace.tab workspace.tab workspace.tab workspace.tab workspace.tab workspace.tab
@@ -1755,6 +1795,7 @@ session.fork | Fork current session | group=general | chords=- | keys=- | aria=-
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=mod+key:Enter | keys=Ctrl ↵ | aria=Control+Enter | editor=Mod-Enter | matches=true
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+shift+key:Enter | keys=Ctrl ⇧ ↵ | aria=Control+Shift+Enter | editor=Mod-Shift-Enter | matches=true
+composer.interruptAndSend | Interrupt the agent and send now | group=chats | chords=mod+alt+key:Enter | keys=Ctrl Alt ↵ | aria=Control+Alt+Enter | editor=Mod-Alt-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=Alt ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
@@ -1770,6 +1811,7 @@ composer.cyclePermissionMode | Cycle permission mode (in session) | group=chats 
 composer.focus | Focus chat input | group=chats | chords=ctrl+shift+code:KeyL | keys=Ctrl ⇧ L | aria=Control+Shift+L | editor=Ctrl-Shift-l | matches=true
 dictation.toggle | Toggle voice dictation | group=chats | chords=mod+alt+code:KeyV | keys=Ctrl Alt V | aria=Control+Alt+V | editor=Mod-Alt-v | matches=true
 response.stop | Stop response | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
+response.runInBackground | Run task in background | group=chats | chords=ctrl+key:b | keys=Ctrl B | aria=Control+B | editor=Ctrl-b | matches=true
 message.previous | Go to previous message | group=chats | chords=mod+alt+key:ArrowUp+exact | keys=Ctrl Alt ↑ | aria=Control+Alt+ArrowUp | editor=Mod-Alt-ArrowUp | matches=true
 message.next | Go to next message | group=chats | chords=mod+alt+key:ArrowDown+exact | keys=Ctrl Alt ↓ | aria=Control+Alt+ArrowDown | editor=Mod-Alt-ArrowDown | matches=true
 session.next | Next session | group=navigation | chords=ctrl+key:Tab+exact ctrl+alt+shift+key:ArrowDown+exact | keys=Ctrl Tab | aria=Control+Tab | editor=Ctrl-Tab Ctrl-Alt-Shift-ArrowDown | matches=true true
@@ -1866,6 +1908,7 @@ session.fork | search=-
 app.quit | search=-
 composer.send | search=approval.accept,composer.send
 composer.sendWithQueue | search=composer.sendWithQueue
+composer.interruptAndSend | search=composer.interruptAndSend
 composer.newLine | search=composer.newLine,question.next
 composer.newLineWithAlt | search=composer.newLine
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
@@ -1881,6 +1924,7 @@ composer.cyclePermissionMode | search=composer.cyclePermissionMode
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
 response.stop | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
+response.runInBackground | search=response.runInBackground,sidebar.left
 message.previous | search=-
 message.next | search=-
 session.next | search=session.next,sessions.recent session.next
@@ -1892,7 +1936,7 @@ session.number | search=session.number session.number session.number session.num
 session.recent | search=-
 session.recentReverse | search=-
 view.mode | search=view.mode
-sidebar.left | search=sidebar.left
+sidebar.left | search=response.runInBackground,sidebar.left
 sidebar.right | search=sidebar.right
 workspace.searchContents | search=workspace.searchContents
 workspace.tab | search=workspace.tab workspace.tab workspace.tab workspace.tab workspace.tab workspace.tab workspace.tab workspace.tab workspace.tab
@@ -1929,6 +1973,7 @@ session.fork | Fork current session | group=general | chords=- | keys=- | aria=-
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+key:Enter | keys=Ctrl ↵ | aria=Control+Enter | editor=Mod-Enter | matches=true
+composer.interruptAndSend | Interrupt the agent and send now | group=chats | chords=mod+alt+key:Enter | keys=Ctrl Alt ↵ | aria=Control+Alt+Enter | editor=Mod-Alt-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=shift+key:Enter | keys=⇧ ↵ | aria=Shift+Enter | editor=Shift-Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=Alt ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
@@ -1944,6 +1989,7 @@ composer.cyclePermissionMode | Cycle permission mode (in session) | group=chats 
 composer.focus | Focus chat input | group=chats | chords=ctrl+shift+code:KeyL | keys=Ctrl ⇧ L | aria=Control+Shift+L | editor=Ctrl-Shift-l | matches=true
 dictation.toggle | Toggle voice dictation | group=chats | chords=mod+alt+code:KeyV | keys=Ctrl Alt V | aria=Control+Alt+V | editor=Mod-Alt-v | matches=true
 response.stop | Stop response | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
+response.runInBackground | Run task in background | group=chats | chords=ctrl+key:b | keys=Ctrl B | aria=Control+B | editor=Ctrl-b | matches=true
 message.previous | Go to previous message | group=chats | chords=mod+alt+key:ArrowUp+exact | keys=Ctrl Alt ↑ | aria=Control+Alt+ArrowUp | editor=Mod-Alt-ArrowUp | matches=true
 message.next | Go to next message | group=chats | chords=mod+alt+key:ArrowDown+exact | keys=Ctrl Alt ↓ | aria=Control+Alt+ArrowDown | editor=Mod-Alt-ArrowDown | matches=true
 session.next | Next session | group=navigation | chords=ctrl+key:Tab+exact ctrl+alt+shift+key:ArrowDown+exact | keys=Ctrl Tab | aria=Control+Tab | editor=Ctrl-Tab Ctrl-Alt-Shift-ArrowDown | matches=true true
@@ -2040,6 +2086,7 @@ session.fork | search=-
 app.quit | search=-
 composer.send | search=composer.send,question.next
 composer.sendWithQueue | search=approval.accept,composer.sendWithQueue
+composer.interruptAndSend | search=composer.interruptAndSend
 composer.newLine | search=composer.newLine
 composer.newLineWithAlt | search=composer.newLine
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
@@ -2055,6 +2102,7 @@ composer.cyclePermissionMode | search=composer.cyclePermissionMode
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
 response.stop | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
+response.runInBackground | search=response.runInBackground,sidebar.left
 message.previous | search=-
 message.next | search=-
 session.next | search=session.next,sessions.recent session.next
@@ -2066,7 +2114,7 @@ session.number | search=session.number session.number session.number session.num
 session.recent | search=-
 session.recentReverse | search=-
 view.mode | search=view.mode
-sidebar.left | search=sidebar.left
+sidebar.left | search=response.runInBackground,sidebar.left
 sidebar.right | search=sidebar.right
 workspace.searchContents | search=workspace.searchContents
 workspace.tab | search=workspace.tab workspace.tab workspace.tab workspace.tab workspace.tab workspace.tab workspace.tab workspace.tab workspace.tab
@@ -2103,6 +2151,7 @@ session.fork | Fork current session | group=general | chords=- | keys=- | aria=-
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=mod+key:Enter | keys=Ctrl ↵ | aria=Control+Enter | editor=Mod-Enter | matches=true
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+shift+key:Enter | keys=Ctrl ⇧ ↵ | aria=Control+Shift+Enter | editor=Mod-Shift-Enter | matches=true
+composer.interruptAndSend | Interrupt the agent and send now | group=chats | chords=mod+alt+key:Enter | keys=Ctrl Alt ↵ | aria=Control+Alt+Enter | editor=Mod-Alt-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=Alt ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
@@ -2118,6 +2167,7 @@ composer.cyclePermissionMode | Cycle permission mode (in session) | group=chats 
 composer.focus | Focus chat input | group=chats | chords=ctrl+shift+code:KeyL | keys=Ctrl ⇧ L | aria=Control+Shift+L | editor=Ctrl-Shift-l | matches=true
 dictation.toggle | Toggle voice dictation | group=chats | chords=mod+alt+code:KeyV | keys=Ctrl Alt V | aria=Control+Alt+V | editor=Mod-Alt-v | matches=true
 response.stop | Stop response | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
+response.runInBackground | Run task in background | group=chats | chords=ctrl+key:b | keys=Ctrl B | aria=Control+B | editor=Ctrl-b | matches=true
 message.previous | Go to previous message | group=chats | chords=mod+alt+key:ArrowUp+exact | keys=Ctrl Alt ↑ | aria=Control+Alt+ArrowUp | editor=Mod-Alt-ArrowUp | matches=true
 message.next | Go to next message | group=chats | chords=mod+alt+key:ArrowDown+exact | keys=Ctrl Alt ↓ | aria=Control+Alt+ArrowDown | editor=Mod-Alt-ArrowDown | matches=true
 session.next | Next session | group=navigation | chords=ctrl+alt+shift+key:ArrowDown+exact ctrl+key:Tab+exact | keys=Ctrl Alt ⇧ ↓ | aria=Control+Alt+Shift+ArrowDown | editor=Ctrl-Alt-Shift-ArrowDown Ctrl-Tab | matches=true true
@@ -2214,6 +2264,7 @@ session.fork | search=session.fork
 app.quit | search=app.quit
 composer.send | search=approval.accept,composer.send
 composer.sendWithQueue | search=composer.sendWithQueue
+composer.interruptAndSend | search=composer.interruptAndSend
 composer.newLine | search=composer.newLine,question.next
 composer.newLineWithAlt | search=composer.newLine
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
@@ -2229,6 +2280,7 @@ composer.cyclePermissionMode | search=composer.cyclePermissionMode
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
 response.stop | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
+response.runInBackground | search=response.runInBackground
 message.previous | search=-
 message.next | search=-
 session.next | search=session.next session.next,sessions.recent
@@ -2277,6 +2329,7 @@ session.fork | Fork current session | group=general | chords=- | keys=- | aria=-
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+key:Enter | keys=Ctrl ↵ | aria=Control+Enter | editor=Mod-Enter | matches=true
+composer.interruptAndSend | Interrupt the agent and send now | group=chats | chords=mod+alt+key:Enter | keys=Ctrl Alt ↵ | aria=Control+Alt+Enter | editor=Mod-Alt-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=shift+key:Enter | keys=⇧ ↵ | aria=Shift+Enter | editor=Shift-Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=Alt ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
@@ -2292,6 +2345,7 @@ composer.cyclePermissionMode | Cycle permission mode (in session) | group=chats 
 composer.focus | Focus chat input | group=chats | chords=ctrl+shift+code:KeyL | keys=Ctrl ⇧ L | aria=Control+Shift+L | editor=Ctrl-Shift-l | matches=true
 dictation.toggle | Toggle voice dictation | group=chats | chords=mod+alt+code:KeyV | keys=Ctrl Alt V | aria=Control+Alt+V | editor=Mod-Alt-v | matches=true
 response.stop | Stop response | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
+response.runInBackground | Run task in background | group=chats | chords=ctrl+key:b | keys=Ctrl B | aria=Control+B | editor=Ctrl-b | matches=true
 message.previous | Go to previous message | group=chats | chords=mod+alt+key:ArrowUp+exact | keys=Ctrl Alt ↑ | aria=Control+Alt+ArrowUp | editor=Mod-Alt-ArrowUp | matches=true
 message.next | Go to next message | group=chats | chords=mod+alt+key:ArrowDown+exact | keys=Ctrl Alt ↓ | aria=Control+Alt+ArrowDown | editor=Mod-Alt-ArrowDown | matches=true
 session.next | Next session | group=navigation | chords=ctrl+alt+shift+key:ArrowDown+exact ctrl+key:Tab+exact | keys=Ctrl Alt ⇧ ↓ | aria=Control+Alt+Shift+ArrowDown | editor=Ctrl-Alt-Shift-ArrowDown Ctrl-Tab | matches=true true
@@ -2388,6 +2442,7 @@ session.fork | search=session.fork
 app.quit | search=app.quit
 composer.send | search=composer.send,question.next
 composer.sendWithQueue | search=approval.accept,composer.sendWithQueue
+composer.interruptAndSend | search=composer.interruptAndSend
 composer.newLine | search=composer.newLine
 composer.newLineWithAlt | search=composer.newLine
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
@@ -2403,6 +2458,7 @@ composer.cyclePermissionMode | search=composer.cyclePermissionMode
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
 response.stop | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
+response.runInBackground | search=response.runInBackground
 message.previous | search=-
 message.next | search=-
 session.next | search=session.next session.next,sessions.recent
@@ -2451,6 +2507,7 @@ session.fork | Fork current session | group=general | chords=- | keys=- | aria=-
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=mod+key:Enter | keys=Ctrl ↵ | aria=Control+Enter | editor=Mod-Enter | matches=true
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+shift+key:Enter | keys=Ctrl ⇧ ↵ | aria=Control+Shift+Enter | editor=Mod-Shift-Enter | matches=true
+composer.interruptAndSend | Interrupt the agent and send now | group=chats | chords=mod+alt+key:Enter | keys=Ctrl Alt ↵ | aria=Control+Alt+Enter | editor=Mod-Alt-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=Alt ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
@@ -2466,6 +2523,7 @@ composer.cyclePermissionMode | Cycle permission mode (in session) | group=chats 
 composer.focus | Focus chat input | group=chats | chords=ctrl+shift+code:KeyL | keys=Ctrl ⇧ L | aria=Control+Shift+L | editor=Ctrl-Shift-l | matches=true
 dictation.toggle | Toggle voice dictation | group=chats | chords=mod+alt+code:KeyV | keys=Ctrl Alt V | aria=Control+Alt+V | editor=Mod-Alt-v | matches=true
 response.stop | Stop response | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
+response.runInBackground | Run task in background | group=chats | chords=ctrl+key:b | keys=Ctrl B | aria=Control+B | editor=Ctrl-b | matches=true
 message.previous | Go to previous message | group=chats | chords=mod+alt+key:ArrowUp+exact | keys=Ctrl Alt ↑ | aria=Control+Alt+ArrowUp | editor=Mod-Alt-ArrowUp | matches=true
 message.next | Go to next message | group=chats | chords=mod+alt+key:ArrowDown+exact | keys=Ctrl Alt ↓ | aria=Control+Alt+ArrowDown | editor=Mod-Alt-ArrowDown | matches=true
 session.next | Next session | group=navigation | chords=ctrl+alt+shift+key:ArrowDown+exact ctrl+key:Tab+exact | keys=Ctrl Alt ⇧ ↓ | aria=Control+Alt+Shift+ArrowDown | editor=Ctrl-Alt-Shift-ArrowDown Ctrl-Tab | matches=true true
@@ -2562,6 +2620,7 @@ session.fork | search=-
 app.quit | search=-
 composer.send | search=approval.accept,composer.send
 composer.sendWithQueue | search=composer.sendWithQueue
+composer.interruptAndSend | search=composer.interruptAndSend
 composer.newLine | search=composer.newLine,question.next
 composer.newLineWithAlt | search=composer.newLine
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
@@ -2577,6 +2636,7 @@ composer.cyclePermissionMode | search=composer.cyclePermissionMode
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
 response.stop | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
+response.runInBackground | search=response.runInBackground
 message.previous | search=-
 message.next | search=-
 session.next | search=session.next session.next,sessions.recent
@@ -2625,6 +2685,7 @@ session.fork | Fork current session | group=general | chords=- | keys=- | aria=-
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+key:Enter | keys=Ctrl ↵ | aria=Control+Enter | editor=Mod-Enter | matches=true
+composer.interruptAndSend | Interrupt the agent and send now | group=chats | chords=mod+alt+key:Enter | keys=Ctrl Alt ↵ | aria=Control+Alt+Enter | editor=Mod-Alt-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=shift+key:Enter | keys=⇧ ↵ | aria=Shift+Enter | editor=Shift-Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=Alt ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
@@ -2640,6 +2701,7 @@ composer.cyclePermissionMode | Cycle permission mode (in session) | group=chats 
 composer.focus | Focus chat input | group=chats | chords=ctrl+shift+code:KeyL | keys=Ctrl ⇧ L | aria=Control+Shift+L | editor=Ctrl-Shift-l | matches=true
 dictation.toggle | Toggle voice dictation | group=chats | chords=mod+alt+code:KeyV | keys=Ctrl Alt V | aria=Control+Alt+V | editor=Mod-Alt-v | matches=true
 response.stop | Stop response | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
+response.runInBackground | Run task in background | group=chats | chords=ctrl+key:b | keys=Ctrl B | aria=Control+B | editor=Ctrl-b | matches=true
 message.previous | Go to previous message | group=chats | chords=mod+alt+key:ArrowUp+exact | keys=Ctrl Alt ↑ | aria=Control+Alt+ArrowUp | editor=Mod-Alt-ArrowUp | matches=true
 message.next | Go to next message | group=chats | chords=mod+alt+key:ArrowDown+exact | keys=Ctrl Alt ↓ | aria=Control+Alt+ArrowDown | editor=Mod-Alt-ArrowDown | matches=true
 session.next | Next session | group=navigation | chords=ctrl+alt+shift+key:ArrowDown+exact ctrl+key:Tab+exact | keys=Ctrl Alt ⇧ ↓ | aria=Control+Alt+Shift+ArrowDown | editor=Ctrl-Alt-Shift-ArrowDown Ctrl-Tab | matches=true true
@@ -2736,6 +2798,7 @@ session.fork | search=-
 app.quit | search=-
 composer.send | search=composer.send,question.next
 composer.sendWithQueue | search=approval.accept,composer.sendWithQueue
+composer.interruptAndSend | search=composer.interruptAndSend
 composer.newLine | search=composer.newLine
 composer.newLineWithAlt | search=composer.newLine
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
@@ -2751,6 +2814,7 @@ composer.cyclePermissionMode | search=composer.cyclePermissionMode
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
 response.stop | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
+response.runInBackground | search=response.runInBackground
 message.previous | search=-
 message.next | search=-
 session.next | search=session.next session.next,sessions.recent

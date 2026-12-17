@@ -74,6 +74,13 @@ describe("markdownToHtml", () => {
     );
   });
 
+  it("keeps single newlines as <br>, matching how the assistant bubble shows them", () => {
+    expect(markdownToHtml("Current task: complete\nNext task: review\nFinal task: publish")).toBe(
+      "<p>Current task: complete<br>\nNext task: review<br>\nFinal task: publish</p>",
+    );
+    expect(markdownToHtml("```\na\nb\n```")).toBe("<pre><code>a\nb\n</code></pre>");
+  });
+
   it("strips script, event handlers and a javascript: href", () => {
     const html = markdownToHtml(
       '<script>alert(1)</script><img src=x onerror="alert(1)">\n\n[click](javascript:alert(1))',

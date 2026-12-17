@@ -34,8 +34,14 @@ import org.robolectric.annotation.Config
 import org.robolectric.shadow.api.Shadow
 import org.robolectric.shadows.ShadowPopupMenu
 import org.robolectric.shadows.ShadowRestrictionsManager
+import java.net.URI
 import java.time.Duration
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
@@ -177,6 +183,248 @@ class MainActivityTest {
         // Robolectric's WebView has no multi-profile support for workspace cookies.
         val error = setup.getStringExtra(ConnectActivity.EXTRA_ERROR)!!
         assertTrue(error.contains("Update Android System WebView"))
+    }
+
+    @Test
+    fun `a repeated generic root immediately reveals the switcher`() {
+        val activity = launch()
+        val webView = activity.webView()
+        val root = "https://databricks.com/"
+        activity.setDeclared("pinnedOrigin", "https://databricks.com")
+
+        webView.webViewClient.onPageStarted(webView, root, null)
+        webView.webViewClient.doUpdateVisitedHistory(webView, root, false)
+        assertEquals(View.GONE, activity.switchButton().visibility)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals("https://databricks.com/omnigent", shadowOf(webView).lastLoadedUrl)
+        webView.webViewClient.onPageStarted(webView, root, null)
+        webView.webViewClient.doUpdateVisitedHistory(webView, root, false)
+
+        assertEquals(View.VISIBLE, activity.switchButton().visibility)
+    }
+
+    @Test
+    fun `eligible root recovery reloads the remembered non-root page once`() {
+        val activity = launch()
+        val webView = activity.webView()
+        val origin = "https://databricks.com"
+        val root = "$origin/?o=42"
+        val page = URI("$origin/omnigent?o=42")
+        val remembered = URI("$origin/omnigent/c/abc?o=42")
+        val configuration =
+            DatabricksOAuthConfiguration("client", URI("https://login.databricks.com/redirect"))
+        val scope = DatabricksCredentialScope.from(page, configuration)
+        val context = DatabricksWebContext(configuration, scope, page)
+        val session = DatabricksWebSession(page, emptyList(), setOf(origin), configuration, "42")
+        val tokens =
+            DatabricksOAuthTokens(
+                "access",
+                "refresh",
+                Long.MAX_VALUE,
+                DatabricksOAuthIssuer(URI("$origin/oidc")),
+            )
+        val store =
+            object : DatabricksCredentialStorage {
+                override fun load(scope: DatabricksCredentialScope) = tokens
+
+                override fun save(
+                    scope: DatabricksCredentialScope,
+                    tokens: DatabricksOAuthTokens,
+                ) {
+                    error("Unexpected credential write")
+                }
+
+                override fun delete(scope: DatabricksCredentialScope) {
+                    error("Unexpected credential deletion")
+                }
+            }
+        val backend =
+            object : WebProfileBackend {
+                private var cookie: String? = null
+
+                override fun setAcceptCookie(accept: Boolean) = Unit
+
+                override fun removeAllCookies(callback: (Boolean) -> Unit) {
+                    cookie = null
+                    callback(true)
+                }
+
+                override fun setCookie(
+                    url: String,
+                    value: String,
+                    callback: (Boolean) -> Unit,
+                ) {
+                    cookie = value.substringBefore(';')
+                    callback(true)
+                }
+
+                override fun getCookie(url: String): String? = cookie
+
+                override fun flushCookies() = Unit
+
+                override fun clearWebStorage() = Unit
+            }
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val requestedPages = CopyOnWriteArrayList<URI>()
+        val cookie =
+            SessionCookie(
+                "DBAUTH",
+                "session",
+                "databricks.com",
+                "/",
+                true,
+                true,
+                true,
+                -1,
+                URI("$origin/auth/session/create"),
+                "DBAUTH=session; Path=/; Secure; HttpOnly",
+            )
+        val coordinator =
+            DatabricksWorkspaceCoordinator(
+                activity.applicationContext,
+                DatabricksTokenManager(store),
+                DatabricksSessionCreating { recovery, _ ->
+                    requestedPages.add(recovery.pageUri)
+                    entered.countDown()
+                    check(release.await(10, TimeUnit.SECONDS)) { "Recovery was not released" }
+                    DatabricksWebSession(
+                        recovery.pageUri,
+                        listOf(cookie),
+                        setOf(origin),
+                        configuration,
+                        "42",
+                    )
+                },
+                Executors.newSingleThreadExecutor(),
+            )
+        activity.setDeclared("pinnedOrigin", origin)
+        activity.setDeclared("workspaceContext", context)
+        activity.setDeclared("workspaceSession", session)
+        activity.setDeclared("workspaceProfile", DatabricksWebProfile(context.profileName, backend))
+        activity.setDeclared("workspaceCoordinator", coordinator)
+        activity.setDeclared("lastWorkspacePageUri", remembered)
+        val activityShadow = shadowOf(activity)
+        activityShadow.clearNextStartedActivities()
+
+        try {
+            webView.loadUrl(root)
+            webView.webViewClient.onPageStarted(webView, root, null)
+            webView.webViewClient.doUpdateVisitedHistory(webView, root, false)
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(page.toString(), shadowOf(webView).lastLoadedUrl)
+
+            webView.loadUrl(root)
+            assertEquals(root, webView.url)
+            webView.webViewClient.onPageStarted(webView, root, null)
+            val attempt =
+                activity.declared<CompletableFuture<DatabricksWebSession>>("workspaceFuture")
+            webView.webViewClient.doUpdateVisitedHistory(webView, root, false)
+            webView.webViewClient.doUpdateVisitedHistory(webView, root, false)
+            val currentAttempt =
+                activity.declared<CompletableFuture<DatabricksWebSession>>("workspaceFuture")
+            assertSame(attempt, currentAttempt)
+            assertEquals(View.GONE, activity.switchButton().visibility)
+            assertNull(activityShadow.nextStartedActivity)
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            assertEquals(listOf(remembered), requestedPages)
+
+            release.countDown()
+            for (attemptNumber in 0 until 1000) {
+                shadowOf(Looper.getMainLooper()).idle()
+                if (attempt.isCompletedExceptionally ||
+                    (attempt.isDone && shadowOf(webView).lastLoadedUrl == remembered.toString())
+                ) {
+                    break
+                }
+                Thread.sleep(5)
+            }
+            assertTrue(attempt.isDone)
+            assertEquals(remembered, attempt.get(1, TimeUnit.SECONDS).pageUri)
+            assertEquals(remembered.toString(), shadowOf(webView).lastLoadedUrl)
+            assertEquals(listOf(remembered), requestedPages)
+            assertNull(activityShadow.nextStartedActivity)
+            assertFalse(activity.isFinishing)
+        } finally {
+            release.countDown()
+            coordinator.shutdown()
+        }
+    }
+
+    @Test
+    fun `an exhausted workspace root recovery returns to setup`() {
+        val activity = launch()
+        val webView = activity.webView()
+        val origin = "https://databricks.com"
+        val page = URI("$origin/omnigent?o=42")
+        val configuration =
+            DatabricksOAuthConfiguration("client", URI("https://login.databricks.com/redirect"))
+        val scope = DatabricksCredentialScope.from(page, configuration)
+        val context = DatabricksWebContext(configuration, scope, page)
+        val session = DatabricksWebSession(page, emptyList(), setOf(origin), configuration, "42")
+        val backend =
+            object : WebProfileBackend {
+                override fun setAcceptCookie(accept: Boolean) {
+                    error("Unexpected profile access")
+                }
+
+                override fun removeAllCookies(callback: (Boolean) -> Unit) {
+                    error("Unexpected profile access")
+                }
+
+                override fun setCookie(
+                    url: String,
+                    value: String,
+                    callback: (Boolean) -> Unit,
+                ) {
+                    error("Unexpected profile access")
+                }
+
+                override fun getCookie(url: String): String? = error("Unexpected profile access")
+
+                override fun flushCookies() {
+                    error("Unexpected profile access")
+                }
+
+                override fun clearWebStorage() {
+                    error("Unexpected profile access")
+                }
+            }
+        activity.setDeclared("pinnedOrigin", origin)
+        activity.setDeclared("workspaceContext", context)
+        activity.setDeclared("workspaceSession", session)
+        activity.setDeclared("workspaceProfile", DatabricksWebProfile(context.profileName, backend))
+        assertTrue(activity.declared<DatabricksRecoveryPolicy>("workspaceRecoveryPolicy").begin())
+        val activityShadow = shadowOf(activity)
+        activityShadow.clearNextStartedActivities()
+
+        webView.webViewClient.onPageStarted(webView, "$origin/?o=42", null)
+        webView.webViewClient.doUpdateVisitedHistory(webView, "$origin/?o=42", false)
+        assertFalse(activity.isFinishing)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals("$origin/omnigent?o=42", shadowOf(webView).lastLoadedUrl)
+        webView.webViewClient.onPageStarted(webView, "$origin/?o=42", null)
+        webView.webViewClient.doUpdateVisitedHistory(webView, "$origin/?o=42", false)
+        webView.webViewClient.onReceivedHttpError(
+            webView,
+            request("$origin/omnigent?o=42"),
+            httpError(403),
+        )
+        activity.invoke(
+            "returnToSetup",
+            arrayOf(String::class.java, String::class.java),
+            origin,
+            "Already returning",
+        )
+
+        assertTrue(activity.isFinishing)
+        val setup = activityShadow.nextStartedActivity
+        assertEquals(ConnectActivity::class.java.name, setup.component?.className)
+        assertEquals(
+            activity.getString(R.string.oauth_recovery_exhausted),
+            setup.getStringExtra(ConnectActivity.EXTRA_ERROR),
+        )
+        assertNull(activityShadow.nextStartedActivity)
     }
 
     @Test
@@ -623,6 +871,17 @@ class MainActivityTest {
             .getDeclaredField(name)
             .apply { isAccessible = true }
             .get(this) as T
+
+    private fun MainActivity.setDeclared(
+        name: String,
+        value: Any?,
+    ) {
+        MainActivity::class
+            .java
+            .getDeclaredField(name)
+            .apply { isAccessible = true }
+            .set(this, value)
+    }
 
     private fun MainActivity.switchButton(): View =
         MainActivity::class

@@ -237,16 +237,22 @@ function livenessEqual(a: SessionLiveness, b: SessionLiveness): boolean {
 /**
  * Re-render the caller when a startup grace lapses. That moment changes no
  * state, so without this "starting" lasts until something unrelated happens
- * to re-render the caller.
+ * to re-render the caller. Shared with the sidebar's idle-stopped rows, whose
+ * grace expiry has the same shape.
  */
-function useRenderWhenGraceEnds(createdGraceEndsAt: number, launchGraceEndsAt: number): void {
+export function useRenderWhenGraceEnds(
+  createdGraceEndsAt: number,
+  launchGraceEndsAt: number,
+  // Callers that gate other work on the same grace pass the clock sample they
+  // already took, so one render can't straddle the deadline.
+  nowMs: number = Date.now(),
+): void {
   const [lapsed, markLapsed] = useReducer((count: number) => count + 1, 0);
   // Chosen during render, so a grace this render still honors always gets its
   // timer, even when the window lapses before the effect below runs.
-  const now = Date.now();
   const pendingEndsAt = Math.min(
-    createdGraceEndsAt > now ? createdGraceEndsAt : Infinity,
-    launchGraceEndsAt > now ? launchGraceEndsAt : Infinity,
+    createdGraceEndsAt > nowMs ? createdGraceEndsAt : Infinity,
+    launchGraceEndsAt > nowMs ? launchGraceEndsAt : Infinity,
   );
   useEffect(() => {
     if (pendingEndsAt === Infinity) return;

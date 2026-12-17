@@ -36,6 +36,7 @@
 // An offline runner fails as `RunnerOfflineError`, and a missing workspace reads as `no_os_env`.
 
 import { resetPullRequestInfoOnUserSwitch } from "@/pullRequestPage/pullRequestInfoUserSwitch";
+import { githubReadBudgetEnabled } from "@/lib/capabilities";
 import type { TimedThreadsPage } from "@/lib/reviewThreadsReadAt";
 import { withWrittenThread } from "@/lib/reviewThreadsHistory";
 import { useSessionFreePullRequestScope } from "@/hooks/sessionFreePullRequestScope";
@@ -44,6 +45,15 @@ import { pullRequestReadSessionOf, usePullRequestReadSession } from "./pullReque
 import type { AuthorProfile } from "@/lib/authorProfile";
 import type { CommentReaction, ReactionContent } from "@/lib/pullRequestCommentReactions";
 import { PULL_REQUEST_LIST_POLL_MS, pacedPollInterval } from "@/lib/pullRequestPolling";
+import {
+  pullRequestRefreshPreference,
+  selectedPullRequestPollMs,
+} from "@/lib/pullRequestRefreshPreference";
+import {
+  keepsShownPullRequest,
+  PullRequestRefreshFailedError,
+  refreshFailureReason,
+} from "@/lib/pullRequestRefreshFailure";
 import {
   rowBackstopAfter,
   rowBackstopIn,
@@ -100,7 +110,7 @@ import {
   readPriorityMeta,
 } from "@/hooks/pullRequestReadPriority";
 import { useSecondaryReadPriority } from "@/hooks/secondaryReadPriority";
-import { recentLabelsOwner, recordRecentLabels } from "@/lib/recentLabels";
+import { recentLabelsOwner, recentLabelsScopeOf, recordRecentLabels } from "@/lib/recentLabels";
 import { recordRequestedReviewers, requestedReviewersOwner } from "@/lib/requestedReviewers";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
 import {
@@ -310,6 +320,12 @@ export interface PullRequest {
   base_sha?: string;
   /** HTTPS web URL of the source (possibly fork) repository; null when unknown or deleted. */
   head_repository_url?: string | null;
+  /** GitHub's lines added and removed and files changed across the PR; absent from older hosts. */
+  additions?: number | null;
+  deletions?: number | null;
+  changed_files?: number | null;
+  /** When GitHub last updated the PR, ISO 8601; absent from older hosts. */
+  updated_at?: string | null;
   /** PR description (GitHub-flavored markdown); null when empty. Optional: a
    *  host predating the Summary tab omits it, so treat undefined as none. */
   body?: string | null;
@@ -433,6 +449,15 @@ export interface PullRequestAssociation {
   last_seen_at?: number | null;
 }
 
+/** A rate limit GitHub put on the host's login, as the host's failed read reported it. */
+export interface PullRequestRateLimit {
+  /** The GitHub host, when the host knew it. */
+  host?: string;
+  /** Epoch seconds when reads resume, only when the answer said; else they resume shortly. */
+  until?: number;
+  kind: "primary" | "secondary" | "local";
+}
+
 export interface PullRequestInfo {
   object: "session.github.info";
   prs?: PullRequestAssociation[];
@@ -453,6 +478,25 @@ export interface PullRequestInfo {
   remote_host?: string;
   /** Client time this read was sent; set by the client, which orders status reads by it. */
   dispatched_at?: number;
+  /**
+   * `"failed"` when one of the host's sign-in checks for this read gave no answer (timed out or
+   * rate limited), so its accounts may be the last good ones. Never a sign-out.
+   */
+  accounts_check?: "failed";
+  /**
+   * How the host's read of a tracked PR ended: `"answered"`, `"no_answer"` or `"failed"`.
+   * Absent from older hosts; read it through `pullRequestRead`.
+   */
+  pr_read?: string;
+  /** A closed code for why the read gave no PR, with `pr_read` `"no_answer"` or `"failed"`. */
+  pr_read_reason?: string;
+  /**
+   * GitHub rate limited the host's read of this PR or repository, so the read gave no answer.
+   * Sent only while the server's `github_read_budget` flag is on.
+   */
+  rate_limited?: PullRequestRateLimit;
+  /** Set on the page only, once an account switch made this read's account unknown. */
+  account_changed?: true;
   /** Set by this client on an overview restored from this device, until GitHub answers again. */
   restored?: true;
   /**
@@ -940,7 +984,14 @@ export function pullRequestInfoQueryOptions(
           });
         return options?.prUrl ? readSettlingMerge(options.prUrl, read) : read();
       });
-      return { ...info, dispatched_at: dispatchedAt };
+      const answered = { ...info, dispatched_at: dispatchedAt };
+      // Once the PR has shown, a read that lost it fails instead: the query keeps the PR, the
+      // page says the update failed, and the failed read's backoff paces the next ones.
+      const previous = client.getQueryData<PullRequestInfo>(queryKey);
+      const next = normalizePullRequestInfo(answered);
+      const failure = refreshFailureReason(previous && normalizePullRequestInfo(previous), next);
+      if (failure !== null) throw new PullRequestRefreshFailedError(failure, answered);
+      return answered;
     },
     enabled: readable && !!readSession && mayAskHost,
     retry: (failureCount, error) =>
@@ -971,6 +1022,8 @@ export function pullRequestInfoQueryOptions(
             const info = query.state.data;
             const backstop =
               options.poll === "list" && following(query) && info?.pr?.state === "OPEN";
+            const details =
+              options.poll === true ? detailsPollInterval(query, info, options.checksPacing) : null;
             const interval =
               options.poll === "linked"
                 ? computeLinkedPullRequestPollInterval(info)
@@ -978,12 +1031,14 @@ export function pullRequestInfoQueryOptions(
                   ? backstop
                     ? rowBackstopIn(query.state, Date.now(), backstopAfter)
                     : computePullRequestPollInterval(info, true)
-                  : detailsPollInterval(query, info, options.checksPacing);
+                  : (details?.interval ?? false);
             // A failing read backs off on its own. The hourly backstop is a deadline nothing but
             // a hold stretches; a row's 30 s poll slows while nobody uses the window.
             return pacedPollInterval(query, interval, null, {
               kind: backstop && hourlyBackstop ? "deadline" : "poll",
-              idlePaced: options.poll === "list" && options.idlePaced === true && !backstop,
+              idlePaced:
+                (options.poll === "list" && options.idlePaced === true && !backstop) ||
+                details?.idlePaced === true,
             });
           }
         : false,
@@ -1029,12 +1084,15 @@ export function usePullRequestReadPriority(
   }, [conversationId, prUrl]);
 }
 
-/** The open details' poll: paced while it watches an open PR's checks, with pacing on. */
+/**
+ * The open details' poll: paced while it watches an open PR's checks, with pacing on. Only a
+ * tracking session's 30 s read, with the read budget on, slows in an idle window.
+ */
 function detailsPollInterval(
   query: object,
   info: PullRequestInfo | undefined,
   checksPacing: { openedAt: number } | undefined,
-): number | false {
+): { interval: number | false; idlePaced: boolean } {
   const pr = info?.pr;
   // Every answer counts, settled ones too, so checks that run again start a fast phase.
   const changedAt =
@@ -1042,14 +1100,18 @@ function detailsPollInterval(
       ? checksChangedAt(query, { head: pr.head_sha, checks: pr.checks }, Date.now())
       : null;
   if (checksPacing && pr && changedAt !== null && watchesPullRequestChecks(info)) {
-    return pacedChecksPollInterval(
+    const interval = pacedChecksPollInterval(
       Date.now() - Math.max(checksPacing.openedAt, changedAt),
       pr.checks.total === 0,
     );
+    return { interval, idlePaced: false };
   }
-  // A session that tracks its PRs reads every 10 s to find new links.
-  if (info?.tracking_available) return 10_000;
-  return computePullRequestPollInterval(info);
+  // A session that tracks its PRs reads every 10 s to find new links; turn ends bring them
+  // too, so with the read budget on it reads every 30 s unless the user chose Faster.
+  if (info?.tracking_available) {
+    return { interval: selectedPullRequestPollMs(), idlePaced: githubReadBudgetEnabled() };
+  }
+  return { interval: computePullRequestPollInterval(info), idlePaced: false };
 }
 
 /**
@@ -1111,6 +1173,8 @@ export function usePullRequestInfo(
     options?.prUrl,
     options?.poll === true,
   );
+  // A change of the refresh choice re-renders, so the next poll takes its interval at once.
+  pullRequestRefreshPreference.use();
   const infoOptions = pullRequestInfoQueryOptions(context, { ...options, checksPacing });
   const query = useQuery(infoOptions);
   // The session's own info as another view cached it; a PR's read doesn't read it again.
@@ -1128,12 +1192,23 @@ export function usePullRequestInfo(
   // useQuery hands back a new result object each render, so the merge keys on the data
   // itself: a new object every render would re-run every effect that watches it.
   const keepSelection = !!options?.prUrl;
+  // A newer failed read shows what it found, such as a rate limit after a refusal, unless it read
+  // the PR on screen, which stays with the failure beside it; the failure still paces the retries.
+  const failure =
+    query.error instanceof PullRequestRefreshFailedError &&
+    query.errorUpdatedAt >= query.dataUpdatedAt
+      ? query.error.answer
+      : undefined;
+  const failedAnswer =
+    failure && !keepsShownPullRequest(query.data && normalizePullRequestInfo(query.data), failure)
+      ? failure
+      : undefined;
+  const latest = failedAnswer ?? query.data;
   const data = useMemo(() => {
-    const merged = query.data;
-    if (!branch || !merged) return merged;
-    return withBranchDiscovery(merged, branch, { keepSelection });
-  }, [query.data, branch, keepSelection]);
-  return branch ? ({ ...query, data } as typeof query) : query;
+    if (!branch || !latest) return latest;
+    return withBranchDiscovery(latest, branch, { keepSelection });
+  }, [latest, branch, keepSelection]);
+  return branch || failedAnswer ? ({ ...query, data } as typeof query) : query;
 }
 
 /** What a list reads of each PR's query: enough to render its row and nothing that churns. */
@@ -2096,13 +2171,9 @@ export function useUpdatePullRequestLabels(conversationId: string) {
     },
     onSuccess: ({ labels }, change) => {
       // The labels just added lead the picker next time, for the user who added them only.
-      const target = parseCodeHostPullRequestUrl(change.prUrl);
-      if (target && change.add.length > 0) {
-        recordRecentLabels(
-          { host: target.host, repository: target.repository },
-          change.add,
-          change.recentOwner ?? null,
-        );
+      const scope = recentLabelsScopeOf(change.prUrl);
+      if (scope && change.add.length > 0) {
+        recordRecentLabels(scope, change.add, change.recentOwner ?? null);
       }
       return patchPullRequestField(queryClient, {
         conversationId,
@@ -2732,11 +2803,8 @@ export function usePullRequestReviewCandidates(
   enabled: boolean,
 ) {
   return useQuery({
-    queryKey: pullRequestRecordKey(
-      "pr-page-github-reviewers",
-      prUrl,
-      sessionRecordOwner(conversationId),
-    ),
+    // The repository's, as its labels are, so its other PRs' pickers list it without a read.
+    queryKey: pullRequestReviewCandidatesKey(conversationId, prUrl),
     queryFn: () =>
       fetchPullRequestEditResource<PullRequestReviewCandidates>(
         conversationId,
@@ -2749,10 +2817,23 @@ export function usePullRequestReviewCandidates(
       ),
     enabled,
     retry: false,
-    // Repository collaborators rarely change while the picker is in use.
+    // Repository collaborators rarely change: read again at most this often, behind the list.
     staleTime: 5 * 60_000,
-    gcTime: 5 * 60_000,
+    gcTime: 30 * 60_000,
   });
+}
+
+/** The key of the people a session's reviewer pickers offer in `prUrl`'s repository. */
+export function pullRequestReviewCandidatesKey(
+  conversationId: string,
+  prUrl: string,
+): readonly unknown[] {
+  return [
+    "pr-page-github-reviewer-candidates",
+    conversationId,
+    "repository",
+    ...hostRouteRepository(prUrl),
+  ];
 }
 
 /** Who a review is requested from or withdrawn for. */

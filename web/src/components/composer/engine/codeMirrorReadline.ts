@@ -54,7 +54,7 @@ function stopKill(state: EditorState, from: number, to: number, origin: number):
 }
 
 /** Grow `[from, to)` over every atomic range it overlaps, so a kill never splits a mention. */
-function coverAtomicRanges(view: EditorView, from: number, to: number): [number, number] {
+export function coverAtomicRanges(view: EditorView, from: number, to: number): [number, number] {
   let start = from;
   let end = to;
   for (const ranges of view.state.facet(EditorView.atomicRanges)) {

@@ -1,6 +1,6 @@
-// A Markdown textarea's `@` and `#` completion: the token the caret ends, the suggestions for it,
-// which one is active, and the keys that move and pick while the menu shows. Picking writes
-// through the textarea's own undo history; everything else stays the editor's.
+// A Markdown textarea's `@`, `#` and `:` completion: the token the caret ends, the suggestions
+// for it, which one is active, and the keys that move and pick while the menu shows, or that
+// reopen it (Control+Space). Picking writes through the textarea's own undo history.
 
 import { type RefObject, useCallback, useMemo, useState } from "react";
 
@@ -11,7 +11,9 @@ import {
   completionEdit,
   completionText,
   completionTokenAt,
+  type EmojiCandidate,
   type PullRequestCandidate,
+  rankEmoji,
   rankPullRequests,
 } from "./markdownCompletion";
 import { useMarkdownCompletionSource } from "./markdownCompletionContext";
@@ -21,7 +23,8 @@ import { useCompletionPeople } from "./useCompletionPeople";
 
 export type MarkdownCompletionItem =
   | { key: string; kind: "person"; person: Person }
-  | { key: string; kind: "pullRequest"; pullRequest: PullRequestCandidate };
+  | { key: string; kind: "pullRequest"; pullRequest: PullRequestCandidate }
+  | { key: string; kind: "emoji"; emoji: EmojiCandidate };
 
 export interface MarkdownCompletion {
   /** The token being completed while the menu shows; null while it's closed. */
@@ -37,7 +40,7 @@ export interface MarkdownCompletion {
   refresh: () => void;
   /** Close the menu, as Escape, a blur or Preview does. */
   dismiss: () => void;
-  /** Handle a key while the menu shows; true when completion took it. */
+  /** Handle a key while the menu shows, or Control+Space anytime; true when completion took it. */
   handleKey: (event: KeyboardEvent) => boolean;
 }
 
@@ -77,6 +80,13 @@ export function useMarkdownCompletion(
 
   const items = useMemo((): MarkdownCompletionItem[] => {
     if (!shown) return [];
+    if (shown.kind === "emoji") {
+      return rankEmoji(shown.query).map((emoji) => ({
+        key: `emoji:${emoji.name}`,
+        kind: "emoji",
+        emoji,
+      }));
+    }
     if (shown.kind === "person") {
       return people.people.map((person) => ({
         key: `person:${person.kind}:${person.login.toLowerCase()}`,
@@ -93,7 +103,8 @@ export function useMarkdownCompletion(
     }));
   }, [people.people, searched.pullRequests, shown, source?.pullRequests]);
 
-  const loading = shown?.kind === "person" ? people.pending : searched.searching;
+  const loading =
+    shown?.kind === "person" ? people.pending : shown?.kind === "pullRequest" && searched.searching;
   // Shown while it lists something, reads, or says a typed query found nothing.
   const open = !!shown && (items.length > 0 || loading || shown.query !== "");
   // The first item is active until the arrows pick another that's still listed.
@@ -108,11 +119,7 @@ export function useMarkdownCompletion(
       // The token as the textarea has it now: a pick never writes over text typed since.
       const current = completionTokenAt(textarea.value, textarea.selectionStart);
       if (!current || !sameToken(current, shown)) return;
-      const text = completionText(
-        item.kind === "person"
-          ? { kind: "person", person: item.person }
-          : { kind: "pullRequest", pullRequest: item.pullRequest },
-      );
+      const text = completionText(item);
       applyUndoableTextEdit(textarea, completionEdit(textareaEdit(textarea), current, text));
       setToken(null);
       setActive("");
@@ -122,7 +129,24 @@ export function useMarkdownCompletion(
 
   const handleKey = useCallback(
     (event: KeyboardEvent): boolean => {
-      if (!open || event.isComposing) return false;
+      if (event.isComposing) return false;
+      // Control+Space asks again for the token the caret ends, even one Escape or a blur closed.
+      const reopen =
+        event.ctrlKey &&
+        event.code === "Space" &&
+        !event.metaKey &&
+        !event.altKey &&
+        !event.shiftKey;
+      if (reopen) {
+        const textarea = textareaRef.current;
+        if (!source || !textarea || textarea.selectionStart !== textarea.selectionEnd) return false;
+        const next = completionTokenAt(textarea.value, textarea.selectionStart);
+        if (!next) return false;
+        setDismissed(null);
+        setToken(next);
+        return true;
+      }
+      if (!open) return false;
       // Only unmodified keys: ⌘↵ still submits, ⌘B still formats, ⌥↓ still moves.
       if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return false;
       if (event.key === "Escape") {
@@ -145,7 +169,7 @@ export function useMarkdownCompletion(
       }
       return false;
     },
-    [activeKey, dismiss, items, open, pick],
+    [activeKey, dismiss, items, open, pick, source, textareaRef],
   );
 
   return {
