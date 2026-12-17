@@ -42,7 +42,7 @@ from omnigent.server.auth import LEVEL_MANAGE
 
 ASK_EVENT = "ask"
 QUESTION = "question"
-#: Most people one ask is routed to.
+#: Most responders, excluding the owner for sign-off asks.
 ASK_RESPONDERS_MAX = 20
 #: Most grants read to find who an ask can be routed to.
 ASK_MEMBERS_MAX = 200
@@ -182,9 +182,12 @@ def route_ask(
         routed = [
             owner,
             *sorted(
-                user
-                for user, level in members.items()
-                if may_give(entry, owner=user == owner, user_id=user, level=level)
+                (
+                    user
+                    for user, level in members.items()
+                    if may_give(entry, owner=user == owner, user_id=user, level=level)
+                ),
+                key=lambda user: (user not in entry.givers.people, user),
             ),
         ]
     else:
@@ -198,7 +201,8 @@ def route_ask(
         else:
             routed = [owner]
     responders = [user for user in dict.fromkeys(routed) if user is not None and user != asker]
-    return Ask(reason, tuple(responders[:ASK_RESPONDERS_MAX]), text, asker=asker)
+    limit = ASK_RESPONDERS_MAX + (reason != QUESTION and owner in responders)
+    return Ask(reason, tuple(responders[:limit]), text, asker=asker)
 
 
 def answers(caller: FactoryCaller, ask: Ask, *, settings: Mapping[str, Any] | None = None) -> bool:

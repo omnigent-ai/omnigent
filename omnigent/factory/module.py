@@ -13,6 +13,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from typing import Annotated, Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, Query, Request
+from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
 from sqlalchemy.orm import Session
 
@@ -42,7 +43,7 @@ from omnigent.factory.stages import (
     review_stage,
     stage_settings_fingerprint,
 )
-from omnigent.factory.work_rules import WorkRules, project_work_rules
+from omnigent.factory.work_rules import BuiltinLandingFloorError, WorkRules, project_work_rules
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, canonical_grantee_id
 from omnigent.server.project_text_refresh import refresh_after_project_text_edit
 from omnigent.server.routes._auth_helpers import require_user
@@ -319,15 +320,27 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
                     code=ErrorCode.FORBIDDEN,
                 )
 
-        project = await asyncio.to_thread(
-            factory.settings.update,
-            caller.project.id,
-            actor_user_id=caller.user_id,
-            actor_level=caller.level,
-            changes=changes,
-            expected_sign_offs=expected_sign_offs,
-            authorize=authorize_sign_offs if "sign_offs" in changes else None,
-        )
+        try:
+            project = await asyncio.to_thread(
+                factory.settings.update,
+                caller.project.id,
+                actor_user_id=caller.user_id,
+                actor_level=caller.level,
+                changes=changes,
+                expected_sign_offs=expected_sign_offs,
+                authorize=authorize_sign_offs if "sign_offs" in changes else None,
+            )
+        except BuiltinLandingFloorError as exc:
+            raise RequestValidationError(
+                [
+                    {
+                        "type": "value_error",
+                        "loc": ("body", "work_rules"),
+                        "msg": exc.message,
+                        "input": changes.get("work_rules"),
+                    }
+                ]
+            ) from exc
         if project is None:
             raise not_found()
         if "mandate" in changes:

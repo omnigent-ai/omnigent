@@ -186,6 +186,10 @@ def _landing_weakened(before: LandingRules, after: LandingRules) -> bool:
     )
 
 
+class BuiltinLandingFloorError(OmnigentError):
+    """A legacy work-rule document removes a built-in landing requirement."""
+
+
 def validate_work_rules(document: object, *, configurable: bool = False) -> WorkRules:
     """Validate a complete document, naming the field to repair on failure."""
     try:
@@ -201,7 +205,7 @@ def validate_work_rules(document: object, *, configurable: bool = False) -> Work
     if not configurable:
         for kind in rules.kinds:
             if kind.id in V1_KINDS and _landing_weakened(_builtin_landing(kind.id), kind.land):
-                raise OmnigentError(
+                raise BuiltinLandingFloorError(
                     f"Invalid work_rules: kind {kind.id} lowers built-in requirements; "
                     "use the later reset flow",
                     code=ErrorCode.INVALID_INPUT,

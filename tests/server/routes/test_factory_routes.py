@@ -146,8 +146,20 @@ async def test_explicit_ticket_sign_off_routes(
         }
     )
     settings_path = f"/v1/projects/{project}/factory/settings"
+    lowered = default_work_rules().document()
+    next(kind for kind in lowered["kinds"] if kind["id"] == "feature")["land"]["non_owner"][
+        "requires"
+    ] = ["approved"]
+    rejected_rules = await client.patch(
+        settings_path, json={"work_rules": lowered}, headers=AS_ALICE
+    )
+    assert rejected_rules.status_code == 422, rejected_rules.text
+    assert "error" not in rejected_rules.json()
+    assert rejected_rules.json()["detail"][0]["loc"] == ["body", "work_rules"]
     initial_settings = await client.get(f"/v1/projects/{project}/factory", headers=AS_ALICE)
-    saved = await client.patch(settings_path, json={"sign_offs": entries}, headers=AS_ALICE)
+    saved = await client.patch(
+        settings_path, json={"sign_offs": entries, "work_rules": lowered}, headers=AS_ALICE
+    )
     assert saved.status_code == 200, saved.text
     custom = await client.post(
         path, json={"title": "Private change", "labels": [{"key": "privacy"}]}, headers=AS_ALICE

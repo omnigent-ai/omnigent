@@ -667,6 +667,16 @@ def test_configurable_sign_offs_journey(board: tuple[FactoryRuntime, str], db_ur
         )
         == 3
     )
+    assert (
+        sum(
+            "FROM project_shares" in sql and "project_shares.user_id IN (" in sql
+            for sql in statements
+        )
+        == 2
+    )
+    assert not any(
+        "FROM project_shares" in sql and "project_shares.user_id =" in sql for sql in statements
+    )
     current = tickets.get_ticket(factory, owner, ticket)
     assert current["ask"]["reason"] == "privacy-ok"
     assert set(current["ask"]["responders"]) == {EDITOR, extra_approver}
@@ -740,6 +750,27 @@ def test_configurable_sign_offs_journey(board: tuple[FactoryRuntime, str], db_ur
     assert not decision.may_land
     assert any("risk-ok" in reason for reason in decision.reasons)
     assert any("owner-ok" in reason for reason in decision.reasons)
+
+    # The owner's notification must not displace any of the twenty named approvers.
+    named = [f"zz-approver-{number:02}@example.com" for number in range(20)]
+    factory.access_provider.grant(
+        owner.project, "early-000@example.com", LEVEL_MANAGE, actor=OWNER
+    )
+    for person in named:
+        factory.access_provider.grant(owner.project, person, LEVEL_EDIT, actor=OWNER)
+    for managers in (False, True):
+        factory.settings.update(
+            project_id,
+            actor_user_id=OWNER,
+            changes={"sign_offs": [{**custom, "givers": {"managers": managers, "people": named}}]},
+        )
+        routed = tickets.create_ticket(
+            factory,
+            _caller(board, OWNER, agent.source_session_id),
+            title="All named approvers",
+            labels=[{"key": "privacy"}, {"key": "needs-human", "value": "Privacy accepted?"}],
+        )
+        assert set(routed["ask"]["responders"]) == {OWNER, *named}
 
 
 def test_sign_off_configuration_validation() -> None:
@@ -1003,6 +1034,19 @@ def test_saved_default_sign_offs_preserve_ask_routing() -> None:
             question_only = not trigger and question == "Which wording?"
             assert actual.reason == ("question" if question_only else "product-ok")
             assert actual.responders == ((EDITOR,) if question_only else (OWNER, MANAGER))
+
+    # Default sign-off asks reserve the owner's place; ordinary questions keep their cap.
+    managers = {f"manager-{number:02}@example.com": LEVEL_MANAGE for number in range(21)}
+    kwargs = {
+        "requested_by": EDITOR,
+        "owner": OWNER,
+        "members": {OWNER: LEVEL_MANAGE, **managers},
+        "asker": None,
+    }
+    sign_off = route_ask([{"key": "risk"}], question=None, **kwargs)
+    assert sign_off.responders == (OWNER, *sorted(managers)[:20])
+    question = route_ask([], question=" ".join(f"@{person}" for person in managers), **kwargs)
+    assert len(question.responders) == 20
 
 
 def test_partial_custom_sign_off_keeps_product_gate(
