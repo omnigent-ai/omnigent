@@ -10320,6 +10320,10 @@ def create_runner_app(
             session_triggers_enabled=session_triggers_enabled,
             session_skills=session_skills,
         )
+        # The spec may have been evicted while skills were scanned; don't
+        # cache skills for a spec the session no longer uses.
+        if _session_spec_cache.get(session_id) is not entry:
+            return skills
         _session_skills_cache[session_id] = (
             time.monotonic() + _SESSION_SKILLS_CACHE_TTL_SECONDS,
             skills,

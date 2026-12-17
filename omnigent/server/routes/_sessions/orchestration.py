@@ -7878,7 +7878,7 @@ async def _ensure_runner_session_initialized(
             runner_sub_agent_unresolved,
         )
 
-        if (unresolved := runner_sub_agent_unresolved(resp)) is not None:
+        if (unresolved := runner_sub_agent_unresolved(resp, conv.sub_agent_name)) is not None:
             # The runner refuses to run this child; its next message says so too.
             if require_success or raise_on_failure or conv.inference_snapshot is not None:
                 raise unresolved

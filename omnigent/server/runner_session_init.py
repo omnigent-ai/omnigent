@@ -77,13 +77,24 @@ def runner_response_error_body(response: httpx.Response) -> str:
     return response.text[:_BODY_SNIPPET_MAX]
 
 
-def runner_sub_agent_unresolved(response: httpx.Response) -> OmnigentError | None:
+# The runner's refusal names the requested sub-agent and the parent searched.
+_SUB_AGENT_UNRESOLVED_DETAIL_MAX = 500
+
+
+def runner_sub_agent_unresolved(
+    response: httpx.Response, sub_agent_name: str | None = None
+) -> OmnigentError | None:
     """
     Return the runner's refusal of an undeclared sub-agent as a typed error.
 
+    The runner's detail names the requested sub-agent and the parent spec it
+    searched, so it is kept when it is a short single line of text. Otherwise
+    the message names *sub_agent_name* from the session row, if known.
+
     :param response: A runner ``POST /v1/sessions`` response.
-    :returns: A ``SUB_AGENT_UNRESOLVED`` error with client-safe text, or
-        ``None`` for any other response.
+    :param sub_agent_name: The session's ``sub_agent_name``, e.g. ``"worker"``.
+    :returns: A ``SUB_AGENT_UNRESOLVED`` error, or ``None`` for any other
+        response.
     """
     if response.status_code != 410:
         return None
@@ -93,7 +104,23 @@ def runner_sub_agent_unresolved(response: httpx.Response) -> OmnigentError | Non
         return None
     if not isinstance(payload, dict) or payload.get("error") != ErrorCode.SUB_AGENT_UNRESOLVED:
         return None
-    return OmnigentError(SUB_AGENT_UNRESOLVED_MESSAGE, code=ErrorCode.SUB_AGENT_UNRESOLVED)
+    detail = payload.get("detail")
+    if (
+        isinstance(detail, str)
+        and detail.strip()
+        and len(detail) <= _SUB_AGENT_UNRESOLVED_DETAIL_MAX
+        and detail.isprintable()
+    ):
+        message = detail.strip()
+    elif sub_agent_name:
+        message = (
+            f"Sub-agent {sub_agent_name!r} is not declared in its parent agent: it was "
+            "renamed, removed or never declared. Restore its definition or dispatch a "
+            "declared sub-agent."
+        )
+    else:
+        message = SUB_AGENT_UNRESOLVED_MESSAGE
+    return OmnigentError(message, code=ErrorCode.SUB_AGENT_UNRESOLVED)
 
 
 def is_session_agent_removed(response: httpx.Response) -> bool:
