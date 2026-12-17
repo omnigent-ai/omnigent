@@ -17,7 +17,12 @@ from omnigent.db.db_models import SqlProjectTicketEvent, current_workspace_id
 from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore, factory_settings
 from omnigent.factory.stages import project_stages
-from omnigent.factory.ticket_store import NOTIFICATION_PENDING, EventActor
+from omnigent.factory.ticket_store import (
+    NOTIFICATION_DIGEST_PENDING,
+    NOTIFICATION_PENDING,
+    NOTIFICATION_SKIPPED,
+    EventActor,
+)
 from omnigent.factory.tools import FactoryTools
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
@@ -122,6 +127,7 @@ def _change_stage_after_admission(board: Board) -> Iterator[None]:
         ("http", "owner", "global-off"),
         ("mcp", "owner", "target-off"),
         ("provider", "owner", "source-off"),
+        ("http", "owner", "unlinked"),
     ],
 )
 async def test_cross_board_intake_contract(
@@ -136,7 +142,7 @@ async def test_cross_board_intake_contract(
         db_uri,
         board.target,
         BOB,
-        person,
+        ALICE,
         LEVEL_READ
         if gate == "viewer"
         else None
@@ -173,6 +179,11 @@ async def test_cross_board_intake_contract(
             actor_user_id=BOB if gate == "target-off" else ALICE,
             changes={"enabled": False},
         )
+    elif gate == "unlinked":
+        # The target no longer lists the source project as a board reader.
+        board.factory.settings.update(
+            board.target, actor_user_id=BOB, changes={"board_readers": []}
+        )
     before = _state(board)
     notices: SimpleQueue[Any] = SimpleQueue()
     board.factory.on_ticket_events(notices.put)
@@ -186,9 +197,23 @@ async def test_cross_board_intake_contract(
         elif gate in {"target-off", "source-off"}:
             counted = [sql for sql in statements if not sql.startswith("PRAGMA")]
             assert counted
-            assert all(
-                re.findall(r"\b(?:FROM|JOIN)\s+(\w+)", sql) == ["projects"] for sql in counted
-            ), counted
+            if transport == "mcp" and gate == "target-off":
+                # Authorize the runner before revealing target existence or Factory opt-in.
+                allowed = {
+                    "projects",
+                    "conversations",
+                    "omnigent_conversation_metadata",
+                    "conversation_labels",
+                    "session_permissions",
+                    "users",
+                }
+                assert all(
+                    set(re.findall(r"\b(?:FROM|JOIN)\s+(\w+)", sql)) <= allowed for sql in counted
+                ), counted
+            else:
+                assert all(
+                    re.findall(r"\b(?:FROM|JOIN)\s+(\w+)", sql) == ["projects"] for sql in counted
+                ), counted
             assert "beta" not in board.factory._stores
         assert _state(board) == before
         return
@@ -202,10 +227,19 @@ async def test_cross_board_intake_contract(
     assert (ticket.requested_by, ticket.stage_id, ticket.labels) == (person, "in_progress", [])
     assert ticket.description.count("FOREIGN_TICKET>>>") == 1
     [event] = board.factory.tickets.list_events(board.target, ticket.id).items
+    # A request's filing is planned by its push before the response returns: the owner's
+    # joins the target's digest, and a delegate with no grant on the target is skipped, as
+    # the outbox would decide. A provider call has no request, so its event waits for the
+    # outbox.
+    planned = {
+        "owner": NOTIFICATION_DIGEST_PENDING,
+        "delegate": NOTIFICATION_SKIPPED,
+        "fallback": NOTIFICATION_PENDING,
+    }[actor]
     assert (event.kind, event.actor, event.notification_state) == (
         "created",
         EventActor(user_id=person),
-        NOTIFICATION_PENDING,
+        planned,
     )
     assert set(event.payload["source"]) == {"project_id", "request_id"}
     notice = notices.get_nowait()
@@ -258,3 +292,70 @@ async def test_intake_driver_failure_contract(board: Board, db_uri: str, transpo
     assert window is not None and len(window.payload["times"]) == 1
     audit = await board.client.get(_url(board) + "/audit", headers=AS_BOB)
     assert audit.status_code == 200 and len(audit.json()["data"]) == 1
+
+
+@pytest.mark.parametrize(
+    "home,route,linked,allowed",
+    [
+        ("source", "create", False, False),
+        ("source", "create", True, True),
+        ("source", "patch", False, False),
+        ("source", "patch", True, True),
+        # Guards inherited board links; missed because only directly filed agents were tested.
+        ("child", "create", False, False),
+        # Guards live inherited links; missed because linked agents never lost their link.
+        ("child", "patch", True, True),
+        ("unfiled", "create", False, True),
+        ("target", "create", False, True),
+        ("plain", "create", True, True),
+    ],
+)
+async def test_agent_writes_to_another_board_need_the_link(
+    board: Board, db_uri: str, home: str, route: str, linked: bool, allowed: bool
+) -> None:
+    """An agent's ticket write on another board needs its reader link, unless it is unfiled."""
+    _grant(db_uri, board.target, BOB, ALICE, LEVEL_EDIT)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    if home == "child":
+        board.agent = _agent_in(db_uri, board.source, parent_session_id=board.session_id)
+        conversations.set_conversation_project(board.session_id, None)
+    elif home == "unfiled":
+        conversations.set_conversation_project(board.session_id, None)
+    elif home == "target":
+        conversations.set_conversation_project(board.session_id, board.target)
+    elif home == "plain":
+        # The agent's own project has Factory off, but the target still lists it as a reader.
+        board.factory.settings.update(
+            board.source, actor_user_id=ALICE, changes={"enabled": False}
+        )
+    if not linked:
+        board.factory.settings.update(
+            board.target, actor_user_id=BOB, changes={"board_readers": []}
+        )
+    before = _state(board)
+    url = f"/v1/projects/{board.target}/tickets"
+    with recorded_statements(db_uri) as statements:
+        if route == "create":
+            response = await board.client.post(url, headers=board.agent, json={"title": "Filed"})
+        else:
+            response = await board.client.patch(
+                f"{url}/{board.ticket}", headers=board.agent, json={"title": "Edited"}
+            )
+    if home == "source" and not linked:
+        # Guards a filed agent's cost; missed because a parent walk changes no outcome.
+        assert sum("FROM conversations" in statement for statement in statements) == 1
+    if allowed:
+        assert response.status_code == 200, response.text
+    else:
+        assert response.status_code == 404, response.text
+        assert _state(board) == before
+    if home == "child" and linked:
+        board.factory.settings.update(
+            board.target, actor_user_id=BOB, changes={"board_readers": []}
+        )
+        before = _state(board)
+        response = await board.client.patch(
+            f"{url}/{board.ticket}", headers=board.agent, json={"title": "Refused"}
+        )
+        assert response.status_code == 404, response.text
+        assert _state(board) == before

@@ -6,9 +6,8 @@ commands, and a pane's title strip has a menu that closes it. With a split shown
 the panes on screen and the web chat is the agent's pane. A shell tab in the workspace sidebar
 splits the same way, and its split shows as one strip entry that closes whole. With the flag
 off, the same session keeps the classic Terminal view. A divider drag saves its size on
-release, also when the macOS app drops the divider's pointer capture just before it. With
-floating panes, each pane is a card whose move handle shows on hover and lifts it as it's
-dragged.
+release, also when the macOS app drops the divider's pointer capture just before it. In a split,
+a pane's title shows as its grip on hover and lifts the pane as it's dragged.
 
 The session is terminal-first (``omnigent.ui = terminal``), so the runner starts the agent's
 own terminal, and its agent declares a ``zsh`` shell, running ``bash``, for splits. The flag is
@@ -31,7 +30,6 @@ import httpx
 import pytest
 from playwright.sync_api import Locator, Page, Route, expect
 
-from tests._helpers.polling import poll_until
 from tests._helpers.session import bind_session_runner, bundle_files, post_session_bundle
 from tests.e2e_ui._shell_states import wait_until_shells_read
 from tests.e2e_ui.chat.test_tasks_preview import _PLAN, _publish_until
@@ -110,19 +108,14 @@ def panes_session(
             respawned_runner.wait(timeout=10)
 
 
-def _set_flag(
-    page: Page, enabled: bool, *, floating: bool = False, header_splits: bool = False
-) -> None:
+def _set_flag(page: Page, enabled: bool, *, header_splits: bool = False) -> None:
     """Answer ``/v1/info`` with the server's own payload and the flag set to ``enabled``; with
-    ``floating``, the ``floating_panes`` policy on too, and with ``header_splits`` the classic
-    Terminal view's ``splittable_terminal_view_ui``."""
+    ``header_splits``, the classic Terminal view's ``splittable_terminal_view_ui`` too."""
 
     def answer(route: Route) -> None:
         response = route.fetch()
         info = response.json()
         features = {**(info.get("features") or {}), "workspace_sidebar_v2": enabled}
-        if floating:
-            features["floating_panes"] = True
         if header_splits:
             features["splittable_terminal_view_ui"] = True
         info["features"] = features
@@ -137,11 +130,10 @@ def _open(
     session_id: str,
     *,
     flag: bool = True,
-    floating: bool = False,
     header_splits: bool = False,
 ) -> None:
     page.add_init_script(_REPORT_MAC)
-    _set_flag(page, flag, floating=floating, header_splits=header_splits)
+    _set_flag(page, flag, header_splits=header_splits)
     page.set_viewport_size(_DESKTOP)
     page.goto(f"{base_url}/c/{session_id}")
 
@@ -152,6 +144,9 @@ def _select_view(page: Page, view: str) -> None:
     expect(segment).to_be_enabled(timeout=60_000)
     segment.click()
     expect(segment).to_have_attribute("aria-pressed", "true")
+    # Move the pointer off the header so a header shift cannot hover-open AgentInfo over the panes.
+    page.mouse.move(0, 0)
+    expect(page.get_by_test_id("agent-info-panel")).to_have_count(0)
 
 
 def _connected(terminal: Locator) -> Locator:
@@ -253,7 +248,7 @@ def test_close_shuts_the_focused_split_pane_before_leaving_the_session(
     pane is alone, Close leaves the session."""
     base_url, session_id = panes_session
     page.add_init_script(_DESKTOP_COMMANDS)
-    _open(page, base_url, session_id, floating=True)
+    _open(page, base_url, session_id)
     _select_view(page, "terminal")
     panes = _main_panes(page)
     agent = _connected(panes.locator(_AGENT_PANE).get_by_test_id("terminal-view"))
@@ -305,7 +300,7 @@ def test_a_lone_chat_splits_with_cmd_d(
     """In Chat, before any split, ⌘D and ⇧⌘D open a shell beside the chat: from the composer, and
     after a click on the chat's transcript leaves no element with the keyboard."""
     base_url, session_id = panes_session
-    _open(page, base_url, session_id, floating=True)
+    _open(page, base_url, session_id)
     _select_view(page, "chat")
     composer = page.get_by_placeholder("Send a message…")
     expect(composer).to_be_visible(timeout=30_000)
@@ -326,127 +321,6 @@ def test_a_lone_chat_splits_with_cmd_d(
     expect(panes.get_by_role("toolbar", name=re.compile(r"^zsh · .* pane$"))).to_have_count(
         1, timeout=60_000
     )
-
-
-_CHAT_SURFACE_JS = """(selector) => {
-  const style = getComputedStyle(document.querySelector(selector));
-  return {
-    color: style.backgroundColor,
-    image: style.backgroundImage,
-    background: style.getPropertyValue("--background").trim(),
-    foreground: style.getPropertyValue("--foreground").trim(),
-  };
-}"""
-
-
-@pytest.mark.parametrize("scheme", ["light", "dark"])
-def test_a_chat_in_a_split_paints_the_lone_chat_cards_colors(
-    page: Page, panes_session: tuple[str, str], scheme: str
-) -> None:
-    """Floating, a split's chat pane shows the lone chat card's surface and theme, not the
-    terminal's."""
-    page.emulate_media(color_scheme=scheme)
-    base_url, session_id = panes_session
-    _open(page, base_url, session_id, floating=True)
-    _select_view(page, "chat")
-    expect(page.get_by_placeholder("Send a message…")).to_be_visible(timeout=30_000)
-    lone = page.evaluate(_CHAT_SURFACE_JS, "[data-main-view] > main[data-session-id]")
-
-    _select_view(page, "terminal")
-    panes = _main_panes(page)
-    agent = _connected(panes.locator(_AGENT_PANE).get_by_test_id("terminal-view"))
-    _split_from(page, panes, agent)
-    _select_view(page, "chat")
-    expect(panes.locator("[data-chat-pane-body]")).to_be_visible(timeout=30_000)
-    assert page.evaluate(_CHAT_SURFACE_JS, "[data-chat-pane-body-host]") == lone
-
-
-# The floating cards' border colors: the sidebar body's, each shown main-view pane's beside the
-# plain card's from a probe inside it (so it reads that card's own --border), and the active
-# border's, read from a probe painted with it.
-_CARD_BORDERS_JS = """() => {
-  const probe = document.createElement("div");
-  probe.style.border = "1px solid var(--pane-active-border, var(--ring))";
-  document.body.append(probe);
-  const active = getComputedStyle(probe).borderTopColor;
-  probe.remove();
-  const sidebar = document.querySelector(
-    'aside[aria-label="Workspace"] [data-workspace-panel-content]'
-  );
-  const panes = [
-    ...document.querySelectorAll(
-      '[data-testid="split-panes-main-view"] [data-terminal-pane]:not([data-pane-hidden]) > div'
-    ),
-  ];
-  return {
-    active,
-    sidebar: getComputedStyle(sidebar).borderTopColor,
-    panes: panes.map((pane) => {
-      const plain = document.createElement("div");
-      plain.className = "border border-border/60";
-      pane.append(plain);
-      const plainColor = getComputedStyle(plain).borderTopColor;
-      plain.remove();
-      return { color: getComputedStyle(pane).borderTopColor, plain: plainColor };
-    }),
-  };
-}"""
-
-
-def _expect_active_cards(page: Page, *, sidebar: bool, panes: int) -> None:
-    """Wait until the sidebar card shows the active border or not, and ``panes`` main panes do.
-    While the sidebar shows it, the split's panes show plain cards."""
-    expected = {"sidebar": sidebar, "panes": panes}
-    last: dict[str, object] = {}
-
-    def settled() -> bool:
-        borders = page.evaluate(_CARD_BORDERS_JS)
-        seen = {
-            "sidebar": borders["sidebar"] == borders["active"],
-            "panes": sum(pane["color"] == borders["active"] for pane in borders["panes"]),
-        }
-        last.update(seen=seen, borders=borders)
-        # A pane that steps back shows exactly a plain card's border, in its own colors.
-        plain = not sidebar or all(pane["color"] == pane["plain"] for pane in borders["panes"])
-        return seen == expected and plain
-
-    try:
-        poll_until(settled, timeout_s=5.0, interval_s=0.1)
-    except AssertionError:
-        raise AssertionError(
-            f"active card borders {last['seen']}, expected {expected}: {last['borders']}"
-        ) from None
-
-
-@pytest.mark.parametrize("scheme", ["light", "dark"])
-def test_the_active_card_border_follows_the_keyboard_into_the_workspace_sidebar(
-    page: Page, panes_session: tuple[str, str], scheme: str
-) -> None:
-    """Floating beside a split, the workspace sidebar's card shows the active border while it has
-    the keyboard, and the split's focused pane takes it back once the keyboard returns. Beside a
-    lone pane, as before, no card shows it."""
-    page.emulate_media(color_scheme=scheme)
-    base_url, session_id = panes_session
-    _open(page, base_url, session_id, floating=True)
-    _select_view(page, "terminal")
-    panes = _main_panes(page)
-    agent = _connected(panes.locator(_AGENT_PANE).get_by_test_id("terminal-view"))
-    open_right_rail(page)
-    sidebar_body = page.get_by_role("complementary", name="Workspace").locator(
-        "[data-workspace-panel-content]"
-    )
-    sidebar_body.click(position={"x": 40, "y": 200})
-    _expect_active_cards(page, sidebar=False, panes=0)
-
-    shell = _split_from(page, panes, agent)
-    expect(shell).to_be_focused(timeout=30_000)
-    _expect_active_cards(page, sidebar=False, panes=1)
-
-    sidebar_body.click(position={"x": 40, "y": 200})
-    _expect_active_cards(page, sidebar=True, panes=0)
-
-    shell.focus()
-    _expect_active_cards(page, sidebar=False, panes=1)
 
 
 def test_a_tabs_sidebar_shell_splits_keeps_both_shells_through_a_reload_and_closes_whole(
@@ -509,44 +383,41 @@ def test_flag_off_keeps_the_classic_terminal_view(
     expect(_header_splits(page)).to_have_count(2, timeout=30_000)
 
 
-def test_a_floating_pane_shows_its_handle_on_hover_and_lifts_when_pressed(
+def test_a_split_pane_shows_its_title_grip_on_hover_and_lifts_when_pressed(
     page: Page, panes_session: tuple[str, str]
 ) -> None:
-    """Between floating panes the gap draws no resize line, only the cursor. A pane's move handle
-    shows while the pointer is over its row; pressing the row lifts the pane, through the drag,
-    and the drop sets it down on the other side."""
+    """A split pane's title is its grip: over it, it shows as a pill with the move icon; pressing
+    it lifts the pane, through the drag, and the drop sets it down on the other side."""
     base_url, session_id = panes_session
-    _open(page, base_url, session_id, floating=True)
-    expect(page.locator(".app-shell[data-floating-panes]")).to_have_count(1)
+    _open(page, base_url, session_id)
     _select_view(page, "terminal")
     panes = _main_panes(page)
     agent = _connected(panes.locator(_AGENT_PANE).get_by_test_id("terminal-view"))
-    # Alone, the agent's pane row is the card's one toolbar: its split buttons and the switch.
+    # Alone, the agent's pane row holds its split buttons.
     lone_row = panes.locator("[data-pane-strip]")
     expect(lone_row.get_by_role("button", name=re.compile("^Split right"))).to_be_visible()
-    expect(lone_row.get_by_role("group", name="Switch between chat and terminal")).to_be_visible()
-    expect(page.get_by_role("group", name="Chat pane")).to_be_hidden()
     _split_from(page, panes, agent)
-    # The panes are the cards: the session's column draws no card of its own around them.
-    expect(page.locator('[data-main-view="terminal"]')).to_have_count(1)
     shell_pane = panes.locator(f"[data-terminal-pane]:not({_AGENT_PANE})").first
     agent_pane = panes.locator(_AGENT_PANE).first
     strip = shell_pane.locator("[data-pane-strip]")
-    handle = strip.locator("[data-pane-strip-drag-handle]")
+    grip = strip.locator("[data-pane-strip-grip]")
+    move_icon = grip.locator("[data-pane-strip-grip-icon]")
     held = panes.locator("[data-pane-held]")
     page.mouse.move(5, 5)
-    expect(handle).to_have_css("opacity", "0")
+    expect(move_icon).to_be_hidden()
+    expect(strip.locator("[data-pane-strip-drag-handle]")).to_have_count(0)
 
-    # The gap between the cards resizes by its cursor alone, as the sidebars' edges do.
     divider = page.get_by_test_id("terminal-split-divider")
     divider.hover()
     expect(divider).to_have_css("cursor", "col-resize")
-    expect(divider.locator("> div")).to_have_css("background-color", "rgba(0, 0, 0, 0)")
 
-    box = strip.bounding_box()
+    # Over the title, its grip, the title shows as a pill with the move icon.
+    box = grip.bounding_box()
     assert box is not None
     page.mouse.move(box["x"] + 10, box["y"] + box["height"] / 2)
-    expect(handle).to_have_css("opacity", "1")
+    expect(move_icon).to_be_visible()
+    expect(grip).not_to_have_css("background-color", "rgba(0, 0, 0, 0)")
+    expect(strip).to_have_css("cursor", "grab")
     expect(held).to_have_count(0)
 
     # Pressed, not yet moved: the pane lifts.
@@ -567,13 +438,13 @@ def test_a_floating_pane_shows_its_handle_on_hover_and_lifts_when_pressed(
     )
 
 
-def test_a_lone_floating_pane_keeps_one_toolbar_row_once_its_split_closes(
+def test_a_lone_pane_keeps_its_split_buttons_once_its_split_closes(
     page: Page, panes_session: tuple[str, str]
 ) -> None:
-    """Split in Terminal and close the shell: the agent's pane row keeps the split buttons and
-    the Chat/Terminal switch, and the chat card's own row stays hidden."""
+    """Split in Terminal and close the shell: the agent's pane row keeps the split buttons, and
+    the Chat/Terminal switch goes back to the session header."""
     base_url, session_id = panes_session
-    _open(page, base_url, session_id, floating=True)
+    _open(page, base_url, session_id)
     _select_view(page, "terminal")
     panes = _main_panes(page)
     agent = _connected(panes.locator(_AGENT_PANE).get_by_test_id("terminal-view"))
@@ -588,8 +459,135 @@ def test_a_lone_floating_pane_keeps_one_toolbar_row_once_its_split_closes(
     lone_row = panes.locator("[data-pane-strip]")
     expect(lone_row).to_have_count(1)
     expect(lone_row.get_by_role("button", name=re.compile("^Split right"))).to_be_visible()
-    expect(lone_row.get_by_role("group", name="Switch between chat and terminal")).to_be_visible()
-    expect(page.get_by_role("group", name="Chat pane")).to_be_hidden()
+    header = page.locator("header.chat-header")
+    expect(header.get_by_role("group", name="Switch between chat and terminal")).to_be_visible()
+
+
+def _hover_grip(page: Page, row: Locator) -> Locator:
+    """Hover `row`'s title, its grip; return the grip."""
+    grip = row.locator("[data-pane-strip-grip]")
+    box = grip.bounding_box()
+    assert box is not None
+    page.mouse.move(box["x"] + 8, box["y"] + box["height"] / 2)
+    return grip
+
+
+def _narrow_to_its_stop(page: Page, panes: Locator, pane: Locator) -> None:
+    """Step the split's divider toward `pane` with the arrow keys until it stops narrowing."""
+    divider = panes.get_by_test_id("terminal-split-divider")
+    divider_box, pane_box = divider.bounding_box(), pane.bounding_box()
+    assert divider_box is not None and pane_box is not None
+    key = "ArrowRight" if pane_box["x"] > divider_box["x"] else "ArrowLeft"
+    divider.focus()
+
+    def width() -> float:
+        page.evaluate(_TWO_FRAMES)
+        box = pane.bounding_box()
+        assert box is not None
+        return box["width"]
+
+    widths = [width()]
+    for _ in range(60):
+        page.keyboard.press(key)
+        widths.append(width())
+        if len(widths) > 3 and widths[-1] == widths[-2] == widths[-3]:
+            return
+    raise AssertionError(f"the pane kept narrowing: {widths[-5:]}")
+
+
+def test_a_split_panes_title_is_its_drag_grip_clear_of_its_tasks(
+    page: Page, panes_session: tuple[str, str]
+) -> None:
+    """A lone pane's title is no grip. In a split, hovering a pane's title shows it as the grip,
+    a pill with the move icon, with no placeholder over the rest of the row: the chat pane's task
+    preview stays clear. Dragged by its title, the pane moves. At the divider's stop the row hides
+    its name, and its icon stays the grip, with the switch still inside the row."""
+    base_url, session_id = panes_session
+    _open(page, base_url, session_id)
+    _select_view(page, "terminal")
+    panes = _main_panes(page)
+    agent = _connected(panes.locator(_AGENT_PANE).get_by_test_id("terminal-view"))
+    # Alone, the pane can't move: its title is plain.
+    lone_row = panes.locator("[data-pane-strip]")
+    lone_row.hover()
+    expect(lone_row.locator("[data-pane-strip-grip]")).to_have_count(0)
+    _capture_both_schemes(page, "title-grip-lone")
+
+    _split_from(page, panes, agent)
+    _select_view(page, "chat")
+    expect(panes.locator("[data-chat-pane-body]")).to_be_visible(timeout=30_000)
+    preview = page.get_by_test_id("tasks-preview")
+    _publish_until(base_url, session_id, _PLAN, lambda: expect(preview).to_be_visible())
+    chat_row = panes.get_by_role("toolbar", name="Chat pane", exact=True)
+    expect(chat_row.get_by_test_id("tasks-preview")).to_be_visible()
+
+    grip = _hover_grip(page, chat_row)
+    move_icon = grip.locator("[data-pane-strip-grip-icon]")
+    expect(move_icon).to_be_visible()
+    expect(grip).not_to_have_css("background-color", "rgba(0, 0, 0, 0)")
+    expect(chat_row).to_have_css("cursor", "grab")
+    expect(chat_row.locator("[data-pane-strip-drag-handle]")).to_have_count(0)
+    # The grip is the title alone, clear of the task preview after it.
+    grip_box, preview_box = grip.bounding_box(), preview.bounding_box()
+    assert grip_box is not None and preview_box is not None
+    assert grip_box["x"] + grip_box["width"] <= preview_box["x"], (grip_box, preview_box)
+    _capture_both_schemes(page, "title-grip-split-chat")
+    # Off the title, the pill and the move icon go.
+    preview_middle_y = preview_box["y"] + preview_box["height"] / 2
+    page.mouse.move(preview_box["x"] + preview_box["width"] + 30, preview_middle_y)
+    expect(move_icon).to_be_hidden()
+    expect(chat_row).not_to_have_css("cursor", "grab")
+
+    # Dragged by its title onto the shell's right half, the chat pane moves there.
+    shell_pane = panes.locator(f"[data-terminal-pane]:not({_AGENT_PANE})").first
+    grip = _hover_grip(page, chat_row)
+    page.mouse.down()
+    held = panes.locator("[data-pane-held]")
+    expect(held).to_have_count(1)
+    expect(move_icon).to_be_visible()
+    shell_box = shell_pane.bounding_box()
+    assert shell_box is not None
+    grip_box = grip.bounding_box()
+    assert grip_box is not None
+    page.mouse.move(grip_box["x"] + 40, grip_box["y"] + grip_box["height"] / 2, steps=4)
+    page.mouse.move(
+        shell_box["x"] + shell_box["width"] - 20,
+        shell_box["y"] + shell_box["height"] / 2,
+        steps=8,
+    )
+    expect(page.locator("[data-pane-drop]")).to_have_count(1)
+    _capture_both_schemes(page, "title-grip-dragging")
+    page.mouse.up()
+    expect(held).to_have_count(0)
+    page.wait_for_function(
+        "el => parseFloat(el.style.left) === 0", arg=shell_pane.element_handle(), timeout=15_000
+    )
+
+    # At its least width the chat pane's row hides its name, but its icon stays its grip, clear
+    # of the task preview and the switch.
+    agent_pane = panes.locator(_AGENT_PANE)
+    _narrow_to_its_stop(page, panes, agent_pane)
+    expect(chat_row).to_have_attribute("data-pane-strip-compact", "")
+    expect(chat_row.get_by_test_id("tasks-preview")).to_be_visible()
+    switch = chat_row.get_by_role("group", name="Switch between chat and terminal")
+    expect(switch).to_be_visible()
+    # The icon grip takes its room from the row without pushing the switch out of it.
+    switch_box, narrow_row = switch.bounding_box(), chat_row.bounding_box()
+    assert switch_box is not None and narrow_row is not None
+    assert switch_box["x"] + switch_box["width"] <= narrow_row["x"] + narrow_row["width"], (
+        switch_box,
+        narrow_row,
+    )
+    grip = _hover_grip(page, chat_row)
+    expect(move_icon).to_be_visible()
+    grip_box, narrow_preview = grip.bounding_box(), preview.bounding_box()
+    assert grip_box is not None and narrow_preview is not None
+    assert grip_box["x"] + grip_box["width"] <= narrow_preview["x"], (grip_box, narrow_preview)
+    _capture_both_schemes(page, "title-grip-narrowest")
+    page.mouse.down()
+    expect(held).to_have_count(1)
+    page.mouse.up()
+    expect(held).to_have_count(0)
 
 
 def _expect_tasks_before_the_switch(row: Locator) -> None:
@@ -604,47 +602,14 @@ def _expect_tasks_before_the_switch(row: Locator) -> None:
     assert abs(preview_middle - switch_middle) <= 2, (preview_box, switch_box)
 
 
-def test_a_lone_chat_card_shows_its_tasks_in_its_own_toolbar_row(
-    page: Page, panes_session: tuple[str, str]
-) -> None:
-    """With tasks, the lone chat card's row stops floating over the chat and shows the task
-    preview at its start, level with the Chat/Terminal switch at its end; without them it
-    floats again."""
-    base_url, session_id = panes_session
-    _open(page, base_url, session_id, floating=True)
-    # The agent's terminal is up, so the Chat/Terminal switch is live.
-    _select_view(page, "terminal")
-    _connected(_main_panes(page).locator(_AGENT_PANE).get_by_test_id("terminal-view"))
-    _select_view(page, "chat")
-    chat_row = page.get_by_role("group", name="Chat pane")
-    expect(chat_row).to_be_visible(timeout=30_000)
-    expect(chat_row).to_have_css("position", "absolute")
-
-    preview = page.get_by_test_id("tasks-preview")
-    _publish_until(base_url, session_id, _PLAN, lambda: expect(preview).to_be_visible())
-    # One preview, in the row, not a second bar above the thread.
-    expect(preview).to_have_count(1)
-    expect(chat_row.get_by_test_id("tasks-preview")).to_have_text(re.compile(r"^Tasks1/3·"))
-    expect(chat_row).to_have_css("position", "relative")
-    _expect_tasks_before_the_switch(chat_row)
-    _capture_both_schemes(page, "tasks-in-chat-row")
-
-    preview.click()
-    expect(page.get_by_test_id("tasks-panel")).to_be_visible(timeout=30_000)
-
-    _publish_until(base_url, session_id, [], lambda: expect(preview).to_have_count(0))
-    expect(chat_row).to_have_css("position", "absolute")
-
-
-@pytest.mark.parametrize("floating", [True, False], ids=["floating", "flush"])
 def test_a_chat_pane_in_a_split_shows_its_tasks_in_its_row(
-    page: Page, panes_session: tuple[str, str], floating: bool
+    page: Page, panes_session: tuple[str, str]
 ) -> None:
     """With the chat in a split, its pane's row holds the task preview after its name and
     before the Chat/Terminal switch, rather than a bar above the thread; in Terminal, where
     the pane shows the agent's terminal, the row holds no preview."""
     base_url, session_id = panes_session
-    _open(page, base_url, session_id, floating=floating)
+    _open(page, base_url, session_id)
     _select_view(page, "terminal")
     panes = _main_panes(page)
     agent = _connected(panes.locator(_AGENT_PANE).get_by_test_id("terminal-view"))
@@ -663,15 +628,14 @@ def test_a_chat_pane_in_a_split_shows_its_tasks_in_its_row(
     preview_box = preview.bounding_box()
     assert name_box is not None and preview_box is not None
     assert name_box["x"] + name_box["width"] <= preview_box["x"], (name_box, preview_box)
-    layout = "floating" if floating else "flush"
     # A narrow pane keeps the icon and count; a wider one has room for the task in progress.
     status = chat_row.get_by_text(re.compile("Write the tracker"))
     expect(status).to_be_hidden()
-    _capture_both_schemes(page, f"tasks-in-split-chat-pane-{layout}")
+    _capture_both_schemes(page, "tasks-in-split-chat-pane")
     page.set_viewport_size({"width": 2200, "height": _DESKTOP["height"]})
     expect(status).to_be_visible()
     _expect_tasks_before_the_switch(chat_row)
-    _capture_both_schemes(page, f"tasks-in-wide-split-chat-pane-{layout}")
+    _capture_both_schemes(page, "tasks-in-wide-split-chat-pane")
     page.set_viewport_size(_DESKTOP)
 
     # At the least width the divider leaves the chat pane, the count still shows whole.
@@ -708,7 +672,7 @@ def test_a_chat_pane_in_a_split_shows_its_tasks_in_its_row(
         preview_box,
     )
     _expect_tasks_before_the_switch(chat_row)
-    _capture_both_schemes(page, f"tasks-in-narrowest-split-chat-pane-{layout}")
+    _capture_both_schemes(page, "tasks-in-narrowest-split-chat-pane")
 
     _select_view(page, "terminal")
     expect(panes.locator("[data-pane-strip-tasks-host]")).to_have_count(0)
@@ -801,7 +765,7 @@ def test_a_split_resizes_through_a_whole_drag(
     expect(divider).to_have_attribute("aria-valuenow", str(math.floor(saved * 100 + 0.5)))
 
 
-# Floating panes: an exiting shell and a pane row's move band.
+# An exiting shell and a pane row's title grip.
 
 _WIDE_DESKTOP = {"width": 2200, "height": 900}
 
@@ -822,7 +786,7 @@ def test_a_split_pane_closes_as_soon_as_its_shell_exits(
     """``exit`` in a split pane removes it within two seconds, before the runner reports the
     exit, and the agent pane beside it takes the keyboard."""
     base_url, session_id = panes_session
-    _open(page, base_url, session_id, floating=True)
+    _open(page, base_url, session_id)
     _select_view(page, "terminal")
     panes = _main_panes(page)
     agent = _connected(panes.locator(_AGENT_PANE).get_by_test_id("terminal-view"))
@@ -845,14 +809,14 @@ def _capture_both_schemes(page: Page, name: str) -> None:
     page.emulate_media(color_scheme="light")
 
 
-def test_a_floating_pane_maximizes_on_a_double_click_away_from_its_move_handle(
+def test_a_split_pane_maximizes_on_a_double_click_away_from_its_title(
     page: Page, panes_session: tuple[str, str]
 ) -> None:
-    """A double-click on a pane's toolbar away from its handle maximizes the pane without lifting
-    it; a double-click in the band around the handle, which moves the pane, maximizes nothing."""
+    """A double-click on a pane's toolbar away from its title maximizes the pane without lifting
+    it; a double-click on the title, the grip that moves the pane, maximizes nothing."""
     page.emulate_media(color_scheme="light")
     base_url, session_id = panes_session
-    _open(page, base_url, session_id, floating=True)
+    _open(page, base_url, session_id)
     page.set_viewport_size(_WIDE_DESKTOP)
     _select_view(page, "terminal")
     panes = _main_panes(page)
@@ -863,6 +827,9 @@ def test_a_floating_pane_maximizes_on_a_double_click_away_from_its_move_handle(
     box = strip.bounding_box()
     assert box is not None
     middle_x, middle_y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+    grip_box = strip.locator("[data-pane-strip-grip]").bounding_box()
+    assert grip_box is not None
+    grip_x = grip_box["x"] + 8
     # Any press that lifts the pane, however brief, stays in the record.
     page.evaluate(
         """() => {
@@ -876,22 +843,21 @@ def test_a_floating_pane_maximizes_on_a_double_click_away_from_its_move_handle(
       });
     }"""
     )
-    page.mouse.move(middle_x, middle_y)
-    _capture_both_schemes(page, "pane-move-band")
+    page.mouse.move(grip_x, middle_y)
+    _capture_both_schemes(page, "pane-title-grip")
 
-    page.mouse.dblclick(middle_x, middle_y)
+    page.mouse.dblclick(grip_x, middle_y)
     page.evaluate(_TWO_FRAMES)
     expect(panes.locator("[data-pane-zoomed]")).to_have_count(0)
     page.evaluate("window.__lifted = false")
 
-    page.mouse.dblclick(box["x"] + box["width"] - 140, middle_y)
+    page.mouse.dblclick(middle_x, middle_y)
     expect(panes.locator("[data-pane-zoomed]")).to_have_count(1, timeout=10_000)
     assert page.evaluate("window.__lifted") is False
     _capture_both_schemes(page, "pane-maximized")
 
 
-# Every frame: the column's session and layout ("terminal" when its panes draw their own cards,
-# "chat" for a lone chat card), the visible panes' sessions, and whether the view switch shows.
+# Every frame: the column's session, the visible panes' sessions, and whether the switch shows.
 _RECORD_PANE_SESSIONS = """() => {
   window.__frames = [];
   window.__recording = true;
@@ -906,7 +872,6 @@ _RECORD_PANE_SESSIONS = """() => {
     );
     window.__frames.push({
       column: main?.dataset.sessionId,
-      layout: main?.closest("[data-main-view]")?.dataset.mainView,
       panes: panes.map(owner),
       toggle: [...document.querySelectorAll('[data-testid="view-mode-toggle"]')].some((toggle) =>
         toggle.checkVisibility({ opacityProperty: true, visibilityProperty: true }),
@@ -925,7 +890,7 @@ def test_a_warm_switch_paints_each_split_in_its_own_sessions_column(
     panes only in its own column, on every frame, even on a slow machine."""
     base_url, split_id = panes_session
     with _terminal_first_session(base_url) as lone_id:
-        _open(page, base_url, split_id, floating=True)
+        _open(page, base_url, split_id)
         _select_view(page, "terminal")
         panes = _main_panes(page)
         agent = _connected(panes.locator(_AGENT_PANE).get_by_test_id("terminal-view"))
@@ -954,14 +919,8 @@ def test_a_warm_switch_paints_each_split_in_its_own_sessions_column(
         page.evaluate("window.__recording = false")
         cdp.send("Emulation.setCPUThrottlingRate", {"rate": 1})
         frames = page.evaluate("window.__frames")
-        # A split draws its own cards and a lone chat one card, whichever session's panes show.
-        layouts = {split_id: "terminal", lone_id: "chat"}
         mismatched = [
-            frame
-            for frame in frames
-            if frame["layout"] != layouts.get(frame["column"])
-            or any(layouts.get(pane) != frame["layout"] for pane in frame["panes"])
-            or any(pane != frame["column"] for pane in frame["panes"])
+            frame for frame in frames if any(pane != frame["column"] for pane in frame["panes"])
         ]
         assert mismatched == [], mismatched[:3]
         # Back to the split, its panes show while its switch waits for the route: those frames

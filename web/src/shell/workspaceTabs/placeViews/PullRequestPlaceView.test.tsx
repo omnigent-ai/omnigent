@@ -151,7 +151,11 @@ describe("All pull requests from a pull request's tab", () => {
   ] as const)("steps the same tab to the list when %s, so Back returns", (_case, place) => {
     const { onNavigate } = view(place);
     act(() => showAllPullRequests()());
-    expect(onNavigate).toHaveBeenLastCalledWith({ kind: "pulls" }, { replace: false });
+    // Asked for, so the list stays the list even where the session has one pull request.
+    expect(onNavigate).toHaveBeenLastCalledWith(
+      { kind: "pulls", chosen: true },
+      { replace: false },
+    );
     expect(showPullRequests).not.toHaveBeenCalled();
   });
 });

@@ -18,10 +18,12 @@ no file.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import unicodedata
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlsplit, urlunsplit
@@ -44,11 +46,12 @@ from omnigent.factory.ticket_store import (
 )
 from omnigent.factory.tickets import require_level
 from omnigent.runtime.content_resolver import (
+    _ALLOWED_PIL_FORMATS,
     MAX_ATTACHMENT_UPLOAD_BYTES,
-    _is_text_like_attachment,
     _resolve_content_type,
     attachment_text_type_for_extension,
     attachment_upload_limit,
+    is_text_like_attachment,
 )
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
 from omnigent.stores.file_store.sqlalchemy_store import merge_file_metadata
@@ -130,6 +133,21 @@ def upload_type(filename: str, declared: str | None) -> tuple[str, int]:
     return content_type, min(limit, MAX_ATTACHMENT_UPLOAD_BYTES)
 
 
+def image_content_type(content: bytes) -> str:
+    """Verify an allowed raster image and identify its type from its bytes."""
+    from PIL import Image
+
+    try:
+        with Image.open(BytesIO(content), formats=["PNG", "JPEG", "GIF", "WEBP"]) as image:
+            content_type = next(
+                mime for mime, formats in _ALLOWED_PIL_FORMATS.items() if image.format in formats
+            )
+            image.verify()
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
+        raise _invalid("Attach a valid PNG, JPEG, GIF or WebP image") from exc
+    return content_type
+
+
 def fenced(payload: Any, text: str | None = None) -> str:
     """*payload* as JSON, and *text* after it, inside the fence for file data.
 
@@ -181,12 +199,27 @@ def _fields(stored: StoredFile) -> dict[str, Any]:
     return fields if isinstance(fields, dict) else {}
 
 
+def file_revision(stored: StoredFile) -> str:
+    """An opaque revision for content, name and type, without exposing the blob key."""
+    value = json.dumps([stored.blob_key, stored.filename, stored.content_type])
+    return hashlib.sha256(value.encode()).hexdigest()[:32]
+
+
+class FileRevisionConflict(OmnigentError):
+    """A conditional save whose base revision is no longer current."""
+
+    def __init__(self, revision: str) -> None:
+        super().__init__("The file changed; reload it before saving", code=ErrorCode.CONFLICT)
+        self.revision = revision
+
+
 def file_view(project_id: str, stored: StoredFile) -> dict[str, Any]:
     """A project file as plain data."""
     fields = _fields(stored)
     return {
         "id": stored.id,
         "filename": stored.filename,
+        "revision": file_revision(stored),
         "title": fields.get("title") or stored.filename,
         "description": fields.get("description") or "",
         "kind": fields.get("kind", KINDS[0]),
@@ -235,7 +268,8 @@ def _record_output(
         raise _invalid(str(exc)) from exc
     if event is None:
         raise OmnigentError("Ticket not found", code=ErrorCode.NOT_FOUND)
-    factory.ticket_events_written(event)
+    # Pass the event, so the write's push can deliver it.
+    factory.ticket_events_written(event, (event,))
     return event
 
 
@@ -248,11 +282,14 @@ def save_file(
     description: str | None = None,
     ticket_id: str | None = None,
     folder: str | None = None,
+    replace_id: str | None = None,
 ) -> dict[str, Any]:
     """Save a file to the project and, with *ticket_id*, attach it to that ticket.
 
     Every ticket output is written here. An agent's file is an ``artifact`` and a
     person's an ``upload``. With *folder* it goes in that folder, which is registered.
+    With *replace_id*, update that file while keeping its identity, provenance and
+    ticket association. Omitted title, description and folder fields are preserved.
     The caller checks the upload's size against :func:`upload_type`'s limit before
     reading it.
     """
@@ -273,7 +310,48 @@ def save_file(
         description=description,
         ticket_id=ticket_id,
         folder=folder,
+        replace_id=replace_id,
     )
+
+
+def content_file(factory: FactoryRuntime, caller: FactoryCaller, file_id: str) -> StoredFile:
+    """The existing file an Editor may replace, without reading its bytes."""
+    require_level(caller, LEVEL_EDIT)
+    stored = _scoped_file(factory, caller.project.id, file_id)
+    if is_link(stored):
+        raise _invalid("A saved link has no editable content")
+    _require_agent_artifact(caller, stored, "replace")
+    return stored
+
+
+def save_content(
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    existing: StoredFile,
+    content: bytes,
+    if_match: str,
+) -> dict[str, Any]:
+    """Replace only bytes, checking the revision under the lifecycle's row lock."""
+    require_level(caller, LEVEL_EDIT)
+    _, artifacts = _stores(factory)
+
+    def check(stored: StoredFile) -> None:
+        _require_agent_artifact(caller, stored, "replace")
+        revision = file_revision(stored)
+        if if_match != f'"{revision}"' or file_revision(existing) != revision:
+            raise FileRevisionConflict(revision)
+
+    stored = factory.file_lifecycle.replace(
+        caller.project.id,
+        existing.id,
+        filename=existing.filename,
+        content_type=existing.content_type or "application/octet-stream",
+        content=content,
+        changes={},
+        check=check,
+        artifacts=artifacts,
+    )
+    return file_view(caller.project.id, stored)
 
 
 def validated_link_url(value: str) -> str:
@@ -323,6 +401,7 @@ def save_link(
     description: str | None = None,
     ticket_id: str | None = None,
     folder: str | None = None,
+    replace_id: str | None = None,
 ) -> dict[str, Any]:
     """Save a web link in the project's files scope, optionally attached to a ticket."""
     require_level(caller, LEVEL_EDIT)
@@ -339,6 +418,7 @@ def save_link(
         description=description,
         ticket_id=ticket_id,
         folder=folder,
+        replace_id=replace_id,
         destination=_saved_link_url(caller, link_url),
     )
 
@@ -355,6 +435,7 @@ def _save(
     ticket_id: str | None,
     folder: str | None,
     destination: str | None = None,
+    replace_id: str | None = None,
 ) -> dict[str, Any]:
     require_level(caller, LEVEL_EDIT)
     _file_store, artifact_store = _stores(factory)
@@ -385,6 +466,39 @@ def _save(
     if len(json.dumps(metadata).encode("utf-8")) > MAX_STORED_VALUE_BYTES:
         raise _invalid("The file title and description are too large to store")
     lifecycle = factory.file_lifecycle
+    if replace_id is not None:
+        existing = _scoped_file(factory, caller.project.id, replace_id)
+
+        def check(stored: StoredFile) -> None:
+            _require_agent_artifact(caller, stored, "replace")
+            if is_link(stored) != (destination is not None):
+                raise _invalid("Replace a saved link with a link, or a file with a file")
+
+        check(existing)
+        # Replacements preserve provenance and ticket association.
+        changes = {
+            key: fields.get(key)
+            for key, supplied in (("title", title), ("description", description))
+            if supplied is not None
+        }
+        if folder is not None:
+            changes[FOLDER_KEY] = fields.get(FOLDER_KEY)
+        if destination is not None:
+            changes["link_url"] = destination
+        stored = lifecycle.replace(
+            caller.project.id,
+            existing.id,
+            filename=filename,
+            content_type=content_type,
+            content=content,
+            changes=changes,
+            check=check,
+            artifacts=artifact_store,
+        )
+        redaction.log_stored_redactions(caller.project.id, found)
+        if folder is not None:
+            _register_saved_folder(factory, caller, fields.get(FOLDER_KEY) or "")
+        return file_view(caller.project.id, stored)
     try:
         lifecycle.recover(caller.project.id, artifact_store)
     except Exception as exc:  # noqa: BLE001
@@ -439,11 +553,11 @@ def save_text(
 ) -> dict[str, Any]:
     """Save *text* as a file named *filename*, which must name a text type such as ``.md``.
 
-    :param fields: ``title``, ``description``, ``ticket_id`` and ``folder``, as
+    :param fields: ``title``, ``description``, ``ticket_id``, ``folder`` and ``replace_id``, as
         :func:`save_file` takes.
     """
     content_type, _limit = upload_type(filename, None)
-    if not _is_text_like_attachment(content_type, filename):
+    if not is_text_like_attachment(content_type, filename):
         raise _invalid("Name the file with a text extension, such as .md, .txt or .json")
     return save_file(factory, caller, Upload(filename, content_type, text.encode()), **fields)
 
@@ -562,9 +676,26 @@ def file_bytes(factory: FactoryRuntime, stored: StoredFile) -> bytes:
         raise _file_not_found() from exc
 
 
+def read_file(
+    factory: FactoryRuntime, caller: FactoryCaller, stored: StoredFile
+) -> tuple[StoredFile, bytes]:
+    """Refresh a missing blob up to three times through the authorized project scope."""
+    for attempt in range(4):
+        if attempt:
+            stored = stored_file(factory, caller, stored.id)
+        try:
+            return stored, file_bytes(factory, stored)
+        except OmnigentError as exc:
+            if exc.code != ErrorCode.NOT_FOUND:
+                raise
+    raise OmnigentError(
+        "The file changed during the read. Retry the request.", code=ErrorCode.STORAGE_UNAVAILABLE
+    )
+
+
 def is_text(stored: StoredFile) -> bool:
     """Whether a file is text an agent can read."""
-    return _is_text_like_attachment(stored.content_type or "", stored.filename)
+    return is_text_like_attachment(stored.content_type or "", stored.filename)
 
 
 def _require_agent_artifact(caller: FactoryCaller, stored: StoredFile, action: str) -> None:

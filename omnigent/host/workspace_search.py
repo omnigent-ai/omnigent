@@ -67,10 +67,10 @@ from omnigent.inner.async_utils import run_sync_on_thread
 from omnigent.runner.environment_filesystem import (
     _SEARCH_SCAN_BUDGET,
     _glob_to_regex,
-    _lstat_beneath,
     _validate_path,
     describe_indexed_path,
     indexed_path_filter,
+    lstat_beneath,
     merge_entries,
     paths_under,
     search_indexed_paths,
@@ -113,8 +113,9 @@ def _validated(path: str, field: str) -> str:
 def _outermost(directories: Sequence[str]) -> tuple[str, ...]:
     """Drop directories inside another of ``directories``, and duplicates."""
     kept: list[str] = []
-    for directory in sorted(set(directories), key=lambda d: (d.count("/"), d)):
-        if not any(beneath(directory, outer) for outer in kept):
+    # Component order keeps each directory adjacent to all its descendants.
+    for directory in sorted(set(directories), key=lambda d: d.split("/")):
+        if not kept or not beneath(directory, kept[-1]):
             kept.append(directory)
     return tuple(sorted(kept))
 
@@ -127,7 +128,7 @@ def real_directory(root: Path, path: str, field: str) -> bool:
     """
     if not path:
         return True
-    found = _lstat_beneath(root, path)
+    found = lstat_beneath(root, path)
     if found is None:
         if os.path.lexists(root / path):
             raise ConnectError(
@@ -199,7 +200,7 @@ def _link_entry(workspace: Path, location: str, path: str, own: os.stat_result) 
     except (OSError, RuntimeError):
         resolved = None
     if resolved is not None and resolved.is_relative_to(workspace) and resolved != workspace:
-        target = _lstat_beneath(workspace, resolved.relative_to(workspace).as_posix())
+        target = lstat_beneath(workspace, resolved.relative_to(workspace).as_posix())
     is_dir = target is not None and stat.S_ISDIR(target.st_mode)
     described = target or own
     return FilesystemEntry(
@@ -320,7 +321,9 @@ async def search_files(root: Path, request: SearchFilesRequest) -> SearchFilesRe
         )
     candidates: list[str] = []
     if listing is not None:
-        candidates = paths_under([*listing.tracked, *(listing.untracked or [])], base)
+        candidates = _tracked_paths_under(listing.tracked, base)
+        if listing.untracked:
+            candidates = [*candidates, *paths_under(listing.untracked, base)]
     # One more than the limit says whether more matched.
     indexed = await run_sync_on_thread(
         search_indexed_paths,
@@ -381,6 +384,21 @@ class _FuzzySearch:
     describe_link: Callable[[str, os.stat_result], FilesystemEntry]
 
 
+def _tracked_paths_under(paths: list[str], base: str) -> list[str]:
+    """Tracked paths beneath ``base``, relative to it; reuse the list for the root."""
+    if not base:
+        return paths
+    prefix = f"{base}/"
+    start = bisect.bisect_left(paths, prefix)
+    beneath: list[str] = []
+    for index in range(start, len(paths)):
+        path = paths[index]
+        if not path.startswith(prefix):
+            break
+        beneath.append(path[len(prefix) :])
+    return beneath
+
+
 def _git_corpora(search: _FuzzySearch) -> list[PathCorpus]:
     """Corpora of the tracked and untracked files beneath ``base``, in path order."""
     if search.listing is None:
@@ -395,7 +413,11 @@ def _git_corpora(search: _FuzzySearch) -> list[PathCorpus]:
     )
 
     def paths(source: list[str], tracked: list[str] | None = None) -> list[str]:
-        beneath = paths_under(source, search.base)
+        beneath = (
+            _tracked_paths_under(source, search.base)
+            if tracked is None
+            else paths_under(source, search.base)
+        )
         if tracked is not None:
             # A file staged since the untracked list was read is in both lists.
             beneath = [path for path in beneath if not _listed(tracked, prefix + path)]

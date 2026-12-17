@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -17,9 +18,9 @@ from fastapi import FastAPI
 
 from omnigent.db.db_models import SqlProject
 from omnigent.entities import Project
-from omnigent.errors import OmnigentError
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.share_provider import SqlProjectShareProvider
-from omnigent.factory.sharing_policy import SharingPolicyProvider
+from omnigent.factory.sharing_policy import SharingPolicyProvider, require_factory_sharing_allowed
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
 from omnigent.server.auth import LEVEL_OWNER, UnifiedAuthProvider
@@ -201,6 +202,9 @@ def _build_app(
     *,
     project_store: SqlAlchemyProjectStore | None = None,
     plane: str | None = None,
+    scheduled_task_store: Any = None,
+    scheduled_task_dispatch: Any = None,
+    without_project_store: bool = False,
 ) -> FastAPI:
     artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
     return create_app(
@@ -209,8 +213,12 @@ def _build_app(
         conversation_store=SqlAlchemyConversationStore(db_uri),
         artifact_store=artifacts,
         agent_cache=AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "cache"),
-        project_store=project_store or SqlAlchemyProjectStore(db_uri),
+        project_store=None
+        if without_project_store
+        else project_store or SqlAlchemyProjectStore(db_uri),
         permission_store=SqlAlchemyPermissionStore(db_uri),
+        scheduled_task_store=scheduled_task_store,
+        scheduled_task_dispatch=scheduled_task_dispatch,
         auth_provider=UnifiedAuthProvider(source="header"),
         feature_flags=(
             features
@@ -220,6 +228,30 @@ def _build_app(
         project_access_provider=provider,
         **({"plane": plane} if plane is not None else {}),
     )
+
+
+@pytest.mark.parametrize(
+    ("hook", "refused"),
+    [
+        # Unset hook: OSS allows everyone.
+        (None, False),
+        (lambda owner_id: True, False),
+        (lambda owner_id: False, True),
+        # A truthy non-bool or a raising hook must not open sharing.
+        (lambda owner_id: "yes", True),
+        (lambda owner_id: 1 / 0, True),
+    ],
+)
+def test_pilot_hook_refuses_unless_it_answers_true(
+    hook: Callable[..., Any] | None, refused: bool
+) -> None:
+    state = SimpleNamespace(factory_sharing_allowed=hook)
+    if refused:
+        with pytest.raises(OmnigentError) as caught:
+            require_factory_sharing_allowed(state, "owner@example.com")
+        assert caught.value.code == ErrorCode.FORBIDDEN
+    else:
+        require_factory_sharing_allowed(state, "owner@example.com")
 
 
 def test_create_app_caps_the_project_shares_provider_or_an_injected_one(

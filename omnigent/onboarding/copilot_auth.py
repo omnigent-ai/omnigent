@@ -1,12 +1,13 @@
 """GitHub Copilot token storage for ``omnigent setup`` and the runtime.
 
-Copilot is deliberately outside the anthropic/openai provider-family + gateway
-machinery (see :func:`omnigent.runtime.workflow._build_copilot_spawn_env`): the
-GitHub Copilot SDK (``github-copilot-sdk``) talks only to GitHub's Copilot
-backend, authenticated by a **GitHub token** — never the Databricks Unity Gateway.
-It therefore has no ``providers:`` family entry, but a user should still be able
-to register a Copilot token once through ``omnigent setup`` rather than
-exporting it in every shell.
+Copilot authenticates against GitHub's Copilot backend with a **GitHub token**
+by default. It can instead route through the Databricks Unity Gateway when a
+Databricks provider is selected (see
+:func:`omnigent.runtime.workflow._build_copilot_spawn_env` and
+:func:`copilot_databricks_default_provider`). The GitHub token has no
+``providers:`` family entry, but a user should still be able to register a
+Copilot token once through ``omnigent setup`` rather than exporting it in every
+shell.
 
 This module is that home. The token is stored exactly like the api-key
 providers' secrets — in the omnigent secret store (OS keychain, else a ``0600``
@@ -35,7 +36,16 @@ import subprocess
 
 from omnigent.errors import OmnigentError
 from omnigent.onboarding.extra_install import extra_install_command
-from omnigent.onboarding.provider_config import load_config, resolve_secret
+from omnigent.onboarding.provider_config import (
+    ANTHROPIC_FAMILY,
+    DATABRICKS_KIND,
+    OPENAI_FAMILY,
+    ProviderEntry,
+    get_default_provider,
+    load_config,
+    load_providers,
+    resolve_secret,
+)
 
 # The secret-store name (and thus ``keychain:<name>``) under which a Copilot
 # GitHub token is stored — stable so the setup flow and the resolver agree.
@@ -46,6 +56,15 @@ COPILOT_CONFIG_KEY = "copilot"
 _TOKEN_REF_FIELD = "github_token_ref"
 _TOKEN_FIELD = "github_token"
 _HOST_FIELD = "github_host"
+_BACKEND_FIELD = "backend"
+_DATABRICKS_PROVIDER_FIELD = "databricks_provider"
+
+# Values of ``copilot.backend``. Absent means "auto": a stored Copilot token
+# wins over a default Databricks provider (which is used for an unset or
+# ``databricks-*`` model), and ambient GitHub credentials only matter when
+# neither is configured, so GitHub-token users see no change.
+COPILOT_BACKEND_DATABRICKS = "databricks"
+COPILOT_BACKEND_GITHUB = "github"
 
 # The Copilot CLI's own GHE hostname override (``copilot help environment``). It
 # wins over ``GH_HOST``, so setting only this leaves a user's ``gh`` host alone.
@@ -248,7 +267,7 @@ def copilot_github_host_settings(host: str | None) -> dict[str, object]:
     :param host: The GHE hostname to record; ``None`` / empty clears the field.
     :returns: The ``copilot:`` block to persist.
     """
-    block: dict[str, object] = {}
+    block: dict[str, object] = _copilot_backend_fields()
     ref = copilot_github_token_ref()
     if ref is not None:
         block[_TOKEN_REF_FIELD] = ref
@@ -264,10 +283,13 @@ def copilot_token_removal_settings() -> dict[str, object] | None:
     it wholesale would silently discard a configured GHE host.
 
     :returns: The block to persist, or ``None`` when nothing is left to keep and
-        the whole ``copilot:`` key can be unset.
+        the whole ``copilot:`` key can be unset. A chosen backend is kept too.
     """
+    block = _copilot_backend_fields()
     host = copilot_github_host()
-    return {COPILOT_CONFIG_KEY: {_HOST_FIELD: host}} if host else None
+    if host:
+        block[_HOST_FIELD] = host
+    return {COPILOT_CONFIG_KEY: block} if block else None
 
 
 def copilot_github_token_settings(ref: str) -> dict[str, object]:
@@ -283,8 +305,152 @@ def copilot_github_token_settings(ref: str) -> dict[str, object]:
         ``"env:GH_TOKEN"``.
     :returns: ``{"copilot": {"github_token_ref": ref, ...}}``.
     """
-    block: dict[str, object] = {_TOKEN_REF_FIELD: ref}
+    block: dict[str, object] = {_TOKEN_REF_FIELD: ref, **_copilot_backend_fields()}
     host = copilot_github_host()
     if host is not None:
         block[_HOST_FIELD] = host
     return {COPILOT_CONFIG_KEY: block}
+
+
+def _copilot_backend_fields(config: dict[str, object] | None = None) -> dict[str, object]:
+    """Return the backend-selection fields of the ``copilot:`` block.
+
+    The saver replaces the whole ``copilot:`` block, so every writer must carry
+    these over or a token / host edit would silently reset the backend choice.
+
+    :param config: A pre-loaded config mapping; ``None`` loads the global config.
+    :returns: A subset of ``{"backend": ..., "databricks_provider": ...}``.
+    """
+    cfg = load_config() if config is None else config
+    block = cfg.get(COPILOT_CONFIG_KEY)
+    if not isinstance(block, dict):
+        return {}
+    return {
+        key: block[key]
+        for key in (_BACKEND_FIELD, _DATABRICKS_PROVIDER_FIELD)
+        if isinstance(block.get(key), str) and block[key]
+    }
+
+
+def copilot_backend(config: dict[str, object] | None = None) -> str | None:
+    """Return the Copilot backend chosen in setup, if any.
+
+    :param config: A pre-loaded config mapping; ``None`` loads the global config.
+    :returns: ``"databricks"`` or ``"github"`` when ``copilot.backend`` names one,
+        else ``None`` (auto: a stored GitHub token wins, else the default
+        Databricks provider).
+    """
+    value = _copilot_backend_fields(config).get(_BACKEND_FIELD)
+    if value in (COPILOT_BACKEND_DATABRICKS, COPILOT_BACKEND_GITHUB):
+        return str(value)
+    return None
+
+
+def copilot_selected_databricks_provider(
+    config: dict[str, object] | None = None,
+) -> ProviderEntry | None:
+    """Return the Databricks provider Copilot was explicitly pointed at, if any.
+
+    :param config: A pre-loaded config mapping; ``None`` loads the global config.
+    :returns: The ``databricks``-kind provider named by
+        ``copilot.databricks_provider`` when ``copilot.backend`` is
+        ``databricks``; ``None`` when Databricks was not chosen or the named
+        provider is gone or not a Databricks provider.
+    :raises OmnigentError: If the ``providers:`` block is malformed.
+    """
+    cfg = load_config() if config is None else config
+    fields = _copilot_backend_fields(cfg)
+    if fields.get(_BACKEND_FIELD) != COPILOT_BACKEND_DATABRICKS:
+        return None
+    name = fields.get(_DATABRICKS_PROVIDER_FIELD)
+    entry = load_providers(cfg).get(str(name)) if name else None
+    return entry if entry is not None and entry.kind == DATABRICKS_KIND else None
+
+
+def copilot_backend_settings(
+    backend: str | None, databricks_provider: str | None = None
+) -> dict[str, object]:
+    """Build the ``{"copilot": {...}}`` settings dict recording the backend choice.
+
+    Preserves the token reference and GHE host (the saver replaces the whole
+    block).
+
+    :param backend: ``"databricks"``, ``"github"``, or ``None`` to return to auto.
+    :param databricks_provider: The ``providers:`` entry name, used with
+        ``backend="databricks"``, e.g. ``"databricks"``.
+    :returns: The ``copilot:`` block to persist.
+    """
+    block: dict[str, object] = {}
+    ref = copilot_github_token_ref()
+    if ref is not None:
+        block[_TOKEN_REF_FIELD] = ref
+    host = copilot_github_host()
+    if host is not None:
+        block[_HOST_FIELD] = host
+    if backend is not None:
+        block[_BACKEND_FIELD] = backend
+    if backend == COPILOT_BACKEND_DATABRICKS and databricks_provider:
+        block[_DATABRICKS_PROVIDER_FIELD] = databricks_provider
+    return {COPILOT_CONFIG_KEY: block}
+
+
+def copilot_databricks_default_provider(
+    config: dict[str, object] | None = None,
+) -> ProviderEntry | None:
+    """Return the Databricks provider a Copilot session uses by default, if any.
+
+    Copilot has no provider family of its own, so it follows the Databricks
+    provider the user made the default for Claude or Codex models, or the
+    global ``auth: {type: databricks}`` block. A backend chosen in ``omnigent
+    setup`` (``copilot.backend``) wins: ``github`` opts out of Databricks, and
+    ``databricks`` uses the provider the user picked. Other default kinds (API keys,
+    subscriptions) are not Copilot credentials and are ignored.
+
+    :param config: A pre-loaded config mapping; ``None`` loads the global config.
+    :returns: A ``databricks``-kind provider, or ``None`` when none is the default.
+    :raises OmnigentError: If the ``providers:`` block is malformed.
+    """
+    cfg = load_config() if config is None else config
+    backend = copilot_backend(cfg)
+    if backend == COPILOT_BACKEND_GITHUB:
+        return None
+    selected = copilot_selected_databricks_provider(cfg)
+    if selected is not None:
+        return selected
+    for family in (ANTHROPIC_FAMILY, OPENAI_FAMILY):
+        entry = get_default_provider(cfg, family)
+        if entry is not None and entry.kind == DATABRICKS_KIND:
+            return entry
+    auth = cfg.get("auth")
+    if isinstance(auth, dict) and auth.get("type") == "databricks":
+        profile = auth.get("profile")
+        if isinstance(profile, str) and profile:
+            return ProviderEntry(name="databricks", kind=DATABRICKS_KIND, profile=profile)
+    return None
+
+
+def copilot_databricks_provider_for_default_model(
+    config: dict[str, object] | None = None,
+) -> ProviderEntry | None:
+    """Return the Databricks provider a launch with no explicit model would use.
+
+    The one place that orders the config-driven precedence, shared by the
+    runtime router and the ``omni setup`` displays so they cannot disagree:
+    an explicit ``github`` choice wins, then a Databricks provider picked in
+    setup, then a stored Copilot GitHub token (GitHub), then the default
+    Databricks provider.
+
+    :param config: A pre-loaded config mapping; ``None`` loads the global config.
+    :returns: The ``databricks``-kind provider, or ``None`` when GitHub is the
+        backend (or nothing Databricks is configured).
+    :raises OmnigentError: If the ``providers:`` block is malformed.
+    """
+    cfg = load_config() if config is None else config
+    if copilot_backend(cfg) == COPILOT_BACKEND_GITHUB:
+        return None
+    picked = copilot_selected_databricks_provider(cfg)
+    if picked is not None:
+        return picked
+    if resolve_copilot_github_token(cfg) is not None:
+        return None
+    return copilot_databricks_default_provider(cfg)

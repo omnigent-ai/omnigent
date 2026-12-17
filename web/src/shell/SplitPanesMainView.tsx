@@ -48,7 +48,6 @@ import {
   setChatPaneBodyHost,
   setOtherPaneMaximized,
   setSplitBesideChat,
-  setSplitOnScreen,
   useChatPaneTasksHostRef,
   useChatPaneTasksShown,
   useChatPaneViewToggleHostRef,
@@ -108,8 +107,8 @@ export interface SplitPanesMainViewProps extends Omit<
 > {
   /** The session shows Chat: the agent's pane is the web chat, and a split shows beside it. */
   chatShown?: boolean;
-  /** Panes float as rounded cards over the view's background. */
-  cards?: boolean;
+  /** A pane whose shell ends leaves the split, as with the tabs sidebar in a wide window. */
+  removesEndedPanes?: boolean;
 }
 
 export function SplitPanesMainView(props: SplitPanesMainViewProps) {
@@ -136,7 +135,11 @@ export function SplitPanesMainView(props: SplitPanesMainViewProps) {
   // The panes own their shells; in their place, the Terminal view reports the ones it shows.
   usePublishMainTerminalKeys(conversationId, NO_KEYS);
   if (!panes) {
-    const { chatShown: _chatShown, cards: _cards, ...terminalViewProps } = props;
+    const {
+      chatShown: _chatShown,
+      removesEndedPanes: _removesEndedPanes,
+      ...terminalViewProps
+    } = props;
     return <PublishedTerminalView {...terminalViewProps} />;
   }
   return (
@@ -174,7 +177,7 @@ function MainSplitPanes({
   onSurfaceElement,
   className,
   chatShown = false,
-  cards = false,
+  removesEndedPanes = false,
 }: MainSplitPanesProps) {
   const target = mainSplitTarget(conversationId);
   const savedSplit = usePaneSplit(conversationId);
@@ -182,7 +185,7 @@ function MainSplitPanes({
   const { setTerminalConnectionState, markTerminalActive } = useTerminalStatuses(terminals);
   const panesRef = useRef<HTMLDivElement>(null);
   const keyboardOwner = usePaneKeyboardOwner(panesRef);
-  const observePaneShell = usePaneShellExit(target, cards, keyboardOwner);
+  const observePaneShell = usePaneShellExit(target, removesEndedPanes, keyboardOwner);
   // One recovery per opening: a healthy agent spends it, so a later reap waits for Resume session.
   const agentRecovery = useRef<AgentRecoveryAllowance>({ attempted: false });
   const agentHealthy =
@@ -199,12 +202,6 @@ function MainSplitPanes({
     setSplitBesideChat(conversationId, splitBesideChat);
     return () => setSplitBesideChat(conversationId, false);
   }, [conversationId, splitBesideChat]);
-  // Only a split this view shows takes the session's card; a hidden one keeps its layout.
-  const splitShown = visible && splitBesideChat;
-  useEffect(() => {
-    setSplitOnScreen(conversationId, splitShown);
-    return () => setSplitOnScreen(conversationId, false);
-  }, [conversationId, splitShown]);
   const chatInPane = visible && chatShown && splitBesideChat;
   const split = visible ? savedSplit : undefined;
 
@@ -430,11 +427,9 @@ function MainSplitPanes({
     const focus = () => givePaneKeyboard(paneKey);
     // The agent's pane is the session's chat pane: it reads a step stronger than the panes
     // beside it. It carries the Chat/Terminal switch while a split keeps these panes up in both
-    // views, and, with floating panes, while Terminal shows it alone: the chat card's own row
-    // holds the switch in Chat, so the pane's row takes it, beside the split buttons, in Terminal.
-    // Otherwise the switch stays put in the header as the view changes.
+    // views; otherwise the switch stays put in the header as the view changes.
     if (paneKey === agentKey) {
-      const holdsSwitch = visible && (splitBesideChat || (cards && !chatShown));
+      const holdsSwitch = visible && splitBesideChat;
       return {
         ...sessionPaneStrip(
           chatInPane ? "Chat" : terminalDisplayLabel(terminal),
@@ -443,7 +438,7 @@ function MainSplitPanes({
         ),
         primary: true,
         viewToggleHostRef: holdsSwitch ? setViewToggleHost : undefined,
-        // Showing the chat, the pane's row holds its task preview too, as the lone card's does.
+        // Showing the chat, the pane's row holds its task preview too.
         tasksHostRef: holdsSwitch && chatInPane ? setTasksHost : undefined,
         tasksShown,
       };
@@ -464,24 +459,13 @@ function MainSplitPanes({
   };
 
   const runnerOffline = runnerOnline === false;
-  // A lone pane is the chat card's content; only a split's panes float as cards of their own.
-  const splitCards = cards && splitBesideChat;
   return (
     <div
       ref={setSurfaceElement}
       data-testid="split-panes-main-view"
       data-visible={visible}
       {...{ [TERMINAL_FOCUS_SURFACE_ATTRIBUTE]: terminalFocusSurfaceId(conversationId, "main") }}
-      className={cn(
-        // Floating panes' styling places a lone pane in the chat's card by this class.
-        "split-panes-main-view flex min-h-0 flex-1 flex-col",
-        BELOW_SESSION_HEADER,
-        // A split's cards float on the shell's backdrop, a small margin from the column's edges;
-        // the gaps fall back to the panes' own where the page's styles don't set them.
-        splitCards &&
-          "pr-[calc(var(--pane-gap,5px)-var(--pane-cell-gap,3px))] pb-[calc(var(--pane-gap,5px)-var(--pane-cell-gap,3px))] pl-[var(--pane-gap-start,var(--pane-gap,5px))]",
-        className,
-      )}
+      className={cn("flex min-h-0 flex-1 flex-col", BELOW_SESSION_HEADER, className)}
     >
       <SplitPanesLayout
         conversationId={conversationId}
@@ -497,10 +481,7 @@ function MainSplitPanes({
           )
         }
         panesRef={panesRef}
-        cards={splitCards}
         tabDropTarget
-        // Hidden under a chat shown alone, floating panes leave the preview to that chat.
-        tabDropPreview={visible || !cards}
         zoomedKey={zoomedKey}
         onUnzoom={(key) => {
           unzoomPane(target);
@@ -567,6 +548,7 @@ function MainSplitPanes({
               terminal={terminal}
               readOnly={readOnly}
               active={visible && active && focused && !underChat}
+              shown={visible && active && !underChat}
               focusOnConnect={() =>
                 split !== undefined &&
                 takeConnectFocus(paneKey) &&

@@ -7,6 +7,7 @@ import re
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -23,13 +24,16 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.host_store import (
     HOST_LIVENESS_TTL_S,
     Host,
+    HostNameConflictError,
     HostStore,
     host_is_live,
 )
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scenario", ["ordinary", "subtree", "legacy-store", "cancel-notify"])
+@pytest.mark.parametrize(
+    "scenario", ["ordinary", "subtree", "legacy-store", "cancel-notify", "cancel-delete"]
+)
 async def test_delete_hooks_preserve_ordinary_sessions_and_committed_results(db_uri, scenario):
     # Real deletion pins SQL parity and cancellation after commits across database dialects.
     from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
@@ -66,6 +70,36 @@ async def test_delete_hooks_preserve_ordinary_sessions_and_committed_results(db_
             resume.set()
             await asyncio.gather(task, return_exceptions=True)
         return
+    if scenario == "cancel-delete":
+        # Cancelled while the worker is still deleting: the delete completes and
+        # its hooks run, and the caller gets the delete's result.
+        started, resume = threading.Event(), threading.Event()
+        notified = []
+        store.on_delete(notified.extend)
+        root = store.create_conversation(labels={PROJECT_IDENTITY_LABEL_KEY: "a" * 32})
+        delete_journals = store._delete_session_journals
+
+        def blocked_journal_delete(conversation_ids):
+            started.set()
+            assert resume.wait(15)
+            delete_journals(conversation_ids)
+
+        store._delete_session_journals = blocked_journal_delete
+        task = asyncio.create_task(store.delete_conversation(root.id))
+        try:
+            assert await asyncio.to_thread(started.wait, 15)
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+            assert notified == []
+            resume.set()
+            assert await task is True
+            assert store.get_conversation(root.id) is None
+            assert [item.id for item in notified] == [root.id]
+        finally:
+            resume.set()
+            await asyncio.gather(task, return_exceptions=True)
+        return
     statements = []
     notified = []
     for hooked in (False, True):
@@ -73,12 +107,9 @@ async def test_delete_hooks_preserve_ordinary_sessions_and_committed_results(db_
         if scenario == "subtree":
             store.create_conversation(parent_conversation_id=root.id)
         unregister = store.on_delete(notified.extend) if hooked else lambda: None
-        scheduled = []
-        asyncio.get_running_loop().call_soon(scheduled.append, "rescheduled")
         try:
             with recorded_statements(engines=[store._engine, store._conv_engine]) as sql:
                 assert await store.delete_conversation(root.id)
-            assert scheduled == [], "ordinary deletion added an awaited thread hop"
         finally:
             unregister()
         statements.append(sql)
@@ -512,6 +543,50 @@ def test_upsert_updates_existing_host_on_reconnect(
     assert updated.status == "online"
 
 
+def test_known_host_rename_rejects_live_name_and_keeps_existing_row(host_store: HostStore) -> None:
+    first_id, second_id = uuid.uuid4().hex, uuid.uuid4().hex
+    host_store.upsert_on_connect(first_id, "desk", "alice@example.test")
+    original = host_store.upsert_on_connect(second_id, "laptop", "alice@example.test")
+
+    with pytest.raises(HostNameConflictError, match="already used by another host"):
+        host_store.upsert_on_connect(second_id, "desk", "alice@example.test")
+
+    assert host_store.get_host(second_id) == original
+    assert host_store.get_host(first_id).name == "desk"
+    renamed = host_store.upsert_on_connect(second_id, "tablet", "alice@example.test")
+    assert renamed.name == "tablet"
+    assert host_store.get_host(second_id).name == "tablet"
+
+
+def test_known_host_reown_rejects_name_held_by_new_owner(host_store: HostStore) -> None:
+    first_id, second_id = uuid.uuid4().hex, uuid.uuid4().hex
+    host_store.upsert_on_connect(first_id, "desk", "alice@example.test")
+    original = host_store.upsert_on_connect(second_id, "tablet", "bob@example.test")
+
+    with pytest.raises(HostNameConflictError, match="already used by another host"):
+        host_store.upsert_on_connect(
+            second_id, "desk", "alice@example.test", allow_host_id_reown=True
+        )
+
+    assert host_store.get_host(second_id) == original
+
+
+def test_new_host_rejects_name_held_by_tombstone(host_store: HostStore, db_uri: str) -> None:
+    old_id, new_id = uuid.uuid4().hex, uuid.uuid4().hex
+    host_store.upsert_on_connect(old_id, "retired", "alice@example.test")
+    with Session(get_or_create_engine(db_uri)) as session:
+        session.execute(
+            update(SqlHost).where(SqlHost.host_id == old_id).values(deleted_at=now_epoch())
+        )
+        session.commit()
+
+    with pytest.raises(HostNameConflictError, match="host being deleted"):
+        host_store.upsert_on_connect(new_id, "retired", "alice@example.test")
+
+    assert host_store.get_host(new_id) is None
+    assert host_store.get_host(old_id, include_deleted=True).deleted_at is not None
+
+
 def test_upsert_persists_configured_harnesses(host_store: HostStore) -> None:
     """
     Verify configured_harnesses is written on insert and read back
@@ -796,23 +871,35 @@ def test_reown_disabled_rejects_foreign_owner_claiming_host_id(
     assert host_store.list_hosts(user_id="bob@example.com") == []
 
 
-def test_set_offline(host_store: HostStore) -> None:
-    """
-    Verify that set_offline transitions a host from online to offline.
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_set_offline(
+    host_store: HostStore, monkeypatch: pytest.MonkeyPatch, cancelled: bool
+) -> None:
+    """An abandoned disconnect must leave liveness and unrelated host fields unchanged."""
+    from tests._helpers.statements import recorded_statements
 
-    If status is still "online" after set_offline, the UPDATE
-    statement is not executing or not committing.
-    """
-    host_store.upsert_on_connect(
+    host = host_store.upsert_on_connect(
         host_id="7b463227e479b3a677307588a5d9e44f",
         name="laptop",
         user_id="carol@example.com",
+        configured_harnesses={"example": True},
     )
-    host_store.set_offline("7b463227e479b3a677307588a5d9e44f")
+    monkeypatch.setattr("omnigent.stores.host_store.now_epoch", lambda: host.updated_at + 5)
+    with recorded_statements(engines=[host_store._engine]) as statements:
+        host_store.set_offline(host.host_id, cancelled=lambda: cancelled)
 
-    fetched = host_store.get_host("7b463227e479b3a677307588a5d9e44f")
-    assert fetched is not None
-    assert fetched.status == "offline"
+    fetched = host_store.get_host(host.host_id)
+    assert fetched == (
+        host if cancelled else replace(host, status="offline", updated_at=host.updated_at + 5)
+    )
+    reads = [sql for sql in statements if sql.startswith("SELECT")]
+    assert len(reads) == 1
+    assert set(re.findall(r"hosts\.([a-z_]+)", reads[0].split("FROM")[0])) == {
+        "workspace_id",
+        "host_id",
+        "status",
+        "updated_at",
+    }
 
 
 def test_set_offline_noop_for_unknown_host(
@@ -995,6 +1082,13 @@ def test_managed_heartbeat_renews_connected_host_token(
         assert [operation for operation in operations if operation not in {"PRAGMA", "BEGIN"}] == (
             [] if write_state == "cancelled-before" else ["UPDATE"]
         )
+    host_reads = [sql for sql in statements if sql.startswith("SELECT") and "\nFROM hosts " in sql]
+    assert len(host_reads) == int(token_ttl_s is not None and write_state != "cancelled-before")
+    for sql in host_reads:
+        assert set(re.findall(r"hosts\.([a-z_]+)", sql.split("FROM")[0])) == {
+            "user_id",
+            "account_generation",
+        }
 
     expected_expiry = started_at + expires_in
     if token_ttl_s is not None and not cancelled.is_set():
@@ -1103,6 +1197,31 @@ def test_managed_heartbeat_rejects_invalid_renewal(
         host_store.heartbeat(
             uuid.uuid4().hex, managed_token=managed_token, token_ttl_s=token_ttl_s
         )
+
+
+@pytest.mark.parametrize(
+    "count,deleted_online,expected",
+    [(20, False, False), (21, False, True), (20, True, False), (21, True, True)],
+)
+def test_owner_host_probe_counts_deleted_rows_in_its_bounded_window(
+    host_store: HostStore, db_uri: str, count: int, deleted_online: bool, expected: bool
+) -> None:
+    """Pending deletion must neither extend the indexed scan nor count as a live host."""
+    host_ids = [uuid.uuid4().hex for _ in range(count)]
+    for index, host_id in enumerate(host_ids):
+        host_store.upsert_on_connect(host_id, f"host-{index:02}", "alice@example.com")
+        if index != 0 or not deleted_online:
+            host_store.set_offline(host_id)
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            update(SqlHost)
+            .where(
+                SqlHost.workspace_id == current_workspace_id(),
+                SqlHost.host_id.in_(host_ids[:2]),
+            )
+            .values(deleted_at=now_epoch())
+        )
+    assert host_store.owner_may_have_online_host("alice@example.com") is expected
 
 
 def test_is_online_true_for_fresh_online_host(host_store: HostStore) -> None:

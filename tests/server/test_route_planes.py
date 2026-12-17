@@ -146,6 +146,9 @@ def test_project_routes_across_optional_routers(
             for entry in recorded
         )
         assert {entry.path for entry in recorded if entry.target == "project"} >= PROJECT_PATHS
+        factory_mcp = next(entry for entry in recorded if entry.path == "/v1/factory/mcp")
+        assert factory_mcp.target == "project"
+        assert route_identity(factory_mcp.route) not in PROJECT_SERVED_NOW
         assert {entry.path for entry in recorded if entry.target == "session"} >= SESSION_PATHS
         assert {
             route_identity(entry.route) for entry in recorded if entry.target == "project"

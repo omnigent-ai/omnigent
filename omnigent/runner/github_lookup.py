@@ -29,7 +29,6 @@ _CI_ROLLUPS = {
     "EXPECTED": "pending",
 }
 _NOT_A_PULL_REQUEST = "Expected a GitHub pull request URL"
-_UNKNOWN_HOST = "Sign in to this GitHub host with gh before reading its pull requests"
 _UNREADABLE = "GitHub couldn't read these pull requests. Try again."
 _NOT_FOUND = "GitHub has no such pull request, or this account can't see it."
 
@@ -43,7 +42,7 @@ def _reference(pr_url: str) -> PullRequestRef:
     if reference.provider != "github":
         raise InvalidPullRequestInput(_NOT_A_PULL_REQUEST)
     if not github._known_github_host(reference.host):
-        raise PullRequestError(_UNKNOWN_HOST)
+        raise PullRequestError(github.unknown_github_host_message(reference.host))
     return reference
 
 

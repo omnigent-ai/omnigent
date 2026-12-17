@@ -1,10 +1,15 @@
 // Typed client for Factory board routes. Callers must pass the server feature and project gates.
 
-import { authenticatedFetch } from "./identity";
+import { type AuthenticatedRequestInit, authenticatedFetch } from "./identity";
+import { managerSetupFetch } from "./managerRouting";
+import { getApiBasePath } from "./basePath";
+import { getOmnigentServerIdentity } from "./host";
 import { formatSessionCostUsd } from "./formatCost";
 import { LEVEL_EDIT, LEVEL_MANAGE } from "./permissionsApi";
 import { ApiError, apiErrorFromResponse } from "./sessionsApi";
 import type { Comment } from "@/hooks/useComments";
+import { observeFactoryRoleResource } from "./factoryRoleAccess";
+import { partitionProposals } from "./mandateProposals";
 
 /**
  * Whether the caller's `permission_level` may file, edit, comment on and move tickets:
@@ -35,8 +40,27 @@ export interface StageEdit {
   moves: Record<string, string>;
 }
 
+/** Stored profiles describe configuration, not the resolved sign-off policy for a ticket. */
+export interface FactoryWorkRules {
+  format: number;
+  kinds: {
+    id: string;
+    name: string;
+    file_by?: string;
+    start?: { instructions?: string };
+    land?: { owner?: FactoryLandingProfile | null; non_owner?: FactoryLandingProfile | null };
+  }[];
+}
+
+export interface FactoryLandingProfile {
+  allowed: boolean;
+  requires: string[];
+}
+
 /** `GET /v1/projects/{id}/factory`: the settings, as the caller's level sees them. */
 export interface FactorySettings {
+  /** Completion identity from the same normalized stage settings as the final-result read. */
+  stage_settings_fingerprint?: string;
   enabled: boolean;
   /** Older servers omit this: beta views must wait for explicit availability. */
   beta_available?: boolean;
@@ -47,19 +71,133 @@ export interface FactorySettings {
   /** The stage whose tickets go to the project's Reviewer, the owner's choice or a default. */
   review_stage?: string | null;
   permission_level: number;
-  /** Whether this server filters tickets by owner; older servers omit it. */
+  work_rules?: FactoryWorkRules | null;
+  /** Invalid stored configuration; omitted by older servers and when rules are valid. */
+  work_rules_error?: string;
+  /** Returned only to the project owner; absence does not mean no readers. */
+  board_readers?: string[];
+  /** Returned only to the project owner; null or omitted when no Home space is linked. */
+  home_space_id?: string | null;
+  /** Whether this server offers indexed ticket filters; older servers omit it. */
   ticket_filters?: boolean;
+  ticket_action_filters?: { needs: string[]; unknown_counts: boolean };
   /**
-   * The groups this server's database compares exactly: Owner only once owner ids do.
+   * The indexed groups the server can safely page and compare exactly.
    * Older servers omit it.
    */
   ticket_filter_groups?: string[];
+  /**
+   * Most helper sessions a role is asked to run at once, from 1 to 20; 10 until set.
+   * Returned only for a project with Factory on, and omitted by older servers.
+   */
+  max_concurrent_helpers?: number;
 }
 
 /** What the board can split its stage columns into lanes by. */
-export type TicketGroup = "owner";
+export type TicketGroup = "owner" | "kind";
 
-const TICKET_GROUPS: readonly TicketGroup[] = ["owner"];
+export interface FactorySessionDefaults {
+  host_type: string | null;
+  host_id: string | null;
+  host_name: string | null;
+  workspace: string | null;
+  use_worktree: boolean | null;
+  base_branch: string | null;
+  agent_id: string | null;
+  agent_name: string | null;
+  /** The agent's harness, so its model and effort choices show without listing it. */
+  harness?: string | null;
+  model: string | null;
+  effort: string | null;
+  can_edit: ("model" | "effort")[];
+  unavailable: Record<string, string>;
+}
+
+export function getFactorySessionDefaults(projectId: string): Promise<FactorySessionDefaults> {
+  return request(projectPath(projectId, "/factory/session-defaults"));
+}
+
+export type IdentityPlacementChoice =
+  { from: "project" } | { from: "identity"; identity_id: string };
+
+export type IdentityAgentChoice = IdentityPlacementChoice | { from: "server"; agent_id: string };
+
+export interface IdentityPlacementValues {
+  host_id: string | null;
+  workspace: string | null;
+  use_worktree: boolean | null;
+  base_branch: string | null;
+  agent_id: string | null;
+}
+
+export interface IdentityPlacementView {
+  host_name: string | null;
+  host_id: string | null;
+  workspace: string | null;
+  use_worktree: boolean | null;
+  base_branch: string | null;
+  agent_name: string | null;
+  agent_next_after: string | null;
+  identity_next_after: string | null;
+  expected: IdentityPlacementValues;
+  unavailable: Record<string, string>;
+  can_edit: ("placement" | "agent")[];
+  choices: {
+    placement: {
+      choice: IdentityPlacementChoice;
+      label: string;
+      host_name: string | null;
+      workspace: string | null;
+      online: boolean | null;
+      unavailable?: string;
+    }[];
+    agent: { choice: IdentityAgentChoice; label: string }[];
+  };
+}
+
+export function getIdentityPlacement(
+  projectId: string,
+  identityId: string,
+  agentAfter?: string,
+  identityAfter?: string,
+): Promise<IdentityPlacementView> {
+  const search = new URLSearchParams();
+  if (agentAfter) search.set("agent_after", agentAfter);
+  if (identityAfter) search.set("identity_after", identityAfter);
+  return request(
+    projectPath(projectId, `/factory/identities/${encodeURIComponent(identityId)}/placement`) +
+      (search.size ? `?${search}` : ""),
+  );
+}
+
+export function updateIdentityPlacement(
+  projectId: string,
+  identityId: string,
+  body: {
+    placement?: IdentityPlacementChoice;
+    agent?: IdentityAgentChoice;
+    expected: IdentityPlacementValues;
+  },
+): Promise<IdentityPlacementValues> {
+  return send(
+    projectPath(projectId, `/factory/identities/${encodeURIComponent(identityId)}/placement`),
+    "PUT",
+    body,
+  );
+}
+
+export function updateFactorySessionDefaults(
+  projectId: string,
+  body: {
+    model?: string | null;
+    effort?: string | null;
+    expected: { model: string | null; effort: string | null };
+  },
+): Promise<{ model: string | null; effort: string | null }> {
+  return send(projectPath(projectId, "/factory/session-defaults"), "PATCH", body);
+}
+
+const TICKET_GROUPS: readonly TicketGroup[] = ["owner", "kind"];
 
 /**
  * The groupings the board may offer: only those the server lists as compared exactly, since
@@ -147,6 +285,8 @@ export interface FactoryKpiValues {
   partial: boolean;
   skipped: number;
   skipped_by_source: Record<string, number>;
+  /** On a role's read, how its values are attributed; null or absent for the project's. */
+  role_scope?: string | null;
 }
 
 export interface FactoryMergedPr {
@@ -247,6 +387,38 @@ export interface TicketAsk {
   raised_by_session_id?: string | null;
 }
 
+/** Viewer-specific, recorded facts returned with a Factory ticket list row. */
+export interface TicketCardStatus {
+  observed_at: number;
+  /** Client receipt time in milliseconds, renewed only by a successful list read. */
+  receivedAt?: number;
+  wait: {
+    kind: "person" | "sign_off" | "until" | "unknown";
+    reason: string | null;
+    responders: string[];
+    raised_at: number | null;
+    until: number | null;
+  } | null;
+  agents:
+    | {
+        session_id: string;
+        name: string | null;
+        /** The role the session is the current session of; older servers leave it out. */
+        identity_id?: string | null;
+        /** Hidden from the viewer, unlike a session with no name; older servers leave it out. */
+        redacted?: boolean;
+        state: string;
+        last_update: number | null;
+        raised_ask: boolean;
+        /** Session state, not permission to submit an answer. */ can_respond: boolean;
+      }[]
+    | null;
+  agents_total: number | null;
+  agents_total_capped: boolean | null;
+  /** The stall clock the board scanner reads, or null when the card can't stall; older servers omit it. */
+  stall?: { idle_since: number; after_s: number } | null;
+}
+
 export interface Ticket {
   id: string;
   /** Optional display number; older servers omit it. */
@@ -264,15 +436,17 @@ export interface Ticket {
   updated_at: number;
   /** The tickets this one lists as related, by id. */
   related_ids?: string[];
-  /** Present on single-ticket reads and writes. */
+  /** Present on current list responses and single-ticket reads and writes. */
   ask?: TicketAsk | null;
+  /** Omitted by older servers. */
+  card_status?: TicketCardStatus | null;
   /** Single-ticket reads and writes: when it entered its end stages, or null if unrecorded. */
   completed_at?: number | null;
 }
 
 /** Where the search matched, with server-truncated context for description hits. */
 export interface TicketSearchMatch {
-  field: "title" | "description";
+  field: "title" | "description" | "number";
   snippet: string;
 }
 
@@ -286,6 +460,8 @@ export interface TicketEvent {
   kind: string;
   user_id: string | null;
   session_id: string | null;
+  /** Set only for automatic entries the board writes; their user id is the owner's. */
+  system?: boolean;
   payload: Record<string, unknown>;
   created_at: number;
 }
@@ -293,6 +469,14 @@ export interface TicketEvent {
 export interface TicketSession {
   session_id: string;
   involvement: string | null;
+}
+
+/** A linked session with its card name and role id, both null when the viewer can't read it. */
+export interface NamedTicketSession extends TicketSession {
+  name: string | null;
+  identity_id: string | null;
+  /** Hidden from the viewer, unlike a session with no name; older servers leave it out. */
+  redacted?: boolean;
 }
 
 /**
@@ -321,6 +505,9 @@ export type TicketPullRequestRead =
       reason: "unsupported_host" | "inaccessible" | "rate_limited" | "timeout" | "provider_error";
     };
 
+/** Read markers retained independently of disposable ticket pages, indexed by source cursor. */
+export type TicketReadPages = Record<string, TicketReadState[]>;
+
 export interface TicketReadState {
   ticket_id: string;
   last_position: number;
@@ -328,10 +515,49 @@ export interface TicketReadState {
   unread: boolean;
 }
 
-export interface StageCount {
-  id: string;
-  count: number;
+export interface TicketCount {
+  count: number | null;
   more: boolean;
+  complete?: boolean;
+}
+
+export interface StageCount extends TicketCount {
+  id: string;
+}
+
+export interface TicketActions {
+  needs?: "you" | "input";
+  owner?: string | readonly string[];
+  onUnsupportedOwnerFilter?: () => void;
+}
+
+function ownerFiltered<T>(value: T, actions: TicketActions): T {
+  const owners = [...new Set(Array.isArray(actions.owner) ? actions.owner : [])];
+  const applied = (value as { applied_owners?: unknown }).applied_owners;
+  if (
+    owners.length > 1 &&
+    (!Array.isArray(applied) ||
+      applied.length !== owners.length ||
+      owners.some((owner) => !applied.includes(owner)))
+  ) {
+    actions.onUnsupportedOwnerFilter?.();
+    throw new ApiError("This server can filter by one owner at a time.", 409, null);
+  }
+  return value;
+}
+
+function actionParams(actions: TicketActions) {
+  return { needs: actions.needs, ...(actions.owner !== undefined ? { owner: actions.owner } : {}) };
+}
+
+/** Unknown cells make an aggregate unknown; capped cells keep their continuation mark. */
+export function sumTicketCounts(counts: readonly TicketCount[]): TicketCount {
+  return {
+    count: counts.some((cell) => cell.count === null)
+      ? null
+      : counts.reduce((sum, cell) => sum + (cell.count ?? 0), 0),
+    more: counts.some((cell) => cell.more),
+  };
 }
 
 /** One lane of a grouping: the tickets holding `value` exactly, or, if `no_value`, none. */
@@ -339,6 +565,8 @@ export interface TicketGroupLane {
   /** Empty only for the `no_value` lane. */
   value: string;
   no_value?: boolean;
+  /** Display text only; lane identity and requests always use value. */
+  label?: string;
 }
 
 /** `GET …/tickets/lanes`: one page of a grouping's lanes; the `no_value` lane ends the last. */
@@ -383,26 +611,65 @@ export interface TicketEdit {
 
 /** Query keys: a project's board, and each ticket with its activity, refresh as a whole. */
 export const factoryKeys = {
+  memoryEntries: (projectId: string) => ["factory", projectId, "memory-entries"] as const,
+  memoryEntry: (projectId: string, path: string | null) =>
+    ["factory", projectId, "memory-entry", path] as const,
   identities: (projectId: string) => ["factory", projectId, "identities"] as const,
   optIn: (projectId: string) => ["factory", projectId, "opt-in"] as const,
   settings: (projectId: string) => ["factory", projectId, "settings"] as const,
   highlightsRefusal: (projectId: string) => ["factory", projectId, "highlights-refused"] as const,
   spend: (projectId: string, days: number) => ["factory", projectId, "spend", days] as const,
-  ticketSpend: (projectId: string, ticketId: string, days: number) =>
-    ["factory", projectId, "ticket-spend", ticketId, days] as const,
   telemetry: (projectId: string, days: number) =>
     ["factory", projectId, "telemetry", days] as const,
-  kpiValues: (projectId: string, days: number) =>
-    ["factory", projectId, "kpi-values", days] as const,
+  /** A project's values, or one role's when *identityId* names it. */
+  kpiValues: (projectId: string, days: number, identityId?: string) =>
+    identityId === undefined
+      ? (["factory", projectId, "kpi-values", days] as const)
+      : (["factory", projectId, "kpi-values", days, identityId] as const),
   kpiValuesAll: (projectId: string) => ["factory", projectId, "kpi-values"] as const,
   kpiValuesRefusal: (projectId: string) => ["factory", projectId, "kpi-values-refusal"] as const,
   mergedPrs: (projectId: string) => ["factory", projectId, "merged-prs"] as const,
   prMetricsRefusal: (projectId: string) => ["factory", projectId, "pr-metrics-refusal"] as const,
   lineStats: (projectId: string) => ["factory", projectId, "line-stats"] as const,
   kpis: (projectId: string) => ["factory", projectId, "kpis"] as const,
+  mandateProposals: (projectId: string) => ["factory", projectId, "mandate-proposals"] as const,
+  mandateProposalState: (projectId: string, proposalId: string) =>
+    ["factory", projectId, "mandate-proposal-state", proposalId] as const,
   kpisRefusal: (projectId: string) => ["factory", projectId, "kpis-refusal"] as const,
   board: (projectId: string) => ["factory", projectId, "board"] as const,
+  ownerFilterCandidates: (projectId: string, viewer: string) =>
+    [
+      "factory",
+      projectId,
+      "owner-filter-candidates",
+      getOmnigentServerIdentity(),
+      getApiBasePath(),
+      viewer,
+    ] as const,
+  boardView: (projectId: string, viewer: string | null, actions: TicketActions) =>
+    [
+      "factory",
+      projectId,
+      "board",
+      "view",
+      getOmnigentServerIdentity(),
+      getApiBasePath(),
+      viewer,
+      actions.needs ?? null,
+      actions.owner ?? null,
+    ] as const,
+  boardReadState: (projectId: string, viewer: string | null) =>
+    [
+      "factory",
+      projectId,
+      "board",
+      "read-state",
+      getOmnigentServerIdentity(),
+      getApiBasePath(),
+      viewer,
+    ] as const,
   slackLinks: (projectId: string) => ["factory", projectId, "slack-links"] as const,
+  connections: (projectId: string) => ["factory", projectId, "connections"] as const,
   ticket: (projectId: string, ticketId: string) =>
     ["factory", projectId, "ticket", ticketId] as const,
   ticketOwnerReload: (projectId: string, ticketId: string) =>
@@ -426,13 +693,30 @@ export const factoryKeys = {
     ["factory", projectId, "ticket", ticketId, "attachments"] as const,
 };
 
-/** One owner-managed Slack channel link for a Factory project. */
+/** What a sandbox Slack manager's last Repair couldn't carry to its replacement. */
+export interface SlackManagerRecovery {
+  complete: boolean;
+  since: string | null;
+  older: boolean;
+  unknown: string[];
+  failed: string[];
+}
+
+/** One Slack channel link; private watcher fields are present only for the project owner. */
 export interface SlackLink {
+  manager_task_id?: string;
+  retiring_manager_task_id?: string;
+  created_manager_task_id?: string | null;
+  desired_state?: "active" | "paused";
+  manager_operation_pending?: boolean;
+  manager_state?: "active" | "paused" | "starting" | "needs_repair" | "lead_not_started";
+  manager_reason?: string;
+  manager_recovery?: SlackManagerRecovery;
   id: string;
   channel_id: string;
   team_id: string | null;
   channel_name: string | null;
-  linked_by: string | null;
+  linked_by?: string | null;
   linked_at: number;
 }
 
@@ -440,6 +724,20 @@ export interface SlackLinkInput {
   channel_id: string;
   team_id?: string;
   channel_name?: string;
+}
+
+export interface ProjectConnections {
+  object: "project.connections";
+  configured_count: number;
+  configured_count_more: boolean;
+  source_scan_complete: boolean;
+  sources: {
+    provider: "jira" | "linear" | "github" | "pagerduty";
+    automation_count: number;
+    states: string[];
+  }[];
+  slack_count: number;
+  slack_count_more: boolean;
 }
 
 /** A refused write, said plainly: the server stays the judge of who may do what. */
@@ -461,6 +759,8 @@ export function factoryFilesUnsupported(error: unknown): boolean {
 }
 
 const PAGE = 50;
+/** Linked sessions an agent tooltip names; the server's largest ticket page. */
+const TICKET_SESSION_NAMES = 100;
 
 function projectPath(projectId: string, rest = ""): string {
   return `/v1/projects/${encodeURIComponent(projectId)}${rest}`;
@@ -485,18 +785,44 @@ function query(
 
 export { request as factoryRequest };
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await authenticatedFetch(path, init);
-  if (!res.ok) throw await apiErrorFromResponse(res);
-  return (await res.json()) as T;
+async function request<T>(
+  path: string,
+  init?: AuthenticatedRequestInit,
+  managerSetup = false,
+  observer?: ReturnType<typeof observeFactoryRoleResource>,
+): Promise<T> {
+  try {
+    const res =
+      managerSetup && init
+        ? await managerSetupFetch(path, init)
+        : await authenticatedFetch(path, init);
+    if (!res.ok) throw await apiErrorFromResponse(res);
+    const value = (await res.json()) as T;
+    observer?.succeeded();
+    return value;
+  } catch (error) {
+    observer?.failed(error);
+    throw error;
+  }
 }
 
-function send<T>(path: string, method: string, body: unknown): Promise<T> {
-  return request<T>(path, {
-    method,
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
+function send<T>(
+  path: string,
+  method: string,
+  body: unknown,
+  managerSetup = false,
+  retry: Pick<AuthenticatedRequestInit, "retryRateLimited" | "replaces"> = {},
+): Promise<T> {
+  return request<T>(
+    path,
+    {
+      method,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      ...retry,
+    },
+    managerSetup,
+  );
 }
 
 export interface TicketOwnerChange {
@@ -524,52 +850,65 @@ export function listTicketOwnerCandidates(
 }
 
 export function getFactorySettings(projectId: string): Promise<FactorySettings> {
-  return request(projectPath(projectId, "/factory"));
+  return request(
+    projectPath(projectId, "/factory"),
+    undefined,
+    false,
+    observeFactoryRoleResource(projectId, "settings"),
+  );
 }
 
 export function getFactorySpend(projectId: string, days: number): Promise<FactorySpend> {
   return request(projectPath(projectId, `/factory/beta/spend${query({ days })}`));
 }
 
-/** One ticket's allocated share of a completed snapshot, never linked-session lifetime spend. */
-export interface FactoryTicketSpendSnapshot {
-  generation: string;
-  ticket_id: string;
-  micros: number | null;
-  first_day: number;
-  last_day: number;
-  as_of: number;
-  partial: boolean;
-  skipped: number;
-  page_skipped: number;
-  approximate: true;
-  approximation_reasons: string[];
-  limitations: string;
+export interface FactoryMemoryPage {
+  entries: { path: string; snippet: string }[];
+  next_page_token: string | null;
 }
 
-export function getFactoryTicketSpend(
+export interface FactoryMemoryEntry {
+  path: string;
+  text: string;
+}
+
+export function listFactoryMemoryEntries(
   projectId: string,
-  ticketId: string,
-  days: number,
-): Promise<FactoryTicketSpendSnapshot> {
+  pageToken: string | null,
+  signal?: AbortSignal,
+): Promise<FactoryMemoryPage> {
   return request(
     projectPath(
       projectId,
-      `/factory/beta/spend/attribution/tickets/${encodeURIComponent(ticketId)}${query({ days })}`,
+      `/memory/entries${query({ path_prefix: "/", page_size: 50, page_token: pageToken })}`,
     ),
+    { signal },
   );
+}
+
+export function getFactoryMemoryEntry(
+  projectId: string,
+  path: string,
+  signal?: AbortSignal,
+): Promise<FactoryMemoryEntry> {
+  return request(projectPath(projectId, `/memory/entry${query({ path })}`), { signal });
 }
 
 export function getFactoryTelemetry(projectId: string, days: number): Promise<FactoryTelemetry> {
   return request(projectPath(projectId, `/telemetry${query({ days })}`));
 }
 
+/** A project's KPI values, or one role's own when *identityId* names it. */
 export function getFactoryKpiValues(
   projectId: string,
   days: number,
   signal?: AbortSignal,
+  identityId?: string,
 ): Promise<FactoryKpiValues> {
-  return request(projectPath(projectId, `/kpis/values${query({ days })}`), { signal });
+  return request(
+    projectPath(projectId, `/kpis/values${query({ days, identity_id: identityId })}`),
+    { signal },
+  );
 }
 
 export function listFactoryMergedPrs(
@@ -585,8 +924,14 @@ export function listFactoryMergedPrs(
   );
 }
 
-export function rebuildFactoryMergedPrs(projectId: string): Promise<FactoryPrBuild> {
-  return request(projectPath(projectId, "/factory/beta/merged-prs/refresh"), { method: "POST" });
+export function rebuildFactoryMergedPrs(
+  projectId: string,
+  signal?: AbortSignal,
+): Promise<FactoryPrBuild> {
+  return request(projectPath(projectId, "/factory/beta/merged-prs/refresh"), {
+    method: "POST",
+    signal,
+  });
 }
 
 export function listFactoryLineStats(
@@ -649,7 +994,17 @@ export async function getFactoryOptInSettings(projectId: string): Promise<Factor
   }
 }
 
-/** One page of Slack channels linked to a Factory project (owner only). */
+/** Sanitized provider and Slack counts for any project reader. */
+export async function getProjectConnections(projectId: string): Promise<ProjectConnections | null> {
+  try {
+    return await request(projectPath(projectId, "/factory/connections"));
+  } catch (error) {
+    if (factoryFilesUnsupported(error)) return null;
+    throw error;
+  }
+}
+
+/** One page of Slack channels; watcher internals are returned only to the project owner. */
 export function listSlackLinks(
   projectId: string,
   after: string | null = null,
@@ -659,7 +1014,33 @@ export function listSlackLinks(
 
 /** Link a Slack channel to a Factory project (owner only). */
 export function linkSlackChannel(projectId: string, link: SlackLinkInput): Promise<SlackLink> {
-  return send(projectPath(projectId, "/slack/links"), "POST", link);
+  return send(projectPath(projectId, "/slack/links"), "POST", link, true);
+}
+
+/** Repair the owner's automation for a linked Slack channel. */
+export function repairSlackManager(projectId: string, linkId: string): Promise<SlackLink> {
+  return send(
+    projectPath(projectId, `/slack/links/${encodeURIComponent(linkId)}/repair`),
+    "POST",
+    {},
+    true,
+  );
+}
+
+/** Change the desired watcher state through its owning channel link. */
+export function setSlackWatcherPaused(
+  projectId: string,
+  linkId: string,
+  paused: boolean,
+): Promise<SlackLink> {
+  return send(
+    projectPath(
+      projectId,
+      `/slack/links/${encodeURIComponent(linkId)}/${paused ? "pause" : "resume"}`,
+    ),
+    "POST",
+    {},
+  );
 }
 
 /** Unlink a Slack channel from a Factory project (owner only). */
@@ -672,8 +1053,25 @@ export function unlinkSlackChannel(
   });
 }
 
-export function getTicketSummary(projectId: string): Promise<{ stages: StageCount[] }> {
-  return request(projectPath(projectId, "/tickets/summary"));
+export function getTicketSummary(
+  projectId: string,
+): Promise<{ stages: (StageCount & { count: number })[] }>;
+export function getTicketSummary(
+  projectId: string,
+  actions: TicketActions,
+  q?: string,
+  signal?: AbortSignal,
+): Promise<{ stages: StageCount[] }>;
+export function getTicketSummary(
+  projectId: string,
+  actions: TicketActions = {},
+  q?: string,
+  signal?: AbortSignal,
+): Promise<{ stages: StageCount[] }> {
+  return request<{ stages: StageCount[] }>(
+    projectPath(projectId, `/tickets/summary${query({ ...actionParams(actions), q })}`),
+    { signal },
+  ).then((page) => ownerFiltered(page, actions));
 }
 
 /** Replace the project's stages, moving removed stages' tickets (Editor). */
@@ -681,33 +1079,93 @@ export function editStages(projectId: string, edit: StageEdit): Promise<FactoryS
   return send(projectPath(projectId, "/factory/stages"), "PUT", edit);
 }
 
+/** Renew live-state freshness only after a successful page read. */
+async function ticketPage(
+  path: string,
+  signal?: AbortSignal,
+  actions: TicketActions = {},
+): Promise<Page<Ticket>> {
+  const page = ownerFiltered(await request<Page<Ticket>>(path, { signal }), actions);
+  const receivedAt = Date.now();
+  return {
+    ...page,
+    data: page.data.map((ticket) =>
+      ticket.card_status
+        ? { ...ticket, card_status: { ...ticket.card_status, receivedAt } }
+        : ticket,
+    ),
+  };
+}
+
 /** One page of a stage's tickets, newest first. */
 export function listTickets(
   projectId: string,
   stageId: string,
   after: string | null,
+  actions: TicketActions = {},
+  signal?: AbortSignal,
 ): Promise<Page<Ticket>> {
-  return request(
-    projectPath(projectId, `/tickets${query({ stage_id: stageId, after, limit: PAGE })}`),
+  return ticketPage(
+    projectPath(
+      projectId,
+      `/tickets${query({ stage_id: stageId, after, limit: PAGE, ...actionParams(actions) })}`,
+    ),
+    signal,
+    actions,
   );
 }
 
-/** Tickets a page in one cell; a stage's column holds a cell per open lane. */
+/** One page of the project's tickets, newest first, in one stage or, without `stageId`, all of them. */
+export function listProjectTickets(
+  projectId: string,
+  options: { stageId?: string; after?: string | null; limit: number },
+  signal?: AbortSignal,
+): Promise<Page<Ticket>> {
+  return ticketPage(
+    projectPath(
+      projectId,
+      `/tickets${query({ stage_id: options.stageId, after: options.after, limit: options.limit })}`,
+    ),
+    signal,
+  );
+}
+
+/** One page of tickets in a stage's lane. */
 const CELL_PAGE = 10;
 
 /**
  * One page of a board cell, a stage's tickets in one lane, newest first. Its cursor
  * continues only this cell, and a page can be short while more remain.
  */
-export function listCellTickets(
+export async function listCellTickets(
   projectId: string,
   stageId: string,
   filter: TicketFilter,
   after: string | null,
   signal?: AbortSignal,
+  actions: TicketActions = {},
 ): Promise<Page<Ticket>> {
-  const params = { stage_id: stageId, [filter.group]: filter.value, after, limit: CELL_PAGE };
-  return request(projectPath(projectId, `/tickets${query(params)}`), { signal });
+  const owners = typeof actions.owner === "string" ? [actions.owner] : actions.owner;
+  if (filter.group === "owner" && owners?.length && !owners.includes(filter.value)) {
+    return { data: [], next_cursor: null };
+  }
+  const params = {
+    ...actionParams(actions),
+    stage_id: stageId,
+    [filter.group]: filter.value,
+    after,
+    limit: CELL_PAGE,
+  };
+  const page = await ticketPage(projectPath(projectId, `/tickets${query(params)}`), signal, {
+    ...actions,
+    owner: params.owner,
+  });
+  if (filter.group === "kind") {
+    const applied = page as Page<Ticket> & { group?: unknown; value?: unknown };
+    if (applied.group !== "kind" || applied.value !== filter.value)
+      throw new ApiError("This server does not support grouping by Kind.", 409, null);
+  }
+  return page;
 }
 
 /** One page of the lanes the board splits into when grouped by *group*. */
@@ -729,14 +1187,18 @@ export function getTicketCounts(
   group: TicketGroup,
   values: readonly string[],
   signal?: AbortSignal,
+  actions: TicketActions = {},
 ): Promise<TicketGroupCounts> {
-  const path = projectPath(projectId, `/tickets/counts${query({ group, value: values })}`);
-  return request(path, { signal });
+  const path = projectPath(
+    projectId,
+    `/tickets/counts${query({ group, value: values, ...actionParams(actions) })}`,
+  );
+  return request<TicketGroupCounts>(path, { signal }).then((page) => ownerFiltered(page, actions));
 }
 
 /** A capped count as shown: "100+" past the cap. */
-export function formatTicketCount(count: { count: number; more: boolean }): string {
-  return `${count.count}${count.more ? "+" : ""}`;
+export function formatTicketCount(count: TicketCount): string {
+  return count.count === null ? "Count unavailable" : `${count.count}${count.more ? "+" : ""}`;
 }
 
 /** Which of the same page of a stage's tickets have activity the caller hasn't read. */
@@ -756,12 +1218,26 @@ export function searchTickets(
   q: string,
   after: string | null,
   signal?: AbortSignal,
+  actions: TicketActions = {},
 ): Promise<Page<TicketSearchResult>> {
-  return request(projectPath(projectId, `/tickets/search${query({ q, after })}`), { signal });
+  return request<Page<TicketSearchResult>>(
+    projectPath(projectId, `/tickets/search${query({ q, after, ...actionParams(actions) })}`),
+    { signal },
+  ).then((page) => ownerFiltered(page, actions));
 }
 
 export function getTicket(projectId: string, ticketId: string): Promise<Ticket> {
   return request(ticketPath(projectId, ticketId));
+}
+
+export function getTicketByNumber(
+  projectId: string,
+  ticketRef: string,
+  signal?: AbortSignal,
+): Promise<{ id: string; project_id: string; number: number }> {
+  return request(projectPath(projectId, `/tickets/numbers/${encodeURIComponent(ticketRef)}`), {
+    signal,
+  });
 }
 
 /** One page of activity in the requested direction; after continues that direction. */
@@ -789,6 +1265,56 @@ export function listTicketSessions(
   return request(ticketPath(projectId, ticketId, `/sessions${query({ after, limit: PAGE })}`));
 }
 
+/** The first page of the ticket's linked sessions, named as its card names them. */
+export function listTicketSessionNames(
+  projectId: string,
+  ticketId: string,
+): Promise<Page<NamedTicketSession>> {
+  return request(
+    ticketPath(
+      projectId,
+      ticketId,
+      `/sessions${query({ limit: TICKET_SESSION_NAMES, names: "true" })}`,
+    ),
+  );
+}
+
+export interface TicketSignOffs {
+  snapshot: string;
+  last_position: number;
+  pending: {
+    key: string;
+    scope: "ticket" | "commit";
+    eligible: boolean;
+    action: "approve" | null;
+    unavailable_reason: string | null;
+  }[];
+  stored_commits: { key: string; sha: string; freshness: "unverified" }[];
+}
+
+export interface TicketSignOffSubmission {
+  key: "product-ok" | "risk-ok";
+  snapshot: string;
+}
+
+/** Requirements and caller eligibility, independent of whether an ask is open. */
+export function getTicketSignOffs(
+  projectId: string,
+  ticketId: string,
+  signal?: AbortSignal,
+): Promise<TicketSignOffs> {
+  return request(ticketPath(projectId, ticketId, "/sign-offs"), { signal });
+}
+
+/** An explicit human decision against a requirement snapshot; never retried automatically. */
+export function approveTicketSignOff(
+  projectId: string,
+  ticketId: string,
+  submission: TicketSignOffSubmission,
+): Promise<TicketSignOffs> {
+  return send(ticketPath(projectId, ticketId, "/sign-offs"), "POST", submission);
+}
+
 /** One page of the ticket's linked pull requests, newest first; a link can recur later. */
 export function listTicketPullRequests(
   projectId: string,
@@ -812,7 +1338,10 @@ export function createTicket(
   projectId: string,
   ticket: { title: string; description: string },
 ): Promise<Ticket> {
-  return send(projectPath(projectId, "/tickets"), "POST", ticket);
+  // A new ticket only adds, so one the rate limiter refused waits out the limit and is sent again.
+  return send(projectPath(projectId, "/tickets"), "POST", ticket, false, {
+    retryRateLimited: true,
+  });
 }
 
 /** Edit or move a ticket (Editor). */
@@ -821,7 +1350,17 @@ export function updateTicket(
   ticketId: string,
   edit: TicketEdit,
 ): Promise<Ticket> {
-  return send(ticketPath(projectId, ticketId), "PATCH", edit);
+  // A stage move waits out a rate limit and is sent again. A newer move of the ticket,
+  // from the board or the ticket panel, supersedes one still waiting, whose late retry
+  // would move it back. Other edits are sent once.
+  const stageMove = edit.stage_id !== undefined && Object.keys(edit).length === 1;
+  return send(
+    ticketPath(projectId, ticketId),
+    "PATCH",
+    edit,
+    false,
+    stageMove ? { retryRateLimited: true, replaces: `factory-ticket:${ticketId}:stage` } : {},
+  );
 }
 
 export function commentOnTicket(
@@ -829,7 +1368,10 @@ export function commentOnTicket(
   ticketId: string,
   text: string,
 ): Promise<{ ticket: Ticket; comment: TicketEvent }> {
-  return send(ticketPath(projectId, ticketId, "/comments"), "POST", { text });
+  // A comment only adds, so one the rate limiter refused waits out the limit and is sent again.
+  return send(ticketPath(projectId, ticketId, "/comments"), "POST", { text }, false, {
+    retryRateLimited: true,
+  });
 }
 
 /** Record that the caller has read *ticketId* up to *position*. */
@@ -844,7 +1386,7 @@ export function markTicketSeen(
 /** One page of projects shared with the caller while Factory is enabled. */
 export function listSharedFactoryProjects(
   after: string | null,
-): Promise<Page<{ id: string; name: string }>> {
+): Promise<Page<{ id: string; name: string; owner_id?: string | null }>> {
   return request(`/v1/factory/shared-projects${query({ after, limit: 200 })}`);
 }
 
@@ -916,6 +1458,8 @@ export interface ProjectIdentity {
   session_overrides: Record<string, unknown>;
   /** The session bound to the identity; it may have ended since. */
   active_session_id: string | null;
+  session_started_by?: string;
+  session_stopped_by?: string;
   /** Set when an agent created the identity. */
   created_by_session_id: string | null;
   /** Whether it receives the project's routed events. */
@@ -927,11 +1471,15 @@ export interface ProjectIdentity {
    * and the owner's agents see their values; everyone else gets these names only.
    */
   owner_set?: string[];
+  /** The role's own saved permission mode; null when it inherits one. */
+  saved_permission_mode?: string | null;
   retired: { retired_at: number; reason: string } | null;
 }
 
 export interface IdentityPage extends Page<ProjectIdentity> {
   router_identity_id: string | null;
+  /** Manager Lead starts and Lead Stop are available only when explicitly supported. */
+  lead_session_controls?: boolean;
   reviewer_identity_id?: string | null;
   /** Ordered reviewers; older servers expose only `reviewer_identity_id`. */
   reviewer_identity_ids?: string[];
@@ -962,6 +1510,126 @@ export function updateMandate(projectId: string, mandate: string): Promise<Facto
   return send(projectPath(projectId, "/factory/settings"), "PATCH", { mandate });
 }
 
+/** Replace the projects whose Leads may read this board (owner only). */
+export async function setBoardReaders(
+  projectId: string,
+  readers: string[],
+): Promise<FactorySettings | null> {
+  const response = await authenticatedFetch(projectPath(projectId, "/factory/settings"), {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ board_readers: readers }),
+    // Replaying the whole list later could overwrite a newer edit from another device.
+    retryRateLimited: false,
+  });
+  if (!response.ok) throw await apiErrorFromResponse(response);
+  // A successful write without a settings snapshot needs a fresh read.
+  const body = await response.text();
+  const settings = body ? (JSON.parse(body) as FactorySettings | null) : null;
+  return settings?.stages && Array.isArray(settings.board_readers) ? settings : null;
+}
+
+/** Set the helper limit each role is asked to keep to (Manager or owner, in person). */
+export function updateMaxConcurrentHelpers(
+  projectId: string,
+  limit: number,
+): Promise<FactorySettings> {
+  return send(projectPath(projectId, "/factory/settings"), "PATCH", {
+    max_concurrent_helpers: limit,
+  });
+}
+
+/** An agent's suggested replacement for the whole mandate, waiting for a person (beta). */
+export interface MandateProposal {
+  id: string;
+  text: string;
+  source_session_id: string | null;
+  updated_at: number;
+  /** From an older server, which keeps one listed: its session has proposed again since. */
+  replaced?: boolean;
+}
+
+/** A page of a project's waiting mandate proposals. */
+export interface MandateProposalsPage {
+  items: MandateProposal[];
+  next_cursor: string | null;
+  /** Those an older server listed though their session replaced them, left out of `items`. */
+  replaced?: MandateProposal[];
+}
+
+/**
+ * A project's waiting mandate proposals; the server keeps at most 50 per project. The server
+ * resolves one its session replaced, and those an older server still lists are set apart.
+ */
+export async function listMandateProposals(projectId: string): Promise<MandateProposalsPage> {
+  const page = await request<MandateProposalsPage>(
+    projectPath(projectId, "/factory/mandate-proposals"),
+  );
+  const { waiting, replaced } = partitionProposals(page.items);
+  return { items: waiting, next_cursor: page.next_cursor, replaced };
+}
+
+function mandateProposalPath(projectId: string, proposalId: string, action: string): string {
+  return projectPath(
+    projectId,
+    `/factory/mandate-proposals/${encodeURIComponent(proposalId)}/${action}`,
+  );
+}
+
+/** Make a proposal the mandate (Manager or owner, in person). */
+export function acceptMandateProposal(
+  projectId: string,
+  proposalId: string,
+): Promise<{ accepted: boolean }> {
+  return request(mandateProposalPath(projectId, proposalId, "accept"), { method: "POST" });
+}
+
+/**
+ * Save *text*, the person's edit of a proposal, as the mandate in its place (Manager or
+ * owner, in person). A server without edited accepts answers its unmatched route and
+ * changes nothing; `edited` says whether the text differed from the proposal.
+ */
+export function acceptEditedMandateProposal(
+  projectId: string,
+  proposalId: string,
+  text: string,
+): Promise<{ accepted: boolean; edited: boolean }> {
+  return send(mandateProposalPath(projectId, proposalId, "accept-edited"), "POST", { text });
+}
+
+/** Where a proposal stands: waiting, how a person resolved it, or resolved as replaced. */
+export type MandateProposalState = "pending" | "accepted" | "edited" | "dismissed" | "replaced";
+
+/** A proposal's text and state, kept 30 days after it's resolved. */
+export interface MandateProposalStatus {
+  id: string;
+  state: MandateProposalState;
+  text: string;
+  /**
+   * For a pending one still stored: a newer proposal from its session replaced it, so it can't
+   * be accepted. An older server can't say.
+   */
+  replaced?: boolean;
+}
+
+/** One proposal by id, for its card; a 404 once it's unknown here or past those 30 days. */
+export function getMandateProposalState(
+  projectId: string,
+  proposalId: string,
+): Promise<MandateProposalStatus> {
+  return request(
+    projectPath(projectId, `/factory/mandate-proposals/${encodeURIComponent(proposalId)}`),
+  );
+}
+
+/** Drop a proposal, leaving the mandate as it is (Manager or owner, in person). */
+export function dismissMandateProposal(
+  projectId: string,
+  proposalId: string,
+): Promise<{ dismissed: boolean }> {
+  return request(mandateProposalPath(projectId, proposalId, "dismiss"), { method: "POST" });
+}
+
 /** Turn Factory on or off for the project: the owner only, in person. */
 export function setFactoryEnabled(projectId: string, enabled: boolean): Promise<FactorySettings> {
   return send(projectPath(projectId, "/factory"), "PUT", { enabled });
@@ -971,16 +1639,24 @@ function identityPath(projectId: string, identityId: string, rest = ""): string 
   return projectPath(projectId, `/identities/${encodeURIComponent(identityId)}${rest}`);
 }
 
-/** The project's identities, oldest first; one page holds them all. */
+/** One bounded page of project identities, oldest first, with optional cancellation. */
 export async function listIdentities(
   projectId: string,
-  signal?: AbortSignal,
+  { after = null, signal }: { after?: string | null; signal?: AbortSignal } = {},
 ): Promise<IdentityPage> {
-  const page = await request<IdentityPage>(
-    projectPath(projectId, `/identities${query({ limit: IDENTITY_PAGE })}`),
-    { signal },
-  );
-  return { ...page, data: page.data.map(normalizeIdentity) };
+  const observer = observeFactoryRoleResource(projectId, "identities", signal);
+  try {
+    const page = await request<IdentityPage>(
+      projectPath(projectId, `/identities${query({ after, limit: IDENTITY_PAGE })}`),
+      { signal },
+    );
+    const value = { ...page, data: page.data.map(normalizeIdentity) };
+    observer.succeeded();
+    return value;
+  } catch (error) {
+    observer.failed(error);
+    throw error;
+  }
 }
 
 function normalizeIdentity(identity: ProjectIdentity): ProjectIdentity {
@@ -1063,6 +1739,14 @@ export function startIdentitySession(
   return request(identityPath(projectId, identityId, "/session"), { method: "POST" });
 }
 
+export function stopIdentitySession(
+  projectId: string,
+  identityId: string,
+): Promise<{ session_id: string | null; stopped: boolean }> {
+  // Archive routing refusals precede writes, so the bounded setup replay is safe here too.
+  return request(identityPath(projectId, identityId, "/session/stop"), { method: "POST" }, true);
+}
+
 /** Route project events to a role; null restores the server's default. */
 export function setFactoryRouter(
   projectId: string,
@@ -1071,7 +1755,7 @@ export function setFactoryRouter(
   return send(projectPath(projectId, "/factory/router"), "PUT", { identity_id: identityId });
 }
 
-/** Only the owner chooses which role may review changes on their behalf. */
+/** A project owner or Manager chooses which role may review changes. */
 export function setFactoryReviewer(
   projectId: string,
   identityId: string | null,
@@ -1082,7 +1766,7 @@ export function setFactoryReviewer(
 /** The server permits at most five reviewers, with review-stage work sent to the first. */
 export const FACTORY_REVIEWERS_MAX = 5;
 
-/** Only the owner, in person, may choose the ordered reviewers; an empty list means owner only. */
+/** An owner or Manager, in person, may choose reviewers; an empty list means owner only. */
 export function setFactoryReviewers(
   projectId: string,
   identityIds: readonly string[],
@@ -1107,9 +1791,16 @@ export function setReviewStage(projectId: string, stageId: string): Promise<Fact
   return send(projectPath(projectId, "/factory/settings"), "PATCH", { review_stage: stageId });
 }
 
+/** Link or unlink the Space shown in the project's Home tab (the owner, in person). */
+export function setHomeSpace(projectId: string, spaceId: string | null): Promise<FactorySettings> {
+  return send(projectPath(projectId, "/factory/settings"), "PATCH", { home_space_id: spaceId });
+}
+
 /** Files and ticket attachments share the project's authorized content endpoint. */
 export interface ProjectFile {
   id: string;
+  /** Older servers omit the revision and only support viewing. */
+  revision?: string;
   filename: string;
   title: string;
   description: string;
@@ -1272,6 +1963,19 @@ export function deleteProjectFileComment(
 ): Promise<unknown> {
   return request(filePath(projectId, fileId, `/comments/${encodeURIComponent(commentId)}`), {
     method: "DELETE",
+  });
+}
+
+export function saveProjectFileContent(
+  projectId: string,
+  fileId: string,
+  revision: string,
+  text: string,
+): Promise<ProjectFile> {
+  return request(filePath(projectId, fileId, "/content"), {
+    method: "PUT",
+    headers: { "If-Match": `"${revision}"` },
+    body: text,
   });
 }
 

@@ -1,25 +1,119 @@
-"""The Factory beta Slack link: the owner's link routes, the channel claim and the audit."""
+"""Slack link, watcher and ticket-label journeys guard claims, destinations and lifecycle."""
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
+import re
 import uuid
+from contextlib import contextmanager
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
+import pytest_asyncio
+import sqlalchemy as sa
 from fastapi import FastAPI
 
 from omnigent.errors import OmnigentError
 from omnigent.factory.beta import slack_link
 from omnigent.factory.beta.slack_link import SlackLinkBody
-from omnigent.factory.beta.store import WORKSPACE_SCOPE
+from omnigent.factory.beta.store import WORKSPACE_SCOPE, BetaClaimTakenError
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
-from tests.server.test_factory_beta import ALICE
-from tests.server.test_factory_beta import make as beta_make
+from omnigent.factory.share_provider import SqlProjectShareProvider
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.statements import recorded_statements
+from tests.server.test_factory_beta import ALICE, BOB
+from tests.server.test_factory_beta import make as _beta_make
 
-make = beta_make
+
+@pytest_asyncio.fixture
+async def make(
+    runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Any:
+    from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
+    from tests.server.helpers import create_test_session
+
+    async for base in _beta_make.__wrapped__(runtime_init, db_uri, tmp_path):
+
+        async def build(
+            *args: Any,
+            _base: Any = base,
+            **kwargs: Any,
+        ) -> Any:
+            app, client, project, session = await _base(*args, **kwargs)
+            app.state.factory.start_beta_hooks()
+            app.state.scheduled_task_store = SqlAlchemyScheduledTaskStore(db_uri)
+            host_id = _connect_manager_host(
+                app,
+                db_uri,
+                monkeypatch,
+                owner=app.state.factory.project(project).user_id or "local",
+            )
+            seeded = await create_test_session(client)
+            conversation = app.state.factory.conversation_store.get_conversation(seeded["id"])
+            agent = app.state.agent_store.get(conversation.agent_id)
+            app.state.agent_store.create(uuid.uuid4().hex, "slack-default", agent.bundle_location)
+            if kwargs.get("opted_in"):
+                from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+                from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+                conversations = app.state.factory.conversation_store
+                conversations.set_conversation_project(conversation.id, project)
+                conversations.set_host_id(conversation.id, host_id, workspace="/home/owner")
+                conversations.set_labels(
+                    conversation.id, {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID}
+                )
+                assert app.state.factory.identities.set_active_session(
+                    project, LEAD_IDENTITY_UUID, conversation.id
+                )
+            return app, client, project, session
+
+        yield build
+
 
 CHANNEL = "C0FACTORY"
+BOB_HEADERS = {"X-Forwarded-Email": BOB}
+CAROL = "carol@example.com"
+DANA = "dana@example.com"
+EVE = "eve@example.com"
+
+
+def _connect_manager_host(
+    app: FastAPI, db_uri: str, monkeypatch: pytest.MonkeyPatch, *, owner: str = ALICE
+) -> str:
+    """Use the existing host fixture and stub only its filesystem RPC."""
+    from omnigent.server.routes import _workspace_validation
+    from omnigent.stores.host_store import HostStore
+    from tests.server.integration.test_scheduled_tasks_routes import _register_host
+    from tests.server.scheduled.test_fire import FakeHostRegistry
+
+    host_id = uuid.uuid4().hex
+    app.state.host_store = HostStore(db_uri)
+    _register_host(app, host_id, owner)
+    online = getattr(app.state.host_registry, "online", set())
+    app.state.host_registry = FakeHostRegistry({*online, host_id})
+    # Keep the real routing classifier pointed at this test host registry and store.
+    app.state.runner_router._host_registry = app.state.host_registry
+    app.state.runner_router._host_store = app.state.host_store
+
+    owner_loop = asyncio.get_running_loop()
+
+    async def stat(**fields: Any) -> dict[str, Any]:
+        assert asyncio.get_running_loop() is owner_loop
+        path = fields["path"]
+        return {
+            "exists": True,
+            "type": "directory",
+            "canonical_path": "/home/owner" if path == "~" else path,
+        }
+
+    monkeypatch.setattr(_workspace_validation, "_ask_host_stat", stat)
+    return host_id
 
 
 def _links(project: str) -> str:
@@ -43,6 +137,87 @@ def _claim(app: FastAPI, channel: str = CHANNEL) -> dict[str, Any] | None:
     return None if doc is None else doc.payload
 
 
+@contextmanager
+def _sql_hook(engine: Any, callback: Any, event: str = "before_cursor_execute") -> Any:
+    sa.event.listen(engine, event, callback)
+    try:
+        yield
+    finally:
+        sa.event.remove(engine, event, callback)
+
+
+@contextmanager
+def _sql_failure(engine: Any, fragment: str, *, error: Exception | None = None) -> Any:
+    def fail(_conn: Any, _cursor: Any, sql: str, *_args: Any) -> None:
+        if fragment.upper() in sql.upper():
+            raise error or sa.exc.SQLAlchemyError("Synthetic database outage")
+
+    with _sql_hook(engine, fail):
+        yield
+
+
+async def _fire(
+    app: FastAPI,
+    task: Any,
+    *,
+    runtime: Any = None,
+    prompts: list[str] | None = None,
+) -> tuple[list[tuple[str, str]], Any]:
+    from omnigent.server.scheduled.fire import FireDeps, build_on_fire
+    from omnigent.server.scheduled.source_session import run_prompt_text
+    from tests.server.scheduled.test_fire import _drain
+
+    state = app.state
+    runtime = runtime or app.state.factory
+    delivered: list[tuple[str, str]] = []
+
+    async def dispatch(conversation: Any, effective: Any) -> None:
+        delivered.append((conversation.id, effective.prompt))
+        if prompts is not None:
+            prompts.append(run_prompt_text(effective))
+
+    deps = FireDeps(
+        scheduled_task_store=state.scheduled_task_store,
+        agent_store=state.agent_store,
+        conversation_store=runtime.conversation_store,
+        permission_store=state.permission_store,
+        host_store=state.host_store,
+        host_registry=state.host_registry,
+        runner_router=state.runner_router,
+        agent_cache=runtime.agent_cache,
+        artifact_store=runtime.artifact_store,
+        file_store=runtime.file_store,
+        project_store=runtime._project_store,
+        app_state=state,
+    )
+    assert await build_on_fire(deps, launch_dispatch=dispatch)(task.workspace_id, task.id)
+    await _drain()
+    return delivered, state.scheduled_task_store.list_runs(task.id)[0][0]
+
+
+def _factory_tables(statements: list[str]) -> set[str]:
+    tables = {
+        match[1].lower()
+        for sql in statements
+        for match in re.finditer(r'(?i)(?:FROM|JOIN|INTO|UPDATE)\s+["`]?([a-z_][a-z_0-9]*)', sql)
+    }
+    return {
+        table
+        for table in tables
+        if table.startswith(("beta_factory_", "project_")) or table == "projects"
+    }
+
+
+def test_the_saved_manager_prompt_keeps_its_exact_bytes() -> None:
+    """Saved watchers must match every release, so the stored prompt text must not drift."""
+    from omnigent.factory.beta.slack_manager import manager_configuration
+
+    prompt = manager_configuration("1" * 32, "2" * 32, "C0FORWARD")["prompt"]
+    assert hashlib.sha256(prompt.encode()).hexdigest() == (
+        "b6ae09f4ff23272691a369381b8a35c3666483b3c8ba95780ff2a27c1530c10c"
+    )
+
+
 def test_a_link_s_slack_ids_are_tidied_and_checked() -> None:
     """Slack identifiers normalize case and whitespace and reject invalid destinations."""
     body = SlackLinkBody(channel_id=" c0factory ", team_id="t0team", channel_name="#ops")
@@ -58,11 +233,383 @@ def test_a_link_s_slack_ids_are_tidied_and_checked() -> None:
             slack_link._cleaned(SlackLinkBody(**bad))
 
 
+async def _manager(make: Any, **kwargs: Any) -> tuple[Any, Any, str, dict[str, Any], Any]:
+    app, client, project, _ = await make("factory", opted_in=True, people=True, **kwargs)
+    _mount_automations(app)
+    response = await _link(client, project)
+    assert response.status_code == 200, response.text
+    binding = response.json()
+    return (
+        app,
+        client,
+        project,
+        binding,
+        app.state.scheduled_task_store.get(binding["manager_task_id"]),
+    )
+
+
+@pytest.mark.asyncio
+async def test_only_the_owner_changes_links_and_a_manager_is_refused(
+    make: Any, db_uri: str
+) -> None:
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    entity = SqlAlchemyProjectStore(db_uri).get(project, user_id=ALICE)
+    assert entity is not None
+    SqlProjectShareProvider(db_uri).grant(entity, BOB, LEVEL_MANAGE, actor=ALICE)
+    links = _links(project)
+    assert (await client.get(links, headers=BOB_HEADERS)).json() == {
+        "object": "list",
+        "data": [],
+        "next_cursor": None,
+    }
+    for method, path in (
+        ("POST", links),
+        ("POST", f"{links}/{uuid.uuid4().hex}/repair"),
+        ("POST", f"{links}/{uuid.uuid4().hex}/pause"),
+        ("POST", f"{links}/{uuid.uuid4().hex}/resume"),
+        ("DELETE", f"{links}/{uuid.uuid4().hex}"),
+        ("GET", f"/v1/projects/{project}/slack/audit"),
+    ):
+        body = {"channel_id": CHANNEL} if method == "POST" else None
+        response = await client.request(method, path, json=body, headers=BOB_HEADERS)
+        assert response.status_code == 404, (method, path)
+    assert _claim(app) is None
+    from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+
+    denied = await client.post(
+        links,
+        json={"channel_id": CHANNEL},
+        headers={ORCHESTRATION_SOURCE_HEADER: uuid.uuid4().hex},
+    )
+    assert denied.status_code == 403 and _claim(app) is None
+
+    body = {"channel_id": " c0factory ", "team_id": "t0team", "channel_name": "#ops"}
+    linked = (await client.post(links, json=body)).json()
+    assert linked == {
+        "object": "project.slack_link",
+        "id": linked["id"],
+        "channel_id": CHANNEL,
+        "team_id": "T0TEAM",
+        "channel_name": "ops",
+        "linked_by": ALICE,
+        "linked_at": linked["linked_at"],
+        "manager_task_id": linked["manager_task_id"],
+        "created_manager_task_id": linked["manager_task_id"],
+        "desired_state": "active",
+        "manager_operation_pending": False,
+        "manager_state": "active",
+    }
+    # Linking the same channel again returns the link it has, and an id that isn't a
+    # channel's is refused.
+    assert (await _link(client, project)).json() == linked
+    assert (await _link(client, project, "D0DIRECT")).status_code == 400
+    assert (await client.get(links)).json() == {
+        "object": "list",
+        "data": [linked],
+        "next_cursor": None,
+    }
+
+    # The list is paged by link id.
+    second = (await _link(client, project, "C0SECOND")).json()
+    page = (await client.get(links, params={"limit": 1})).json()
+    rest = (await client.get(links, params={"limit": 1, "after": page["next_cursor"]})).json()
+    assert len(page["data"]) == len(rest["data"]) == 1 and rest["next_cursor"] is None
+    assert {link["id"] for link in page["data"] + rest["data"]} == {linked["id"], second["id"]}
+    # The page asked for doesn't change which links a repeated request finds.
+    assert (await _link(client, project, "C0SECOND")).json() == second
+
+    assert (await client.delete(f"{links}/{linked['id']}")).json()["deleted"] is True
+    assert [link["id"] for link in (await client.get(links)).json()["data"]] == [second["id"]]
+    assert (await client.delete(f"{links}/{linked['id']}")).status_code == 404
+    before = app.state.scheduled_task_store.list(owner_user_id=ALICE)
+    app.state.picker_curation = replace(app.state.picker_curation, default_agent_name="missing")
+    assert (await _link(client, project, "C0NOAGENT")).status_code == 400
+    assert _claim(app, "C0NOAGENT") is None
+    assert app.state.scheduled_task_store.list(owner_user_id=ALICE) == before
+
+
+@pytest.mark.asyncio
+async def test_pilot_hook_refuses_new_shares_and_links_for_its_owner_but_keeps_existing_ones(
+    make: Any, db_uri: str
+) -> None:
+    """Bob's pilot seat ends: his new shares and links are refused, including a Manager's
+    share on his project, while his existing share and link still list and revoke."""
+    pilot = {ALICE, BOB}
+    app, alice, alice_project, _ = await make("factory", opted_in=True, people=True)
+    app.state.factory_sharing_allowed = lambda owner_id: owner_id in pilot
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test", headers=BOB_HEADERS
+    ) as bob:
+        bob_project = (await bob.post("/v1/projects", json={"name": "Bob board"})).json()["id"]
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            bob_project, actor_user_id=BOB, changes={"enabled": True}
+        )
+        bob_shares = f"/v1/projects/{bob_project}/factory/shares"
+        bob_links = _links(bob_project)
+        # While Bob is in the pilot, his share, a Manager's share and his link all succeed.
+        assert (
+            await bob.put(f"{bob_shares}/{CAROL}", json={"level": "viewer"})
+        ).status_code == 200
+        assert (
+            await bob.put(f"{bob_shares}/{ALICE}", json={"level": "manager"})
+        ).status_code == 200
+        linked = await bob.post(bob_links, json={"channel_id": "C0BOB"})
+        assert linked.status_code == 200, linked.text
+        link_id = linked.json()["id"]
+        # The owner's own pilot project is allowed too.
+        assert (
+            await alice.put(
+                f"/v1/projects/{alice_project}/factory/shares/{BOB}", json={"level": "viewer"}
+            )
+        ).status_code == 200
+        assert (
+            await alice.post(_links(alice_project), json={"channel_id": "C0ALICE"})
+        ).status_code == 200
+        # A Manager may share Bob's project while he is in the pilot.
+        assert (
+            await alice.put(f"{bob_shares}/{EVE}", json={"level": "viewer"})
+        ).status_code == 200
+
+        pilot.discard(BOB)
+        # Bob's new share and link are refused, and so is Alice's Manager share on his project.
+        assert (await bob.put(f"{bob_shares}/{DANA}", json={"level": "viewer"})).status_code == 403
+        assert (await bob.post(bob_links, json={"channel_id": "C0NEW"})).status_code == 403
+        # Retrying a link that already exists returns it, not a refusal.
+        retried = await bob.post(bob_links, json={"channel_id": "C0BOB"})
+        assert retried.status_code == 200 and retried.json()["id"] == link_id
+        assert (
+            await alice.put(f"{bob_shares}/{DANA}", json={"level": "viewer"})
+        ).status_code == 403
+        assert _claim(app, "C0NEW") is None
+
+        # Existing grants and links still read, list and revoke, and stay listed as Bob's.
+        carol = {"X-Forwarded-Email": CAROL}
+        shared = (await bob.get("/v1/factory/shared-with-me", headers=carol)).json()["data"]
+        assert [project["id"] for project in shared] == [bob_project]
+        listed = (await bob.get(bob_shares)).json()["data"]
+        assert CAROL in {grant["user_id"] for grant in listed}
+        assert [link["id"] for link in (await bob.get(bob_links)).json()["data"]] == [link_id]
+        assert (await bob.post(f"{bob_links}/{link_id}/pause")).status_code == 200
+        assert (await bob.post(f"{bob_links}/{link_id}/resume")).status_code == 200
+        assert (await bob.delete(f"{bob_shares}/{CAROL}")).status_code == 204
+        assert (await bob.delete(f"{bob_links}/{link_id}")).json()["deleted"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("level", [LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE])
+async def test_project_members_read_only_sanitized_connection_details(
+    make: Any, db_uri: str, level: int
+) -> None:
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    _mount_automations(app)
+    linked = (await _link(client, project)).json()
+    second = (await _link(client, project, "C0SECOND")).json()
+    store = app.state.scheduled_task_store
+    private_prompt = (
+        "This automation watches Jira and starts one Omnigent session per matching issue.\n"
+        "Private project rules"
+    )
+    store.create(
+        uuid.uuid4().hex,
+        "Private intake name",
+        private_prompt,
+        "FREQ=MINUTELY",
+        ALICE,
+        uuid.uuid4().hex,
+        "UTC",
+        session_mode="continue",
+        project_id=project,
+    )
+    store.create(
+        uuid.uuid4().hex,
+        "Other project intake",
+        private_prompt,
+        "FREQ=MINUTELY",
+        ALICE,
+        uuid.uuid4().hex,
+        "UTC",
+        session_mode="continue",
+        project_id=await _project(client, db_uri),
+    )
+    entity = SqlAlchemyProjectStore(db_uri).get(project, user_id=ALICE)
+    assert entity is not None
+    SqlProjectShareProvider(db_uri).grant(entity, BOB, level, actor=ALICE)
+
+    listed = (await client.get(_links(project), headers=BOB_HEADERS)).json()
+    assert listed["object"] == "list" and listed["next_cursor"] is None
+    assert {item["channel_id"]: item for item in listed["data"]} == {
+        CHANNEL: {
+            "object": "project.slack_link",
+            "id": linked["id"],
+            "channel_id": CHANNEL,
+            "team_id": None,
+            "channel_name": None,
+            "linked_at": linked["linked_at"],
+            "desired_state": "active",
+            "manager_state": "active",
+        },
+        "C0SECOND": {
+            "object": "project.slack_link",
+            "id": second["id"],
+            "channel_id": "C0SECOND",
+            "team_id": None,
+            "channel_name": None,
+            "linked_at": second["linked_at"],
+            "desired_state": "active",
+            "manager_state": "active",
+        },
+    }
+    summary = (
+        await client.get(f"/v1/projects/{project}/factory/connections", headers=BOB_HEADERS)
+    ).json()
+    assert summary == {
+        "object": "project.connections",
+        "configured_count": 3,
+        "configured_count_more": False,
+        "source_scan_complete": True,
+        "sources": [{"provider": "jira", "automation_count": 1, "states": ["active"]}],
+        "slack_count": 2,
+        "slack_count_more": False,
+    }
+    assert "Private" not in str(summary) and "manager_task_id" not in str(listed)
+    refused = await client.post(
+        _links(project), json={"channel_id": "C0OTHER"}, headers=BOB_HEADERS
+    )
+    assert refused.status_code == 404
+
+    stranger = {"X-Forwarded-Email": "stranger@example.com"}
+    assert (await client.get(_links(project), headers=stranger)).status_code == 404
+    assert (
+        await client.get(f"/v1/projects/{project}/factory/connections", headers=stranger)
+    ).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_accounts_readers_see_the_owners_live_watcher_state(make: Any, db_uri: str) -> None:
+    import time
+
+    import jwt
+
+    from omnigent.db.db_models import SqlScheduledTask
+    from omnigent.server.accounts_store import SqlAlchemyAccountStore
+    from omnigent.server.auth import UnifiedAuthProvider
+    from omnigent.server.passwords import hash_password
+    from tests.server.test_accounts import _make_accounts_config
+
+    accounts = SqlAlchemyAccountStore(db_uri)
+    for user in (ALICE, BOB):
+        accounts.create_user_with_password(user, hash_password("example-password-1234"))
+    config = _make_accounts_config()
+    auth = UnifiedAuthProvider(source="accounts", accounts_config=config)
+
+    def headers(user: str) -> dict[str, str]:
+        token = jwt.encode(
+            {
+                "sub": user,
+                "account_generation": accounts.login_snapshot(user)[1],
+                "exp": time.time() + 600,
+            },
+            config.cookie_secret,
+            algorithm="HS256",
+        )
+        return {"Authorization": f"Bearer {token}"}
+
+    app, client, project, _ = await make(
+        "factory",
+        opted_in=True,
+        people=True,
+        auth_provider=auth,
+        account_store=accounts,
+        headers=headers(ALICE),
+    )
+    linked = await _link(client, project)
+    assert linked.status_code == 200, linked.text
+    binding = linked.json()
+    shared = await client.put(
+        f"/v1/projects/{project}/factory/shares/{BOB}", json={"level": "viewer"}
+    )
+    assert shared.status_code == 200, shared.text
+    for state in ("active", "paused"):
+        if state == "paused":
+            paused = await client.post(f"{_links(project)}/{binding['id']}/pause")
+            assert paused.status_code == 200, paused.text
+        owner = await client.get(_links(project))
+        assert owner.status_code == 200 and owner.json()["data"][0]["manager_state"] == state
+        reader = await client.get(_links(project), headers=headers(BOB))
+        assert reader.status_code == 200
+        item = reader.json()["data"][0]
+        assert item["manager_state"] == state and item["desired_state"] == state
+        assert "manager_task_id" not in item and "manager_session_id" not in item
+        assert (
+            await client.post(f"{_links(project)}/{binding['id']}/resume", headers=headers(BOB))
+        ).status_code == 404
+        private_session = app.state.scheduled_task_store.get(binding["manager_task_id"]).session_id
+        assert (
+            await client.get(f"/v1/sessions/{private_session}", headers=headers(BOB))
+        ).status_code == 404
+    previous_generation = accounts.login_snapshot(ALICE)[1]
+    accounts.update_password(
+        ALICE, hash_password("rotated-example-password"), revoke_sessions=True
+    )
+    reader = await client.get(_links(project), headers=headers(BOB))
+    assert reader.status_code == 200 and reader.json()["data"][0]["manager_state"] == "paused"
+    with app.state.scheduled_task_store._engine.begin() as connection:
+        connection.execute(
+            sa.update(SqlScheduledTask)
+            .where(SqlScheduledTask.id == binding["manager_task_id"])
+            .values(account_generation=previous_generation)
+        )
+    reader = await client.get(_links(project), headers=headers(BOB))
+    assert reader.status_code == 200
+    assert reader.json()["data"][0]["manager_state"] == "needs_repair"
+
+
+@pytest.mark.asyncio
+async def test_connection_summary_budgets_deleted_rows_for_a_local_owner(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.factory import module
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+
+    app, client, project, _ = await make("factory", opted_in=True, local_owner=True)
+    assert app.state.factory.project(project).user_id == RESERVED_USER_LOCAL
+    for index in range(4):
+        app.state.scheduled_task_store.create(
+            uuid.uuid4().hex,
+            "Source intake",
+            "This automation watches Jira and starts one Omnigent session per matching issue.",
+            "FREQ=MINUTELY",
+            None,
+            uuid.uuid4().hex,
+            "UTC",
+            session_mode="continue",
+            project_id=project,
+            schedule_anchor=index + 1,
+            state="deleted" if index < 3 else "active",
+        )
+    monkeypatch.setattr(module, "CONNECTION_TASK_PAGE", 2)
+    monkeypatch.setattr(module, "CONNECTION_TASK_SCAN_MAX", 3)
+    response = await client.get(f"/v1/projects/{project}/factory/connections")
+    assert response.status_code == 200
+    summary = response.json()
+    assert summary["sources"] == [] and summary["configured_count"] == 0
+    assert summary["configured_count_more"] and not summary["source_scan_complete"]
+
+    monkeypatch.setattr(module, "CONNECTION_TASK_SCAN_MAX", 5)
+    summary = (await client.get(f"/v1/projects/{project}/factory/connections")).json()
+    assert summary["sources"] == [
+        {"provider": "jira", "automation_count": 1, "states": ["active"]}
+    ]
+    assert summary["configured_count"] == 1
+    assert summary["source_scan_complete"] and not summary["configured_count_more"]
+
+
 @pytest.mark.asyncio
 async def test_a_claim_follows_its_link_through_unlink_and_project_delete(
     make: Any, db_uri: str
 ) -> None:
-    """A channel belongs to one project until unlinking or project deletion frees its claim."""
+    """Each binding names its channel and each claim its binding, so every way a link
+    ends frees the channel for another project."""
     app, client, first, _ = await make("factory", opted_in=True, people=True)
     second = await _project(client, db_uri)
 
@@ -95,7 +642,11 @@ async def test_a_claim_follows_its_link_through_unlink_and_project_delete(
     claim = _claim(app)
     assert claim is not None and claim["project_id"] == first
     taken = await linked(second)
-    audit = (await client.get(f"/v1/projects/{second}/slack/audit")).json()["data"]
+    audit = [
+        event
+        for event in (await client.get(f"/v1/projects/{second}/slack/audit")).json()["data"]
+        if event["action"] in ("linked", "unlinked")
+    ]
     assert [(event["action"], event["took_over"]) for event in audit] == [
         ("linked", False),
         ("unlinked", False),
@@ -109,3 +660,897 @@ async def test_a_claim_follows_its_link_through_unlink_and_project_delete(
         "channel_id": CHANNEL,
         "took_over": True,
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "relationship",
+    [
+        # Guards owner guidance; missed because conflicts discarded the holder.
+        "owner",
+        # Guards shared-project guidance; missed because conflicts ignored access.
+        "member",
+        # Guards project and owner privacy; missed because a known holder looks safe to name.
+        "unrelated",
+        # Guards undecidable claims; missed because known holders were never distinguished.
+        "undecidable",
+    ],
+)
+async def test_slack_link_conflict_identifies_only_accessible_holders(
+    make: Any, db_uri: str, relationship: str
+) -> None:
+    from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
+    from omnigent.db.db_models import current_workspace_id
+    from omnigent.factory.beta.kinds import DOC_KINDS
+
+    app, client, holder, _ = await make("factory", opted_in=True, people=True)
+    assert (await _link(client, holder)).status_code == 200
+    actor = ALICE if relationship == "owner" else BOB
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+        headers={"X-Forwarded-Email": actor},
+    ) as caller:
+        target = (await caller.post("/v1/projects", json={"name": "Target"})).json()["id"]
+        app.state.factory.settings.update(target, actor_user_id=actor, changes={"enabled": True})
+        if relationship == "member":
+            entity = app.state.factory.project(holder)
+            SqlProjectShareProvider(db_uri).grant(entity, actor, LEVEL_READ, actor=ALICE)
+        if relationship == "undecidable":
+            with app.state.factory.beta._engine.begin() as connection:
+                connection.execute(
+                    sa.update(SqlBetaFactoryDoc)
+                    .where(
+                        SqlBetaFactoryDoc.workspace_id == current_workspace_id(),
+                        SqlBetaFactoryDoc.project_id == WORKSPACE_SCOPE,
+                        SqlBetaFactoryDoc.kind == DOC_KINDS[slack_link.CLAIM_KIND].code,
+                        SqlBetaFactoryDoc.doc_key == CHANNEL.encode(),
+                    )
+                    .values(payload=sa.type_coerce(b"damaged", sa.LargeBinary))
+                )
+        refused = await _link(caller, target)
+    assert refused.status_code == 409, refused.text
+    expected = {
+        "owner": (
+            "That Slack channel is linked to your project Board. "
+            "Open its Slack settings and unlink it there first."
+        ),
+        "member": (
+            "That Slack channel is linked to Board, owned by Alice. Ask Alice to unlink it first."
+        ),
+        "unrelated": (
+            "That Slack channel is linked to another project. A channel belongs to one "
+            "project, so unlink it there first."
+        ),
+        "undecidable": (
+            "That Slack channel is linked to another project. A channel belongs to one "
+            "project, so unlink it there first."
+        ),
+    }
+    body = refused.json()["error"]
+    assert body["message"] == expected[relationship]
+    # Only a member who can open the holder gets its link details; other errors keep their shape.
+    assert body.get("details") == (
+        {"holder_project": {"id": holder, "name": "Board"}} if relationship == "member" else None
+    )
+    if relationship == "undecidable":
+        assert set(body) == {"code", "message"}
+    if relationship in {"unrelated", "undecidable"}:
+        assert "Board" not in refused.text and holder not in refused.text
+        assert "Alice" not in refused.text and ALICE not in refused.text
+    if relationship == "undecidable":
+        with pytest.raises(BetaClaimTakenError) as conflict:
+            app.state.factory.beta.put_with_claim(
+                target,
+                slack_link.BINDING_KIND,
+                uuid.uuid4().hex,
+                {"v": 1, "channel_id": CHANNEL},
+                claim_kind=slack_link.CLAIM_KIND,
+            )
+        assert conflict.value.holder_project_id is None
+
+
+@pytest.mark.asyncio
+async def test_slack_link_conflict_names_the_owners_project_without_sign_in(make: Any) -> None:
+    """Guards the single-person server; missed because an unnamed owner looked unknown."""
+    app, client, holder, _ = await make("factory", opted_in=True)
+    assert (await _link(client, holder)).status_code == 200
+    target = (await client.post("/v1/projects", json={"name": "Target"})).json()["id"]
+    app.state.factory.settings.update(target, actor_user_id=None, changes={"enabled": True})
+    refused = await _link(client, target)
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["error"]["message"].startswith(
+        "That Slack channel is linked to your project "
+    )
+
+
+@pytest.mark.asyncio
+async def test_link_changes_are_audited_oldest_first(make: Any) -> None:
+    _, client, project, _ = await make("factory", opted_in=True, people=True)
+    binding = (await _link(client, project)).json()["id"]
+    await client.delete(f"{_links(project)}/{binding}")
+    url = f"/v1/projects/{project}/slack/audit"
+    pages = [(await client.get(url, params={"limit": 1})).json()]
+    pages.append((await client.get(url, params={"after": pages[0]["next_cursor"]})).json())
+    events = [event for page in pages for event in page["data"]]
+    assert [(event["action"], event["binding_id"]) for event in events] == [
+        ("linked", binding),
+        ("manager_created", binding),
+        ("manager_removed", binding),
+        ("unlinked", binding),
+    ]
+    assert {event["actor"] for event in events} == {ALICE}
+    assert [(event["action"], event["channel_id"]) for event in events] == [
+        ("linked", CHANNEL),
+        ("manager_created", None),
+        ("manager_removed", None),
+        ("unlinked", CHANNEL),
+    ]
+    assert pages[1]["next_cursor"] is None
+
+
+def _mount_automations(app: FastAPI) -> None:
+    from omnigent.server.auth import UnifiedAuthProvider
+    from omnigent.server.routes.scheduled_tasks import create_scheduled_tasks_router
+
+    count = len(app.router.routes)
+    app.include_router(
+        create_scheduled_tasks_router(
+            app.state.scheduled_task_store,
+            agent_store=app.state.agent_store,
+            agent_cache=app.state.factory.agent_cache,
+            conversation_store=app.state.factory.conversation_store,
+            permission_store=app.state.permission_store,
+            auth_provider=(
+                UnifiedAuthProvider(source="header") if app.state.factory.authenticated else None
+            ),
+        ),
+        prefix="/v1",
+    )
+    app.router.routes[:] = app.router.routes[count:] + app.router.routes[:count]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode,change",
+    [
+        ("generated", change)
+        for change in (
+            {"name": "Edited"},
+            {"prompt": "Ordinary work"},
+            {"rrule": "FREQ=DAILY"},
+            {"timezone": "America/New_York"},
+            {"agent_id": "missing"},
+            {"model_override": None},
+            {"reasoning_effort": None},
+            {"permission_mode": None},
+            {"mcp_services": []},
+            {"max_cost_usd": 1},
+            {"notifications": False},
+            {"max_retries": 1},
+            {"overlap_mode": "skip"},
+            {"session_mode": "new"},
+            {"session_id": None},
+            {"workflow_id": None},
+            {"workspace": "/tmp"},
+            {"base_branch": None},
+            {"host_id": "a" * 32},
+            {"project_id": None},
+            {"state": "active"},
+            {"state": "paused"},
+            "delete",
+            "run-paused",
+            "run-stale",
+        )
+    ]
+    + [
+        (mode, action)
+        for mode in (
+            "off",
+            "ordinary-on",
+            "ordinary-off",
+            "opted-out",
+            "scoped-agent",
+            "missing-binding",
+            "damaged-binding",
+            "unsupported-binding",
+        )
+        for action in ("edit", "delete", "run")
+    ]
+    + [pytest.param("off", {"session_mode": "new"}, id="off-new-session")],
+)
+async def test_generated_watcher_mutations_belong_to_settings(
+    make: Any, db_uri: str, mode: str, change: Any
+) -> None:
+    """Stored ownership uses one binding read, also while opted out; Factory-off reads none."""
+    from omnigent.server.scheduled.dispatch_scheduler import PersistentTaskScheduler
+    from omnigent.server.scheduled.fire import ClaimedRunExecutor, FireDeps
+
+    app, client, project, binding, task = await _manager(make)
+    tasks, factory = app.state.scheduled_task_store, app.state.factory
+    headers = {}
+    if mode == "scoped-agent":
+        from omnigent.runner.identity import (
+            ORCHESTRATION_SOURCE_HEADER,
+            RUNNER_TUNNEL_TOKEN_HEADER,
+            token_bound_runner_id,
+        )
+        from omnigent.server.auth import LEVEL_OWNER
+
+        token = "slack-watcher-scoped-agent"
+        conversations = factory.conversation_store
+        source = conversations.create_conversation()
+        app.state.permission_store.grant(ALICE, source.id, LEVEL_OWNER)
+        conversations.set_conversation_project(source.id, project)
+        conversations.set_runner_id(source.id, token_bound_runner_id(token))
+        headers = {
+            ORCHESTRATION_SOURCE_HEADER: source.id,
+            RUNNER_TUNNEL_TOKEN_HEADER: token,
+        }
+    if mode.startswith("ordinary"):
+        task = tasks.update(task.id, prompt="Ordinary scheduled work")
+    if mode == "missing-binding":
+        assert slack_link.unlink(factory.beta, project, binding["id"], actor=ALICE)
+    elif mode in ("damaged-binding", "unsupported-binding"):
+        from tests.factory._beta_helpers import _damage
+
+        stored = factory.beta.get_doc(project, slack_link.BINDING_KIND, binding["id"])
+        _damage(
+            db_uri,
+            project,
+            slack_link.BINDING_KIND,
+            {**stored.payload, "v": 2} if mode == "unsupported-binding" else None,
+        )
+    if mode in ("off", "ordinary-off"):
+        _features(app, "-factory")
+    if mode == "opted-out":
+        factory.settings.update(project, actor_user_id=ALICE, changes={"enabled": False})
+    executor = ClaimedRunExecutor(
+        FireDeps(
+            scheduled_task_store=tasks,
+            agent_store=app.state.agent_store,
+            conversation_store=factory.conversation_store,
+            permission_store=app.state.permission_store,
+            host_store=app.state.host_store,
+            host_registry=app.state.host_registry,
+            app_state=app.state,
+        )
+    )
+    scheduler = PersistentTaskScheduler(tasks, executor.fire, executor.recover)
+    app.state.scheduled_task_dispatch_enabled = True
+    app.state.scheduled_task_scheduler = scheduler
+    path = f"/v1/scheduled-tasks/{task.id}"
+    operation = change if isinstance(change, str) else "edit"
+    if operation in ("run-paused", "run-stale"):
+        factory.beta.update_claim_metadata(
+            project,
+            slack_link.BINDING_KIND,
+            binding["id"],
+            {"desired_state": "paused"}
+            if operation == "run-paused"
+            else {"manager_task_id": None},
+            claim_kind=slack_link.CLAIM_KIND,
+        )
+    try:
+        with recorded_statements(engines=[factory.beta._engine]) as statements:
+            response = (
+                await client.post(path + "/run", headers=headers)
+                if operation.startswith("run")
+                else await client.delete(path, headers=headers)
+                if operation == "delete"
+                else await client.patch(
+                    path,
+                    json=change if isinstance(change, dict) else {"name": "Edited"},
+                    headers=headers,
+                )
+            )
+        reads = [
+            sql
+            for sql in statements
+            if sql.lstrip().upper().startswith("SELECT") and "beta_factory_docs" in sql
+        ]
+        guarded = mode in ("generated", "opted-out", "damaged-binding", "unsupported-binding") or (
+            mode == "missing-binding" and operation == "run"
+        )
+        if mode == "scoped-agent":
+            # The watcher's continuation is unfiled, so a project agent sees it as missing.
+            assert (response.status_code, len(reads)) == (404, 0), response.text
+            assert tasks.get(task.id) == task
+        elif guarded:
+            assert response.status_code == 409, response.text
+            assert response.json()["error"]["message"] == (
+                "This automation is run by the project's Slack link. "
+                "Use Connections to pause, resume, repair or unlink it."
+            )
+            assert tasks.get(task.id) == task
+            assert (await client.get(path)).status_code == 200
+        else:
+            assert response.status_code == (202 if operation == "run" else 200), response.text
+            if change == {"session_mode": "new"}:
+                changed = tasks.get(task.id)
+                assert changed.session_id is None
+                assert changed.state == "active"
+        # An opted-out project refuses Run before reading its binding.
+        expected_reads = (
+            0
+            if mode == "opted-out" and operation == "run"
+            else 1
+            if guarded
+            else 2
+            if mode == "missing-binding"
+            else 0
+        )
+        assert len(reads) == expected_reads, reads
+        assert all(
+            "doc_key =" in sql and "project_id =" in sql and "kind =" in sql for sql in reads
+        )
+        if operation == "run" and not guarded and mode != "scoped-agent":
+            assert tasks.get_run(response.json()["run_id"]).status == "scheduled"
+        if mode == "opted-out":
+            factory.settings.update(project, actor_user_id=ALICE, changes={"enabled": True})
+            listed = await client.get(_links(project))
+            assert listed.json()["data"][0]["manager_state"] == "active"
+    finally:
+        await scheduler.stop()
+        app.state.scheduled_task_scheduler = None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["pause", "repair"])
+@pytest.mark.parametrize("target", ["ordinary", "another-binding"])
+async def test_settings_preserves_a_watcher_repurposed_while_factory_is_off(
+    make: Any, action: str, target: str
+) -> None:
+    """A stale binding leaves an automation repurposed during rollback alone."""
+    from omnigent.factory.beta.slack_manager import manager_configuration
+
+    app, client, project, binding, task = await _manager(make)
+    tasks = app.state.scheduled_task_store
+    _features(app, "-factory")
+    prompt = (
+        "Owner's ordinary work"
+        if target == "ordinary"
+        else manager_configuration(project, uuid.uuid4().hex, CHANNEL)["prompt"]
+    )
+    edited = await client.patch(f"/v1/scheduled-tasks/{task.id}", json={"prompt": prompt})
+    assert edited.status_code == 200, edited.text
+    repurposed = tasks.get(task.id)
+    _features(app, "factory")
+    result = await client.post(f"{_links(project)}/{binding['id']}/{action}")
+    assert result.status_code == 200, result.text
+    assert tasks.get(task.id) == repurposed
+    if action == "repair":
+        assert result.json()["manager_task_id"] != task.id
+
+
+@pytest.mark.asyncio
+async def test_marked_fire_without_runtime_stays_inert(make: Any) -> None:
+    # Missing runtime must never send a marked task through ordinary public-session creation.
+    from omnigent.server.auth import RESERVED_USER_PUBLIC
+
+    app, _client, _project_id, _binding, task = await _manager(make)
+    runtime = app.state.factory
+    app.state.default_public_sessions = lambda: "all"
+    app.state.factory = None
+    try:
+        delivered, run = await _fire(app, task, runtime=runtime)
+    finally:
+        app.state.factory = runtime
+    assert delivered == [] and run.status == "skipped"
+    assert app.state.permission_store.get(RESERVED_USER_PUBLIC, task.session_id) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["off", "not-opted-in"])
+async def test_closed_link_routes_do_no_factory_work(make: Any, mode: str) -> None:
+    # Disabled link routes must reject before any Factory or project storage access.
+    app, client, project, _ = await make(
+        "-factory" if mode == "off" else "factory", opted_in=mode == "off", people=True
+    )
+    with recorded_statements(engines=[sa.Engine]) as statements:
+        for method, suffix in (
+            ("POST", "/links"),
+            ("GET", "/links"),
+            ("DELETE", f"/links/{uuid.uuid4().hex}"),
+            ("POST", f"/links/{uuid.uuid4().hex}/repair"),
+            ("POST", f"/links/{uuid.uuid4().hex}/pause"),
+            ("POST", f"/links/{uuid.uuid4().hex}/resume"),
+            ("GET", "/audit"),
+        ):
+            response = await client.request(
+                method,
+                f"/v1/projects/{project}/slack{suffix}",
+                json={"channel_id": CHANNEL} if method == "POST" else None,
+            )
+            assert response.status_code == 404, response.text
+    assert not any(table.startswith("beta_factory_") for table in _factory_tables(statements))
+    assert app.state.scheduled_task_store.list(owner_user_id=ALICE) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payload", ["damaged", "unsupported"])
+async def test_unknown_binding_never_authorizes_task_retirement(
+    make: Any, db_uri: str, payload: str
+) -> None:
+    # Corrupt or future payloads cannot authorize deleting a task named by untrusted fields.
+    from omnigent.factory.beta.slack_manager import stop_deleted_project_managers
+    from tests.factory._beta_helpers import _damage
+
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    binding = (await _link(client, project)).json()
+    runtime, tasks = app.state.factory, app.state.scheduled_task_store
+    task = tasks.get(binding["manager_task_id"])
+    stored = runtime.beta.get_doc(project, slack_link.BINDING_KIND, binding["id"])
+    _damage(
+        db_uri,
+        project,
+        slack_link.BINDING_KIND,
+        {**stored.payload, "v": 2} if payload == "unsupported" else None,
+    )
+    if payload == "damaged":
+        path = f"{_links(project)}/{binding['id']}"
+        assert (await client.delete(path, headers=BOB_HEADERS)).status_code == 404
+        assert (await client.delete(path)).status_code == 200
+    assert SqlAlchemyProjectStore(db_uri).delete(project, user_id=ALICE)
+    stop_deleted_project_managers(runtime, project)
+    assert tasks.get(task.id) == task
+    delivered, run = await _fire(app, task)
+    assert delivered == [] and run.status == "skipped"
+
+
+@pytest.mark.asyncio
+async def test_settings_owns_the_watcher_lifecycle(make: Any) -> None:
+    """Settings owns state and canonical rebuilding, while Automations exposes only reads."""
+    from omnigent.factory.beta.slack_manager import manager_configuration
+
+    app, client, project, binding, original = await _manager(make)
+    path = f"{_links(project)}/{binding['id']}"
+    assert binding["desired_state"] == "active"
+    paused = await client.post(path + "/pause")
+    assert paused.status_code == 200, paused.text
+    assert paused.json()["desired_state"] == "paused"
+    assert (await client.get(_links(project))).json()["data"][0]["manager_state"] == "paused"
+    # A binding saved before desired_state existed must inherit its accepted paused task.
+    from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
+    from omnigent.factory.beta.kinds import DOC_KINDS
+
+    stored = app.state.factory.beta.get_doc(project, slack_link.BINDING_KIND, binding["id"])
+    legacy = dict(stored.payload)
+    legacy.pop("desired_state")
+    with app.state.factory.beta._engine.begin() as connection:
+        connection.execute(
+            sa.update(SqlBetaFactoryDoc)
+            .where(
+                SqlBetaFactoryDoc.project_id == project,
+                SqlBetaFactoryDoc.kind == DOC_KINDS[slack_link.BINDING_KIND].code,
+                SqlBetaFactoryDoc.doc_key == binding["id"].encode(),
+            )
+            .values(payload=legacy)
+        )
+    assert (await client.get(_links(project))).json()["data"][0]["desired_state"] == "paused"
+    repaired = await client.post(path + "/repair")
+    assert repaired.status_code == 200, repaired.text
+    task = app.state.scheduled_task_store.get(repaired.json()["manager_task_id"])
+    assert task.id != original.id and task.state == "paused"
+    assert task.prompt == manager_configuration(project, binding["id"], CHANNEL)["prompt"]
+    assert task.rrule == manager_configuration(project, binding["id"], CHANNEL)["rrule"]
+    assert app.state.scheduled_task_store.get(original.id) is None
+    resumed = await client.post(path + "/resume")
+    assert resumed.status_code == 200 and resumed.json()["desired_state"] == "active"
+    assert app.state.scheduled_task_store.get(task.id).state == "active"
+    assert (await client.put(path + "/manager", json={"task_id": task.id})).status_code == 404
+    assert (await client.delete(path)).status_code == 200
+    assert app.state.scheduled_task_store.get(task.id) is None and _claim(app) is None
+
+
+@pytest.mark.asyncio
+async def test_pause_wins_while_repair_prepares_a_replacement(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Pause accepted during external host preparation must govern the replacement too."""
+    from omnigent.server.routes import _workspace_validation
+
+    app, client, project, binding, original = await _manager(make)
+    reached, release = asyncio.Event(), asyncio.Event()
+    stat = _workspace_validation._ask_host_stat
+
+    async def hold(**fields: Any) -> Any:
+        reached.set()
+        await asyncio.wait_for(release.wait(), 30)
+        return await stat(**fields)
+
+    monkeypatch.setattr(_workspace_validation, "_ask_host_stat", hold)
+    path = f"{_links(project)}/{binding['id']}"
+    repairing = asyncio.create_task(client.post(path + "/repair"))
+    try:
+        await asyncio.wait_for(reached.wait(), 30)
+        assert app.state.scheduled_task_store.get(original.id).state == "paused"
+        paused = await client.post(path + "/pause")
+        assert paused.status_code == 200, paused.text
+        assert paused.json()["desired_state"] == "paused"
+    finally:
+        release.set()
+        result = await repairing
+    assert result.status_code == 200, result.text
+    current = app.state.scheduled_task_store.get(result.json()["manager_task_id"])
+    assert current.state == "paused" and result.json()["desired_state"] == "paused"
+    assert (await client.get(_links(project))).json()["data"][0]["desired_state"] == "paused"
+
+
+@pytest.mark.asyncio
+async def test_resume_after_repair_convergence_is_applied_after_lease_release(make: Any) -> None:
+    """A Resume accepted after Repair's last state snapshot must not strand a paused watcher."""
+    import threading
+
+    from omnigent.db.envelope import FACTORY_ENVELOPE_DOMAIN, open_envelope
+
+    app, client, project, binding, _ = await _manager(make)
+    path = f"{_links(project)}/{binding['id']}"
+    assert (await client.post(path + "/pause")).status_code == 200
+    engine = app.state.factory.beta._engine
+    reached, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def observe_audit(
+        conn: Any, _cursor: Any, sql: str, _params: Any, context: Any, *_: Any
+    ) -> None:
+        if "INSERT INTO beta_factory_events" not in sql:
+            return
+        for row in context.compiled_parameters:
+            event = open_envelope(row["payload"], domain=FACTORY_ENVELOPE_DOMAIN)
+            if event.get("action") == "manager_created":
+                conn.info["hold_repair_release"] = True
+
+    def after_commit(_connection: Any, connection_record: Any) -> None:
+        if connection_record.info.pop("hold_repair_release", False):
+            # The audit commits after convergence, but before Repair releases its marker.
+            loop.call_soon_threadsafe(reached.set)
+            assert release.wait(30), "Resume did not finish while Repair held its marker"
+
+    sa.event.listen(engine.pool, "checkin", after_commit)
+    try:
+        with _sql_hook(engine, observe_audit):
+            repairing = asyncio.create_task(client.post(path + "/repair"))
+            try:
+                await asyncio.wait_for(reached.wait(), 30)
+                current = app.state.factory.beta.get_doc(
+                    project, slack_link.BINDING_KIND, binding["id"]
+                )
+                task_id = current.payload["manager_task_id"]
+                assert current.payload["manager_operation"] is not None
+                assert app.state.scheduled_task_store.get(task_id).state == "paused"
+                resumed = await client.post(path + "/resume")
+                assert resumed.status_code == 200, resumed.text
+                assert resumed.json()["desired_state"] == "active"
+                assert app.state.scheduled_task_store.get(task_id).state == "paused"
+            finally:
+                release.set()
+                repaired = await repairing
+    finally:
+        sa.event.remove(engine.pool, "checkin", after_commit)
+    assert repaired.status_code == 200, repaired.text
+    current = app.state.factory.beta.get_doc(project, slack_link.BINDING_KIND, binding["id"])
+    assert current.payload["manager_operation"] is None
+    assert current.payload["desired_state"] == "active"
+    assert app.state.scheduled_task_store.get(task_id).state == "active"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scheduler_running", [True, False])
+async def test_provisioning_failure_and_interrupted_repair_recover(
+    make: Any, db_uri: str, scheduler_running: bool
+) -> None:
+    """A committed link and a displaced watcher's retirement survive failures before a
+    replacement is created; the displaced watcher stays managed until it is retired.
+    With a running scheduler its long history goes to the scheduler's purge, not Repair."""
+    from unittest.mock import Mock
+
+    from omnigent.factory.beta.slack_manager import manager_configuration
+    from omnigent.server.scheduled.dispatch_scheduler import PersistentTaskScheduler
+
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    _mount_automations(app)
+    tasks, factory = app.state.scheduled_task_store, app.state.factory
+    if scheduler_running:
+        app.state.scheduled_task_scheduler = Mock(spec=PersistentTaskScheduler)
+    with _sql_failure(tasks._engine, "INSERT INTO scheduled_tasks"):
+        linked = await _link(client, project)
+    assert linked.status_code == 200 and linked.json()["manager_state"] == "needs_repair"
+    binding = linked.json()
+    path = f"{_links(project)}/{binding['id']}"
+    repaired = await client.post(path + "/repair")
+    assert repaired.status_code == 200, repaired.text
+    displaced = tasks.get(repaired.json()["manager_task_id"])
+    runs = 500
+    for index in range(runs):
+        tasks.create_run(uuid.uuid4().hex, displaced.id, "succeeded", index)
+    page = tasks._deleted_task_purge_batch_size
+    with _sql_failure(tasks._engine, "INSERT INTO scheduled_tasks"):
+        with pytest.raises(sa.exc.SQLAlchemyError):
+            await client.post(path + "/repair")
+    pending = factory.beta.get_doc(project, slack_link.BINDING_KIND, binding["id"]).payload
+    assert pending["manager_pending_retirement"] == {"v": 1, "task_id": displaced.id}
+    listed = (await client.get(_links(project))).json()["data"][0]
+    assert listed["retiring_manager_task_id"] == displaced.id
+    for refused in (
+        await client.patch(f"/v1/scheduled-tasks/{displaced.id}", json={"name": "Edited"}),
+        await client.delete(f"/v1/scheduled-tasks/{displaced.id}"),
+    ):
+        assert refused.status_code == 409, refused.text
+    assert tasks.get(displaced.id) == displaced
+    recovered = await client.post(path + "/repair")
+    assert recovered.status_code == 200, recovered.text
+    current = tasks.get(recovered.json()["manager_task_id"])
+    assert current.id != displaced.id and current.state == "active"
+    assert current.prompt == manager_configuration(project, binding["id"], CHANNEL)["prompt"]
+    if scheduler_running:
+        # Repair deletes the displaced watcher with one purge page; the scheduler finishes it.
+        assert tasks.get(displaced.id).state == "deleted"
+        assert len(tasks.list_runs(displaced.id, limit=runs)[0]) == runs - page
+        cursor = None
+        for _ in range(runs // page + 2):
+            cursor = tasks.purge_deleted_tasks(after=cursor)
+            if tasks.get(displaced.id) is None:
+                break
+    assert tasks.get(displaced.id) is None
+    payload = factory.beta.get_doc(project, slack_link.BINDING_KIND, binding["id"]).payload
+    assert payload["manager_pending_retirement"] is None
+    assert "retiring_manager_task_id" not in recovered.json()
+    assert (await client.delete(path)).status_code == 200
+    assert _claim(app) is None and tasks.get(current.id) is None
+
+
+@pytest.mark.asyncio
+async def test_link_resends_to_the_lead_replica_without_repair(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Lead on another replica gets one watcher from the client's resend; a client that
+    doesn't resend, and an offline Lead, still get the saved link."""
+    from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
+    from omnigent.server.routes import _host_launch
+    from omnigent.session_host import SessionRoutingTransport
+    from tests.server.scheduled.test_fire import FakeHostRegistry
+
+    app, _, project, _ = await make("factory", opted_in=True, people=True)
+    monkeypatch.setattr(_host_launch, "_host_sharded", True)
+    factory, tasks = app.state.factory, app.state.scheduled_task_store
+    host_id = factory.live_router_session(factory.project(project)).host_id
+    holder = app.state.host_registry
+    elsewhere = FakeHostRegistry(holder.online - {host_id})
+    replicas: list[str] = []
+
+    async def ingress(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        # Host-sharded ingress: only the host's key reaches replica B, which holds its tunnel.
+        keyed = (OMNIGENT_SLICE_KEY_HEADER.lower().encode(), host_id.encode()) in scope["headers"]
+        if keyed and replicas == ["A"]:
+            assert _claim(app) is None
+        registry = holder if keyed else elsewhere
+        app.state.host_registry = app.state.runner_router._host_registry = registry
+        replicas.append("B" if keyed else "A")
+        await app(scope, receive, send)
+
+    def client(transport: httpx.AsyncBaseTransport) -> httpx.AsyncClient:
+        return httpx.AsyncClient(
+            transport=transport, base_url="http://test", headers={"X-Forwarded-Email": ALICE}
+        )
+
+    async with (
+        client(SessionRoutingTransport(transport=httpx.ASGITransport(app=ingress))) as routed,
+        client(httpx.ASGITransport(app=ingress)) as legacy,
+    ):
+        linked = await _link(routed, project)
+        assert linked.status_code == 200, linked.text
+        assert replicas == ["A", "B"] and linked.json()["manager_state"] == "active"
+        watcher = linked.json()["manager_task_id"]
+        # A repeated Link lands anywhere and keeps the one link and its watcher.
+        assert (await _link(routed, project)).json() == linked.json()
+        assert replicas == ["A", "B", "A"]
+        bindings = factory.beta.list_docs(project, slack_link.BINDING_KIND).items
+        assert [doc.key for doc in bindings] == [linked.json()["id"]]
+        assert [task.id for task in tasks.list(owner_user_id=ALICE)] == [watcher]
+
+        old = await _link(legacy, project, "C0LEGACY")
+        app.state.host_store.set_offline(host_id)
+        offline = await _link(routed, project, "C0OFFLINE")
+    for saved, channel, reason in (
+        (old, "C0LEGACY", "The Lead's host is connected to another replica"),
+        (offline, "C0OFFLINE", "The Lead's host is offline; reconnect it and try again"),
+    ):
+        assert saved.status_code == 200, saved.text
+        assert (saved.json()["manager_state"], saved.json()["manager_reason"]) == (
+            "needs_repair",
+            reason,
+        )
+        assert _claim(app, channel) is not None
+    assert replicas == ["A", "B", "A", "A", "A"]
+    assert [task.id for task in tasks.list(owner_user_id=ALICE)] == [watcher]
+
+
+@pytest.mark.asyncio
+async def test_failed_unlink_holds_its_claim_until_retry(make: Any) -> None:
+    """Cleanup failure must retain the claim and polling hold until a retry retires the watcher."""
+    app, client, project, binding, task = await _manager(make)
+    path = f"{_links(project)}/{binding['id']}"
+    with _sql_failure(app.state.scheduled_task_store._engine, "UPDATE scheduled_tasks"):
+        failed = await client.delete(path)
+    assert failed.status_code == 409, failed.text
+    assert _claim(app) is not None
+    assert (await client.delete(path)).status_code == 200
+    assert _claim(app) is None
+    assert app.state.scheduled_task_store.get(task.id) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scheduler_running", [True, False])
+async def test_unlink_leaves_a_long_run_history_to_a_running_scheduler(
+    make: Any, db_uri: str, scheduler_running: bool
+) -> None:
+    """With the persistent scheduler running, its purge clears a watcher's history, not Unlink."""
+    from unittest.mock import Mock
+
+    from omnigent.server.scheduled.dispatch_scheduler import PersistentTaskScheduler
+    from tests._helpers.statements import is_write_statement, recorded_statements
+
+    app, client, project, binding, task = await _manager(make)
+    if scheduler_running:
+        app.state.scheduled_task_scheduler = Mock(spec=PersistentTaskScheduler)
+    tasks = app.state.scheduled_task_store
+    runs = 500
+    for index in range(runs):
+        tasks.create_run(uuid.uuid4().hex, task.id, "succeeded", index)
+    page = tasks._deleted_task_purge_batch_size
+    with recorded_statements(db_uri) as statements:
+        unlinked = await client.delete(f"{_links(project)}/{binding['id']}")
+    assert unlinked.status_code == 200, unlinked.text
+    assert _claim(app) is None
+    run_deletes = [
+        sql
+        for sql in statements
+        if is_write_statement(sql)
+        and sql.lstrip().upper().startswith("DELETE FROM SCHEDULED_TASK_RUNS")
+    ]
+    if not scheduler_running:
+        # Nothing would purge it later, so Unlink drains the history itself, as before.
+        assert len(run_deletes) == runs // page
+        assert tasks.get(task.id) is None
+        return
+    # One purge page, one batched delete; on main the request purged every page.
+    assert len(run_deletes) == 1
+    assert tasks.get(task.id).state == "deleted"
+    assert len(tasks.list_runs(task.id, limit=runs)[0]) == runs - page
+
+    # The scheduler's existing deleted-task purge finishes the history, a page per pass.
+    cursor = None
+    for _ in range(runs // page + 2):
+        cursor = tasks.purge_deleted_tasks(after=cursor)
+        if tasks.get(task.id) is None:
+            break
+    assert tasks.get(task.id) is None
+    assert tasks.list_runs(task.id, limit=runs)[0] == []
+
+
+@pytest.mark.asyncio
+async def test_unlink_deferring_history_keeps_its_grant_cleanup_outcome(make: Any) -> None:
+    """Leaving history to the scheduler doesn't turn a grant cleanup failure into a 409."""
+    from unittest.mock import Mock
+
+    from omnigent.server.scheduled.dispatch_scheduler import PersistentTaskScheduler
+
+    app, client, project, binding, _task = await _manager(make)
+    app.state.scheduled_task_scheduler = Mock(spec=PersistentTaskScheduler)
+    permissions = app.state.factory.slack_manager_permissions
+    # Grant cleanup's batch reads and deletes fail in the real store's transaction.
+    with _sql_failure(permissions._engine, "scheduled_task_shares"):
+        unlinked = await client.delete(f"{_links(project)}/{binding['id']}")
+    assert unlinked.status_code == 200, unlinked.text
+    assert _claim(app) is None
+    audit = (await client.get(f"/v1/projects/{project}/slack/audit")).json()["data"]
+    assert "manager_removed_grant_cleanup_failed" in [event["action"] for event in audit]
+
+
+def _features(app: FastAPI, features: str) -> None:
+    from omnigent.server.feature_flags import resolve_feature_flags
+
+    app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": features})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "permalink, accepted",
+    [
+        ("https://slack.com/archives/C0FACTORY/p1700000000000100", True),
+        ("https://slack.example.com/archives/C0FACTORY/p1700000000000100", False),
+        ("https://slack.com/archives/C0UNLINKED/p1700000000000100", False),
+        ("https://slack.com/archives/C0OTHER/p1700000000000100", False),
+    ],
+)
+async def test_ticket_thread_labels_validate_both_writes_against_live_links(
+    make: Any, db_uri: str, permalink: str, accepted: bool
+) -> None:
+    """Real create/edit routes reject forged destinations before saving a durable label."""
+    _app, client, project, _ = await make("factory", opted_in=True, people=True)
+    binding = (await _link(client, project)).json()["id"]
+    other = await _project(client, db_uri)
+    await _link(client, other, "C0OTHER")
+    path = f"/v1/projects/{project}/tickets"
+    existing = await client.post(path, json={"title": "Existing Slack request"})
+    assert existing.is_success, existing.text
+    label = {"key": "slack-thread", "value": permalink}
+    for method, url, body in (
+        ("POST", path, {"title": "Slack request", "labels": [label]}),
+        ("PATCH", f"{path}/{existing.json()['id']}", {"add_labels": [label]}),
+    ):
+        response = await client.request(method, url, json=body)
+        if accepted:
+            assert response.is_success, response.text
+            assert label in response.json()["labels"]
+        else:
+            assert response.status_code == 400, response.text
+            assert response.json()["error"]["code"] == "invalid_input"
+    if accepted:
+        assert (await client.delete(f"{_links(project)}/{binding}")).is_success
+        refused = await client.patch(
+            f"{path}/{existing.json()['id']}", json={"add_labels": [label]}
+        )
+        assert refused.status_code == 400, refused.text
+
+
+# ── A connected-host Repair carries the replaced manager's checkpoint ─────────
+
+
+# Guards the checkpoint a connected Repair carries: once, into the first run only, kept by a
+# second Repair; a reviewer would miss it because the stored cursor and the per-run note differ.
+@pytest.mark.asyncio
+async def test_a_connected_repair_carries_the_checkpoint_into_the_first_prompt(
+    make: Any,
+) -> None:
+    from omnigent.entities import MessageData, NewConversationItem
+
+    app, client, project, binding, original = await _manager(make)
+    checked = (datetime.now(UTC) - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    reply = MessageData(
+        role="assistant",
+        agent="manager",
+        content=[{"type": "output_text", "text": f"Done.\n\nCHECKED_THROUGH: {checked}"}],
+    )
+    app.state.factory.conversation_store.append(
+        original.session_id, [NewConversationItem(type="message", response_id="t", data=reply)]
+    )
+
+    def stored() -> Any:
+        doc = app.state.factory.beta.get_doc(project, slack_link.BINDING_KIND, binding["id"])
+        return doc.payload["slack_checked_through"]
+
+    result = await client.post(f"{_links(project)}/{binding['id']}/repair")
+    assert result.status_code == 200, result.text
+    assert result.json()["manager_residual"].startswith("Deliveries the replaced manager")
+    replacement = app.state.scheduled_task_store.get(result.json()["manager_task_id"])
+    prompts: list[str] = []
+    await _fire(app, replacement, prompts=prompts)
+    await _fire(app, replacement, prompts=prompts)
+    assert f"checked Slack through CHECKED_THROUGH: {checked}" in prompts[0]
+    assert checked not in prompts[1]
+    # A second Repair, before the replacement wrote a reply of its own, keeps the cursor.
+    again = await client.post(f"{_links(project)}/{binding['id']}/repair")
+    assert again.status_code == 200, again.text
+    assert stored() == checked
+
+
+# Queries one bound connected poll runs, excluding connection PRAGMAs.
+BOUND_CONNECTED_POLL_STATEMENTS = 47
+
+
+# Guards the connected-host poll's cost; a reviewer would miss an added per-poll read because
+# the gate change looks behaviour-neutral.
+@pytest.mark.asyncio
+async def test_a_bound_connected_watcher_poll_runs_the_same_statements(make: Any) -> None:
+    app, _client, _project, _binding, task = await _manager(make)
+    await _fire(app, task)
+    # Real polls are minutes apart, so each one writes its last_run_at stamp.
+    app.state.scheduled_task_store.update(task.id, last_run_at=1)
+    with recorded_statements(engines=[sa.Engine]) as statements:
+        delivered, _run = await _fire(app, task)
+    assert len(delivered) == 1
+    # A fresh pooled connection's PRAGMAs depend on pool timing, not on the poll's work.
+    queries = [sql for sql in statements if not sql.startswith("PRAGMA")]
+    assert len(queries) == BOUND_CONNECTED_POLL_STATEMENTS, "\n".join(queries)

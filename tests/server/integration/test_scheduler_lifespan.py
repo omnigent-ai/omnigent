@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
@@ -279,7 +280,9 @@ async def test_lifespan_database_switch_dispatches_claim_and_drains(
     async with app.router.lifespan_context(app):
         scheduler = app.state.scheduled_task_scheduler
         assert isinstance(scheduler, PersistentTaskScheduler)
-        for name, value in settings.model_dump(exclude={"startup_retry_seconds"}).items():
+        for name, value in settings.model_dump(
+            exclude={"startup_retry_seconds", "host_reconnect_grace_seconds"}
+        ).items():
             assert getattr(scheduler, f"_{name}") == value
         new_task = store.create(
             _uid("new-dispatch"), "new", "prompt", "FREQ=DAILY", None, _uid("agent"), "UTC"
@@ -307,12 +310,17 @@ async def test_dispatch_hooks_pass_the_live_switch_and_interval_to_the_scheduler
     def poll_interval() -> float:
         return 5
 
+    def fire_stagger() -> float:
+        return 120
+
     app = _build_app(
         db_uri,
         tmp_path,
         scheduled_task_store=store,
         dispatch=ScheduledTaskDispatchHooks(
-            dispatch_enabled=dispatch_enabled, poll_interval=poll_interval
+            dispatch_enabled=dispatch_enabled,
+            poll_interval=poll_interval,
+            fire_stagger=fire_stagger,
         ),
     )
     async with app.router.lifespan_context(app):
@@ -320,6 +328,46 @@ async def test_dispatch_hooks_pass_the_live_switch_and_interval_to_the_scheduler
         assert isinstance(scheduler, PersistentTaskScheduler)
         assert scheduler._dispatch_enabled is dispatch_enabled
         assert scheduler._poll_interval is poll_interval
+        assert scheduler._fire_stagger is fire_stagger
+
+
+async def test_the_trigger_poll_policy_sets_a_saved_trigger_s_first_check(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.entities import ScheduledTask
+    from omnigent.stores.scheduled_task_store import sqlalchemy_store
+
+    monkeypatch.setenv("OMNIGENT_FEATURES", "automations_v2")
+    # Half past the hour, so the hourly schedule's next occurrence is not sooner.
+    monkeypatch.setattr(sqlalchemy_store, "now_epoch", lambda: 1_800_000_000 + 30 * 60)
+    store = SqlAlchemyScheduledTaskStore(db_uri)
+
+    def trigger_poll_policy() -> Callable[[ScheduledTask], int]:
+        return lambda task: 300
+
+    app = _build_app(
+        db_uri,
+        tmp_path,
+        scheduled_task_store=store,
+        dispatch=ScheduledTaskDispatchHooks(trigger_poll_policy=trigger_poll_policy),
+    )
+    async with app.router.lifespan_context(app):
+        await app.state.scheduled_task_scheduler.poll_once()
+        task = store.create(
+            scheduled_task_id=_uid("trigger"),
+            name="trigger",
+            prompt="This automation watches Jira and starts one Omnigent session per new item.",
+            rrule="FREQ=HOURLY",
+            user_id=None,
+            agent_id=_uid("agent-1"),
+            timezone="UTC",
+            session_mode="continue",
+        )
+
+    assert task.next_run_at == task.created_at + 300
 
 
 @pytest.mark.parametrize("features", ["-automations_v2", "automations_v2,-automations_v2"])

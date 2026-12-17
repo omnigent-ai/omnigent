@@ -103,12 +103,16 @@ describe("FileCommandMenuAt placement", () => {
     const root = document.createElement("div");
     document.body.append(root);
     setEmbedRoot(root);
-    openMenu({ onOpenInNewTab: () => {} });
-    await screen.findByRole("menu");
+    const { row } = openMenu({ onOpenInNewTab: () => {} });
+    const menu = await screen.findByRole("menu");
     const anchors = [...document.querySelectorAll<HTMLElement>("span.fixed")].filter(
       (span) => span.style.left === "10px" && span.style.top === "20px",
     );
     expect(anchors).toHaveLength(1);
     expect(root).toContainElement(anchors[0]!);
+    fireEvent.keyDown(menu, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    await act(nextFrame);
+    expect(row).toHaveFocus();
   });
 });

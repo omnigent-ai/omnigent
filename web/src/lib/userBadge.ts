@@ -4,16 +4,21 @@
 // (presence stack, message attribution) and across sessions/devices —
 // no profile store needed.
 
+const WORD_CHARACTER = /[\p{L}\p{N}]/u;
+
 /**
  * Initials for a user's avatar circle, from the email local part or a name.
- * `"alice.smith@x.com"` → `"AS"`, `"bob@x.com"` → `"B"`, `"Platform Engineer"` → `"PE"`.
+ * `"alice.smith@x.com"` → `"AS"`, `"bob@x.com"` → `"B"`, `"Platform Engineer"` → `"PE"`,
+ * `"UI / UX Reviewer"` → `"UU"`, `"Engineer 2"` → `"E2"`.
  */
 export function userInitials(userId: string): string {
   const localPart = userId.split("@", 1)[0] ?? userId;
-  const segments = localPart.split(/[\s._\-+]+/).filter(Boolean);
-  if (segments.length === 0) return localPart.slice(0, 1).toUpperCase();
-  if (segments.length === 1) return segments[0]!.slice(0, 1).toUpperCase();
-  return (segments[0]!.slice(0, 1) + segments[1]!.slice(0, 1)).toUpperCase();
+  // Each segment's first letter or digit; a segment with neither, like a lone "/", is skipped.
+  const initials = localPart
+    .split(/[\s._\-+]+/)
+    .flatMap((segment) => WORD_CHARACTER.exec(segment)?.[0] ?? []);
+  if (initials.length === 0) return localPart.slice(0, 1).toUpperCase();
+  return initials.slice(0, 2).join("").toUpperCase();
 }
 
 // Per-user accent slots drawn from the app's own design tokens (see
