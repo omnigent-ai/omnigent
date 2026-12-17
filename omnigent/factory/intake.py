@@ -27,6 +27,7 @@ from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.server import factory_turn_cap
 from omnigent.server.auth import LEVEL_EDIT
 from omnigent.server.schemas import SessionEventInput
+from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.tools.builtins.session_message import SESSION_MESSAGE_MAX_CHARS
 
 AUDIT_STREAM = "ticket_intakes"
@@ -148,10 +149,13 @@ def queued_lead_source(
         conversation=source,
         label_keys=COORDINATION_LABEL_KEYS,
     )
-    for project, expected in ((own, source.id), (target, session_id)):
-        lead = factory.identities.get_identity(project.id, LEAD_IDENTITY_UUID)
-        if lead is None or lead.active_session_id != expected:
-            raise not_found()
+    # agent_caller verifies that the source still holds this role.
+    if source.labels.get(PROJECT_IDENTITY_LABEL_KEY) != LEAD_IDENTITY_UUID:
+        raise not_found()
+    lead = factory.identities.get_identity(target.id, LEAD_IDENTITY_UUID)
+    if lead is None or lead.active_session_id != session_id:
+        raise not_found()
+    for project in (own, target):
         if (factory.project_level(project, person) or 0) < LEVEL_EDIT:
             raise not_found()
     return own

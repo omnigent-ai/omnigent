@@ -380,6 +380,11 @@ async def test_agent_writes_to_another_board_need_the_link(
         ("replay-rollover", None),
         ("replay-unlinked", None),
         ("replay-side-chat", None),
+        ("replay-source-label", None),
+        ("replay-source-rollover", None),
+        ("replay-editor-source", None),
+        ("replay-editor-target", None),
+        ("replay-editor-caps-off", None),
         ("unlinked", "Project not found"),
         ("viewer", "Editor on both projects"),
         ("inactive", "File a ticket instead"),
@@ -394,18 +399,18 @@ async def test_linked_lead_message(
 ) -> None:
     app = board.client._transport.app
     replay_refused = case.startswith("replay-")
-    if case not in {"caps-off", "owner"} and not replay_refused:
-        app.state.feature_flags = resolve_feature_flags(
-            {"OMNIGENT_FEATURES": "factory,factory_forwarded_turn_caps"}
-        )
     owner, person = BOB, ALICE
     if case in {"same-owner", "viewer", "owner"} or replay_refused:
         owner = ALICE
         board.target = await _project(board.client, db_uri)
-        if case in {"same-owner", "viewer"}:
+        if case in {"same-owner", "viewer"} or case.startswith("replay-editor-"):
             person = BOB
             _grant(db_uri, board.source, ALICE, person, LEVEL_EDIT)
     if person != owner:
+        if case != "caps-off":
+            app.state.feature_flags = resolve_feature_flags(
+                {"OMNIGENT_FEATURES": "factory,factory_forwarded_turn_caps"}
+            )
         _grant(db_uri, board.target, owner, person, LEVEL_READ if case == "viewer" else LEVEL_EDIT)
     if case == "worker":
         board.agent = _agent_in(db_uri, board.source)
@@ -478,6 +483,18 @@ async def test_linked_lead_message(
         assert board.factory.identities.delete_project_identities(board.target)
     elif case == "replay-rollover":
         assert board.factory.identities.set_active_session(board.target, LEAD_IDENTITY_UUID, None)
+    elif case == "replay-source-rollover":
+        assert board.factory.identities.set_active_session(board.source, LEAD_IDENTITY_UUID, None)
+    elif case == "replay-source-label":
+        conversations.delete_label(board.session_id, PROJECT_IDENTITY_LABEL_KEY)
+    elif case == "replay-editor-source":
+        _grant(db_uri, board.source, owner, person, None)
+    elif case == "replay-editor-target":
+        # Keep session access so only the project grant can block delivery.
+        SqlAlchemyPermissionStore(db_uri).grant(person, target, LEVEL_EDIT)
+        _grant(db_uri, board.target, owner, person, None)
+    elif case == "replay-editor-caps-off":
+        app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
     elif case == "replay-unlinked":
         board.factory.settings.update(
             board.target, actor_user_id=owner, changes={"board_readers": []}
