@@ -10965,6 +10965,7 @@ async def _auto_create_claude_terminal(
     from omnigent.harness_startup_config import (  # noqa: FlagLocalImports
         resolve_harness_args,
         resolve_harness_command,
+        resolve_harness_env,
     )
 
     _harness_cfg = load_effective_config(workspace=workspace)
@@ -10986,7 +10987,7 @@ async def _auto_create_claude_terminal(
             ),
             command=launch_command,
             args=list(args),
-            env=env,
+            env={**resolve_harness_env("claude-native", _harness_cfg), **env},
             # Names to strip (see ``_claude_terminal_env_unset``). Dropping
             # ``DATABRICKS_CONFIG_PROFILE`` matters because Claude's MCP servers
             # inherit this env and several build ``WorkspaceClient`` without pinning

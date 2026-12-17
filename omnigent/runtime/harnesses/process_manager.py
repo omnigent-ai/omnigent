@@ -1372,7 +1372,22 @@ class HarnessProcessManager:
         # control-plane auth secret is stripped first so the agent
         # payload running in the harness can't impersonate the runner.
         # See ``_build_harness_spawn_env``.
-        effective_env: dict[str, str] = _build_harness_spawn_env(env)
+        from omnigent.config import load_global_config
+        from omnigent.harness_startup_config import resolve_harness_env
+
+        configured_env = resolve_harness_env(harness, load_global_config())
+        # The CLI filters inherited variables; explicitly configured names are
+        # grants, while per-session control variables retain precedence.
+        overrides = {**configured_env, **(env or {})}
+        if configured_env:
+            passthrough = overrides.get(
+                "OMNIGENT_RUNNER_ENV_PASSTHROUGH",
+                os.environ.get("OMNIGENT_RUNNER_ENV_PASSTHROUGH", ""),
+            )
+            passthrough_names = [name for name in passthrough.split(",") if name]
+            passthrough_names.extend(configured_env)
+            overrides["OMNIGENT_RUNNER_ENV_PASSTHROUGH"] = ",".join(passthrough_names)
+        effective_env: dict[str, str] = _build_harness_spawn_env(overrides)
         # S1 (security): on Windows the harness IPC is a loopback-TCP listener
         # reachable by any local process, so mint a fresh per-spawn bearer token
         # as the access boundary the uid-isolated UDS provides on POSIX. This is

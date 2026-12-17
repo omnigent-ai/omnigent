@@ -928,7 +928,7 @@ class TerminalEnvSpec:
 
     command: str | None = None
     args: list[str] = field(default_factory=list)
-    env: dict[str, str] = field(default_factory=dict)
+    env: dict[str, str] = field(default_factory=dict, repr=False)
     env_unset: list[str] = field(default_factory=list)
     inherit_env: bool = True
     os_env: OSEnvSpec | str | None = None

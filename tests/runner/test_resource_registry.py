@@ -645,6 +645,17 @@ async def test_terminal_resource_role_is_private_and_cleared_on_close(
     :param monkeypatch: Pytest monkeypatch fixture.
     :returns: None.
     """
+    from omnigent import config
+
+    monkeypatch.setattr(
+        config,
+        "load_global_config",
+        lambda: {
+            "harness": {
+                "codex-native": {"env": {"EXAMPLE_SETTING": "configured", "KEEP_ME": "overridden"}}
+            }
+        },
+    )
     terminal_registry = TerminalRegistry()
     registry = SessionResourceRegistry(terminal_registry=terminal_registry)
     instance = make_test_terminal_instance("codex", "main", tmp_path)
@@ -673,6 +684,7 @@ async def test_terminal_resource_role_is_private_and_cleared_on_close(
             "OMNIGENT_CLIENT_SURFACE": "desktop",
             "OMNIGENT_EXECUTION_SOURCE": "automation",
             "KEEP_ME": "present",
+            "EXAMPLE_SETTING": "configured",
         }
         terminal_registry._by_conversation.setdefault(conversation_id, {})[
             (terminal_name, session_key)

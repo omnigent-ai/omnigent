@@ -9,8 +9,50 @@ from omnigent.harness_startup_config import (
     resolve_harness_args,
     resolve_harness_command,
     resolve_harness_config,
+    resolve_harness_env,
     resolve_harness_path,
 )
+
+
+def test_harness_env_is_per_harness_and_resolves_aliases() -> None:
+    cfg = {
+        "harness": {
+            "claude": {"env": {"EXAMPLE_SETTING": "claude", "EMPTY": ""}},
+            "codex-native": {"env": {"EXAMPLE_SETTING": "codex"}},
+        }
+    }
+    assert resolve_harness_env("claude-sdk", cfg) == {"EXAMPLE_SETTING": "claude", "EMPTY": ""}
+    assert resolve_harness_env("codex-native", cfg) == {"EXAMPLE_SETTING": "codex"}
+    assert resolve_harness_env("pi", cfg) == {}
+
+
+@pytest.mark.parametrize("env", [{"BAD,NAME": "private-value"}, {"NAME": 123}, {"X": "bad\0"}])
+def test_invalid_harness_env_does_not_display_values(
+    env: object, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = {"harness": {"claude-sdk": {"env": env}}}
+    assert resolve_harness_env("claude-sdk", cfg) == {}
+    assert "private-value" not in capsys.readouterr().err
+
+
+def test_harness_env_never_overrides_runner_auth_or_codex_denylist() -> None:
+    from omnigent.runner.identity import RUNNER_AUTH_SECRET_ENV_VARS
+
+    secret_name = next(iter(RUNNER_AUTH_SECRET_ENV_VARS))
+    cfg = {
+        "harness": {
+            "codex": {
+                "env": {
+                    secret_name: "private",
+                    "OPENAI_API_KEY": "private",
+                    "OMNIGENT_RUNNER_ENV_PASSTHROUGH": "private",
+                    "ALLOWED": "value",
+                }
+            }
+        }
+    }
+    assert resolve_harness_env("codex", cfg) == {"ALLOWED": "value"}
+
 
 # ── resolve_harness_config ───────────────────────────────────────────
 

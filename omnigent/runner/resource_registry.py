@@ -89,6 +89,23 @@ KIMI_NATIVE_TERMINAL_ROLE = "kimi-native"
 HERMES_NATIVE_TERMINAL_ROLE = "hermes-native"
 DEVIN_NATIVE_TERMINAL_ROLE = "devin-native"
 
+_HARNESS_TERMINAL_ROLES = frozenset(
+    {
+        CODEX_NATIVE_TERMINAL_ROLE,
+        CLAUDE_NATIVE_TERMINAL_ROLE,
+        PI_NATIVE_TERMINAL_ROLE,
+        OPENCODE_NATIVE_TERMINAL_ROLE,
+        CURSOR_NATIVE_TERMINAL_ROLE,
+        KIRO_NATIVE_TERMINAL_ROLE,
+        GOOSE_NATIVE_TERMINAL_ROLE,
+        ANTIGRAVITY_NATIVE_TERMINAL_ROLE,
+        QWEN_NATIVE_TERMINAL_ROLE,
+        KIMI_NATIVE_TERMINAL_ROLE,
+        HERMES_NATIVE_TERMINAL_ROLE,
+        DEVIN_NATIVE_TERMINAL_ROLE,
+    }
+)
+
 #: Terminal roles whose PTY-activity watcher drives the session's working
 #: status (pane activity → ``running``, quiescence → ``idle``), not just the
 #: activity badge. These are the native agent terminals whose ``run_turn`` injects
@@ -1717,7 +1734,16 @@ class SessionResourceRegistry:
 
         from omnigent.terminals.registry import TerminalExitedDuringLaunch
 
-        spec = replace(spec, env={**spec.env, **self.client_surface_env(session_id)})
+        configured_env: dict[str, str] = {}
+        if resource_role is not None and resource_role in _HARNESS_TERMINAL_ROLES:
+            from omnigent.config import load_global_config
+            from omnigent.harness_startup_config import resolve_harness_env
+
+            configured_env = resolve_harness_env(resource_role, load_global_config())
+        spec = replace(
+            spec,
+            env={**configured_env, **spec.env, **self.client_surface_env(session_id)},
+        )
         launch_options: _TerminalLaunchOptions = {}
         if resource_role == CLAUDE_NATIVE_TERMINAL_ROLE and self._feature_flags.enabled(
             Feature.CLAUDE_OSC_STATUS
