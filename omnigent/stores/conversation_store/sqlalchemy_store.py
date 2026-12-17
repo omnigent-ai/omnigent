@@ -121,6 +121,7 @@ from omnigent.stores.conversation_store import (
     _FORK_ONLY_DROPPED_LABEL_KEYS,
     _INSTANCE_SCOPED_LABEL_KEYS,
     _SANDBOX_REPO_LABEL_KEY,
+    _SANDBOX_REQUESTED_HOST_ID_LABEL_KEY,
     ARCHIVED_AT_LABEL_KEY,
     AUTO_COMPACT_WINDOW_LABEL_KEY,
     CREATED_BY_SESSION_LABEL_KEY,
@@ -7765,6 +7766,27 @@ class SqlAlchemyConversationStore(ConversationStore):
                 if reuse:
                     target.host_id, target.workspace = source.host_id, source.workspace
                     target.git_branch = source.git_branch
+                    # Move only this host's routing marker so internal wakes keep its shard.
+                    routing_key = _SANDBOX_REQUESTED_HOST_ID_LABEL_KEY
+                    move_marker = (
+                        update(SqlConversationLabel)
+                        .where(
+                            SqlConversationLabel.workspace_id == workspace,
+                            SqlConversationLabel.conversation_id == source_id,
+                            SqlConversationLabel.key == routing_key,
+                            SqlConversationLabel.value == host.host_id,
+                        )
+                        .values(conversation_id=target_id, updated_at=now_epoch())
+                        .execution_options(synchronize_session=False)
+                    )
+                    if self._conv_engine.dialect.name in ("mysql", "mariadb"):
+                        move_marker = move_marker.where(
+                            _mysql_byte_exact(SqlConversationLabel.key)
+                            == _mysql_byte_exact(literal(routing_key)),
+                            _mysql_byte_exact(SqlConversationLabel.value)
+                            == _mysql_byte_exact(literal(host.host_id)),
+                        )
+                    conversations.execute(move_marker)
                 # Deferred archive skips the host runner stop only once no live runner remains.
                 source.host_id = source.workspace = source.git_branch = None
                 _bind_runner(source, None)
