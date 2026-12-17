@@ -381,6 +381,9 @@ class _OwnershipStore:
     def list_conversations_by_runner_id(self, runner_id: str) -> list[Any]:
         return [conv for conv in self.conversations.values() if conv.runner_id == runner_id]
 
+    def list_all_conversations_by_runner_id(self, runner_id: str) -> list[Any]:
+        return self.list_conversations_by_runner_id(runner_id)
+
     def replace_runner_id(self, session_id: str, runner_id: str) -> Any:
         self.rebinds.append((session_id, runner_id))
         self.conversations[session_id].runner_id = runner_id

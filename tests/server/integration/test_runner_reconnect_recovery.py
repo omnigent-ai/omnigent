@@ -482,10 +482,10 @@ async def test_unreadable_bundle_does_not_block_other_sessions_on_old_runner(
 
     monkeypatch.setattr(_globals, "_runner_router", router)
     store = router._conversation_store
-    list_bound = store.list_conversations_by_runner_id
+    list_bound = store.list_all_conversations_by_runner_id
     monkeypatch.setattr(
         store,
-        "list_conversations_by_runner_id",
+        "list_all_conversations_by_runner_id",
         lambda rid: sorted(list_bound(rid), key=lambda row: row.id != failed.id),
     )
     requested: list[str] = []
@@ -620,7 +620,7 @@ async def test_failed_binding_batch_does_not_strand_later_roots(
     failed, healthy = [_create_session(app, agent.id) for _ in range(2)]
     store = app.state.runner_router._conversation_store
     get_many = store.get_conversations
-    list_bound = store.list_conversations_by_runner_id
+    list_bound = store.list_all_conversations_by_runner_id
     failure = OperationalError("binding lookup", {}, RuntimeError("database unavailable"))
 
     def failed_batch_first(runner_id: str) -> list[Conversation]:
@@ -632,7 +632,7 @@ async def test_failed_binding_batch_does_not_strand_later_roots(
         return get_many(ids)
 
     monkeypatch.setattr(store, "get_conversations", read_bindings)
-    monkeypatch.setattr(store, "list_conversations_by_runner_id", failed_batch_first)
+    monkeypatch.setattr(store, "list_all_conversations_by_runner_id", failed_batch_first)
     requested: list[str] = []
 
     async def respond(request: httpx.Request) -> httpx.Response:
@@ -686,7 +686,7 @@ async def test_reconnect_skips_root_rebound_before_initialization(
         result = await asyncio.to_thread(call, *args, **kwargs)
         if (
             phase == "listing"
-            and call == store.list_conversations_by_runner_id
+            and call == store.list_all_conversations_by_runner_id
             and any(row.id == moved.id for row in result)
         ):
             await asyncio.to_thread(rebind_subtree)
