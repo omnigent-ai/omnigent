@@ -1,19 +1,9 @@
-"""E2E: forking a long session doesn't slow down every other session's requests.
+"""E2E: forking a long session keeps other sessions' requests responsive.
 
-A fork copies the source's whole history in a worker thread. That thread holds
-the GIL for as long as the copy runs Python: for a 10k-item session that was
-about 1.5 s, most of it SQLAlchemy compiling a fresh multi-row INSERT for every
-chunk of rows. Meanwhile each request on any other session that hops to a
-thread for its database read waits behind the fork thread for the GIL, on
-every hop. A user with another session open sees it load several times slower
-while anyone forks a long chat.
-
-The server is real and runs on SQLite. The test imports a 10k-item coding
-session and a small unrelated one, then probes the unrelated session's
-snapshot (``GET /v1/sessions/{id}``) and the web sidebar's updates socket back
-to back. It records a quiet window, then forks the long session three times,
-and requires each probe's median during the forks to stay within a small
-multiple of its quiet median.
+Long-history forks must not stall unrelated REST and WebSocket reads on a real
+SQLite server. The test imports a 10k-item session and a small unrelated one,
+probes the unrelated session's snapshot and updates socket, and requires each
+probe's median during three forks to stay near its quiet median.
 
 Run: uv run --no-sync pytest tests/e2e/test_long_session_fork_responsiveness_e2e.py -v -s
 """
