@@ -154,6 +154,7 @@ from omnigent.server.host_registry import (
 )
 from omnigent.server.journal_markers import record_todo_markers
 from omnigent.server.launch_resolver import (  # noqa: F401
+    AUTO_HARNESS_SENTINEL,
     _derive_terminal_launch_args_from_spec,
     _spec_config_flag_explicitly_disabled,
     _spec_config_flag_explicitly_enabled,
@@ -2681,9 +2682,6 @@ def _validated_harness_override_executor_type(agent: Agent) -> None:
 #: ``executor.config`` key by which a spec hands its brain harness to Smart
 #: Routing. ``auto`` is the only accepted value.
 SMART_ROUTING_HARNESS_CONFIG_KEY = "smart_routing_harness"
-
-#: The ``harness_override`` sentinel meaning "the router picks the harness".
-AUTO_HARNESS_SENTINEL = "auto"
 
 
 def _validated_spec_smart_routing_harness(spec: AgentSpec) -> str | None:

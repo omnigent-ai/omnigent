@@ -73,6 +73,7 @@ from omnigent.native.permission_modes import (
 )
 from omnigent.server.auth import LEVEL_MANAGE
 from omnigent.server.launch_resolver import (
+    AUTO_HARNESS_SENTINEL,
     _derive_terminal_launch_args_from_spec,
     _spec_harness,
     canonical_harness_override,
@@ -224,7 +225,7 @@ class _RoleAgents:
         ):
             return
         harness, _ = self.launch(selected if isinstance(selected, str) else None, proposed, name)
-        if mode is not None:
+        if mode is not None and harness is not None:
             role_create_permission_args(harness, mode)
 
     def launch(
@@ -254,11 +255,18 @@ class _RoleAgents:
                 raise OmnigentError(
                     "A role's harness must be a string", code=ErrorCode.INVALID_INPUT
                 )
-            if override != "auto":
+            if override != AUTO_HARNESS_SENTINEL:
                 override = canonical_harness_override(override)
             if spec is not None:
-                require_harness_override_executor(agent, spec, auto=override == "auto")
-        harness = resolve_launch_harness(agent, override, spec)
+                require_harness_override_executor(
+                    agent, spec, auto=override == AUTO_HARNESS_SENTINEL
+                )
+        # Smart Routing chooses a concrete permission vocabulary only at Start.
+        harness = (
+            None
+            if override == AUTO_HARNESS_SENTINEL
+            else resolve_launch_harness(agent, override, spec)
+        )
         if spec is not None:
             require_spec_keeps_approval(spec, name, harness_override=harness)
         return harness, spec
@@ -278,8 +286,10 @@ class _RoleAgents:
             harness, spec = self.launch(
                 identity.agent_id, identity.session_overrides, identity.name, memory_only=True
             )
-            # An override is unverified until the executor type is known.
-            if spec is None and settings.get("harness") is not None:
+            # A pending route or unverified executor has no permission vocabulary yet.
+            if (spec is None and settings.get("harness") is not None) or (
+                spec is not None and harness is None
+            ):
                 return unknown
             view["effective_harness"] = harness
             modes = PERMISSION_LAUNCH_ARGS.get(harness or "", {})

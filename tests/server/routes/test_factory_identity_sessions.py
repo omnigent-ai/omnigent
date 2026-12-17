@@ -4299,6 +4299,48 @@ async def test_default_agent_checks_modes_until_suppressed(
 
 
 @pytest.mark.parametrize(
+    ("stored_overrides", "proposed_overrides"),
+    [
+        ({}, {"harness": "auto"}),
+        ({"harness": "auto"}, {"harness": "auto", "permission_mode": "plan"}),
+    ],
+    ids=["save-smart-routing", "change-mode-with-smart-routing"],
+)
+async def test_smart_routing_role_settings_wait_for_a_concrete_harness(
+    client_for: Any,
+    db_uri: str,
+    stored_overrides: dict[str, Any],
+    proposed_overrides: dict[str, Any],
+) -> None:
+    client = client_for("factory")
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    identities = SqlAlchemyProjectIdentityStore(db_uri)
+    identities.update_identity(
+        project_id,
+        identity_id,
+        actor_user_id=ALICE,
+        agent_id=NATIVE_AGENT_ID,
+        session_overrides=stored_overrides,
+    )
+    saved = await client.patch(
+        f"/v1/projects/{project_id}/identities/{identity_id}",
+        json={"session_overrides": proposed_overrides},
+        headers=HEADERS,
+    )
+    assert saved.status_code == 200, saved.text
+    stored = identities.get_identity(project_id, identity_id)
+    assert stored is not None and stored.session_overrides == proposed_overrides
+    listing = await client.get(f"/v1/projects/{project_id}/identities", headers=HEADERS)
+    assert listing.status_code == 200, listing.text
+    role = next(item for item in listing.json()["data"] if item["id"] == identity_id)
+    for view in (saved.json(), role):
+        assert view["saved_permission_mode"] == proposed_overrides.get("permission_mode")
+        assert view["effective_harness"] is None
+        assert view["effective_permission_mode"] is None
+        assert view["available_permission_modes"] == []
+
+
+@pytest.mark.parametrize(
     "bundle",
     [
         "missing",

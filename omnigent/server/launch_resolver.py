@@ -31,6 +31,9 @@ _ANTIGRAVITY_NATIVE_HARNESS = ANTIGRAVITY_NATIVE_CODING_AGENT.harness
 _MAX_TERMINAL_LAUNCH_ARGS = 256
 _MAX_TERMINAL_LAUNCH_ARG_LEN = 4096
 
+#: The ``harness_override`` sentinel meaning "the router picks the harness".
+AUTO_HARNESS_SENTINEL = "auto"
+
 
 def canonical_harness_override(value: str) -> str:
     """Validate a concrete override and preserve the selected ACP agent."""
