@@ -18,6 +18,10 @@ import {
   DropdownMenuItem,
 } from "@/components/ui/dropdown-menu";
 import { outputFilePathAtOffset } from "./outputFilePath";
+import { FileCommandMenuItem } from "./FileCommandMenuItem";
+import { useFileActionHostMounted } from "./fileActionStore";
+import { type FileCommandTarget, useFileCommandTarget } from "./target";
+import { useFileCommandsForTarget } from "./useFileCommands";
 
 /** A path menu for plain chat text and tool output, resolved only on right-click. */
 export function useOutputFilePathMenu() {
@@ -104,6 +108,49 @@ export function FilePathContextMenu({
       </ContextMenuContent>
     </ContextMenu>
   );
+}
+
+/** Workspace markdown links use shared actions when their file action host is mounted. */
+export function WorkspaceFileLinkContextMenu({
+  copyPath,
+  path,
+  directory,
+  onOpen,
+  children,
+}: {
+  copyPath: string;
+  path: string | null;
+  directory: boolean;
+  onOpen: (() => void) | null;
+  children: ReactElement;
+}) {
+  const hostMounted = useFileActionHostMounted();
+  const target = useFileCommandTarget(path, { directory });
+  if (!hostMounted || !target || target.relativePath === null) {
+    return <FilePathContextMenu copyPath={copyPath}>{children}</FilePathContextMenu>;
+  }
+  return (
+    <ContextMenu>
+      <ContextMenuTrigger asChild>{children}</ContextMenuTrigger>
+      <ContextMenuContent onClick={(event) => event.stopPropagation()}>
+        <WorkspaceFileLinkMenuItems target={target} onOpen={onOpen} />
+      </ContextMenuContent>
+    </ContextMenu>
+  );
+}
+
+/** Derive shared file actions only while the markdown link's menu is open. */
+function WorkspaceFileLinkMenuItems({
+  target,
+  onOpen,
+}: {
+  target: FileCommandTarget;
+  onOpen: (() => void) | null;
+}) {
+  const { commands, run } = useFileCommandsForTarget(target, { onOpen });
+  return commands.map((command) => (
+    <FileCommandMenuItem key={command.id} command={command} onRun={run} Item={ContextMenuItem} />
+  ));
 }
 
 function CopyPathItem({

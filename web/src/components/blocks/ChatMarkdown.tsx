@@ -114,6 +114,7 @@ import { FactoryAvatar } from "@/projectHome/FactoryAvatar";
 import {
   FilePathContextMenu,
   useOutputFilePathMenu,
+  WorkspaceFileLinkContextMenu,
 } from "@/shell/fileCommands/FilePathContextMenu";
 import { isOutputFilePath } from "@/shell/fileCommands/outputFilePath";
 
@@ -596,7 +597,12 @@ export function WorkspaceFileLink({
             : `Can't open ${path}: it doesn't resolve to an openable file path.`,
         );
       return (
-        <FilePathContextMenu copyPath={copyPath}>
+        <WorkspaceFileLinkContextMenu
+          copyPath={copyPath}
+          path={resolvedPath || null}
+          directory={isFolder}
+          onOpen={null}
+        >
           <span
             role="button"
             tabIndex={0}
@@ -615,17 +621,22 @@ export function WorkspaceFileLink({
           >
             {children}
           </span>
-        </FilePathContextMenu>
+        </WorkspaceFileLinkContextMenu>
       );
     }
     // Not verified yet (existence check still in flight, or it can't run), or
     // a folder with no Files tree to show it: plain text, with the path on hover.
     return (
-      <FilePathContextMenu copyPath={copyPath}>
+      <WorkspaceFileLinkContextMenu
+        copyPath={copyPath}
+        path={resolvedPath || null}
+        directory={isFolder}
+        onOpen={null}
+      >
         <span className={className} title={title ?? path}>
           {children}
         </span>
-      </FilePathContextMenu>
+      </WorkspaceFileLinkContextMenu>
     );
   }
 
@@ -640,7 +651,12 @@ export function WorkspaceFileLink({
   // No href: the parked fragment would still navigate on cmd/middle-click, and
   // no URL opens the FileViewer. role/tabIndex/onKeyDown restore button semantics.
   const link = (
-    <FilePathContextMenu copyPath={copyPath}>
+    <WorkspaceFileLinkContextMenu
+      copyPath={copyPath}
+      path={resolvedPath || null}
+      directory={isFolder}
+      onOpen={openWorkspaceFile}
+    >
       <a
         {...props}
         role="button"
@@ -662,7 +678,7 @@ export function WorkspaceFileLink({
       >
         {shortLabel ?? children}
       </a>
-    </FilePathContextMenu>
+    </WorkspaceFileLinkContextMenu>
   );
   if (!conversationId || isFolder || !isVideoFile(resolvedPath)) return link;
   return (

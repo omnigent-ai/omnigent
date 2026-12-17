@@ -48,9 +48,14 @@ and the recording protocol for comparing revisions.
 - `chat-link`: follow a Markdown file link in a message; a line citation opens
   Source at that line, rather than the rich editor, and a range (`:12-18`,
   `#L12-L18`) highlights every cited line. Right-clicking or long-pressing the
-  link opens a menu containing only Copy path, with either sidebar layout.
-  Copying uses the absolute path when the workspace root is known, removes
-  citation suffixes, and leaves the file viewer closed.
+  link opens its menu. Workspace markdown links retain the shared file actions
+  where the window's file action host runs (the tabs sidebar): Open file at the
+  cited line when openable, Copy path, Copy relative path, Copy link to file in
+  a session, and supported file-manager and editor actions. Outside-workspace
+  or rejected paths, and pages without a file action host, offer only Copy path.
+  Inline-code paths, file-tool headings, and paths in plain chat or tool output
+  also offer only Copy path. Copying removes citation suffixes and leaves the
+  file viewer closed.
 - `tool-row`: click the path on an agent's Read, Write, or Edit row for a
   Markdown file, including one the agent just created; absolute paths open too.
 - `agent-api`: ask the agent to use `ui_open_file` with a workspace-relative
@@ -226,11 +231,11 @@ These runs do not cover every Markdown shape or establish the limits for every m
   health polling uses simulated time; it is not a performance sample.
 - `chat-link` menu: in `web/src/components/blocks/ChatMarkdown.fileLinks.test.tsx`,
   the "copying a file link's path" and "a file link's menu with the tabs sidebar"
-  tests cover Copy path for openable, missing, unverified, and rejected paths,
-  with or without a file action host.
-  `tests/e2e_ui/chat/test_citation_link_reveals_cited_line.py::test_chat_file_link_menu_copies_the_path_without_opening_the_file`
-  checks that Copy path is the only menu item, copies the absolute path without
-  the citation suffix, and leaves the viewer closed with the tabs sidebar on. Manually
+  tests cover the shared workspace markdown actions and the Copy path fallback.
+  The "file path menus across chat output" tests cover Copy path-only menus for
+  new output surfaces and outside-workspace paths, including verified files.
+  `tests/e2e_ui/chat/test_citation_link_reveals_cited_line.py::test_chat_file_link_menu_opens_the_cited_line_and_copies_paths`
+  copies both paths and opens the cited line with the tabs sidebar on. Manually
   long-press a link in the mobile apps and right-click one in the desktop app;
   copying shouldn't open the file.
 - `changes`: manually open Markdown from Changes, exit diff, edit and save,
