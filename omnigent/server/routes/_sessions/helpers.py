@@ -11086,9 +11086,7 @@ def _build_actor(user_id: str | None) -> dict[str, str] | None:
 # Tool calls whose forwarded session cwd reaches the policies, for worktree_guard.
 CWD_PLACED_TOOLS = frozenset({"apply_patch", "write_text_file"})
 
-# Tool-argument strings at or under this many characters are decoded on the request
-# path; larger ones ride through as ``{"input": ...}`` text so one C parse can't
-# hold the event loop. Free-form patch text fails decoding immediately regardless.
+# Decode argument strings up to 64 KiB only; longer ones reach policies as ``{"input": ...}``.
 _TOOL_ARGUMENT_DECODE_MAX_CHARS = 64 * 1024
 
 
