@@ -194,6 +194,9 @@ let sessionLabels: Map<string, Record<string, string>>;
 // settled round (the server evicts its cache entry, so the wire field is null).
 let sessionMcpStartup: Map<string, Record<string, McpServerStartup>>;
 let sessionTerminalPending: Map<string, boolean>;
+// Per-session A2UI `open_surfaces` the GET snapshot handler serves (wire shape);
+// null as a server sends when its registry read fails.
+let sessionOpenSurfaces: Map<string, Record<string, unknown>[] | null>;
 
 /** Hold the next GET of `id`'s session snapshot until the returned release
  *  runs. The response is built when the request is made, so it reflects the
@@ -348,6 +351,7 @@ function defaultFetchHandler(input: RequestInfo | URL, init?: RequestInit): Resp
       subagent_routing_override: sessionSubagentRoutingOverrides.get(sessionId) ?? null,
       mcp_startup: sessionMcpStartup.get(sessionId) ?? null,
       terminal_pending: sessionTerminalPending.get(sessionId) ?? false,
+      open_surfaces: sessionOpenSurfaces.has(sessionId) ? sessionOpenSurfaces.get(sessionId) : [],
     });
   }
   if (url === "/v1/sessions" && init?.method === "POST") {
@@ -452,6 +456,7 @@ beforeEach(() => {
   sessionLabels = new Map();
   sessionMcpStartup = new Map();
   sessionTerminalPending = new Map();
+  sessionOpenSurfaces = new Map();
   initChatStore(client);
   // Generous, deterministic slots for tests that aren't about the cap; the
   // dedicated stream-slot tests install their own small-capacity manager.
@@ -529,6 +534,10 @@ function seedPendingElicitations(id: string, events: Record<string, unknown>[]):
   sessionPendingElicitations.set(id, events);
 }
 
+function seedOpenSurfaces(id: string, surfaces: Record<string, unknown>[] | null): void {
+  sessionOpenSurfaces.set(id, surfaces);
+}
+
 function seedPendingInputs(
   id: string,
   inputs: { pending_id: string; content: unknown[]; created_by?: string; origin?: string }[],
@@ -597,6 +606,7 @@ export {
   regionSignature,
   saveRegionDraft,
   seedConversationsCache,
+  seedOpenSurfaces,
   seedPendingElicitations,
   seedPendingInputs,
   seedSession,

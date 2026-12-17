@@ -15,6 +15,7 @@ import {
   type CompactionBlock,
   type CompactionInProgressBlock,
   type ElicitationBlock,
+  type A2uiSurfaceBlock,
   type ErrorBlock,
   type FileBlock,
   type NativeToolBlock,
@@ -701,6 +702,17 @@ function* processEvent(state: ReducerState, event: StreamEvent): Generator<AnyBl
         ...(event.agent !== undefined && { agent: event.agent }),
         routing: routingExtras(event.routing),
       } satisfies RoutingDecisionBlock;
+      return;
+    }
+
+    // ── A2UI surface mutation ────────────────────────
+    case "a2ui_surface_mutation": {
+      adoptResponseIdIfUnset(state, event.responseId);
+      yield {
+        type: "a2ui_surface",
+        ctx: ctx(state, event.itemId || null, event.responseId || null),
+        item: event.item,
+      } satisfies A2uiSurfaceBlock;
       return;
     }
 
