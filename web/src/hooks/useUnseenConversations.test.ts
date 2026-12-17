@@ -335,6 +335,8 @@ describe("markConversationsRead / restoreReadState", () => {
     const mod = await loadFresh();
     mod.seedReadState([{ id: "conv-1", viewer_last_seen: 4_000 }]);
     mod.markConversationUnread("conv-2", 5_000);
+    // The unread mark's PUT lands first; a write in flight would hold the next one back.
+    await settlePuts();
     vi.useFakeTimers({ now: 6_000_000 });
     authFetch.mockClear();
 
@@ -346,6 +348,7 @@ describe("markConversationsRead / restoreReadState", () => {
     expect(mod.isConversationUnseen("conv-1", 5_000, "idle")).toBe(false);
     expect(mod.isConversationUnseen("conv-2", 5_000, "idle")).toBe(false);
     expect(putCount()).toBe(2);
+    await vi.advanceTimersByTimeAsync(0);
 
     mod.restoreReadState(undo);
 
