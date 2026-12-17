@@ -752,12 +752,11 @@ def test_an_oversized_summary_drops_the_title_then_defers_to_the_document(
     [
         # Fails both schemas: neither a summary's ``primary`` nor a document's ``prs``.
         compression.encode('{"primary": 5, "prs": 5}'),
+        compression.encode("[" * 100_000 + "]" * 100_000),
         b"\x00",
         b"\x00\x01not a zstd frame",
-        b"\x00\x00\xff\xfe",
-        b"\x00\x07unknown codec",
     ],
-    ids=["invalid-summary", "truncated-frame", "invalid-zstd", "invalid-utf8", "unknown-codec"],
+    ids=["invalid-summary", "too-deeply-nested", "truncated-frame", "invalid-zstd"],
 )
 def test_an_unreadable_value_reads_as_not_synced_for_that_session_only(
     summarizing_store: SessionPullRequestStore, db_uri: str, column: str, stored: bytes

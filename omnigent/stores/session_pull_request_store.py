@@ -217,6 +217,8 @@ class _Summary:
 
 
 _DOCUMENT = TypeAdapter(_Document)
+# Errors a damaged stored JSON value raises; deep nesting exceeds the parser's recursion limit.
+_UNREADABLE_JSON = (ValueError, AttributeError, TypeError, ValidationError, RecursionError)
 _SUMMARY = TypeAdapter(_Summary)
 
 
@@ -238,7 +240,7 @@ def _decode(text: str | None) -> _Document:
         for entry in raw.get("prs", []):
             _known_relationship(entry)
         return _DOCUMENT.validate_python(raw)
-    except (ValueError, AttributeError, TypeError, ValidationError) as exc:
+    except _UNREADABLE_JSON as exc:
         raise UnreadablePullRequestsError("Unreadable session pull request document") from exc
 
 
@@ -289,7 +291,7 @@ def _decode_summary(text: str) -> SessionSummary:
         raw = json.loads(text)
         _known_relationship(raw.get("primary"))
         stored = _SUMMARY.validate_python(raw)
-    except (ValueError, AttributeError, TypeError, ValidationError) as exc:
+    except _UNREADABLE_JSON as exc:
         raise UnreadablePullRequestsError("Unreadable session pull request summary") from exc
     return SessionSummary(primary=stored.primary, synced=stored.synced)
 
