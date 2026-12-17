@@ -141,7 +141,11 @@ class _TicketEvents(_TicketRef):
     @field_validator("after", mode="before")
     @classmethod
     def reject_event_position(cls, value: object) -> object:
-        if type(value) in (int, float) or (isinstance(value, str) and value.strip().isdecimal()):
+        if type(value) in (int, float) or (
+            isinstance(value, str)
+            and len(value) <= _CURSOR_MAX_CHARS
+            and value.strip().isdecimal()
+        ):
             raise ValueError(
                 "Pass the previous response's next_cursor or use since_position for a number."
             )

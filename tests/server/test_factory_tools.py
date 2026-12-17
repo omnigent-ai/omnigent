@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
+from omnigent.errors import OmnigentError
 from omnigent.factory.helper_limit import MAX_CONCURRENT_HELPERS_SETTING
 from omnigent.factory.identity_store import (
     LEAD_IDENTITY_UUID,
@@ -22,7 +23,7 @@ from omnigent.factory.identity_store import (
 )
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
-from omnigent.factory.tools import TOOLS, FactoryTools
+from omnigent.factory.tools import TOOLS, FactoryTools, parse_tool_arguments
 from omnigent.mcp_selection import FACTORY_MCP_SELECTION, FACTORY_MCP_SERVICE, MCP_SELECTION_HEADER
 from omnigent.planes.routes import iter_effective_routes
 from omnigent.runner.identity import (
@@ -356,6 +357,11 @@ async def test_tools_call_the_board_in_process_as_the_session(
         (ticket["id"], finished_at)
     ], page
     assert sent == ["/v1/factory/mcp"] * 9
+
+
+async def test_ticket_events_rejects_oversized_cursor_before_numeric_guidance() -> None:
+    with pytest.raises(OmnigentError, match="String should have at most 200 characters"):
+        parse_tool_arguments("ticket_events", {"ticket_id": "a" * 32, "after": "1" * 201})
 
 
 async def test_ticket_events_pages_since_position(
