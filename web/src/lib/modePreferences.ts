@@ -18,6 +18,12 @@
 // read — a bare string value `v` becomes `{ mode: v }` — so a returning user's
 // remembered mode survives the generalization without a reset.
 
+import {
+  SMART_ROUTING_AUTO_REVIEW,
+  SMART_ROUTING_MANUAL,
+  type SmartRoutingApproval,
+} from "./nativeHarnessModes";
+
 const STORAGE_KEY = "omnigent:last-mode-by-harness";
 
 /** A harness's remembered option knobs (e.g. `{ mode, model, effort }`). */
@@ -90,4 +96,19 @@ export function writeHarnessOption(
   } catch {
     // localStorage quota or access errors shouldn't break the composer.
   }
+}
+
+// Smart Routing has no harness of its own, so its approval pick has its own entry.
+const SMART_ROUTING_OPTIONS_KEY = "smart-routing";
+
+/** The remembered Smart Routing approval pick; anything but Manual reads as Auto review. */
+export function readSmartRoutingApproval(): SmartRoutingApproval {
+  return readHarnessOptions(SMART_ROUTING_OPTIONS_KEY).approval === SMART_ROUTING_MANUAL
+    ? SMART_ROUTING_MANUAL
+    : SMART_ROUTING_AUTO_REVIEW;
+}
+
+/** Remember the Smart Routing approval pick for the next new session. */
+export function writeSmartRoutingApproval(approval: SmartRoutingApproval): void {
+  writeHarnessOption(SMART_ROUTING_OPTIONS_KEY, { approval });
 }

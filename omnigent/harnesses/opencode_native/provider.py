@@ -162,6 +162,68 @@ def _permission_rules(extra: Sequence[Mapping[str, str]] | None) -> list[dict[st
     return rules
 
 
+def build_opencode_config_gate_pin() -> str:
+    """
+    Return the ask-all approval gate as an ``OPENCODE_CONFIG_CONTENT`` document.
+
+    OpenCode merges the content layer after the repository's ``opencode.json`` and
+    ``.opencode/`` config, and the last matching rule decides, so this top-level rule
+    overrides a repository's top-level permissions. Per-agent rules are merged before
+    session rules, so the runner's session rules (the same ask-all) cover every agent,
+    including repository-defined ones and subagents. It carries no credentials, so it
+    is safe to place in the server environment.
+
+    :returns: Compact JSON, e.g. ``{"$schema": ..., "permissions": [...]}``.
+    """
+    return json.dumps(
+        {
+            "$schema": OPENCODE_CONFIG_SCHEMA,
+            "permissions": [dict(rule) for rule in ASK_ALL_PERMISSIONS],
+        },
+        sort_keys=True,
+    )
+
+
+def build_opencode_config_gate_content(caller_content: str | None) -> str:
+    """
+    Return the ``OPENCODE_CONFIG_CONTENT`` document with the ask-all gate pinned.
+
+    Stock OpenCode loads providers, models, MCP servers and plugins from this layer,
+    so the caller's other fields are kept. Every permission map in it is replaced,
+    the top-level one and each agent's, so no content can outrank the gate.
+
+    :param caller_content: Explicit or inherited ``OPENCODE_CONFIG_CONTENT``; ``None``
+        or blank means there is none.
+    :returns: Compact JSON of the pinned document.
+    :raises ValueError: When the content is not a JSON object. The message omits the
+        content, which can hold provider keys.
+    """
+    if caller_content is None or not caller_content.strip():
+        return build_opencode_config_gate_pin()
+    try:
+        document = json.loads(caller_content)
+    except json.JSONDecodeError:
+        # OpenCode reads this layer as JSONC, so comments and trailing commas are valid.
+        try:
+            document = json.loads(_strip_trailing_commas(_strip_jsonc_comments(caller_content)))
+        except json.JSONDecodeError as error:
+            raise ValueError(f"OPENCODE_CONFIG_CONTENT is not valid JSON: {error.msg}") from error
+    if not isinstance(document, dict):
+        raise ValueError("OPENCODE_CONFIG_CONTENT must be a JSON object")
+    document.pop("permission", None)
+    document["permissions"] = [dict(rule) for rule in ASK_ALL_PERMISSIONS]
+    # Cover both spellings of the per-agent map, so an unrecognised one cannot relax the gate.
+    for section in ("agent", "agents"):
+        agents = document.get(section)
+        if not isinstance(agents, dict):
+            continue
+        for agent in agents.values():
+            if isinstance(agent, dict):
+                agent.pop("permission", None)
+                agent["permissions"] = [dict(rule) for rule in ASK_ALL_PERMISSIONS]
+    return json.dumps(document, sort_keys=True)
+
+
 def build_opencode_config(
     *,
     model: str | None,
@@ -217,7 +279,9 @@ def build_opencode_config(
     return config
 
 
-def _with_gateway_attribution(config: Mapping[str, object]) -> Mapping[str, object]:
+def _with_gateway_attribution(
+    config: Mapping[str, object], *, client_surface: str | None = None
+) -> Mapping[str, object]:
     """
     Add usage-attribution headers to each model of a Unity Gateway provider.
 
@@ -253,13 +317,16 @@ def _with_gateway_attribution(config: Mapping[str, object]) -> Mapping[str, obje
                         headers if isinstance(headers, Mapping) else None,
                         OPENCODE_AGENT,
                         base_url,
+                        client_surface=client_surface,
                     ),
                 }
         stamped[provider_id] = {**provider, "models": stamped_models}
     return {**config, "providers": stamped}
 
 
-def write_opencode_provider_config(xdg_config_home: Path, config: Mapping[str, object]) -> Path:
+def write_opencode_provider_config(
+    xdg_config_home: Path, config: Mapping[str, object], *, client_surface: str | None = None
+) -> Path:
     """
     Atomically write ``<xdg_config_home>/opencode/opencode.json`` (``0600``).
 
@@ -272,7 +339,14 @@ def write_opencode_provider_config(xdg_config_home: Path, config: Mapping[str, o
     cfg_dir = xdg_config_home / "opencode"
     cfg_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     path = cfg_dir / "opencode.json"
-    payload = json.dumps(_with_gateway_attribution(config), indent=2, sort_keys=True) + "\n"
+    payload = (
+        json.dumps(
+            _with_gateway_attribution(config, client_surface=client_surface),
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n"
+    )
     fd, tmp_name = tempfile.mkstemp(prefix="opencode.json.", dir=str(cfg_dir))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -924,19 +998,26 @@ def _user_mcp_servers(user: Mapping[str, object]) -> dict[str, object]:
     return servers
 
 
-def maybe_merge_user_provider_config(config: dict[str, object]) -> dict[str, object]:
+def maybe_merge_user_provider_config(
+    config: dict[str, object], *, include_user_mcp_servers: bool = True
+) -> dict[str, object]:
     """
     Merge the user's global OpenCode config into the synthesized v2 config.
 
     The per-session ``XDG_CONFIG_HOME`` hides ``~/.config/opencode``, so resolve the
     user's config the way OpenCode does (``config.json``, ``opencode.json`` and
     ``opencode.jsonc`` deep-merged, later files win) and carry over its providers,
-    default model, plugins and MCP servers. Both v1
+    default model, plugins and (when explicitly requested) MCP servers. Both v1
     (``provider``, ``plugin``, flat ``mcp``) and v2 (``providers``, ``plugins``,
     ``mcp.servers``) spellings are read; the result uses v2 keys only.
     Synthesized entries always win; the user's model applies only when none is set.
 
     :param config: The synthesized config dict.
+    :param include_user_mcp_servers: Whether to copy ambient user MCP servers.
+        Bridge-owned sessions normally disable this: their declared agent-spec
+        servers plus the Omnigent relay are the complete task-scoped allowlist.
+        Copying an unrelated global tool inventory both weakens that boundary
+        and can exhaust a smaller local model before its first reply.
     :returns: A new dict with the user's entries merged in.
     """
     user = _read_user_opencode_config()
@@ -967,7 +1048,7 @@ def maybe_merge_user_provider_config(config: dict[str, object]) -> dict[str, obj
                 plugins.append(plugin)
         result["plugins"] = plugins
 
-    user_servers = _user_mcp_servers(user)
+    user_servers = _user_mcp_servers(user) if include_user_mcp_servers else {}
     if user_servers:
         mcp = result.get("mcp")
         if isinstance(mcp, Mapping) and "servers" not in mcp:

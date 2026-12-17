@@ -1,3 +1,4 @@
+import type { ApprovalSendFailure } from "./approvalSendFailure";
 import type { NativePermissionDelivery } from "./nativePermissionDelivery";
 // Block walker — converts a flat `AnyBlock[]` into a list of bubble
 // groups for the JSX layer to map over.
@@ -28,7 +29,7 @@ import type {
   ToolExecution,
   ToolResultBlock,
 } from "./blocks";
-import { isTerminalCommandInput, LIVE_ITEM_PREFIX } from "./blocks";
+import { isTerminalCommandInput, itemIdsShownBy, LIVE_ITEM_PREFIX } from "./blocks";
 import { isUserInputElicitation } from "./askUserQuestion";
 import {
   type RoutingDecisionExtras,
@@ -37,8 +38,9 @@ import {
 } from "./routingDecision";
 import type { AssistantMessagePhase } from "./conversationItems";
 import { isSystemUserContent } from "./systemMessage";
-import type { AgyPermission, CodexPersistMode, RememberScope } from "./types";
-import type { ActiveResponse } from "@/store/types";
+import { readTaskActivity, repeatsTaskMarker } from "./taskActivity";
+import type { AgyPermission, CodexPersistMode, FileEditRequest, RememberScope } from "./types";
+import type { ActiveResponse, UploadFailure } from "@/store/types";
 
 /**
  * UI states for a tool card. The first three line up with values in
@@ -75,6 +77,8 @@ export type RenderItem =
       itemId: string | null;
       text: string;
       final: boolean;
+      /** Key for text that arrived over this page's stream; it holds while the item id commits. */
+      streamKey?: string;
       previewInterrupted?: boolean;
       /** Harness label for the message (Codex); `commentary` is progress narration. */
       phase?: AssistantMessagePhase;
@@ -101,7 +105,17 @@ export type RenderItem =
       label: string;
       data: Record<string, unknown>;
     }
-  | { kind: "subagent_activity"; itemId: string | null; data: Record<string, unknown> }
+  | {
+      kind: "subagent_activity";
+      itemId: string | null;
+      data: Record<string, unknown>;
+      /**
+       * Seconds into the turn's work when this task marker landed, on the clock
+       * `Bubble.workedForS` spans, so the marker can split that duration. Only task
+       * markers carry it, and only when the turn's first work shares their clock.
+       */
+      turnElapsedS?: number;
+    }
   | {
       kind: "slash_command";
       itemId: string | null;
@@ -132,6 +146,9 @@ export type RenderItem =
       attempt: number;
       maxAttempts: number;
       delaySeconds: number;
+      toolName?: string;
+      errorCode?: string;
+      errorMessage?: string;
     }
   | {
       kind: "elicitation";
@@ -151,13 +168,17 @@ export type RenderItem =
         content?: Record<string, unknown>;
         _meta?: Record<string, unknown>;
       } | null;
+      sendFailure?: ApprovalSendFailure | null;
       askUserQuestion?: Record<string, unknown> | null;
       exitPlanMode?: Record<string, unknown> | null;
+      fileEdit?: FileEditRequest | null;
+      cwd?: string | null;
       codexCommand?: {
         command: string;
         cwd: string | null;
         reason: string | null;
         execPolicyAmendment: string[] | null;
+        requestFingerprint?: string | null;
       } | null;
       allowAllEdits?: boolean;
       allowAutoMode?: boolean;
@@ -168,6 +189,20 @@ export type RenderItem =
     };
 
 /** A bubble cluster. The page maps over these. */
+/** A rate-limited send still in the transcript, and what the user can do about it. */
+export interface RateLimitedSend {
+  /** When it goes again on its own; `null` once it's due, or once it waits for Retry. */
+  resendAt: number | null;
+  /** The limit refused this send itself, not only one sent before it. */
+  refused: boolean;
+  /** It ran out of automatic tries, or failed otherwise after one: it waits for Retry. */
+  waitsForRetry: boolean;
+  /** Its last try failed for a reason other than a rate limit. */
+  failed: boolean;
+  retry: () => void;
+  remove: () => void;
+}
+
 export type Bubble =
   | {
       kind: "user";
@@ -176,9 +211,19 @@ export type Bubble =
       pending?: boolean;
       /** Pending input sent mid-turn that the agent hasn't read yet. */
       awaitingAgent?: boolean;
+      /** Pending input whose send request has not been answered for a while. */
+      stillSending?: boolean;
+      /** Pending input the server accepted (its send request succeeded). */
+      accepted?: boolean;
+      /** Accepted input the server saved, and will deliver once the agent is ready. */
+      waiting?: boolean;
+      /** Saved startup message the server never delivered (the launch failed). */
+      undelivered?: boolean;
       content: MessageContentBlock[];
       /** Shell input is literal command text, not Markdown or attachment markers. */
       shellCommand?: string;
+      /** What sent the message when no human typed it, e.g. `"loop"` for a /loop run. */
+      origin?: string;
       /** Human author email, when known. */
       createdBy?: string;
       /** Epoch seconds of this message, when known — server-stamped from
@@ -191,12 +236,20 @@ export type Bubble =
        * optimistic→committed swap (no remount/flink).
        */
       stableKey?: string;
+      /** Set when this send's upload failed before posting; its attachment offers Retry. */
+      uploadFailure?: UploadFailure;
+      /** Set on a send a rate limit refused: it waits to go again, or for the user's Retry. */
+      rateLimited?: RateLimitedSend;
     }
   | {
       kind: "assistant";
       responseId: string;
       // Stable, sibling-unique identifier for React keying
       stableId: string;
+      /** Ids of the transcript items this bubble shows; `stableId` need not be one of them. */
+      itemIds?: string[];
+      /** Response id of the streamed block that opened this bubble; it keys the bubble. */
+      liveOpener?: string;
       lifecycle: ActiveResponse["state"];
       /** Free-form error message when `lifecycle === "failed"`. */
       error: string | null;
@@ -571,6 +624,14 @@ function isAnonymousRid(rid: string): boolean {
   return rid === "" || rid.startsWith(LIVE_ITEM_PREFIX);
 }
 
+/** Whether a block arrived over this page's live stream, not from history or as a `live:` preview. */
+function arrivedLive(block: AnyBlock): boolean {
+  return (
+    block.ctx.clientCreatedAtS !== undefined &&
+    !(block.ctx.itemId?.startsWith(LIVE_ITEM_PREFIX) ?? false)
+  );
+}
+
 function errorDetails(block: ErrorBlock): RelatedRenderError {
   return {
     itemId: block.ctx.itemId,
@@ -801,6 +862,19 @@ function walkBubbles(
   liveTurnId: string | null = null,
 ): { bubbles: Bubble[]; lastBubbleStart: number; lastBubbleCount: number } {
   const bubbles: Bubble[] = [...seedBubbles];
+  // Re-announcements refresh one spinner, which may already be in the reused prefix.
+  let compactionLoadingIndex = -1;
+  // Streamed bubbles already in the reused prefix keep their numbers per opener.
+  const liveIndexByOpener = new Map<string, number>();
+  for (let j = 0; j < seedBubbles.length; j += 1) {
+    const b = seedBubbles[j]!;
+    const kind = b.kind;
+    if (kind === "compaction_loading") {
+      compactionLoadingIndex = j;
+    } else if (kind === "assistant" && b.liveOpener !== undefined) {
+      liveIndexByOpener.set(b.liveOpener, (liveIndexByOpener.get(b.liveOpener) ?? 0) + 1);
+    }
+  }
   // One cross-bubble result index per walk: the relay backdates a
   // delayed function_call_output to its ORIGINAL turn's response id, so
   // a result can sit outside its call's bubble; pairing is keyed
@@ -815,6 +889,7 @@ function walkBubbles(
       crossBubbleResults.set(`${blk.ctx.responseId}:${blk.callId}`, blk);
     }
   }
+  const workBesideNotice = createNoticeWorkLookup(blocks);
   // A session/turn chip reads as the verdict on the message that triggered it,
   // so it renders below that message. Persistence order varies by harness:
   // native paths write the decision first, others write it after.
@@ -846,7 +921,7 @@ function walkBubbles(
     // A sub-agent notice joins the assistant work beside it so it folds with
     // that work. With no work after it yet it stands alone, and the run is one
     // re-walk region so all of it can join the work that arrives next.
-    if (isSubagentActivityBlock(b) && workBesideNotice(blocks, i, 1) === undefined) {
+    if (isSubagentActivityBlock(b) && workBesideNotice(i, 1) === undefined) {
       lastBubbleStart = i;
       lastBubbleCount = 0;
       for (; i < blocks.length && isNoticeTransparent(blocks[i]!); i += 1) {
@@ -887,6 +962,7 @@ function walkBubbles(
         content:
           b.type === "user_message" ? b.content : [{ type: "input_text", text: `!${b.input}` }],
         ...(b.type === "terminal_command" ? { shellCommand: b.input } : {}),
+        ...(b.type === "user_message" && b.origin !== undefined ? { origin: b.origin } : {}),
         ...(b.ctx.createdBy !== undefined ? { createdBy: b.ctx.createdBy } : {}),
         // Server stamp on cold load, client stamp while live — display
         // only, so either clock is correct here.
@@ -913,16 +989,12 @@ function walkBubbles(
       // may already be on screen; refresh it in place — preferring the
       // server-reported start as the elapsed anchor — instead of stacking
       // another spinner that completion would then orphan.
-      let existing = -1;
-      for (let j = bubbles.length - 1; j >= 0; j--) {
-        if (bubbles[j]?.kind === "compaction_loading") {
-          existing = j;
-          break;
-        }
-      }
-      if (existing !== -1) {
-        const prev = bubbles[existing] as Extract<Bubble, { kind: "compaction_loading" }>;
-        bubbles[existing] = { ...prev, createdAtS: b.startedAtS ?? prev.createdAtS };
+      if (compactionLoadingIndex !== -1) {
+        const prev = bubbles[compactionLoadingIndex] as Extract<
+          Bubble,
+          { kind: "compaction_loading" }
+        >;
+        bubbles[compactionLoadingIndex] = { ...prev, createdAtS: b.startedAtS ?? prev.createdAtS };
         lastBubbleStart = i;
         lastBubbleCount = 0;
         i += 1;
@@ -930,6 +1002,7 @@ function walkBubbles(
       }
       lastBubbleStart = i;
       lastBubbleCount = 1;
+      compactionLoadingIndex = bubbles.length;
       bubbles.push({
         kind: "compaction_loading",
         itemId: b.ctx.itemId ?? `compaction_loading_${i}`,
@@ -940,16 +1013,10 @@ function walkBubbles(
     }
 
     if (b.type === "compaction") {
-      // Remove EVERY loading spinner for this compaction so the user sees
-      // a single transition from spinner → checkmark. The spinner may not
-      // be the immediately preceding bubble when assistant blocks (text,
-      // tool calls) were streamed during compaction, and a long compaction
-      // that re-announced progress may have left more than one — an
-      // unremoved spinner would keep counting beside the marker forever.
-      for (let j = bubbles.length - 1; j >= 0; j--) {
-        if (bubbles[j]?.kind === "compaction_loading") {
-          bubbles.splice(j, 1);
-        }
+      // Work can land after the spinner; remove it without rescanning settled history.
+      if (compactionLoadingIndex !== -1) {
+        bubbles.splice(compactionLoadingIndex, 1);
+        compactionLoadingIndex = -1;
       }
       lastBubbleStart = i;
       lastBubbleCount = 1;
@@ -1041,7 +1108,7 @@ function walkBubbles(
         // that has shown never reopens to show the new response streaming.
         if (
           i > groupStart &&
-          (groupOpenedOnSentinel || noticeSeparatesResponses(blocks, groupStart, i))
+          (groupOpenedOnSentinel || noticeSeparatesResponses(workBesideNotice, groupStart, i))
         ) {
           break;
         }
@@ -1090,7 +1157,20 @@ function walkBubbles(
           bk.ctx.itemId !== null &&
           !bk.ctx.itemId.startsWith(LIVE_ITEM_PREFIX),
       )?.ctx.itemId ?? null;
-    const stableId = firstItemId ?? `${groupResponseId}:${subIndex}`;
+    // A bubble opened by a streamed block is keyed by that block's response id: ids that
+    // commit afterwards (a tool call, the id stamped onto its text) or a later step's
+    // response id would otherwise change the key and remount the reply mid-turn.
+    const opener = groupBlocks.find((bk) => bk.type !== "tool_result");
+    const liveOpener =
+      opener !== undefined && arrivedLive(opener) && !isAnonymousRid(opener.ctx.responseId)
+        ? opener.ctx.responseId
+        : undefined;
+    let stableId = firstItemId ?? `${groupResponseId}:${subIndex}`;
+    if (liveOpener !== undefined) {
+      const liveIndex = liveIndexByOpener.get(liveOpener) ?? 0;
+      liveIndexByOpener.set(liveOpener, liveIndex + 1);
+      stableId = `${liveOpener}:live:${liveIndex}`;
+    }
 
     lastBubbleStart = groupStart;
     lastBubbleCount = 1;
@@ -1127,6 +1207,8 @@ function walkBubbles(
       kind: "assistant",
       responseId: groupResponseId,
       stableId,
+      itemIds: groupBlocks.flatMap(itemIdsShownBy),
+      ...(liveOpener !== undefined ? { liveOpener } : {}),
       lifecycle,
       error,
       // `sessionLive` spins this turn's trailing tools when the session is
@@ -1137,6 +1219,7 @@ function walkBubbles(
         lifecycle,
         crossBubbleResults,
         liveTurnId !== null && groupResponseId === liveTurnId,
+        workBlocks,
       ),
       ...(workedForS !== undefined ? { workedForS } : {}),
       ...(lastActivityAtS !== undefined ? { lastActivityAtS } : {}),
@@ -1441,15 +1524,48 @@ function turnWorkedForS(groupBlocks: AnyBlock[]): number | undefined {
   const first = groupBlocks[0];
   const last = groupBlocks[groupBlocks.length - 1];
   if (first === undefined || last === undefined || first === last) return undefined;
-  if (first.ctx.timestamp > 0 && last.ctx.timestamp >= first.ctx.timestamp) {
-    return last.ctx.timestamp - first.ctx.timestamp;
-  }
+  const clock = sharedClock(first, last);
+  return clock === undefined ? undefined : secondsOn(clock, first, last);
+}
+
+type TurnClock = "page" | "server";
+
+/** The clock both ends of a span carry, page clock first (see `turnWorkedForS`). */
+function sharedClock(first: AnyBlock, last: AnyBlock): TurnClock | undefined {
+  if (first.ctx.timestamp > 0 && last.ctx.timestamp >= first.ctx.timestamp) return "page";
   const firstCreated = first.ctx.createdAtS;
   const lastCreated = last.ctx.createdAtS;
   if (firstCreated !== undefined && lastCreated !== undefined && lastCreated >= firstCreated) {
-    return lastCreated - firstCreated;
+    return "server";
   }
   return undefined;
+}
+
+/** Seconds from `from` to `to` on `clock`, negative when `to` came first. */
+function secondsOn(clock: TurnClock, from: AnyBlock, to: AnyBlock): number | undefined {
+  const stamp = ({ ctx }: AnyBlock): number | undefined => {
+    if (clock === "server") return ctx.createdAtS;
+    return ctx.timestamp > 0 ? ctx.timestamp : undefined;
+  };
+  const start = stamp(from);
+  const end = stamp(to);
+  return start === undefined || end === undefined ? undefined : end - start;
+}
+
+/**
+ * How far into the turn's work a task marker landed, on the clock that spans the
+ * turn. A journal write's marker can be recorded just before the call it marks,
+ * so one ahead of the turn's first work counts from its start.
+ */
+function taskMarkerElapsedS(turnWork: AnyBlock[], marker: NativeToolBlock): number | undefined {
+  const first = turnWork[0];
+  const last = turnWork[turnWork.length - 1];
+  if (first === undefined || last === undefined || readTaskActivity(marker.data) === null) {
+    return undefined;
+  }
+  const clock = sharedClock(first, last);
+  const elapsed = clock === undefined ? undefined : secondsOn(clock, first, marker);
+  return elapsed === undefined ? undefined : Math.max(0, elapsed);
 }
 
 function isSubagentActivityBlock(
@@ -1471,31 +1587,54 @@ function isNoticeTransparent(b: AnyBlock): boolean {
   );
 }
 
-/**
- * The nearest assistant work beside the notice at `index`, stepping `step` and
- * never below `floor`; `undefined` when a bubble boundary (or nothing) comes
- * first. `committedOnly` skips streaming blocks to find a server item.
- */
-function workBesideNotice(
-  blocks: AnyBlock[],
+type NoticeWorkLookup = (
   index: number,
   step: 1 | -1,
-  committedOnly = false,
-  floor = 0,
-): AnyBlock | undefined {
-  for (let k = index + step; k >= floor && k < blocks.length; k += step) {
-    const b = blocks[k]!;
-    if (isNoticeTransparent(b)) continue;
-    if (
-      !isAssistantSideBlock(b) ||
-      isStandaloneSentinelBlock(b) ||
-      isUserInputElicitationBlock(b)
-    ) {
-      return undefined;
+  committedOnly?: boolean,
+  floor?: number,
+) => AnyBlock | undefined;
+
+/** Neighboring notices share skipped spans; avoid rescanning an activity burst for every notice. */
+function createNoticeWorkLookup(blocks: AnyBlock[]): NoticeWorkLookup {
+  const nextWork = new Map<number, number>();
+  const previousWork = new Map<number, number>();
+  const nextCommittedWork = new Map<number, number>();
+  const previousCommittedWork = new Map<number, number>();
+  return (index, step, committedOnly = false, floor = 0) => {
+    const cache =
+      step === 1
+        ? committedOnly
+          ? nextCommittedWork
+          : nextWork
+        : committedOnly
+          ? previousCommittedWork
+          : previousWork;
+    const skipped: number[] = [];
+    let found = -1;
+    for (let k = index + step; k >= 0 && k < blocks.length; k += step) {
+      const cached = cache.get(k);
+      if (cached !== undefined) {
+        found = cached;
+        break;
+      }
+      skipped.push(k);
+      const b = blocks[k]!;
+      if (isNoticeTransparent(b)) continue;
+      if (
+        !isAssistantSideBlock(b) ||
+        isStandaloneSentinelBlock(b) ||
+        isUserInputElicitationBlock(b)
+      ) {
+        break;
+      }
+      if (!committedOnly || isCommittedBlock(b)) {
+        found = k;
+        break;
+      }
     }
-    if (!committedOnly || isCommittedBlock(b)) return b;
-  }
-  return undefined;
+    for (const skippedIndex of skipped) cache.set(skippedIndex, found);
+    return found >= floor ? blocks[found] : undefined;
+  };
 }
 
 /**
@@ -1511,9 +1650,13 @@ function isCommittedBlock(b: AnyBlock): boolean {
  * Whether the committed work on either side of the notice at `index` belongs to
  * different responses: one stopped, and the next started after the notice.
  */
-function noticeSeparatesResponses(blocks: AnyBlock[], groupStart: number, index: number): boolean {
-  const before = workBesideNotice(blocks, index, -1, true, groupStart);
-  const after = workBesideNotice(blocks, index, 1, true);
+function noticeSeparatesResponses(
+  workBesideNotice: NoticeWorkLookup,
+  groupStart: number,
+  index: number,
+): boolean {
+  const before = workBesideNotice(index, -1, true, groupStart);
+  const after = workBesideNotice(index, 1, true);
   return (
     before !== undefined && after !== undefined && before.ctx.responseId !== after.ctx.responseId
   );
@@ -1582,13 +1725,15 @@ function groupHasInterruptedText(blocks: AnyBlock[]): boolean {
  * this bubble's own results and delayed cross-turn outputs alike,
  * while a reused callId can never adopt another turn's output —
  * and tool-state derivation from bubble lifecycle plus the trailing
- * live tool phase.
+ * live tool phase. `turnWork` is the span `turnWorkedForS` measures,
+ * which task markers measure their place in the turn against.
  */
 function buildAssistantItems(
   groupBlocks: AnyBlock[],
   lifecycle: ActiveResponse["state"],
   crossBubbleResults: Map<string, ToolResultBlock>,
   sessionLive = false,
+  turnWork: AnyBlock[] = [],
 ): RenderItem[] {
   // Results render only by folding into a call's card — strip them so
   // an absorbed out-of-band result can't split a text/reasoning run.
@@ -1603,6 +1748,7 @@ function buildAssistantItems(
   const hasNonEmptyTextDone = blocks.some((b) => b.type === "text_done" && b.fullText.length > 0);
 
   const items: RenderItem[] = [];
+  let textCount = 0;
   let i = 0;
   while (i < blocks.length) {
     const b = blocks[i]!;
@@ -1619,7 +1765,9 @@ function buildAssistantItems(
       for (let k = 0; k < run.length; k += 1) {
         if (run[k]!.type === "text_done") {
           const slice = run.slice(chunkStart, k + 1);
-          const item = textItem(slice);
+          // Every segment takes an ordinal, so dropping an empty one doesn't renumber the rest.
+          const item = textItem(slice, textCount);
+          textCount += 1;
           // Drop empty trailing TextDones when a non-empty one exists
           // in the same bubble. Without this, the server's empty
           // trailing message item would render as a blank bubble line.
@@ -1633,7 +1781,8 @@ function buildAssistantItems(
         }
       }
       if (chunkStart < run.length) {
-        items.push(textItem(run.slice(chunkStart)));
+        items.push(textItem(run.slice(chunkStart), textCount));
+        textCount += 1;
       }
       continue;
     }
@@ -1651,24 +1800,31 @@ function buildAssistantItems(
       // reducer only ever emits one per group, but the schema permits
       // many — preserve that shape).
       for (const ex of b.executions) {
-        items.push(
-          toolItem(
-            ex,
-            b.ctx.itemId,
-            b.ctx.timestamp,
-            // Rid-scoped lookup: a reused callId can't adopt another turn's output.
-            crossBubbleResults.get(`${b.ctx.responseId}:${ex.callId}`),
-            lifecycle,
-            liveToolCallIds.has(ex.callId),
-          ),
+        const item = toolItem(
+          ex,
+          b.ctx.itemId,
+          b.ctx.timestamp,
+          // Rid-scoped lookup: a reused callId can't adopt another turn's output.
+          crossBubbleResults.get(`${b.ctx.responseId}:${ex.callId}`),
+          lifecycle,
+          liveToolCallIds.has(ex.callId),
         );
+        // A journal write the chat marks with a task or plan line gets no row of its own.
+        if (repeatsTaskMarker(ex.name, item.output, item.state === "input-available")) continue;
+        items.push(item);
       }
       i += 1;
       continue;
     }
 
     if (isSubagentActivityBlock(b)) {
-      items.push({ kind: "subagent_activity", itemId: b.ctx.itemId, data: b.data });
+      const turnElapsedS = taskMarkerElapsedS(turnWork, b);
+      items.push({
+        kind: "subagent_activity",
+        itemId: b.ctx.itemId,
+        data: b.data,
+        ...(turnElapsedS !== undefined ? { turnElapsedS } : {}),
+      });
       i += 1;
       continue;
     }
@@ -1747,6 +1903,9 @@ function buildAssistantItems(
         attempt: b.attempt,
         maxAttempts: b.maxAttempts,
         delaySeconds: b.delaySeconds,
+        ...(b.toolName ? { toolName: b.toolName } : {}),
+        ...(b.errorCode ? { errorCode: b.errorCode } : {}),
+        ...(b.errorMessage ? { errorMessage: b.errorMessage } : {}),
       });
       i += 1;
       continue;
@@ -1767,8 +1926,11 @@ function buildAssistantItems(
         url: b.url,
         status: b.status,
         response: b.response,
+        ...(b.sendFailure ? { sendFailure: b.sendFailure } : {}),
         askUserQuestion: b.askUserQuestion,
         exitPlanMode: b.exitPlanMode,
+        fileEdit: b.fileEdit,
+        cwd: b.cwd,
         codexCommand: b.codexCommand,
         allowAllEdits: b.allowAllEdits,
         allowAutoMode: b.allowAutoMode,
@@ -1818,10 +1980,11 @@ function trailingLiveToolCallIds(
   return callIds;
 }
 
-function textItem(run: AnyBlock[]): RenderItem {
+function textItem(run: AnyBlock[], ordinal: number): RenderItem {
   // Prefer the canonical fullText from text_done if present; otherwise
   // concatenate the text_chunks. Use the text_done's itemId for keys
   // when available.
+  const streamed = run.some(arrivedLive) ? { streamKey: `text#${ordinal}` } : {};
   for (let i = run.length - 1; i >= 0; i -= 1) {
     const b = run[i]!;
     if (b.type === "text_done") {
@@ -1830,6 +1993,7 @@ function textItem(run: AnyBlock[]): RenderItem {
         itemId: b.ctx.itemId,
         text: b.fullText,
         final: true,
+        ...streamed,
         ...(b.previewInterrupted ? { previewInterrupted: true } : {}),
         ...(b.phase !== undefined ? { phase: b.phase } : {}),
       };
@@ -1839,7 +2003,7 @@ function textItem(run: AnyBlock[]): RenderItem {
     .filter((b) => b.type === "text_chunk")
     .map((b) => (b as Extract<AnyBlock, { type: "text_chunk" }>).text)
     .join("");
-  return { kind: "text", itemId: null, text, final: false };
+  return { kind: "text", itemId: null, text, final: false, ...streamed };
 }
 
 function reasoningItem(run: AnyBlock[]): RenderItem {
@@ -1887,7 +2051,7 @@ function toolItem(
   result: ToolResultBlock | undefined,
   lifecycle: ActiveResponse["state"],
   isLiveToolCall: boolean,
-): RenderItem {
+): Extract<RenderItem, { kind: "tool" }> {
   const output = result?.output ?? execution.output ?? null;
   const startedAt = startedAtTimestamp > 0 ? startedAtTimestamp : null;
   const duration =
@@ -1962,10 +2126,21 @@ export function bubblesEqual(a: Bubble, b: Bubble): boolean {
       a.itemId !== b.itemId ||
       Boolean(a.pending) !== Boolean(b.pending) ||
       Boolean(a.awaitingAgent) !== Boolean(b.awaitingAgent) ||
+      Boolean(a.stillSending) !== Boolean(b.stillSending) ||
+      Boolean(a.accepted) !== Boolean(b.accepted) ||
+      Boolean(a.waiting) !== Boolean(b.waiting) ||
+      Boolean(a.undelivered) !== Boolean(b.undelivered) ||
       a.createdBy !== b.createdBy ||
       a.createdAtS !== b.createdAtS ||
       a.stableKey !== b.stableKey ||
+      a.uploadFailure?.fileId !== b.uploadFailure?.fileId ||
+      a.uploadFailure?.message !== b.uploadFailure?.message ||
+      a.rateLimited?.resendAt !== b.rateLimited?.resendAt ||
+      a.rateLimited?.refused !== b.rateLimited?.refused ||
+      a.rateLimited?.waitsForRetry !== b.rateLimited?.waitsForRetry ||
+      a.rateLimited?.failed !== b.rateLimited?.failed ||
       a.shellCommand !== b.shellCommand ||
+      a.origin !== b.origin ||
       a.content.length !== b.content.length
     )
       return false;

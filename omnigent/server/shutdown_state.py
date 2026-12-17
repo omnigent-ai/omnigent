@@ -45,7 +45,9 @@ that never marks first is still covered.
 from __future__ import annotations
 
 import logging
+import threading
 import time
+from collections import OrderedDict
 from typing import TypedDict, cast
 
 from omnigent.debug_logging import debug_event
@@ -108,10 +110,11 @@ def server_shutting_down(now: float | None = None) -> bool:
     return current - _marked_at < SHUTDOWN_WINDOW_S
 
 
-# runner_id -> (monotonic mark time, reason); entries past SHUTDOWN_WINDOW_S are pruned on write.
+# runner_id -> (monotonic mark time, reason), oldest first; expired entries are pruned on write.
 # Markers may run outside any workspace scope, so the key must be the bare runner id.
 # custom-lint: disable-next=workspace-scoped-cache -- runner_id is globally unique
-_handed_off: dict[str, tuple[float, str]] = {}
+_handed_off: OrderedDict[str, tuple[float, str]] = OrderedDict()
+_handoff_lock = threading.Lock()
 
 
 def mark_runner_handed_off(runner_id: str, *, reason: str, **attributes: object) -> None:
@@ -126,9 +129,11 @@ def mark_runner_handed_off(runner_id: str, *, reason: str, **attributes: object)
     :param reason: Why the tunnel moves, e.g. ``"rebalance"``.
     :param attributes: Extra debug-event attributes, e.g. ``slice_key="123"``.
     """
-    now = time.monotonic()
-    _prune_handoffs(now)
-    _handed_off[runner_id] = (now, reason)
+    with _handoff_lock:
+        now = time.monotonic()
+        _prune_handoffs(now)
+        _handed_off[runner_id] = (now, reason)
+        _handed_off.move_to_end(runner_id)
     extra = debug_event("runner_tunnel_handed_off")
     # The core fields win over a colliding caller attribute.
     cast("dict[str, object]", extra["attributes"]).update(
@@ -150,13 +155,18 @@ def clear_runner_handoff(runner_id: str) -> None:
 
     :param runner_id: Runner that just connected, e.g. ``"runner_0123456789abcdef"``.
     """
-    _handed_off.pop(runner_id, None)
-    _prune_handoffs(time.monotonic())
+    with _handoff_lock:
+        _handed_off.pop(runner_id, None)
+        _prune_handoffs(time.monotonic())
 
 
 def _prune_handoffs(now: float) -> None:
-    for stale_id in [rid for rid, (at, _) in _handed_off.items() if now - at >= SHUTDOWN_WINDOW_S]:
-        del _handed_off[stale_id]
+    # Writes hold _handoff_lock across the clock read to preserve expiry order.
+    while _handed_off:
+        marked_at, _ = next(iter(_handed_off.values()))
+        if now - marked_at < SHUTDOWN_WINDOW_S:
+            break
+        _handed_off.popitem(last=False)
 
 
 def note_runner_tunnel_retired(runner_id: str) -> None:
@@ -220,4 +230,5 @@ def reset_for_tests() -> None:
     """
     global _marked_at
     _marked_at = None
-    _handed_off.clear()
+    with _handoff_lock:
+        _handed_off.clear()

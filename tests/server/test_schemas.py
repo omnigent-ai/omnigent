@@ -15,11 +15,15 @@ this module only references the request/response schemas in
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from pydantic import TypeAdapter, ValidationError
 
+from omnigent.entities import Agent
+from omnigent.server.routes import builtin_agents
+from omnigent.server.routes.sessions import routes_permissions
 from omnigent.server.schemas import (
     CancelledEvent,
     CompletedEvent,
@@ -42,7 +46,10 @@ from omnigent.server.schemas import (
     ServerStreamEvent,
     SessionHeartbeatEvent,
     ToolOutputDeltaEvent,
+    _mcp_url_origin,
+    mcp_server_summary,
 )
+from omnigent.spec.types import MCPServerConfig
 
 # ── Round-trip serialization ──────────────────────────────────
 
@@ -1035,16 +1042,65 @@ def test_session_metadata_host_type_defaults_external() -> None:
     assert SessionCreateMetadata().host_type == "external"
 
 
-def test_session_metadata_managed_rejects_host_id() -> None:
+_MANAGED_HOST_ID = "0123456789abcdef0123456789abcdef"
+
+
+def test_session_metadata_managed_accepts_requested_host_id() -> None:
     """
-    Multipart ``host_type="managed"`` + a caller-supplied ``host_id`` is
-    a contradiction (the server provisions the host) — mirrors the JSON
-    path's contract.
+    Multipart ``host_type="managed"`` + ``host_id`` names the new sandbox
+    host, the same as the JSON create: it moves to ``requested_host_id``
+    and survives a dump-and-revalidate.
     """
     from omnigent.server.schemas import SessionCreateMetadata
 
-    with pytest.raises(ValidationError, match="host_id must not be set"):
-        SessionCreateMetadata(host_type="managed", host_id="host_abc")
+    meta = SessionCreateMetadata(host_type="managed", host_id=_MANAGED_HOST_ID)
+    assert meta.host_id is None
+    assert meta.requested_host_id == _MANAGED_HOST_ID
+    again = SessionCreateMetadata.model_validate_json(meta.model_dump_json())
+    assert again.requested_host_id == _MANAGED_HOST_ID
+
+
+def test_session_metadata_without_host_id_leaves_requested_host_id_unset() -> None:
+    """The absent-field path is unchanged: no requested host id is set."""
+    from omnigent.server.schemas import SessionCreateMetadata
+
+    meta = SessionCreateMetadata(host_type="managed")
+    assert meta.requested_host_id is None
+    assert meta.host_id is None
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        pytest.param(
+            {"host_type": "managed", "host_id": "host_abc"},
+            "32 lowercase hex characters",
+            id="malformed",
+        ),
+        pytest.param(
+            {"host_type": "managed", "host_id": _MANAGED_HOST_ID.upper()},
+            "32 lowercase hex characters",
+            id="uppercase",
+        ),
+        pytest.param(
+            {"host_type": "managed", "host_id": _MANAGED_HOST_ID, "parent_session_id": "conv_p"},
+            "managed child session",
+            id="parent",
+        ),
+        pytest.param(
+            {"requested_host_id": _MANAGED_HOST_ID},
+            "only applies to host_type 'managed'",
+            id="external",
+        ),
+    ],
+)
+def test_session_metadata_rejects_invalid_requested_host_id(
+    kwargs: dict[str, Any], message: str
+) -> None:
+    from omnigent.server.schemas import SessionCreateMetadata
+
+    with pytest.raises(ValidationError, match=message):
+        SessionCreateMetadata(**kwargs)
 
 
 def test_session_metadata_managed_rejects_path_workspace() -> None:
@@ -1075,6 +1131,32 @@ def test_session_metadata_managed_accepts_repo_url_workspace(workspace: str) -> 
 
     meta = SessionCreateMetadata(host_type="managed", workspace=workspace)
     assert meta.workspace == workspace
+
+
+def test_session_metadata_managed_accepts_multiple_repo_workspaces() -> None:
+    from omnigent.server.schemas import SessionCreateMetadata
+
+    workspaces = ["https://github.com/org/one", "git@github.com:org/two.git#release"]
+    meta = SessionCreateMetadata(host_type="managed", workspaces=workspaces)
+    assert meta.managed_repo_workspaces() == workspaces
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"host_type": "managed", "workspace": "https://github.com/org/one", "workspaces": []},
+        {"host_type": "managed", "workspaces": ["https://github.com/org/one"] * 11},
+        {"host_type": "managed", "workspaces": ["/tmp/local"]},
+        {"host_type": "external", "workspaces": ["https://github.com/org/one"]},
+        {"host_type": "managed", "git": {"branch_name": "new"}},
+        {"git": {"branch_name": "new"}},
+    ],
+)
+def test_bundled_workspace_metadata_rejects_incompatible_options(metadata) -> None:
+    from omnigent.server.schemas import SessionCreateMetadata
+
+    with pytest.raises(ValidationError):
+        SessionCreateMetadata.model_validate(metadata)
 
 
 def test_session_metadata_managed_accepts_sandbox_provider() -> None:
@@ -1255,6 +1337,40 @@ def test_session_fork_external_rejects_any_workspace(workspace: str) -> None:
         SessionForkRequest(workspace=workspace)
 
 
+@pytest.mark.parametrize(
+    ("fields", "error"),
+    [
+        ({}, None),
+        (
+            {
+                "sandbox_provider": "modal",
+                "host_id": "0123456789abcdef0123456789abcdef",
+                "workspace": "https://github.com/org/repo#main",
+            },
+            None,
+        ),
+        ({"host_id": "host_abc"}, "32 lowercase hex characters"),
+        ({"workspace": "/Users/alice/repo"}, "takes a git repository URL"),
+        ({"host_type": "managed"}, "Extra inputs are not permitted"),
+    ],
+)
+def test_session_managed_host_request_takes_a_managed_forks_sandbox_fields(
+    fields: dict[str, str], error: str | None
+) -> None:
+    """
+    Moving a session onto a sandbox names the new sandbox as a managed fork
+    does: a provider, an optional host id of the minted shape, and a repository
+    URL rather than a path, since the sandbox's filesystem doesn't exist yet.
+    """
+    from omnigent.server.schemas import SessionManagedHostRequest
+
+    if error is None:
+        assert SessionManagedHostRequest(**fields).model_dump(exclude_unset=True) == fields
+        return
+    with pytest.raises(ValidationError, match=error):
+        SessionManagedHostRequest(**fields)
+
+
 @pytest.mark.parametrize("status", ["idle", "running", "waiting", "failed"])
 def test_session_response_status_accepts_canonical_set(status: str) -> None:
     """
@@ -1292,3 +1408,116 @@ def test_session_response_status_rejects_unknown_value() -> None:
 
     with pytest.raises(ValidationError):
         SessionResponse(id="conv_x", agent_id="ag_x", status="launching", created_at=0)
+
+
+_HTTP_SERVER = MCPServerConfig(
+    name="search",
+    transport="http",
+    url="https://user:hunter2@mcp.example.com:8443/v1/sse?api_key=sk-live-secret",
+    headers={"Authorization": "Bearer sk-header-secret"},
+)
+_STDIO_SERVER = MCPServerConfig(
+    name="db",
+    transport="stdio",
+    command="uvx",
+    args=["mcp-server-postgres", "--password", "p@ss"],
+    env={"PGPASSWORD": "p@ss"},
+)
+
+
+def test_mcp_url_origin_drops_userinfo_path_and_query() -> None:
+    assert _mcp_url_origin(_HTTP_SERVER.url) == "https://mcp.example.com:8443"
+    assert _mcp_url_origin("http://[::1]:9000/x?token=t") == "http://[::1]:9000"
+    assert _mcp_url_origin("not a url") is None
+    assert _mcp_url_origin(None) is None
+
+
+def test_hidden_mcp_summary_keeps_shape_without_credentials() -> None:
+    http = mcp_server_summary(_HTTP_SERVER, reveal_endpoint=False)
+    stdio = mcp_server_summary(_STDIO_SERVER, reveal_endpoint=False)
+
+    assert http.url == "https://mcp.example.com:8443"
+    assert http.headers == {"Authorization": "[REDACTED]"}
+    assert (stdio.command, stdio.args) == ("uvx", [])
+    dumped = str([http.model_dump(), stdio.model_dump()])
+    for secret in ("hunter2", "sk-live-secret", "sk-header-secret", "p@ss"):
+        assert secret not in dumped
+
+
+def test_revealed_mcp_summary_is_the_full_endpoint() -> None:
+    assert mcp_server_summary(_HTTP_SERVER, reveal_endpoint=True).url == _HTTP_SERVER.url
+    assert mcp_server_summary(_STDIO_SERVER, reveal_endpoint=True).args == _STDIO_SERVER.args
+
+
+class _AgentCacheStub:
+    """Agent cache stub returning one spec with both MCP servers."""
+
+    def load(self, agent_id: str, location: str, *, expand_env: bool = False) -> SimpleNamespace:
+        spec = SimpleNamespace(
+            mcp_servers=[_HTTP_SERVER, _STDIO_SERVER],
+            description=None,
+            executor=SimpleNamespace(harness_kind="claude"),
+            terminals={},
+            skills=[],
+            loads_user_settings=True,
+            name="agent",
+            guardrails=None,
+        )
+        return SimpleNamespace(spec=spec)
+
+
+def _agent(**fields: object) -> Agent:
+    base: dict[str, object] = {
+        "id": "ag_1",
+        "created_at": 1,
+        "name": "agent",
+        "bundle_location": "loc",
+    }
+    base.update(fields)
+    return Agent(**base)  # type: ignore[arg-type]
+
+
+def _exposes_secrets(summary_object: Any) -> bool:
+    text = str(summary_object.model_dump())
+    return "sk-live-secret" in text or "p@ss" in text
+
+
+def test_session_agent_mcp_endpoints_reveal_only_to_an_editor() -> None:
+    session_agent = _agent(session_id="conv_1", created_by="alice", kind="user")
+
+    editor = routes_permissions._to_agent_object(
+        session_agent, _AgentCacheStub(), mcp_servers_editable=True
+    )
+    reader = routes_permissions._to_agent_object(
+        session_agent, _AgentCacheStub(), mcp_servers_editable=False
+    )
+    server_agent = routes_permissions._to_agent_object(
+        _agent(), _AgentCacheStub(), mcp_servers_editable=True
+    )
+
+    assert _exposes_secrets(editor)
+    assert not _exposes_secrets(reader)
+    assert not _exposes_secrets(server_agent)
+    assert [server.url for server in reader.mcp_servers] == [
+        "https://mcp.example.com:8443",
+        None,
+    ]
+
+
+def test_agent_catalog_reveals_only_the_callers_own_user_agent() -> None:
+    own_agent = _agent(kind="user", created_by="alice")
+    server_agent = _agent()
+
+    assert _exposes_secrets(
+        builtin_agents._to_agent_object(
+            own_agent,
+            _AgentCacheStub(),
+            reveal_endpoints=builtin_agents._owns_user_agent(own_agent, "alice"),
+        )
+    )
+    assert not builtin_agents._owns_user_agent(own_agent, "bob")
+    assert not builtin_agents._owns_user_agent(server_agent, "alice")
+    assert not _exposes_secrets(builtin_agents._to_agent_object(server_agent, _AgentCacheStub()))
+    assert not _exposes_secrets(
+        builtin_agents._to_agent_object(server_agent, _AgentCacheStub(), reveal_endpoints=True)
+    )

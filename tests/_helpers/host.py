@@ -27,9 +27,18 @@ class Host:
     log_path: Path
 
     def wait_online(
-        self, client: httpx.Client, *, timeout: float = 30, poll_interval: float = 0.5
+        self,
+        client: httpx.Client,
+        *,
+        timeout: float = 30,
+        poll_interval: float = 0.5,
+        require_readiness: bool = True,
     ) -> dict[str, Any]:
-        """Read this host's real tunnel registration, retaining startup diagnostics."""
+        """Read this host's real tunnel registration, retaining startup diagnostics.
+
+        A host registers before its startup harness discovery finishes; with
+        *require_readiness* this also waits for the reported readiness map.
+        """
         deadline = time.monotonic() + timeout
         last = "not polled"
         while time.monotonic() < deadline:
@@ -40,7 +49,14 @@ class Host:
                 last = f"HTTP {response.status_code}"
                 if response.status_code == 200:
                     for row in response.json().get("hosts", []):
-                        if row.get("host_id") == self.host_id and row.get("status") == "online":
+                        if (
+                            row.get("host_id") == self.host_id
+                            and row.get("status") == "online"
+                            and (
+                                not require_readiness
+                                or row.get("configured_harnesses") is not None
+                            )
+                        ):
                             return row
             except httpx.HTTPError as exc:
                 last = str(exc)
