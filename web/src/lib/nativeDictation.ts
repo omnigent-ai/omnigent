@@ -91,7 +91,11 @@ export class NativeDictationSession {
     this.stopping = new Promise((resolve) => {
       this.stopResolve = resolve;
       this.bridge.stopDictation(this.id);
-      setTimeout(() => this.cancel(), STOP_TIMEOUT_MS);
+      setTimeout(() => {
+        if (this.closed) return;
+        this.events.onError("timeout");
+        this.cancel();
+      }, STOP_TIMEOUT_MS);
     });
     return this.stopping;
   }

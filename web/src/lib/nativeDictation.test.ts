@@ -1,3 +1,4 @@
+// Tests for NativeDictationSession, the page side of the iOS app's on-device dictation bridge.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DictationBusyError } from "@/lib/dictation";
 import type { NativeDictationEvent } from "@/lib/nativeBridge";
@@ -104,6 +105,23 @@ describe("NativeDictationSession", () => {
     shell.emit({ type: "error", code: "failed" });
     await expect(stopping).resolves.toBe("");
     expect(settled).toBe(true);
+  });
+
+  it("reports a stop the shell never finishes", async () => {
+    vi.useFakeTimers();
+    try {
+      const events = sessionEvents();
+      const starting = NativeDictationSession.start(events, "en-US");
+      shell.emit({ type: "started" });
+      const session = await starting;
+
+      const stopping = session.stop();
+      await vi.advanceTimersByTimeAsync(10_000);
+      await expect(stopping).resolves.toBe("");
+      expect(events.onError).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("cancel settles a pending stop", async () => {

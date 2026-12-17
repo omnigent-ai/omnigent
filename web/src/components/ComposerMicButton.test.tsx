@@ -28,7 +28,7 @@ import {
 } from "@/lib/nativeDictation";
 import { AskUserQuestionForm } from "./blocks/AskUserQuestionForm";
 import { useChatStore } from "@/store/chatStore";
-import { useRef } from "react";
+import { StrictMode, useRef } from "react";
 import { ComposerMicButton } from "./ComposerMicButton";
 
 /** Hovers the mic button and returns the tooltip it opens. */
@@ -781,6 +781,22 @@ describe("ComposerMicButton (iOS on-device dictation)", () => {
     rerender(<ComposerMicButton lang="en-US" onTranscript={vi.fn()} />);
     await clickMic();
     expect(nativeStartMock).toHaveBeenCalledWith(expect.anything(), "en-US");
+  });
+
+  it("dictates when StrictMode replays the composer's effects", async () => {
+    nativeStartMock = vi.fn(async () => ({ stop: sessionStopMock, cancel: sessionCancelMock }));
+    render(
+      <StrictMode>
+        <ComposerMicButton onTranscript={vi.fn()} />
+      </StrictMode>,
+    );
+    await clickMic();
+
+    expect(sessionCancelMock).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Voice dictation" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
   });
 
   it("cancels a take that starts after the composer unmounts", async () => {
