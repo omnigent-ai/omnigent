@@ -477,6 +477,19 @@ describe("inline skill completion", () => {
     expect([...view.result.current.builtinNames]).toEqual(["/compact"]);
   });
 
+  it("ranks leading skill names as skills and leaves them out of inline completion", () => {
+    const { view, props } = setup({
+      text: "/rev",
+      commands: { ...COMMANDS, "/code-review": "Review the diff" },
+      leadingSkillNames: new Set(["/code-review"]),
+    });
+    expect(view.result.current.matches).toEqual(["/review-pr", "/cross-review", "/code-review"]);
+    expect(view.result.current.builtinNames.has("/code-review")).toBe(false);
+
+    view.rerender({ ...props, text: "please /rev" });
+    expect(view.result.current.matches).toEqual(["/review-pr", "/cross-review"]);
+  });
+
   it("keeps Escape dismissal while moving within the same unchanged token", () => {
     const text = "please /review";
     const { view } = setup({ text });

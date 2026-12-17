@@ -342,6 +342,13 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   auto-discovery and list only bundled skills. When Pi discovery is unavailable
   or a Pi settings/skill source cannot be read, the menu reports a warning with
   Retry rather than showing a complete empty catalog.
+- `claude-code-bundled-commands`: in a Claude Code native session's main
+  composer, typing `/` lists Claude Code's bundled `/code-review`, `/simplify`,
+  `/security-review`, `/init` and `/loop` under Skills with Claude Code's
+  descriptions; they are not offered mid-prompt. Selecting one fills `/<name> `,
+  and sending passes the text to Claude Code unchanged. When Omnigent offers its
+  own `/loop`, that one is listed instead. Side chats and the new-session
+  composer don't list them.
 - `new-command`: `/new` opens a blank new-session composer in the same project;
   working-directory selection follows the project's defaults, not the old session.
 - `attachments`: attach button, paste, and drop onto the transcript; chips can

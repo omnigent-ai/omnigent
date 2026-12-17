@@ -46,6 +46,8 @@ export interface UseSlashCompletionOptions {
   skills: Record<string, string>;
   /** Built-in names that also occur in the leading skill inventory. */
   builtinNames?: ReadonlySet<string>;
+  /** Leading-only `commands` outside `skills` that list and rank as skills. */
+  leadingSkillNames?: ReadonlySet<string>;
   /** Skill display names by prefixed command; a query may match either. */
   labels?: Readonly<Record<string, string>>;
   textareaRef?: RefObject<ComposerTextTarget | null>;
@@ -116,6 +118,7 @@ export function useSlashCompletion({
   commands,
   skills,
   builtinNames: leadingBuiltinNames,
+  leadingSkillNames,
   labels = NO_LABELS,
   textareaRef,
   prefix,
@@ -145,7 +148,9 @@ export function useSlashCompletion({
   const end = caret + tokenSuffix.length;
   const inline = text.slice(0, start).trim().length > 0 || text.slice(end).trim().length > 0;
   const builtinNames = new Set(
-    Object.keys(commands).filter((name) => !Object.hasOwn(skills, name)),
+    Object.keys(commands).filter(
+      (name) => !Object.hasOwn(skills, name) && !leadingSkillNames?.has(name),
+    ),
   );
   if (!inline) leadingBuiltinNames?.forEach((name) => builtinNames.add(name));
   const menuCommands = inline ? skills : commands;

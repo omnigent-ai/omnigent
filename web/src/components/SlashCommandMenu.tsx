@@ -45,6 +45,15 @@ export const BUILTIN_SLASH_COMMANDS: Record<string, string> = {
   "/help": "Show available slash commands",
 };
 
+/** Claude Code's bundled prompt commands; claude-native sessions send them as typed. */
+export const CLAUDE_CODE_SLASH_COMMANDS: Record<string, string> = {
+  "/code-review": "Review the current diff or a PR for bugs and cleanups",
+  "/simplify": "Clean up the changed code without changing behavior",
+  "/security-review": "Complete a security review of the pending changes on the current branch",
+  "/init": "Initialize a new CLAUDE.md file with codebase documentation",
+  "/loop": "Repeat a prompt or command on an interval (e.g. /loop 5m /foo)",
+};
+
 const DEFAULT_BUILTIN_NAMES = new Set(Object.keys(BUILTIN_SLASH_COMMANDS));
 const NO_SKILLS_WARNINGS: readonly string[] = [];
 // First token must read as a command name (`/cross-review`,

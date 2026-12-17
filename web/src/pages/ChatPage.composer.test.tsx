@@ -340,6 +340,7 @@ import { appendPromptHistoryEntry } from "@/hooks/usePromptHistory";
 import { withSessionMentionHint } from "@/lib/composerMentions";
 import {
   BUILTIN_SLASH_COMMANDS,
+  CLAUDE_CODE_SLASH_COMMANDS,
   rankedSlashCommandNames,
   SlashCommandMenu,
   slashCommandMatches,
@@ -2252,6 +2253,40 @@ describe("Composer slash-command menu", () => {
     return props;
   }
 
+  it.each(["code-review", "simplify", "security-review", "init", "loop"])(
+    "claude-native lists Claude Code's built-in /%s skill",
+    (name) => {
+      renderSessionComposer("claude-native", {});
+      fireEvent.change(textarea(), { target: { value: `/${name}` } });
+      expect(screen.getByTestId(`slash-menu-item-${name}`)).toBeVisible();
+    },
+  );
+
+  it("Claude Code's built-in command fills in from the menu and sends as typed", () => {
+    const { onSend } = renderSessionComposer("claude-native", {});
+    fireEvent.change(textarea(), { target: { value: "/code-rev" } });
+    expect(screen.getByTestId("slash-menu-description-code-review")).toHaveTextContent(
+      CLAUDE_CODE_SLASH_COMMANDS["/code-review"]!,
+    );
+    fireEvent.click(screen.getByTestId("slash-menu-item-code-review"));
+    expect(textarea()).toHaveValue("/code-review ");
+    expect(onSend).not.toHaveBeenCalled();
+    fireEvent.change(textarea(), { target: { value: "/code-review main" } });
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    expect(onSend).toHaveBeenCalledExactlyOnceWith("/code-review main", undefined);
+    expect(screen.queryByText(/Unknown command/)).toBeNull();
+  });
+
+  it.each(["codex-native", "claude-sdk"] as const)(
+    "%s does not list Claude Code's built-in commands",
+    (harness) => {
+      renderSessionComposer(harness, {});
+      fireEvent.change(textarea(), { target: { value: "/" } });
+      expect(screen.getByTestId("slash-menu-item-compact")).toBeVisible();
+      expect(screen.queryByTestId("slash-menu-item-simplify")).toBeNull();
+    },
+  );
+
   function renderClearComposer(
     harness: "claude-native" | "codex-native" | "claude-sdk",
     advertised: Partial<typeof FALLBACK_SERVER_INFO> | "loading",
@@ -2344,6 +2379,9 @@ describe("Composer slash-command menu", () => {
   it("/loop from the menu fills the command so the user types the interval and prompt", () => {
     const { setTimer, onSend } = renderLoopComposer("claude-native", savesTimers);
     fireEvent.change(textarea(), { target: { value: "/lo" } });
+    expect(screen.getByTestId("slash-menu-description-loop")).toHaveTextContent(
+      BUILTIN_SLASH_COMMANDS["/loop"]!,
+    );
     fireEvent.click(screen.getByTestId("slash-menu-item-loop"));
     expect(textarea()).toHaveValue("/loop ");
     expect(setTimer).not.toHaveBeenCalled();
@@ -2624,11 +2662,16 @@ describe("Composer slash-command menu", () => {
       "st_old",
     );
     fireEvent.change(textarea(), { target: { value: "/lo" } });
-    expect(screen.queryByTestId("slash-menu-item-loop")).toBeNull();
+    expect(screen.getByTestId("slash-menu-description-loop")).toHaveTextContent(
+      CLAUDE_CODE_SLASH_COMMANDS["/loop"]!,
+    );
+    submitLoop("/loop");
+    expect(textarea()).toHaveValue("/loop ");
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    expect(onSend).toHaveBeenLastCalledWith("/loop", undefined);
     const nativeInputs = [
       "/loop 5m check CI",
       "/loop check the deploy",
-      "/loop",
       "/loop list",
       "/loop status",
       "/loop list open PRs and summarize",
@@ -2643,7 +2686,7 @@ describe("Composer slash-command menu", () => {
     submitLoop("/loop stop");
     expect(await screen.findByText("Loop stopped.")).toBeVisible();
     expect(stopLoop).toHaveBeenCalledExactlyOnceWith("conv_test");
-    expect(onSend).toHaveBeenCalledTimes(nativeInputs.length);
+    expect(onSend).toHaveBeenCalledTimes(nativeInputs.length + 1);
   });
 
   it("/loop says when the refused first run's cleanup failed, or what it had replaced", async () => {
