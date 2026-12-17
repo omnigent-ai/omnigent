@@ -460,6 +460,10 @@ class _SubAgentScopedSpecCache(dict[str, Any]):
         self._evict(session_id)
         return False
 
+    def drop_if_stale(self, session_id: str) -> None:
+        """Evict the session's entry now if it was selected for another sub-agent."""
+        self._serves(session_id)
+
     def get(self, key: str, default: Any = None) -> Any:  # type: ignore[override]
         return dict.__getitem__(self, key) if self._serves(key) else default
 
@@ -1823,7 +1827,7 @@ def create_runner_app(
     # Sessions this process has initialized, so a re-init can tell it already had the runtime.
     _initialized_runtimes: set[str] = set()
     # session_id → session AgentSpec, scoped to the sub-agent the session names.
-    _session_spec_cache: dict[str, _SpecEntry | None] = _SubAgentScopedSpecCache(
+    _session_spec_cache: _SubAgentScopedSpecCache = _SubAgentScopedSpecCache(
         lambda session_id: _session_sub_agent_names.get(session_id),
         lambda session_id, entry, name: _cached_entry_selected_for(session_id, entry, name),
         lambda session_id: _evict_session_spec(session_id),
@@ -3311,6 +3315,7 @@ def create_runner_app(
             # while its metadata stays unreadable.
             if sub_agent_name:
                 _session_sub_agent_names[session_id] = sub_agent_name
+                _session_spec_cache.drop_if_stale(session_id)
         if exc.code == ErrorCode.SUB_AGENT_UNRESOLVED:
             return JSONResponse(
                 status_code=exc.http_status,
@@ -10267,6 +10272,8 @@ def create_runner_app(
         workflows_enabled = await server_workflows_enabled(server_client)
         session_triggers_enabled = await server_session_triggers_enabled(server_client)
         session_skills = latest_session_skills(session_id)
+        # Skills are only as current as the spec they came from.
+        _session_spec_cache.drop_if_stale(session_id)
         cached = _session_skills_cache.get(session_id)
         if cached is not None:
             (

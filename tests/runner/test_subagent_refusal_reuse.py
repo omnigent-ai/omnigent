@@ -372,6 +372,8 @@ async def test_healthy_sub_agent_reuses_its_cached_spec(
 ) -> None:
     """A resolved child and a mirror download their bundle once, however often they are read.
 
+    Resource reads, MCP tool listing and skills lookups all reuse the cached spec.
+
     Guards the cached-spec check against a miss on healthy sessions, which
     would download and extract the bundle on every resource read.
 
@@ -419,6 +421,10 @@ async def test_healthy_sub_agent_reuses_its_cached_spec(
                 assert read.status_code == 200, read.text
                 listed = await _mcp_tools_list(client)
                 assert listed.status_code == 200, listed.text
+                skill = await client.post(
+                    f"/v1/sessions/{SESSION_ID}/skills/resolve", json={"name": "absent"}
+                )
+                assert skill.status_code == 404, skill.text
     assert downloads == 1
 
 
@@ -514,3 +520,78 @@ async def test_parent_cached_during_an_outage_never_serves_the_refused_child(
                 assert requests["session"] - before_call["session"] <= 1
             assert requests["contents"] == before["contents"], "the bundle was fetched again"
     assert len(pm.get_client_calls) == spawned, "a refused child started a harness"
+
+
+@pytest.mark.asyncio
+async def test_parent_skills_never_serve_a_child_named_by_session_init(tmp_path: Path) -> None:
+    """Skills cached from a parent stop serving once session init names the child.
+
+    A metadata outage caches the parent and its skills. A session init that
+    names the child then fails retryably, so no turn refuses it. After
+    recovery, skills must come from the child's own decision, a 410, not
+    from the parent's cached catalog.
+    """
+    metadata_up = False
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == f"/v1/sessions/{SESSION_ID}":
+            if not metadata_up:
+                return httpx.Response(503)
+            return httpx.Response(
+                200,
+                json={
+                    "agent_id": PARENT_AGENT_ID,
+                    "sub_agent_name": STALE_NAME,
+                    "parent_session_id": "conv_parent",
+                    "created_at": 0,
+                    "workspace": None,
+                    "labels": {},
+                },
+            )
+        if path == f"/v1/sessions/{SESSION_ID}/agent/contents":
+            return httpx.Response(200, content=PARENT_BUNDLE)
+        return httpx.Response(200, json={})
+
+    pm = _FakeProcessManager(
+        _ScriptedHarnessClient(
+            [
+                _sse({"type": "response.created", "response": {"id": "r1"}}),
+                _sse({"type": "response.completed", "response": {"id": "r1"}}),
+            ]
+        )
+    )
+    workdirs = _SessionSpecWorkdirs()
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="http://server.test"
+    ) as server:
+        app = create_runner_app(
+            process_manager=pm,  # type: ignore[arg-type]
+            spec_resolver=_session_spec_resolver(
+                server, _AgentSpecCache(tmp_path / "bundle-cache"), workdirs
+            ),
+            spec_workdir_cleanup=workdirs.release,
+            spec_workdir_discard=workdirs.discard,
+            server_client=server,
+        )
+        async with _runner_client(app) as client:
+            assert await _turn_outcome(app, client, pm, "rev-1") == "claude-sdk"
+            skill = await client.post(
+                f"/v1/sessions/{SESSION_ID}/skills/resolve", json={"name": "absent"}
+            )
+            assert skill.status_code == 404, skill.text
+            init = await client.post(
+                "/v1/sessions",
+                json={
+                    "session_id": SESSION_ID,
+                    "agent_id": PARENT_AGENT_ID,
+                    "sub_agent_name": STALE_NAME,
+                },
+            )
+            assert init.status_code == 503, init.text
+
+            metadata_up = True
+            skill = await client.post(
+                f"/v1/sessions/{SESSION_ID}/skills/resolve", json={"name": "absent"}
+            )
+            assert skill.status_code == 410, f"skills came from the cached parent: {skill.text}"
