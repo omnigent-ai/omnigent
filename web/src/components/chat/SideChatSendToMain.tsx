@@ -30,18 +30,38 @@ export function SideChatSendToMain({
 }) {
   const { session: parent } = useSession(parentId);
   const [draft, setDraft] = useState<string | null>(null);
+  const [sending, setSending] = useState(false);
+  const [failure, setFailure] = useState<string | null>(null);
   const draftSummary = sideChatSummaryDraft(bubbles);
   if (draftSummary === "") return null;
   const parentAgentId = parent?.agentId ?? null;
   const text = draft?.trim() ?? "";
 
-  const send = () => {
-    if (parentAgentId === null || text === "") return;
+  const send = async () => {
+    if (parentAgentId === null || text === "" || sending) return;
+    setSending(true);
+    setFailure(null);
+    // `send` resolves after handling its own failure, so the flag is set by the time the await
+    // returns. The draft stays in the dialog until the message is accepted, so a failed send
+    // loses nothing. `external` leaves the main composer's own retry state alone.
+    let failed: string | null = null;
+    try {
+      await useChatStore.getState().send(text, parentAgentId, undefined, {
+        pinnedConversationId: parentId,
+        external: true,
+        onError: (message) => {
+          failed = message;
+        },
+      });
+    } catch (error) {
+      failed = error instanceof Error ? error.message : String(error);
+    }
+    setSending(false);
+    if (failed !== null) {
+      setFailure(failed);
+      return;
+    }
     setDraft(null);
-    void useChatStore.getState().send(text, parentAgentId, undefined, {
-      pinnedConversationId: parentId,
-      onError: (message) => showToast(`Couldn’t send to the main chat: ${message}`),
-    });
     showToast("Sent to the main chat");
   };
 
@@ -53,13 +73,16 @@ export function SideChatSendToMain({
           size="sm"
           variant="ghost"
           data-testid="side-chat-send-to-main"
-          onClick={() => setDraft(draftSummary)}
+          onClick={() => {
+            setFailure(null);
+            setDraft(draftSummary);
+          }}
         >
           <CornerUpLeftIcon aria-hidden="true" className="size-3.5" />
           Send to main chat
         </Button>
       </div>
-      <Dialog open={draft !== null} onOpenChange={(open) => !open && setDraft(null)}>
+      <Dialog open={draft !== null} onOpenChange={(open) => !open && !sending && setDraft(null)}>
         <DialogContent className="sm:max-w-lg">
           <DialogHeader>
             <DialogTitle>Send to main chat</DialogTitle>
@@ -74,15 +97,24 @@ export function SideChatSendToMain({
             value={draft ?? ""}
             onChange={(event) => setDraft(event.target.value)}
           />
+          {failure !== null && (
+            <p
+              role="alert"
+              data-testid="side-chat-send-to-main-error"
+              className="text-sm text-destructive"
+            >
+              Couldn’t send to the main chat: {failure}
+            </p>
+          )}
           <DialogFooter>
-            <Button type="button" variant="ghost" onClick={() => setDraft(null)}>
+            <Button type="button" variant="ghost" disabled={sending} onClick={() => setDraft(null)}>
               Cancel
             </Button>
             <Button
               type="button"
               data-testid="side-chat-send-to-main-confirm"
-              disabled={parentAgentId === null || text === ""}
-              onClick={send}
+              disabled={parentAgentId === null || text === "" || sending}
+              onClick={() => void send()}
             >
               Send
             </Button>
