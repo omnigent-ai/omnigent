@@ -115,6 +115,16 @@ def _session_items(client: httpx.Client, session_id: str) -> list[dict[str, obje
     return response.json()["data"]
 
 
+def _status(client: httpx.Client, session_id: str) -> object:
+    """The session's status, e.g. ``"idle"``, read from its snapshot.
+
+    :param client: HTTP client connected to the live server.
+    :param session_id: Session id to query.
+    :returns: The status value, or ``None`` when the snapshot has none.
+    """
+    return client.get(f"/v1/sessions/{session_id}").json().get("status")
+
+
 def _wait_for_text(client: httpx.Client, session_id: str, text: str, timeout: float) -> None:
     """Wait until text is durably visible in a session transcript.
 
@@ -299,7 +309,25 @@ def test_child_result_survives_an_owner_limit_refused_wake_and_is_delivered_once
     proxy.hold(parent_id)
 
     # The child finishes and its wake is refused with the owner-limit 409.
-    poll_until(lambda: bool(proxy.refused(parent_id)), timeout_s=120)
+    try:
+        poll_until(lambda: bool(proxy.refused(parent_id)), timeout_s=120)
+    except AssertionError:
+        seen = [
+            f"{'refused' if refused else 'sent'}{' wake' if wake else ''}"
+            for _, sid, refused, wake in proxy.wake_posts
+            if sid == parent_id
+        ]
+        items = _session_items(http_client, parent_id)
+        returned = [
+            item
+            for item in items
+            if item.get("type") == "resource_event" and "returned" in json.dumps(item.get("data"))
+        ]
+        raise AssertionError(
+            f"no wake refused for the parent in 120s: runner POSTs to the parent's events "
+            f"through the proxy: {seen}; child returned: {bool(returned)}; "
+            f"parent status: {_status(http_client, parent_id)!r}"
+        ) from None
     first_refusal = proxy.refused(parent_id)[0]
     # Any timed re-POST would land within the paced schedule (2, 5, 10, 30 s).
     poll_until(
