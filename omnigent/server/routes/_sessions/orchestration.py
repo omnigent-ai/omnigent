@@ -3980,10 +3980,20 @@ async def _persist_external_conversation_item_unlocked(
             skipped_pending = [
                 pending_inputs.classify_missing_native_record(entry) for entry in missing
             ]
-            held_older = awaiting_echo
             # Jumped-over entries that a positional drain may already have
-            # settled: drained without an undelivered record.
+            # settled: drained without an undelivered record. A same-text copy
+            # whose saved row still awaits its echo stays queued like any
+            # other saved input.
             uncertain_pending = matched.uncertain
+            twins_awaiting_echo: list[pending_inputs.DrainedInput] = []
+            if saved_echo_waits:
+                twins = [entry for entry in matched.uncertain if entry.text_matched_elsewhere]
+                twins_awaiting_echo, _ = _split_saved_echo_waits(saved_inputs, twins)
+                held_ids = {entry.pending_id for entry in twins_awaiting_echo}
+                uncertain_pending = [
+                    entry for entry in matched.uncertain if entry.pending_id not in held_ids
+                ]
+            held_older = [*awaiting_echo, *twins_awaiting_echo]
             same_text_pending_ids = matched.same_text_pending_ids
         else:
             # A mirror without a source id cannot be told from a retry of an
@@ -4798,18 +4808,11 @@ _SKIPPED_NATIVE_INPUT_CAUSES: dict[str, str] = {
 
 def _skipped_native_input_cause(skipped: pending_inputs.DrainedInput) -> tuple[str, str]:
     """
-    Explain why a skipped web input counts as lost, from its delivery evidence.
+    Return a cause sentence and bounded diagnostic codes without prompt or terminal text.
 
-    The evidence is the classification from
-    :func:`pending_inputs.classify_missing_native_record`. Neither part contains
-    prompt or terminal text.
-
-    :param skipped: The classified skipped entry, e.g. one whose
-        ``cause_class`` is ``"rejected_before_handoff"``.
-    :returns: A plain sentence for the error card, e.g. ``"The agent never
-        received this message."``, and bounded machine codes for the saved
-        message, e.g. ``"cause=rejected_before_handoff
-        reason=required_terminal_exited stage=rejected_before_handoff"``.
+    :param skipped: The classified skipped entry.
+    :returns: E.g. ``("The agent never received this message.",
+        "cause=rejected_before_handoff stage=rejected_before_handoff")``.
     """
     cause_class = skipped.cause_class or "unknown"
     sentence = _SKIPPED_NATIVE_INPUT_CAUSES.get(

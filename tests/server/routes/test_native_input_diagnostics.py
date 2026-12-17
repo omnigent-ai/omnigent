@@ -765,3 +765,70 @@ async def test_a_replayed_record_does_not_excuse_same_text_inputs(
     errors = [item for item in store.list_items(conv.id).data if item.type == "error"]
     assert [error.data.code for error in errors] == ["native_prompt_not_recorded"] * 2
     assert pending_inputs.pending_ids(conv.id) == []
+
+
+@pytest.mark.asyncio
+async def test_a_saved_resend_left_behind_stays_queued_until_its_own_echo(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With saved-message delivery, a left-behind same-text copy keeps its saved hold.
+
+    Its saved row still awaits its own echo, so it is neither acknowledged nor
+    dropped: no error, no consumed receipt, and it stays queued in memory and
+    in storage, so a restore cannot resurrect an input clients saw settle.
+    """
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(
+        title="Test",
+        labels={"omnigent.wrapper": "claude-native-ui", STARTUP_LABEL: "ready"},
+    )
+    rows = [("a" * 32, "run the tests"), ("b" * 32, "run the tests"), ("c" * 32, "later")]
+    for stable_id, text in rows:
+        store.append(
+            conv.id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id=PENDING_INPUT_RESPONSE_ID,
+                    data=MessageData(
+                        role="user",
+                        content=[{"type": "input_text", "text": text}],
+                        user_authored=True,
+                    ),
+                    stable_id=stable_id,
+                    status="incomplete",
+                )
+            ],
+        )
+    published = Mock()
+    monkeypatch.setattr(session_stream, "publish", published)
+
+    for index, text in enumerate(["run the tests", "later"]):
+        await _persist_external_conversation_item(
+            conv.id,
+            conv,
+            SessionEventInput(
+                type="external_conversation_item",
+                data={
+                    "item_type": "message",
+                    "item_data": {
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": text}],
+                    },
+                    "source_id": f"native:record-{index}:0",
+                },
+            ),
+            store,
+            saved_echo_waits=True,
+        )
+
+    items = store.list_items(conv.id).data
+    assert [item for item in items if item.type == "error"] == []
+    [left_behind] = pending_inputs.snapshot_for(conv.id)
+    assert [item.id for item in store.list_pending_inputs(conv.id)] == ["b" * 32]
+    cleared = [
+        call.args[1]["data"]["cleared_pending_id"]
+        for call in published.call_args_list
+        if call.args[1].get("type") == "session.input.consumed"
+    ]
+    assert left_behind["pending_id"] not in cleared

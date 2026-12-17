@@ -85,8 +85,10 @@ emit these input-delivery events.
   as definitely missing. Queue order cannot tell which same-text input a
   transcript record belongs to; when a person resends a message the agent
   never recorded, the resend's record settles the older copy. Once that record
-  is saved (not a deduplicated replay), the left-behind copy settles with
-  `reason_code=same_text_recorded` and its pending bubble is cleared.
+  is saved (not a deduplicated replay), the left-behind copy settles without
+  an error and its pending bubble is cleared; its `reason_code` is
+  `same_text_recorded` unless a lifecycle reason was already recorded. A copy
+  whose saved row still awaits its own echo stays queued instead.
 - `user_interrupted`: the person pressed Stop while this input was queued.
   A later transcript match clears it without saving a missing-message error.
 - `reported_undelivered`: the runner explicitly reported that this particular
@@ -107,7 +109,8 @@ Skipped inputs also carry a bounded `cause_class`:
 
 The saved error item repeats this classification for readers without the logs:
 its `cause` is one plain sentence for the error card, and its `message` ends
-with `(cause=<cause_class> reason=<reason_code> stage=<last_delivery_stage>)`.
+with `(cause=<cause_class> reason=<reason_code> stage=<last_delivery_stage>)`;
+`reason=` is omitted when no reason code was recorded.
 
 `reason_code` is a bounded machine code such as an error code or
 `completed_without_native_record`; it never contains prompt or terminal text.
