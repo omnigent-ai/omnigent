@@ -16,6 +16,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from sqlalchemy import event, text
+from sqlalchemy.dialects import mysql, postgresql, sqlite
 from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.orm import Session
 
@@ -54,6 +55,7 @@ from omnigent.stores.conversation_store.activity_error import (
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     _MAX_EXTERNAL_ID_PROBES,
     SqlAlchemyConversationStore,
+    _external_session_probe,
 )
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
@@ -6035,18 +6037,24 @@ def test_existing_external_session_ids_probes_each_id_for_at_most_one_row(
     """A remembered id set is checked one id at a time, each probe reading at most one row.
 
     External ids are not unique, so a single IN lookup could read every copy of a
-    duplicated id.
+    duplicated id. The bind style differs by dialect (``?``, ``%s``, ``%(name)s``), so
+    the LIMIT is checked as each dialect renders it, not as one dialect's parameters.
     """
     for session_id in ("dup", "dup", "other"):
         conv = conversation_store.create_conversation()
         conversation_store.set_external_session_id(conv.id, session_id)
 
-    captured: list[tuple[str, tuple[Any, ...]]] = []
+    for dialect in (sqlite.dialect(), postgresql.dialect(), mysql.dialect()):
+        compiled = _external_session_probe("dup", 0).compile(
+            dialect=dialect, compile_kwargs={"literal_binds": True}
+        )
+        assert re.search(r"\bLIMIT 1\b", str(compiled)), str(compiled)
 
-    def capture(_conn, _cursor, statement, parameters, _context, _executemany):
-        # Only the probes carry a LIMIT; the candidate read that follows does not.
+    probes: list[str] = []
+
+    def capture(_conn, _cursor, statement, _parameters, _context, _executemany):
         if statement.lstrip().upper().startswith("SELECT") and "limit" in statement.lower():
-            captured.append((statement.lower(), tuple(parameters)))
+            probes.append(statement)
 
     event.listen(conversation_store._engine, "before_cursor_execute", capture)
     try:
@@ -6055,11 +6063,7 @@ def test_existing_external_session_ids_probes_each_id_for_at_most_one_row(
         event.remove(conversation_store._engine, "before_cursor_execute", capture)
 
     assert present == {"dup", "other"}
-    assert len(captured) == 3
-    for statement, parameters in captured:
-        # The bound parameters are (workspace id, external id, LIMIT, OFFSET).
-        assert "limit ?" in statement
-        assert parameters[2] == 1, parameters
+    assert len(probes) == 3
     assert conversation_store.existing_external_session_ids([]) == set()
 
 
