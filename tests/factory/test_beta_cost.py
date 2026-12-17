@@ -1,0 +1,94 @@
+"""Real spend queries retain bounded reads and sortable day windows."""
+
+from __future__ import annotations
+
+from collections import Counter
+from typing import Any
+
+import pytest
+
+from omnigent.factory.beta import cost, hooks
+from omnigent.factory.beta.cost import spend, total_key
+from omnigent.factory.beta.store import (
+    BetaStoreError,
+    SqlAlchemyBetaFactoryStore,
+    day_of,
+)
+from tests._helpers.statements import recorded_statements
+from tests.factory.conftest import FakeClock
+
+
+@pytest.fixture(autouse=True)
+def _refusals(monkeypatch: pytest.MonkeyPatch) -> Counter[str]:
+    counted: Counter[str] = Counter()
+    monkeypatch.setattr(hooks, "REFUSED", counted)
+    return counted
+
+
+def _selects(statements: list[str]) -> list[str]:
+    return [statement for statement in statements if statement.lstrip().startswith("SELECT")]
+
+
+def test_spend_reads_the_window_as_one_range(
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Spend reads one bounded SQL range and excludes documents outside its day window."""
+    today = day_of(clock.now)
+    for day in (today - 3, today - 2, today - 1, today, today + 1):
+        store.add_to_totals(
+            project,
+            "cost_day",
+            {total_key(day, "a"): day - today + 10, total_key(day, "b"): 1},
+            field="micros",
+        )
+    read: list[str] = []
+    decode = store._doc
+
+    def note_read(project_hex: str, kind: str, row: Any, *payload: Any) -> Any:
+        read.append(row.doc_key.decode())
+        return decode(project_hex, kind, row, *payload)
+
+    monkeypatch.setattr(store, "_doc", note_read)
+    with recorded_statements(engines=[store._engine]) as statements:
+        result = spend(store, project, days=2, now=clock.now)
+    assert result["by_day"] == [
+        {"day": today - 1, "micros": 10},
+        {"day": today, "micros": 11},
+    ]
+    assert result["total_micros"] == 21 and type(result["total_micros"]) is int
+    assert (result["first_day"], result["last_day"]) == (today - 1, today)
+    assert result["unit"] == "micro_usd" and result["approximate"] is True
+    assert result["approximation_reasons"] == ["lossy_collection"]
+    # One query, and the documents of days before and after the window are never read.
+    selects = _selects(statements)
+    assert len(selects) == 1 and "LIMIT" in selects[0].upper()
+    assert read == [total_key(day, root) for day in (today - 1, today) for root in "ab"]
+    assert spend(store, project, days=400, now=clock.now)["total_micros"] == 7 + 8 + 9 + 10 + 4
+    for days in (0, -1, 401):
+        with pytest.raises(BetaStoreError):
+            spend(store, project, days=days, now=clock.now)
+
+
+def test_days_of_different_lengths_keep_their_order(
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Day 10000 has one more digit than day 9999. Without the zero padding, "10000:"
+    # would sort before "9999:", and a range from one to the other would hold nothing.
+    """Zero-padded day keys preserve spend window order across a digit boundary."""
+    monkeypatch.setattr(cost, "PAGE_MAX", 1)
+    store.add_to_totals(
+        project,
+        "cost_day",
+        {total_key(day, "root"): day - 9_997 for day in (9_998, 9_999, 10_000, 10_001)},
+        field="micros",
+    )
+    assert total_key(9_999, "root") == "009999:root"
+    with recorded_statements(engines=[store._engine]) as statements:
+        result = spend(store, project, days=2, now=10_000 * 86_400 + 1)
+    assert result["by_day"] == [{"day": 9_999, "micros": 2}, {"day": 10_000, "micros": 3}]
+    assert result["total_micros"] == 5 and len(_selects(statements)) == 2

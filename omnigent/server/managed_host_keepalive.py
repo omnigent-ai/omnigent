@@ -35,6 +35,7 @@ import contextvars
 import logging
 import threading
 import time
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -70,9 +71,10 @@ _host_store: HostStore | None = None
 _sandbox_config: ManagedSandboxDeployment | None = None
 _executor: ThreadPoolExecutor | None = None
 
-# runner_id -> monotonic seconds of its last keep_alive attempt.
+# runner_id -> monotonic seconds of its last keep_alive attempt, oldest first.
+# Owned by the server event loop; executor workers never mutate this map.
 # custom-lint: disable-next=workspace-scoped-cache -- keyed by runner_id
-_last_kept: dict[str, float] = {}
+_last_kept: OrderedDict[str, float] = OrderedDict()
 
 # Runners with work queued or running on the executor. The throttle alone bounds
 # the queue only while calls finish inside the interval; this also keeps a stalled
@@ -266,6 +268,7 @@ def touch(runner_id: str) -> bool:
             # next tick retries as soon as the in-flight one clears.
             return False
         _inflight.add(runner_id)
+    _last_kept.pop(runner_id, None)
     _last_kept[runner_id] = now
     if len(_last_kept) > _THROTTLE_MAX_ENTRIES:
         _prune_throttle(now)
@@ -277,7 +280,10 @@ def touch(runner_id: str) -> bool:
 def _prune_throttle(now: float) -> None:
     """Drop throttle entries older than two slow intervals (their runners are gone)."""
     cutoff = now - 2 * resolve_managed_keepalive_interval_s()
-    for runner_id in [rid for rid, seen in _last_kept.items() if seen < cutoff]:
+    while _last_kept:
+        runner_id, seen = next(iter(_last_kept.items()))
+        if seen >= cutoff:
+            break
         _last_kept.pop(runner_id, None)
         _runner_interval_s.pop(runner_id, None)
 
@@ -294,7 +300,9 @@ def _keep_alive_for_runner(runner_id: str) -> None:
             return
         host_ids = {
             conv.host_id
-            for conv in conversation_store.list_conversations_by_runner_id(runner_id)
+            for conv in conversation_store.list_conversations_by_runner_id(
+                runner_id, label_keys=()
+            )
             if conv.host_id
         }
         for host_id in host_ids:

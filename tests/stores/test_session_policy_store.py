@@ -6,12 +6,20 @@ and ``delete`` methods against a real SQLite database.
 
 from __future__ import annotations
 
+import threading
+import uuid
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any
+
 import pytest
 from sqlalchemy.exc import IntegrityError
 
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
+from omnigent.stores.policy_store import ManagedSessionPolicy, SessionPolicyNameConflict
+from omnigent.stores.policy_store import sqlalchemy_store as sqlalchemy_store_module
 from omnigent.stores.policy_store.sqlalchemy_store import (
     SqlAlchemyPolicyStore,
 )
@@ -340,6 +348,75 @@ def test_update_same_name_different_sessions_ok(
     updated = store.update("4fa04f5b9b516d3eb06b7c8d9e0f1a2b", session_id, name="shared")
     assert updated is not None
     assert updated.name == "shared"
+
+
+def test_session_name_checks_ignore_default_policies(
+    store: SqlAlchemyPolicyStore,
+    session_id: str,
+) -> None:
+    """A default policy holding a name blocks neither a session create nor a rename onto it."""
+    for policy_id, name in (
+        ("5ab15a6cac627e4fc17c8d9e0f1a2b3c", "guard"),
+        ("6bc26b7dbd738f50d28d9e0f1a2b3c4d", "audit"),
+    ):
+        store.create_default(policy_id=policy_id, name=name, type="python", handler="mod.f")
+
+    created = store.create(
+        policy_id="7cd37c8ece849061e39e0f1a2b3c4d5e",
+        session_id=session_id,
+        name="guard",
+        type="python",
+        handler="mod.f",
+    )
+    assert created.name == "guard"
+    store.create(
+        policy_id="8de48d9fdf95a172f4af1a2b3c4d5e6f",
+        session_id=session_id,
+        name="local",
+        type="python",
+        handler="mod.f",
+    )
+    renamed = store.update("8de48d9fdf95a172f4af1a2b3c4d5e6f", session_id, name="audit")
+    assert renamed is not None and renamed.name == "audit"
+
+
+def test_session_name_checks_ignore_other_workspaces(
+    store: SqlAlchemyPolicyStore,
+    session_id: str,
+) -> None:
+    """The same session id and name in another workspace blocks neither a create nor a rename."""
+    from omnigent.db.db_models import current_workspace_id, workspace_scope
+
+    with workspace_scope(current_workspace_id() + 1):
+        for policy_id, name in (
+            ("9ef59eafe0a6b283a5b02b3c4d5e6f70", "guard"),
+            ("aff6afb0f1b7c394b6c13c4d5e6f7081", "audit"),
+        ):
+            store.create(
+                policy_id=policy_id,
+                session_id=session_id,
+                name=name,
+                type="python",
+                handler="mod.f",
+            )
+
+    created = store.create(
+        policy_id="b0a7b0c102c8d4a5c7d24d5e6f708192",
+        session_id=session_id,
+        name="guard",
+        type="python",
+        handler="mod.f",
+    )
+    assert created.name == "guard"
+    store.create(
+        policy_id="c1b8c1d213d9e5b6d8e35e6f708192a3",
+        session_id=session_id,
+        name="local",
+        type="python",
+        handler="mod.f",
+    )
+    renamed = store.update("c1b8c1d213d9e5b6d8e35e6f708192a3", session_id, name="audit")
+    assert renamed is not None and renamed.name == "audit"
 
 
 def test_update_changes_enabled(
@@ -747,3 +824,78 @@ def test_delete_default_rejects_session_policy(
         handler="mod.func",
     )
     assert store.delete_default("8e2f6fb3fda2fb90e2c97fcb29940858") is False
+
+
+# ── sync_managed ─────────────────────────────────────────────
+
+
+def _managed(session_id: str, name: str) -> ManagedSessionPolicy:
+    return ManagedSessionPolicy(
+        policy_id=uuid.uuid5(uuid.NAMESPACE_URL, f"managed:{session_id}:{name}").hex,
+        name=name,
+        handler="pkg.mod.fn",
+        factory_params={"limit": 3},
+    )
+
+
+def _manages(session_id: str) -> Callable[[str, str], bool]:
+    return lambda policy_id, name: policy_id == _managed(session_id, name).policy_id
+
+
+def test_two_first_syncs_of_the_same_policies_both_succeed(
+    store: SqlAlchemyPolicyStore, session_id: str
+) -> None:
+    """Racing syncs converge on one row each, whichever insert the database lets through."""
+    wanted = [_managed(session_id, "ask"), _managed(session_id, "no_deploy")]
+    start = threading.Barrier(2)
+
+    def sync() -> int:
+        start.wait(timeout=10)
+        return store.sync_managed(session_id, wanted, manages=_manages(session_id))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        changed = [future.result(timeout=60) for future in [pool.submit(sync), pool.submit(sync)]]
+
+    # One sync wrote the rows and the other found them written; neither failed.
+    assert sorted(changed) == [0, 2]
+    assert sorted(policy.name for policy in store.list_for_session(session_id)) == [
+        "ask",
+        "no_deploy",
+    ]
+
+
+def test_a_sync_that_loses_the_insert_race_reads_the_winners_rows(
+    store: SqlAlchemyPolicyStore, session_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The loser's duplicate-key failure, as a database without write serialization reports it."""
+    wanted = [_managed(session_id, "ask")]
+    real = sqlalchemy_store_module.run_write_transaction
+    attempts: list[str] = []
+
+    def lose_the_first_insert(maker: Any, name: str, callback: Any, **kwargs: Any) -> Any:
+        attempts.append(name)
+        if len(attempts) == 1:
+            # The other sync commits first; this one's insert then hits its row.
+            real(maker, name, callback, **kwargs)
+            raise IntegrityError("INSERT", {}, Exception("duplicate key"))
+        return real(maker, name, callback, **kwargs)
+
+    monkeypatch.setattr(sqlalchemy_store_module, "run_write_transaction", lose_the_first_insert)
+
+    assert store.sync_managed(session_id, wanted, manages=_manages(session_id)) == 0
+    assert len(attempts) == 2
+    assert [policy.name for policy in store.list_for_session(session_id)] == ["ask"]
+
+
+def test_a_sync_reports_a_name_held_by_another_policy_apart_from_a_lost_race(
+    store: SqlAlchemyPolicyStore, session_id: str
+) -> None:
+    store.create(
+        policy_id="f" * 32, session_id=session_id, name="ask", type="python", handler="pkg.mod.fn"
+    )
+
+    with pytest.raises(SessionPolicyNameConflict) as conflict:
+        store.sync_managed(session_id, [_managed(session_id, "ask")], manages=_manages(session_id))
+
+    assert conflict.value.name == "ask"
+    assert [policy.id for policy in store.list_for_session(session_id)] == ["f" * 32]
