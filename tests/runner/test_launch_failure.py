@@ -36,8 +36,15 @@ _CLIENT_UPDATE_OUTPUT = (
     'desktop app, then try again."}'
 )
 
+# A gateway-served OpenAI model's cybersecurity safeguard, as Claude Code relays it.
+_CYBER_SAFEGUARD_REFUSAL_OUTPUT = (
+    "This content was flagged for possible cybersecurity risk. If this seems wrong, try "
+    "rephrasing your request. If you’re doing authorized security work that requires more "
+    "cyber permissive safeguards, apply for Daybreak access via "
+    "https://platform.openai.com/settings/organization/status-and-access before retrying."
+)
 # Claude Code's turn error when the model's safeguards refuse a request: two 2.1.283
-# wordings, the wording older releases print, then a gateway-served model's cyber safeguard.
+# wordings, the wording older releases print, then the cyber safeguard in each prefix form.
 _CONTENT_POLICY_REFUSAL_OUTPUTS = (
     "API Error: Sonnet 4 can't help with this. Start a new session to continue.\n\n"
     "Send feedback with /feedback or learn more: https://www.anthropic.com/legal/aup\n\n"
@@ -47,10 +54,9 @@ _CONTENT_POLICY_REFUSAL_OUTPUTS = (
     "conversations. Claude Code can't respond to this message with Claude Opus 4.7.",
     "Claude Code is unable to respond to this request, which appears to violate our Usage "
     "Policy. Please double press esc to edit your last message or start a new session.",
-    "This content was flagged for possible cybersecurity risk. If this seems wrong, try "
-    "rephrasing your request. If you’re doing authorized security work that requires more "
-    "cyber permissive safeguards, apply for Daybreak access via "
-    "https://platform.openai.com/settings/organization/status-and-access before retrying.",
+    _CYBER_SAFEGUARD_REFUSAL_OUTPUT,
+    f"API Error: {_CYBER_SAFEGUARD_REFUSAL_OUTPUT}",
+    f"API Error: 400 {_CYBER_SAFEGUARD_REFUSAL_OUTPUT}",
 )
 # Codex's turn error when a custom model provider's token command fails its refresh.
 _PROVIDER_AUTH_OUTPUT = (

@@ -6,18 +6,21 @@ pane in tmux with the real bridge settings and hooks. A STAND-IN ``claude`` exec
 its transcript, runs the bridge's real UserPromptSubmit hook, then runs its real
 StopFailure hook with the error Claude Code reports when a gateway-served OpenAI model's
 cybersecurity safeguard refuses the request. The runner's real forwarder fails the turn
-and the server classifies it; the outcome is read back through the HTTP session API.
+and the server classifies it; the failed status edge is read off the session's live
+event stream.
 """
 
 from __future__ import annotations
 
 import contextlib
+import json
 import os
+import queue
 import shlex
 import shutil
 import sys
 import tempfile
-import time
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -45,7 +48,7 @@ CYBER_REFUSAL = (
 OTHER_REJECTION = "API Error: 400 messages.3.content.0.marks: Extra inputs are not permitted"
 
 _STANDIN_TUI = r"""
-import datetime, json, os, subprocess, sys, termios, time, tty, uuid
+import datetime, json, os, re, subprocess, sys, termios, tty, uuid
 
 ERROR_DETAILS = %(details)r
 args = sys.argv[1:]
@@ -85,6 +88,8 @@ def render(lines):
     sys.stdout.flush()
 
 RULE = "─" * 30
+# The bridge clears the composer with Ctrl+K and Ctrl+U sent as CSI-u sequences.
+KILL_KEYS = ("\x1b[107;5u", "\x1b[117;5u")
 fd = sys.stdin.fileno()
 old = termios.tcgetattr(fd)
 tty.setraw(fd)
@@ -93,32 +98,32 @@ draft = []
 render([RULE, "❯ ", RULE])
 try:
     while True:
-        data = os.read(fd, 1)
-        if not data or data[0] == 3:
+        data = os.read(fd, 256).decode(errors="replace")
+        if not data or "\x03" in data:
             break
-        byte = data[0]
-        if byte == 13 and draft:
-            prompt = "".join(draft)
-            draft = []
-            with open(transcript, "a") as fh:
-                fh.write(json.dumps({
-                    "type": "user", "uuid": str(uuid.uuid4()), "parentUuid": None,
-                    "sessionId": claude_session, "cwd": os.getcwd(), "isSidechain": False,
-                    "timestamp": now().isoformat().replace("+00:00", "Z"),
-                    "message": {"role": "user", "content": prompt},
-                }) + "\n")
-            run_hooks("UserPromptSubmit", {"prompt": prompt})
-            # Claude Code 2.1.3xx reports an API refusal it cannot classify as "unknown".
-            run_hooks("StopFailure", {"error": "unknown", "error_details": ERROR_DETAILS})
-            # Hold the failed turn on screen before the prompt returns: the pane going
-            # idle ends the failed state within a poll interval, so the test can't see it.
-            time.sleep(3)
-            render(["❯ " + prompt, "", "  ⎿  " + ERROR_DETAILS[:60], RULE, "❯ ", RULE])
-            continue
-        if byte < 0x20:
-            continue
-        draft.append(chr(byte))
-        render([RULE, "❯ " + "".join(draft), RULE])
+        for token in re.findall(r"\x1b\[[0-9;]*u|[\s\S]", data):
+            if token in KILL_KEYS:
+                draft = []
+            elif token == "\r" and draft:
+                prompt = "".join(draft)
+                draft = []
+                with open(transcript, "a") as fh:
+                    fh.write(json.dumps({
+                        "type": "user", "uuid": str(uuid.uuid4()), "parentUuid": None,
+                        "sessionId": claude_session, "cwd": os.getcwd(), "isSidechain": False,
+                        "timestamp": now().isoformat().replace("+00:00", "Z"),
+                        "message": {"role": "user", "content": prompt},
+                    }) + "\n")
+                run_hooks("UserPromptSubmit", {"prompt": prompt})
+                # Claude Code 2.1.3xx reports an API refusal it cannot classify as "unknown".
+                run_hooks("StopFailure", {"error": "unknown", "error_details": ERROR_DETAILS})
+                render(["❯ " + prompt, "", "  ⎿  " + ERROR_DETAILS[:60], RULE, "❯ ", RULE])
+                continue
+            elif token == "\r" or token < " " or token.startswith("\x1b"):
+                continue
+            else:
+                draft.append(token)
+            render([RULE, "❯ " + "".join(draft), RULE])
 finally:
     termios.tcsetattr(fd, termios.TCSADRAIN, old)
 """
@@ -128,20 +133,35 @@ def _claude_standin(tui: Path) -> str:
     return (
         "#!/bin/sh\n"
         'if [ "$1" = "--version" ]; then echo "2.1.325 (Claude Code)"; exit 0; fi\n'
-        'case "$1" in -p|--print) exit 0 ;; -*) ;; ?*) exit 0 ;; esac\n'
+        # Title and print-mode calls put the flag after other arguments.
+        'for arg in "$@"; do case "$arg" in -p|--print) exit 0 ;; esac; done\n'
+        'case "$1" in -*) ;; ?*) exit 0 ;; esac\n'
         f'exec {shlex.quote(sys.executable)} {shlex.quote(str(tui))} "$@"\n'
     )
 
 
-def _failed_turn(client: httpx.Client, session_id: str, timeout_s: float) -> dict[str, Any]:
-    deadline = time.monotonic() + timeout_s
-    snapshot: dict[str, Any] = {}
-    while time.monotonic() < deadline:
-        snapshot = client.get(f"/v1/sessions/{session_id}").json()
-        if snapshot.get("status") == "failed":
-            return snapshot
-        time.sleep(0.5)
-    raise AssertionError(f"the turn never failed: status={snapshot.get('status')}")
+def _watch_for_failure(
+    base_url: str,
+    session_id: str,
+    connected: threading.Event,
+    failures: queue.Queue[dict[str, Any]],
+) -> None:
+    """Queue the session's first failed status edge off its live SSE feed."""
+    # The feed replays nothing, so this runs before the prompt is sent. The failed edge
+    # outlives the status: the pane's idle clears the snapshot's error within a second.
+    with (
+        contextlib.suppress(httpx.HTTPError),
+        httpx.Client(base_url=base_url, timeout=None, trust_env=False) as watcher,
+        watcher.stream("GET", f"/v1/sessions/{session_id}/stream") as stream,
+    ):
+        for line in stream.iter_lines():
+            if not line.startswith("data:"):
+                continue
+            connected.set()
+            event = json.loads(line[len("data:") :])
+            if event.get("type") == "session.status" and event.get("status") == "failed":
+                failures.put(event)
+                return
 
 
 @pytest.mark.timeout(300)
@@ -189,11 +209,22 @@ def test_cyber_safeguard_refusal_is_a_content_policy_refusal(
             timeout=90,
         )
         assert launched.status_code == 200, launched.text
+        connected = threading.Event()
+        failures: queue.Queue[dict[str, Any]] = queue.Queue()
+        threading.Thread(
+            target=_watch_for_failure,
+            args=(stack.base_url, session_id, connected, failures),
+            daemon=True,
+        ).start()
+        assert connected.wait(30), "the session's event stream never connected"
         send_user_text(client, session_id=session_id, text="say hi")
-        snapshot = _failed_turn(client, session_id, 60)
-        error = snapshot.get("last_task_error") or {}
+        try:
+            failure = failures.get(timeout=90)
+        except queue.Empty:
+            raise AssertionError("the turn never failed") from None
+        error = failure.get("error") or {}
         result = {
-            "status": snapshot.get("status"),
+            "status": failure.get("status"),
             "error_code": error.get("code"),
             "title": error.get("title"),
             "message_start": str(error.get("message") or "")[:60],
