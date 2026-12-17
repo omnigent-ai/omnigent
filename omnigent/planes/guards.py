@@ -1,4 +1,7 @@
-"""Read-only views of stores owned by the other plane."""
+"""Read-only views of stores owned by the other plane.
+
+See designs/PLANES.md for write ownership and cross-plane calls.
+"""
 
 from typing import Any, TypeVar, cast
 

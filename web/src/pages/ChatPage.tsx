@@ -345,8 +345,9 @@ import { RewindPicker } from "@/components/RewindPicker";
 import { isFeatureEnabled, type ServerInfo } from "@/lib/capabilities";
 import { ChatPaneBody } from "@/shell/ChatPaneBody";
 import { MainTerminalSurface } from "@/shell/MainTerminalSurface";
-import { LoneChatPaneDropPreview } from "@/shell/PaneDropPreview";
-import { useFloatingPanesShown } from "@/shell/useFloatingPanes";
+import { usePendingAppPaneDrop } from "@/shell/appPanes";
+import { PaneDropPreview } from "@/shell/PaneDropPreview";
+import { BELOW_SESSION_HEADER } from "@/shell/sessionHeaderInset";
 import { useChatInPanes } from "@/shell/panesViewGate";
 import { UNTITLED_CONVERSATION_LABEL } from "@/shell/sidebarNav";
 import { NewChatLandingScreen } from "@/shell/NewChatDialog";
@@ -1087,6 +1088,18 @@ export function ChatPage() {
       // routes /side through send; generic /side is intercepted in the composer.
       const opensSideChat =
         usesNativeSideChatFork(chat.sessionHarness) && isSideChatCommand(text.trim());
+      // Interrupt and send: hold the message here until the stop is taken, then it
+      // goes first. Held, it can't be folded into the turn being stopped.
+      if (
+        options?.interrupt === true &&
+        !opensSideChat &&
+        chat.conversationId === effectiveConvId &&
+        (chat.status === "streaming" || chat.sessionStatus === "running")
+      ) {
+        const queueId = chat.enqueueMessage(text, files, replyDraft, effectiveConvId);
+        if (queueId !== null) useChatStore.getState().interruptAndSendQueuedMessage(queueId);
+        return;
+      }
       if (
         shouldQueueSend(
           chat.conversationId,
@@ -1165,6 +1178,9 @@ export function ChatPage() {
   // but gate submission until the temp id is promoted below.
   const sendDisabledReason = isTempConvId(effectiveConvId) ? "Starting the session…" : null;
   const readOnlyReason = readOnlyReasonForSessionLabels(activeSession, activeConv);
+  // A sub-agent has no sidebar row, so until its snapshot loads nothing says it takes input.
+  const approvalsReadOnly =
+    readOnlyReason !== null || (activeSession == null && activeConv == null);
   // Explicit host-requiring view actions (Files, Changes, Pull Requests) and typing
   // a prompt wake an asleep sandbox through Reconnect host; merely opening a session does not.
   // The snapshot's launch stage counts too: the chat store may not have loaded it yet.
@@ -1321,6 +1337,7 @@ export function ChatPage() {
       permissionLevel={permissionLevel}
       permissionPending={permissionPending}
       readOnlyReason={readOnlyReason}
+      approvalsReadOnly={approvalsReadOnly}
       sendDisabledReason={sendDisabledReason}
       effortLevels={effortLevels}
       showEffort={showEffort}
@@ -1491,6 +1508,8 @@ interface MainAgentSurfaceProps {
   permissionPending?: boolean;
   /** Forces composer read-only with the given placeholder when non-null. See ``ComposerProps.readOnlyReason``. */
   readOnlyReason: string | null;
+  /** Hides approval verdicts: the session is structurally read-only or its labels aren't known yet. */
+  approvalsReadOnly: boolean;
   /** Keeps drafting enabled while temporarily blocking submission. */
   sendDisabledReason: string | null;
   effortLevels: readonly string[];
@@ -1666,6 +1685,7 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
   permissionLevel,
   permissionPending,
   readOnlyReason,
+  approvalsReadOnly,
   sendDisabledReason,
   effortLevels,
   showEffort,
@@ -1711,6 +1731,8 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
     marked: chatMarked,
   } = useChatInPanes(conversationId, !showTerminal);
   useMessageDeepLinkChatView(conversationId);
+  // A lone chat covers the hidden panes, so a tab dragged over it shows its drop spot here.
+  const chatTabDrop = usePendingAppPaneDrop(!showTerminal && !chatInPanes ? conversationId : null);
 
   // All hook calls below must run on every render regardless of
   // `showTerminal` — Rules of Hooks. The single return at the bottom
@@ -1889,8 +1911,6 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
   // Hidden overlays retain layout so FitAddon geometry stays stable; the chat
   // surface unmounts while Terminal is shown.
   const mountTerminal = shouldMountTerminalSurface(conversationId, terminalFirst);
-  // As MainTerminalSurface reads it: floating panes leave a hidden split's tab drop preview here.
-  const floatingPanesShown = useFloatingPanesShown();
   // Non-owners attach read-only: a shared PTY can't attribute input
   // per-user, so only the owner may type. They drive the agent via the
   // composer instead. Server enforces this too.
@@ -1990,10 +2010,19 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
   return (
     <ChatPullRequestReferenceScope sessionId={isTempConvId(conversationId) ? null : conversationId}>
       {terminalSurfaces}
-      {/* A tab dragged over a chat shown alone: its panes wait hidden, so it previews here. */}
-      {floatingPanesShown && !showTerminal && !chatInPanes && conversationId && mountTerminal && (
-        <LoneChatPaneDropPreview conversationId={conversationId} />
-      )}
+      {chatTabDrop ? (
+        // The hidden panes' own box, which the drop was measured in, drawn over the composer.
+        <div
+          className={cn(
+            "pointer-events-none absolute inset-0 z-30 flex flex-col",
+            BELOW_SESSION_HEADER,
+          )}
+        >
+          <div className="relative min-h-0 flex-1">
+            <PaneDropPreview drop={chatTabDrop} />
+          </div>
+        </div>
+      ) : null}
       {!showTerminal && (
         <ChatPaneBody sessionId={conversationId ?? ""} host={chatPaneHost} marked={chatMarked}>
           {/* The scrolling transcript column owns every streaming-hot store
@@ -2012,8 +2041,15 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
                 isMobileViewport={isMobileViewport}
                 showsWorking={showsWorking}
                 agentsError={agentsError}
+                canGreetOwner={
+                  !disabled &&
+                  !composerReadOnly &&
+                  !permissionPending &&
+                  isOwnerLevel(permissionLevel)
+                }
                 sandboxLaunching={sandboxLaunching}
                 spacerMeasureRef={spacerMeasureRef}
+                readOnly={approvalsReadOnly}
               />
             </ApprovalAnswerableContext.Provider>
           </EditSentMessageContext.Provider>
@@ -2705,6 +2741,8 @@ function ComposerImpl(
   const btwSidechat = useChatStore((s) => s.btwSidechat);
   // An Interrupt already on its way: pressing it again would send nothing new.
   const stopRequested = useChatStore((s) => s.stopRequested);
+  // A first message held for startup has no turn to interrupt yet.
+  const initialDraftHeld = useChatStore((s) => holdsInitialDraft(s));
   const dismissBtwSidechat = useChatStore((s) => s.dismissBtwSidechat);
   // While the /btw "Claude Quick Answer" overlay is open, lock the composer:
   // the side chat is modal (like the terminal overlay), so the next input is
@@ -2834,7 +2872,10 @@ function ComposerImpl(
   const dequeueMessage = useChatStore((s) => s.dequeueMessage);
   const steerMessage = useChatStore((s) => s.steerMessage);
   const steerAllQueuedMessages = useChatStore((s) => s.steerAllQueuedMessages);
+  const interruptAndSendQueuedMessage = useChatStore((s) => s.interruptAndSendQueuedMessage);
   const reorderQueuedMessage = useChatStore((s) => s.reorderQueuedMessage);
+  // A turn is running that Interrupt and send would stop (background work alone isn't one).
+  const turnRunning = status === "streaming" || sessionStatus === "running";
   // Drain the queue whenever idle with a waiting head — level-triggered so a
   // message queued right after the turn ended (or after an SSE reconnect that
   // carries no fresh idle transition) still sends instead of stranding. Hold
@@ -4595,6 +4636,7 @@ function ComposerImpl(
   const submit = ({
     resetNativeInputSession = false,
     queue = false,
+    interrupt = false,
     command,
   }: {
     resetNativeInputSession?: boolean;
@@ -4804,7 +4846,9 @@ function ComposerImpl(
     // interrupts.
     if (trimmed) appendEntry(fullText, storedReplyDraft);
     const sendFiles = files.length > 0 ? files : undefined;
-    if (queue) {
+    if (interrupt) {
+      onSend(outgoing.text, sendFiles, outgoing.replyDraft, { queue: false, interrupt });
+    } else if (queue) {
       onSend(outgoing.text, sendFiles, outgoing.replyDraft, { queue });
     } else if (draft.quotes.length > 0) {
       onSend(outgoing.text, sendFiles, outgoing.replyDraft);
@@ -4933,6 +4977,7 @@ function ComposerImpl(
       shouldSubmitFromKeyboard,
       shouldPreferSendOverCompletion,
       shouldSteerAllFromKeyboard,
+      shouldInterruptAndSendFromKeyboard,
     }: ComposerKeyIntent,
   ) => {
     // Ctrl+B backgrounds Claude Code's running task, as it does in the terminal view.
@@ -4955,6 +5000,12 @@ function ComposerImpl(
       if (!mentionListingPending) submit();
       // While unreachable or blocked from sending, the queue waits, so nothing is steered.
       if (!unreachable && sendBlockedReason === null) steerAllQueuedMessages(conversationId);
+      return;
+    }
+    // Mod+Alt+Enter stops the running turn and sends the draft first; idle, it just sends.
+    if (conversationId !== null && !hasPendingElicitation && shouldInterruptAndSendFromKeyboard) {
+      e.preventDefault();
+      if (!mentionListingPending) submit({ interrupt: true });
       return;
     }
     // "@"-mention menu navigation (shared useMentionBrowser) — mutually
@@ -5283,6 +5334,12 @@ function ComposerImpl(
             loadIntoComposer(target.text, target.files ?? [], { replyDraft: target.replyDraft });
           }}
           onSteer={(queueId) => steerMessage(queueId)}
+          onInterruptAndSend={
+            turnRunning && !isReadOnly && !initialDraftHeld
+              ? interruptAndSendQueuedMessage
+              : undefined
+          }
+          interruptPending={stopRequested}
           onReorder={reorderQueuedMessage}
           widthClassName="mx-3 w-auto"
         />

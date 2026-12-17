@@ -161,5 +161,5 @@ def approve_sign_off(
         )
     if result is None:
         raise OmnigentError("Ticket not found", code=ErrorCode.NOT_FOUND)
-    factory.ticket_events_written(result[0])
+    factory.ticket_events_written(result[0], result[1])
     return _view(current, result[0])

@@ -84,6 +84,7 @@ import {
   isImageFile,
   isModelFile,
   isNotebookPath,
+  isMarkdownTooLargeForCommentablePreview,
   isPdfFile,
   rehypeChunkBlocks,
 } from "./codeViewerHelpers";
@@ -695,6 +696,8 @@ export interface CodeViewerProps {
   viewMode: "editor" | "preview" | "source" | "diff";
   /** FileViewer keeps this choice stable across autosaves for the current file. */
   markdownSourceFallback: boolean;
+  /** Latched per file visit: Markdown above the comment limit renders chunked, with editable Source. */
+  markdownOverCommentLimit?: boolean;
   /** Soft-wrap long lines in the Monaco editor; the Shiki source view always wraps. */
   wrapLines?: boolean;
   onDirtyChange?: (isDirty: boolean) => void;
@@ -759,6 +762,7 @@ function CodeViewerBody({
   searchInputRef,
   viewMode,
   markdownSourceFallback,
+  markdownOverCommentLimit,
   wrapLines = false,
   onDirtyChange,
   onSaveStatusChange,
@@ -843,9 +847,19 @@ function CodeViewerBody({
   // must drop to read-only when this is set.
   const truncated = fileQuery.data?.truncated ?? false;
   const lang = detectLang(path);
+  // Preview is chunked and not commentable above the comment limit, even when the
+  // rich editor still opens the file (up to 1 MiB).
+  const largeMarkdownPreview = useMemo(
+    () =>
+      markdownSourceFallback ||
+      (markdownOverCommentLimit ?? isMarkdownTooLargeForCommentablePreview(lang, content)),
+    [markdownSourceFallback, markdownOverCommentLimit, lang, content],
+  );
   // Large Markdown edits in the virtualized code editor and shares its save/permission rules.
+  // Markdown above the comment limit has an editable Monaco source, even when the rich
+  // editor still opens it; smaller Markdown keeps its read-only highlighted source.
   const showMonaco =
-    !projectFile && viewMode !== "preview" && (markdownSourceFallback || lang !== "markdown");
+    !projectFile && viewMode !== "preview" && (largeMarkdownPreview || lang !== "markdown");
   // HTML, markdown, and notebook previews render through their own surfaces and
   // never read the Shiki tokens, so skipping them avoids a wasted full-file pass.
   const isHtmlPreview = viewMode === "preview" && lang === "html";
@@ -1361,7 +1375,7 @@ function CodeViewerBody({
         scrollReady={fileQuery.data !== undefined}
         tocOpen={tocOpen}
         onTocOpenChange={(open) => !open && onTocToggle?.()}
-        deferOffscreen={markdownSourceFallback}
+        deferOffscreen={largeMarkdownPreview}
         renderedContent={
           projectFile ? (
             <Suspense fallback={<p>Loading Markdown…</p>}>
@@ -1375,12 +1389,12 @@ function CodeViewerBody({
           ) : undefined
         }
         commentHint={
-          !projectFile && !isNotebook && markdownSourceFallback && onRequestEditMode
+          !projectFile && !isNotebook && largeMarkdownPreview && onRequestEditMode
             ? { conversationId, onSwitchToEdit: onRequestEditMode }
             : undefined
         }
         commentLayer={
-          !projectFile && !isNotebook && !markdownSourceFallback
+          !projectFile && !isNotebook && !largeMarkdownPreview
             ? {
                 conversationId,
                 comments: previewComments,

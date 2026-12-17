@@ -420,9 +420,20 @@ def test_schemas_are_valid_and_never_ask_for_an_owner() -> None:
         ("dontAsk", "memory_delete", {"name": "omnigent", "source": "dynamic"}, False),
         ("dontAsk", "memory_get", {"name": "omnigent", "source": "project"}, False),
         ("dontAsk", "memory_write", {"name": "omnigent", "source": "user"}, False),
+        ("dontAsk", "memory_search", {"name": "omnigent", "source": "dynamic"}, True),
+        # Plan mode's prompt reaches the hook like an explicit ask, so it stays.
         ("plan", "memory_write", {"name": "omnigent", "source": "dynamic"}, False),
-        ("auto", "memory_write", {"name": "omnigent", "source": "dynamic"}, False),
-        ("default", "memory_write", {"name": "omnigent", "source": "dynamic"}, False),
+        ("plan", "memory_get", {"name": "omnigent", "source": "dynamic"}, False),
+        ("auto", "memory_write", {"name": "omnigent", "source": "dynamic"}, True),
+        ("default", "memory_write", {"name": "omnigent", "source": "dynamic"}, True),
+        ("default", "memory_get", {"name": "omnigent", "source": "dynamic"}, True),
+        ("acceptEdits", "memory_list", {"name": "omnigent", "source": "dynamic"}, True),
+        ("bypassPermissions", "memory_get", {"name": "omnigent", "source": "dynamic"}, True),
+        ("default", "memory_search", {"name": "omnigent", "source": "dynamic"}, False),
+        ("default", "memory_delete", {"name": "omnigent", "source": "dynamic"}, False),
+        ("default", "memory_get", {"name": "omnigent", "source": "user"}, False),
+        (None, "memory_get", {"name": "omnigent", "source": "dynamic"}, False),
+        ("unknownMode", "memory_get", {"name": "omnigent", "source": "dynamic"}, False),
         ("dontAsk", "memory_get", None, False),
         ("dontAsk", "memory_get", "omnigent", False),
         ("dontAsk", "memory_get", {"source": "dynamic"}, False),
@@ -430,7 +441,7 @@ def test_schemas_are_valid_and_never_ask_for_an_owner() -> None:
     ],
 )
 def test_claude_managed_memory_decision(
-    mode: str, tool: str, mcp_server: object, allowed: bool
+    mode: str | None, tool: str, mcp_server: object, allowed: bool
 ) -> None:
     payload: dict[str, object] = {
         "hook_event_name": "PreToolUse",

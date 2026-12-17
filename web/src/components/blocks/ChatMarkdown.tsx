@@ -64,6 +64,7 @@ import { withBasePath } from "@/lib/basePath";
 import { copyText } from "@/lib/clipboard";
 import { absoluteWorkspacePath } from "@/lib/composerContext";
 import { followLinkWithPopupFallback } from "@/lib/openLinkInApp";
+import { requestSandboxWake } from "@/hooks/useSandboxAutoWake";
 import {
   isPinned,
   normalizePinnableUrl,
@@ -85,9 +86,15 @@ import {
   useFileViewerConversationId,
   useFolderOpener,
   useIsChangedPath,
+  useWorkspaceSandboxResumable,
   useWorkspacePaths,
 } from "@/shell/FileViewerContext";
-import { resolveChatFilePath, useWorkspaceFileExists } from "@/hooks/useWorkspaceChangedFiles";
+import {
+  looksLikeWorkspaceFilePath,
+  resolveChatFilePath,
+  useWorkspaceFileExists,
+  useWorkspaceServeable,
+} from "@/hooks/useWorkspaceChangedFiles";
 import {
   type PullRequestInfo,
   pullRequestInfoQueryKey,
@@ -160,7 +167,9 @@ function useWorkspaceFileOpener(text: string, explicitLink = false): WorkspaceFi
   const openFolder = useFolderOpener();
   const isChangedPath = useIsChangedPath();
   const conversationId = useFileViewerConversationId();
+  const sandboxResumable = useWorkspaceSandboxResumable();
   const { root, home } = useWorkspacePaths();
+  const serveable = useWorkspaceServeable(conversationId);
 
   // Agents cite a file with the position they mean, `docs/notes.md:12` or
   // `:12:7`. The position is not part of the filename, so no such path is ever
@@ -184,12 +193,21 @@ function useWorkspaceFileOpener(text: string, explicitLink = false): WorkspaceFi
   // Only relative paths can be in the changed-files list (it speaks
   // workspace-relative); an outside-workspace absolute is never a change.
   const isChanged = !!linkPath && !linkPath.startsWith("/") && isChangedPath(linkPath);
-  // Explicit links also verify basenames; inline code keeps its path heuristic.
   const { exists, isDirectory, settled } = useWorkspaceFileExists(
     conversationId,
     openFile && linkPath && !isChanged ? linkPath : null,
     explicitLink || (resolution?.trusted ?? false) || isVideoFile(cited),
   );
+  // Keep recognized paths actionable while verification is pending or the
+  // resumable sandbox cannot serve them; request a wake only on activation.
+  const canOpenWithoutVerifiedListing =
+    !!linkPath &&
+    sandboxResumable &&
+    (!settled || serveable !== true) &&
+    (explicitLink ||
+      resolution?.trusted === true ||
+      looksLikeWorkspaceFilePath(cited) ||
+      isVideoFile(cited));
 
   // Only explicit links open folders; the Files tree navigates by host-absolute path.
   if (openFolder && explicitLink && isDirectory && linkPath && copyPath.startsWith("/")) {
@@ -203,7 +221,7 @@ function useWorkspaceFileOpener(text: string, explicitLink = false): WorkspaceFi
     };
   }
 
-  if (!openFile || !linkPath || !(isChanged || exists)) {
+  if (!openFile || !linkPath || !(isChanged || exists || canOpenWithoutVerifiedListing)) {
     // An absolute / "~"-relative citation is unjudgeable until the workspace
     // root is known — resolution returning null then means "not yet", not
     // "never"; it self-resolves once the environment metadata loads.
@@ -223,14 +241,20 @@ function useWorkspaceFileOpener(text: string, explicitLink = false): WorkspaceFi
     };
   }
   return {
-    open: () =>
-      citedLine === null
-        ? openFile(linkPath)
-        : openFile(linkPath, {
-            line: citedLine,
-            ...(citation.column ? { column: citation.column } : {}),
-            ...(citation.endLine ? { endLine: citation.endLine } : {}),
-          }),
+    open: () => {
+      if (sandboxResumable && serveable !== true && conversationId) {
+        requestSandboxWake(conversationId);
+      }
+      if (citedLine === null) {
+        openFile(linkPath);
+      } else {
+        openFile(linkPath, {
+          line: citedLine,
+          ...(citation.column ? { column: citation.column } : {}),
+          ...(citation.endLine ? { endLine: citation.endLine } : {}),
+        });
+      }
+    },
     unopenable: false,
     resolvedPath: linkPath,
     copyPath,

@@ -280,6 +280,8 @@ function StalledNote({
         <span className="text-muted-foreground">{`Wake sent to ${who}`}</span>
       ) : (
         <Button
+          // A press here is the button's, not the start of a card drag.
+          {...CARD_TOOLTIP_GUARDS}
           size="sm"
           variant="outline"
           disabled={!canEdit || !mentionable || wake.isPending}
@@ -308,6 +310,7 @@ function StalledNote({
         <span role="alert" className="w-full text-destructive">
           Couldn't load the project's router, so Wake is unavailable.{" "}
           <Button
+            {...CARD_TOOLTIP_GUARDS}
             size="sm"
             variant="ghost"
             onClick={(event) => {

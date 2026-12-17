@@ -489,10 +489,17 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
 
         return replace(placement, guard=unchanged) if placement is not None else None
 
-    async def manager_agent(request: Request, caller: BetaCaller) -> str:
+    async def manager_agent(
+        request: Request,
+        caller: BetaCaller,
+        placement: ManagerPlacement,
+        previous: ScheduledTask | None = None,
+    ) -> tuple[str, tuple[str, ...]]:
         from omnigent.server.bundles import agent_for_user
         from omnigent.server.proactive_agent import reject_proactive_agent_id
         from omnigent.server.routes._session_create_validation import validate_session_agent
+        from omnigent.server.schemas import MAX_MCP_REGISTRY_SERVICES
+        from omnigent.server.session_mcp_selection import mcp_selection_for, task_sandbox
 
         state = request.app.state
         if state.factory.slack_manager_tasks() is None:
@@ -544,7 +551,35 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         bound = await asyncio.to_thread(
             agent_for_user, agents, state.factory.artifact_store, agent, caller.user_id
         )
-        return bound.id
+        sandbox = task_sandbox(state.sandbox_config, placement.execution_target)
+        selection = mcp_selection_for(sandbox)
+        stored = previous.mcp_services if previous is not None else ()
+        try:
+            spec = await asyncio.to_thread(
+                state.factory.agent_cache.load_spec,
+                bound.id,
+                bound.bundle_location,
+                expand_env=bound.operator_authored,
+            )
+        except (KeyError, AttributeError, ValueError, ImportError, OSError):
+            # The fire path reports an unloadable agent. Still check the owner's services.
+            spec = None
+
+        def available_services() -> tuple[str, ...]:
+            allowed: list[str] = []
+            unavailable = (ErrorCode.FORBIDDEN, ErrorCode.CONFLICT, ErrorCode.INVALID_INPUT)
+            check = partial(selection.validate, request, spec=spec, user_id=caller.project.user_id)
+            for service in dict.fromkeys(("slack", *stored)):
+                if len(allowed) == MAX_MCP_REGISTRY_SERVICES:
+                    break
+                try:
+                    allowed.extend(check([service]))
+                except OmnigentError as error:
+                    if error.code not in unavailable:
+                        raise
+            return tuple(allowed)
+
+        return bound.id, await asyncio.to_thread(available_services)
 
     @router.get(base + "/links")
     async def get_slack_links(
@@ -675,13 +710,14 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                         "Start the Lead, then use Repair to set up its Slack manager"
                     )
                     return found
-                agent_id = await manager_agent(request, caller)
+                agent_id, services = await manager_agent(request, caller, placement)
                 found = await request.app.state.factory.slack_manager_executor.run(
                     ensure_manager,
                     request.app.state.factory,
                     caller.project,
                     found["id"],
                     agent_id,
+                    mcp_services=services,
                     placement=placement,
                 )
             if found.get("manager_task_id"):
@@ -867,11 +903,10 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             return binding
         loop = asyncio.get_running_loop()
 
-        def resolve_agent(_previous: ScheduledTask | None) -> tuple[str, tuple[str, ...]]:
-            chosen = asyncio.run_coroutine_threadsafe(
-                manager_agent(request, caller), loop
+        def resolve_agent(previous: ScheduledTask | None) -> tuple[str, tuple[str, ...]]:
+            return asyncio.run_coroutine_threadsafe(
+                manager_agent(request, caller, placement, previous), loop
             ).result()
-            return chosen, ()
 
         def interrupt(session_id: str) -> None:
             handler = getattr(request.app.state, "session_interrupt", None)

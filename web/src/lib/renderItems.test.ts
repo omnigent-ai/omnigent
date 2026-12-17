@@ -401,6 +401,40 @@ describe("sub-agent timeline events", () => {
     ]);
   });
 
+  it.each(["parent_turn", "wake_turn", null])(
+    "groups a long activity burst before %s with bounded block inspections",
+    (responseId) => {
+      const notices = Array.from({ length: 512 }, (_, index) => notice(`notice_${index}`));
+      let inspections = 0;
+      const blocks = [
+        work,
+        ...notices,
+        ...(responseId === null ? [] : [text("reply", responseId, "Complete.")]),
+      ].map(
+        (block) =>
+          new Proxy(block, {
+            get(target, property, receiver) {
+              if (property === "type") inspections += 1;
+              return Reflect.get(target, property, receiver);
+            },
+          }),
+      );
+      const bubbles = buildBubbles(blocks, null);
+      // A generous per-block budget catches repeated scans without depending on machine speed.
+      expect(inspections).toBeLessThan(blocks.length * 128);
+      expect(bubbles).toHaveLength(responseId === "wake_turn" ? 2 : 1);
+      expect(bubbles.at(-1)).toMatchObject({
+        kind: "assistant",
+        responseId: responseId ?? "parent_turn",
+        items: [
+          ...(responseId === "wake_turn" ? [] : [{ kind: "tool" }]),
+          ...notices.map((block) => ({ kind: "subagent_activity", itemId: block.ctx.itemId })),
+          ...(responseId === null ? [] : [{ kind: "text", text: "Complete." }]),
+        ],
+      });
+    },
+  );
+
   it("keeps a late notice out of the turn's timing", () => {
     const stamped = (block: AnyBlock, createdAtS: number): AnyBlock => ({
       ...block,
@@ -1366,6 +1400,39 @@ describe("buildBubbles — bubble grouping", () => {
     expect((bubbles[2] as Extract<Bubble, { kind: "compaction" }>).itemId).toBe("comp_1");
   });
 
+  it.each([128, 512])(
+    "does not rescan %i cached bubbles for every completed compaction",
+    (count) => {
+      const cache = createBubbleCache();
+      const history: AnyBlock[] = Array.from({ length: count }, (_, index) => ({
+        type: "user_message",
+        ctx: ctx({ itemId: `user_${index}` }),
+        content: [{ type: "input_text", text: "Continue" }],
+      }));
+      let inspections = 0;
+      cache.bubbles = buildBubbles(history, null, cache).map(
+        (bubble) =>
+          new Proxy(bubble, {
+            get(target, property, receiver) {
+              if (property === "kind") inspections += 1;
+              return Reflect.get(target, property, receiver);
+            },
+          }),
+      );
+      const completed: AnyBlock[] = Array.from({ length: count }, (_, index) => ({
+        type: "compaction",
+        ctx: ctx({ itemId: `comp_${index}` }),
+      }));
+      const bubbles = buildBubbles([...history, ...completed], null, cache);
+      // Count inspections of real cached bubbles, independently of machine speed.
+      expect(inspections).toBeLessThan((history.length + completed.length) * 16);
+      expect(bubbles).toEqual([
+        ...buildBubbles(history, null),
+        ...completed.map((block) => ({ kind: "compaction", itemId: block.ctx.itemId })),
+      ]);
+    },
+  );
+
   it("compaction_loading bubble is removed even when separated from compaction by assistant blocks", () => {
     const blocks: AnyBlock[] = [
       {
@@ -1463,6 +1530,46 @@ describe("buildBubbles — bubble grouping", () => {
     blocks = [...blocks, done];
     bubbles = buildBubbles(blocks, null, cache);
     expect(bubbles.map((b) => b.kind)).toEqual(["user", "compaction"]);
+  });
+
+  it("refreshes and clears a cached-prefix spinner across successive compactions", () => {
+    const cache = createBubbleCache();
+    const blocks: AnyBlock[] = [
+      {
+        type: "user_message",
+        ctx: ctx({ itemId: "u1" }),
+        content: [{ type: "input_text", text: "Continue" }],
+      },
+    ];
+    for (let cycle = 0; cycle < 2; cycle += 1) {
+      const loading: AnyBlock = {
+        type: "compaction_loading",
+        ctx: ctx({ clientCreatedAtS: 1_000 + cycle }),
+        startedAtS: 900 + cycle,
+      };
+      blocks.push(
+        loading,
+        {
+          type: "text_done",
+          ctx: ctx({ itemId: `a_${cycle}` }),
+          fullText: "Summarised",
+          hasCodeBlocks: false,
+        },
+        { ...loading, startedAtS: 950 + cycle },
+        { type: "compaction", ctx: ctx({ itemId: `comp_${cycle}` }) },
+      );
+    }
+    for (let length = 1; length <= blocks.length; length += 1) {
+      const prefix = blocks.slice(0, length);
+      expect(buildBubbles(prefix, null, cache)).toEqual(buildBubbles(prefix, null));
+    }
+    expect(cache.bubbles.map((bubble) => bubble.kind)).toEqual([
+      "user",
+      "assistant",
+      "compaction",
+      "assistant",
+      "compaction",
+    ]);
   });
 
   it("UserMessageBlock with mixed content preserves attachments", () => {

@@ -2156,12 +2156,13 @@ async def test_first_launch_and_relaunch_read_the_latest_session_instructions(
             await init(None)
             assert await relaunch() == composed[0]
             await init("")
-            assert latest_instructions == {}
+            # An explicit clear is kept, so it reads apart from text never received.
+            assert latest_instructions == {session_id: ""}
             assert await relaunch() == plain
             await init(text)
             assert latest_instructions == {session_id: text}
             await init_joined_by("")
-            assert latest_instructions == {}
+            assert latest_instructions == {session_id: ""}
             assert await relaunch() == plain
             await init_joined_by("Updated guidance.")
             assert latest_instructions == {session_id: "Updated guidance."}
@@ -2844,6 +2845,78 @@ async def test_auto_create_claude_terminal_turns_its_own_memory_off_with_omnigen
     )
 
     assert captured["spec"].env.get("CLAUDE_CODE_DISABLE_AUTO_MEMORY") == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("preset", [None, "0", "1"])
+@pytest.mark.parametrize("feature_off", [False, True])
+async def test_claude_launch_opt_out_matches_feature_off(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    preset: str | None,
+    feature_off: bool,
+) -> None:
+    from omnigent.spec.skill_sources import FRAMEWORK_SKILLS_DIR
+
+    monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "root")
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-config"))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    if preset is None:
+        monkeypatch.delenv("CLAUDE_CODE_DISABLE_AUTO_MEMORY", raising=False)
+    else:
+        monkeypatch.setenv("CLAUDE_CODE_DISABLE_AUTO_MEMORY", preset)
+    note = tmp_path / "claude-config" / "projects" / "project" / "memory" / "note.md"
+    note.parent.mkdir(parents=True)
+    note.write_text("A local note")
+    bundle = tmp_path / "bundle"
+    stale_skill = bundle / "skills" / "import-memory"
+    stale_skill.parent.mkdir(parents=True)
+    stale_skill.symlink_to(FRAMEWORK_SKILLS_DIR / "import-memory", target_is_directory=True)
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.forwarder.supervise_forwarder", _no_op_forwarder
+    )
+    paths: list[str] = []
+    relay: list[dict[str, Any]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        if request.url.path == "/v1/settings/managed-memory":
+            return httpx.Response(200, json={"enabled": False})
+        if request.url.path == "/v1/info":
+            return httpx.Response(200, json={"memory": True})
+        return httpx.Response(200, json={"labels": {}})
+
+    async def ensure(_session: str, **kwargs: Any) -> None:
+        relay.append(kwargs)
+
+    captured: dict[str, Any] = {}
+    await _auto_create_claude_terminal(
+        "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6",
+        _RecordingClaudeRegistry(captured),
+        lambda _sid, _evt: None,
+        server_client=httpx.AsyncClient(
+            base_url="http://test-server", transport=httpx.MockTransport(respond)
+        ),
+        agent_spec=AgentSpec(
+            spec_version=1,
+            memory_preference_available=not feature_off,
+            tool_groups=ToolGroupsConfig(memory=not feature_off),
+        ),
+        bundle_dir=bundle,
+        ensure_comment_relay=ensure,
+    )
+    assert "CLAUDE_CODE_DISABLE_AUTO_MEMORY" not in captured["spec"].env
+    prompt = _fresh_claude_startup_prompt(captured["spec"].args)
+    assert "## Long-term memory" not in prompt
+    assert "Claude Code's own memory" not in prompt
+    assert "/v1/memory/entries" not in paths
+    assert not stale_skill.exists()
+    if feature_off:
+        assert relay == []
+    else:
+        assert relay[0]["memory_suppressed"] is True
 
 
 @pytest.mark.asyncio
@@ -8329,6 +8402,393 @@ async def test_auto_create_claude_terminal_validates_managed_gateway_pick(
     await fake_client.aclose()
 
 
+_DEFAULT_OPUS_ROW = {"id": "opus", "model": "system.ai.claude-opus-5-5[1m]", "isDefault": True}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("pick", "listed", "expected_model", "reset_pick"),
+    [
+        # A saved system.ai pick maps onto the catalog's only namesake.
+        (
+            "system.ai.claude-haiku-5-5",
+            [{"id": "haiku", "model": "my_catalog.my_schema.claude-haiku-5-5"}],
+            "my_catalog.my_schema.claude-haiku-5-5",
+            False,
+        ),
+        # The reverse direction.
+        (
+            "my_catalog.my_schema.claude-haiku-5-5",
+            [{"id": "haiku", "model": "system.ai.claude-haiku-5-5"}],
+            "system.ai.claude-haiku-5-5",
+            False,
+        ),
+        # Two namesakes: no unique mapping, so the pick resets as before.
+        (
+            "system.ai.claude-haiku-5-5",
+            [
+                {"id": "haiku", "model": "my_catalog.my_schema.claude-haiku-5-5"},
+                {"id": "other", "model": "other_catalog.other_schema.claude-haiku-5-5"},
+            ],
+            "system.ai.claude-opus-5-5[1m]",
+            True,
+        ),
+        # [1m] is part of the model name: a bare pick never maps onto a 1M entry.
+        (
+            "system.ai.claude-haiku-5-5",
+            [{"id": "haiku", "model": "my_catalog.my_schema.claude-haiku-5-5[1m]"}],
+            "system.ai.claude-opus-5-5[1m]",
+            True,
+        ),
+        # ...and a 1M pick never maps onto a bare entry.
+        (
+            "system.ai.claude-haiku-5-5[1m]",
+            [{"id": "haiku", "model": "my_catalog.my_schema.claude-haiku-5-5"}],
+            "system.ai.claude-opus-5-5[1m]",
+            True,
+        ),
+        # Two non-system.ai namespaces never map: the other service stays unmatched.
+        (
+            "my_catalog.my_schema.claude-haiku-5-5",
+            [{"id": "haiku", "model": "other_catalog.other_schema.claude-haiku-5-5"}],
+            "system.ai.claude-opus-5-5[1m]",
+            True,
+        ),
+        # A different model that shares a prefix is not the namesake.
+        (
+            "system.ai.claude-haiku-5-5",
+            [
+                {
+                    "id": "haiku",
+                    "model": "my_catalog.my_schema.claude-haiku-5-5-with-guardrails",
+                }
+            ],
+            "system.ai.claude-opus-5-5[1m]",
+            True,
+        ),
+        # A pick the catalog lists exactly is launched as picked, not mapped.
+        (
+            "system.ai.claude-haiku-5-5",
+            [
+                {"id": "haiku", "model": "system.ai.claude-haiku-5-5"},
+                {"id": "other", "model": "my_catalog.my_schema.claude-haiku-5-5"},
+            ],
+            "system.ai.claude-haiku-5-5",
+            False,
+        ),
+    ],
+)
+async def test_auto_create_claude_terminal_maps_pick_to_listed_namesake(
+    pick: str,
+    listed: list[dict[str, str]],
+    expected_model: str,
+    reset_pick: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A pick the catalog lists only under another namespace launches on that entry.
+
+    The saved pick is kept (no reset) when the namesake is unique; an ambiguous
+    or ``[1m]``/guardrail-different match keeps the existing reset to Default.
+    """
+    monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "root")
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.forwarder.supervise_forwarder", _no_op_forwarder
+    )
+    managed_settings = tmp_path / "managed-settings.json"
+    managed_settings.write_text(
+        json.dumps({"env": {"ANTHROPIC_BASE_URL": "https://gateway.example/anthropic"}})
+    )
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.main._CLAUDE_CODE_MANAGED_SETTINGS_PATHS",
+        (managed_settings,),
+    )
+    _seed_claude_catalog([*listed, _DEFAULT_OPUS_ROW], None, stale=False)
+    probes = _use_real_claude_catalog(monkeypatch, outcome=None)
+    captured: dict[str, Any] = {}
+    patches: list[dict[str, Any]] = []
+
+    def _handle_request(request: httpx.Request) -> httpx.Response:
+        if request.method == "PATCH":
+            patches.append(json.loads(request.content))
+        return httpx.Response(200, json={"model_override": pick, "labels": {}})
+
+    fake_client = httpx.AsyncClient(
+        base_url="http://test-server", transport=httpx.MockTransport(_handle_request)
+    )
+
+    async def _resolve() -> None:
+        return None
+
+    await _auto_create_claude_terminal(
+        "1a2b3c4d5e6f47899a0b1c2d3e4f5061",
+        _RecordingClaudeRegistry(captured),
+        lambda _sid, _evt: None,
+        server_client=fake_client,
+        resolve_launch_config=_resolve,
+    )
+    args = captured["spec"].args
+    assert args[args.index("--model") + 1] == expected_model
+    assert [body for body in patches if "model_override" in body] == (
+        [{"model_override": "default"}] if reset_pick else []
+    )
+    assert probes == [], "a fresh stored catalog answers the launch without a probe"
+    await fake_client.aclose()
+
+
+# Catalog rows as hosts report them: the 1M Opus row carries its ``[1m]`` marker
+# on the picker id while its wire model is bare.
+_REAL_SHAPE_CATALOG = [
+    {
+        "id": "my_catalog.my_schema.claude-opus-5-5[1m]",
+        "model": "my_catalog.my_schema.claude-opus-5-5",
+        "isDefault": True,
+    },
+    {
+        "id": "my_catalog.my_schema.claude-sonnet-5-5[1m]",
+        "model": "my_catalog.my_schema.claude-sonnet-5-5",
+    },
+    {
+        "id": "my_catalog.my_schema.claude-haiku-5-5",
+        "model": "my_catalog.my_schema.claude-haiku-5-5",
+    },
+]
+
+_CATALOG_HAIKU_ROW = {"id": "haiku", "model": "my_catalog.my_schema.claude-haiku-5-5"}
+_OTHER_CATALOG_HAIKU_ROW = {"id": "haiku", "model": "other_catalog.other_schema.claude-haiku-5-5"}
+
+
+def _seed_claude_catalog(rows: list[dict[str, object]], config: object, *, stale: bool) -> None:
+    """
+    Write *rows* to the real catalog store under this launch config's fingerprint.
+
+    The launch reads the store through the real ``claude_launch_catalog``, so the
+    gate's freshness decision and namesake matching run on the stored rows. A
+    stale entry is aged past the freshness TTL before the launch.
+    """
+    import os
+    import time
+
+    from omnigent.harnesses.claude_native.main import claude_catalog_fingerprint
+    from omnigent.models import model_catalog_store
+
+    fingerprint = claude_catalog_fingerprint(config)
+    model_catalog_store.write_catalog("claude-native", fingerprint, rows)
+    if stale:
+        path = model_catalog_store.catalog_path("claude-native", fingerprint)
+        old = time.time() - (model_catalog_store.CATALOG_STALE_AFTER_S + 60)
+        os.utime(path, (old, old))
+
+
+def _use_real_claude_catalog(
+    monkeypatch: pytest.MonkeyPatch, outcome: list[dict[str, object]] | None
+) -> list[object]:
+    """
+    Restore the real store-backed catalog resolvers and patch only the probe.
+
+    The autouse fixture stubs both resolvers to ``None``; the launch path under
+    test reads the seeded store through the real functions. ``outcome`` is what
+    the external discovery probe returns, ``None`` makes it fail.
+
+    Returns the list of configs the probe was called with, so a test can assert
+    how many probes a launch awaited.
+    """
+    from tests.runner.conftest import (
+        REAL_CLAUDE_LAUNCH_CATALOG,
+        REAL_CLAUDE_REPROBED_LAUNCH_CATALOG,
+    )
+
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.main.claude_launch_catalog", REAL_CLAUDE_LAUNCH_CATALOG
+    )
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.main.claude_reprobed_launch_catalog",
+        REAL_CLAUDE_REPROBED_LAUNCH_CATALOG,
+    )
+    calls: list[object] = []
+
+    async def _probe(config: object) -> list[dict[str, object]]:
+        calls.append(config)
+        if outcome is None:
+            raise OSError("provider unreachable")
+        return outcome
+
+    monkeypatch.setattr("omnigent.harnesses.claude_native.main.claude_model_catalog", _probe)
+    return calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("pick", "expected_model", "reset_pick"),
+    [
+        ("system.ai.claude-opus-5-5[1m]", "my_catalog.my_schema.claude-opus-5-5[1m]", False),
+        ("system.ai.claude-sonnet-5-5", "my_catalog.my_schema.claude-sonnet-5-5", False),
+        # Control: an exactly listed bare row launches the same spelling.
+        (
+            "my_catalog.my_schema.claude-sonnet-5-5",
+            "my_catalog.my_schema.claude-sonnet-5-5",
+            False,
+        ),
+        # An unlisted 1M pick resets to the default row's wire model.
+        ("system.ai.claude-haiku-5-5[1m]", "my_catalog.my_schema.claude-opus-5-5", True),
+    ],
+)
+async def test_auto_create_claude_terminal_maps_pick_to_real_shape_namesake(
+    pick: str,
+    expected_model: str,
+    reset_pick: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A pick maps onto the row whose spelling it matches, with the real catalog store.
+
+    The launch resolves no provider config (Claude's own login), so the gate's
+    1M marker insertion, which needs a configured endpoint, does not run here.
+    """
+    monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "root")
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.forwarder.supervise_forwarder", _no_op_forwarder
+    )
+    managed_settings = tmp_path / "managed-settings.json"
+    managed_settings.write_text("{}")
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.main._CLAUDE_CODE_MANAGED_SETTINGS_PATHS",
+        (managed_settings,),
+    )
+    _seed_claude_catalog(_REAL_SHAPE_CATALOG, None, stale=False)
+    probes = _use_real_claude_catalog(monkeypatch, outcome=None)
+    captured: dict[str, Any] = {}
+    patches: list[dict[str, Any]] = []
+
+    def _handle_request(request: httpx.Request) -> httpx.Response:
+        if request.method == "PATCH":
+            patches.append(json.loads(request.content))
+        return httpx.Response(200, json={"model_override": pick, "labels": {}})
+
+    fake_client = httpx.AsyncClient(
+        base_url="http://test-server", transport=httpx.MockTransport(_handle_request)
+    )
+
+    async def _resolve() -> None:
+        return None
+
+    await _auto_create_claude_terminal(
+        "1a2b3c4d5e6f47899a0b1c2d3e4f5062",
+        _RecordingClaudeRegistry(captured),
+        lambda _sid, _evt: None,
+        server_client=fake_client,
+        resolve_launch_config=_resolve,
+    )
+    args = captured["spec"].args
+    assert args[args.index("--model") + 1] == expected_model
+    assert [body for body in patches if "model_override" in body] == (
+        [{"model_override": "default"}] if reset_pick else []
+    )
+    assert probes == [], "a fresh stored catalog answers the launch without a probe"
+    await fake_client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("refresh", "expected_model", "reset_pick"),
+    [
+        # The fresh probe lists the namesake under another namespace: launch on it, keep the pick.
+        ("moved", "other_catalog.other_schema.claude-haiku-5-5", False),
+        # The fresh probe no longer lists the namesake: reset to the default row's model.
+        ("removed", "system.ai.claude-opus-5-5[1m]", True),
+        # No fresh rows: the stale namesake is not trusted, so the launch is the bare
+        # Default and the pick survives for the next relaunch.
+        ("fails", None, False),
+    ],
+)
+async def test_auto_create_claude_terminal_refreshes_a_stale_namesake_before_mapping_it(
+    refresh: str,
+    expected_model: str | None,
+    reset_pick: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A stale namesake is mapped only after a fresh probe confirms it.
+
+    The stored rows list the pick's namesake, but the entry is past its TTL, so
+    the launch awaits one re-probe and maps only on the fresh rows.
+    """
+    from omnigent.harnesses.claude_native.main import claude_catalog_fingerprint
+    from omnigent.models import model_catalog_store
+
+    monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "root")
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.forwarder.supervise_forwarder", _no_op_forwarder
+    )
+    managed_settings = tmp_path / "managed-settings.json"
+    managed_settings.write_text("{}")
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.main._CLAUDE_CODE_MANAGED_SETTINGS_PATHS",
+        (managed_settings,),
+    )
+    stale_rows = [_DEFAULT_OPUS_ROW, _CATALOG_HAIKU_ROW]
+    fresh_rows: dict[str, list[dict[str, object]] | None] = {
+        "moved": [_DEFAULT_OPUS_ROW, _OTHER_CATALOG_HAIKU_ROW],
+        "removed": [_DEFAULT_OPUS_ROW],
+        "fails": None,
+    }
+    _seed_claude_catalog(stale_rows, None, stale=True)
+    probes = _use_real_claude_catalog(monkeypatch, outcome=fresh_rows[refresh])
+    captured: dict[str, Any] = {}
+    patches: list[dict[str, Any]] = []
+
+    def _handle_request(request: httpx.Request) -> httpx.Response:
+        if request.method == "PATCH":
+            patches.append(json.loads(request.content))
+        return httpx.Response(
+            200, json={"model_override": "system.ai.claude-haiku-5-5", "labels": {}}
+        )
+
+    fake_client = httpx.AsyncClient(
+        base_url="http://test-server", transport=httpx.MockTransport(_handle_request)
+    )
+
+    async def _resolve() -> None:
+        return None
+
+    await _auto_create_claude_terminal(
+        "3c4d5e6f7a8b49c0d1e2f3a4b5c6d7e8",
+        _RecordingClaudeRegistry(captured),
+        lambda _sid, _evt: None,
+        server_client=fake_client,
+        resolve_launch_config=_resolve,
+    )
+    args = captured["spec"].args
+    assert probes, "the launch must await a re-probe before trusting the stale namesake"
+    if expected_model is None:
+        assert "--model" not in args
+    else:
+        assert args[args.index("--model") + 1] == expected_model
+    assert [body for body in patches if "model_override" in body] == (
+        [{"model_override": "default"}] if reset_pick else []
+    )
+    fingerprint = claude_catalog_fingerprint(None)
+    if fresh_rows[refresh] is None:
+        assert model_catalog_store.read_catalog("claude-native", fingerprint) == stale_rows
+    else:
+        assert (
+            model_catalog_store.read_catalog("claude-native", fingerprint) == fresh_rows[refresh]
+        )
+    await fake_client.aclose()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("freshness", ["fresh", "stale"])
 async def test_auto_create_claude_terminal_default_pin_requires_a_fresh_catalog(
@@ -8425,3 +8885,161 @@ async def test_auto_create_claude_terminal_default_pin_requires_a_fresh_catalog(
         assert model_catalog_store.read_catalog("claude-native", fingerprint) == refreshed
 
     await fake_client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("identity", [True, False])
+async def test_a_request_window_reaches_claude_only_for_an_identity_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, identity: bool
+) -> None:
+    """An older server forwards a window unchecked; only a trusted identity session takes it."""
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+    monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "root")
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
+    monkeypatch.delenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW", raising=False)
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.forwarder.supervise_forwarder", _no_op_forwarder
+    )
+    labels = {PROJECT_IDENTITY_LABEL_KEY: "role-id"} if identity else {}
+    captured: dict[str, Any] = {}
+    fake_client = httpx.AsyncClient(
+        base_url="http://test-server",
+        transport=httpx.MockTransport(
+            lambda _request: httpx.Response(200, json={"labels": labels})
+        ),
+    )
+    await _auto_create_claude_terminal(
+        "13efa494411f3ae60211e6be5635062a",
+        _RecordingClaudeRegistry(captured),
+        lambda _sid, _evt: None,
+        server_client=fake_client,
+        auto_compact_window=120_000,
+        record_launch_config=lambda *_args: None,
+    )
+    await fake_client.aclose()
+    expected = "120000" if identity else None
+    assert captured["spec"].env.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW") == expected
+
+
+async def _claude_launch_with_request(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    labels: dict[str, str],
+    status: int = 200,
+    **request: Any,
+) -> tuple[dict[str, Any], int]:
+    """Recreate a Claude pane without an envelope; return its spec env and session reads.
+
+    The transport answers the session's own GET with *labels* and *status*, and counts it.
+    """
+    monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "root")
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
+    monkeypatch.delenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW", raising=False)
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.forwarder.supervise_forwarder", _no_op_forwarder
+    )
+    session_path = "/v1/sessions/13efa494411f3ae60211e6be5635062a"
+    reads = 0
+
+    def answer(request_: httpx.Request) -> httpx.Response:
+        nonlocal reads
+        if request_.method == "GET" and request_.url.path == session_path:
+            reads += 1
+            return httpx.Response(status, json={"labels": labels})
+        return httpx.Response(200, json={"labels": labels})
+
+    captured: dict[str, Any] = {}
+    fake_client = httpx.AsyncClient(
+        base_url="http://test-server", transport=httpx.MockTransport(answer)
+    )
+    await _auto_create_claude_terminal(
+        "13efa494411f3ae60211e6be5635062a",
+        _RecordingClaudeRegistry(captured),
+        lambda _sid, _evt: None,
+        server_client=fake_client,
+        record_launch_config=lambda *_args: None,
+        **request,
+    )
+    await fake_client.aclose()
+    return captured["spec"].env, reads
+
+
+@pytest.mark.asyncio
+async def test_a_recreated_pane_applies_the_stored_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Recreating a pane with no handshake keeps the role's stored window, from one read."""
+    from omnigent.stores.conversation_store import (
+        AUTO_COMPACT_WINDOW_LABEL_KEY,
+        PROJECT_IDENTITY_LABEL_KEY,
+    )
+
+    env, reads = await _claude_launch_with_request(
+        tmp_path,
+        monkeypatch,
+        labels={PROJECT_IDENTITY_LABEL_KEY: "role-id", AUTO_COMPACT_WINDOW_LABEL_KEY: "120000"},
+    )
+    assert env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "120000"
+    assert reads == 1
+
+
+@pytest.mark.asyncio
+async def test_an_off_directive_recreates_the_pane_without_a_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An explicit off recreates the pane without the stored window, from the same read."""
+    from omnigent.stores.conversation_store import (
+        AUTO_COMPACT_WINDOW_LABEL_KEY,
+        PROJECT_IDENTITY_LABEL_KEY,
+    )
+
+    env, reads = await _claude_launch_with_request(
+        tmp_path,
+        monkeypatch,
+        labels={PROJECT_IDENTITY_LABEL_KEY: "role-id", AUTO_COMPACT_WINDOW_LABEL_KEY: "120000"},
+        auto_compact_disabled=True,
+    )
+    assert "CLAUDE_CODE_AUTO_COMPACT_WINDOW" not in env
+    assert reads == 1
+
+
+@pytest.mark.asyncio
+async def test_a_window_request_wins_over_the_stored_window_from_one_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A window request on an identity pane takes precedence, and reuses the launch read."""
+    from omnigent.stores.conversation_store import (
+        AUTO_COMPACT_WINDOW_LABEL_KEY,
+        PROJECT_IDENTITY_LABEL_KEY,
+    )
+
+    env, reads = await _claude_launch_with_request(
+        tmp_path,
+        monkeypatch,
+        labels={PROJECT_IDENTITY_LABEL_KEY: "role-id", AUTO_COMPACT_WINDOW_LABEL_KEY: "90000"},
+        auto_compact_window=120_000,
+    )
+    assert env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "120000"
+    assert reads == 1
+
+
+@pytest.mark.asyncio
+async def test_a_failed_session_read_launches_without_a_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When the session can't be read, the pane still launches, with no window."""
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+    env, reads = await _claude_launch_with_request(
+        tmp_path,
+        monkeypatch,
+        labels={PROJECT_IDENTITY_LABEL_KEY: "role-id"},
+        status=404,
+        auto_compact_window=120_000,
+    )
+    assert "CLAUDE_CODE_AUTO_COMPACT_WINDOW" not in env
+    assert reads == 1

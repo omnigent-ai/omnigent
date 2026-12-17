@@ -16,6 +16,13 @@ it("renders an external link without pull-request labels", () => {
   expect(screen.queryByText(/pull request/i)).toBeNull();
 });
 
+// A saved link or non-image file output names its row with its title.
+it("renders a file output as a named file row", () => {
+  const payload = { type: "file", file_id: "4".repeat(32), filename: "link", title: "Tracker doc" };
+  render(<FactoryTicketOutputLink projectId={"1".repeat(32)} payload={payload} />);
+  expect(screen.getByRole("button", { name: "Tracker doc" })).toBeInTheDocument();
+});
+
 it("previews an agent image output through the authenticated media component", () => {
   const queryClient = new QueryClient({ defaultOptions: { queries: { enabled: false } } });
   render(

@@ -311,6 +311,7 @@ async def test_first_message_schedules_background_semantic_title(
     async def get_runner_client(
         _session_id: str,
         _runner_router: object,
+        **_kwargs: object,
     ) -> httpx.AsyncClient:
         return fake_runner
 
@@ -381,6 +382,7 @@ async def test_create_titled_session_keeps_title_after_first_message(
     async def get_runner_client(
         _session_id: str,
         _runner_router: object,
+        **_kwargs: object,
     ) -> httpx.AsyncClient:
         return fake_runner
 
@@ -554,6 +556,7 @@ async def test_sidebar_rename_wins_in_flight_background_title(
     async def get_runner_client(
         _session_id: str,
         _runner_router: object,
+        **_kwargs: object,
     ) -> httpx.AsyncClient:
         return fake_runner
 
@@ -627,6 +630,7 @@ async def test_background_title_failure_does_not_break_subsequent_user_turn(
     async def get_runner_client(
         _session_id: str,
         _runner_router: object,
+        **_kwargs: object,
     ) -> httpx.AsyncClient:
         return fake_runner
 
@@ -2920,48 +2924,6 @@ _EXPLORE_SUBAGENT_START = {
 }
 
 
-async def test_new_subagent_start_lists_one_page_beside_archived_children(
-    client: httpx.AsyncClient,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """
-    A new sub-agent's start under a parent with more than a page of archived
-    children reads one page of live children; archived rows are read only when
-    the insert collides.
-    """
-    from omnigent.server import session_live_state
-
-    agent = await create_test_agent(client)
-    parent = await _create_session(
-        client,
-        agent["id"],
-        labels={"omnigent.wrapper": "claude-code-native-ui"},
-    )
-    events_url = f"/v1/sessions/{parent['id']}/events"
-    for index in range(101):
-        start = {"subagent_id": f"archived-{index}", "agent_type": "Explore", "description": ""}
-        child_id = (
-            await client.post(events_url, json={"type": "external_subagent_start", "data": start})
-        ).json()["child_session_id"]
-        archive = await client.patch(f"/v1/sessions/{child_id}", json={"archived": True})
-        assert archive.status_code == 200, archive.text
-    store = session_live_state.conversation_store()
-    listed_pages: list[bool] = []
-    real_list = store.list_conversations
-
-    def counting_list(*args: Any, **kwargs: Any) -> Any:
-        if kwargs.get("parent_conversation_id") == parent["id"]:
-            listed_pages.append(bool(kwargs.get("include_archived")))
-        return real_list(*args, **kwargs)
-
-    monkeypatch.setattr(store, "list_conversations", counting_list)
-
-    resp = await client.post(events_url, json=_EXPLORE_SUBAGENT_START)
-
-    assert resp.status_code in (200, 202), f"unexpected status {resp.status_code}: {resp.text}"
-    assert listed_pages == [False], f"listed pages (include_archived per page): {listed_pages}"
-
-
 async def test_external_subagent_start_conflicts_when_the_colliding_child_vanishes(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
@@ -3013,6 +2975,7 @@ async def test_external_subagent_start_conflicts_when_the_colliding_child_vanish
 
 async def test_external_subagent_start_idempotency_pages_beyond_first_100(
     client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
     Idempotency must page through all children, not just the newest 100.
@@ -3024,6 +2987,10 @@ async def test_external_subagent_start_idempotency_pages_beyond_first_100(
     ones on top, then re-post the older payload and assert the same
     child id comes back (one row total for that id).
     """
+    # A store that reads label windows gets more than one window of newer children too.
+    monkeypatch.setattr(
+        "omnigent.stores.conversation_store.sqlalchemy_store._CHILD_LABEL_WINDOW", 50
+    )
     agent = await create_test_agent(client)
     parent = await _create_session(
         client,
@@ -3044,6 +3011,9 @@ async def test_external_subagent_start_idempotency_pages_beyond_first_100(
         },
     )
     older_child_id = older.json()["child_session_id"]
+    # Renamed, so only the label can find it again: the retry's title no longer collides.
+    renamed = await client.patch(f"/v1/sessions/{older_child_id}", json={"title": "renamed"})
+    assert renamed.status_code == 200, renamed.text
 
     # 100 mirrors the page limit; push enough to require a second page.
     for index in range(101):

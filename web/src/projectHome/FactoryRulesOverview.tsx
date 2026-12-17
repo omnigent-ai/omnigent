@@ -19,19 +19,14 @@ import { isEndStage } from "@/lib/factoryStages";
 import { StageIcon } from "./FactoryStageAppearance";
 import { useLocation, useRebasePath } from "@/lib/routing";
 import { getShareableAppLink } from "@/lib/shareLink";
+import { FactoryBoardReadersField } from "./FactoryBoardReadersField";
+import { FactoryWorkRulesEditor, workRuleSignOffs } from "./FactoryWorkRulesEditor";
 import { FactoryHelperLimitField } from "./FactoryHelperLimitField";
 import { FactorySessionDefaults } from "./FactorySessionDefaults";
 import { AttentionCount } from "./FactoryAttentionBadges";
 import { pendingProposalsLabel, usePendingMandateProposals } from "./usePendingMandateProposals";
 
 export type RulesSectionKey = "mandate" | "stages" | "approvals" | "team" | "people" | "advanced";
-
-const signOffs = [
-  { name: "Review", label: "approved" },
-  { name: "Product approval", label: "product-ok" },
-  { name: "Risk approval", label: "risk-ok" },
-  { name: "Owner approval", label: "owner-ok" },
-] as const;
 
 function denied(error: unknown) {
   return error instanceof ApiError && [401, 403, 404].includes(error.status);
@@ -278,7 +273,7 @@ export function FactoryRulesOverview({
           resolve the policy for an individual ticket.
         </p>
         <dl className="grid gap-4 @min-[36rem]/rules:grid-cols-2">
-          {signOffs.map(({ name: title, label }) => (
+          {workRuleSignOffs.map(({ name: title, label }) => (
             <div
               key={label}
               className="space-y-4 rounded-2xl border border-border/60 bg-background p-4 shadow-sm"
@@ -308,10 +303,20 @@ export function FactoryRulesOverview({
             Configured values only. This view does not calculate filing permissions, landing
             decisions or the effective sign-off policy for a ticket.
           </p>
+          {owner && work && !settings.work_rules_error && (
+            <FactoryWorkRulesEditor
+              key={projectId}
+              projectId={projectId}
+              rules={work}
+              active={active && selected === "approvals"}
+            />
+          )}
           {!work ? (
             <p>
               {settings.work_rules_error
-                ? "Stored work rules are invalid. Ask the project owner to repair them."
+                ? owner
+                  ? settings.work_rules_error
+                  : "Stored work rules are invalid. Ask the project owner to repair them."
                 : "Work rules are not available on this server."}
             </p>
           ) : (
@@ -338,7 +343,6 @@ export function FactoryRulesOverview({
               </div>
             ))
           )}
-          <p className="text-muted-foreground">Editing work rules is not available yet.</p>
         </Section>
         <Section
           title="Reviewers, roles and routing"
@@ -417,9 +421,11 @@ export function FactoryRulesOverview({
           </div>
           <p>
             {owner ? "You own this project." : "You do not own this project."} Your access:{" "}
-            {({ 1: "Viewer", 2: "Editor", 3: "Manager", 4: "Owner" } as Record<number, string>)[
-              settings.permission_level
-            ] ?? "Not available yet"}
+            {owner
+              ? "Owner"
+              : (({ 1: "Viewer", 2: "Editor", 3: "Manager", 4: "Owner" } as Record<number, string>)[
+                  settings.permission_level
+                ] ?? "Not available yet")}
             .
           </p>
           {!manage ? (
@@ -441,16 +447,25 @@ export function FactoryRulesOverview({
             <p role="status">Loading shared access…</p>
           ) : (
             <>
-              <p>Loaded shares (the owner is not listed):</p>
-              <ul>
-                {shares.data?.pages
-                  .flatMap((page) => page.data)
-                  .map((share) => (
-                    <li key={share.user_id}>
-                      {share.user_id} · {share.level}
-                    </li>
-                  ))}
-              </ul>
+              <p>The owner has implicit access and is not listed here.</p>
+              {shares.data?.pages.some((page) => page.data.length > 0) ? (
+                <>
+                  <p>Explicit shared-access grants:</p>
+                  <ul>
+                    {shares.data.pages
+                      .flatMap((page) => page.data)
+                      .map((share) => (
+                        <li key={share.user_id}>
+                          {share.user_id} · {share.level}
+                        </li>
+                      ))}
+                  </ul>
+                </>
+              ) : (
+                <p>
+                  {shares.hasNextPage ? "No explicit shares loaded yet." : "No explicit shares."}
+                </p>
+              )}
               {shares.hasNextPage && (
                 <Button
                   variant="outline"
@@ -471,11 +486,15 @@ export function FactoryRulesOverview({
                 its chats, files or mandate. Anyone with access to a listed project may see what its
                 Lead reads here. The reading session still needs access to this project.
               </p>
-              <p>
-                Board readers:{" "}
-                {settings.board_readers?.join(", ") ||
-                  (settings.board_readers ? "None configured" : "Not available yet")}
-              </p>
+              {settings.board_readers ? (
+                <FactoryBoardReadersField
+                  key={projectId}
+                  projectId={projectId}
+                  readers={settings.board_readers}
+                />
+              ) : (
+                <p>Board readers: Not available yet</p>
+              )}
             </div>
           )}
         </Section>

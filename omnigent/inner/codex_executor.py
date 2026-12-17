@@ -139,6 +139,7 @@ from .model_signer import (
     SignerStartError,
     SubprocessModelSigner,
 )
+from .model_signing import SIGNING_REJECTED_ERROR_CODE
 from .sandbox import (
     HarnessSandboxPreparationError,
     HarnessSandboxValidationError,
@@ -290,20 +291,27 @@ class _CodexGatewayError:
     retry cannot fix (the turn should fail fast rather than stall).
     """
 
-    __slots__ = ("code", "fatal", "reason", "url")
+    __slots__ = ("code", "fatal", "reason", "signing_rejected", "url")
 
-    def __init__(self, code: int, reason: str | None, url: str | None) -> None:
+    def __init__(
+        self, code: int, reason: str | None, url: str | None, *, signing_rejected: bool = False
+    ) -> None:
         self.code = code
         self.reason = reason
         self.url = url
         self.fatal = code in _CODEX_STDERR_FATAL_STATUSES
+        # The model signer refused the request body; no credential change fixes it.
+        self.signing_rejected = signing_rejected
 
     def detail(self, *, model: str | None = None) -> str:
         """A concise, actionable one-line cause for the turn-failure message."""
         reason = f" {self.reason}" if self.reason else ""
         target = f" for {model}" if model else ""
         where = f" at {self.url}" if self.url else ""
-        hint = " (auth likely expired/misconfigured)" if self.fatal else ""
+        if self.signing_rejected:
+            hint = " (refused by the model signing policy, not an auth failure)"
+        else:
+            hint = " (auth likely expired/misconfigured)" if self.fatal else ""
         return f"gateway returned {self.code}{reason}{target}{where}{hint}"
 
 
@@ -321,7 +329,9 @@ def _parse_codex_gateway_error(line: str) -> _CodexGatewayError | None:
     reason = raw_reason.strip() if raw_reason else None
     url_match = _CODEX_STDERR_URL_RE.search(line)
     url = url_match.group("url").rstrip(",") if url_match else None
-    return _CodexGatewayError(code, reason, url)
+    return _CodexGatewayError(
+        code, reason, url, signing_rejected=SIGNING_REJECTED_ERROR_CODE in line
+    )
 
 
 def _codex_turn_status(turn: object) -> str | None:
@@ -2921,6 +2931,8 @@ def _extract_latest_user_content(
 
 def _build_initial_prompt(
     messages: list[Message],
+    *,
+    inline_images_only: bool = False,
 ) -> str | list[CodexParams]:
     """
     Build the initial prompt for a fresh Codex thread.
@@ -2929,6 +2941,9 @@ def _build_initial_prompt(
     content blocks. Text-only history retains its plain-string format.
 
     :param messages: Conversation history.
+    :param inline_images_only: ``True`` for a signer-backed session, whose
+        signer refuses remote image URLs: those history images are replaced
+        with a placeholder so the rest of the conversation still replays.
     :returns: A string prompt or a list of content block dicts.
     """
     user_messages = [msg for msg in messages if msg.get("role") == "user"]
@@ -2961,7 +2976,17 @@ def _build_initial_prompt(
                         if isinstance(text, str):
                             blocks.append({"type": "input_text", "text": text})
                     elif kind == "input_image" and isinstance(block.get("image_url"), str):
-                        blocks.append({"type": "input_image", "image_url": block["image_url"]})
+                        if inline_images_only and not block["image_url"].startswith("data:"):
+                            # The model signer refuses remote image URLs; dropping one keeps the
+                            # rest of the conversation in the replay.
+                            blocks.append(
+                                {
+                                    "type": "input_text",
+                                    "text": "[Unavailable history content: remote input_image]",
+                                }
+                            )
+                        else:
+                            blocks.append({"type": "input_image", "image_url": block["image_url"]})
                     elif kind == "input_file" and isinstance(block.get("file_data"), str):
                         blocks.append(block)
                     else:
@@ -2997,8 +3022,33 @@ def _build_initial_prompt(
     return "\n".join(lines)
 
 
+def _refuse_remote_latest_image(messages: list[Message]) -> None:
+    """Refuse a latest user message whose ``input_image`` is a URL rather than a data URI.
+
+    :param messages: Conversation history.
+    :raises ValueError: When the latest user message carries a remote image URL.
+    """
+    content = _extract_latest_user_content(messages)
+    if not isinstance(content, list):
+        return
+    for block in content:
+        if not isinstance(block, dict) or block.get("type") != "input_image":
+            continue
+        url = block.get("image_url")
+        if isinstance(url, str) and url and not url.startswith("data:"):
+            raise ValueError(
+                "input_image block has a URL instead of a data URI. "
+                "Upload the image via the session files API and reference "
+                "it by file_id instead."
+            )
+
+
 def _prompt_for_turn(
-    messages: list[Message], *, is_new_thread: bool, after_interrupt: bool = False
+    messages: list[Message],
+    *,
+    is_new_thread: bool,
+    after_interrupt: bool = False,
+    inline_images_only: bool = False,
 ) -> str | list[CodexParams]:
     """
     Choose the prompt payload for a Codex turn.
@@ -3014,10 +3064,11 @@ def _prompt_for_turn(
         thread.
     :param after_interrupt: ``True`` when the resumed thread's
         previous turn was interrupted and no input has followed.
+    :param inline_images_only: Passed to :func:`_build_initial_prompt`.
     :returns: A string prompt or a list of content block dicts.
     """
     if is_new_thread:
-        return _build_initial_prompt(messages)
+        return _build_initial_prompt(messages, inline_images_only=inline_images_only)
     latest_user_content = _extract_latest_user_content(messages)
     marker = pending_interruption_marker(messages) if after_interrupt else None
     if marker is None:
@@ -4336,6 +4387,10 @@ class _CodexAppServerSession:
         self._saw_connection_retry = False
         native_forwarder_health.note_post_success()
 
+        if self._signer is not None:
+            # Before thread/start: the model signer refuses remote image URLs, and a thread
+            # started for a turn that then fails would be resumed empty.
+            _refuse_remote_latest_image(messages)
         is_new_thread = self.thread_id is None
         if is_new_thread:
             params: CodexParams = {
@@ -4412,7 +4467,10 @@ class _CodexAppServerSession:
                     break
         after_interrupt = self._interruption_marker_pending
         prompt = _prompt_for_turn(
-            prompt_messages, is_new_thread=is_new_thread, after_interrupt=after_interrupt
+            prompt_messages,
+            is_new_thread=is_new_thread,
+            after_interrupt=after_interrupt,
+            inline_images_only=self._signer is not None,
         )
         if isinstance(prompt, list):
             turn_input = _to_codex_input_items(prompt)

@@ -243,8 +243,78 @@ on new connections.
 |---|---|---|
 | Agent specs, tasks, conversations | Lakebase (PostgreSQL) | Durable metadata |
 | Agent bundles, executor snapshots | UC Volumes | Binary blob storage |
+| Spaces (files and metadata) | UC Volumes (`spaces/` folder of the artifact volume) | Space files, coordinated by Lakebase advisory locks |
 | DBOS workflow state | Lakebase (same DB) | Workflow recovery |
 | Executor working dirs | Local ephemeral disk | Cache (restored from UC Volumes) |
+
+Spaces keep their files in a dedicated `spaces/` folder of the artifact
+volume (agent bundles are content-addressed keys, so they never collide with
+it) and coordinate through transaction-scoped advisory locks on the same
+Lakebase the app already uses — every app instance serving one volume root
+must share that one database. This is the interim store for App deployments;
+a database-backed store may replace it. With the `spaces` feature off the
+store does no volume or database I/O: the routes answer 404 per request and
+the store's cleanup, which reads the flag live, waits until the feature is
+on. Include `spaces` in `--features` for the apps that should serve them, as
+with `canvas` above.
+
+Known limitations of the interim store: cleanup of a deleted tree runs in
+bounded steps piggybacked on committed writes, so a large tree takes a while
+to disappear physically after it is already gone logically (a cleanup note
+the store cannot validate moves to `.trash-kept/` in the volume, bytes intact,
+for an operator to inspect); each uncached
+store operation costs a Files API round trip (roughly 200 ms); and a writer
+can wait up to 5 s for each lock a deletion holds on its path. A rule-index rebuild retires a
+fixed window of four older generations by number, so its work never grows
+with the index; generations further below and pre-generation folders are not
+cleaned on rebuild — lookups never read them, and the space's deletion
+removes the whole index.
+
+Measured on a deployed App, an uncached deep read pays one probe wave (about
+95 ms) before its call, and a cold owner's `data.v1.list` about one call per
+entry. A directory listing costs the same whatever page it asks for: the
+store reads the whole directory, 1,000 entries per call and at most 50,000,
+and once a directory in that space or user folder has been deleted, it
+also reads one pointer per child directory and two per path segment, eight
+calls at a time, repeating once if a deletion lands during the read. A
+collection of 1,000 records then takes about 125 rounds of calls per listing.
+The document layer's capacity probes (64 create-only slot reads per record)
+make a write request take 15–40 s end to end; that cost sits above this store.
+
+With `spaces` on, the store opens its own lazy pool of at most 16 Lakebase
+connections per app instance, with no overflow, beside the app's own pool, so
+R replicas hold at most 16 × R of them; the server closes it at shutdown. A record create makes about 76 short
+lock statements (each file or directory operation inside it takes its locks
+in a savepoint and releases them when it ends) and keeps one connection for
+its whole write, about 320 Files API calls. Concurrent writes, not request
+rate, set that occupancy: an instance serves up to 16 writes at once, and a
+further one waits up to 15 s for a connection, then answers busy.
+
+Writers hold their path's locks shared and deletions hold them exclusive;
+each file or directory operation releases its locks when it ends, and a
+record write keeps only its record lock throughout. A wait past 5 s on any
+one lock answers a retryable 503 with `Retry-After: 1`; PostgreSQL times each
+lock separately, so a request blocked on several path segments in turn can
+wait 5 s for each. Reads take no locks: a deletion
+commits by creating a generation marker, which every read consults first.
+Advisory locks are not a fence: if a lock session drops mid-operation (a
+database failover, say), its locks release while that operation's Files API
+calls continue, so another writer or a deletion can briefly overlap it and
+that operation's outcome is not guaranteed. Generation pointers are
+fenced against this: a deletion commits by creating the next generation's
+marker, never overwriting one, and the highest marker is live, so a deletion
+whose session dropped mid-way can collide with a newer marker or add a lower
+one, but never roll a directory back to an older generation. Two files are
+overwritten in place and are not fenced. A rename whose session drops between
+reading a space's `space.json` and overwriting it can write it back after
+another replica's delete of that space committed; the space then answers a
+direct lookup again but is missing from its owner's list, and its cleanup may
+stop. A segment retirement whose session drops can write back an owner
+index's `head.json` older than another replica's rollover, hiding that
+owner's spaces in newer segments from their list. This interim store accepts
+both windows; closing them needs a durable deletion record that every read
+checks and a head that only moves forward. A session that fails to close is
+logged.
 
 ## Configuration reference
 

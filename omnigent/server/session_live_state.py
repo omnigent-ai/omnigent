@@ -158,14 +158,20 @@ def record_recovery_turn(
     finished: bool,
 ) -> None:
     """Persist lifecycle fences only for an explicitly configured recovery integration."""
-    if _host_session_recoverer is not None and _host_session_recoverer.store is store:
-        from omnigent.server.routes.sessions import _is_native_terminal_session
+    recoverer = _host_session_recoverer
+    if recoverer is None or not records_recovery_turns(store) or not runner_id:
+        return
+    from omnigent.server.host_session_recovery import turn_evidence_host_id
+    from omnigent.server.routes.sessions import _is_native_terminal_session
 
-        conv = store.get_conversation(session_id)
-        # Native response frames acknowledge delivery; external status owns the turn.
-        if conv is not None and _is_native_terminal_session(conv):
-            return
-        _host_session_recoverer.record_turn(session_id, runner_id, response_id, finished=finished)
+    conv = store.get_conversation(session_id)
+    # Rows recovery ignores need no harness lookup; record_turn reuses this read.
+    if conv is None or turn_evidence_host_id(conv, runner_id) is None:
+        return
+    # Native response frames acknowledge delivery; external status owns the turn.
+    if _is_native_terminal_session(conv):
+        return
+    recoverer.record_turn(session_id, runner_id, response_id, finished=finished, conversation=conv)
 
 
 def _remove_active_child(session_id: str) -> None:
