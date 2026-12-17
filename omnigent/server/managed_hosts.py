@@ -5276,6 +5276,7 @@ async def resume_managed_host(
     host_store: HostStore,
     config: ManagedSandboxDeployment | None,
     *,
+    session_id: str | None = None,
     repos: Sequence[RepoWorkspace] = (),
     force: bool = False,
     on_stage: SandboxStageObserver | None = None,
@@ -5312,6 +5313,7 @@ async def resume_managed_host(
     :param host_store: Persistent host registrations (cross-replica liveness).
     :param config: The deployment's managed-sandbox config, or ``None`` when
         the ``sandbox:`` section has been removed since launch.
+    :param session_id: Session requesting the wake, when known to the caller.
     :param repos: Recorded repositories to restore when an agent-sandbox wake
         recreates its Pod with ephemeral HOME. Existing clones are kept.
     :param force: Skip the DB-liveness no-op gate when the caller has local
@@ -5356,6 +5358,9 @@ async def resume_managed_host(
         launcher = _launcher_for_teardown(host, config)
         if launcher is None or not launcher.capabilities.resume_stopped or host.sandbox_id is None:
             return
+        set_session_id = getattr(launcher, "set_session_id", None)
+        if set_session_id is not None and session_id is not None:
+            set_session_id(session_id)
         # Agent-sandbox recreates its Pod and may lose HOME. Other resumable
         # providers retain their filesystem and do not need workspace prep.
         workspace_repos = repos if launcher.provider == "agent_sandbox" else ()
@@ -5686,6 +5691,9 @@ async def stop_archived_session_sandbox(
         launcher = _launcher_for_teardown(host, config)
         if launcher is None or not launcher.capabilities.resume_stopped:
             return False
+        set_session_id = getattr(launcher, "set_session_id", None)
+        if set_session_id is not None:
+            set_session_id(conv.id)
         configured = config.recorded(host.sandbox_provider).stop_on_archive
         # getattr: embedding deployments may inject duck-typed launchers.
         decide = getattr(launcher, "stop_when_archived", None)
