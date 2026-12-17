@@ -585,7 +585,7 @@ def test_heartbeat_renewal_is_metadata_only(monkeypatch: pytest.MonkeyPatch) -> 
         ("!ls", "native_turn_failed", False, True),
         ("!ls", "native_turn_cancelled", False, False),
         ("!ls", "forward_requested", False, False),
-        ("plain prompt", "forward_accepted", False, False),
+        ("plain prompt", "forward_requested", False, False),
         ("!ls", "forward_accepted", True, False),
     ],
 )
@@ -625,6 +625,77 @@ def test_only_forwarded_uncancelled_shells_survive_pending_ttl(
         assert pending_inputs.record("conv_a", [_text_block(text)], stable_id="a" * 32) == pid
         shell = pending_inputs.resolve_shell_command("conv_a", "ls")
         assert shell is not None and shell.pending_id == pid
+
+
+def test_accepted_message_past_its_lease_still_matches_its_late_mirror(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A message waiting in the agent's own queue past the lease keeps its place.
+
+    Claude records prompts queued behind a long turn only when it reaches
+    them. If the oldest one's entry expired, its mirror would take the next
+    entry with the same text and jump over a different message in between,
+    which would then be reported as not delivered.
+    """
+    now = [1000.0]
+    monkeypatch.setattr(pending_inputs, "_now", lambda: now[0])
+    first = pending_inputs.record("conv_a", [_text_block("status?")])
+    pending_inputs.mark_delivery_stage("conv_a", first, "forward_accepted")
+    now[0] += pending_inputs._TTL_S + 1
+    paste = pending_inputs.record("conv_a", [_text_block("a long pasted report")])
+    resend = pending_inputs.record("conv_a", [_text_block("status?")])
+    # Its bubble's lease ran out; only the fresh messages are still shown.
+    assert [e["pending_id"] for e in pending_inputs.snapshot_for("conv_a")] == [paste, resend]
+    for text, expected in [
+        ("status?", first),
+        ("a long pasted report", paste),
+        ("status?", resend),
+    ]:
+        drained = pending_inputs.resolve_matching_text("conv_a", text)
+        assert drained.matched is not None and drained.matched.pending_id == expected
+        assert drained.skipped == [] and drained.uncertain == []
+
+
+def test_jumped_message_past_its_lease_drains_quietly_and_retention_is_bounded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = [1000.0]
+    monkeypatch.setattr(pending_inputs, "_now", lambda: now[0])
+    accepted = pending_inputs.record("conv_a", [_text_block("accepted")])
+    pending_inputs.mark_delivery_stage("conv_a", accepted, "forward_accepted")
+    pending_inputs.record("conv_a", [_text_block("never accepted")])
+    now[0] += pending_inputs._TTL_S + 1
+    later = pending_inputs.record("conv_a", [_text_block("later")])
+    drained = pending_inputs.resolve_matching_text("conv_a", "later")
+    assert drained.matched is not None and drained.matched.pending_id == later
+    # Past its lease it was only kept for its own mirror: never declared lost.
+    assert drained.skipped == []
+    assert [entry.pending_id for entry in drained.uncertain] == [accepted]
+    # A message the runner never accepted still expires with its lease.
+    assert pending_inputs.resolve_matching_text("conv_a", "never accepted").matched is None
+
+    kept = pending_inputs.record("conv_a", [_text_block("kept")])
+    pending_inputs.mark_delivery_stage("conv_a", kept, "forward_accepted")
+    now[0] += pending_inputs._NATIVE_MIRROR_RETENTION_S + 1
+    assert pending_inputs.resolve_matching_text("conv_a", "kept").matched is None
+
+
+def test_cap_drops_retained_correlation_first_without_counting_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = [1000.0]
+    monkeypatch.setattr(pending_inputs, "_now", lambda: now[0])
+    retained = pending_inputs.record("conv_a", [_text_block("retained")])
+    pending_inputs.mark_delivery_stage("conv_a", retained, "forward_accepted")
+    now[0] += pending_inputs._TTL_S + 1
+    waiting = [
+        pending_inputs.record("conv_a", [_text_block(f"m{index}")])
+        for index in range(pending_inputs._MAX_ENTRIES_PER_CONVERSATION)
+    ]
+    assert pending_inputs.dropped_count("conv_a") == 0
+    assert [e["pending_id"] for e in pending_inputs.snapshot_for("conv_a")] == waiting
+    assert pending_inputs.resolve_matching_text("conv_a", "retained").matched is None
 
 
 @pytest.mark.parametrize("hold", [False, True])

@@ -100,6 +100,12 @@ later message follows: stale entries are evicted lazily on the next
 :func:`record` / :func:`snapshot_for` / :func:`resolve_oldest` for the
 same conversation.
 
+A message the runner accepted can wait in the native agent's own queue longer
+than the TTL while a long turn runs. Its active lease (the snapshot bubble)
+still expires, but it stays matchable, so its late mirror drains it instead of
+a newer entry with the same text. A later match that jumps over one drains it
+quietly as uncertain, as before its lease ran out it would only have vanished.
+
 Forwarded shell commands can wait behind a native turn longer than the TTL.
 Their identities remain matchable under the queue cap, but their active pending
 lease still expires. Failure, rejection, or cancellation retires its shell input.
@@ -125,6 +131,10 @@ from omnigent.native.input_diagnostics import input_attributes, log_input_event
 # Active pending work expires after ten minutes. Forwarded shell correlation
 # survives that lease under the per-conversation cap for delayed mirrors.
 _TTL_S: float = 600.0
+
+# A message the runner accepted can wait in the native agent's own queue far
+# longer than the lease while a long turn runs. It stays matchable this long.
+_NATIVE_MIRROR_RETENTION_S: float = 6 * 3600.0
 
 # Hard cap on unheld queued entries per conversation, enforced by
 # :func:`record`: the oldest unheld entries are evicted when a new one would
@@ -383,6 +393,22 @@ def _awaits_shell_mirror(entry: _Entry) -> bool:
     )
 
 
+def _awaits_native_mirror(entry: _Entry, now: float) -> bool:
+    """A message the runner accepted may still be recorded after its lease ends."""
+    return (
+        not entry.interrupted
+        and not entry.retired
+        and not _shell_command_text(entry.content)
+        and entry.last_delivery_stage in {"forward_accepted", *_HANDED_OFF_STAGES}
+        and now - entry.created_at <= _NATIVE_MIRROR_RETENTION_S
+    )
+
+
+def _lease_expired(entry: _Entry, now: float) -> bool:
+    """Whether the entry's active pending lease has run out."""
+    return now - entry.created_at > _TTL_S
+
+
 def _active_entries(entries: dict[str, _Entry], now: float) -> Iterable[tuple[str, _Entry]]:
     """Exclude correlation-only records from every active-pending reader."""
     return (
@@ -410,7 +436,9 @@ def _evict_stale_locked(conversation_id: str, now: float) -> None:
     stale = [
         pid
         for pid, entry in entries.items()
-        if now - entry.created_at > _TTL_S and not _awaits_shell_mirror(entry)
+        if _lease_expired(entry, now)
+        and not _awaits_shell_mirror(entry)
+        and not _awaits_native_mirror(entry, now)
     ]
     for pid in stale:
         entries.pop(pid, None)
@@ -522,13 +550,20 @@ def _evict_beyond_cap(entries: dict[str, _Entry], conversation_id: str) -> None:
     :param entries: One conversation's ``{pending_id: entry}`` map.
     :param conversation_id: The conversation the entries belong to.
     """
+    now = _now()
     unheld = [pid for pid, entry in entries.items() if not entry.held]
     excess = len(unheld) - _MAX_ENTRIES_PER_CONVERSATION
     if excess <= 0:
         return
-    for pending_id in unheld[:excess]:
+    # Correlation kept past its lease is no longer a waiting message; drop it first, uncounted.
+    expired = [pid for pid in unheld if _lease_expired(entries[pid], now)]
+    waiting = [pid for pid in unheld if not _lease_expired(entries[pid], now)]
+    victims = [*expired, *waiting][:excess]
+    waiting_drops = max(0, excess - len(expired))
+    for pending_id in victims:
         entries.pop(pending_id, None)
-    _cap_drops[conversation_id] = _cap_drops.get(conversation_id, 0) + excess
+    if waiting_drops:
+        _cap_drops[conversation_id] = _cap_drops.get(conversation_id, 0) + waiting_drops
 
 
 def dropped_count(conversation_id: str) -> int:
@@ -1080,7 +1115,16 @@ def resolve_matching_text(
         entries = _pending.get(conversation_id)
         if entries is None:
             return MatchedDrain(matched=None, skipped=[])
-        candidates = list(entries.items() if shell_command else _active_entries(entries, now))
+        candidates = (
+            list(entries.items())
+            if shell_command
+            else [
+                (pid, entry)
+                for pid, entry in entries.items()
+                if not entry.retired
+                and (not _lease_expired(entry, now) or _awaits_native_mirror(entry, now))
+            ]
+        )
         if shell_command and any(
             not entry.retired and _shell_command_text(entry.content) == exact_needle
             for _pid, entry in candidates
@@ -1154,6 +1198,7 @@ def resolve_matching_text(
             if (
                 entry.uncertain
                 or entry.interrupted
+                or _lease_expired(entry, now)
                 or _is_command_entry(entry, claude_commands=claude_commands)
             ):
                 uncertain.append(_drained_input(entry))
