@@ -8,7 +8,6 @@ import type {
 } from "@/components/composer/engine/composerInput";
 import { readlineListStep } from "@/lib/listNavigationKeys";
 import {
-  exactMatchIndex,
   rankModelArgumentRows,
   slashModelFilter,
   type ModelArgumentRow,
@@ -98,8 +97,10 @@ export function useSlashModelArgument({
   });
   if (highlight.key !== "" && highlight.key !== rowsKey) setHighlight({ key: "", index: -1 });
   let index = -1;
-  if (open)
-    index = highlight.key === rowsKey ? highlight.index : exactMatchIndex(ranked, filter ?? "");
+  // A typed query auto-highlights the best-ranked row, so Enter chooses it; no query
+  // highlights nothing until the arrows move.
+  if (open && highlight.key === rowsKey) index = highlight.index;
+  else if (open && filter) index = 0;
 
   const choose = (row: ModelArgumentRow) => {
     if (open) onChoose(row.value);

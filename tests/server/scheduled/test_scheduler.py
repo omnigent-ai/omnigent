@@ -21,6 +21,7 @@ from omnigent.server.scheduled.scheduler import (
     MISFIRE_GRACE_TIME_S,
     ScheduledTaskScheduler,
 )
+from tests.budgets import budget
 
 
 @dataclass
@@ -586,7 +587,6 @@ async def test_host_reconnect_and_missed_run_history(
     from omnigent.stores.host_store import HostStore
     from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
     from tests._helpers.polling import poll_until_async
-    from tests.budgets import budget
     from tests.server.test_host_registry import FakeWebSocket, _make_hello
 
     store = SqlAlchemyScheduledTaskStore(db_uri)
@@ -846,7 +846,7 @@ async def test_host_reconnect_and_missed_run_history(
             with recorded_statements(db_uri) as reconnect_statements:
                 assert (
                     await asyncio.wait_for(
-                        fire_module._await_host_reconnect(deps, task), timeout=0.25
+                        fire_module._await_host_reconnect(deps, task), timeout=budget(0.25)
                     )
                     is None
                 )
