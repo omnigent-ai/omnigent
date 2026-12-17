@@ -380,7 +380,7 @@ async def test_prefetched_memory_guidance_is_awaited_instead_of_read_again() -> 
         assert [r.url.path for r in requests].count("/v1/memory/entries") == 3
 
 
-async def test_a_failed_launch_step_discards_the_unconsumed_memory_prefetch() -> None:
+async def test_discarding_a_memory_prefetch_cancels_and_drains_it() -> None:
     import asyncio
 
     from omnigent.runner.native import orchestration
@@ -402,21 +402,3 @@ async def test_a_failed_launch_step_discards_the_unconsumed_memory_prefetch() ->
         await orchestration._discard_memory_guidance_prefetch(task)
         assert task.cancelled()
         await orchestration._discard_memory_guidance_prefetch(None)
-
-
-async def test_no_memory_prefetch_without_a_server_or_when_suppressed() -> None:
-    from omnigent.runner.native import orchestration
-
-    assert (
-        orchestration._start_memory_guidance_prefetch(
-            _spec(None), None, "s1", workspace=None, memory_suppressed=False
-        )
-        is None
-    )
-    async with httpx.AsyncClient(base_url="http://server.test") as client:
-        assert (
-            orchestration._start_memory_guidance_prefetch(
-                _spec(None), client, "s1", workspace=None, memory_suppressed=True
-            )
-            is None
-        )

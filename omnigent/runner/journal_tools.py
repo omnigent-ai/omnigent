@@ -75,11 +75,18 @@ class _ServerFeatures:
 
 
 _server_features: WeakKeyDictionary[httpx.AsyncClient, _ServerFeatures] = WeakKeyDictionary()
+# Bumped on reconnect, so a read begun before it does not refill the feature cache.
+_info_epochs: WeakKeyDictionary[httpx.AsyncClient, int] = WeakKeyDictionary()
 
 
 def invalidate_server_features(server_client: httpx.AsyncClient | None) -> None:
     """Refresh lazily after reconnect, retaining the last success if the probe fails."""
-    if server_client is not None and (cached := _server_features.get(server_client)):
+    if server_client is None:
+        return
+    # A read already in flight may predate the reconnect; the next ask sends its own.
+    _server_info_reads.pop(server_client, None)
+    _info_epochs[server_client] = _info_epochs.get(server_client, 0) + 1
+    if cached := _server_features.get(server_client):
         cached.stale = True
         cached.failed_at = None
 
@@ -152,6 +159,7 @@ async def server_features_all_on(
             on and recheck_on_after_s is not None and now - cached.fetched_at >= recheck_on_after_s
         ):
             return on
+    epoch = _info_epochs.get(server_client, 0)
     try:
         info = await _read_server_info_once(server_client)
     except (httpx.HTTPError, ValueError):
@@ -164,21 +172,25 @@ async def server_features_all_on(
         if isinstance(answered, dict)
         else {}
     )
-    _server_features[server_client] = _ServerFeatures(flags)
+    if _info_epochs.get(server_client, 0) == epoch:
+        _server_features[server_client] = _ServerFeatures(flags)
     return all(flags.get(feature) is True for feature in features)
 
 
-# Reads of ``/v1/info`` in flight per client, so callers that ask at once share one request.
-_server_info_reads: WeakKeyDictionary[httpx.AsyncClient, asyncio.Future[httpx.Response]] = (
-    WeakKeyDictionary()
-)
+# Reads of ``/v1/info`` in flight per client and timeout, so callers that ask at once with
+# the same timeout share one request and each keeps its own timeout behavior.
+_server_info_reads: WeakKeyDictionary[
+    httpx.AsyncClient, dict[float, asyncio.Future[httpx.Response]]
+] = WeakKeyDictionary()
 
 
 def _finish_server_info_read(
-    server_client: httpx.AsyncClient, read: asyncio.Future[httpx.Response]
+    server_client: httpx.AsyncClient, timeout: float, read: asyncio.Future[httpx.Response]
 ) -> None:
-    if _server_info_reads.get(server_client) is read:
-        del _server_info_reads[server_client]
+    slots = _server_info_reads.get(server_client)
+    # A reconnect may have replaced this slot; only remove our own.
+    if slots is not None and slots.get(timeout) is read:
+        del slots[timeout]
     # Every waiter may have been cancelled; a failure nobody awaits is still handled here.
     if not read.cancelled():
         read.exception()
@@ -188,19 +200,18 @@ async def read_server_info_response(
     server_client: httpx.AsyncClient, *, timeout: float = 5.0
 ) -> httpx.Response:
     """
-    Read ``/v1/info``, sharing the request with any read already in flight.
-
-    The first caller's *timeout* applies to the shared request.
+    Read ``/v1/info``, sharing the request with any read in flight with the same timeout.
 
     :returns: The response, whatever its status.
     :raises httpx.HTTPError: When the request fails.
     """
-    read = _server_info_reads.get(server_client)
+    slots = _server_info_reads.setdefault(server_client, {})
+    read = slots.get(timeout)
     if read is None:
         # Capability discovery must not inherit a streaming client's unlimited read timeout.
         read = asyncio.ensure_future(server_client.get("/v1/info", timeout=timeout))
-        _server_info_reads[server_client] = read
-        read.add_done_callback(lambda done: _finish_server_info_read(server_client, done))
+        slots[timeout] = read
+        read.add_done_callback(lambda done: _finish_server_info_read(server_client, timeout, done))
     # Shielded: one waiter's cancellation must not cancel the read the others share.
     return await asyncio.shield(read)
 

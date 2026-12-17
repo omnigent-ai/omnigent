@@ -1272,3 +1272,54 @@ async def test_a_shared_info_read_failing_after_all_waiters_cancel_is_handled() 
     finally:
         loop.set_exception_handler(previous)
     assert unhandled == []
+
+
+async def test_info_reads_with_different_timeouts_are_not_shared() -> None:
+    """A 5 s caller times out on a slow server while a 30 s caller on the same one succeeds."""
+    from omnigent.runner.journal_tools import read_server_info_response
+
+    requests: list[httpx.Request] = []
+
+    async def slow(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        timeout = request.extensions["timeout"]["read"]
+        if timeout < 6:
+            raise httpx.ReadTimeout("slow", request=request)
+        return httpx.Response(200, json={"memory": True})
+
+    async with _client(slow) as client:
+        short, long_ = await asyncio.gather(
+            read_server_info_response(client, timeout=5.0),
+            read_server_info_response(client, timeout=30.0),
+            return_exceptions=True,
+        )
+        assert isinstance(short, httpx.ReadTimeout)
+        assert isinstance(long_, httpx.Response) and long_.json() == {"memory": True}
+        assert len(requests) == 2
+
+
+async def test_a_reconnect_detaches_a_pending_info_read() -> None:
+    """A read begun before reconnect is not reused, nor cached over the new answer."""
+    gate = asyncio.Event()
+    requests: list[httpx.Request] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        n = len(requests)
+        if n == 1:
+            await gate.wait()
+        return httpx.Response(200, json={"features": {"workflows": n == 2}})
+
+    async with _client(respond) as client:
+        old = asyncio.create_task(server_workflows_enabled(client))
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        invalidate_server_features(client)
+        assert await server_workflows_enabled(client) is True
+        assert len(requests) == 2
+        gate.set()
+        assert await old is False
+        await asyncio.sleep(0)
+        # The old completion neither refilled the cache nor removed a newer slot.
+        assert await server_workflows_enabled(client) is True
+        assert len(requests) == 2
