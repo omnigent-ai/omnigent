@@ -44,6 +44,110 @@ from tests.server.test_project_access_provider import ALICE
 ACTOR = EventActor(user_id=ALICE)
 
 
+def test_approval_edit_locks_accounts_first_and_rolls_back_state_with_content(
+    store: Any, project: str, ticket: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    order = []
+    original = ticket_store._lock_project
+
+    def lock_project(session: Any, project_id: str) -> Any:
+        order.append("project")
+        return original(session, project_id)
+
+    monkeypatch.setattr(ticket_store, "_lock_project", lock_project)
+
+    def edit(session: Any, locked_project: Any, current: Any, state: Any, ask: Any) -> Any:
+        order.append("edit")
+        assert locked_project.id == project and current.id == ticket.id
+        assert state is None and ask is None
+        return ticket_store.TicketChange(
+            title="Changed", events=(("approval_state", {"state": {"version": 1}}),)
+        )
+
+    store.edit_ticket(
+        project,
+        ticket.id,
+        actor=ACTOR,
+        lock_project=True,
+        before_lock=lambda _session: order.append("accounts"),
+        edit_approval=edit,
+    )
+    assert order == ["accounts", "project", "edit"]
+    before = store.get_ticket(project, ticket.id)
+
+    def refuse(session: Any, _project: Any, current: Any, state: Any, ask: Any) -> Any:
+        assert state.kind == "approval_state" and state.payload["state"]["version"] == 1
+        assert ask is None
+        raise ValueError("State cannot be encoded")
+
+    with pytest.raises(ValueError, match="cannot be encoded"):
+        store.edit_ticket(project, ticket.id, actor=ACTOR, lock_project=True, edit_approval=refuse)
+    assert store.get_ticket(project, ticket.id) == before
+    assert len(store.list_events_of_kind(project, ticket.id, "approval_state").items) == 1
+
+
+def test_legacy_approval_predicate_skips_state_read(store: Any, project: str, ticket: Any) -> None:
+    def edit(session: Any, locked: Any, current: Any, state: Any, ask: Any) -> Any:
+        assert locked.id == project and state is None
+        return ticket_store.TicketChange(title="Legacy edit")
+
+    with queries(store) as statements:
+        store.edit_ticket(
+            project,
+            ticket.id,
+            actor=ACTOR,
+            lock_project=True,
+            approval_enabled=lambda _project: False,
+            edit_approval=edit,
+        )
+    kind_reads = [
+        statement for statement in statements if "project_ticket_events.kind" in str(statement)
+    ]
+    assert len(kind_reads) == 1  # Latest ask only; no approval-state read.
+    assert store.get_ticket(project, ticket.id).title == "Legacy edit"
+
+
+def test_approval_event_cap_rolls_back_material_edit(
+    store: Any, project: str, ticket: Any
+) -> None:
+    with store._session_immediate("seed_approval_event_capacity") as session:
+        row = session.get(SqlProjectTicket, (0, project, ticket.id))
+        row.next_event_position = (
+            ticket_store.TICKET_EVENT_CAP - ticket_store.STAGE_MOVE_RESERVE - 1
+        )
+    before = store.get_ticket(project, ticket.id)
+    with pytest.raises(ticket_store.TicketEventCapError):
+        store.edit_ticket(
+            project,
+            ticket.id,
+            actor=ACTOR,
+            lock_project=True,
+            edit_approval=lambda *_args: ticket_store.TicketChange(
+                title="Must roll back", events=(("approval_state", {"state": {"version": 1}}),)
+            ),
+        )
+    assert store.get_ticket(project, ticket.id) == before
+    assert store.list_events_of_kind(project, ticket.id, "approval_state").items == []
+
+
+def test_approval_view_uses_a_read_session_without_resource_locks(
+    store: Any, project: str, ticket: Any
+) -> None:
+    with queries(store) as statements:
+        result = store.read_approval_context(
+            project,
+            ticket.id,
+            read=lambda _session, locked_project, current, latest: (
+                locked_project.id,
+                current.id,
+                latest,
+            ),
+        )
+    assert result == (project, ticket.id, None)
+    assert all(statement._for_update_arg is None for statement in statements)
+    assert store.get_ticket(project, ticket.id) == ticket
+
+
 @pytest.fixture
 def store(db_uri: str, project: str) -> Any:
     with workspace_scope(0):

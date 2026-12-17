@@ -93,6 +93,7 @@ EVENT_KINDS: dict[str, int] = {
     "execution": 3,
     "output": 4,
     "ask": 5,
+    "approval_state": 6,
 }
 _EVENT_KIND_NAMES = {code: name for name, code in EVENT_KINDS.items()}
 
@@ -373,6 +374,17 @@ class TicketEvent:
 
 def public_event_payload(event: TicketEvent) -> dict[str, Any]:
     """An activity payload without the notification worker's private metadata."""
+    if event.kind == "approval_state":
+        operation = event.payload.get("operation")
+        return {
+            "approval_action": {
+                key: value
+                for key, value in operation.items()
+                if key in {"action", "key", "target_id", "grant_id", "actor"}
+            }
+            if isinstance(operation, dict)
+            else {}
+        }
     return {
         key: value
         for key, value in event.payload.items()
@@ -996,6 +1008,31 @@ class SqlAlchemyProjectTicketStore:
                 include_number=numbers_ready,
             )
             return _ticket(row) if row is not None else None
+
+    def read_approval_context(
+        self,
+        project_id: str,
+        ticket_id: str,
+        *,
+        read: Callable[[Session, Project, Ticket, TicketEvent | None], _T],
+    ) -> _T | None:
+        """Read one ticket's approval view without account or resource write locks."""
+        key = self._ticket_key(project_id, ticket_id)
+        if key is None:
+            return None
+        numbers_ready = self._ticket_numbers_ready()
+        with self._session("select_ticket_approval_context") as session:
+            project = session.get(SqlProject, key[:2])
+            row = _ticket_row(session, key, include_number=numbers_ready)
+            if project is None or row is None:
+                return None
+            latest = session.execute(_latest_event_query(key, "approval_state")).scalars().first()
+            return read(
+                session,
+                project_entity(project),
+                _ticket(row),
+                _event(latest, self._session_ids) if latest is not None else None,
+            )
 
     def get_ticket_by_number(self, project_id: str, number: int) -> Ticket | None:
         """A project's ticket by its alternate number, or ``None``."""
@@ -1853,10 +1890,16 @@ class SqlAlchemyProjectTicketStore:
         ticket_id: str,
         *,
         actor: EventActor,
-        edit: TicketEdit,
+        edit: TicketEdit | None = None,
         lock_project: bool = False,
         check_project: Callable[[Session, Project], None] | None = None,
         latest_kind: str | None = None,
+        before_lock: Callable[[Session], None] | None = None,
+        edit_approval: Callable[
+            [Session, Project, Ticket, TicketEvent | None, TicketEvent | None], TicketChange
+        ]
+        | None = None,
+        approval_enabled: Callable[[Project], bool] | None = None,
     ) -> tuple[Ticket, list[TicketEvent]] | None:
         """Apply the change *edit* chooses from the locked ticket, with its events, at once.
 
@@ -1867,11 +1910,22 @@ class SqlAlchemyProjectTicketStore:
         comment that belongs to it, may use the events :data:`STAGE_MOVE_RESERVE` keeps.
         A comment that settles a session's handoffs settles them in this transaction.
         *check_project* runs under both locks using the write session.
+        *before_lock* runs first, for account checks preceding resource locks.
+        *edit_approval* replaces *edit* and receives the latest approval and ask
+        events through two fixed indexed reads under the project and ticket locks.
 
         :returns: The ticket and the events recorded, or ``None`` when the ticket (or,
             with *lock_project*, its project) is missing.
         :raises TicketEventCapError: When the ticket has no room for the events.
         """
+        if (edit is None) == (edit_approval is None):
+            raise ValueError("Supply exactly one ticket edit callback")
+        if edit_approval is not None and not lock_project:
+            raise ValueError("An approval edit requires the project lock")
+        if edit_approval is not None and latest_kind is not None:
+            raise ValueError("Approval edits already read their fixed event kinds")
+        if approval_enabled is not None and edit_approval is None:
+            raise ValueError("An approval predicate requires an approval edit")
         if check_project is not None and not lock_project:
             raise ValueError("A transactional project check requires the project lock")
         key = self._ticket_key(project_id, ticket_id)
@@ -1883,6 +1937,8 @@ class SqlAlchemyProjectTicketStore:
         numbers_ready = self._ticket_numbers_ready()
 
         def write(session: Session) -> tuple[Ticket, list[TicketEvent]] | None:
+            if before_lock is not None:
+                before_lock(session)
             project = _lock_project(session, key[1]) if lock_project else None
             if lock_project and project is None:
                 return None
@@ -1901,11 +1957,29 @@ class SqlAlchemyProjectTicketStore:
                 if latest_kind is not None
                 else None
             )
-            change = edit(
-                project,
-                _ticket(row),
-                _event(latest, self._session_ids) if latest is not None else None,
-            )
+            if edit_approval is not None:
+                assert project is not None
+                enabled = approval_enabled is None or approval_enabled(project)
+                approval = (
+                    session.execute(_latest_event_query(key, "approval_state")).scalars().first()
+                    if enabled
+                    else None
+                )
+                ask = session.execute(_latest_event_query(key, "ask")).scalars().first()
+                change = edit_approval(
+                    session,
+                    project,
+                    _ticket(row),
+                    _event(approval, self._session_ids) if approval is not None else None,
+                    _event(ask, self._session_ids) if ask is not None else None,
+                )
+            else:
+                assert edit is not None
+                change = edit(
+                    project,
+                    _ticket(row),
+                    _event(latest, self._session_ids) if latest is not None else None,
+                )
             _check_kinds(kind for kind, _ in change.events)
             changed = _changed_fields(row, change)
             events: list[SqlProjectTicketEvent] = []

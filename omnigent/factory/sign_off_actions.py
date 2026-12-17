@@ -93,7 +93,16 @@ def get_sign_offs(
 ) -> dict[str, Any]:
     """Report requirements and caller eligibility, independently of an open question."""
     tickets.require_level(caller, LEVEL_READ)
+    if _uses_approval_policy(caller):
+        from omnigent.factory.approval_actions import ticket_approval_action
+
+        return ticket_approval_action(factory, caller, ticket_id)
     return _view(caller, tickets._found(factory, caller, ticket_id))
+
+
+def _uses_approval_policy(caller: FactoryCaller) -> bool:
+    stored = factory_settings(caller.project.config).get("work_rules")
+    return isinstance(stored, dict) and stored.get("format") != 1
 
 
 def approve_sign_off(
@@ -101,11 +110,37 @@ def approve_sign_off(
     caller: FactoryCaller,
     ticket_id: str,
     *,
-    key: str,
+    key: str | None,
     snapshot: str,
+    action: str = "approve",
+    target_id: str | None = None,
+    grant_id: str | None = None,
+    target_name: str | None = None,
+    revision: str | None = None,
 ) -> dict[str, Any]:
     """Give one still-pending ticket-wide sign-off, or refuse a changed view atomically."""
-    tickets.require_level(caller, LEVEL_EDIT)
+    tickets.require_level(caller, LEVEL_READ if action == "revoke" else LEVEL_EDIT)
+    if _uses_approval_policy(caller):
+        from omnigent.factory.approval_actions import ticket_approval_action
+
+        return ticket_approval_action(
+            factory,
+            caller,
+            ticket_id,
+            key=key,
+            snapshot=snapshot,
+            action=action,
+            target_id=target_id,
+            grant_id=grant_id,
+            target_name=target_name,
+            revision=revision,
+        )
+    if action != "approve" or any(
+        value is not None for value in (target_id, grant_id, target_name, revision)
+    ):
+        raise OmnigentError(
+            "This action needs an owner-configured approval policy", code=ErrorCode.INVALID_INPUT
+        )
     if caller.source_session_id is not None:
         raise OmnigentError("Only a person can give this sign-off", code=ErrorCode.FORBIDDEN)
     if key not in TICKET_ACTIONS:
@@ -119,6 +154,10 @@ def approve_sign_off(
         level = factory.project_level(project, caller.user_id, session=session)
         current = replace(caller, project=project, level=level or 0)
         tickets.require_level(current, LEVEL_EDIT)
+        if _uses_approval_policy(current):
+            raise OmnigentError(
+                "Approval policy changed; reload before signing", code=ErrorCode.CONFLICT
+            )
 
     def edit(_project: Project | None, ticket: Ticket, latest: TicketEvent | None) -> TicketChange:
         view = _view(current, ticket)

@@ -133,6 +133,82 @@ async def test_explicit_ticket_sign_off_routes(server: Any, db_uri: str) -> None
     _share(db_uri, project, LEVEL_READ)
     assert (await client.post(action, json=submission, headers=AS_BOB)).status_code == 403
 
+    # The same action boundary supports explicit non-Git approvals after owner conversion.
+    from omnigent.db.db_models import SqlUser
+    from omnigent.factory.project_settings import factory_settings
+    from omnigent.factory.work_rules import work_rules_fingerprint
+
+    _share(db_uri, project, LEVEL_EDIT)
+    settings = SqlAlchemyFactorySettingsStore(db_uri)
+    with settings._session("seed_approval_route_accounts") as session:
+        for index, person in enumerate((ALICE, BOB)):
+            user = session.get(SqlUser, (0, person))
+            assert user is not None
+            user.created_at = 100 + index
+            user.account_generation = uuid.uuid4().hex
+    current = SqlAlchemyProjectStore(db_uri).get(project, user_id=ALICE)
+    document = {
+        "format": 2,
+        "kinds": [
+            {
+                "id": "docs",
+                "name": "Docs",
+                "land": {"owner": {"allowed": True}, "non_owner": {"allowed": True}},
+            }
+        ],
+        "approvals": [
+            {
+                "id": "legal-review",
+                "name": "Legal review",
+                "scope": "ticket",
+                "authority": {"owner_included": False, "member_ids": [BOB], "project_roles": []},
+            }
+        ],
+        "requirements": [{"id": "legal", "approval_id": "legal-review"}],
+    }
+    settings.update(
+        project,
+        actor_user_id=ALICE,
+        changes={"work_rules": document},
+        expected_work_rules=work_rules_fingerprint(factory_settings(current.config)),
+        confirm_approval_conversion=True,
+    )
+    configured = await client.get(action, headers=AS_BOB)
+    assert configured.status_code == 200, configured.text
+    assert configured.json()["requirements"][0]["status"] == "pending"
+    formal = {"key": "legal-review", "snapshot": configured.json()["snapshot"]}
+    assert (
+        await client.post(action, json={**formal, "actor": ALICE}, headers=AS_BOB)
+    ).status_code == 422
+    assert (
+        await client.post(action, json=formal, headers=_from_agent(db_uri, BOB))
+    ).status_code == 403
+    accepted = await client.post(action, json=formal, headers=AS_BOB)
+    # Header identities have no durable external revocation lineage, even when
+    # a historical built-in account with the same ID exists.
+    assert accepted.status_code == 403, accepted.text
+    assert not configured.json()["requirements"][0]["eligible"]
+    from omnigent.db.account_authority import account_checks_scope
+    from omnigent.factory.access import FactoryCaller
+    from omnigent.factory.approval_actions import ticket_approval_action
+
+    factory = _app.state.factory
+    caller = FactoryCaller(BOB, factory.project(project), LEVEL_EDIT)
+    with account_checks_scope(True):
+        view = ticket_approval_action(factory, caller, ticket)
+        signed = ticket_approval_action(
+            factory,
+            caller,
+            ticket,
+            action="approve",
+            key="legal-review",
+            snapshot=view["snapshot"],
+        )
+    assert signed["satisfied"] and signed["requirements"][0]["giver"] == BOB
+    public_events = (await client.get(path + f"/{ticket}/events", headers=AS_ALICE)).json()["data"]
+    assert "signer_lineage" not in json.dumps(public_events)
+    assert public_events[-1]["payload"]["approval_action"]["actor"] == BOB
+
 
 def _share(db_uri: str, project_id: str, level: int) -> None:
     project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
