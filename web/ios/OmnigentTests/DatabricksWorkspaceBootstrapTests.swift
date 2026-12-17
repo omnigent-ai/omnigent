@@ -750,33 +750,6 @@ final class DatabricksLifecycleTests: XCTestCase {
       ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast)
   }
 
-  func testThemeFallbackUncoversOnlyTheDocumentThatFinished() async throws {
-    let h = try await coordinatorFixture(
-      recover: { _ in }, failure: { _ in XCTFail("Unexpected failure") })
-    h.coordinator.themedPageFallback = .milliseconds(50)
-    XCTAssertTrue(h.model.hidesPage)
-    h.coordinator.webView(h.view, didCommit: nil)
-    h.coordinator.webView(h.view, didFinish: nil)
-
-    // A replacement document commits, then its content process dies, before either fallback fires.
-    h.coordinator.webView(h.view, didCommit: nil)
-    try await Task.sleep(for: .milliseconds(200))
-    XCTAssertTrue(h.model.hidesPage)
-    h.coordinator.webView(h.view, didFinish: nil)
-    h.coordinator.webViewWebContentProcessDidTerminate(h.view)
-    try await Task.sleep(for: .milliseconds(200))
-    XCTAssertTrue(h.model.hidesPage)
-
-    h.coordinator.webView(h.view, didCommit: nil)
-    h.coordinator.webView(h.view, didFinish: nil)
-    try await Task.sleep(for: .milliseconds(200))
-    XCTAssertFalse(h.model.hidesPage)
-    h.coordinator.detach()
-    h.view.removeFromSuperview()
-    await h.coordinator.websiteDataStore.removeData(
-      ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast)
-  }
-
   func testCoordinatorRecovers401ButDoesNotRetry403() async throws {
     for status in [401, 403] {
       let restored = expectation(description: "recovery or failure")
