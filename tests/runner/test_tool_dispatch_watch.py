@@ -286,7 +286,7 @@ async def test_watch_on_change_repeat_updates_baseline(
         assert "v2" in recorder.posts[0]["json"]["data"]["content"][0]["text"]
 
         recorder.post_seen.clear()
-        await asyncio.sleep(0.15)
+        await asyncio.sleep(0.15)  # custom-lint: disable=sleep-then-assert -- verify no dupe wake
         assert len(recorder.posts) == 1
 
         state_file.write_text("v3\n", encoding="utf-8")

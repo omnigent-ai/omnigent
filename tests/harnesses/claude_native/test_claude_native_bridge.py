@@ -5116,6 +5116,7 @@ _OMNIGENT_ALLOW_RULES = (
     "mcp__omnigent__sys_journal_write_note",
     "mcp__omnigent__sys_timer_set",
     "mcp__omnigent__sys_timer_cancel",
+    "mcp__omnigent__sys_watch_cancel",
     "mcp__omnigent__sys_reminder_set",
     "mcp__omnigent__sys_workflow_list",
     "mcp__omnigent__sys_workflow_load",

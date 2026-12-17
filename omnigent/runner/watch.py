@@ -17,6 +17,7 @@ import json
 import logging
 import time
 import uuid
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -52,7 +53,7 @@ async def _run_check_command(
     command: str,
     *,
     timeout_seconds: float,
-    cwd: str | None,
+    cwd: str | Path | None,
 ) -> tuple[int | None, str, str, str | None]:
     """
     Run one check command without invoking any LLM.
@@ -151,7 +152,7 @@ async def _watch_loop(
     config: WatchConfig,
     baseline_digest: str | None,
     server_client: httpx.AsyncClient,
-    cwd: str | None,
+    cwd: str | Path | None,
 ) -> None:
     """Poll ``config.command`` on the runner and wake only on trigger, error cap, or TTL."""
     from omnigent.runner import app as _app
@@ -306,7 +307,7 @@ async def execute_watch_set(
     *,
     server_client: httpx.AsyncClient | None = None,
     conversation_id: str | None = None,
-    runner_workspace: str | None = None,
+    runner_workspace: str | Path | None = None,
 ) -> str:
     """
     Register a runner-side watcher for ``conversation_id``.
