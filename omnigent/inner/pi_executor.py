@@ -47,7 +47,6 @@ import re
 import secrets
 import shlex
 import shutil
-import signal
 import tempfile
 import time
 from asyncio import Queue, Task
@@ -57,6 +56,7 @@ from importlib.resources import files
 from typing import Any, NotRequired, Protocol, TypeAlias, TypedDict, cast
 from urllib.parse import urlparse as _urlparse
 
+from omnigent._platform import IS_WINDOWS
 from omnigent.databricks_ai_gateway import PI_AGENT, gateway_attribution_headers, is_ug_route
 from omnigent.debug_logging import debug_event
 from omnigent.harnesses.pi_native.credentials import (
@@ -64,6 +64,7 @@ from omnigent.harnesses.pi_native.credentials import (
     _is_databricks_ai_gateway_url,
     global_pi_agent_dir,
 )
+from omnigent.inner._proc import kill_tree, spawn_kwargs
 from omnigent.inner.agent_env import clean_agent_env
 from omnigent.inner.native_attachments import parse_data_uri
 from omnigent.inner.pi_settings import PI_CONTEXT_FILE_NAMES
@@ -180,21 +181,28 @@ async def _fetch_shell_command_token(command: str, *, timeout_s: float | None = 
     """Resolve a token with a deadline, without exposing helper output on failure."""
     if timeout_s is None:
         timeout_s = _GATEWAY_AUTH_TIMEOUT_S
-    process = await asyncio.create_subprocess_exec(
-        "sh",
-        "-c",
-        command,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
-        start_new_session=True,
-    )
+    if IS_WINDOWS:
+        process = await asyncio.create_subprocess_shell(
+            command,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            **spawn_kwargs(),
+        )
+    else:
+        process = await asyncio.create_subprocess_exec(
+            "sh",
+            "-c",
+            command,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            **spawn_kwargs(),
+        )
     try:
         try:
             stdout, _ = await asyncio.wait_for(process.communicate(), timeout_s)
         except (TimeoutError, asyncio.CancelledError):
             # Children may still hold stdout open after the helper shell exits.
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(process.pid, signal.SIGKILL)
+            kill_tree(process)
             await process.communicate()
             raise
         if process.returncode != 0:
