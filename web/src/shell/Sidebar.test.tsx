@@ -830,6 +830,8 @@ describe("Sidebar session list", () => {
       });
     onTestFinished(() => fetch.mockRestore());
     const rows = [
+      conv("grandchild", "worker", { project_id: "team", parent_session_id: "middle" }),
+      conv("middle", "worker", { project_id: "team", parent_session_id: "team-head" }),
       child("team", "first"),
       child("team", "second"),
       child("refused", "visible"),
@@ -847,6 +849,7 @@ describe("Sidebar session list", () => {
     });
     await waitFor(() => expect(screen.queryByText("first")).toBeNull());
     expect(screen.queryByText("second")).toBeNull();
+    expect(screen.queryByText("grandchild")).toBeNull();
     expect(screen.getByText("ordinary-child")).toBeVisible();
     expect(screen.getByText("visible")).toBeVisible();
     await waitFor(() =>

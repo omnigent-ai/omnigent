@@ -7710,13 +7710,14 @@ describe("Factory project tools", () => {
   it("tracks prompts on current shared team sessions even with Team closed", async () => {
     const designer = { id: "designer", name: "Designer", active_session_id: "designer-1" };
     const roster = serveRoster(designer);
+    let detailStatus = 200;
     const requests = serve({
       owned: false,
       level: LEVEL_READ,
       override: (method, path) =>
         path === "/v1/sessions/designer-1"
           ? [
-              200,
+              detailStatus,
               {
                 id: "designer-1",
                 project_id: PROJECT_ID,
@@ -7782,12 +7783,31 @@ describe("Factory project tools", () => {
     act(() => update(0, 0));
     expect(dot()).toBeNull();
     // A newer authorized read reports a prompt before the list catches up.
-    await act(() =>
+    const readDesigner = () =>
       client.fetchQuery({
         queryKey: ["conversation-backfill", "designer-1"],
         queryFn: () => fetchConversationById("designer-1", client),
-      }),
-    );
+      });
+    await act(readDesigner);
+    expect(dot()).toBeVisible();
+    act(() => update(0, 1));
+    async function failDetailRead(status: number) {
+      detailStatus = status;
+      await act(async () => {
+        await expect(readDesigner()).rejects.toThrow(String(status));
+      });
+      expect(dot()).toBeNull();
+    }
+    await failDetailRead(403);
+    await failDetailRead(503);
+    // Removing the Lead rebuilds the roster while the refused role still has a stale list row.
+    act(() => {
+      client.setQueryData(factoryKeys.identities(PROJECT_ID), { data: [rosterIdentity(designer)] });
+    });
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Lead chat" })).toBeNull());
+    expect(dot()).toBeNull();
+    detailStatus = 200;
+    await act(readDesigner);
     expect(dot()).toBeVisible();
     const replacement = serveRoster({ ...designer, active_session_id: "designer-2" });
     act(() => {

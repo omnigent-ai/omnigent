@@ -16,7 +16,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import type { Conversation } from "@/hooks/useConversations";
-import { sessionQueryReadSucceeded } from "@/hooks/useOpenSessionRow";
+import { liveSessionDetail } from "@/hooks/useOpenSessionRow";
 import { getSessionState } from "@/hooks/useSessionState";
 import { factoryKeys, listIdentities, type ProjectIdentity } from "@/lib/factoryApi";
 import { isLastingRefusal } from "@/lib/queryRetry";
@@ -28,7 +28,7 @@ import { FactoryAvatar } from "./FactoryAvatar";
 import { reviewerEmptyStateText, TEAM_ROUTING } from "./FactoryTeamDialog";
 import { teamMembers, useRefusedTeams } from "./useFactorySessionRole";
 import { useFactoryFeature } from "./useFactoryProject";
-import { sessionDenied, useTicketSessionRow } from "./FactoryTicketRoles";
+import { useTicketSessionRow } from "./FactoryTicketRoles";
 
 const ROW_CLASS = "flex items-center gap-2 rounded-md px-2 py-2 text-sm";
 const ROW_ACTION_CLASS =
@@ -66,16 +66,13 @@ function findListedRow(query: Query, sessionId: string) {
 
 /** The latest complete row. A failed list leaves the panel status unknown.
  * The rail can still show a confirmed prompt through a transient failure. */
-function listedSession(lists: Iterable<Query>, sessionId: string, retainOnFailure = false) {
+function teamSession({ lists, details }: TeamCache, sessionId: string, rail = false) {
   let latest: Conversation | undefined;
   let latestRead = -1;
   for (const query of lists) {
     const row = findListedRow(query, sessionId);
     if (!row) continue;
-    if (
-      query.state.status !== "success" &&
-      (!retainOnFailure || isLastingRefusal(query.state.error))
-    )
+    if (query.state.status !== "success" && (!rail || isLastingRefusal(query.state.error)))
       return null;
     if (
       typeof row.pending_elicitations_count !== "number" ||
@@ -86,13 +83,19 @@ function listedSession(lists: Iterable<Query>, sessionId: string, retainOnFailur
     latestRead = query.state.dataUpdatedAt;
     latest = row;
   }
-  return latest;
+  // Without a list row the open panel owns the detail observer and its existing refresh policy.
+  if (!rail && !latest) return undefined;
+  const query = details.get(sessionId);
+  if (!query) return latest;
+  const detail = liveSessionDetail(query, latest ? latestRead : undefined);
+  if (detail === null || !latest) return detail;
+  return fresherRow(latest, detail);
 }
 
 interface TeamCache {
   ids: Set<string>;
   lists: Set<Query>;
-  details: Map<string, Conversation | null>;
+  details: Map<string, Query>;
 }
 
 /** One cache subscription per surface. Only the open panel requests missing rows. */
@@ -116,10 +119,8 @@ function useTeamCache<T>(
         if (!removed && query.isActive()) lists.add(query);
         else if (!lists.delete(query)) return false;
       } else if (root === "conversation-backfill" && typeof id === "string" && ids.has(id)) {
-        const row = query.state.data as Conversation | null | undefined;
         if (removed) details.delete(id);
-        else if (sessionDenied(row, query.state.error)) details.set(id, null);
-        else if (row && sessionQueryReadSucceeded(query)) details.set(id, row);
+        else details.set(id, query);
       } else return false;
       return true;
     }
@@ -139,7 +140,8 @@ function useTeamCache<T>(
         if (type === "observerResultsUpdated") return;
         if (
           type === "observerOptionsUpdated" &&
-          (!isSessionList(query) || query.isActive() === lists.has(query))
+          isSessionList(query) &&
+          query.isActive() === lists.has(query)
         )
           return;
         if (!update(query, type === "removed")) return;
@@ -167,11 +169,10 @@ function fresherRow(listed: Conversation, detail: Conversation | undefined) {
     : listed;
 }
 
-function panelRows({ ids, lists, details }: TeamCache, previous?: TeamRows): TeamRows {
+function panelRows(cache: TeamCache, previous?: TeamRows): TeamRows {
   let changed: TeamRows | undefined;
-  for (const id of ids) {
-    const listed = listedSession(lists, id);
-    const row = listed ? fresherRow(listed, details.get(id) ?? undefined) : listed;
+  for (const id of cache.ids) {
+    const row = teamSession(cache, id);
     if (previous && previous.get(id) === row) continue;
     changed ??= new Map(previous);
     changed.set(id, row);
@@ -187,12 +188,9 @@ export function useTeamAttention(projectId: string, roles: ProjectIdentity[] | u
   );
   const refused = useRefusedTeams(projects);
   const needsResponse = useCallback(
-    ({ ids, lists, details }: TeamCache) => {
-      for (const id of ids) {
-        const detail = details.get(id);
-        if (detail === null) continue;
-        const listed = listedSession(lists, id, true);
-        const row = listed === undefined ? detail : listed && fresherRow(listed, detail);
+    (cache: TeamCache) => {
+      for (const id of cache.ids) {
+        const row = teamSession(cache, id, true);
         if (
           row &&
           (!row.project_id || row.project_id === projectId) &&
