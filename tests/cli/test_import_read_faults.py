@@ -170,6 +170,21 @@ class CliReadFaultTest(HomeTestCase):
         self._assert_clean_exit(result)
         assert "Couldn't list local Codex sessions (RuntimeError)." in result.output
 
+    def test_torn_transcript_tail_is_one_read_error_line(self) -> None:
+        sid = _CODEX_IDS[0]
+        path = self.codex(sid, _codex_lines(sid)[:1])
+        # A writer cut off mid-line: valid metadata, then a final record that doesn't parse.
+        path.write_bytes(
+            path.read_bytes()
+            + b'{"type": "response_item", "payload": {"type": "message", "text": "hel'
+        )
+        result = self._run(["--harness", "codex", "--session", sid])
+        self._assert_clean_exit(result)
+        assert (
+            f"Couldn't read Codex session {sid}: its transcript couldn't be read from disk "
+            "(OSError)." in result.output
+        )
+
     def test_all_harnesses_warns_about_a_skipped_harness(self) -> None:
         sid = _CODEX_IDS[0]
         self.codex(sid, _codex_lines(sid))

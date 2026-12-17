@@ -57,8 +57,8 @@ def _meta(session_id: str, source: object = "cli") -> str:
     )
 
 
-def write_rollout(home: Path, session_id: str, lines: list[str], *, mtime: float) -> Path:
-    path = (
+def rollout_path(home: Path, session_id: str) -> Path:
+    return (
         home
         / ".codex"
         / "sessions"
@@ -67,6 +67,10 @@ def write_rollout(home: Path, session_id: str, lines: list[str], *, mtime: float
         / "03"
         / f"rollout-2026-10-03T00-00-00-{session_id}.jsonl"
     )
+
+
+def write_rollout(home: Path, session_id: str, lines: list[str], *, mtime: float) -> Path:
+    path = rollout_path(home, session_id)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     os.utime(path, (mtime, mtime))
@@ -240,6 +244,10 @@ _CLAUDE_SID = "a1b2c3d4-1234-5678-9abc-def012345671"
 
 _PI_HEADER = json.dumps({"type": "session", "version": 3, "id": _PI_SID, "cwd": "/repo"})
 _QWEN_USER = json.dumps({"uuid": "u1", "type": "user", "message": {"parts": [{"text": "hi"}]}})
+
+# The first three rows of a sanitized real Kimi session: setup only, no prompt.
+_KIMI_FIXTURE = Path(__file__).resolve().parent / "fixtures" / "kimi_wire" / "completed.jsonl"
+_KIMI_SETUP_PREFIX = _KIMI_FIXTURE.read_text(encoding="utf-8").splitlines()[:3]
 
 _CLAUDE_META_RECORDS = [
     json.dumps({"type": "file-history-snapshot", "messageId": "m0", "snapshot": {}}),
@@ -434,6 +442,63 @@ _VERDICTS = [
         FileNotFoundError,
         id="codex-fork-with-missing-base",
     ),
+    pytest.param(
+        "kimi",
+        _kimi,
+        _KIMI_SETUP_PREFIX,
+        _KIMI_SID,
+        SessionImportEmptyError,
+        id="kimi-real-setup-prefix-is-empty",
+    ),
+    pytest.param(
+        "kimi",
+        _kimi,
+        [
+            json.dumps({"type": "turn.ended", "turnId": 0, "reason": "cancelled", "time": 1}),
+            json.dumps({"type": "turn.cancel", "turnId": 0, "target": "active", "time": 1}),
+            json.dumps({"type": "interruptionReminder.recorded", "turnId": 0, "time": 1}),
+        ],
+        _KIMI_SID,
+        SessionImportEmptyError,
+        id="kimi-lifecycle-markers-are-empty",
+    ),
+    pytest.param(
+        "kimi",
+        _kimi,
+        [
+            *_KIMI_SETUP_PREFIX,
+            json.dumps(
+                {
+                    "type": "context.append_message",
+                    "message": {"role": "user", "content": [{"type": "text", "text": "x"}]},
+                    "time": 1,
+                }
+            ),
+        ],
+        _KIMI_SID,
+        ValueError,
+        id="kimi-context-message-is-unknown",
+    ),
+    pytest.param(
+        "claude",
+        _claude,
+        [
+            *_CLAUDE_META_RECORDS,
+            json.dumps(
+                {
+                    "type": "cost-state",
+                    "sessionId": _CLAUDE_SID,
+                    "totalCostUSD": 0,
+                    "totalAPIDuration": 0,
+                    "totalLinesAdded": 0,
+                    "totalLinesRemoved": 0,
+                }
+            ),
+        ],
+        _CLAUDE_SID,
+        SessionImportEmptyError,
+        id="claude-cost-state-is-metadata",
+    ),
 ]
 
 
@@ -490,7 +555,11 @@ def test_raise_without_history_reads_the_counts_in_order(
     assert type(exc_info.value) is expected
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a file whatever its mode")
+# chmod(0) only makes a file unreadable on POSIX, and root reads any file.
+@pytest.mark.skipif(
+    not hasattr(os, "geteuid") or os.geteuid() == 0,
+    reason="needs a POSIX file mode that a non-root user can't read",
+)
 def test_kimi_wire_log_the_host_cannot_read_is_unreadable_not_empty(home: Path) -> None:
     # The forwarder swallows the read error and returns no items; the loader must report the
     # error, not an empty session.
@@ -511,3 +580,111 @@ def test_kimi_wire_log_the_host_cannot_read_is_unreadable_not_empty(home: Path) 
             load_local_session("kimi", "session_denied")  # type: ignore[arg-type]
     finally:
         wire.chmod(0o600)
+
+
+# --- A torn final record is never an empty session -----------------------------------
+#
+# Only the last line of a transcript can lack its newline. A live harness may still be
+# writing it, so a torn line that parses is read as a record. One that doesn't parse
+# means the read stopped short of the file's end, which a verdict of "empty" can't
+# claim.
+
+_TORN_SID = {
+    "codex": _NORMAL,
+    "claude": _CLAUDE_SID,
+    "qwen": _QWEN_SID,
+    "kiro": "k-torn",
+    "kimi": "session_torn",
+    "pi": _PI_SID,
+}
+
+_TORN_PREFIX = {
+    "codex": [_meta(_NORMAL)],
+    "claude": _CLAUDE_META_RECORDS,
+    "qwen": [json.dumps({"uuid": "s0", "type": "system"})],
+    "kiro": [json.dumps({"kind": "ToolResults", "data": {}})],
+    "kimi": _KIMI_SETUP_PREFIX,
+    "pi": [_PI_HEADER],
+}
+
+# An unfinished prompt, as a writer leaves it when it is cut off mid-line.
+_TORN_PROMPT = (
+    b'{"timestamp": "2026-10-03T00:00:01.000Z", "type": "response_item", '
+    b'"payload": {"type": "message", "role": "user", '
+    b'"content": [{"type": "input_text", "text": "hel'
+)
+_TORN_INVALID_UTF8 = (
+    b'{"timestamp": "2026-10-03T00:00:01.000Z", "type": "response_item", '
+    b'"payload": {"type": "message", "role": "user", '
+    b'"content": [{"type": "input_text", "text": "\xff'
+)
+
+
+def _torn_path(source: str, home: Path, sid: str) -> Path:
+    if source == "codex":
+        return rollout_path(home, sid)
+    if source == "claude":
+        return home / ".claude" / "projects" / "-repo" / f"{sid}.jsonl"
+    if source == "qwen":
+        return home / ".qwen" / "projects" / "-w" / "chats" / f"{sid}.jsonl"
+    if source == "kiro":
+        root = home / ".kiro" / "sessions" / "cli"
+        root.mkdir(parents=True, exist_ok=True)
+        (root / f"{sid}.json").write_text(json.dumps({"cwd": "/w"}), encoding="utf-8")
+        return root / f"{sid}.jsonl"
+    if source == "kimi":
+        return home / ".kimi-code" / "sessions" / "ws" / sid / "agents" / "main" / "wire.jsonl"
+    if source == "pi":
+        return home / ".pi" / "agent" / "sessions" / "p" / f"stamp_{sid}.jsonl"
+    raise AssertionError(source)
+
+
+def _write_torn(path: Path, prefix: list[str], tail: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes("".join(f"{line}\n" for line in prefix).encode("utf-8") + tail)
+
+
+@pytest.mark.parametrize("source", list(_TORN_SID))
+@pytest.mark.parametrize(
+    "tail",
+    [
+        pytest.param(_TORN_PROMPT, id="malformed"),
+        pytest.param(_TORN_INVALID_UTF8, id="invalid-utf8"),
+    ],
+)
+def test_a_torn_final_record_is_never_an_empty_session(
+    home: Path, source: str, tail: bytes
+) -> None:
+    sid = _TORN_SID[source]
+    _write_torn(_torn_path(source, home, sid), _TORN_PREFIX[source], tail)
+    with pytest.raises(BaseException) as exc_info:
+        load_local_session(source, sid)  # type: ignore[arg-type]
+    # The read stopped short of the end (READ_ERROR), not an empty or malformed verdict.
+    assert type(exc_info.value) is OSError
+
+
+def test_history_before_a_torn_final_record_still_imports(home: Path) -> None:
+    _write_torn(
+        rollout_path(home, _NORMAL),
+        [_meta(_NORMAL), _msg("user", "real prompt")],
+        _TORN_PROMPT,
+    )
+    assert load_local_session("codex", _NORMAL).title == "real prompt"
+
+
+def test_a_valid_final_record_without_a_newline_is_read(home: Path) -> None:
+    _write_torn(
+        rollout_path(home, _NORMAL), [_meta(_NORMAL)], _msg("user", "real prompt").encode()
+    )
+    assert load_local_session("codex", _NORMAL).title == "real prompt"
+
+
+def test_a_valid_known_final_record_without_a_newline_is_empty(home: Path) -> None:
+    # The record parsed, so it is evidence: the session really is empty.
+    _write_torn(
+        rollout_path(home, _NORMAL),
+        [_meta(_NORMAL)],
+        _rec("turn_context", {"turn_id": "t0", "cwd": "/repo"}).encode(),
+    )
+    with pytest.raises(SessionImportEmptyError):
+        load_local_session("codex", _NORMAL)

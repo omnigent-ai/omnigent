@@ -178,7 +178,8 @@ class TranscriptRead:
     unresolved_ancestry: bool = False
     # A read error a lower layer would otherwise swallow.
     os_error: OSError | None = None
-    # Whether the read reached the end. A read that stopped early can't prove a session empty.
+    # Whether the read reached the end. A read that stopped early, at a final record it
+    # couldn't parse, can't prove a session empty.
     complete: bool = True
 
 
@@ -214,8 +215,9 @@ def _transcript_records(
     """Yield ``(line, record)`` for each JSON-object line of a JSONL transcript, counting the rest.
 
     Opened in binary so invalid UTF-8 can be counted: text mode with replacement
-    hides it. A torn last line (no newline yet, as a live harness may still be
-    writing it) isn't counted as corrupt, and isn't counted as replaced either.
+    hides it. Only the last line can lack a newline, and a live harness may still be
+    writing it. If that torn line parses it is a record like any other. If it doesn't,
+    the read stopped short of the file's end, so the transcript can't be called empty.
     """
     with path.open("rb") as handle:
         for raw in handle:
@@ -225,17 +227,22 @@ def _transcript_records(
             complete = raw.endswith(b"\n")
             try:
                 line = raw.decode("utf-8")
+                decodes = True
             except UnicodeDecodeError:
-                if complete:
-                    read.replaced += 1
                 line = raw.decode("utf-8", errors="replace")
+                decodes = False
             try:
                 record = json.loads(line)
             except ValueError:
                 record = None
+            if not complete and not isinstance(record, dict):
+                read.complete = False
+                continue
+            if not decodes:
+                read.replaced += 1
             if isinstance(record, dict):
                 yield line, record
-            elif complete:
+            else:
                 read.undecodable += 1
 
 
@@ -921,6 +928,7 @@ _CLAUDE_METADATA_TYPES = frozenset(
         "custom-title",
         "ai-title",
         "summary",
+        "cost-state",
     }
 )
 _CLAUDE_MESSAGE_TYPES = frozenset({"user", "assistant"})
@@ -2208,7 +2216,23 @@ def load_pi_session(
 
 # Kimi wire rows that import nothing: usage and model records, and a prompt the
 # forwarder doesn't convert (not from the user, or blank).
-_KIMI_KNOWN_ROW_TYPES = frozenset({"usage.record", "llm.request", "turn.prompt"})
+_KIMI_KNOWN_ROW_TYPES = frozenset(
+    {
+        "usage.record",
+        "llm.request",
+        "turn.prompt",
+        # Session setup: the header, the profile it binds and the permission mode.
+        "metadata",
+        "profile.bind",
+        "permission.set_mode",
+        # The tool definitions the model was offered, and turn lifecycle markers.
+        # None carries conversation text; context.append_message does, so it stays unknown.
+        "llm.tools_snapshot",
+        "turn.ended",
+        "turn.cancel",
+        "interruptionReminder.recorded",
+    }
+)
 
 
 def _kimi_transcript_read(wire_path: Path) -> TranscriptRead:
@@ -2375,6 +2399,14 @@ def _opencode_tool_items(
     return tuple(items)
 
 
+# OpenCode message types that hold no history. ``idle`` is a session status marker with
+# only an id, an outcome and a time (as in the sanitized fixture). ``synthetic`` is
+# exempt because the existing synthetic-message test treats it as empty; the repo
+# has no OpenCode source that defines it. Any other type that isn't user or assistant
+# is unknown: a ``compaction`` carries a summary of history this loader doesn't import.
+_OPENCODE_NO_HISTORY_MESSAGE_TYPES = frozenset({"idle", "synthetic"})
+
+
 def _opencode_message_items(
     message: dict[str, object],
     *,
@@ -2391,6 +2423,8 @@ def _opencode_message_items(
         read.undecodable += 1
         return ()
     if message_type not in {"user", "assistant"}:
+        if message_type not in _OPENCODE_NO_HISTORY_MESSAGE_TYPES:
+            read.unknown += 1
         return ()
     message_id = message.get("id")
     native_id = message_id if isinstance(message_id, str) and message_id else str(message_number)

@@ -7646,8 +7646,10 @@ def _unreadable_session_message(harness: str, session_id: str, exc: BaseExceptio
     label = IMPORT_SOURCE_LABELS.get(harness, harness)
     if isinstance(exc, UnicodeDecodeError):
         reason = "its transcript isn't valid UTF-8"
-    elif isinstance(exc, OSError):
+    elif isinstance(exc, (FileNotFoundError, PermissionError)):
         reason = f"its transcript file couldn't be opened ({type(exc).__name__})"
+    elif isinstance(exc, OSError):
+        reason = f"its transcript couldn't be read from disk ({type(exc).__name__})"
     else:
         reason = f"its transcript couldn't be parsed ({type(exc).__name__})"
     return f"Couldn't read {label} session {session_id}: {reason}."

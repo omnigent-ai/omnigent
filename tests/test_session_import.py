@@ -34,7 +34,11 @@ from omnigent.session_import.local import (
     load_pi_session,
     load_qwen_session,
 )
-from omnigent.session_import.models import LocalSessionImport, SessionImportNotFoundError
+from omnigent.session_import.models import (
+    LocalSessionImport,
+    SessionImportEmptyError,
+    SessionImportNotFoundError,
+)
 from tests._helpers.claude_compaction import claude_record, retained_compaction_transcript
 from tests._helpers.codex_rollout import (
     CodexRollout,
@@ -640,6 +644,34 @@ def test_load_opencode_session_without_history(monkeypatch: pytest.MonkeyPatch) 
     _use_import_client(monkeypatch, fake)
     with pytest.raises(SessionImportNotFoundError, match="no importable history"):
         load_opencode_session("ses_empty")
+
+
+def test_load_opencode_session_with_an_unfamiliar_message_type_is_unsupported(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A message type the loader doesn't know, with content, isn't an empty session."""
+    fake = _FakeImportClient(
+        session=OpenCodeSession(id="ses_mystery", raw={"id": "ses_mystery"}),
+        messages=[{"id": "msg_m", "type": "mystery", "text": "kept", "time": {"created": 1}}],
+    )
+    _use_import_client(monkeypatch, fake)
+    with pytest.raises(ValueError) as exc_info:
+        load_opencode_session("ses_mystery")
+    assert type(exc_info.value) is ValueError
+
+
+def test_load_opencode_session_with_only_status_markers_is_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = _FakeImportClient(
+        session=OpenCodeSession(id="ses_idle", raw={"id": "ses_idle"}),
+        messages=[
+            {"id": "msg_i", "type": "idle", "outcome": "succeeded", "time": {"created": 1}},
+        ],
+    )
+    _use_import_client(monkeypatch, fake)
+    with pytest.raises(SessionImportEmptyError):
+        load_opencode_session("ses_idle")
 
 
 def test_load_claude_session_normalizes_parent_transcript(tmp_path: Path) -> None:
