@@ -1400,6 +1400,17 @@ class ConversationStore(ABC):
         del conversation_id, item_id
         return None
 
+    def get_uninterrupted_input(
+        self, conversation_id: str, input_id: str, *, limit: int, max_bytes: int
+    ) -> ConversationItem | None:
+        """Read an input with no later input in a bounded tail and JSON byte budget.
+
+        Unsupported stores return no evidence. Pending inputs and command items
+        participate in the tail; irrelevant tool bodies must never be decoded.
+        """
+        del conversation_id, input_id, limit, max_bytes
+        return None
+
     @abstractmethod
     def list_items(
         self,

@@ -440,6 +440,10 @@ class MessageData(BaseModel):
     ticket_delivery: SkipJsonSchema[str | None] = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    # True for forwarded input, False for trusted runner output; None is unverified.
+    execution_input: SkipJsonSchema[bool | None] = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     subagent_return_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
     interrupted: bool = Field(default=False, exclude_if=lambda value: value is False)
     stream_message_id: str | None = None
@@ -457,6 +461,11 @@ class MessageData(BaseModel):
     @field_validator("ticket_delivery", mode="before")
     @classmethod
     def read_stored_ticket_delivery(cls, value: Any, info: ValidationInfo) -> Any:
+        return value if info.context and info.context.get("from_storage") else None
+
+    @field_validator("execution_input", mode="before")
+    @classmethod
+    def read_stored_execution_input(cls, value: Any, info: ValidationInfo) -> Any:
         return value if info.context and info.context.get("from_storage") else None
 
     @field_validator("phase", "origin", mode="before")
@@ -1161,7 +1170,9 @@ class ConversationItem(BaseModel):
             "type": self.type,
             "status": self.status,
             "created_at": self.created_at,
-            **self.data.model_dump(exclude_none=True, by_alias=True, exclude={"ticket_delivery"}),
+            **self.data.model_dump(
+                exclude_none=True, by_alias=True, exclude={"ticket_delivery", "execution_input"}
+            ),
             # created_by is present only for human-authored items;
             # omitted (not null) for agent/tool/system messages so the
             # two stay distinguishable, matching exclude_none above.

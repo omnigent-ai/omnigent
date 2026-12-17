@@ -40,9 +40,13 @@ from sqlalchemy.engine import CursorResult, Row
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import QueryableAttribute, Session, load_only
 from sqlalchemy.orm.attributes import flag_modified
+from sqlalchemy.types import NullType
+from zstandard import ZstdError
 
 from omnigent._wrapper_labels import UI_MODE_LABEL_KEY, WRAPPER_LABEL_KEY
 from omnigent.db.account_authority import AccountAuthority, require_active_account
+from omnigent.db.compression import CompressedText
+from omnigent.db.compression import decode as decompress_text
 from omnigent.db.compression import encode as compress_text
 from omnigent.db.converters import sql_agent_to_entity
 from omnigent.db.db_models import (
@@ -4843,6 +4847,118 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
             )
             return None if position is None else position + 1
+
+    def get_uninterrupted_input(
+        self, conversation_id: str, input_id: str, *, limit: int, max_bytes: int
+    ) -> ConversationItem | None:
+        # Custom codecs must supply their own bounded evidence implementation.
+        if (
+            type(self)._decode_item_data_batch
+            is not SqlAlchemyConversationStore._decode_item_data_batch
+        ):
+            return None
+        if not 0 < limit <= 32 or not 0 < max_bytes <= 64 * 1024:
+            return None
+        table = _CONVERSATION_ITEMS.c
+        if isinstance(table.data.type, CompressedText) and table.data.type.decrypt is not None:
+            return None
+        columns = (
+            table.id,
+            table.response_id,
+            table.created_at,
+            table.status,
+            table.position,
+            table.type,
+            table.created_by,
+        )
+        scope = (
+            table.workspace_id == current_workspace_id(),
+            table.conversation_id == conversation_id,
+        )
+        with self._conv_session("read_uninterrupted_input") as session:
+            size = (
+                func.length(table.data.cast(LargeBinary))
+                if session.get_bind().dialect.name == "sqlite"
+                else func.octet_length(table.data)
+            )
+            rows = session.execute(
+                select(
+                    *columns,
+                    case((table.type == encode_item_type("message"), size), else_=None).label(
+                        "size"
+                    ),
+                )
+                .where(*scope)
+                .order_by(table.position.desc())
+                .limit(limit)
+            ).all()
+            candidates = [index for index, row in enumerate(rows) if row.id == input_id]
+            if len(candidates) != 1:
+                return None
+            rows = rows[: candidates[0] + 1]
+            if rows[-1].type != encode_item_type("message"):
+                return None
+            for row in rows[:-1]:
+                if row.type in (
+                    encode_item_type("slash_command"),
+                    encode_item_type("terminal_command"),
+                ):
+                    return None
+                if row.type == encode_item_type("message") and row.created_by is not None:
+                    return None
+            messages = [row for row in rows if row.type == encode_item_type("message")]
+            if any(row.size is None or row.size < 0 for row in messages):
+                return None
+            if sum(row.size for row in messages) > max_bytes:
+                return None
+            # Each key keeps its measured allowance even if a row changes between reads.
+            allowances = [
+                and_(
+                    table.id == row.id,
+                    table.created_at == row.created_at,
+                    table.position == row.position,
+                    size <= row.size,
+                )
+                for row in messages
+            ]
+            raw_data = type_coerce(
+                case((or_(*allowances), table.data), else_=None), NullType()
+            ).label("data")
+            loaded = session.execute(
+                select(*columns, raw_data)
+                .where(
+                    *scope,
+                    tuple_(table.id, table.created_at).in_(
+                        [(row.id, row.created_at) for row in messages]
+                    ),
+                )
+                .order_by(table.position.desc())
+                .limit(len(messages))
+            ).all()
+        if len(loaded) != len(messages) or any(
+            tuple(row[: len(columns)]) != tuple(before[: len(columns)]) or row.data is None
+            for row, before in zip(loaded, messages, strict=True)
+        ):
+            return None
+        remaining = max_bytes
+        decoded: list[ConversationItem] = []
+        try:
+            for row in loaded:
+                data = decompress_text(row.data, max_decoded_bytes=remaining)
+                if data is None:
+                    return None
+                remaining -= len(data.encode("utf-8"))
+                decoded.append(_to_item(row, data))
+        except (ValueError, ZstdError, RecursionError):
+            return None
+        if any(
+            not isinstance(item.data, MessageData)
+            or item.data.role != "assistant"
+            or item.data.execution_input is not False
+            for item in decoded[:-1]
+        ):
+            return None
+        return decoded[-1]
 
     def list_items(
         self,

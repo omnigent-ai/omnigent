@@ -133,6 +133,7 @@ async def test_flush_substitutes_sentinel_for_llm_response_deny() -> None:
         f"expected only the deny sentinel to persist, got {texts!r}"
     )
     assert not text_acc, "buffer must clear after a confirmed persist"
+    assert store.appended[0].data.execution_input is False
 
 
 async def test_flush_evaluates_response_phase_at_terminal() -> None:

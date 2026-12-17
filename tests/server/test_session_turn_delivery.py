@@ -956,6 +956,117 @@ async def test_follow_up_input_source_requires_a_known_ordered_harness(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "s3_unavailable",
+        "endpoint_unavailable",
+        "stream_unavailable",
+        "s3_forbidden",
+        "s3_config",
+        "volume_unavailable",
+        "volume_forbidden",
+        "volume_invalid",
+        "database",
+        "cipher",
+    ],
+)
+async def test_cold_artifact_failure_only_falls_back_for_availability(
+    db_uri: str, client_for: Any, tmp_path: Any, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    from botocore.exceptions import (
+        ClientError,
+        EndpointConnectionError,
+        IncompleteReadError,
+        NoCredentialsError,
+    )
+    from databricks.sdk.errors import BadRequest, PermissionDenied, TemporarilyUnavailable
+    from sqlalchemy.exc import OperationalError
+
+    from omnigent.db.envelope import EnvelopeCipherUnavailableError
+    from omnigent.factory import tickets
+    from omnigent.factory.access import FactoryCaller
+    from omnigent.factory.ticket_store import EventActor, TicketChange
+    from omnigent.runtime.agent_cache import AgentCache
+    from tests._helpers.factory_followups import saved_ticket_digest
+
+    app, client = client_for("factory")
+    factory = app.state.factory
+    agent = await create_test_agent(
+        client, executor={"type": "omnigent", "config": {"harness": "openai-agents"}}
+    )
+    project_id = (await client.post("/v1/projects", json={"name": "Artifact fallback"})).json()[
+        "id"
+    ]
+    project = factory.settings.update(project_id, actor_user_id=None, changes={"enabled": True})
+    source = tickets.create_ticket(
+        factory, FactoryCaller(None, project, LEVEL_EDIT), title="Source"
+    )
+    factory.tickets.edit_ticket(
+        project_id,
+        source["id"],
+        actor=EventActor(),
+        edit=lambda *_: TicketChange(owner_id="source-owner@example.test"),
+    )
+    session = SqlAlchemyConversationStore(db_uri).create_conversation(
+        agent_id=agent["id"], project_id=project_id
+    )
+    caller = FactoryCaller(None, project, LEVEL_EDIT, session.id)
+    event, _ = saved_ticket_digest(
+        factory, project_id, source["id"], session.id, EventActor(session_id=uuid.uuid4().hex)
+    )
+    errors = {
+        "stream_unavailable": IncompleteReadError(actual_bytes=4, expected_bytes=8),
+        "endpoint_unavailable": EndpointConnectionError(
+            endpoint_url="https://storage.example.test"
+        ),
+        "s3_unavailable": ClientError(
+            {"Error": {"Code": "ServiceUnavailable"}, "ResponseMetadata": {"HTTPStatusCode": 503}},
+            "GetObject",
+        ),
+        "s3_forbidden": ClientError(
+            {"Error": {"Code": "AccessDenied"}, "ResponseMetadata": {"HTTPStatusCode": 403}},
+            "GetObject",
+        ),
+        "s3_config": NoCredentialsError(),
+        "volume_unavailable": TemporarilyUnavailable("offline"),
+        "volume_forbidden": PermissionDenied("denied"),
+        "volume_invalid": BadRequest("invalid configuration"),
+        "database": OperationalError("query", {}, RuntimeError("offline")),
+        "cipher": EnvelopeCipherUnavailableError("offline"),
+    }
+    error = errors[failure]
+    reads = []
+
+    def unavailable(key):
+        reads.append(key)
+        raise error
+
+    # A fresh cache exercises the real load_spec -> artifact get boundary.
+    monkeypatch.setattr(
+        factory, "agent_cache", AgentCache(factory.artifact_store, tmp_path / "cold-cache")
+    )
+    monkeypatch.setattr(factory.artifact_store, "get", unavailable)
+    arguments = {
+        "title": "Follow-up",
+        "source_ticket_id": source["id"],
+        "source_event_id": event.id,
+    }
+    if failure.endswith("unavailable"):
+        result = tickets.create_ticket(factory, caller, **arguments)
+        assert result["requested_by"] == result["owner_id"] == caller.user_id
+        created = factory.tickets.list_events(project_id, result["id"], limit=1).items[0]
+        assert created.actor == caller.actor
+        assert created.payload["follow_up_for"] == "caller"
+    else:
+        with pytest.raises(type(error)) as raised:
+            tickets.create_ticket(factory, caller, **arguments)
+        assert raised.value is error
+        assert len(factory.tickets.list_tickets(project_id).items) == 1
+    assert len(reads) == 1
+
+
+@pytest.mark.asyncio
 async def test_dispatched_ticket_digest_can_attribute_a_follow_up(
     db_uri: str, client_for: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -970,6 +1081,7 @@ async def test_dispatched_ticket_digest_can_attribute_a_follow_up(
         TicketChange,
     )
     from omnigent.planes.api import TurnDeliveryRequest
+    from omnigent.server.routes._sessions.helpers import _extract_persistent_item_from_sse
 
     app, client = client_for("factory")
     factory = app.state.factory
@@ -1066,6 +1178,21 @@ async def test_dispatched_ticket_digest_can_attribute_a_follow_up(
         assert saved.data.ticket_delivery == session.id
         assert saved.response_id != PENDING_INPUT_RESPONSE_ID
         assert any(item.get("type") == "message" for item in forwarded)
+        output = _extract_persistent_item_from_sse(
+            {
+                "type": "response.output_item.done",
+                "item": {
+                    "type": "message",
+                    "role": "assistant",
+                    "agent": "worker",
+                    "content": [{"type": "output_text", "text": "Preparing follow-up"}],
+                },
+            },
+            saved.response_id,
+        )
+        assert output is not None
+        stored_output = store.append(session.id, [output])[0]
+        assert stored_output.data.execution_input is False
         caller = agent_caller(factory, project, session.id, saved.created_by)
         follow_up = tickets.create_ticket(
             factory,

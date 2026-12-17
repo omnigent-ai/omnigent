@@ -5,6 +5,7 @@ from __future__ import annotations
 import tarfile
 import zlib
 from dataclasses import dataclass
+from importlib import import_module
 from typing import TYPE_CHECKING
 
 import yaml
@@ -14,7 +15,7 @@ from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
 from omnigent.db.envelope import EnvelopeDecodeError
 from omnigent.db.utils import now_epoch
 from omnigent.entities import Agent, Conversation, MessageData
-from omnigent.errors import OmnigentError
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.board_scan import SYSTEM_ACTOR
 from omnigent.factory.ticket_store import (
     NOTIFICATION_QUEUED,
@@ -35,6 +36,7 @@ if TYPE_CHECKING:
 EVENT_MAX_AGE_SECONDS = 15 * 60
 INPUT_MAX_AGE_SECONDS = 5 * 60
 RECENT_INPUT_ITEMS = 32
+INPUT_EVIDENCE_MAX_BYTES = 64 * 1024
 
 
 @dataclass(frozen=True)
@@ -43,6 +45,75 @@ class InputSource:
 
     conversation: Conversation
     agent: Agent
+
+
+def _optional_spec_failure(error: Exception) -> bool:
+    """Availability and malformed bundles can omit optional attribution evidence."""
+    if isinstance(error, OmnigentError):
+        return error.code not in (
+            ErrorCode.UNAUTHORIZED,
+            ErrorCode.FORBIDDEN,
+            ErrorCode.UPSTREAM_PERMISSION_DENIED,
+        )
+    # Backends are optional dependencies; their auth/configuration errors still propagate.
+    for name in ("botocore.exceptions", "databricks.sdk.errors"):
+        try:
+            errors = import_module(name)
+        except ImportError:
+            continue
+        if name == "botocore.exceptions":
+            if isinstance(error, errors.ClientError):
+                status = error.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+                if status in (401, 403):
+                    return False
+                return (
+                    isinstance(status, int) and (status >= 500 or status in (408, 429))
+                ) or error.response.get("Error", {}).get("Code") in (
+                    "RequestTimeout",
+                    "SlowDown",
+                    "Throttling",
+                    "InternalError",
+                    "ServiceUnavailable",
+                )
+            if isinstance(
+                error,
+                (
+                    errors.HTTPClientError,
+                    errors.EndpointConnectionError,
+                    errors.ConnectTimeoutError,
+                    errors.IncompleteReadError,
+                ),
+            ):
+                return True
+        elif isinstance(error, errors.DatabricksError):
+            return isinstance(
+                error,
+                (
+                    errors.InternalError,
+                    errors.TemporarilyUnavailable,
+                    errors.DeadlineExceeded,
+                    errors.TooManyRequests,
+                ),
+            )
+    if isinstance(error, PermissionError):
+        return False
+    status = getattr(getattr(error, "response", None), "status_code", None)
+    if isinstance(error, OSError) and isinstance(status, int):
+        return status >= 500 or status in (408, 429)
+    return isinstance(
+        error,
+        (
+            ExtractionError,
+            tarfile.TarError,
+            zlib.error,
+            EOFError,
+            yaml.YAMLError,
+            KeyError,
+            ValueError,
+            ImportError,
+            OSError,
+        ),
+    )
 
 
 def prepare_input_source(factory: FactoryRuntime, caller: FactoryCaller) -> InputSource | None:
@@ -72,19 +143,10 @@ def prepare_input_source(factory: FactoryRuntime, caller: FactoryCaller) -> Inpu
             spec = factory.agent_cache.load_spec(
                 agent.id, agent.bundle_location, expand_env=agent.operator_authored
             )
-        except (
-            OmnigentError,
-            ExtractionError,
-            tarfile.TarError,
-            zlib.error,
-            EOFError,
-            yaml.YAMLError,
-            KeyError,
-            ValueError,
-            ImportError,
-            OSError,
-        ):
-            return None
+        except Exception as error:
+            if _optional_spec_failure(error):
+                return None
+            raise
         if source.sub_agent_name:
             spec = _find_spec_by_name(spec, source.sub_agent_name)
             if spec is None:
@@ -158,26 +220,17 @@ def verified_source_event(
             if batch.session_id != recipient:
                 return False
             input_id = batch.input_id
-        # Inspect one indexed tail, without paging or filtering past newer input.
-        recent = conversations.list_items(
-            recipient, limit=RECENT_INPUT_ITEMS, order="desc", include_pending=True
+        item = conversations.get_uninterrupted_input(
+            recipient, input_id, limit=RECENT_INPUT_ITEMS, max_bytes=INPUT_EVIDENCE_MAX_BYTES
         )
-        for item in recent.data:
-            if item.type in ("slash_command", "terminal_command"):
-                return False
-            if item.type == "message":
-                if not isinstance(item.data, MessageData):
-                    return False
-                if item.data.role == "user":
-                    return (
-                        item.id == input_id
-                        and item.data.ticket_delivery == recipient
-                        and item.response_id != PENDING_INPUT_RESPONSE_ID
-                        and item.created_by == event.actor.user_id
-                        and 0 <= now - item.created_at <= INPUT_MAX_AGE_SECONDS
-                    )
-                if item.created_by is not None:
-                    return False
-        return False
+        return (
+            item is not None
+            and isinstance(item.data, MessageData)
+            and item.data.role == "user"
+            and item.data.ticket_delivery == recipient
+            and item.response_id != PENDING_INPUT_RESPONSE_ID
+            and item.created_by == event.actor.user_id
+            and 0 <= now - item.created_at <= INPUT_MAX_AGE_SECONDS
+        )
     except (EnvelopeDecodeError, ValueError):
         return False

@@ -9436,7 +9436,7 @@ async def _forward_event_to_runner(
     """
     import uuid
 
-    if body.type == "message" and body.data.get("role") != "user":
+    if ticket_delivery == session_id and body.data.get("role") != "user":
         raise OmnigentError(
             "Only user messages can start an input turn", code=ErrorCode.INVALID_INPUT
         )
@@ -9445,6 +9445,8 @@ async def _forward_event_to_runner(
     # A web send is persisted under its client stable id (see _web_send_stable_id).
     item = _build_new_item(body, turn_id, created_by=created_by, adopt_stable_id=True)
     item = item.model_copy(update={"replaces_pending_id": startup_input_id})
+    if isinstance(item.data, MessageData):
+        item.data = item.data.model_copy(update={"execution_input": True})
     if ticket_delivery == session_id and isinstance(item.data, MessageData):
         item.data = item.data.model_copy(update={"ticket_delivery": session_id})
 
@@ -9461,6 +9463,8 @@ async def _forward_event_to_runner(
         ):
             # An edited restored draft reusing a stable ID is a new message.
             replacement = _build_new_item(body, turn_id, created_by=created_by)
+            if isinstance(replacement.data, MessageData):
+                replacement.data = replacement.data.model_copy(update={"execution_input": True})
             persisted = await asyncio.to_thread(
                 conversation_store.append, session_id, [replacement]
             )

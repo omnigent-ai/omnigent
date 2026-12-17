@@ -1212,6 +1212,8 @@ def test_follow_up_resolves_source_and_authority_in_write_transaction(
         "later_user",
         "later_pending_user",
         "later_assistant",
+        "later_assistant_input",
+        "later_legacy_assistant",
         "later_authored_assistant",
         "window_boundary",
         "window_exhausted",
@@ -1306,6 +1308,14 @@ def test_follow_up_requires_reserved_recent_delivery(
                         else "assistant",
                         agent=None if case in ("later_user", "later_pending_user") else "agent",
                         content=[],
+                    ).model_copy(
+                        update={
+                            "execution_input": (
+                                None
+                                if case == "later_legacy_assistant"
+                                else case == "later_assistant_input"
+                            )
+                        }
                     ),
                     created_by=actor.user_id
                     if case in ("later_user", "later_pending_user", "later_authored_assistant")
@@ -1408,7 +1418,7 @@ def test_follow_up_requires_reserved_recent_delivery(
     # _with_ask reads the newly created ticket; proof adds at most one keyed event read.
     assert len(event_reads) <= (1 if case in ("explicit_caller", "no_evidence") else 2)
     input_reads = [sql for sql in statements if "FROM conversation_items" in sql]
-    assert len(input_reads) <= (0 if case in ("explicit_caller", "no_evidence") else 1)
+    assert len(input_reads) <= (0 if case in ("explicit_caller", "no_evidence") else 2)
     assert all(
         "ORDER BY conversation_items.position DESC" in sql and "LIMIT" in sql
         for sql in input_reads

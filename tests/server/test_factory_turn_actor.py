@@ -86,11 +86,10 @@ async def _deliver_runner_events(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("author", [None, "author@example.test"])
-async def test_execution_input_requires_a_user_message(db_uri: str, author: str | None) -> None:
+async def test_trusted_ticket_delivery_only_accepts_user_input(db_uri: str) -> None:
     store = SqlAlchemyConversationStore(db_uri)
     conversation = store.create_conversation()
-    sent: list[httpx.Request] = []
+    sent = []
 
     def answer(request: httpx.Request) -> httpx.Response:
         sent.append(request)
@@ -104,11 +103,11 @@ async def test_execution_input_requires_a_user_message(db_uri: str, author: str 
                 conversation.id,
                 conversation,
                 SessionEventInput(
-                    type="message", data={"role": "assistant", "model": "agent", "content": []}
+                    type="message", data={"role": "assistant", "agent": "worker", "content": []}
                 ),
                 store,
                 runner,
-                created_by=author,
+                ticket_delivery=conversation.id,
             )
     assert raised.value.code == ErrorCode.INVALID_INPUT
     assert not sent

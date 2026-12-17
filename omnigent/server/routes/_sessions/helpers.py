@@ -9535,6 +9535,9 @@ def _stable_id_reuse_is_exact_retry(
         )
     persisted_payload = persisted.data.model_dump(mode="json", by_alias=True)
     request_payload = item.data.model_dump(mode="json", by_alias=True)
+    # Input classification does not change the body of a retry across server versions.
+    persisted_payload.pop("execution_input", None)
+    request_payload.pop("execution_input", None)
     # A server stamps the runtime origin and an older or newer one may not, so a
     # retry must not read as a different body over that stamp alone.
     if {persisted_payload.get("origin"), request_payload.get("origin")} <= {
@@ -10190,6 +10193,8 @@ def _extract_persistent_item_from_sse(
         )
         return None
 
+    if isinstance(data, MessageData) and data.role == "assistant":
+        data = data.model_copy(update={"execution_input": False})
     return NewConversationItem(
         type=item_type,
         response_id=response_id or f"turn_{uuid.uuid4().hex}",
@@ -10691,7 +10696,7 @@ async def _flush_relay_text(
                     "agent": model_id or "unknown",
                     "content": [{"type": "output_text", "text": text}],
                 },
-            ),
+            ).model_copy(update={"execution_input": False}),
         )
         persisted = await asyncio.to_thread(conversation_store.append, session_id, [item])
     except Exception:  # noqa: BLE001
