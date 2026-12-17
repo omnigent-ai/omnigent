@@ -1097,6 +1097,8 @@ def _note_agy_trust_prompt(bridge_dir: Path, *, workspace: str, pane_pid: str) -
 
     The note keeps the launch id, the pane pid, and the isolated ``trustedWorkspaces``
     as they are now, so a later readiness check can tell the user's answer apart.
+    The first note for a launch's pane is kept: a later one could be read just after
+    the user answered, from a screen captured just before.
     Best-effort: without a launch id or a readable list, no note is written.
 
     :param bridge_dir: Native Antigravity bridge directory.
@@ -1110,6 +1112,14 @@ def _note_agy_trust_prompt(bridge_dir: Path, *, workspace: str, pane_pid: str) -
             "Not noting agy's trust menu in %s: its launch or trust list is unknown", bridge_dir
         )
         return
+    note_path = bridge_dir / _TRUST_PENDING_FILE
+    with contextlib.suppress(FileNotFoundError):
+        noted = _read_owned_json_object(note_path)
+        if noted is not None and (noted.get("launch_id"), noted.get("pane_pid")) == (
+            launch_id,
+            pane_pid,
+        ):
+            return
     note: dict[str, object] = {
         "launch_id": launch_id,
         "pane_pid": pane_pid,
@@ -1117,7 +1127,7 @@ def _note_agy_trust_prompt(bridge_dir: Path, *, workspace: str, pane_pid: str) -
         "workspace": workspace,
     }
     try:
-        _write_private_json(bridge_dir / _TRUST_PENDING_FILE, note)
+        _write_private_json(note_path, note)
     except OSError:
         _logger.warning("Could not note agy's trust menu in %s", bridge_dir, exc_info=True)
 
