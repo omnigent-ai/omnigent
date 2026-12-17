@@ -9,12 +9,14 @@ import pytest
 from fastapi import HTTPException
 
 from omnigent.db.utils import now_epoch
+from omnigent.errors import ErrorCode
 from omnigent.onboarding.sandboxes.base import OwnerCredentialMissingError
 from omnigent.onboarding.sandboxes.databricks_sandbox import DatabricksSandboxLauncher
 from omnigent.server.managed_hosts import (
     DATABRICKS_MANAGED_TOKEN_TTL_S,
     ManagedSandboxConfig,
     ManagedSandboxDeployment,
+    ManagedWakeRefusedError,
     build_owner_launcher,
     launch_managed_host,
     parse_sandbox_config,
@@ -198,11 +200,13 @@ async def test_resume_for_an_unconnected_owner_is_a_409_and_keeps_the_host(
     _dormant_owner_host(host_store)
     cfg = _owner_deployment({"databricks": lambda _user: None})
 
-    with pytest.raises(HTTPException) as info:
+    with pytest.raises(ManagedWakeRefusedError) as info:
         await resume_managed_host(_DORMANT_HOST_ID, host_store, cfg)
 
-    assert info.value.status_code == 409
-    assert "Connect Databricks" in str(info.value.detail)
+    # Coded, so a message waiting on the wake answers 409 rather than 503.
+    assert info.value.http_status == 409
+    assert info.value.code == ErrorCode.CONFLICT
+    assert "Connect Databricks" in info.value.message
     _assert_dormant_host_kept(host_store)
 
 

@@ -18,6 +18,7 @@ from omnigent.onboarding.sandboxes.base import (
     SandboxGoneError,
     SandboxHostLauncher,
     SandboxLauncher,
+    SandboxLimitReachedError,
 )
 from omnigent.onboarding.sandboxes.bootstrap import (
     DEFAULT_SANDBOX_NAME,
@@ -73,6 +74,7 @@ __all__ = [
     "SandboxHostLauncher",
     "SandboxInfo",
     "SandboxLauncher",
+    "SandboxLimitReachedError",
     "SandboxProviderContribution",
     "SandboxProviderMetadata",
     "SandboxProviderPluginState",

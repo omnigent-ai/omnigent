@@ -3399,9 +3399,11 @@ class _SessionUnreachableError(RuntimeError):
 
 
 def _is_unreachable_session(exc: Exception) -> bool:
-    """Unreachable sessions are expected until the owner reconnects or wakes them."""
+    """Unreachable sessions are expected until the owner reconnects, wakes them, or
+    frees a sandbox under their limit."""
     return isinstance(exc, _SessionUnreachableError) or (
-        isinstance(exc, OmnigentError) and exc.code == ErrorCode.RUNNER_UNAVAILABLE
+        isinstance(exc, OmnigentError)
+        and exc.code in (ErrorCode.RUNNER_UNAVAILABLE, ErrorCode.SANDBOX_LIMIT_REACHED)
     )
 
 

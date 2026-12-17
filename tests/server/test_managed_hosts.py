@@ -25,9 +25,11 @@ from pydantic import BaseModel, TypeAdapter
 
 from omnigent.db.utils import builtin_agent_id, generate_agent_id, now_epoch
 from omnigent.entities.agent import Agent
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.onboarding.sandboxes.base import (
     SandboxGoneError,
     SandboxHostLauncher,
+    SandboxLimitReachedError,
     render_host_config_write_command,
 )
 from omnigent.onboarding.sandboxes.blaxel import managed_token_ttl_s as blaxel_managed_token_ttl_s
@@ -58,6 +60,7 @@ from omnigent.server.managed_hosts import (
     ManagedLaunchTracker,
     ManagedSandboxConfig,
     ManagedSandboxDeployment,
+    ManagedWakeRefusedError,
     RepoWorkspace,
     build_owner_launcher,
     host_resume_supported,
@@ -4912,6 +4915,79 @@ async def test_resume_managed_host_noops_for_non_resumable_provider(db_uri: str)
         host_store.resolve_launch_token("249d058fbcde7b2ce941479cdb8c82d7", "tok-resume-noop")
         is not None
     )
+
+
+class _LimitRefusingIsloLauncher(_IsloFakeLauncher):
+    """Resumable fake whose provider refuses the wake: its owner is at their sandbox limit."""
+
+    def resume(self, sandbox_id: str) -> None:
+        raise SandboxLimitReachedError(
+            "Sandbox limit reached: you already run 2 sandboxes; the limit is 2. "
+            "Stop or delete one, then try again."
+        )
+
+
+async def test_resume_managed_host_limit_refusal_is_coded_and_keeps_the_host(
+    db_uri: str,
+) -> None:
+    """An owner-limit refusal is a coded 409 the waiting request can answer, not a 502."""
+    host_store = HostStore(db_uri)
+    host_store.register_managed_host(
+        host_id="7d3c2b1a0f9e8d7c6b5a493827161504",
+        name="managed-resume-limit",
+        user_id=_OWNER,
+        token="tok-resume-limit",
+        provider="islo",
+        sandbox_id="sb-resume-limit",
+        token_expires_at=now_epoch() + 3600,
+    )
+    fake = _LimitRefusingIsloLauncher(can_resume=True)
+
+    with pytest.raises(ManagedWakeRefusedError) as exc:
+        await resume_managed_host(
+            "7d3c2b1a0f9e8d7c6b5a493827161504", host_store, _injected_config(fake)
+        )
+
+    assert exc.value.code == ErrorCode.SANDBOX_LIMIT_REACHED
+    assert exc.value.http_status == 409
+    # The provider's own text, behind the prefix every wake failure carries.
+    assert exc.value.message == (
+        "managed host wake failed: Sandbox limit reached: you already run 2 sandboxes; "
+        "the limit is 2. Stop or delete one, then try again."
+    )
+    assert fake.host_starts == []
+    host = host_store.get_host("7d3c2b1a0f9e8d7c6b5a493827161504")
+    assert host is not None
+    assert host.status == "offline"
+    assert host.sandbox_id == "sb-resume-limit"
+
+
+async def test_launch_rendezvous_answers_a_recorded_refusal_code() -> None:
+    """A waiting request answers a coded refusal with its code, any other failure with 503."""
+    from omnigent.server.routes._sessions.helpers import _await_settled_managed_launch
+
+    tracker = ManagedLaunchTracker()
+    tracker.begin("conv_limit")
+    tracker.fail("conv_limit", "managed host wake failed: limit", code="sandbox_limit_reached")
+    tracker.begin("conv_other")
+    tracker.fail("conv_other", "managed host wake failed: boom")
+
+    limit = tracker.get("conv_limit")
+    other = tracker.get("conv_other")
+    assert limit is not None and other is not None
+    assert limit.error_code == "sandbox_limit_reached"
+    assert other.error_code is None
+    with pytest.raises(OmnigentError) as refused:
+        await _await_settled_managed_launch(limit)
+    assert refused.value.code == ErrorCode.SANDBOX_LIMIT_REACHED
+    assert refused.value.http_status == 409
+    assert refused.value.message == (
+        "The session's managed sandbox failed to launch: managed host wake failed: limit"
+    )
+    with pytest.raises(OmnigentError) as unavailable:
+        await _await_settled_managed_launch(other)
+    assert unavailable.value.code == ErrorCode.RUNNER_UNAVAILABLE
+    assert unavailable.value.http_status == 503
 
 
 async def test_resume_managed_host_failure_preserves_existing_row_and_token(db_uri: str) -> None:
