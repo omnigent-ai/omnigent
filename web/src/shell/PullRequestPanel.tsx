@@ -2052,15 +2052,20 @@ export function PullRequestPanelDetails({
       // TODO: offer a "Create PR" action here once the panel can open PRs.
       // No account selector here: the repo resolved, so the account is correct —
       // this is a genuine "no PR yet", not a misconfiguration to fix.
+      // The branch is the workspace checkout's HEAD, which agents working in
+      // other worktrees never move, so it's context rather than the title.
       return (
         <PullRequestEmptyState
           icon={GitPullRequestIcon}
-          title={
-            <>
-              No open PR for <span className="font-mono">{panelState.branch ?? "this branch"}</span>
-            </>
-          }
+          title="No PR linked to this session"
           hint="Pull requests created in this session appear here. You can also link an existing PR."
+          note={
+            panelState.branch && (
+              <span className="text-xs">
+                Workspace checkout: <span className="font-mono">{panelState.branch}</span>
+              </span>
+            )
+          }
         >
           {emptyStateAction}
         </PullRequestEmptyState>
