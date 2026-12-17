@@ -127,6 +127,22 @@ def require_sharing_mode_allows_grant(
         )
 
 
+def require_session_sharing_enabled(sharing_disabled: bool) -> None:
+    """Raise when the session itself refuses new shares.
+
+    A session's own setting, apart from the server's sharing mode: only new grants
+    are refused, so listing and revoking the grants made earlier still work.
+
+    :param sharing_disabled: The session's ``sharing_disabled`` setting.
+    :raises OmnigentError: ``FORBIDDEN`` when the session refuses new shares.
+    """
+    if sharing_disabled:
+        raise OmnigentError(
+            "Sharing has been disabled for this session.",
+            code=ErrorCode.FORBIDDEN,
+        )
+
+
 def require_public_grant_allowed(state: Any, *, level: int) -> None:
     """Raise unless a ``__public__`` grant at *level* is allowed.
 
