@@ -19,7 +19,7 @@ from omnigent.db.compression import CompressedText
 from omnigent.db.db_models import PULL_REQUEST_SUMMARY_MAX_STORED_BYTES, SqlConversationMetadata
 from omnigent.db.utils import _build_alembic_config, clear_engine_cache
 
-_PREVIOUS = "6f11a0d98172"
+_PREVIOUS = "c41f7a92d5b6"
 _REVISION = "6b0151858a64"
 _TABLE = "omnigent_conversation_metadata"
 _COLUMN = "pull_request_summary"

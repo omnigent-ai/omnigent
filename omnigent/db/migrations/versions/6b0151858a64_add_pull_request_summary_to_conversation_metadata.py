@@ -1,7 +1,7 @@
 """Add pull_request_summary to conversation metadata.
 
 Revision ID: 6b0151858a64
-Revises: 6f11a0d98172
+Revises: c41f7a92d5b6
 
 Adds a nullable, compressed ``pull_request_summary`` column to
 ``omnigent_conversation_metadata``: a few hundred bytes holding a session's
@@ -33,7 +33,7 @@ from alembic import op
 from sqlalchemy.dialects.mysql import VARBINARY
 
 revision: str = "6b0151858a64"
-down_revision: str | None = "6f11a0d98172"
+down_revision: str | None = "c41f7a92d5b6"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
