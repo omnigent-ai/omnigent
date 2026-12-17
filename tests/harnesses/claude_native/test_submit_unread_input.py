@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -21,6 +22,10 @@ def test_unread_input_bytes_counts_keystrokes_the_program_has_not_read() -> None
         follower_path = os.ttyname(follower)
         assert bridge._unread_input_bytes(follower_path) == 0
         os.write(controller, b"\r")
+        # The kernel moves the byte to the follower's input queue asynchronously.
+        deadline = time.monotonic() + 2.0
+        while bridge._unread_input_bytes(follower_path) == 0 and time.monotonic() < deadline:
+            time.sleep(0.01)
         assert bridge._unread_input_bytes(follower_path) == 1
         os.read(follower, 1)
         assert bridge._unread_input_bytes(follower_path) == 0
@@ -31,9 +36,13 @@ def test_unread_input_bytes_counts_keystrokes_the_program_has_not_read() -> None
     assert bridge._unread_input_bytes("/dev/no-such-terminal") == 0
 
 
-@pytest.mark.parametrize("stall_s", [60.0, None], ids=["recovers", "never-reads"])
+@pytest.mark.parametrize(
+    "stall_s,clears_s",
+    [(60.0, 60.0), (None, None), (119.5, 121.0)],
+    ids=["recovers", "never-reads", "reads-just-before-the-ceiling"],
+)
 def test_unread_submit_enter_extends_the_wait_without_more_enters(
-    monkeypatch: pytest.MonkeyPatch, stall_s: float | None
+    monkeypatch: pytest.MonkeyPatch, stall_s: float | None, clears_s: float | None
 ) -> None:
     elapsed = 0.0
     enters = 0
@@ -45,6 +54,9 @@ def test_unread_submit_enter_extends_the_wait_without_more_enters(
     def stalled() -> bool:
         return stall_s is None or elapsed < stall_s
 
+    def draft_visible() -> bool:
+        return clears_s is None or elapsed < clears_s
+
     def run_tmux(_socket: str, *args: str) -> None:
         nonlocal enters
         enters += args[-1] == "Enter"
@@ -55,18 +67,19 @@ def test_unread_submit_enter_extends_the_wait_without_more_enters(
     monkeypatch.setattr(bridge, "_pane_tty", lambda *_args: "/dev/pts/fake")
     monkeypatch.setattr(bridge, "_unread_input_bytes", lambda _tty: 1 if stalled() else 0)
     monkeypatch.setattr(
-        bridge, "_capture_pane", lambda *_args: _composer_pane(_DRAFT if stalled() else "")
+        bridge, "_capture_pane", lambda *_args: _composer_pane(_DRAFT if draft_visible() else "")
     )
     verify = lambda: bridge._verify_submit_accepted(  # noqa: E731
         "/unused/socket", "main", needle=_DRAFT, what="submitted message"
     )
 
-    if stall_s is None:
+    if clears_s is not None and clears_s <= bridge._SUBMIT_UNREAD_INPUT_TIMEOUT_S:
+        assert verify() is True
+        assert elapsed == pytest.approx(clears_s, abs=1.0)
+    else:
+        # Reaching the ceiling after unread input stays ambiguous, never "not delivered".
         with pytest.raises(bridge.ClaudeInputUnread, match="may run when Claude recovers"):
             verify()
         assert elapsed == pytest.approx(bridge._SUBMIT_UNREAD_INPUT_TIMEOUT_S, abs=1.0)
-    else:
-        assert verify() is True
-        assert elapsed == pytest.approx(stall_s, abs=1.0)
-    # The first submit Enter was still queued the whole time, so none was re-sent.
+    # The first submit Enter was queued until Claude read it, so none was re-sent.
     assert enters == 0

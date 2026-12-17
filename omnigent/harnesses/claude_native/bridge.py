@@ -5901,8 +5901,8 @@ def _verify_submit_accepted(
         ``False`` when it is still there after the full window.
     :raises ClaudeSubmitBlockedUnconfirmed: A fresh matching refusal appeared;
         ownership of the web input remains unconfirmed.
-    :raises ClaudeInputUnread: Claude still had not read the submit Enter
-        at the total ceiling; it may run the message when it recovers.
+    :raises ClaudeInputUnread: The wait reached the total ceiling after Claude
+        left its input unread; it may run the message when it recovers.
     :raises RuntimeError: Pane capture remains unavailable after submitting;
         delivery cannot be confirmed safely.
     """
@@ -5913,7 +5913,9 @@ def _verify_submit_accepted(
     retries = 0
     polls = 0
     pane = ""
-    pane_tty = _pane_tty(socket_path, tmux_target)
+    # Looked up only once the draft outlasts a poll, so a prompt submit costs nothing extra.
+    pane_tty: str | None = None
+    pane_tty_known = False
     input_unread = False
     unread_s = 0.0
     last_poll = start
@@ -5928,7 +5930,6 @@ def _verify_submit_accepted(
         if input_unread:
             unread_s += poll_time - last_poll
         last_poll = poll_time
-        input_unread = bool(_unread_input_bytes(pane_tty))
         delivery_diagnostics.record_submit_composer(pane=pane, box_reader=_composer_box)
         if (
             bridge_dir is not None
@@ -5971,6 +5972,10 @@ def _verify_submit_accepted(
                     time.monotonic() - start,
                 )
             return True
+        if not pane_tty_known:
+            pane_tty = _pane_tty(socket_path, tmux_target)
+            pane_tty_known = True
+        input_unread = bool(_unread_input_bytes(pane_tty))
         now = time.monotonic()
         if not warned and now - start >= _SUBMIT_SLOW_ACCEPT_WARN_S:
             warned = True
@@ -6003,11 +6008,12 @@ def _verify_submit_accepted(
         polls=polls,
     )
     delivery_diagnostics.record_details(submit_unread_input_ms=round(unread_s * 1000))
-    if input_unread:
+    # Past the total ceiling Claude may have just read the Enter without repainting.
+    if input_unread or time.monotonic() - start >= _SUBMIT_UNREAD_INPUT_TIMEOUT_S:
         raise ClaudeInputUnread(
-            f"Claude Code had still not read its terminal input after "
-            f"{_SUBMIT_UNREAD_INPUT_TIMEOUT_S:.0f}s, so the {what} is queued there and "
-            "may run when Claude recovers. Check the terminal before resending it."
+            f"Claude Code was not reading its terminal input for most of "
+            f"{_SUBMIT_UNREAD_INPUT_TIMEOUT_S:.0f}s, so the {what} may still be queued there "
+            "and may run when Claude recovers. Check the terminal before resending it."
         )
     if not pane.strip():
         raise RuntimeError(
