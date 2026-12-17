@@ -49,6 +49,7 @@ from omnigent.factory.identity_store import (
     reviewer_settings,
 )
 from omnigent.factory.project_settings import factory_settings, validate_reviewers
+from omnigent.factory.role_agents import forget_role_agent, minted_role_agent_id
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.ticket_store import parse_id
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
@@ -309,22 +310,34 @@ def create_identity(
     session_overrides: Mapping[str, Any] | None = None,
     agent_id: object = UNCHANGED_AGENT,
 ) -> dict[str, Any]:
-    """Add an identity (Manager or more); an agent's is marked as agent-created."""
+    """Add an identity (Manager or more); an agent's is marked as agent-created.
+
+    A role no one gives an agent gets its own, a copy of the one it would run
+    anyway; a chosen agent stays by reference (see :mod:`omnigent.factory.role_agents`).
+    """
     _require_level(caller, LEVEL_MANAGE, "Adding an identity")
     factory.require_coordination(caller.source_session_id, "Adding identities")
     agent_id, session_overrides = identity_agent_input(agent_id, session_overrides)
     # Anyone else is refused the key itself by the store.
     if isinstance(agent_id, str) and _owner_in_person(caller):
         require_identity_agent(factory, caller.project, agent_id, name)
-    identity = factory.identities.create_identity(
-        caller.project.id,
-        actor_user_id=caller.principal_id,
-        name=name,
-        instructions=instructions,
-        session_overrides=session_overrides,
-        created_by_session_id=caller.source_session_id,
-        agent_id=agent_id,
-    )
+    minted = None
+    if not isinstance(agent_id, str):
+        minted = minted_role_agent_id(factory, caller.project, name)
+    try:
+        identity = factory.identities.create_identity(
+            caller.project.id,
+            actor_user_id=caller.principal_id,
+            name=name,
+            instructions=instructions,
+            session_overrides=session_overrides,
+            created_by_session_id=caller.source_session_id,
+            agent_id=agent_id,
+            minted_agent_id=minted,
+        )
+    except Exception:
+        forget_role_agent(factory, caller.project, minted)
+        raise
     return _view(factory, caller, identity)
 
 
@@ -363,6 +376,9 @@ def update_identity(
                 key: value for key, value in session_overrides.items() if key != "agent_id"
             }
     agent_id, session_overrides = identity_agent_input(agent_id, session_overrides)
+    if agent_id is not UNCHANGED_AGENT:
+        # A replaced agent may be the role's own minted copy, which nothing else runs.
+        current = current or factory.identities.get_identity(caller.project.id, identity_id)
     if isinstance(agent_id, str) and _owner_in_person(caller):
         current = current or factory.identities.get_identity(caller.project.id, identity_id)
         if current is None:
@@ -398,6 +414,8 @@ def update_identity(
     )
     if identity is None:
         raise _identity_not_found()
+    if agent_id is not UNCHANGED_AGENT and current is not None:
+        forget_role_agent(factory, caller.project, current.agent_id)
     return _view(factory, caller, identity)
 
 
@@ -407,6 +425,7 @@ def delete_identity(
     """Delete a non-Lead identity (a Manager in person); its sessions stay in the project."""
     _require_level(caller, LEVEL_MANAGE, "Deleting an identity", human_only=True)
     key = identity_key(identity_id)
+    identity = None if key is None else factory.identities.get_identity(caller.project.id, key)
     if key is None or not factory.identities.delete_identity(
         caller.project.id,
         key,
@@ -414,6 +433,7 @@ def delete_identity(
         by_agent=caller.source_session_id is not None,
     ):
         raise _identity_not_found()
+    forget_role_agent(factory, caller.project, identity.agent_id if identity else None)
     return {"object": "project.identity.deleted", "id": api_identity_id(key), "deleted": True}
 
 

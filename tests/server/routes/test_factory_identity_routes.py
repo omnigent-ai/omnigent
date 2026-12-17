@@ -868,8 +868,13 @@ async def test_identity_start_inherits_project_launch_defaults(
     assert started.status_code == 200, started.text
     assert started.json()["created"] is True
     inherited = resolved[0]
+    # The role got its own agent at creation, a copy of the project's default.
+    stored = app.state.factory.identities.get_identity(project_id, identity_id)
+    assert stored is not None and stored.agent_id is not None and stored.agent_id != agent_id
+    minted = app.state.factory.agent_store.get_for_factory(stored.agent_id)
+    assert minted is not None and minted.name == "role"
     assert (inherited.agent_id, inherited.host_id, inherited.workspace) == (
-        agent_id,
+        stored.agent_id,
         "saved-host",
         "/work/project",
     )

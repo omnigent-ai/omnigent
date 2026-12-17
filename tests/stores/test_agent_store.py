@@ -1034,21 +1034,36 @@ def test_project_agent_pages_and_promotions_keep_ordinary_reads_unchanged(
     project, other_project = uuid.uuid4().hex, uuid.uuid4().hex
     personal = _user_agent(agent_store, "personal")
 
-    def in_project(name: str, project_id: str = project, owner: str = _OWNER) -> Agent:
+    def in_project(
+        name: str,
+        project_id: str = project,
+        owner: str = _OWNER,
+        description: str | None = None,
+    ) -> Agent:
         agent_id = uuid.uuid4().hex
         return agent_store.create_project_agent(
-            agent_id, name, f"{agent_id}/{_SHA}", owner=owner, project_id=project_id
+            agent_id,
+            name,
+            f"{agent_id}/{_SHA}",
+            owner=owner,
+            project_id=project_id,
+            description=description,
         )
 
     first, second = in_project("first"), in_project("second")
     in_project("elsewhere", other_project)
     in_project("bobs", owner="bob@example.com")
+    role_agent = in_project("role-agent", description="Factory role agent: Reviewer")
     assert (first.project_id, personal.project_id) == (project, None)
 
     page = agent_store.list_project_agents(_OWNER, project, limit=1)
-    assert _names(page) == ["second"] and page.has_more
+    assert _names(page) == ["role-agent"] and page.has_more
     rest = agent_store.list_project_agents(_OWNER, project, limit=1, after=page.last_id)
-    assert _names(rest) == ["first"] and not rest.has_more
+    assert _names(rest) == ["second"] and rest.has_more
+    tail = agent_store.list_project_agents(_OWNER, project, limit=1, after=rest.last_id)
+    assert _names(tail) == ["first"] and not tail.has_more
+    # Agents the owner forked into the project stay in the personal list; the ones
+    # Factory minted for a role don't, since each exists for one role.
     assert _names(agent_store.list_user_agents(_OWNER)) == [
         "elsewhere",
         "second",
@@ -1078,4 +1093,13 @@ def test_project_agent_pages_and_promotions_keep_ordinary_reads_unchanged(
         "first",
         "personal",
     ]
-    assert _names(agent_store.list_project_agents(_OWNER, project)) == ["first"]
+    assert _names(agent_store.list_project_agents(_OWNER, project)) == ["role-agent", "first"]
+    unmarked = agent_store.promote_project_agent(role_agent.id, owner=_OWNER, project_id=project)
+    assert unmarked is not None and unmarked.project_id is None
+    assert _names(agent_store.list_user_agents(_OWNER)) == [
+        "role-agent",
+        "elsewhere",
+        "second",
+        "first",
+        "personal",
+    ]

@@ -27,6 +27,7 @@ from omnigent.factory.identity_store import (
 )
 from omnigent.factory.module import gate
 from omnigent.factory.project_settings import factory_settings
+from omnigent.factory.role_agents import forget_role_agent
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.session_defaults import _validate_model
 from omnigent.factory.session_overlay import (
@@ -452,6 +453,9 @@ def create_identity_placement_router(access: FactoryAccess) -> APIRouter:
         current = _own(identity)
         if not saved:
             return JSONResponse(status_code=409, content={"current": current})
+        if current["agent_id"] != body.expected.agent_id:
+            # A replaced agent may be the role's own minted copy, which nothing else runs.
+            forget_role_agent(factory, caller.project, body.expected.agent_id)
         for key, value in current.items():
             if value != getattr(body.expected, key):
                 _logger.info(

@@ -299,10 +299,14 @@ async def test_role_creation_starts_once_with_the_creators_authority(
     session = store.get_conversation(identity.active_session_id)
     assert session is not None
     assert store.get_session_owner(session.id, owner_only=True) == ALICE
+    # The role runs its own agent, a copy of the project's default minted at creation.
+    assert identity.agent_id is not None and identity.agent_id != PROJECT_AGENT_ID
+    minted = app.state.factory.agent_store.get_for_factory(identity.agent_id)
+    assert minted is not None and minted.project_id == project_id
     assert (session.project_id, session.host_id, session.agent_id, session.workspace) == (
         project_id,
         config["host_id"],
-        PROJECT_AGENT_ID,
+        identity.agent_id,
         "/work/p",
     )
     assert session.labels[PROJECT_IDENTITY_LABEL_KEY] == identity.id
@@ -5508,7 +5512,19 @@ async def test_role_start_distinguishes_an_absent_agent_from_a_deleted_selection
             started.json()["session_id"]
         )
         assert session is not None
-        assert session.agent_id == (PROJECT_AGENT_ID if project_default else NATIVE_AGENT_ID)
+        stored = app.state.factory.identities.get_identity(pid, role.json()["id"])
+        assert stored is not None
+        # A role created with no agent of its own runs the project's default, as a
+        # copy minted for it; one whose chosen agent was deleted falls back to the
+        # default itself, and a project without one resolves the native default.
+        expected = (
+            stored.agent_id
+            if not saved_agent and project_default
+            else PROJECT_AGENT_ID
+            if project_default
+            else NATIVE_AGENT_ID
+        )
+        assert session.agent_id == expected
 
 
 # Guards that a sandbox project's role launches its own sandbox; missed because role starts

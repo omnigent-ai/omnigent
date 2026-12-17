@@ -1,0 +1,203 @@
+"""Every Factory project role gets its own agent, minted from the one it would run."""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory import identities
+from omnigent.factory.access import FactoryCaller
+from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+from omnigent.factory.role_agents import MINTED_AGENT_MARKER, mint_lead_agent
+from omnigent.factory.runtime import FactoryRuntime
+from omnigent.factory.share_provider import SqlProjectShareProvider
+from omnigent.runtime.agent_cache import AgentCache
+from omnigent.server.auth import LEVEL_MANAGE
+from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+from omnigent.stores.artifact_store.local import LocalArtifactStore
+from omnigent.stores.conversation_store.sqlalchemy_store import (
+    SqlAlchemyConversationStore,
+)
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.session import bundle_files
+
+OWNER, MANAGER = "owner@example.com", "manager@example.com"
+
+_SPEC = b"spec_version: 1\nname: default-agent\nexecutor:\n  config:\n    harness: claude-native\n"
+
+
+def _agent(agents: SqlAlchemyAgentStore, artifacts: LocalArtifactStore, name: str) -> str:
+    """An agent with a real bundle: a server one, like the seeded native agents."""
+    agent_id = uuid.uuid4().hex
+    artifacts.put(f"{agent_id}/bundle", bundle_files({"config.yaml": _SPEC}))
+    agents.create(agent_id, name, f"{agent_id}/bundle")
+    return agent_id
+
+
+@pytest.fixture
+def board(
+    db_uri: str, tmp_path: Path
+) -> Iterator[tuple[FactoryRuntime, str, SqlAlchemyAgentStore, LocalArtifactStore, str]]:
+    """Alice's opted-in project with a default agent its roles would run."""
+    project = SqlAlchemyProjectStore(db_uri).create(uuid.uuid4().hex, "Board", OWNER)
+    artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
+    agents = SqlAlchemyAgentStore(db_uri)
+    default = _agent(agents, artifacts, "default-agent")
+    factory = FactoryRuntime(
+        db_uri,
+        enabled_for=lambda _owner: True,
+        access_provider=SqlProjectShareProvider(db_uri),
+        project_store=SqlAlchemyProjectStore(db_uri),
+        conversation_store=SqlAlchemyConversationStore(db_uri),
+        agent_store=agents,
+        agent_cache=AgentCache(artifacts, tmp_path / "cache"),
+        artifact_store=artifacts,
+    )
+    updated = SqlAlchemyProjectStore(db_uri).update(
+        project.id, user_id=OWNER, config={"agent_id": default}
+    )
+    enabled = factory.settings.update(project.id, actor_user_id=OWNER, changes={"enabled": True})
+    assert updated is not None and enabled is not None
+    yield factory, project.id, agents, artifacts, default
+    factory.close()
+
+
+def _caller(factory: FactoryRuntime, project_id: str, person: str = OWNER) -> FactoryCaller:
+    project = factory.project(project_id)
+    assert project is not None
+    return FactoryCaller(person, project, LEVEL_MANAGE)
+
+
+def _role(
+    factory: FactoryRuntime, caller: FactoryCaller, name: str, **body: Any
+) -> dict[str, Any]:
+    return identities.create_identity(factory, caller, name=name, **body)
+
+
+def _minted(factory: FactoryRuntime, project_id: str, agent_id: str) -> Any:
+    agent = factory.agent_store.get_for_factory(agent_id)
+    assert agent is not None
+    assert agent.project_id == project_id and agent.description is not None
+    assert agent.description.startswith(MINTED_AGENT_MARKER)
+    return agent
+
+
+def test_each_new_role_gets_its_own_agent(board: Any) -> None:
+    factory, project_id, agents, artifacts, default = board
+    owner, manager = _caller(factory, project_id), _caller(factory, project_id, MANAGER)
+    mint_lead_agent(factory, factory.project(project_id), OWNER)
+    lead = factory.identities.get_identity(project_id, LEAD_IDENTITY_UUID)
+    assert lead is not None and lead.agent_id is not None
+    # A second pass finds the Lead's agent already set and adds nothing.
+    mint_lead_agent(factory, factory.project(project_id), OWNER)
+    again = factory.identities.get_identity(project_id, LEAD_IDENTITY_UUID)
+    assert again is not None and again.agent_id == lead.agent_id
+
+    pm, qa = _role(factory, owner, "PM"), _role(factory, manager, "QA")
+
+    def _stored(role: dict[str, Any]) -> str | None:
+        identity = factory.identities.get_identity(project_id, role["id"])
+        assert identity is not None
+        return identity.agent_id
+
+    pm_agent, qa_agent = _stored(pm), _stored(qa)
+    assert pm["agent_id"] == pm_agent  # the owner sees the reference it stored
+    ids = {lead.agent_id, pm_agent, qa_agent, default}
+    assert len(ids) == 4 and None not in ids
+    for agent_id in (pm_agent, qa_agent):
+        agent = _minted(factory, project_id, agent_id)
+        assert agent.created_by == OWNER
+        # The copy keeps the default's name and bundle contents under its own id.
+        assert agent.name == "default-agent"
+        source = agents.get(default)
+        assert source is not None
+        assert artifacts.get(agent.bundle_location) == artifacts.get(source.bundle_location)
+
+    # Sessions of a role run that role's agent, and the copy loads like its source.
+    project = factory.project(project_id)
+    assert project is not None
+    start, agent = factory.identity_session_settings(project, pm["id"], explicit=set())
+    assert start.fields["agent_id"] == pm_agent
+    assert agent is not None and agent.id == pm_agent
+    spec = factory.agent_cache.load_spec(agent.id, agent.bundle_location)
+    assert spec.name == "default-agent"
+
+    # The roles' agents belong to the project, not to the owner's own chats.
+    personal = {item.id for item in agents.list_user_agents(OWNER).data}
+    assert not {pm_agent, qa_agent, lead.agent_id} & personal
+    in_project = {item.id for item in agents.list_project_agents(OWNER, project_id).data}
+    assert {pm_agent, qa_agent, lead.agent_id} <= in_project
+
+
+def test_a_chosen_agent_stays_by_reference(board: Any) -> None:
+    factory, project_id, agents, artifacts, _default = board
+    chosen_id = uuid.uuid4().hex
+    artifacts.put(f"{chosen_id}/bundle", bundle_files({"config.yaml": _SPEC}))
+    agents.create_user_agent(chosen_id, "chosen", f"{chosen_id}/bundle", owner=OWNER)
+    before = {item.id for item in agents.list_project_agents(OWNER, project_id).data}
+    owner = _caller(factory, project_id)
+
+    role = _role(factory, owner, "QA", agent_id=chosen_id)
+    assert role["agent_id"] == chosen_id
+    chosen = agents.get_for_factory(chosen_id)
+    assert chosen is not None and chosen.project_id is None
+    # No copy was made: the project holds the same agents as before.
+    assert {item.id for item in agents.list_project_agents(OWNER, project_id).data} == before
+    personal = {item.id for item in agents.list_user_agents(OWNER).data}
+    assert chosen_id in personal
+
+
+def test_a_failed_create_leaves_no_minted_agent_behind(board: Any) -> None:
+    factory, project_id, agents, _artifacts, _default = board
+    owner = _caller(factory, project_id)
+    first = _role(factory, owner, "PM")
+    before = {item.id for item in agents.list_project_agents(OWNER, project_id).data}
+    with pytest.raises(OmnigentError) as taken:
+        _role(factory, owner, "pm")
+    assert taken.value.code == ErrorCode.ALREADY_EXISTS
+    assert {item.id for item in agents.list_project_agents(OWNER, project_id).data} == before
+    assert agents.get(first["agent_id"]) is not None
+
+
+def test_deleting_a_role_removes_its_minted_agent(board: Any) -> None:
+    factory, project_id, agents, _artifacts, default = board
+    owner = _caller(factory, project_id)
+    pm, qa = _role(factory, owner, "PM"), _role(factory, owner, "QA")
+    assert agents.get(pm["agent_id"]) is not None
+
+    identities.delete_identity(factory, owner, pm["id"])
+    assert agents.get(pm["agent_id"]) is None
+    # The default the roles copied, and a role still running its copy, stay.
+    assert agents.get(default) is not None
+    assert agents.get(qa["agent_id"]) is not None
+
+
+def test_replacing_an_agents_choice_removes_the_minted_copy(board: Any) -> None:
+    factory, project_id, agents, artifacts, _default = board
+    owner = _caller(factory, project_id)
+    role = _role(factory, owner, "PM")
+    chosen_id = uuid.uuid4().hex
+    artifacts.put(f"{chosen_id}/bundle", bundle_files({"config.yaml": _SPEC}))
+    agents.create_user_agent(chosen_id, "chosen", f"{chosen_id}/bundle", owner=OWNER)
+
+    replaced = identities.update_identity(factory, owner, role["id"], agent_id=chosen_id)
+    assert replaced["agent_id"] == chosen_id
+    assert agents.get(role["agent_id"]) is None
+
+    # Clearing the choice also drops a minted agent, leaving the role to inherit.
+    cleared_role = _role(factory, owner, "QA")
+    cleared = identities.update_identity(factory, owner, cleared_role["id"], agent_id=None)
+    assert cleared["agent_id"] is None
+    assert agents.get(cleared_role["agent_id"]) is None
+
+    # An agent another role runs, minted or not, stays when this role lets it go.
+    shared = _role(factory, owner, "Docs")
+    sharing = identities.update_identity(factory, owner, role["id"], agent_id=shared["agent_id"])
+    assert sharing["agent_id"] == shared["agent_id"]
+    identities.delete_identity(factory, owner, role["id"])
+    assert agents.get(shared["agent_id"]) is not None

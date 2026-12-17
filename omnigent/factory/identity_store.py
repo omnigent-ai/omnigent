@@ -633,8 +633,13 @@ class SqlAlchemyProjectIdentityStore:
         session_overrides: Mapping[str, Any] | None = None,
         created_by_session_id: str | None = None,
         agent_id: object = UNCHANGED_AGENT,
+        minted_agent_id: str | None = None,
     ) -> ProjectIdentity:
         """Create an identity; *created_by_session_id* marks one an agent made.
+
+        *minted_agent_id* stores the role's own agent, one Factory copied for it,
+        which is no owner-only choice: a role anyone may create still gets one.
+        A chosen *agent_id* stays owner-only, in person, as before.
 
         :raises OmnigentError: ``NOT_FOUND`` without the project, ``FORBIDDEN`` for an
             owner-only override set by anyone but the owner in person, or without a
@@ -648,7 +653,12 @@ class SqlAlchemyProjectIdentityStore:
         stored_name, stored_instructions = _name(name), _instructions(instructions)
         agent_id, session_overrides = identity_agent_input(agent_id, session_overrides)
         stored_overrides = _overrides(session_overrides or {})
-        stored_agent = _agent_reference(None if agent_id is UNCHANGED_AGENT else agent_id)
+        chosen_agent = _agent_reference(None if agent_id is UNCHANGED_AGENT else agent_id)
+        stored_agent = chosen_agent
+        if minted_agent_id is not None:
+            if stored_agent is not None:
+                raise _invalid("a role takes a chosen agent or its own, not both")
+            stored_agent = _agent_reference(minted_agent_id)
         creator = self._session_ids.to_stored(created_by_session_id)
         if created_by_session_id and creator is None:
             raise _invalid("created_by_session_id is not a session id")
@@ -668,7 +678,7 @@ class SqlAlchemyProjectIdentityStore:
                 actor_user_id,
                 creator is not None,
                 _owner_only_changes(None, stored_overrides)
-                + (["agent_id"] if stored_agent is not None else []),
+                + (["agent_id"] if chosen_agent is not None else []),
                 "set",
             )
             names = self._other_names(session, project_id, exclude_id=None)

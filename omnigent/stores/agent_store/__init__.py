@@ -284,6 +284,8 @@ class AgentStore(ABC):
     ) -> Agent | None:
         """Make *owner*'s agent in *project_id* a personal agent, so any project can use it.
 
+        One Factory minted for a role also stops reading as that role's agent.
+
         :returns: The agent, or ``None`` when *owner* has no such agent in the project.
         :raises NotImplementedError: When the store doesn't support user agents.
         """
@@ -298,7 +300,9 @@ class AgentStore(ABC):
         """
         List *owner*'s own agents, newest first, each by its own id.
 
-        Returns originals, including project agents. Legacy fork and switch copies
+        Returns originals, including project agents the owner added, but not the
+        ones Factory minted for project roles, which exist for one role, not for
+        the owner's chats. Legacy fork and switch copies
         (a bundle stored under another id) are skipped. Names may repeat: callers
         address an agent by id. Reads a bounded number of rows per call, so a page may
         hold fewer than ``limit`` agents; ``last_id`` is the last row read and

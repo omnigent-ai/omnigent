@@ -41,6 +41,17 @@ def _is_original(row: SqlAgent) -> bool:
     return is_original_agent(row.id, row.bundle_location)
 
 
+def _minted_for_role(row: SqlAgent) -> bool:
+    """Whether Factory minted this row for one project role (see factory.role_agents).
+
+    Read lazily: importing the Factory module here would cycle through the store
+    package while it loads.
+    """
+    from omnigent.factory.role_agents import MINTED_AGENT_MARKER
+
+    return isinstance(row.description, str) and row.description.startswith(MINTED_AGENT_MARKER)
+
+
 class SqlAlchemyAgentStore(AgentStore):
     """
     SQLAlchemy-backed implementation of :class:`AgentStore`.
@@ -591,6 +602,10 @@ class SqlAlchemyAgentStore(AgentStore):
             ):
                 return None
             row.project_id = None
+            # A personal agent shows in the owner's own lists, so it stops being one
+            # Factory minted for a role.
+            if _minted_for_role(row):
+                row.description = None
             row.updated_at = now_epoch()
             return sql_agent_to_entity(row)
 
@@ -604,6 +619,9 @@ class SqlAlchemyAgentStore(AgentStore):
     ) -> PagedList[Agent]:
         """
         List *owner*'s own agents, newest first (see :meth:`AgentStore.list_user_agents`).
+
+        Project agents the owner added appear; the ones Factory minted for project
+        roles don't, since each exists for one role, not for the owner's chats.
 
         One keyset seek on ``ix_agents_kind_owner_created`` reading at most
         ``_USER_AGENT_READ_CAP`` rows.
@@ -623,7 +641,12 @@ class SqlAlchemyAgentStore(AgentStore):
         limit: int,
         after: str | None,
     ) -> PagedList[Agent]:
-        """List owned originals; only a gated project listing reads the project column."""
+        """List owned originals; only a gated project listing reads the project column.
+
+        A personal listing skips the agents Factory minted for project roles; the
+        query can't filter them by ``project_id``, which ordinary agent queries
+        never name, so their description marker tells them apart in Python.
+        """
         mine = (
             SqlAgent.workspace_id == current_workspace_id(),
             SqlAgent.kind == encode_agent_kind("user"),
@@ -665,7 +688,9 @@ class SqlAlchemyAgentStore(AgentStore):
                 if len(kept) >= limit:
                     break
                 consumed += 1
-                if _is_original(row):
+                # A role's own agent exists for that role, not for the owner's chats,
+                # so only a project listing shows it.
+                if _is_original(row) and (project_id is not None or not _minted_for_role(row)):
                     kept.append(sql_agent_to_entity(row))
             last_read = read[consumed - 1].id if consumed else None
         return PagedList(
