@@ -27,7 +27,7 @@ from omnigent.native import native_bridge_common
 from omnigent.process_logging import DATA_DIR_ENV_VAR
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
     from omnigent.inner.terminal import TerminalInstance
 
@@ -3603,7 +3603,10 @@ def send_interaction_keys_via_tui(
 
 
 def interrupt_turn_via_tui(
-    bridge_dir: Path, *, timeout_s: float = _INTERRUPT_VERIFY_TIMEOUT_S
+    bridge_dir: Path,
+    *,
+    timeout_s: float = _INTERRUPT_VERIFY_TIMEOUT_S,
+    should_send: Callable[[], bool] | None = None,
 ) -> bool | None:
     """
     Stop agy's running turn with its cancel key, and wait until agy shows it stopped.
@@ -3615,9 +3618,12 @@ def interrupt_turn_via_tui(
 
     :param bridge_dir: Native Antigravity bridge directory holding ``tmux.json``.
     :param timeout_s: How long agy has to show its idle footer after the key.
-    :returns: ``None`` when no agy terminal is running; ``True`` once agy shows no
-        running turn, whether it stopped or was already idle; ``False`` when its turn
-        still runs after *timeout_s*, or a menu is up instead of agy's composer.
+    :param should_send: Asked right before the key, after the blocking pane read;
+        ``False`` (a newer turn owns agy now) types nothing and returns ``None``.
+    :returns: ``None`` when no agy terminal is running or *should_send* declines;
+        ``True`` once agy shows no running turn, whether it stopped or was already idle;
+        ``False`` when its turn still runs after *timeout_s*, or a menu is up instead of
+        agy's composer.
     :raises RuntimeError: When the pane cannot be read, agy's trust menu is up, or
         the key cannot be sent.
     """
@@ -3636,6 +3642,8 @@ def interrupt_turn_via_tui(
     if not _agy_cancel_key_reaches_composer(pane):
         # A tool approval drawn above agy's running footer would take Escape as its answer.
         return False
+    if should_send is not None and not should_send():
+        return None
     _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, _AGY_CANCEL_KEY)
     deadline = time.monotonic() + timeout_s
     while True:
