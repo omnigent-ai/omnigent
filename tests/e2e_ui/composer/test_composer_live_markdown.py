@@ -70,6 +70,9 @@ _ALIGNMENT_DRAFT = "\n".join(
 
 # Neutralizes paint so rendered glyphs can be compared pixel for pixel. Hidden
 # halves use display:none: toggling visibility can leave stale decoration paint.
+# The textarea takes the layer's 8px gutter, so both clip at the same place: a
+# glyph's antialiasing can reach past the text box's left edge (a "d" at a
+# half-pixel x with LCD smoothing), where the textarea's own box would cut it off.
 _PROBE_CSS = """
 html[data-align-probe] :is([data-testid="composer-highlight-overlay"], [data-align-clone]) {
   color: rgb(20, 20, 20) !important;
@@ -83,7 +86,12 @@ html[data-align-probe="textarea"] textarea {
   -webkit-text-fill-color: rgb(20, 20, 20) !important;
   opacity: 1 !important;
 }
-html[data-align-probe] textarea { caret-color: transparent !important; }
+html[data-align-probe] textarea {
+  caret-color: transparent !important;
+  margin-left: -8px !important;
+  padding-left: 8px !important;
+  width: calc(100% + 8px) !important;
+}
 """
 
 # Worst per-character offset between the styled layer and a plain-text clone of
