@@ -1,17 +1,9 @@
 """E2E: an answered prompt's sidebar "Needs response" tag stays cleared until the count drops.
 
-Answering a prompt subtracts it from the session's pending count in the sidebar
-at once, because the server's own count takes a moment to catch up. That
-overlay used to end a fixed 6 s after the server accepted the answer. A count
-reaching the browser later than that, as a slow session-updates rescan (4 s by
-default) or a busy server can cause, brought the tag back on a prompt the user
-had already answered. The overlay now lasts until the count drops, the answer
-fails to send, or a 30 s cap passes.
-
-The real server reports the drop within one rescan tick, which cannot tell the
-two behaviours apart. The first test therefore holds back the session-updates
-frames until it releases them, so the browser learns the count as late as a slow
-tick would tell it. The prompt, the answer and the server's count are all real.
+The browser must actually hear that drop, and one rescan tick cannot tell a count-driven hold
+from the old fixed 6 s one, so the first test holds back the session-updates frames and releases
+them once the tag's absence is confirmed past that window; the prompt, the answer and the
+server's count are all real.
 """
 
 from __future__ import annotations
@@ -28,6 +20,7 @@ from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 _APPROVAL_CARD = '[data-testid="approval-card"]'
 _UPDATES_SOCKET = re.compile(r"/v1/sessions/updates")
+_RESOLVE_URL = re.compile(r"/v1/sessions/[^/]+/elicitations/[^/]+/resolve")
 _PROMPT_TIMEOUT_MS = 15_000
 
 # The overlay used to end 6 s after the server accepted the answer; wait past that.
@@ -121,7 +114,16 @@ def _assert_stays_hidden(tag: Locator, window_ms: int, why: str) -> None:
         tag.wait_for(state="visible", timeout=window_ms)
     except PlaywrightTimeoutError:
         return
-    pytest.fail(f"{why} ({time.monotonic() - started:.1f} s after the answer)")
+    pytest.fail(f"{why} ({time.monotonic() - started:.1f} s after the answer was accepted)")
+
+
+def _assert_parked_prompt_finished(answered: threading.Thread, outcome: dict) -> None:
+    """The parked hook POST finished on its own and the server allowed the gated call."""
+    answered.join(timeout=30)
+    assert not answered.is_alive(), "the parked prompt request never finished"
+    assert "error" not in outcome, f"the parked prompt failed: {outcome.get('error')}"
+    decision = outcome["response"]["hookSpecificOutput"]["decision"]
+    assert decision["behavior"] == "allow", f"the parked prompt was not allowed: {decision}"
 
 
 @pytest.mark.timeout(120)
@@ -140,7 +142,13 @@ def test_answered_prompt_tag_stays_cleared_while_the_count_is_late(
     expect(tag).to_be_visible(timeout=_PROMPT_TIMEOUT_MS)
 
     updates.hold()
-    _pending_card(page).get_by_role("button", name="Approve", exact=True).click()
+    # The settle window starts when the server accepts the answer, not at the click,
+    # so a slow resolve POST cannot shorten the window below the old 6 s overlay.
+    with page.expect_response(_RESOLVE_URL) as resolved:
+        _pending_card(page).get_by_role("button", name="Approve", exact=True).click()
+    assert resolved.value.ok, (
+        f"the resolve call returned HTTP {resolved.value.status}, not a 2xx acceptance"
+    )
     expect(tag).to_have_count(0)
 
     _assert_stays_hidden(
@@ -157,8 +165,7 @@ def test_answered_prompt_tag_stays_cleared_while_the_count_is_late(
     updates.release()
     expect(tag).to_have_count(0)
 
-    answered.join(timeout=30)
-    assert "error" not in outcome, f"the parked prompt failed: {outcome.get('error')}"
+    _assert_parked_prompt_finished(answered, outcome)
 
 
 @pytest.mark.timeout(120)
@@ -169,8 +176,7 @@ def test_unsent_answer_brings_the_tag_back_at_once(
     """A failed submit restores the tag immediately rather than after the overlay's cap."""
     base_url, session_id = seeded_session
     unsent: list[Route] = []
-    resolve_url = re.compile(r"/v1/sessions/[^/]+/elicitations/[^/]+/resolve")
-    page.route(resolve_url, lambda route: unsent.append(route))
+    page.route(_RESOLVE_URL, lambda route: unsent.append(route))
     _open_session(page, base_url, session_id)
 
     answered, outcome = _park_prompt(base_url, session_id)
@@ -189,8 +195,7 @@ def test_unsent_answer_brings_the_tag_back_at_once(
     expect(page.get_by_text("Not sent. Couldn't send.")).to_be_visible()
 
     # Answer for real so the parked call finishes before the session is torn down.
-    page.unroute(resolve_url)
+    page.unroute(_RESOLVE_URL)
     page.get_by_role("button", name="Retry").click()
     expect(tag).to_have_count(0)
-    answered.join(timeout=30)
-    assert "error" not in outcome, f"the parked prompt failed: {outcome.get('error')}"
+    _assert_parked_prompt_finished(answered, outcome)
