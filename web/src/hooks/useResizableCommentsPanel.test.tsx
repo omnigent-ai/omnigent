@@ -1,5 +1,5 @@
 import { act, renderHook } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readPanelSizePreference } from "@/lib/panelSizePreferences";
 import {
   resetCommentsWidthStoreForTesting,
@@ -20,6 +20,22 @@ afterEach(() => {
   localStorage.clear();
   resetCommentsWidthStoreForTesting();
   setInnerWidth(originalInnerWidth);
+  vi.unstubAllGlobals();
+});
+
+describe("useResizableCommentsPanel layout", () => {
+  it.each([
+    ["a browser", false, false],
+    ["the desktop app", true, true],
+  ])("sizes the panel inline below md only in %s", (_name, desktopApp, inline) => {
+    setInnerWidth(900);
+    if (desktopApp) vi.stubGlobal("omnigentDesktop", { kind: "electron" });
+
+    const { result } = renderHook(() => useResizableCommentsPanel());
+
+    expect(result.current.isDesktop).toBe(inline);
+    expect(result.current.width).toBe(inline ? 240 : undefined);
+  });
 });
 
 describe("useResizableCommentsPanel persistence", () => {
@@ -83,5 +99,36 @@ describe("useResizableCommentsPanel drag overlay", () => {
 
     unmount();
     expect(overlaySelector()).toBeNull();
+  });
+
+  it("ends a drag on window blur and allows another resize", () => {
+    const { result } = renderHook(() => useResizableCommentsPanel());
+    const panel = document.createElement("div");
+    vi.spyOn(panel, "getBoundingClientRect").mockReturnValue({ right: 1000 } as DOMRect);
+    result.current.containerRef.current = panel;
+    const start = () =>
+      act(() =>
+        result.current.handleProps.onMouseDown({ preventDefault: () => {} } as React.MouseEvent),
+      );
+
+    start();
+    expect(overlaySelector()).not.toBeNull();
+    act(() => {
+      window.dispatchEvent(new MouseEvent("mousemove", { clientX: 700 }));
+      window.dispatchEvent(new Event("blur"));
+    });
+    expect(overlaySelector()).toBeNull();
+    expect(document.body.style.cursor).toBe("");
+    expect(document.body.style.userSelect).toBe("");
+    expect(readPanelSizePreference("commentsPanelWidthPx")).toBe(300);
+
+    start();
+    expect(overlaySelector()).not.toBeNull();
+    act(() => {
+      window.dispatchEvent(new MouseEvent("mousemove", { clientX: 600 }));
+      window.dispatchEvent(new MouseEvent("mouseup"));
+    });
+    expect(overlaySelector()).toBeNull();
+    expect(readPanelSizePreference("commentsPanelWidthPx")).toBe(400);
   });
 });

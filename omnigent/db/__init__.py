@@ -1,5 +1,8 @@
 """Database package — SQLAlchemy models and Alembic migrations."""
 
+# Registers the beta_factory_* tables on OmnigentBase.metadata, so schema builds
+# from metadata (the CockroachDB bootstrap, the create_all fallback) include them.
+from omnigent.db import beta_factory_models as _beta_factory_models  # noqa: F401
 from omnigent.db.db_models import (
     DEFAULT_WORKSPACE_ID,
     ConversationBase,

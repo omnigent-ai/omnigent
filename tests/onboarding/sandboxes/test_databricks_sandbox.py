@@ -353,8 +353,7 @@ def test_start_host_bootstraps_and_launches_with_secrets_in_envs() -> None:
         _stdout(""),  # pkill any previous host
         _stdout("/home/u/.omnigent/proxy-bearer"),  # proxy bearer write
         _stdout(""),  # bootstrap command
-        _stdout("/home/u"),  # $HOME probe
-        _stdout(""),  # mkdir workspace
+        _stdout("/home/u"),  # $HOME probe + mkdir workspace
         _stdout(""),  # host config write
         _stdout("launched\n"),  # detached host launch
     ]
@@ -373,8 +372,10 @@ def test_start_host_bootstraps_and_launches_with_secrets_in_envs() -> None:
 
     assert workspace == "/home/u/workspace"
     calls = api.exec_calls()
-    assert "pkill" in calls[0]["body"]["args"][1]
+    # A fresh sandbox has no host to stop, so the settle pause follows a kill only.
+    assert "pkill -f '[o]mnigent host' >/dev/null 2>&1 && sleep 1" in calls[0]["body"]["args"][1]
     assert calls[2]["body"]["args"][1].endswith("echo bootstrap")
+    assert len(calls) == 6
     launch = calls[-1]["body"]
     assert "setsid nohup" in launch["args"][1] and "omnigent host --server" in launch["args"][1]
     assert launch["envs"] == {
@@ -581,3 +582,37 @@ def test_exec_foreground_ctrl_c_stops_the_remote_command() -> None:
 
     (kill,) = api.exec_calls()
     assert "kill -TERM 4242" in kill["body"]["args"][1]
+
+
+def test_workspace_client_tags_user_agent(monkeypatch: pytest.MonkeyPatch) -> None:
+    import databricks.sdk
+    import databricks.sdk.config
+
+    from omnigent.version import VERSION
+
+    captured: dict[str, Any] = {"extra": []}
+
+    class _Cfg:
+        def __init__(self, **kwargs: Any) -> None:
+            captured["init"] = kwargs
+
+        def with_user_agent_extra(self, key: str, value: str) -> _Cfg:
+            captured["extra"].append((key, value))
+            return self
+
+    class _WorkspaceClient:
+        def __init__(self, *, config: Any) -> None:
+            captured["config"] = config
+
+    monkeypatch.setattr(mod, "_sandbox_sdk", lambda: None)
+    monkeypatch.setattr(databricks.sdk, "WorkspaceClient", _WorkspaceClient)
+    monkeypatch.setattr(databricks.sdk.config, "Config", _Cfg)
+
+    launcher = DatabricksSandboxLauncher()
+    launcher.bind_owner_credential(
+        lambda: {"token": "tok", "workspace_host": "https://example.cloud.databricks.com"}
+    )
+    launcher._workspace_client()
+
+    assert ("omnigent-oss", VERSION) in captured["extra"]
+    assert captured["config"] is not None

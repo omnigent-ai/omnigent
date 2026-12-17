@@ -46,6 +46,7 @@ if TYPE_CHECKING:
 
     from omnigent.server.managed_hosts import ManagedSandboxDeployment
     from omnigent.stores.artifact_store import ArtifactStore
+    from omnigent.stores.memory_store import MemoryStore
 
 logging.basicConfig(level=logging.INFO, stream=sys.stderr, force=True)
 logger = logging.getLogger("omnigent-docker")
@@ -266,49 +267,6 @@ def _select_artifact_store(resolved_config: _ResolvedConfig) -> ArtifactStore:
     return LocalArtifactStore(str(resolved_config.artifact_dir))
 
 
-def _build_local_llm_routing_client(
-    server_llm: Any,  # type: ignore[explicit-any]  # LLMConfig | None
-) -> Any | None:  # type: ignore[explicit-any]  # LLMRoutingClient | None
-    if server_llm is None:
-        return None
-    from omnigent.runtime.policies.builder import (
-        _build_policy_llm_client,
-        _resolve_server_llm_connection,
-    )
-
-    conn = _resolve_server_llm_connection(server_llm)
-    policy_client = _build_policy_llm_client(server_llm, conn)
-    if policy_client is None:
-        return None
-    from omnigent.server.smart_routing import LLMRoutingClient
-
-    return LLMRoutingClient(policy_client)
-
-
-def _build_routing(
-    cfg: dict[str, Any],
-    server_llm: Any,  # type: ignore[explicit-any]  # LLMConfig | None
-) -> tuple[Any, Any]:  # type: ignore[explicit-any]  # (RoutingClient | None, RoutingSettings)
-    """Build the routing client and settings from the ``routing:`` block.
-
-    Reuses the CLI's parser and builder so a Docker deployment honours the
-    same ``routing.*`` keys (router name, selection model, model prefixes) a
-    local server does.
-
-    :param cfg: The parsed server config mapping.
-    :param server_llm: The parsed server-level ``LLMConfig``, used for the
-        built-in judge when no external router is configured.
-    :returns: ``(routing_client, routing_settings)`` for ``RuntimeCaps``.
-    """
-    from omnigent.cli import _build_external_routing_client, parse_routing_settings
-
-    routing_cfg = cfg.get("routing")
-    settings = parse_routing_settings(routing_cfg)
-    if isinstance(routing_cfg, dict) and routing_cfg.get("provider") == "external":
-        return _build_external_routing_client(routing_cfg, settings), settings
-    return _build_local_llm_routing_client(server_llm), settings
-
-
 def _resolve_execution_timeout(cfg: dict[str, Any]) -> int:
     """Return the configured execution limit or the RuntimeCaps default."""
     return int(cfg.get("execution_timeout") or 7200)
@@ -318,6 +276,8 @@ def log_capabilities(
     sandbox_config: ManagedSandboxDeployment | None,
     github_config: object | None,
     github_store: object | None,
+    *,
+    memory_store: MemoryStore | None = None,
 ) -> None:
     """
     Log the same flags ``/v1/info`` exposes, so a missing ``sandbox:``
@@ -333,13 +293,15 @@ def log_capabilities(
     :param sandbox_config: The resolved sandbox deployment, or ``None``.
     :param github_config: The GitHub App config, or ``None``.
     :param github_store: The GitHub connection store, or ``None``.
+    :param memory_store: The constructed memory store, or ``None``.
     """
     managed = sandbox_config is not None and sandbox_config.managed_launch_supported
     logger.info(
-        "Capabilities: managed_sandboxes=%s provider=%s github_app=%s",
+        "Capabilities: managed_sandboxes=%s provider=%s github_app=%s memory_store=%s",
         managed,
         sandbox_config.default.provider if managed and sandbox_config else None,
         github_config is not None and github_store is not None,
+        type(memory_store).__name__ if memory_store is not None else None,
     )
 
 
@@ -375,6 +337,7 @@ def build_app(resolved_config: _ResolvedConfig | None = None) -> _BuiltApp:
     )
     from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
     from omnigent.stores.host_store import HostStore
+    from omnigent.stores.memory_store import create_memory_store
     from omnigent.stores.permission_store.sqlalchemy_store import (
         SqlAlchemyPermissionStore,
     )
@@ -395,6 +358,7 @@ def build_app(resolved_config: _ResolvedConfig | None = None) -> _BuiltApp:
     policy_store = SqlAlchemyPolicyStore(database_url)
     scheduled_task_store = SqlAlchemyScheduledTaskStore(database_url)
     project_store = SqlAlchemyProjectStore(database_url)
+    memory_store = create_memory_store(None, database_url, cfg.get("memory"))
     # Fail startup loud on a malformed `sandbox:` section (an operator
     # typo should not surface as a runtime 502 on the first managed
     # session); the startup catch-all below logs it.
@@ -410,14 +374,27 @@ def build_app(resolved_config: _ResolvedConfig | None = None) -> _BuiltApp:
 
     server_llm = parse_server_llm(cfg.get("llm"))
 
-    routing_client, routing_settings = _build_routing(cfg, server_llm)
+    # Same routing wiring as `omnigent server`: the external router and the
+    # built-in judge are built as a pair, not as alternatives.
+    from omnigent.cli import (
+        _build_routing_backends,
+        _parse_native_hook_allow_cache_seconds,
+        parse_routing_settings,
+    )
+
+    routing_settings = parse_routing_settings(cfg.get("routing"))
+    routing_backends = _build_routing_backends(cfg, server_llm, routing_settings)
 
     caps = RuntimeCaps(
         execution_timeout=_resolve_execution_timeout(cfg),
         default_policies=parse_default_policies(cfg.get("policies")),
         llm=server_llm,
-        routing_client=routing_client,
+        routing_client=routing_backends.any(),
+        routing_backends=routing_backends,
         routing_settings=routing_settings,
+        native_hook_allow_cache_seconds=_parse_native_hook_allow_cache_seconds(
+            cfg.get("native_hook_allow_cache_seconds")
+        ),
     )
 
     init_runtime(
@@ -487,7 +464,12 @@ def build_app(resolved_config: _ResolvedConfig | None = None) -> _BuiltApp:
 
             databricks_store = DatabricksConnectionStore(database_url, dbx_cipher)
 
+    from omnigent.server.mcp_registry import build_mcp_registry_from_env
+
+    mcp_registry = build_mcp_registry_from_env(database_url)
+
     app = create_app(
+        host_session_recovery=True,
         agent_store=agent_store,
         file_store=file_store,
         conversation_store=conversation_store,
@@ -499,8 +481,11 @@ def build_app(resolved_config: _ResolvedConfig | None = None) -> _BuiltApp:
         host_store=host_store,
         scheduled_task_store=scheduled_task_store,
         project_store=project_store,
+        memory_store=memory_store,
         auth_provider=auth_provider,
         account_store=account_store,
+        policy_modules=cfg.get("policy_modules"),
+        debug_router_modules=config_str_list(cfg.get("debug_router_modules")),
         # Non-secret auth settings from the config file (admins are the
         # canonical, declarative roster; allowed_domains gates OIDC). Both
         # union with their runtime-editable files under <data_dir>.
@@ -510,11 +495,12 @@ def build_app(resolved_config: _ResolvedConfig | None = None) -> _BuiltApp:
         server_config=cfg,
         github_config=github_config,
         github_store=github_store,
+        mcp_registry=mcp_registry,
         databricks_config=databricks_config,
         databricks_store=databricks_store,
     )
 
-    log_capabilities(sandbox_config, github_config, github_store)
+    log_capabilities(sandbox_config, github_config, github_store, memory_store=memory_store)
 
     return _BuiltApp(app=app, host=resolved_config.host, port=resolved_config.port)
 
