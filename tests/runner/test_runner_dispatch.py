@@ -13705,39 +13705,39 @@ async def _stop_session_without_a_turn(
     conv = f"conv_stop_{stop_type}_{setup}"
     child = f"{conv}_child"
     parent = f"{conv}_parent"
-    if parent_inbox is not None:
-        subagent_work._session_inboxes_ref[parent] = parent_inbox
-        subagent_work.register_subagent_work(
-            parent_session_id=parent, child_session_id=conv, agent="judge", title="review"
-        )
-    pm = _RecoveryFakeProcessManager(_RecoveryScriptedHarnessClient([]))
-    app = create_runner_app(
-        process_manager=pm,  # type: ignore[arg-type]
-        server_client=NullServerClient(),  # type: ignore[arg-type]
-    )
-    if setup not in {"unknown_session", "cache_only_session"}:
-        await pm.get_client(conv, _TEST_HARNESS_NAME)
-    if setup == "finished_task_slot":
-        finished = asyncio.create_task(asyncio.sleep(0))
-        await finished
-        app.state.active_turns[conv] = finished
-    elif setup == "subagent_running":
-        subagent_work.register_subagent_work(
-            parent_session_id=conv, child_session_id=child, agent="worker", title="task"
-        )
-    elif setup == "unread_result_wake_in_flight":
-        subagent_work._session_inboxes_ref[conv] = asyncio.Queue()
-        subagent_work.register_subagent_work(
-            parent_session_id=conv, child_session_id=child, agent="worker", title="task"
-        )
-        app.state.mark_subagent_terminal_and_wake(child, status="completed", output="done")
-    elif setup == "in_flight_response":
-        pm.mark_in_flight(conv, "resp_live")
-    elif setup == "buffered_message":
-        app.state.session_message_buffers[conv] = [{"type": "message"}]
-    elif setup == "failed_setup":
-        app.state.native_pane_status[conv] = "failed"
     try:
+        if parent_inbox is not None:
+            subagent_work._session_inboxes_ref[parent] = parent_inbox
+            subagent_work.register_subagent_work(
+                parent_session_id=parent, child_session_id=conv, agent="judge", title="review"
+            )
+        pm = _RecoveryFakeProcessManager(_RecoveryScriptedHarnessClient([]))
+        app = create_runner_app(
+            process_manager=pm,  # type: ignore[arg-type]
+            server_client=NullServerClient(),  # type: ignore[arg-type]
+        )
+        if setup not in {"unknown_session", "cache_only_session"}:
+            await pm.get_client(conv, _TEST_HARNESS_NAME)
+        if setup == "finished_task_slot":
+            finished = asyncio.create_task(asyncio.sleep(0))
+            await finished
+            app.state.active_turns[conv] = finished
+        elif setup == "subagent_running":
+            subagent_work.register_subagent_work(
+                parent_session_id=conv, child_session_id=child, agent="worker", title="task"
+            )
+        elif setup == "unread_result_wake_in_flight":
+            subagent_work._session_inboxes_ref[conv] = asyncio.Queue()
+            subagent_work.register_subagent_work(
+                parent_session_id=conv, child_session_id=child, agent="worker", title="task"
+            )
+            app.state.mark_subagent_terminal_and_wake(child, status="completed", output="done")
+        elif setup == "in_flight_response":
+            pm.mark_in_flight(conv, "resp_live")
+        elif setup == "buffered_message":
+            app.state.session_message_buffers[conv] = [{"type": "message"}]
+        elif setup == "failed_setup":
+            app.state.native_pane_status[conv] = "failed"
         async with _recovery_runner_client(app) as http:
             if setup == "cache_only_session":
                 initialized = await http.post(
