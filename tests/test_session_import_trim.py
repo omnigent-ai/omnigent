@@ -574,7 +574,7 @@ class LoaderShapeTest(LoaderTrimTestCase):
 
 
 class _RecordingFile:
-    """A real binary file object that records the size of each read made through it."""
+    """A real file object that records the size of each read made through it."""
 
     def __init__(self, handle: Any, sizes: list[int]) -> None:
         self._handle = handle
@@ -592,16 +592,16 @@ class _RecordingFile:
     def __iter__(self) -> _RecordingFile:
         return self
 
-    def __next__(self) -> bytes:
+    def __next__(self) -> Any:
         return self._record(next(self._handle))
 
-    def read(self, size: int = -1) -> bytes:
+    def read(self, size: int = -1) -> Any:
         return self._record(self._handle.read(size))
 
-    def readline(self, size: int = -1) -> bytes:
+    def readline(self, size: int = -1) -> Any:
         return self._record(self._handle.readline(size))
 
-    def _record(self, data: bytes) -> bytes:
+    def _record(self, data: bytes | str) -> bytes | str:
         self._sizes.append(len(data))
         return data
 
@@ -620,17 +620,14 @@ class BudgetTestCase(LoaderTrimTestCase):
     def budget(self, size: int) -> None:
         self.enterContext(mock.patch.object(local_module, "IMPORT_READ_BUDGET_BYTES", size))
 
-    def binary_reads(self, path: Path) -> list[int]:
-        """The size of each read from ``path`` opened in binary, from now on.
-
-        The start search, the candidate checks and the budgeted read open it that way.
-        """
+    def reads(self, path: Path) -> list[int]:
+        """The size of each read from a file object opened on ``path``, from now on."""
         sizes: list[int] = []
         real_open = Path.open
 
         def opening(target: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
             handle = real_open(target, mode, *args, **kwargs)
-            return _RecordingFile(handle, sizes) if target == path and "b" in mode else handle
+            return _RecordingFile(handle, sizes) if target == path else handle
 
         self.enterContext(mock.patch.object(Path, "open", opening))
         return sizes
@@ -690,7 +687,7 @@ class ClaudeBudgetTest(BudgetTestCase):
         ]
         records += [r for n in range(2, 5) for r in _claude_turn(n)]
         path = _write_claude(self.home, _CLAUDE_ID, records)
-        reads = self.binary_reads(path)
+        reads = self.reads(path)
         session = load_local_session("claude", _CLAUDE_ID)
         assert _text(session.items[0]) == "summary"
         assert [i.type for i in session.items[1:]] == [
@@ -717,7 +714,7 @@ class ClaudeBudgetTest(BudgetTestCase):
         records += [r for n in range(10, 40) for r in _claude_turn(n)]
         records += [not_summary] * 3
         path = _write_claude(self.home, _CLAUDE_ID, records)
-        reads = self.binary_reads(path)
+        reads = self.reads(path)
         session = load_local_session("claude", _CLAUDE_ID)
         assert _text(session.items[0]) == "summary"
         assert max(reads) < 3_000
@@ -731,7 +728,7 @@ class ClaudeBudgetTest(BudgetTestCase):
         records.append(_summary("S" * 20_000))
         records += [r for n in range(12, 14) for r in _claude_turn(n)]
         path = _write_claude(self.home, _CLAUDE_ID, records)
-        reads = self.binary_reads(path)
+        reads = self.reads(path)
         session = load_local_session("claude", _CLAUDE_ID)
         assert _text(session.items[0]) == "first summary"
         assert _text(session.items[1]) == "turn 10"
@@ -872,6 +869,51 @@ class ClaudeBudgetTest(BudgetTestCase):
         ]
         assert [(i.type, i.data) for i in session.items] == [(i.type, i.data) for i in full.items]
 
+    def test_the_title_comes_from_title_records_alone(self) -> None:
+        # A giant record that mentions a title isn't a title record, so it isn't read; the
+        # last rename still beats a later AI title.
+        records: list[dict[str, Any] | str] = [r for n in range(10) for r in _claude_turn(n)]
+        records.append(
+            json.dumps({"type": "custom-title", "customTitle": "Renamed", "sessionId": _CLAUDE_ID})
+        )
+        records.append(_summary("summary"))
+        records += [r for n in range(10, 12) for r in _claude_turn(n)]
+        records.append(
+            {
+                "type": "user",
+                "message": {"role": "user", "content": "the -title is " + "T" * 20_000},
+            }
+        )
+        records.append(
+            json.dumps({"type": "ai-title", "aiTitle": "Generated", "sessionId": _CLAUDE_ID})
+        )
+        path = _write_claude(self.home, _CLAUDE_ID, records)
+        reads = self.reads(path)
+        session = load_local_session("claude", _CLAUDE_ID)
+        assert session.title == "Renamed"
+        assert max(reads) <= 4096 + 1
+
+    def test_the_workspace_skips_a_record_larger_than_the_budget(self) -> None:
+        # The first record naming a cwd is too large to read under the budget, so the
+        # workspace comes from the next one.
+        records: list[dict[str, Any] | str] = [
+            json.dumps({"type": "system", "subtype": "info", "content": "no cwd here"}),
+            {
+                "type": "user",
+                "cwd": "/giant",
+                "message": {"role": "user", "content": "G" * 20_000},
+            },
+            *(r for n in range(10) for r in _claude_turn(n)),
+            _summary("summary"),
+            *(r for n in range(10, 12) for r in _claude_turn(n)),
+        ]
+        path = _write_claude(self.home, _CLAUDE_ID, records)
+        reads = self.reads(path)
+        session = load_local_session("claude", _CLAUDE_ID)
+        assert _text(session.items[0]) == "summary"
+        assert session.workspace == "/repo"
+        assert max(reads) <= 4096 + 1
+
     def test_native_title_comes_from_the_whole_file(self) -> None:
         records: list[dict[str, Any] | str] = [r for n in range(200) for r in _claude_turn(n)]
         records.append(
@@ -934,7 +976,7 @@ class CodexBudgetTest(BudgetTestCase):
     def test_codex_giant_later_record_ends_the_read_before_it(self) -> None:
         lines = [*_codex_turn(0), *_codex_turn(1, prompt="E" * 20_000), *_codex_turn(2)]
         path = _write_codex(self.home, _CODEX_ID, lines)
-        reads = self.binary_reads(path)
+        reads = self.reads(path)
         session = load_local_session("codex", _CODEX_ID)
         assert len(session.items) == 1 + 4 + 1 and session.later_history_omitted is True
         # Neither the search for a compaction nor the read takes the giant record whole.

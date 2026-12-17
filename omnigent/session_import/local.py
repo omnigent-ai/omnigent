@@ -361,27 +361,28 @@ def _over_read_budget(path: Path) -> bool:
 # The records a budgeted read can start at; the format's own reader confirms each.
 _CLAUDE_SUMMARY_MARKER = re.compile(rb'"isCompactSummary":\s*true')
 _CODEX_COMPACTION_MARKER = re.compile(rb'"type":\s*"compacted"')
+# The Claude records a budgeted import reads its title and workspace from.
+_CLAUDE_TITLE_MARKER = re.compile(rb'"type":\s*"(?:custom-title|ai-title)"')
+_CLAUDE_CWD_MARKER = re.compile(rb'"cwd":\s*"')
 
 
-def _last_start_offset(
-    path: Path, marker: re.Pattern[bytes], starts_at: Callable[[Path, int, int], bool]
-) -> int:
-    """Byte offset of the last line ``marker`` matches that ``starts_at`` confirms, else ``0``.
+def _marked_lines(
+    path: Path, marker: re.Pattern[bytes], *, last_first: bool
+) -> tuple[list[tuple[int, int]], bool]:
+    """``(start, length)`` of each line ``marker`` matches that a budgeted read may check.
 
-    The search runs over a memory map, so finding candidates copies no line.
-    ``starts_at(path, offset, length)`` reads one candidate line with the format's own
-    reader, from the last candidate back. A candidate longer than the read budget is
-    skipped, since the budgeted read couldn't hold it, and the checks stop once the next
-    candidate would take the bytes they read past the budget. When no candidate is
-    confirmed within that, the read starts at the beginning, as without a compaction.
+    A regex runs over a memory map of the file and keeps only offsets, so finding the
+    lines copies none. They come in file order, or last first. A line longer than the read
+    budget is skipped, and the lines end before the one that would take their total past
+    the budget; the flag says whether that left any out. Without a budget there are none.
     """
     budget = IMPORT_READ_BUDGET_BYTES
     if budget is None:
-        return 0
+        return [], False
     candidates: list[tuple[int, int]] = []
     with path.open("rb") as handle:
         if os.fstat(handle.fileno()).st_size == 0:
-            return 0
+            return [], False
         with mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as view:
             line_end = 0
             for match in marker.finditer(view):
@@ -391,16 +392,38 @@ def _last_start_offset(
                 newline = view.find(b"\n", match.end())
                 line_end = len(view) if newline < 0 else newline + 1
                 candidates.append((start, line_end - start))
+    lines: list[tuple[int, int]] = []
     allowance = budget
-    for start, length in reversed(candidates):
+    for start, length in reversed(candidates) if last_first else candidates:
         if length > budget:
             continue
         if length > allowance:
-            break
+            return lines, True
         allowance -= length
-        if starts_at(path, start, length):
-            return start
-    return 0
+        lines.append((start, length))
+    return lines, False
+
+
+def _line_texts(path: Path, lines: Iterable[tuple[int, int]]) -> Iterator[str]:
+    """The text of each ``(start, length)`` line of ``path``, decoded with replacement."""
+    with path.open("rb") as handle:
+        for start, length in lines:
+            handle.seek(start)
+            yield handle.read(length).decode("utf-8", errors="replace")
+
+
+def _last_start_offset(
+    path: Path, marker: re.Pattern[bytes], starts_at: Callable[[Path, int, int], bool]
+) -> int:
+    """Byte offset of the last line ``marker`` matches that ``starts_at`` confirms, else ``0``.
+
+    ``starts_at(path, offset, length)`` reads one line :func:`_marked_lines` finds, last
+    first, with the format's own reader. A line longer than the read budget is skipped,
+    since the budgeted read couldn't hold it. When none is confirmed within the budget,
+    the read starts at the beginning, as without a compaction.
+    """
+    lines, _ = _marked_lines(path, marker, last_first=True)
+    return next((start for start, length in lines if starts_at(path, start, length)), 0)
 
 
 def _budgeted_session(session: LocalSessionImport, read: TranscriptRead) -> LocalSessionImport:
@@ -853,53 +876,91 @@ def list_recent_sessions_across_harnesses(*, limit: int) -> RecentLocalSessions:
     return result
 
 
-def _claude_workspace(transcript_path: Path) -> str | None:
-    """Read the first usable cwd recorded in a Claude transcript."""
+def _claude_workspace(transcript_path: Path, *, budgeted: bool = False) -> str | None:
+    """Read the first usable cwd recorded in a Claude transcript.
+
+    A budgeted import reads only the lines that name a cwd, from the first, within the
+    read budget (see :func:`_marked_lines`); when the budget runs out first there is none.
+    """
+    if budgeted:
+        lines, _ = _marked_lines(transcript_path, _CLAUDE_CWD_MARKER, last_first=False)
+        for line in _line_texts(transcript_path, lines):
+            if (cwd := _claude_line_cwd(line)) is not None:
+                return cwd
+        return None
     with transcript_path.open(encoding="utf-8", errors="replace") as handle:
         for line in handle:
-            try:
-                record = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            cwd_value = record.get("cwd") if isinstance(record, dict) else None
-            if isinstance(cwd_value, str):
-                cwd = cwd_value.strip()
-                if cwd:
-                    return cwd
+            if (cwd := _claude_line_cwd(line)) is not None:
+                return cwd
     return None
 
 
-def _claude_native_title(transcript_path: Path) -> str | None:
+def _claude_line_cwd(line: str) -> str | None:
+    """The usable cwd one transcript line records, if any."""
+    try:
+        record = json.loads(line)
+    except json.JSONDecodeError:
+        return None
+    cwd_value = record.get("cwd") if isinstance(record, dict) else None
+    if isinstance(cwd_value, str):
+        cwd = cwd_value.strip()
+        if cwd:
+            return cwd
+    return None
+
+
+def _claude_native_title(transcript_path: Path, *, budgeted: bool = False) -> str | None:
     """Return Claude Code's own session title, custom name over AI-generated.
 
     Claude appends ``custom-title`` (user rename) and ``ai-title`` (generated)
     lines to the JSONL as they change; the last of each wins. A user's rename
-    beats the AI title.
+    beats the AI title. A budgeted import reads only the title lines, from the last,
+    within the read budget (see :func:`_marked_lines`); when the budget runs out before
+    a rename is found there is no title, since an earlier rename would beat an AI title.
     """
     custom: str | None = None
     ai: str | None = None
     try:
+        if budgeted:
+            lines, cut_short = _marked_lines(
+                transcript_path, _CLAUDE_TITLE_MARKER, last_first=True
+            )
+            for line in _line_texts(transcript_path, lines):
+                title = _claude_line_title(line)
+                if title is not None and title[0]:
+                    return title[1]
+                if title is not None and ai is None:
+                    ai = title[1]
+            return None if cut_short else ai
         with transcript_path.open(encoding="utf-8", errors="replace") as handle:
             for line in handle:
                 if "-title" not in line:  # cheap prefilter; the type is custom-title / ai-title
                     continue
-                try:
-                    record = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(record, dict):
-                    continue
-                if record.get("type") == "custom-title":
-                    value = record.get("customTitle")
-                    if isinstance(value, str) and value.strip():
-                        custom = value.strip()
-                elif record.get("type") == "ai-title":
-                    value = record.get("aiTitle")
-                    if isinstance(value, str) and value.strip():
-                        ai = value.strip()
+                title = _claude_line_title(line)
+                if title is not None and title[0]:
+                    custom = title[1]
+                elif title is not None:
+                    ai = title[1]
     except OSError:
         return None
     return custom or ai
+
+
+def _claude_line_title(line: str) -> tuple[bool, str] | None:
+    """``(is_custom, title)`` from one transcript line, when it records a usable title."""
+    try:
+        record = json.loads(line)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(record, dict):
+        return None
+    if record.get("type") == "custom-title":
+        value, is_custom = record.get("customTitle"), True
+    elif record.get("type") == "ai-title":
+        value, is_custom = record.get("aiTitle"), False
+    else:
+        return None
+    return (is_custom, value.strip()) if isinstance(value, str) and value.strip() else None
 
 
 def _items_from_last_compaction(
@@ -1175,9 +1236,9 @@ def load_claude_session(
     session = LocalSessionImport(
         source="claude",
         external_session_id=session_id,
-        workspace=_claude_workspace(transcript_path),
+        workspace=_claude_workspace(transcript_path, budgeted=budgeted),
         items=tuple(capped),
-        native_title=_claude_native_title(transcript_path),
+        native_title=_claude_native_title(transcript_path, budgeted=budgeted),
         trimmed=bool(byte_offset)
         or len(source_items) < len(parsed.items)
         or len(capped) < len(items),
