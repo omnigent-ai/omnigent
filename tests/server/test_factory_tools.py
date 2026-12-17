@@ -1139,6 +1139,82 @@ async def test_restart_preserves_work_and_owner_before_archiving(
         )
 
 
+@pytest.mark.parametrize("state", ["pending", "failed"])
+async def test_restart_before_managed_role_binds(
+    restart_case, db_uri: str, monkeypatch: pytest.MonkeyPatch, state: str
+) -> None:
+    from fastapi import HTTPException
+
+    from omnigent.server import managed_hosts
+    from omnigent.server.startup_inputs import STARTUP_LABEL, ManagedStartupInputs
+
+    provisioning, release, replacement = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    launches = []
+
+    async def provision(**_kwargs):
+        launches.append(asyncio.current_task())
+        (provisioning if len(launches) == 1 else replacement).set()
+        await release.wait()
+        raise HTTPException(503, "provider unavailable")
+
+    monkeypatch.setattr(managed_hosts, "launch_managed_host", provision)
+    async with restart_case() as case:
+        case.app.state.sandbox_config = managed_hosts.parse_sandbox_config(
+            {"server_url": "https://managed.example.test", "providers": [{"provider": "modal"}]}
+        )
+        case.app.state.startup_inputs = ManagedStartupInputs(
+            case.store, case.app.state.host_registry
+        )
+        SqlAlchemyProjectStore(db_uri).update(
+            case.project,
+            user_id=ALICE,
+            config={"agent_id": IDENTITY_AGENT_ID, "host_id": "__sandbox__"},
+        )
+        try:
+            created = await asyncio.wait_for(
+                case.client.post(
+                    f"/v1/projects/{case.project}/identities",
+                    json={"name": "Builder", "instructions": "Build the changes"},
+                    headers=HEADERS,
+                ),
+                timeout=5,
+            )
+            assert created.status_code == 200, created.text
+            role, source = created.json()["id"], created.json()["active_session_id"]
+            assert source
+            await asyncio.wait_for(provisioning.wait(), timeout=5)
+            if state == "failed":
+                release.set()
+                await asyncio.wait_for(launches[0], timeout=5)
+                release.clear()
+            assert case.store.get_conversation(source).labels[STARTUP_LABEL] == state
+            failed, result = await asyncio.wait_for(
+                _call(
+                    case.client,
+                    case.lead,
+                    "identity_session",
+                    identity_id=role,
+                    restart=True,
+                    session_id=source,
+                ),
+                timeout=5,
+            )
+            assert not failed, result
+            assert result["restarted"] and result["old_session_archived"]
+            assert result["session_id"] != source
+            assert (
+                result["replaced_session_id"] == source
+                and case.store.get_conversation(source).archived
+            )
+            identity = case.app.state.factory.identities.get_identity(case.project, role)
+            assert identity.active_session_id == result["session_id"]
+            await asyncio.wait_for(replacement.wait(), timeout=5)
+            assert len(launches) == 2
+        finally:
+            release.set()
+            await asyncio.wait_for(asyncio.gather(*launches), timeout=5)
+
+
 @pytest.mark.parametrize("when", ["waiting", "stopped"])
 @pytest.mark.parametrize("change", ["actor", "lead", "factory", "owner-flag", "project"])
 async def test_restart_rechecks_authority_and_live_gates(
@@ -1316,6 +1392,7 @@ async def test_restart_distinguishes_live_human_waits(restart_case, state: str) 
 @pytest.mark.parametrize(
     "failure",
     [
+        "stalled-start",
         "stop-rejected",
         "stop-timeout",
         "host-unknown",
@@ -1328,7 +1405,7 @@ async def test_restart_distinguishes_live_human_waits(restart_case, state: str) 
     ],
 )
 async def test_restart_reports_failure_without_partial_successor(
-    restart_case, failure: str
+    restart_case, failure: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Real Stop/fork handle transport errors, binding races and archive failure."""
     import sqlalchemy as sa
@@ -1344,6 +1421,29 @@ async def test_restart_reports_failure_without_partial_successor(
         "runner-rebound": "unknown",
     }.get(failure)
     async with restart_case(unconfirmed_runner_status=host_status) as case:
+        if failure == "stalled-start":
+            from omnigent.factory import identity_sessions
+            from omnigent.planes import inprocess
+
+            recovering, release = asyncio.Event(), asyncio.Event()
+
+            async def recover(*_args):
+                recovering.set()
+                await release.wait()
+
+            monkeypatch.setattr(inprocess, "ensure_role_session_runner", recover)
+            monkeypatch.setattr(identity_sessions, "_ROLE_START_WAIT", 0.2)
+            start = asyncio.create_task(_start(case.client, case.project, case.role))
+            try:
+                await asyncio.wait_for(recovering.wait(), timeout=5)
+                failed, result = await asyncio.wait_for(case.replace(), timeout=2)
+                assert failed and "still starting" in result, result
+                assert case.wire == [] and case.ids() == case.before
+            finally:
+                release.set()
+                await asyncio.wait_for(start, timeout=5)
+            assert not case.store.get_conversation(case.source).archived
+            return
         if failure in {"host-unknown", "host-dead"}:
             case.app.state.tunnel_registry.deregister(_RUNNER_ID)
             case.store.touch_runner_liveness([_RUNNER_ID], 1)

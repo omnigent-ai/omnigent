@@ -60,6 +60,7 @@ from omnigent.server.auth import LEVEL_MANAGE, RESERVED_USER_LOCAL
 from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
+    STARTUP_LABEL,
     runner_seen_is_fresh,
 )
 from omnigent.telemetry.surface import resolve_session_surface
@@ -365,7 +366,7 @@ async def replace_identity_session(
     identity_id: str,
     expected_session_id: str,
 ) -> dict[str, Any]:
-    """Replace a stuck teammate with a same-workspace continuation fork."""
+    """Continue a stuck teammate in its workspace, or retry an unbound sandbox launch."""
     replace_session = getattr(request.app.state, "role_session_replace", None)
     if replace_session is None:
         raise OmnigentError(
@@ -447,6 +448,18 @@ async def replace_identity_session(
                 "The teammate is waiting for a person's response",
                 code=ErrorCode.CONFLICT,
             )
+        if (
+            session.host_id is None
+            and session.runner_id is None
+            and request.app.state.sandbox_config is not None
+            and request.app.state.sandbox_config.managed_launch_supported
+            and uses_sandbox_placement(target.session_overrides, project.config)
+            and (
+                session.labels.get(STARTUP_LABEL) in {"pending", "failed"}
+                or request.app.state.managed_launches.get(session.id) is not None
+            )
+        ):
+            return project, target, session
         if session.host_id is None or session.workspace is None:
             raise OmnigentError(
                 "The teammate has no workspace to preserve", code=ErrorCode.CONFLICT
@@ -478,7 +491,14 @@ async def replace_identity_session(
         lifecycle = _identity_lifecycle_lock(current_project.id, current_target_identity.id)
 
         async def claim() -> bool:
-            await lifecycle.acquire()
+            try:
+                async with asyncio.timeout(_ROLE_START_WAIT):
+                    await lifecycle.acquire()
+            except TimeoutError as exc:
+                raise OmnigentError(
+                    "The role session is still starting; retry the request",
+                    code=ErrorCode.RUNNER_UNAVAILABLE,
+                ) from exc
             return True
 
         async def revalidate() -> Conversation:
@@ -505,14 +525,32 @@ async def replace_identity_session(
         async def release() -> None:
             lifecycle.release()
 
-        replacement_id, old_archived = await replace_session(
-            request,
-            current_session,
-            current_project.user_id,
-            claim,
-            revalidate,
-            release,
+        if current_session.host_id is None:
+            # Archive only if provisioning hasn't bound a workspace in the meantime.
+            replacement_id = None
+            old_archived = await request.app.state.session_archive(
+                request,
+                current_project.user_id,
+                current_session.id,
+                expected_runner=current_session,
+                expected_identity=(current_project.id, current_target_identity.id),
+            )
+            if not old_archived:
+                raise OmnigentError("The role session changed; retry", code=ErrorCode.CONFLICT)
+        else:
+            replacement_id, old_archived = await replace_session(
+                request,
+                current_session,
+                current_project.user_id,
+                claim,
+                revalidate,
+                release,
+            )
+    if replacement_id is None:
+        started = await start_identity_session(
+            request, factory, replace(caller, project=current_project), identity_id
         )
+        replacement_id = started["session_id"]
     return {
         "object": "project.identity.session",
         "identity_id": api_identity_id(target.id),
