@@ -43,6 +43,12 @@ export interface StageEdit {
 /** Stored profiles describe configuration, not the resolved sign-off policy for a ticket. */
 export interface FactoryWorkRules {
   format: number;
+  approvals?: FactoryApprovalDefinition[];
+  requirements?: FactoryApprovalRequirement[];
+  retired_approval_ids?: string[];
+  save_revision?: number;
+  semantic_revision?: number;
+  authority_generation?: number;
   kinds: {
     id: string;
     name: string;
@@ -52,9 +58,33 @@ export interface FactoryWorkRules {
   }[];
 }
 
+export interface FactoryApprovalAuthority {
+  owner_included: boolean;
+  member_ids: string[];
+  project_roles: ("editor" | "manager")[];
+  actor_kind: "human";
+}
+
+export interface FactoryApprovalDefinition {
+  id: string;
+  name: string;
+  scope: "ticket" | "deliverable_revision";
+  authority: FactoryApprovalAuthority;
+}
+
+export interface FactoryApprovalRequirement {
+  id: string;
+  approval_id: string;
+  when: {
+    kinds: string[];
+    risk: "any" | "present" | "absent";
+    requesters: ("project_owner" | "member" | "external" | "unknown")[];
+  };
+}
+
 export interface FactoryLandingProfile {
   allowed: boolean;
-  requires: string[];
+  requires?: string[];
 }
 
 /** `GET /v1/projects/{id}/factory`: the settings, as the caller's level sees them. */
@@ -75,6 +105,8 @@ export interface FactorySettings {
   work_rules_fingerprint?: string;
   /** Invalid stored configuration; omitted by older servers and when rules are valid. */
   work_rules_error?: string;
+  work_rules_state?:
+    "unconfigured" | "legacy" | "configured" | "explicit_empty" | "invalid" | "unsupported";
   /** Returned only to the project owner; absence does not mean no readers. */
   board_readers?: string[];
   /** Returned only to the project owner; null or omitted when no Home space is linked. */
@@ -970,6 +1002,7 @@ export async function updateWorkRules(
   projectId: string,
   rules: FactoryWorkRules,
   fingerprint: string | undefined,
+  confirmConversion = false,
 ): Promise<FactorySettings> {
   const res = await authenticatedFetch(projectPath(projectId, "/factory/settings"), {
     method: "PATCH",
@@ -977,7 +1010,10 @@ export async function updateWorkRules(
       "Content-Type": "application/json",
       ...(fingerprint ? { "If-Match": `"${fingerprint}"` } : {}),
     },
-    body: JSON.stringify({ work_rules: rules }),
+    body: JSON.stringify({
+      work_rules: rules,
+      ...(confirmConversion ? { confirm_approval_conversion: true } : {}),
+    }),
     // Replaying the entire registry later could overwrite a newer edit.
     retryRateLimited: false,
   });
@@ -1302,22 +1338,49 @@ export function listTicketSessionNames(
   );
 }
 
+export interface TicketApprovalRequirement {
+  key: string;
+  scope: "ticket" | "commit" | "deliverable_revision";
+  name?: string;
+  status?: "pending" | "satisfied" | "stale" | "revoked" | "unknown";
+  target_id?: string | null;
+  revision?: string | null;
+  giver?: string | null;
+  given_at?: number | null;
+  authority?: FactoryApprovalAuthority;
+  reasons?: string[];
+  eligible: boolean;
+  action: "approve" | null;
+  unavailable_reason: string | null;
+}
+
 export interface TicketSignOffs {
+  policy_state?: "explicit_empty" | "configured";
+  can_withdraw_grants?: boolean;
+  can_register_target?: boolean;
   snapshot: string;
   last_position: number;
-  pending: {
-    key: string;
-    scope: "ticket" | "commit";
-    eligible: boolean;
-    action: "approve" | null;
-    unavailable_reason: string | null;
+  pending: TicketApprovalRequirement[];
+  requirements?: TicketApprovalRequirement[];
+  targets?: {
+    id: string;
+    name: string;
+    revision: string;
+    generation: number;
+    available: boolean;
   }[];
+  grants?: { id: string; approval_id: string; signer_id: string; revoked: boolean }[];
   stored_commits: { key: string; sha: string; freshness: "unverified" }[];
 }
 
 export interface TicketSignOffSubmission {
-  key: "product-ok" | "risk-ok";
+  key?: string;
   snapshot: string;
+  action?: "approve" | "revoke" | "register_target";
+  target_id?: string;
+  grant_id?: string;
+  target_name?: string;
+  revision?: string;
 }
 
 /** Requirements and caller eligibility, independent of whether an ask is open. */
@@ -1538,6 +1601,21 @@ const IDENTITY_PAGE = 100;
 /** Change the project's mandate (Manager or owner, in person). */
 export function updateMandate(projectId: string, mandate: string): Promise<FactorySettings> {
   return send(projectPath(projectId, "/factory/settings"), "PATCH", { mandate });
+}
+
+/** Owner-only coherent policy save, rejected rather than replayed on a stale revision. */
+export function updateApprovalPolicy(
+  projectId: string,
+  workRules: FactoryWorkRules,
+  fingerprint: string,
+  confirmConversion: boolean,
+): Promise<FactorySettings> {
+  if (!/^[a-f0-9]{64}$/.test(fingerprint)) {
+    return Promise.reject(
+      new Error("Reload the approval policy before saving; its revision is required."),
+    );
+  }
+  return updateWorkRules(projectId, workRules, fingerprint, confirmConversion);
 }
 
 /** Replace the projects whose Leads may read this board (owner only). */
