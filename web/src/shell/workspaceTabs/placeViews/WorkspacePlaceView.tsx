@@ -327,8 +327,8 @@ function FilesPlaceView({
         ? treeFileChosen(path, { newTab: options?.newTab, tabId })
         : fileTabFileChosen(place, path),
     );
-  // The path's root closes the file in this tab for the list of every file, from the working
-  // folder, once it leaves; a reader may keep the unsaved edits it would leave instead.
+  // In the Files tab, the path's root closes the file for the list of every file, from the
+  // working folder, once it leaves; a reader may keep the unsaved edits it would leave instead.
   const showAllFiles = async () => {
     if (await onNavigate({ kind: "files" }, { replace: false })) {
       rememberBrowseLocation(conversationId, null);
@@ -404,7 +404,7 @@ function FilesPlaceView({
             onNavigate({ kind: "files", path: place.path, comment }, { replace: false })
           }
           onOpenFile={(path) => openPickedFile(path)}
-          onShowAllFiles={showAllFiles}
+          onShowAllFiles={filesTab ? showAllFiles : undefined}
           // A Files tab closes its file back to the tree; another file tab goes to the Files tab
           // used last.
           onClose={() =>

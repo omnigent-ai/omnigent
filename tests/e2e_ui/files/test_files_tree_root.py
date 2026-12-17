@@ -111,20 +111,16 @@ def test_a_breadcrumb_folder_becomes_the_tree_root_and_the_tree_returns(
     expect(_row(place, "widgets")).to_have_attribute("aria-level", "1")
     expect(_row(place, "README.md")).to_have_count(0)
 
-    # In a tab of its own, the path's root closes the file there, for the list of the working
-    # folder, and opens no other tab.
-    _row(place, "OWNERS").click(modifiers=["ControlOrMeta"])
+    # The path's root closes the file in the Files tab, for its list of the working folder.
     selected = sidebar.locator('[data-workspace-tab-id][aria-selected="true"]')
-    expect(selected).to_contain_text("OWNERS", timeout=15_000)
-    file_tab = selected.get_attribute("data-workspace-tab-id") or ""
+    files_tab = selected.get_attribute("data-workspace-tab-id") or ""
     tabs = sidebar.locator("[data-workspace-tab-id]").count()
-    place = sidebar.locator('[data-testid="workspace-files-place"]:visible')
     place.get_by_role("navigation", name="File path").get_by_role(
         "button", name="Show all files"
     ).click()
     expect(place.get_by_role("navigation", name="File path")).to_have_count(0, timeout=15_000)
     expect(_row(place, "README.md")).to_be_visible(timeout=30_000)
-    expect(selected).to_have_attribute("data-workspace-tab-id", file_tab)
+    expect(selected).to_have_attribute("data-workspace-tab-id", files_tab)
     expect(sidebar.locator("[data-workspace-tab-id]")).to_have_count(tabs)
 
 
