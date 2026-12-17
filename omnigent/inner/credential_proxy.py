@@ -200,12 +200,12 @@ class MtlsIdentityRule:
         self,
         *,
         alpn_h2: bool = False,
-        fallback_ca_bundle: Path | None = None,
+        fallback_ca_cadata: str | None = None,
     ) -> ssl.SSLContext:
         """Return an upstream :class:`ssl.SSLContext` with live cert reload."""
         return self.context_provider.get_ssl_context(
             alpn_h2=alpn_h2,
-            fallback_ca_bundle=fallback_ca_bundle,
+            fallback_ca_cadata=fallback_ca_cadata,
         )
 
 
@@ -237,7 +237,7 @@ class MtlsContextProvider:
         self._http1_ctx: ssl.SSLContext | None = None
         self._h2_ctx: ssl.SSLContext | None = None
         # Validate and load eagerly so bad paths or mismatched PEMs fail at startup.
-        self._reload_locked(fallback_ca_bundle=None, startup=True)
+        self._reload_locked(fallback_ca_cadata=None, startup=True)
 
     def _resolve_protected_paths(self) -> tuple[Path, Path | None, Path | None]:
         if self._sandbox is not None and self._sandbox.active:
@@ -283,13 +283,13 @@ class MtlsContextProvider:
         cert_path: Path,
         key_path: Path | None,
         ca_path: Path | None,
-        fallback_ca_bundle: Path | None,
+        fallback_ca_cadata: str | None,
     ) -> tuple[object, ...]:
         parts: list[object] = [
             self._stat_file(cert_path, "cert_file"),
             self._stat_file(key_path, "key_file") if key_path is not None else None,
             self._stat_file(ca_path, "ca_file") if ca_path is not None else None,
-            str(fallback_ca_bundle) if fallback_ca_bundle is not None else None,
+            id(fallback_ca_cadata) if fallback_ca_cadata is not None else None,
         ]
         return tuple(parts)
 
@@ -297,11 +297,12 @@ class MtlsContextProvider:
     def _build_ssl_context(
         *,
         cafile: str | None,
+        cadata: str | None,
         cert_path: Path,
         key_path: Path | None,
         alpn_protocols: list[str] | None = None,
     ) -> ssl.SSLContext:
-        ctx = ssl.create_default_context(cafile=cafile)
+        ctx = ssl.create_default_context(cafile=cafile, cadata=cadata)
         ctx.load_cert_chain(
             certfile=str(cert_path),
             keyfile=str(key_path) if key_path is not None else None,
@@ -313,26 +314,29 @@ class MtlsContextProvider:
     def _reload_locked(
         self,
         *,
-        fallback_ca_bundle: Path | None,
+        fallback_ca_cadata: str | None,
         startup: bool,
     ) -> None:
         try:
             cert_path, key_path, ca_path = self._resolve_protected_paths()
             fingerprint = self._compute_fingerprint(
-                cert_path, key_path, ca_path, fallback_ca_bundle
+                cert_path, key_path, ca_path, fallback_ca_cadata
             )
             if fingerprint == self._fingerprint and self._http1_ctx is not None:
                 return
-            cafile = (
-                str(ca_path)
-                if ca_path is not None
-                else (str(fallback_ca_bundle) if fallback_ca_bundle is not None else None)
-            )
+            cafile = str(ca_path) if ca_path is not None else None
+            cadata = None if ca_path is not None else fallback_ca_cadata
             http1_ctx = self._build_ssl_context(
-                cafile=cafile, cert_path=cert_path, key_path=key_path
+                cafile=cafile, cadata=cadata, cert_path=cert_path, key_path=key_path
             )
+            # Offer both h2 and http/1.1 upstream so HTTP/1.1-only TLS servers can
+            # still negotiate cleanly when a dual-protocol client uses h2 to the proxy.
             h2_ctx = self._build_ssl_context(
-                cafile=cafile, cert_path=cert_path, key_path=key_path, alpn_protocols=["h2"]
+                cafile=cafile,
+                cadata=cadata,
+                cert_path=cert_path,
+                key_path=key_path,
+                alpn_protocols=["h2", "http/1.1"],
             )
             self._http1_ctx = http1_ctx
             self._h2_ctx = h2_ctx
@@ -349,11 +353,11 @@ class MtlsContextProvider:
         self,
         *,
         alpn_h2: bool = False,
-        fallback_ca_bundle: Path | None = None,
+        fallback_ca_cadata: str | None = None,
     ) -> ssl.SSLContext:
         """Return the active upstream :class:`ssl.SSLContext`, reloading on change."""
         with self._lock:
-            self._reload_locked(fallback_ca_bundle=fallback_ca_bundle, startup=False)
+            self._reload_locked(fallback_ca_cadata=fallback_ca_cadata, startup=False)
             ctx = self._h2_ctx if alpn_h2 else self._http1_ctx
             assert ctx is not None
             return ctx

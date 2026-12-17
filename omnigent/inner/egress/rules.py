@@ -192,17 +192,6 @@ class EgressRule:
             )
         return self._path_matches(path)
 
-    def allows_all_requests_to(self, host: str, port: int | None = None) -> bool:
-        """Return whether this rule allows every method and path for *host*."""
-        if self.protocol == "grpc":
-            return False
-        return (
-            "*" in self.methods
-            and self.path_pattern == "/**"
-            and self._host_matches(host)
-            and self._port_matches(port)
-        )
-
     def _method_matches(self, method: str) -> bool:
         if "*" in self.methods:
             return True
@@ -232,12 +221,14 @@ class EgressRule:
     def _path_matches(self, path: str) -> bool:
         if not path.startswith("/"):
             path = "/" + path
-        # Reject dot-segments (raw or percent-encoded) so upstream normalization
-        # cannot turn an allowed prefix like /api/v1/../../admin into /admin.
+        # Reject dot-segments before and after percent-decoding (including encoded
+        # separators like %2F / %5C) so upstream normalization cannot escape a prefix.
         path_only = path.split("?", 1)[0].split("#", 1)[0]
-        for segment in path_only.split("/"):
-            if unquote(segment) in (".", ".."):
-                return False
+        decoded = unquote(path_only).replace("\\", "/")
+        for candidate in (path_only, decoded):
+            for segment in candidate.split("/"):
+                if segment in (".", ".."):
+                    return False
         return _glob_match(self.path_pattern, path)
 
 

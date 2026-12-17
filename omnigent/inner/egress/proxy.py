@@ -291,7 +291,11 @@ class EgressProxy:
         self._rules = rules
         self._request_body_transform = request_body_transform
         self._cert_cache = HostCertCache(ca_cert_path, ca_key_path)
-        self._upstream_ca_bundle = upstream_ca_bundle
+        self._upstream_ca_cadata: str | None = (
+            upstream_ca_bundle.read_text(encoding="utf-8")
+            if upstream_ca_bundle is not None
+            else None
+        )
         # Build the upstream TLS verification context ONCE, at
         # construction time, from the configured bundle path. The
         # previous implementation re-read ``cafile`` on every
@@ -303,13 +307,15 @@ class EgressProxy:
         # context here — sourced from the host-only bundle the agent
         # cannot write — removes the per-request read of an
         # agent-controlled trust store entirely.
-        if upstream_ca_bundle is not None:
-            self._upstream_ssl_ctx = ssl.create_default_context(cafile=str(upstream_ca_bundle))
-            self._upstream_h2_ssl_ctx = ssl.create_default_context(cafile=str(upstream_ca_bundle))
+        if self._upstream_ca_cadata is not None:
+            self._upstream_ssl_ctx = ssl.create_default_context(cadata=self._upstream_ca_cadata)
+            self._upstream_h2_ssl_ctx = ssl.create_default_context(cadata=self._upstream_ca_cadata)
         else:
             self._upstream_ssl_ctx = ssl.create_default_context()
             self._upstream_h2_ssl_ctx = ssl.create_default_context()
-        self._upstream_h2_ssl_ctx.set_alpn_protocols(["h2"])
+        # Offer both h2 and http/1.1 upstream so dual-protocol clients talking to
+        # HTTP/1.1-only TLS upstreams fall back transparently inside http2.py.
+        self._upstream_h2_ssl_ctx.set_alpn_protocols(["h2", "http/1.1"])
         self._block_private_destinations = block_private_destinations
         self._auth_token = auth_token
         # Two indexes over the rewrite rules:
@@ -868,7 +874,7 @@ class EgressProxy:
             None,
             lambda: mtls_rule.get_ssl_context(
                 alpn_h2=alpn_h2,
-                fallback_ca_bundle=self._upstream_ca_bundle,
+                fallback_ca_cadata=self._upstream_ca_cadata,
             ),
         )
 

@@ -1313,7 +1313,7 @@ class _LocalMtlsHttpServer:
         import threading
         from http.server import BaseHTTPRequestHandler, HTTPServer
 
-        from tests._helpers.egress_mtls import (
+        from tests._helpers.egress_pki import (
             generate_mtls_ca,
             issue_mtls_leaf,
             peer_common_name,
@@ -1350,6 +1350,7 @@ class _LocalMtlsHttpServer:
                 pass
 
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         ctx.load_cert_chain(certfile=str(srv_cert), keyfile=str(srv_key))
         ctx.load_verify_locations(cafile=str(self.ca_path))
         ctx.verify_mode = ssl.CERT_REQUIRED

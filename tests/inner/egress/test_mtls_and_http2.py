@@ -45,12 +45,11 @@ from omnigent.runner._entry import _apply_host_credential_sources
 from omnigent.server.bundles import validate_agent_bundle
 from omnigent.spec.parser import _parse_credential_proxy, _parse_os_env_sandbox
 from tests._helpers.egress_ca import prepare_isolated_egress_ca
-from tests._helpers.egress_mtls import (
+from tests._helpers.egress_h2 import h2_client_exchange, resolve_to_ips
+from tests._helpers.egress_pki import (
     generate_mtls_ca,
-    h2_client_exchange,
     issue_mtls_leaf,
     peer_common_name,
-    resolve_to_ips,
     write_combined_pem,
 )
 
@@ -86,6 +85,7 @@ def _https_connect_request(
         if not head.startswith(b"HTTP/1.1 200"):
             return head
         ctx = ssl.create_default_context(cafile=str(ca_bundle_path))
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         ctx.set_alpn_protocols(["http/1.1"])
         tls = ctx.wrap_socket(sock, server_hostname=server_hostname)
         try:
@@ -808,7 +808,7 @@ async def test_proxy_scoped_allowed_cidrs_enforces_per_target_and_blocks_imds(
         with pytest.raises(PermissionError):
             await proxy._assert_destination_allowed("cache.internal.example.com", 444)
 
-    # Malformed CONNECT ports (including Python int()-accepted forms like +443 and 4_43) fail 403.
+    # Malformed CONNECT ports, including int()-accepted forms like +444 and 4_44, fail 403.
     proxy_port = await proxy.start_tcp()
     try:
         for bad_target in (
@@ -878,6 +878,7 @@ async def test_proxy_mtls_http1_enforces_rules_prevents_replay_and_rotates_certs
 
     def _make_server_ctx(*, require_client_cert: bool) -> ssl.SSLContext:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         ctx.load_cert_chain(certfile=str(srv_cert), keyfile=str(srv_key))
         ctx.load_verify_locations(cafile=str(upstream_ca_path))
         ctx.verify_mode = ssl.CERT_REQUIRED if require_client_cert else ssl.CERT_OPTIONAL
@@ -1200,6 +1201,7 @@ async def test_proxy_mtls_grpc_http2_allow_deny_authority_and_rotation(
             writer.close()
 
     server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     server_ctx.load_cert_chain(certfile=str(srv_cert), keyfile=str(srv_key))
     server_ctx.load_verify_locations(cafile=str(upstream_ca_path))
     server_ctx.verify_mode = ssl.CERT_REQUIRED
@@ -1448,6 +1450,7 @@ async def test_proxy_h2_upstream_dial_errors_and_goaway_and_reset(
             writer.close()
 
     srv_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    srv_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     srv_ctx.load_cert_chain(certfile=str(srv_cert), keyfile=str(srv_key))
     srv_ctx.set_alpn_protocols(["h2"])
     goaway_srv = await asyncio.start_server(_goaway_upstream, "127.0.0.1", 0, ssl=srv_ctx)
@@ -1480,10 +1483,165 @@ async def test_proxy_h2_upstream_dial_errors_and_goaway_and_reset(
         )
         assert hdrs_rst == {}
         assert reset_seen.is_set()
+
+        # Upstream GOAWAY terminates cleanly without hanging the client helper.
+        hdrs_goaway, _, _ = await asyncio.to_thread(
+            h2_client_exchange,
+            proxy_goaway_port,
+            f"{host}:{goaway_port}",
+            host,
+            proxy_bundle,
+            [
+                (":method", "POST"),
+                (":scheme", "https"),
+                (":authority", f"{host}:{goaway_port}"),
+                (":path", "/pkg.Svc/GoAway"),
+                ("content-type", "application/grpc"),
+            ],
+        )
+        assert hdrs_goaway == {}
     finally:
         await proxy_goaway.stop()
         goaway_srv.close()
         await goaway_srv.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_proxy_h2_client_falls_back_to_http1_only_upstream_and_pins_fallback_ca(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Dual-protocol clients talking to HTTP/1.1-only TLS upstreams keep working,
+    and truncating the shared fallback CA bundle after proxy construction does not
+    break mTLS requests or rotations.
+    """
+    from omnigent.inner.credential_proxy import CredentialRewriteRule
+
+    proxy_ca_cert, proxy_ca_key = ensure_ca(cache_dir=tmp_path / "proxy-ca")
+    proxy_bundle = ensure_ca_bundle(proxy_ca_cert, cache_dir=tmp_path / "proxy-ca")
+
+    mtls_dir = tmp_path / "h1-fallback"
+    up_ca, up_ca_key, up_ca_path = generate_mtls_ca(mtls_dir, "fallback-ca")
+    host = "http1-only.internal.example.com"
+    srv_cert, srv_key = issue_mtls_leaf(
+        mtls_dir,
+        up_ca,
+        up_ca_key,
+        common_name=host,
+        dns_names=(host,),
+        client_auth=False,
+        prefix="h1-srv",
+    )
+    c1_cert, c1_key = issue_mtls_leaf(
+        mtls_dir, up_ca, up_ca_key, common_name="h1-client-v1", client_auth=True, prefix="h1c1"
+    )
+    c2_cert, c2_key = issue_mtls_leaf(
+        mtls_dir, up_ca, up_ca_key, common_name="h1-client-v2", client_auth=True, prefix="h1c2"
+    )
+    active_cert = mtls_dir / "active.crt"
+    active_key = mtls_dir / "active.key"
+    active_cert.write_bytes(c1_cert.read_bytes())
+    active_key.write_bytes(c1_key.read_bytes())
+
+    seen_auth: list[str] = []
+
+    async def _http1_only_upstream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        cn = peer_common_name(writer.get_extra_info("peercert")) or "none"
+        raw_head = await reader.readuntil(b"\r\n\r\n")
+        for line in raw_head.decode("latin-1").splitlines():
+            if line.lower().startswith("authorization:"):
+                seen_auth.append(line.split(":", 1)[1].strip())
+        body = f"H1_OK:{cn}".encode()
+        writer.write(
+            b"HTTP/1.1 200 OK\r\n"
+            b"Content-Type: text/plain\r\n"
+            b"Transfer-Encoding: chunked\r\n"
+            b"Connection: close\r\n\r\n"
+            + f"{len(body):x}\r\n".encode("ascii")
+            + body
+            + b"\r\n0\r\n\r\n"
+        )
+        await writer.drain()
+        writer.close()
+
+    srv_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    srv_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    srv_ctx.load_cert_chain(certfile=str(srv_cert), keyfile=str(srv_key))
+    srv_ctx.load_verify_locations(cafile=str(up_ca_path))
+    srv_ctx.verify_mode = ssl.CERT_REQUIRED
+    # Explicitly advertise HTTP/1.1 ONLY upstream (no h2).
+    srv_ctx.set_alpn_protocols(["http/1.1"])
+    upstream = await asyncio.start_server(_http1_only_upstream, "127.0.0.1", 0, ssl=srv_ctx)
+    upstream_port = upstream.sockets[0].getsockname()[1]
+
+    # Do NOT pass ca_file on the mTLS provider so it relies on the proxy's pinned fallback CA.
+    shared_bundle = mtls_dir / "shared-fallback-ca.pem"
+    shared_bundle.write_bytes(up_ca_path.read_bytes())
+    provider = MtlsContextProvider(str(active_cert), key_file=str(active_key))
+    proxy = EgressProxy(
+        parse_rules([f"GET {host}:{upstream_port}/api/v1/**"]),
+        proxy_ca_cert,
+        proxy_ca_key,
+        upstream_ca_bundle=shared_bundle,
+        block_private_destinations=False,
+        credential_rewrites=[
+            CredentialRewriteRule(host=host, scheme="bearer", real_secret="fallback-secret")
+        ],
+        mtls_identities=[
+            MtlsIdentityRule(host=host, port=upstream_port, context_provider=provider)
+        ],
+    )
+    proxy_port = await proxy.start_tcp()
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", resolve_to_ips(["127.0.0.1"]))
+
+    # Simulate another proxy startup truncating the shared ca-bundle.pem via write_bytes().
+    shared_bundle.write_bytes(b"")
+
+    try:
+        # 1. Dual-protocol client negotiates h2 with proxy; proxy translates cleanly to HTTP/1.1.
+        hdrs, body, _ = await asyncio.to_thread(
+            h2_client_exchange,
+            proxy_port,
+            f"{host}:{upstream_port}",
+            host,
+            proxy_bundle,
+            [
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", f"{host}:{upstream_port}"),
+                (":path", "/api/v1/items"),
+            ],
+        )
+        assert hdrs[":status"] == "200"
+        assert body == b"H1_OK:h1-client-v1"
+        assert seen_auth == ["Bearer fallback-secret"]
+
+        # 2. Rotating mTLS cert while shared_bundle is truncated still uses pinned fallback CA.
+        (mtls_dir / "active.crt.tmp").write_bytes(c2_cert.read_bytes())
+        (mtls_dir / "active.key.tmp").write_bytes(c2_key.read_bytes())
+        (mtls_dir / "active.crt.tmp").replace(active_cert)
+        (mtls_dir / "active.key.tmp").replace(active_key)
+
+        hdrs2, body2, _ = await asyncio.to_thread(
+            h2_client_exchange,
+            proxy_port,
+            f"{host}:{upstream_port}",
+            host,
+            proxy_bundle,
+            [
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", f"{host}:{upstream_port}"),
+                (":path", "/api/v1/items"),
+            ],
+        )
+        assert hdrs2[":status"] == "200"
+        assert body2 == b"H1_OK:h1-client-v2"
+    finally:
+        await proxy.stop()
+        upstream.close()
+        await upstream.wait_closed()
 
 
 # ------------------------------------------------------------------
@@ -1596,6 +1754,6 @@ def test_terminal_bootstrap_egress_proxy_wires_mtls_http_creds_and_credential_fr
             "cache.internal.example.com",
             444,
         ) in terminal._egress_handle._proxy._mtls_by_target
-        assert "api.internal.example.com" in terminal._egress_handle._proxy._cred_by_host
+        assert set(terminal._egress_handle._proxy._cred_by_host) == {"api.internal.example.com"}
     finally:
         terminal._stop_network_brokers()

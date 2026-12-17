@@ -41,7 +41,7 @@ from omnigent.inner.egress.proxy import EgressProxy, RequestBodyTransform
 from omnigent.inner.egress.rules import parse_rules
 from omnigent.inner.sandbox import SandboxPolicy
 from omnigent.spec.parser import _parse_credential_proxy
-from tests._helpers.egress_mtls import h2_client_exchange as _h2_client_exchange
+from tests._helpers.egress_h2 import h2_client_exchange as _h2_client_exchange
 
 
 @pytest.fixture()

@@ -445,6 +445,8 @@ def test_http_path_matching_rejects_dot_segments_but_allows_inline_dots() -> Non
         "/repos/myorg/../../admin/secret",
         "/repos/myorg/%2e%2e/other/secret",
         "/repos/myorg/%2E%2E/other/secret",
+        "/repos/myorg/..%2F..%2Fadmin",
+        "/repos/myorg/..%5Cadmin",
         "/repos/myorg/./repo",
     ):
         assert check_request(rules, "GET", "api.example.com", traversal) is False, traversal
@@ -540,7 +542,6 @@ def test_grpc_wildcard_rule_defaults_to_port_443_and_never_unlocks_http() -> Non
     rules = parse_rules([{"grpc": "*.internal.example.com", "methods": ["*"]}])
     assert len(rules) == 1
     assert rules[0].port == 443
-    assert rules[0].allows_all_requests_to("cache.internal.example.com", port=443) is False
     assert (
         check_request(
             rules,
