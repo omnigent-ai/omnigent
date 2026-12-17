@@ -203,7 +203,11 @@ class _RoleAgents:
         previous = current.session_overrides if current else {}
         proposed = overrides if overrides is not None else previous
         mode = proposed.get("permission_mode")
-        if not isinstance(mode, str) or mode in APPROVAL_SKIPPING_PERMISSION_MODES:
+        if mode is None and "harness" not in proposed:
+            return
+        if mode is not None and (
+            not isinstance(mode, str) or mode in APPROVAL_SKIPPING_PERMISSION_MODES
+        ):
             return
         selected = current.agent_id if current and agent_id is UNCHANGED_AGENT else agent_id
         if (
@@ -217,7 +221,8 @@ class _RoleAgents:
             return
         settings = with_project_defaults(proposed, self.project.config)
         harness, _ = self.launch(selected if isinstance(selected, str) else None, settings, name)
-        role_create_permission_args(harness, mode)
+        if mode is not None:
+            role_create_permission_args(harness, mode)
 
     def launch(
         self,
@@ -265,6 +270,9 @@ class _RoleAgents:
             harness, spec = self.launch(
                 identity.agent_id, settings, identity.name, memory_only=True
             )
+            # An override is unverified until the executor type is known.
+            if spec is None and settings.get("harness") is not None:
+                return unknown
             view["effective_harness"] = harness
             modes = PERMISSION_LAUNCH_ARGS.get(harness or "", {})
             if spec is None and harness is None:
@@ -639,6 +647,7 @@ def update_identity(
     if _owner_in_person(caller) and (
         agent_id is not UNCHANGED_AGENT
         or isinstance((session_overrides or {}).get("permission_mode"), str)
+        or isinstance((session_overrides or {}).get("harness"), str)
     ):
         current = current or factory.identities.get_identity(caller.project.id, identity_id)
         if current is None:

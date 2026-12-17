@@ -302,29 +302,47 @@ async def test_owner_can_repair_incompatible_role_launch_settings(
     assert load.call_count == 1
     assert len([sql for sql in reads if "FROM agents" in sql]) == 1
 
+    # The rejected edits left the repaired Claude role ready to start.
+    session_id = await _start(client, project_id, role_id)
+    conversations = app.state.factory.conversation_store
+    session = conversations.get_conversation(session_id)
+    assert session.agent_id == chosen_agent
+    assert session.terminal_launch_args == ["--permission-mode", "acceptEdits"]
+    assert await conversations.delete_conversation(session_id)
+
     # Older servers could persist this combination.
     SqlAlchemyProjectIdentityStore(db_uri).update_identity(
         project_id, role_id, actor_user_id=ALICE, agent_id=sdk_id, session_overrides=overrides
     )
     with patch.object(cache, "load", wraps=cache.load) as load:
         unavailable = (await client.get(url, headers=AS_ALICE)).json()
+        cache.evict(sdk_id)
+        cold = (await client.get(url, headers=AS_ALICE)).json()
         load.assert_not_called()
     assert unavailable["saved_permission_mode"] == "read-only"
     assert unavailable["effective_harness"] is None
     assert unavailable["effective_permission_mode"] is None
     assert unavailable["available_permission_modes"] == []
+    assert cold == unavailable
+    with (
+        patch.object(cache, "load", wraps=cache.load) as load,
+        recorded_statements(db_uri) as reads,
+    ):
+        harness_only = await client.patch(
+            url, json={"session_overrides": {"harness": "codex-native"}}, headers=AS_ALICE
+        )
+    assert harness_only.status_code == 400 and "claude_sdk" in harness_only.text, harness_only.text
+    assert load.call_count == 1
+    assert len([sql for sql in reads if "FROM agents" in sql]) == 1
+    assert (await client.get(url, headers=AS_ALICE)).json()["session_overrides"] == overrides
     blocked = await client.post(f"{url}/session", headers=AS_ALICE)
     assert blocked.status_code == 400 and "claude_sdk" in blocked.text, blocked.text
-    removed = await client.patch(
-        url, json={"session_overrides": {"harness": "codex-native"}}, headers=AS_ALICE
-    )
-    assert removed.status_code == 200 and removed.json()["saved_permission_mode"] is None
     inherited = await client.patch(url, json={"session_overrides": {}}, headers=AS_ALICE)
     assert inherited.status_code == 200, inherited.text
     assert inherited.json()["effective_harness"] == "claude-sdk"
     assert inherited.json()["effective_permission_mode"] == "default"
-    started = await client.post(f"{url}/session", headers=AS_ALICE)
-    assert started.status_code == 200, started.text
+    inherited_id = await _start(client, project_id, role_id)
+    assert conversations.get_conversation(inherited_id).agent_id == sdk_id
 
 
 async def test_agents_edit_unprotected_roles_and_never_act_for_the_owner_in_person(
