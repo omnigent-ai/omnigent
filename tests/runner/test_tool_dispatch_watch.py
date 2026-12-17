@@ -245,3 +245,164 @@ async def test_watch_cancel_and_session_cap(monkeypatch: pytest.MonkeyPatch) -> 
 
     # Cleanup verification.
     assert not runner_app._session_timers.get("conv_watch_cap")
+
+
+@pytest.mark.asyncio
+async def test_watch_on_change_repeat_updates_baseline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With ``repeat=True``, each change updates the baseline and keeps watching."""
+    monkeypatch.setattr("omnigent.tools.builtins.watch.MIN_WATCH_INTERVAL_SECONDS", 0.05)
+    state_file = tmp_path / "repeat.txt"
+    state_file.write_text("v1\n", encoding="utf-8")
+    cmd = (
+        f'{sys.executable} -c "from pathlib import Path; '
+        f'print(Path({str(state_file)!r}).read_text().strip())"'
+    )
+
+    recorder = _WatchPostRecorder()
+    transport = httpx.MockTransport(recorder)
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://server") as client:
+        raw = await execute_tool(
+            tool_name="sys_watch_set",
+            arguments=json.dumps(
+                {
+                    "command": cmd,
+                    "mode": "on_change",
+                    "interval_seconds": 0.05,
+                    "ttl_seconds": 10,
+                    "repeat": True,
+                }
+            ),
+            conversation_id="conv_watch_repeat",
+            server_client=client,
+        )
+        res = json.loads(raw)
+        assert res["status"] == "watching"
+
+        state_file.write_text("v2\n", encoding="utf-8")
+        await asyncio.wait_for(recorder.post_seen.wait(), timeout=2.0)
+        assert "v2" in recorder.posts[0]["json"]["data"]["content"][0]["text"]
+
+        recorder.post_seen.clear()
+        await asyncio.sleep(0.15)
+        assert len(recorder.posts) == 1
+
+        state_file.write_text("v3\n", encoding="utf-8")
+        await asyncio.wait_for(recorder.post_seen.wait(), timeout=2.0)
+        assert len(recorder.posts) == 2
+        assert "v3" in recorder.posts[1]["json"]["data"]["content"][0]["text"]
+
+        await execute_tool(
+            tool_name="sys_watch_cancel",
+            arguments=json.dumps({"watch_id": res["watch_id"]}),
+            conversation_id="conv_watch_repeat",
+            server_client=client,
+        )
+
+
+@pytest.mark.asyncio
+async def test_watch_ttl_expiry_notifies_or_stops_silently(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TTL expiry wakes once with ``expired`` when notify_on_timeout=True, else stops silently."""
+    monkeypatch.setattr("omnigent.tools.builtins.watch.MIN_WATCH_INTERVAL_SECONDS", 0.05)
+    monkeypatch.setattr("omnigent.tools.builtins.watch.MIN_WATCH_TTL_SECONDS", 0.12)
+
+    rec_notify = _WatchPostRecorder()
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(rec_notify), base_url="http://server"
+    ) as client:
+        raw = await execute_tool(
+            tool_name="sys_watch_set",
+            arguments=json.dumps(
+                {
+                    "command": f"{sys.executable} -c 'print(1)'",
+                    "baseline": "1",
+                    "interval_seconds": 0.05,
+                    "ttl_seconds": 0.12,
+                    "notify_on_timeout": True,
+                }
+            ),
+            conversation_id="conv_watch_ttl_notify",
+            server_client=client,
+        )
+        wid = json.loads(raw)["watch_id"]
+        await asyncio.wait_for(rec_notify.post_seen.wait(), timeout=2.0)
+    assert len(rec_notify.posts) == 1
+    assert (
+        f"[System: watch {wid} expired]"
+        in rec_notify.posts[0]["json"]["data"]["content"][0]["text"]
+    )
+
+    rec_silent = _WatchPostRecorder()
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(rec_silent), base_url="http://server"
+    ) as client:
+        await execute_tool(
+            tool_name="sys_watch_set",
+            arguments=json.dumps(
+                {
+                    "command": f"{sys.executable} -c 'print(1)'",
+                    "baseline": "1",
+                    "interval_seconds": 0.05,
+                    "ttl_seconds": 0.12,
+                    "notify_on_timeout": False,
+                }
+            ),
+            conversation_id="conv_watch_ttl_silent",
+            server_client=client,
+        )
+        await asyncio.sleep(0.25)
+    assert len(rec_silent.posts) == 0
+
+
+@pytest.mark.asyncio
+async def test_watch_consecutive_errors_and_initial_baseline_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Failing baseline rejects registration; repeated check errors wake once with ``failed``."""
+    monkeypatch.setattr("omnigent.tools.builtins.watch.MIN_WATCH_INTERVAL_SECONDS", 0.05)
+
+    recorder = _WatchPostRecorder()
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(recorder), base_url="http://server"
+    ) as client:
+        bad_raw = await execute_tool(
+            tool_name="sys_watch_set",
+            arguments=json.dumps(
+                {
+                    "command": f"{sys.executable} -c 'import sys; sys.exit(2)'",
+                    "mode": "on_change",
+                    "interval_seconds": 0.05,
+                    "ttl_seconds": 10,
+                }
+            ),
+            conversation_id="conv_watch_err",
+            server_client=client,
+        )
+        assert "initial baseline check exited with status 2" in json.loads(bad_raw)["error"]
+
+        raw = await execute_tool(
+            tool_name="sys_watch_set",
+            arguments=json.dumps(
+                {
+                    "command": f"{sys.executable} -c 'import sys; sys.exit(2)'",
+                    "mode": "on_change",
+                    "baseline": "ok",
+                    "interval_seconds": 0.05,
+                    "ttl_seconds": 10,
+                    "max_consecutive_errors": 2,
+                }
+            ),
+            conversation_id="conv_watch_err",
+            server_client=client,
+        )
+        wid = json.loads(raw)["watch_id"]
+        await asyncio.wait_for(recorder.post_seen.wait(), timeout=2.0)
+
+    assert len(recorder.posts) == 1
+    text = recorder.posts[0]["json"]["data"]["content"][0]["text"]
+    assert f"[System: watch {wid} failed]" in text
+    assert "2 consecutive errors" in text
