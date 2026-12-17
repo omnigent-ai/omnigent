@@ -170,6 +170,7 @@ export function labelsBeforeChanges(events: readonly TicketEvent[]): Map<string,
 /** How an ask ended: a comment answered it, a sign-off settled it, or someone cleared it. */
 function askEnded(clearedBy: unknown): string {
   if (clearedBy === "comment") return "answered the ask";
+  if (clearedBy === "label") return "cleared the ask";
   return typeof clearedBy === "string" ? "settled the ask" : "cleared the ask";
 }
 

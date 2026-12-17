@@ -84,6 +84,7 @@ from omnigent.server.startup_inputs import ManagedStartupInputs
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
 from tests._helpers.statements import recorded_statements
 from tests.db.test_envelope import _XorCipher
 from tests.factory._beta_helpers import FakeClock
@@ -109,15 +110,19 @@ class _Turn:
 
 
 class _Sessions:
-    """A fake delivery that records each turn and refuses the sessions in *refused*."""
+    """A fake delivery that records each turn, refuses the sessions in *refused* and never
+    answers the sessions in *stalled*."""
 
     def __init__(self) -> None:
         self.turns: list[_Turn] = []
         self.refused: set[str] = set()
+        self.stalled: set[str] = set()
 
     async def __call__(self, session: Any, text: str, **options: Any) -> bool:
         if session.id in self.refused:
             return False
+        if session.id in self.stalled:
+            await asyncio.Event().wait()
         self.turns.append(
             _Turn(
                 session.id,
@@ -1012,11 +1017,11 @@ async def test_a_persons_comment_goes_to_the_first_responder_that_takes_it(
     lookup = board.factory.project_session
     checked = []
 
-    def unavailable(project, session_id):
+    def unavailable(project, session_id, **options):
         if session_id in many:
             checked.append(session_id)
             return None
-        return lookup(project, session_id)
+        return lookup(project, session_id, **options)
 
     monkeypatch.setattr(board.factory, "project_session", unavailable)
     board.comment(project, paged, "Anyone still working?")
@@ -1364,6 +1369,388 @@ async def test_comments_default_to_the_human_from_the_router_and_answering_worke
     assert board.states(project, ticket)[-2] == NOTIFICATION_QUEUED
     assert not board.factory.tickets.awaiting_worker(project.id, ticket)
     assert audience(worker) == "agents"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "clear",
+    [
+        "sign_off",
+        "removal",
+        "review_move",
+        "title",
+        "assignee",
+        "stage",
+        "label_added",
+        "label_removed",
+        "removal_with_gate",
+        "removal_with_two_gates",
+    ],
+)
+async def test_a_label_only_clear_of_an_ask_wakes_the_asker_and_other_edits_digest(
+    board: _Board, clear: str
+) -> None:
+    """A person clearing an agent's needs-human ask without a comment wakes that agent, by a
+    sign-off or by removing the label alone. A clear that also moves the ticket into review takes
+    the review move's handoff to the Reviewer. A clear mixed with any other edit, or with no agent
+    asker, takes the ordinary digest path, so the router gets it after the window."""
+    from omnigent.factory.assignees import identity_assignee
+
+    clear_only = clear in ("sign_off", "removal", "removal_with_gate")
+    project = board.project()
+    router = board.lead(project)
+    reviewer = None
+    if clear == "review_move":
+        reviewer = board.role(project, "Reviewer")
+        board.factory.settings.update(
+            project.id, actor_user_id=OWNER, changes={REVIEWER_SETTING: reviewer.id}
+        )
+        project = board.factory.project(project.id)
+        assert project is not None
+    builder = board.role(project, "Builder")
+    asker = board.session(project)
+    ticket = board.ticket(project)
+    tickets.update_ticket(
+        board.factory, board.person(project), ticket, add_labels=[{"key": "kind", "value": "bug"}]
+    )
+    await board.worker.run_pass()
+    assert asker not in board.sent.to()
+    assert board.states(project, ticket, "updated")[-1] == NOTIFICATION_DIGEST_PENDING
+    tickets.update_ticket(
+        board.factory,
+        board.agent(project, asker),
+        ticket,
+        add_labels=[{"key": "needs-human", "value": "Which region?"}],
+    )
+    if clear == "sign_off":
+        tickets.update_ticket(
+            board.factory, board.person(project), ticket, add_labels=[{"key": "product-ok"}]
+        )
+    elif clear == "removal_with_gate":
+        tickets.update_ticket(
+            board.factory,
+            board.person(project),
+            ticket,
+            add_labels=[{"key": "product-ok"}],
+            remove_labels=["needs-human"],
+        )
+    elif clear == "removal_with_two_gates":
+        tickets.update_ticket(
+            board.factory,
+            board.person(project),
+            ticket,
+            add_labels=[{"key": "product-ok"}, {"key": "risk-ok"}],
+            remove_labels=["needs-human"],
+        )
+    elif clear == "review_move":
+        tickets.update_ticket(
+            board.factory,
+            board.person(project),
+            ticket,
+            stage_id="review",
+            remove_labels=["needs-human"],
+        )
+    elif clear == "title":
+        tickets.update_ticket(
+            board.factory,
+            board.person(project),
+            ticket,
+            title="Fix the login badly",
+            remove_labels=["needs-human"],
+        )
+    elif clear == "assignee":
+        tickets.update_ticket(
+            board.factory,
+            board.person(project),
+            ticket,
+            add_labels=[{"key": "assignee", "value": identity_assignee(builder.id)}],
+            remove_labels=["needs-human"],
+        )
+    elif clear == "stage":
+        tickets.update_ticket(
+            board.factory,
+            board.person(project),
+            ticket,
+            stage_id="in_progress",
+            remove_labels=["needs-human"],
+        )
+    elif clear == "label_added":
+        tickets.update_ticket(
+            board.factory,
+            board.person(project),
+            ticket,
+            add_labels=[{"key": "area", "value": "auth"}],
+            remove_labels=["needs-human"],
+        )
+    elif clear == "label_removed":
+        tickets.update_ticket(
+            board.factory,
+            board.person(project),
+            ticket,
+            remove_labels=["needs-human", "kind"],
+        )
+    else:
+        tickets.update_ticket(
+            board.factory, board.person(project), ticket, remove_labels=["needs-human"]
+        )
+    await board.worker.run_pass()
+    cleared = [turn for turn in board.sent.turns if "cleared the needs-human" in turn.text]
+    if clear_only:
+        assert [turn.session_id for turn in cleared] == [asker]
+        assert "without a comment" in cleared[0].text
+    else:
+        assert cleared == []
+    if reviewer is not None:
+        [handoff] = [turn for turn in board.sent.turns if turn.automatic == "ticket_update"]
+        assert handoff.session_id == reviewer.active_session_id
+    # A teammate's ask, cleared by the owner, has no agent asker, so the clear stays in the digest.
+    teammate = FactoryCaller("teammate@example.com", project, LEVEL_MANAGE)
+    tickets.update_ticket(
+        board.factory,
+        teammate,
+        ticket,
+        add_labels=[{"key": "needs-human", "value": "Who owns this?"}],
+    )
+    tickets.update_ticket(
+        board.factory, board.person(project), ticket, remove_labels=["needs-human"]
+    )
+    await board.worker.run_pass()
+    cleared = [turn for turn in board.sent.turns if "cleared the needs-human" in turn.text]
+    expected_cleared = [asker] if clear_only else []
+    assert [turn.session_id for turn in cleared] == expected_cleared
+    if clear_only or clear == "review_move":
+        assert board.states(project, ticket, "updated")[-1] == NOTIFICATION_DIGEST_PENDING
+        return
+    # Mixed edits digest to the router once the window passes; nothing reaches it before.
+    assert router not in board.sent.to()
+    board.worker._clock = lambda: time.time() + 3600
+    await board.worker.run_pass()
+    digests = [turn for turn in board.sent.turns if turn.session_id == router]
+    assert digests and all(ticket in turn.text for turn in digests)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "asker_kind, conversation_count, identity_count, event_count",
+    [
+        ("writer", 2, 0, 11),
+        ("router", 1, 0, 11),
+        ("replaced_router", 2, 0, 11),
+        # The router was archived with no replacement, so its one read finds it unavailable.
+        ("archived_router", 1, 0, 11),
+        ("writer_and_review", 1, 1, 9),
+        # The Reviewer's pending comment and the person's comment share one pass read per session.
+        ("reviewer_latest", 3, 1, 16),
+        # The asker is also the ticket's assignee, so its role is resolved once.
+        ("assigned_writer", 2, 0, 11),
+    ],
+)
+async def test_a_clear_reads_the_asker_and_its_ticket_events_once(
+    board: _Board,
+    monkeypatch: pytest.MonkeyPatch,
+    asker_kind: str,
+    conversation_count: int,
+    identity_count: int,
+    event_count: int,
+) -> None:
+    """Planning a clear or a comment loads each live session it needs once, reuses a session
+    already loaded, reads the ticket's ask once, and looks up each identity at most once."""
+    project = board.project()
+    lead = board.factory.identities.get_identity(project.id, LEAD_IDENTITY_UUID)
+    assert lead is not None
+    router = board.lead(project)
+    reviewed = asker_kind in ("writer_and_review", "reviewer_latest")
+    reviewer = None
+    if reviewed:
+        reviewer = board.role(project, "Reviewer")
+        board.factory.settings.update(
+            project.id, actor_user_id=OWNER, changes={REVIEWER_SETTING: reviewer.id}
+        )
+        project = board.factory.project(project.id)
+        assert project is not None
+    asker = router if asker_kind in ("router", "replaced_router", "archived_router") else None
+    role_writer = board.role(project, "Writer")
+    if asker is None:
+        asker = role_writer.active_session_id
+    assert asker is not None
+    ticket = board.ticket(project)
+    from omnigent.factory.assignees import identity_assignee
+
+    ask_labels = [{"key": "needs-human", "value": "Which region?"}]
+    if asker_kind == "assigned_writer":
+        ask_labels.append({"key": "assignee", "value": identity_assignee(role_writer.id)})
+    tickets.update_ticket(
+        board.factory, board.agent(project, asker), ticket, add_labels=ask_labels
+    )
+    if asker_kind == "reviewer_latest":
+        # The Reviewer's comment makes it the latest commenter, so a person's comment in review
+        # reads it as a responder.
+        tickets.update_ticket(board.factory, board.person(project), ticket, stage_id="review")
+        board.comment(project, ticket, "Looks fine to me.", by=reviewer.active_session_id)
+        await board.worker.run_pass()
+        board.comment(project, ticket, "Can you check the region?")
+    elif asker_kind == "replaced_router":
+        replacement = board.session(project, lead)
+        tickets.update_ticket(
+            board.factory, board.person(project), ticket, remove_labels=["needs-human"]
+        )
+    elif asker_kind == "archived_router":
+        board.conversations.update_conversation(router, archived=True)
+        tickets.update_ticket(
+            board.factory, board.person(project), ticket, remove_labels=["needs-human"]
+        )
+    elif reviewed:
+        tickets.update_ticket(
+            board.factory,
+            board.person(project),
+            ticket,
+            stage_id="review",
+            remove_labels=["needs-human"],
+        )
+    else:
+        tickets.update_ticket(
+            board.factory, board.person(project), ticket, remove_labels=["needs-human"]
+        )
+    session_reads: list[tuple[str, tuple[str, ...] | None]] = []
+    identity_lookups: list[str] = []
+    read_session = board.factory.conversation_store.get_conversation
+    lookup_identity = board.factory.identities.get_identity
+
+    def counted_session(session_id: str, **options: Any) -> Any:
+        session_reads.append((session_id, options.get("label_keys")))
+        return read_session(session_id, **options)
+
+    def counted_identity(project_id: str, identity_id: str, *args: Any, **kwargs: Any) -> Any:
+        identity_lookups.append(identity_id)
+        return lookup_identity(project_id, identity_id, *args, **kwargs)
+
+    monkeypatch.setattr(board.factory.conversation_store, "get_conversation", counted_session)
+    monkeypatch.setattr(board.factory.identities, "get_identity", counted_identity)
+    with recorded_statements(engines=[sa.Engine]) as statements:
+        await board.worker.run_pass()
+    # Each live session is read once; the event count pins this path's ticket reads, so a
+    # repeated ask lookup fails it.
+    conversation_reads = [sql for sql in statements if sql.startswith("SELECT conversations.")]
+    event_reads = [sql for sql in statements if sql.startswith("SELECT project_ticket_events")]
+    assert len(conversation_reads) == conversation_count
+    assert len(event_reads) == event_count
+    session_ids = [session_id for session_id, _ in session_reads]
+    assert len(session_ids) == len(set(session_ids))
+    assert all(label_keys is not None for _, label_keys in session_reads)
+    assert len(identity_lookups) == identity_count
+    if asker_kind in ("writer", "router"):
+        assert _cleared_sessions(board) == [asker]
+    if asker_kind == "replaced_router":
+        assert _cleared_sessions(board) == [replacement]
+    if asker_kind == "archived_router":
+        assert _cleared_sessions(board) == []
+    if asker_kind == "writer_and_review":
+        assert _handoff_sessions(board) == [reviewer.active_session_id]
+        assert _cleared_sessions(board) == []
+
+
+def _cleared_sessions(board: _Board) -> list[str]:
+    return [turn.session_id for turn in board.sent.turns if "cleared the needs-human" in turn.text]
+
+
+def _handoff_sessions(board: _Board) -> list[str]:
+    return [turn.session_id for turn in board.sent.turns if turn.automatic == "ticket_update"]
+
+
+def _clear_into_review(board: _Board, project: Any, ticket: str) -> None:
+    tickets.update_ticket(
+        board.factory,
+        board.person(project),
+        ticket,
+        stage_id="review",
+        remove_labels=["needs-human"],
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_clear_that_moves_into_review_hands_off_like_a_plain_move(board: _Board) -> None:
+    """A clear that also moves the ticket into review takes the review move's path: the Reviewer
+    is handed the ticket and retried until it accepts, and the asker is not woken."""
+    project = board.project()
+    reviewer = board.role(project, "Reviewer")
+    board.factory.settings.update(
+        project.id, actor_user_id=OWNER, changes={REVIEWER_SETTING: reviewer.id}
+    )
+    project = board.factory.project(project.id)
+    assert project is not None
+    asker = board.role(project, "Writer").active_session_id
+    assert asker is not None
+    ticket = board.ticket(project)
+    tickets.update_ticket(
+        board.factory,
+        board.agent(project, asker),
+        ticket,
+        add_labels=[{"key": "needs-human", "value": "Which region?"}],
+    )
+    board.sent.refused.add(reviewer.active_session_id)
+    _clear_into_review(board, project, ticket)
+
+    await board.worker.run_pass()
+    assert _handoff_sessions(board) == []
+    board.sent.refused.discard(reviewer.active_session_id)
+    await board.worker.run_pass()
+    assert _handoff_sessions(board) == [reviewer.active_session_id]
+    assert asker not in {turn.session_id for turn in board.sent.turns}
+    assert board.states(project, ticket, "updated")[-1] == NOTIFICATION_QUEUED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "closed",
+        "replaced_open",
+        "role_not_live",
+        "role_deleted",
+        "role_retired",
+        "role_not_live_asker_latest",
+    ],
+)
+async def test_an_answer_to_a_closed_or_replaced_asker_reaches_its_roles_live_session(
+    board: _Board, scenario: str
+) -> None:
+    """An answer goes to the asker's role's live session. When the role has none, the
+    still-open old asker is skipped, even if it wrote the latest comment, and the ticket's
+    other tiers take the answer."""
+    project = board.project()
+    lead = board.lead(project)
+    role = board.role(project, "Writer")
+    asker = role.active_session_id
+    assert asker is not None
+    ticket = board.ticket(project)
+    tickets.update_ticket(
+        board.factory,
+        board.agent(project, asker),
+        ticket,
+        add_labels=[{"key": "needs-human", "value": "Which region?"}],
+    )
+    live = board.session(project, role)
+    closed = {PROJECT_IDENTITY_LABEL_KEY: role.id, CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE}
+    if scenario == "closed":
+        board.conversations.set_labels(asker, closed)
+    elif scenario.startswith("role_not_live"):
+        board.conversations.set_labels(live, closed)
+    elif scenario == "role_deleted":
+        board.factory.identities.delete_identity(project.id, role.id, actor_user_id=OWNER)
+    elif scenario == "role_retired":
+        board.factory.settings.set_retired(
+            project.id,
+            role.id,
+            actor_user_id=OWNER,
+            retirement={"retired_at": 1, "reason": "Done"},
+        )
+    if scenario == "role_not_live_asker_latest":
+        board.comment(project, ticket, "Checking the regions.", by=asker)
+    board.comment(project, ticket, "Europe.")
+    await board.worker.run_pass()
+    answers = [turn.session_id for turn in board.sent.turns if "Europe." in turn.text]
+    expected = [live] if scenario in ("closed", "replaced_open") else [lead]
+    assert answers == expected
 
 
 @pytest.mark.asyncio
@@ -4635,6 +5022,45 @@ async def test_successive_pushes_leave_no_state_behind_without_a_pass(board: _Bo
         await board.worker.after_write(changes)
     assert board.worker._attempted_batches == set()
     assert board.worker._push_admitted == 0
+    # The Reviewer is archived while a push reads it, restored, then asks. A later push answers
+    # it, so no session a push read is reused once it has changed.
+    reviewer = board.role(project, "Reviewer")
+    board.factory.settings.update(
+        project.id, actor_user_id=OWNER, changes={REVIEWER_SETTING: reviewer.id}
+    )
+    project = board.factory.project(project.id)
+    assert project is not None
+    reviewer_session = reviewer.active_session_id
+    board.conversations.update_conversation(reviewer_session, archived=True)
+    await board.worker.after_write(_written(lambda: board.comment(project, ticket, "Four.")))
+    board.conversations.update_conversation(reviewer_session, archived=False)
+    tickets.update_ticket(
+        board.factory,
+        board.agent(project, reviewer_session),
+        ticket,
+        add_labels=[{"key": "needs-human", "value": "Which region?"}],
+    )
+    periodic = FactoryNotifications(board.factory, board.sent, clock=board.worker._clock)
+    await periodic.run_pass()
+    await board.worker.after_write(_written(lambda: board.comment(project, ticket, "Five.")))
+    answers = [turn.session_id for turn in board.sent.turns if "Five." in turn.text]
+    assert answers == [reviewer_session]
+
+
+@pytest.mark.asyncio
+async def test_a_push_after_the_router_closes_does_not_reach_the_closed_session(
+    board: _Board,
+) -> None:
+    """A session one push read is not reused by the next push. Once the router's session
+    closes, the next push sends nothing to it, as a pass does."""
+    project = board.project()
+    lead = board.lead(project)
+    ticket = board.ticket(project)
+    await board.worker.after_write(_written(lambda: board.comment(project, ticket, "First.")))
+    board.conversations.set_labels(lead, {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE})
+    await board.worker.after_write(_written(lambda: board.comment(project, ticket, "Second.")))
+    answers = [turn.session_id for turn in board.sent.turns if "Second." in turn.text]
+    assert answers == []
 
 
 @pytest.mark.asyncio

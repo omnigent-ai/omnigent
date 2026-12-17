@@ -1209,6 +1209,14 @@ class FactoryRuntime:
             session = self._sessions.get_conversation(
                 session_id, label_keys=tuple(sorted({CLOSED_LABEL_KEY, *label_keys}))
             )
+        return self.deliverable_session(project, session)
+
+    def deliverable_session(
+        self, project: Project, session: Conversation | None
+    ) -> Conversation | None:
+        """*session* when it may receive *project*'s ticket deliveries, given as loaded: an
+        open session filed in the project and owned by the project's owner. Otherwise ``None``,
+        and a session outside the project or its owner's sessions is logged."""
         if session is None or session.archived or is_session_closed(session.labels, session.title):
             return None
         owner = self._session_owner(session) if self._session_owner is not None else None
@@ -1219,7 +1227,7 @@ class FactoryRuntime:
                 "Not delivering project %s ticket activity to session %s, which is outside "
                 "the project or its owner's sessions",
                 project.id,
-                session_id,
+                session.id,
             )
             return None
         return session

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { TicketEvent } from "@/lib/factoryApi";
-import { askingComments, groupAgentNotes } from "./factoryTicketEvents";
+import { askingComments, eventSummary, groupAgentNotes } from "./factoryTicketEvents";
 
 const PERSON = "owner@example.com";
 
@@ -79,5 +79,15 @@ describe("askingComments", () => {
         ["event-4", events[4]],
       ]),
     );
+  });
+});
+
+describe("eventSummary", () => {
+  it.each([
+    ["label", "cleared the ask"],
+    ["product-ok", "settled the ask"],
+  ])("says an ask ended by %s was %s", (clearedBy, phrase) => {
+    const removal = event(4, "updated", { changes: { labels: [] }, cleared_by: clearedBy });
+    expect(eventSummary(removal, [{ key: "needs-human", value: "Which region?" }])).toBe(phrase);
   });
 });

@@ -287,6 +287,20 @@ def labels_after(
     return result
 
 
+def clears_ask_alone(
+    before: Sequence[Mapping[str, Any]],
+    after: Sequence[Mapping[str, Any]],
+    cleared_by: str | None,
+) -> bool:
+    """Whether a label edit only cleared needs-human, adding at most the signing gate label."""
+    if cleared_by in (None, "comment"):
+        return False
+    removed = [label["key"] for label in before if label not in after]
+    added = [label["key"] for label in after if label not in before]
+    gate = cleared_by if cleared_by in GATE_LABELS else None
+    return removed == [NEEDS_HUMAN_LABEL] and all(key == gate for key in added)
+
+
 def _related(ticket_id: str | None, related_ids: Sequence[str]) -> list[str]:
     if len(related_ids) > RELATED_IDS_MAX:
         raise _invalid(f"A ticket can list at most {RELATED_IDS_MAX} related tickets")
@@ -823,9 +837,17 @@ def _settle(
         ask = replace(ask, question=normalize_question(stored_question))
         return _Settled(after, raised=ask, previous=current)
     acted = current is not None and answers(caller, current)
-    if explicit or not acted:
-        return _Settled(after, previous=current, acted=acted)
+    if not acted:
+        return _Settled(after, previous=current, acted=False)
     signed = [key for key in given if key in GATE_LABELS]
+    if explicit:
+        # A person's removal of needs-human answers the ask as "label", or as the gate it signs.
+        removes_ask = needs_human(before) is not None and needs_human(after) is None
+        if removes_ask and comment is None and caller.source_session_id is None:
+            return _Settled(
+                after, cleared_by=signed[-1] if signed else "label", previous=current, acted=True
+            )
+        return _Settled(after, previous=current, acted=True)
     if comment is not None:
         cleared_by = "comment"
     elif signed and not pending_sign_offs(
@@ -1093,6 +1115,16 @@ def update_ticket(
         payload: dict[str, Any] = {"changes": changes}
         if settled.cleared_by is not None:
             payload["cleared_by"] = settled.cleared_by
+        only_clear = (
+            moved_to is None
+            and posted is None
+            and not linked
+            and not final
+            and not set(changes) - {"labels"}
+            and clears_ask_alone(ticket.labels, settled.labels, settled.cleared_by)
+        )
+        if only_clear:
+            payload["clears_ask_alone"] = True
         if redacted := _redacted_writes(found, changes):
             payload["redacted"] = redacted
         if moved_to is not None:
