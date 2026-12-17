@@ -12,6 +12,7 @@ import re
 import shlex
 import urllib.error
 import urllib.request
+import weakref
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator
 from contextvars import ContextVar
@@ -93,11 +94,14 @@ from omnigent.process_logging import log_info_once
 from omnigent.runner.launch_failure import is_codex_provider_auth_failure
 from omnigent.runtime.tool_output import cap_tool_output
 from omnigent.session_event_batch import MAX_SESSION_EVENT_REQUEST_BYTES
+from omnigent.util.http_retry import RateLimitGate, retry_wait_seconds, wait_out_rate_limits
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 _logger = logging.getLogger(__name__)
 
 _AGENT_NAME = "codex-native-ui"
+# Call id prefix of the end-of-turn diff summary, which the model never sees.
+_TURN_DIFF_CALL_ID_PREFIX = "codex_turn_diff_"
 _SUBSCRIBE_RETRY_DELAY_SECONDS = 0.2
 # Bounds the first ``thread/resume`` attempt, which holds the session's delivery
 # scope: an unanswered resume would otherwise block every live post. Each timed-out
@@ -132,7 +136,7 @@ _SOURCE_ID_MAX_CHARS = 256
 _REPLAY_MAX_RECORDS = 500
 _REPLAY_POST_TIMEOUT_SECONDS = 5.0
 _REPLAY_DEADLINE_SECONDS = 30.0
-_DELTA_FLUSH_INTERVAL_SECONDS = 0.05
+_DELTA_FLUSH_INTERVAL_SECONDS = 0.2
 _DELTA_FLUSH_CHAR_THRESHOLD = 8 * 1024
 # Transient output can be discarded because completed items are persisted
 # separately. Bound queued text so a slow relay cannot create hours of lag.
@@ -248,6 +252,9 @@ _CODEX_TOOL_REQUEST_USER_INPUT_METHOD = "item/tool/requestUserInput"
 _CODEX_COMMAND_EXECUTION_REQUEST_APPROVAL_METHOD = "item/commandExecution/requestApproval"
 _CODEX_FILE_CHANGE_REQUEST_APPROVAL_METHOD = "item/fileChange/requestApproval"
 _CODEX_PERMISSIONS_REQUEST_APPROVAL_METHOD = "item/permissions/requestApproval"
+_CODEX_FILE_CHANGE_PATCH_UPDATED_METHOD = "item/fileChange/patchUpdated"
+# Events wait on user-message recovery, so a hung resume would hold back the turn's approvals.
+_USER_MESSAGE_RECOVERY_TIMEOUT_SECONDS = _SUBSCRIBE_RESUME_TIMEOUT_SECONDS
 _CODEX_EXEC_COMMAND_APPROVAL_METHOD = "execCommandApproval"
 _CODEX_APPLY_PATCH_APPROVAL_METHOD = "applyPatchApproval"
 _CODEX_SERVER_REQUEST_RESOLVED_METHOD = "serverRequest/resolved"
@@ -277,6 +284,13 @@ _CHILD_DELIVERY_CONCURRENCY = 8
 _CHILD_DELIVERY_LAG_WARNING_SECONDS = 30.0
 # Upper bound on draining queued child events at forwarder shutdown.
 _CHILD_DELIVERY_DRAIN_TIMEOUT_SECONDS = 10.0
+_ChildModelSource = Literal["requested", "snapshot", "started"]
+# Weakest first: a weaker source never replaces a child model from a stronger one.
+_CHILD_MODEL_SOURCE_RANK: dict[_ChildModelSource, int] = {
+    "requested": 0,
+    "snapshot": 1,
+    "started": 2,
+}
 # Bounds the inline Codex reads that link an unregistered thread to the parent.
 _CODEX_THREAD_LINEAGE_READ_TIMEOUT_SECONDS = 5.0
 _CODEX_THREAD_LINEAGE_MAX_DEPTH = 4
@@ -627,6 +641,11 @@ class _CodexForwarderState:
         multiple times).
     :param child_turn_status_by_thread: Latest status from each child's own
         lifecycle or initial resume, which outranks conflicting collab snapshots.
+    :param child_models: Model each Codex child thread runs, keyed by child
+        thread id, e.g. ``{"thread_child": "gpt-5.5"}``. A child absent here is
+        assumed to run the parent's ``model``.
+    :param child_model_sources: Where each entry in ``child_models`` came from:
+        ``"requested"``, ``"snapshot"`` or ``"started"``.
     :param lineage_checked_threads: Unregistered Codex thread ids already
         checked for descent from the forwarder's thread this connection, so
         each costs at most one lineage lookup.
@@ -718,6 +737,9 @@ class _CodexForwarderState:
         terminals after a turn, or ``None`` when none is due.
     :param goal_unknown: Whether the last goal read failed. Until a read or a
         goal notification succeeds, the flag may be set but is never cleared.
+    :param forwarder_started_thread_id: Thread this forwarder started for a web
+        clear-context plan answer, e.g. ``"thread_fresh"``. The terminal's TUI is
+        still attached to the planning thread, so it is relaunched on this one.
     """
 
     model: str | None = None
@@ -749,6 +771,8 @@ class _CodexForwarderState:
     pending_child_threads: dict[str, str | None] = field(default_factory=dict)
     subscribed_child_threads: set[str] = field(default_factory=set)
     child_turn_status_by_thread: dict[str, str] = field(default_factory=dict)
+    child_models: dict[str, str] = field(default_factory=dict)
+    child_model_sources: dict[str, _ChildModelSource] = field(default_factory=dict)
     lineage_checked_threads: set[str] = field(default_factory=set)
     child_streams: dict[str, _CodexChildStream] = field(default_factory=dict)
     child_delivery_slots: asyncio.Semaphore = field(
@@ -763,6 +787,10 @@ class _CodexForwarderState:
     posted_tool_calls: set[str] = field(default_factory=set)
     # User shell commands whose input was mirrored at item start.
     started_user_shell_items: set[str] = field(default_factory=set)
+    # Unfinished file changes by item id, as (item/started params, item with the latest patch).
+    pending_file_changes: dict[str, tuple[_JsonObject, _JsonObject]] = field(default_factory=dict)
+    # Turns whose user message a started tool call already tried to recover.
+    user_message_recovery_turns: set[str] = field(default_factory=set)
     partial_text_by_turn: dict[str, list[_PartialTextBuffer]] = field(default_factory=dict)
     _anon_item_counters: dict[tuple[str, str], int] = field(default_factory=dict)
     completed_plan_text_by_turn: dict[str, str] = field(default_factory=dict)
@@ -811,6 +839,7 @@ class _CodexForwarderState:
     background_terminals_supported: bool = True
     background_terminal_poll: asyncio.Task[None] | None = None
     goal_unknown: bool = False
+    forwarder_started_thread_id: str | None = None
 
     def __post_init__(self) -> None:
         """
@@ -981,6 +1010,41 @@ class _CodexForwarderState:
         self.subagents_by_thread[thread_id] = session_id
         self.pending_child_threads.pop(thread_id, None)
 
+    def note_child_model(
+        self, thread_id: str, model: object, *, source: _ChildModelSource
+    ) -> None:
+        """
+        Record the model a Codex child thread runs.
+
+        :param thread_id: Codex child thread id, e.g. ``"thread_child"``.
+        :param model: Model from ``source``, e.g. ``"gpt-5.5"``. Non-string or
+            empty values are ignored.
+        :param source: ``"started"`` for the child's ``thread/started``,
+            ``"snapshot"`` for a ``thread/resume`` or ``thread/read`` result, or
+            ``"requested"`` for its spawn item. A weaker source never replaces
+            the model, and no source replaces one a live
+            ``thread/settings/updated`` set.
+        :returns: None.
+        """
+        if not isinstance(model, str) or not model:
+            return
+        recorded = self.child_model_sources.get(thread_id)
+        if recorded is not None and (
+            _CHILD_MODEL_SOURCE_RANK[source] < _CHILD_MODEL_SOURCE_RANK[recorded]
+        ):
+            return
+        stream = self.child_streams.get(thread_id)
+        if stream is not None and stream.state.settings_model:
+            return
+        self.child_models[thread_id] = model
+        self.child_model_sources[thread_id] = source
+        if stream is not None:
+            stream.state.model = model
+
+    def child_model(self, thread_id: str) -> str | None:
+        """Return a child's own model, else the parent's model it inherits by default."""
+        return self.child_models.get(thread_id, self.model)
+
     def child_stream(
         self, client: httpx.AsyncClient, thread_id: str, session_id: str
     ) -> _CodexChildStream:
@@ -988,7 +1052,10 @@ class _CodexForwarderState:
         stream = self.child_streams.get(thread_id)
         if stream is None:
             stream = _CodexChildStream(
-                state=_CodexForwarderState(model=self.model, codex_client=self.codex_client),
+                state=_CodexForwarderState(
+                    model=self.child_model(thread_id),
+                    codex_client=self.codex_client,
+                ),
                 delta_coalescer=_OutputTextDeltaCoalescer(client, session_id),
             )
             self.child_streams[thread_id] = stream
@@ -1823,7 +1890,7 @@ class _OutputTextDeltaCoalescer:
         :param client: HTTP client for Omnigent event posts.
         :param session_id: Omnigent conversation id, e.g. ``"conv_abc123"``.
         :param flush_interval_seconds: Maximum buffering delay in
-            seconds, e.g. ``0.05``.
+            seconds, e.g. ``0.2``.
         :param flush_char_threshold: Character threshold that triggers
             an immediate flush, e.g. ``8192``.
         """
@@ -2831,6 +2898,7 @@ async def supervise_forwarder(
     client: CodexAppServerClient | None = None,
     auth: httpx.Auth | None = None,
     ap_transport: httpx.AsyncBaseTransport | None = None,
+    relaunch_terminal: Callable[[str, str], Awaitable[None]] | None = None,
 ) -> None:
     """
     Mirror Codex app-server notifications into an Omnigent session.
@@ -2853,6 +2921,9 @@ async def supervise_forwarder(
     :param auth: Optional HTTP auth for long-lived remote sessions.
     :param ap_transport: Optional HTTP transport for the Omnigent client,
         e.g. ``httpx.MockTransport(...)`` for tests.
+    :param relaunch_terminal: Optional ``(session_id, thread_id)`` callback that
+        reattaches the session's Codex TUI to a thread this forwarder started,
+        awaited once the forwarder has subscribed to it.
     :returns: None. Runs until cancelled or the app-server connection
         closes.
     """
@@ -2961,6 +3032,17 @@ async def supervise_forwarder(
                                 elicitation_tracker=target.elicitation_tracker,
                                 forwarder_state=forwarder_state,
                                 ready_signal=thread_active,
+                                on_subscribed=(
+                                    None
+                                    if relaunch_terminal is None
+                                    else functools.partial(
+                                        _relaunch_terminal_on_forwarder_thread,
+                                        relaunch_terminal,
+                                        forwarder_state,
+                                        session_id=target.session_id,
+                                        thread_id=target.thread_id,
+                                    )
+                                ),
                             ),
                             name="codex-native-forwarder-subscribe",
                         )
@@ -3036,6 +3118,8 @@ async def supervise_forwarder(
                 if isinstance(result, BaseException)
                 and not isinstance(result, asyncio.CancelledError)
             ]
+            # A rate limit can't hold up shutdown; undelivered durable events are dead-lettered.
+            _mark_closing(ap_client)
             # Child lanes run first: their queued handlers use the shared tracker.
             for close in (
                 forwarder_state.close_child_streams,
@@ -3412,6 +3496,38 @@ async def _fetch_session_snapshot(client: httpx.AsyncClient, session_id: str) ->
     return payload
 
 
+async def _relaunch_terminal_on_forwarder_thread(
+    relaunch_terminal: Callable[[str, str], Awaitable[None]],
+    forwarder_state: _CodexForwarderState,
+    *,
+    session_id: str,
+    thread_id: str,
+) -> None:
+    """
+    Reattach the session's TUI when the forwarder, not the TUI, started its thread.
+
+    A TUI ``/clear`` already shows the new thread. A web clear-context answer
+    leaves the TUI on the planning thread, and Codex cannot switch it remotely.
+
+    :param relaunch_terminal: ``(session_id, thread_id)`` relaunch callback.
+    :param forwarder_state: Forwarder state recording the thread it started.
+    :param session_id: Omnigent session now owning the thread, e.g. ``"conv_new"``.
+    :param thread_id: Newly subscribed Codex thread id, e.g. ``"thread_fresh"``.
+    :returns: None. Relaunch failures are logged and do not stop forwarding.
+    """
+    if forwarder_state.forwarder_started_thread_id != thread_id:
+        return
+    try:
+        await relaunch_terminal(session_id, thread_id)
+    except Exception:
+        _logger.warning(
+            "Codex terminal relaunch on thread %s failed for session %s",
+            thread_id,
+            session_id,
+            exc_info=True,
+        )
+
+
 async def _subscribe_until_ready(
     client: CodexAppServerClient,
     ap_client: httpx.AsyncClient,
@@ -3423,6 +3539,7 @@ async def _subscribe_until_ready(
     elicitation_tracker: _CodexElicitationTaskTracker,
     forwarder_state: _CodexForwarderState | None = None,
     ready_signal: asyncio.Event | None = None,
+    on_subscribed: Callable[[], Awaitable[None]] | None = None,
 ) -> None:
     """
     Subscribe this app-server connection to a Codex thread.
@@ -3467,6 +3584,8 @@ async def _subscribe_until_ready(
         thread parks here instead of polling. ``None`` falls back to the
         fixed-interval retry (used where no live event stream drives the
         signal).
+    :param on_subscribed: Awaited once after a successful subscription and its
+        replay, outside the delivery scope. Not called when subscribing fails.
     :returns: None.
     """
     bridge_state = read_bridge_state(bridge_dir)
@@ -3543,7 +3662,7 @@ async def _subscribe_until_ready(
                         replay_from_turn_id=replay_from_turn_id,
                         replay_history=not history_unavailable,
                     )
-                    return
+                    break
             if timed_out:
                 _logger.warning(
                     "Codex thread/resume for %s did not answer within %.0fs; retrying",
@@ -3569,6 +3688,8 @@ async def _subscribe_until_ready(
                 # its rollout isn't flushed yet (brief race) — a short
                 # poll covers that window.
                 await _sleep(_SUBSCRIBE_RETRY_DELAY_SECONDS)
+    if on_subscribed is not None:
+        await on_subscribed()
 
 
 async def _finish_subscription(
@@ -3887,7 +4008,8 @@ def _resume_turn_status_edge_for_latest_turn(
     :param turns: Raw Codex resume turn list.
     :param replay_from_turn_id: Persisted turn eligible for terminal idle backfill.
     :returns: Status edge when the latest turn has explicit lifecycle state and
-        belongs to the bridge's current thread; otherwise ``None``.
+        belongs to the bridge's current thread, or settles a recovery turn that
+        a later listed turn superseded; otherwise ``None``.
     """
     state = read_bridge_state(bridge_dir)
     if state is None or state.thread_id != thread_id:
@@ -3898,14 +4020,23 @@ def _resume_turn_status_edge_for_latest_turn(
         turn_id = _turn_id_from_payload(turn)
         if turn_id is None:
             return None
+        superseded_turn_id = None
         if state.active_turn_id is not None and state.active_turn_id != turn_id:
-            return None
+            # Codex runs turns in order, so a later listed turn proves the recovery turn ended.
+            if state.active_turn_id != replay_from_turn_id or not any(
+                isinstance(listed, dict) and _turn_id_from_payload(listed) == replay_from_turn_id
+                for listed in turns
+            ):
+                return None
+            superseded_turn_id = replay_from_turn_id
         status = _omnigent_status_from_resume_turn(turn)
         if status is None:
             return None
         # Fresh resume snapshots can report a just-started turn as terminal.
         # Only the matching recovery turn can settle through idle backfill.
-        if status == "idle" and turn_id != replay_from_turn_id:
+        if status == "idle" and superseded_turn_id is not None:
+            turn_id = superseded_turn_id
+        elif status == "idle" and turn_id != replay_from_turn_id:
             return None
         update_active_turn_id(bridge_dir, turn_id if status == "running" else None)
         # Parity with the live path — surface ``turn.error`` (if any) that
@@ -4044,6 +4175,10 @@ async def _handle_event(
                 child_thread_id,
                 _parent_thread_id_from_started_event(event),
             )
+            forwarder_state.note_child_model(
+                child_thread_id, params["thread"].get("model"), source="started"
+            )
+            _queue_child_model_sync(client, forwarder_state, child_thread_id)
         return
     if method == _CODEX_MCP_STARTUP_STATUS_METHOD:
         # MCP startup is bridge-level state, surfaced on the parent
@@ -4175,10 +4310,18 @@ async def _handle_event(
                 if event_state is not None and isinstance(item_id := item.get("id"), str):
                     event_state.started_user_shell_items.add(item_id)
         elif isinstance(item, dict) and item.get("type") == "commandExecution":
-            call_id = await _post_tool_call_item(client, route_session_id, params, item)
-            if call_id is not None and event_state is not None:
-                event_state.note_tool_call_posted(call_id)
+            await _post_started_tool_call(client, route_session_id, params, item, event_state)
+        elif (
+            isinstance(item, dict) and item.get("type") == "fileChange" and event_state is not None
+        ):
+            _note_started_file_change(event_state, params, item)
         return
+    if method == _CODEX_FILE_CHANGE_PATCH_UPDATED_METHOD:
+        if event_state is not None:
+            _note_file_change_patch(event_state, params)
+        return
+    if method == _CODEX_FILE_CHANGE_REQUEST_APPROVAL_METHOD:
+        await _post_file_change_before_its_approval(client, route_session_id, event, event_state)
     if method == _CODEX_SERVER_REQUEST_RESOLVED_METHOD:
         # Resolve on the session the elicitation was published on (a child
         # thread when is_child), not the parent — otherwise a child-thread
@@ -6430,15 +6573,18 @@ async def _post_codex_elicitation_request(
     server-side (keeping the approval card alive) and can collect a
     verdict that landed between attempts via the server's pre-resolved
     tombstone. Retries transport errors and 5xx responses within the
-    ``_CODEX_ELICITATION_REQUEST_TIMEOUT_SECONDS`` budget; 2xx and 4xx
+    ``_CODEX_ELICITATION_REQUEST_TIMEOUT_SECONDS`` budget. A 429 means a
+    rate limiter refused the request before the server took it, so it is
+    waited out inside the same budget (``Retry-After`` as a floor, then a
+    jittered backoff that grows) and sent again. Other 2xx and 4xx
     responses are final.
 
     :param client: HTTP client for Omnigent hook posts.
     :param session_id: Omnigent conversation id, e.g. ``"conv_abc123"``.
     :param event: Codex JSON-RPC request envelope.
     :returns: The final hook response, or ``None`` when the retry budget
-        ran out — the caller leaves the native request unanswered, as
-        before.
+        ran out, a rate limit included — the caller leaves the native
+        request unanswered rather than answer for the user.
     """
     url = f"/v1/sessions/{url_component(session_id)}/hooks/codex-elicitation-request"
     timeout = httpx.Timeout(
@@ -6452,7 +6598,10 @@ async def _post_codex_elicitation_request(
         response: httpx.Response | None = None
         attempt_started = loop.time()
         try:
-            response = await client.post(url, json=event, timeout=timeout)
+            response = await wait_out_rate_limits(
+                lambda: client.post(url, json=event, timeout=timeout),
+                budget_s=max(0.0, deadline - loop.time()),
+            )
         except httpx.HTTPError:
             _logger.warning(
                 "Codex elicitation hook POST failed; retrying: method=%s",
@@ -6460,6 +6609,16 @@ async def _post_codex_elicitation_request(
                 exc_info=True,
             )
         held_s = loop.time() - attempt_started
+        if response is not None and response.status_code == 429:
+            # Still limited when the budget ran out: the request never reached the user,
+            # so nobody may be answered for. A decline would reach Codex as "rejected
+            # by user".
+            _logger.warning(
+                "Codex elicitation hook still rate limited after waiting; the request did "
+                "not reach the user: method=%s",
+                event.get("method"),
+            )
+            return None
         if response is not None and response.status_code < 500:
             return response
         if response is not None:
@@ -6733,6 +6892,7 @@ async def _start_clear_context_plan_implementation_turn(
     if not isinstance(thread_id, str) or not thread_id:
         _logger.warning("Codex clear-context plan implementation skipped: new thread id missing")
         return
+    forwarder_state.forwarder_started_thread_id = thread_id
     update_thread_id(bridge_dir, thread_id)
     text = f"{_PLAN_IMPLEMENTATION_CLEAR_CONTEXT_PREFIX}\n\n{plan_text}"
     await _start_plan_implementation_turn(
@@ -7552,6 +7712,8 @@ async def _handle_completed_item_inner(
         return
     if item_type in _TOOL_ITEM_TYPES:
         if item_type == "fileChange":
+            if forwarder_state is not None and isinstance(file_change_id := item.get("id"), str):
+                forwarder_state.pending_file_changes.pop(file_change_id, None)
             await _observe_file_change(
                 file_observer_bridge_dir if file_observer_bridge_dir is not None else bridge_dir,
                 item,
@@ -7707,7 +7869,7 @@ async def _flush_turn_diff(
     if not diff:
         return
     response_id = _response_id(_params_with_turn_id(params, turn_id))
-    call_id = f"codex_turn_diff_{turn_id}"
+    call_id = f"{_TURN_DIFF_CALL_ID_PREFIX}{turn_id}"
     thread_id = _thread_id_from_params(params) or "thread"
     source_id = f"{thread_id}:{turn_id}:turn-diff"
     async with _conversation_item_delivery_scope(session_id):
@@ -7761,6 +7923,7 @@ async def _handle_collab_item(
         return
     parent_thread_id = _collab_parent_thread_id(params, item)
     for child_thread_id in _collab_receiver_thread_ids(item):
+        forwarder_state.note_child_model(child_thread_id, item.get("model"), source="requested")
         await _ensure_child_session(
             client,
             parent_session_id=parent_session_id,
@@ -7859,6 +8022,35 @@ async def _ensure_child_session(
             child_thread_id=child_thread_id,
             forwarder_state=forwarder_state,
         )
+    _queue_child_model_sync(client, forwarder_state, child_thread_id)
+
+
+def _queue_child_model_sync(
+    client: httpx.AsyncClient,
+    forwarder_state: _CodexForwarderState,
+    child_thread_id: str,
+) -> None:
+    """
+    Queue a report of a registered Codex child's own model on its session.
+
+    The report rides the child's ordered lane, like the child's other posts.
+
+    :param client: HTTP client for Omnigent event posts.
+    :param forwarder_state: Connection state holding child mappings and models.
+    :param child_thread_id: Codex child thread id, e.g. ``"thread_child"``.
+    :returns: None. Skips a child without a session or a known model.
+    """
+    child_session_id = forwarder_state.session_for_child_thread(child_thread_id)
+    if child_session_id is None or child_thread_id not in forwarder_state.child_models:
+        return
+    stream = forwarder_state.child_stream(client, child_thread_id, child_session_id)
+    queued = _QueuedChildEvent(
+        deliver=functools.partial(
+            _sync_model_change, client, session_id=child_session_id, forwarder_state=stream.state
+        ),
+        enqueued_at=asyncio.get_running_loop().time(),
+    )
+    stream.enqueue(queued, forwarder_state.child_delivery_slots)
 
 
 async def _register_child_session(
@@ -7995,6 +8187,8 @@ async def _reattach_descendant_thread(
     # mirrored any other thread's, and replaying it inline would stall the parent.
     announced = thread_id in forwarder_state.pending_child_threads
     forwarder_state.note_child_thread(thread_id, child_session_id)
+    forwarder_state.note_child_model(thread_id, thread.get("model"), source="snapshot")
+    _queue_child_model_sync(client, forwarder_state, thread_id)
     if not announced:
         forwarder_state.note_child_thread_subscribed(thread_id)
     _logger.warning(
@@ -8231,9 +8425,20 @@ async def _apply_child_resume(
         child_thread_id=child_thread_id,
         response=response,
     )
-    # Seed the session model (sub-agents inherit it) so replayed child token
-    # usage is priced into the child's total_cost_usd — see _SessionUsageCoalescer.
-    usage_coalescer = _SessionUsageCoalescer(client, child_session_id, model=forwarder_state.model)
+    result = response.get("result")
+    if isinstance(result, dict):
+        thread = result.get("thread")
+        thread_model = thread.get("model") if isinstance(thread, dict) else None
+        forwarder_state.note_child_model(
+            child_thread_id, thread_model or result.get("model"), source="snapshot"
+        )
+    # Seed the child's model so replayed child token usage is priced into the
+    # child's total_cost_usd — see _SessionUsageCoalescer.
+    usage_coalescer = _SessionUsageCoalescer(
+        client,
+        child_session_id,
+        model=forwarder_state.child_model(child_thread_id),
+    )
     # A fresh tracker is used for child replay rather than the parent's,
     # because child items do not trigger elicitation requests on the parent.
     child_elicitation_tracker = _CodexElicitationTaskTracker()
@@ -8361,6 +8566,32 @@ async def _post_collab_agent_statuses(
         ap_status = _omnigent_status_from_collab_state(state)
         if ap_status is None:
             continue
+        queued = _QueuedChildEvent(
+            deliver=functools.partial(
+                _post_collab_agent_status,
+                client,
+                child_session_id=child_session_id,
+                thread_id=thread_id,
+                ap_status=ap_status,
+                forwarder_state=forwarder_state,
+            ),
+            enqueued_at=asyncio.get_running_loop().time(),
+        )
+        forwarder_state.child_stream(client, thread_id, child_session_id).enqueue(
+            queued, forwarder_state.child_delivery_slots
+        )
+
+
+async def _post_collab_agent_status(
+    client: httpx.AsyncClient,
+    *,
+    child_session_id: str,
+    thread_id: str,
+    ap_status: str,
+    forwarder_state: _CodexForwarderState,
+) -> None:
+    """Recheck a queued snapshot while holding the child's publication lock."""
+    async with _conversation_item_delivery_scope(child_session_id):
         own_status = forwarder_state.child_turn_status(thread_id)
         if own_status is not None and ap_status != own_status:
             _logger.info(
@@ -8370,7 +8601,7 @@ async def _post_collab_agent_statuses(
                 own_status,
                 thread_id,
             )
-            continue
+            return
         await _post_status(client, child_session_id, ap_status)
 
 
@@ -8616,7 +8847,10 @@ async def _ensure_user_message_posted(
     if codex_client is None or thread_id is None:
         return
     try:
-        response = await codex_client.request("thread/resume", {"threadId": thread_id})
+        response = await asyncio.wait_for(
+            codex_client.request("thread/resume", {"threadId": thread_id}),
+            timeout=_USER_MESSAGE_RECOVERY_TIMEOUT_SECONDS,
+        )
     except asyncio.CancelledError:
         raise
     except Exception:  # degrade to current behavior on resume failure.
@@ -8771,6 +9005,124 @@ async def _post_agent_message(
         message_id=_completed_streaming_message_id(params, item, "agentMessage"),
         source_id=source_id or _source_id(params, item),
     )
+
+
+def _note_started_file_change(
+    forwarder_state: _CodexForwarderState, params: _JsonObject, item: _JsonObject
+) -> None:
+    """
+    Remember a started file change until its approval or completion.
+
+    Its call is not posted at ``item/started``: Codex can start a file change before listing its
+    changes and stream them as ``item/fileChange/patchUpdated``, so the patch is only final once
+    Codex asks to apply it.
+
+    :param forwarder_state: Mutable forwarder state.
+    :param params: Codex ``item/started`` params.
+    :param item: The started item, e.g. ``{"type": "fileChange", "id": "call_1", "changes": []}``.
+    :returns: None.
+    """
+    item_id = item.get("id")
+    if isinstance(item_id, str) and item_id:
+        forwarder_state.pending_file_changes[item_id] = (params, item)
+
+
+def _note_file_change_patch(forwarder_state: _CodexForwarderState, params: _JsonObject) -> None:
+    """
+    Merge a streamed patch into its unfinished file change, replacing changes by path.
+
+    :param forwarder_state: Mutable forwarder state.
+    :param params: Codex ``item/fileChange/patchUpdated`` params, e.g.
+        ``{"threadId": "thr_1", "turnId": "turn_1", "itemId": "call_1", "changes": [...]}``.
+    :returns: None.
+    """
+    item_id = params.get("itemId")
+    changes = params.get("changes")
+    if not isinstance(item_id, str) or not item_id or not isinstance(changes, list):
+        return
+    started_params, item = forwarder_state.pending_file_changes.get(
+        item_id,
+        (
+            {"threadId": params.get("threadId"), "turnId": params.get("turnId")},
+            {"type": "fileChange", "id": item_id, "changes": []},
+        ),
+    )
+    previous_changes = item.get("changes")
+    by_path = {
+        change.get("path"): change
+        for change in (previous_changes if isinstance(previous_changes, list) else [])
+        if isinstance(change, dict)
+    }
+    by_path.update({change.get("path"): change for change in changes if isinstance(change, dict)})
+    forwarder_state.pending_file_changes[item_id] = (
+        started_params,
+        {**item, "changes": list(by_path.values())},
+    )
+
+
+async def _post_file_change_before_its_approval(
+    client: httpx.AsyncClient,
+    session_id: str,
+    event: CodexMessage,
+    forwarder_state: _CodexForwarderState | None,
+) -> None:
+    """
+    Post a file change's call before its approval is forwarded.
+
+    The approval names only the item, so its diff is posted to history first. A file change
+    whose start was not seen or that has listed no changes is posted at its completion instead.
+
+    :param client: HTTP client for Omnigent event posts.
+    :param session_id: Omnigent conversation id, e.g. ``"conv_abc123"``.
+    :param event: Codex ``item/fileChange/requestApproval`` request, e.g.
+        ``{"id": 7, "params": {"itemId": "call_1"}}``.
+    :param forwarder_state: Mutable forwarder state, or ``None`` in tests.
+    :returns: None.
+    """
+    params = event.get("params")
+    item_id = params.get("itemId") if isinstance(params, dict) else None
+    if forwarder_state is None or not isinstance(item_id, str):
+        return
+    pending = forwarder_state.pending_file_changes.pop(item_id, None)
+    if pending is None or not pending[1].get("changes"):
+        return
+    started_params, item = pending
+    await _post_started_tool_call(client, session_id, started_params, item, forwarder_state)
+
+
+async def _post_started_tool_call(
+    client: httpx.AsyncClient,
+    session_id: str,
+    params: _JsonObject,
+    item: _JsonObject,
+    forwarder_state: _CodexForwarderState | None,
+) -> None:
+    """
+    Post an unfinished item's function call after its turn's user message.
+
+    The live ``userMessage`` can be missed on a fresh thread, and a command or file change can be
+    the turn's first posted item, so without recovery its call would land above the request. Each
+    recovery is a ``thread/resume``, so a turn gets one try rather than one per call.
+
+    :param client: HTTP client for Omnigent event posts.
+    :param session_id: Omnigent conversation id, e.g. ``"conv_abc123"``.
+    :param params: Codex ``item/started`` params.
+    :param item: The item, e.g. ``{"type": "fileChange", "changes": [...]}``.
+    :param forwarder_state: Mutable forwarder state, or ``None`` in tests.
+    :returns: None.
+    """
+    turn_id = _turn_id_from_payload(params)
+    if (
+        forwarder_state is None
+        or not turn_id
+        or turn_id not in forwarder_state.user_message_recovery_turns
+    ):
+        if forwarder_state is not None and turn_id:
+            forwarder_state.user_message_recovery_turns.add(turn_id)
+        await _ensure_user_message_posted(client, session_id, params, forwarder_state)
+    call_id = await _post_tool_call_item(client, session_id, params, item)
+    if call_id is not None and forwarder_state is not None:
+        forwarder_state.note_tool_call_posted(call_id)
 
 
 async def _post_tool_call_item(
@@ -9464,12 +9816,13 @@ async def _post_status(
     if compaction_model is not None and selected_model is not None:
         data["compaction_model"] = compaction_model
         data["selected_model"] = selected_model
-    response = await _post_session_event(
-        client,
-        session_id,
-        event_type="external_session_status",
-        data=data,
-    )
+    async with _conversation_item_delivery_scope(session_id):
+        response = await _post_session_event(
+            client,
+            session_id,
+            event_type="external_session_status",
+            data=data,
+        )
     _log_failed_session_event_post("external_session_status", response)
     return response is not None and response.status_code < 400
 
@@ -9530,7 +9883,7 @@ async def _post_turn_status_edge(
         elif output == _CODEX_OUTPUT_LIMIT_ERROR:
             output = f"{output}\n\n{_CODEX_OUTPUT_LIMIT_HINT}"
     with _turn_status_publication_scope(session_id, edge, phase="status_post"):
-        return await _post_status(
+        posted = await _post_status(
             client,
             session_id,
             edge.status,
@@ -9540,6 +9893,11 @@ async def _post_turn_status_edge(
             compaction_model=edge.compaction_model,
             selected_model=edge.selected_model,
         )
+    if posted and edge.source.split(":", 1)[0] in {"turn/completed", "turn/failed"}:
+        from omnigent.native.input_completion import observe
+
+        observe(session_id, "codex_end", {"status": edge.status, "response_id": response_id})
+    return posted
 
 
 @contextlib.contextmanager
@@ -10569,14 +10927,30 @@ async def _post_session_event_inner(
             reason,
         )
         return _PostResult(response=None, rejection_reason=reason)
+    rate_limit = _rate_limit_gate(client)
     attempt = 0
     while max_attempts is None or attempt < max_attempts:
+        # A rate limit holds back every post on this client, not just the one it hit; check
+        # again after each wait, since another post's 429 can extend it meanwhile.
+        while (rate_limit_wait := rate_limit.remaining_s()) > 0:
+            if not _waits_out_rate_limits(client, max_attempts):
+                # A one-shot post (a streaming delta, a replay) or a shutdown flush doesn't
+                # wait; an undelivered durable event goes to the dead letters.
+                return _PostResult(response=None)
+            await _wait_at_gate(client, rate_limit_wait)
         attempt += 1
         try:
             if timeout is None:
                 response = await client.post(url, json=payload)
             else:
                 response = await client.post(url, json=payload, timeout=timeout)
+        except DatabricksAuthError as exc:
+            if max_attempts is not None:
+                raise
+            # Keep the durable item's exact source id while credential lookup recovers.
+            _log_unbounded_post_retry(event_type, session_id, attempt, exc=exc)
+            await _sleep(_post_retry_delay(attempt))
+            continue
         except httpx.HTTPError as exc:
             # Legacy conversation items without a source id are not
             # idempotent, so an ambiguous response-loss failure must not be
@@ -10610,11 +10984,79 @@ async def _post_session_event_inner(
         # connection could have an old failure misattributed to a later,
         # unrelated idle-watchdog stall.
         note_native_post_success()
+        if response.status_code < 400:
+            rate_limit.reset()
+        elif response.status_code == 429 and _waits_out_rate_limits(client, max_attempts):
+            # The server didn't take the event: it waits at the gate without using
+            # up an attempt, so a bounded event isn't dropped during a rate limit.
+            wait = rate_limit.record_rate_limit(response)
+            _logger.warning(
+                "Codex session event rate limited; session=%s type=%s next_retry_s=%.3f",
+                session_id,
+                event_type,
+                wait,
+            )
+            attempt -= 1
+            continue
+        elif response.status_code == 429:
+            # A one-shot post or a shutdown flush doesn't wait out the limit it just hit.
+            rate_limit.record_rate_limit(response)
+            return _PostResult(response=response)
         if _post_response_is_final(response, attempt, max_attempts):
             return _PostResult(response=response)
         _log_unbounded_post_retry(event_type, session_id, attempt, response=response)
-        await _sleep(_post_retry_delay(attempt))
+        await _sleep(_post_retry_delay(attempt, response))
     return _PostResult(response=None)
+
+
+# One gate per Omnigent client: every post a forwarder makes shares the server's rate limit.
+_RATE_LIMIT_GATES: weakref.WeakKeyDictionary[httpx.AsyncClient, RateLimitGate] = (
+    weakref.WeakKeyDictionary()
+)
+# Set once a client's forwarder is shutting down: its posts no longer wait out a rate limit.
+_CLOSING_CLIENTS: weakref.WeakKeyDictionary[httpx.AsyncClient, asyncio.Event] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _closing_event(client: httpx.AsyncClient) -> asyncio.Event:
+    """Return the event set when *client*'s forwarder starts shutting down."""
+    closing = _CLOSING_CLIENTS.get(client)
+    if closing is None:
+        closing = _CLOSING_CLIENTS[client] = asyncio.Event()
+    return closing
+
+
+def _mark_closing(client: httpx.AsyncClient) -> None:
+    """Stop *client*'s posts waiting out a rate limit, waking any that are waiting now."""
+    _closing_event(client).set()
+
+
+def _waits_out_rate_limits(client: httpx.AsyncClient, max_attempts: int | None) -> bool:
+    """Whether a post waits at the rate-limit gate rather than giving up while it is closed."""
+    closing = _CLOSING_CLIENTS.get(client)
+    return max_attempts != 1 and (closing is None or not closing.is_set())
+
+
+async def _wait_at_gate(client: httpx.AsyncClient, seconds: float) -> None:
+    """Wait out a rate limit, returning early when the forwarder starts shutting down."""
+    waits = [
+        asyncio.ensure_future(_sleep(seconds)),
+        asyncio.ensure_future(_closing_event(client).wait()),
+    ]
+    try:
+        await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        for wait in waits:
+            wait.cancel()
+
+
+def _rate_limit_gate(client: httpx.AsyncClient) -> RateLimitGate:
+    """Return the rate-limit gate shared by every session-event post on *client*."""
+    gate = _RATE_LIMIT_GATES.get(client)
+    if gate is None:
+        gate = _RATE_LIMIT_GATES[client] = RateLimitGate()
+    return gate
 
 
 def _post_response_is_final(
@@ -10688,7 +11130,7 @@ def _log_unbounded_post_retry(
     session_id: str,
     attempt: int,
     *,
-    exc: httpx.HTTPError | None = None,
+    exc: httpx.HTTPError | DatabricksAuthError | None = None,
     response: httpx.Response | None = None,
 ) -> None:
     """Log sparse progress for a durable event retrying until recovery."""
@@ -10740,15 +11182,20 @@ def _should_retry_post_status(status_code: int) -> bool:
     return status_code in _POST_RETRY_STATUS_CODES
 
 
-def _post_retry_delay(attempt: int) -> float:
+def _post_retry_delay(attempt: int, response: httpx.Response | None = None) -> float:
     """
     Return the retry delay for a failed Omnigent event POST attempt.
 
+    A rate limit's ``Retry-After`` is a floor; every wait is jittered so
+    sessions limited together don't retry together.
+
     :param attempt: One-based failed attempt number, e.g. ``1``.
+    :param response: The retryable response, or ``None`` for a transport failure.
     :returns: Delay in seconds before the next attempt.
     """
     exponent = min(max(0, attempt - 1), 32)
-    return min(_POST_RETRY_DELAY_SECONDS * (2**exponent), _POST_RETRY_MAX_DELAY_SECONDS)
+    backoff = min(_POST_RETRY_DELAY_SECONDS * (2**exponent), _POST_RETRY_MAX_DELAY_SECONDS)
+    return retry_wait_seconds(response, backoff=backoff)
 
 
 def _turn_id_from_payload(payload: object) -> str | None:

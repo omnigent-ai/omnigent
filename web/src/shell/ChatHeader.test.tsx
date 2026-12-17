@@ -1,6 +1,6 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import type { ComponentProps } from "react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ALT_KEY, ARIA_MOD_KEY, MOD_KEY } from "@/components/KeyboardShortcut";
@@ -9,7 +9,15 @@ import type { Agent } from "@/hooks/useAgents";
 import type { Conversation } from "@/hooks/useConversations";
 import type * as NativeBridgeModule from "@/lib/nativeBridge";
 import { setOmnigentHostConfig } from "@/lib/host";
+import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
+import { SERVER_INFO_OFFLINE_FALLBACK } from "@/lib/bootCapabilities";
+import type { ServerInfo } from "@/lib/capabilities";
+import { resetUiFeatureOverridesForTests, writeUiFeatureOverride } from "@/lib/uiFeatureOverrides";
+import { writeNestedAgentsPlacement } from "@/lib/nestedAgentsPlacementPreferences";
+import { useFeatureFlagsPickerStore } from "@/store/featureFlagsPicker";
+import { wireListRow } from "@/test/sessionListWire";
 import { ChatHeader } from "./ChatHeader";
+import { claimChatPaneViewToggleHost, releaseChatPaneViewToggleHost } from "./chatPaneToolbarHost";
 import {
   TerminalFirstContextProvider,
   type TerminalFirstContextValue,
@@ -72,6 +80,8 @@ const mobileMenu = {
 
 function renderHeader(props: {
   sidebarOpen: boolean;
+  queryClient?: QueryClient;
+  serverInfo?: ServerInfo;
   isChildSession?: boolean;
   subAgentName?: string | null;
   conversationId?: string;
@@ -79,6 +89,7 @@ function renderHeader(props: {
   actionConversation?: Conversation | null;
   conversationTitle?: string | null;
   projectName?: string | null;
+  projectLinkTo?: string;
   titleLinkTo?: string;
   boundAgent?: Agent;
   wrapperLabel?: string | null;
@@ -91,6 +102,7 @@ function renderHeader(props: {
   hasAgentInfo?: boolean;
   hasRailContent?: boolean;
   rightPanelOpen?: boolean;
+  rightPanelCollapsesItself?: boolean;
   showFilesPanel?: boolean;
   pending?: boolean;
   mobileMenu?: typeof mobileMenu;
@@ -98,11 +110,12 @@ function renderHeader(props: {
   onFork?: () => void;
   settingsMode?: boolean;
 }) {
-  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const qc =
+    props.queryClient ?? new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <MemoryRouter initialEntries={["/"]}>
       <QueryClientProvider client={qc}>
-        <TooltipProvider>
+        <TooltipProvider delayDuration={0}>
           <ChatHeader
             sidebarOpen={props.sidebarOpen}
             onOpenSidebar={props.onOpenSidebar ?? (() => {})}
@@ -117,6 +130,7 @@ function renderHeader(props: {
             actionConversation={props.actionConversation}
             conversationTitle={props.conversationTitle ?? null}
             projectName={props.projectName ?? null}
+            projectLinkTo={props.projectLinkTo}
             titleLinkTo={props.titleLinkTo}
             boundAgent={props.boundAgent}
             wrapperLabel={props.wrapperLabel ?? null}
@@ -134,17 +148,26 @@ function renderHeader(props: {
             hasRailContent={props.hasRailContent ?? true}
             rightPanelOpen={props.rightPanelOpen ?? false}
             onToggleRightPanel={() => {}}
+            rightPanelCollapsesItself={props.rightPanelCollapsesItself}
             pending={props.pending}
             mobileMenu={props.mobileMenu ?? mobileMenu}
           />
         </TooltipProvider>
       </QueryClientProvider>
     </MemoryRouter>,
+    {
+      wrapper: ({ children }) => (
+        <CapabilitiesProvider info={props.serverInfo ?? "loading"}>{children}</CapabilitiesProvider>
+      ),
+    },
   );
 }
 
 afterEach(() => {
   cleanup();
+  localStorage.clear();
+  resetUiFeatureOverridesForTests();
+  useFeatureFlagsPickerStore.setState({ open: false, replaced: false });
   vi.restoreAllMocks();
   setOmnigentHostConfig({});
   isIOSShellMock.mockReturnValue(false);
@@ -387,6 +410,69 @@ describe("ChatHeader — open-sidebar toggle visibility", () => {
 });
 
 describe("ChatHeader — conversation breadcrumb", () => {
+  it("switches live between the rename title and a pinned family's navigation menu", () => {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const family = { id: "family", representative_id: "parent", pinned: true };
+    const parent = wireListRow("parent", { title: "Parent session", family });
+    const nested = wireListRow("nested", { title: "Nested agent", family });
+    queryClient.setQueryData(["pinned-conversations"], {
+      conversations: [nested, parent],
+      filterHonored: true,
+    });
+    const view = renderHeader({
+      sidebarOpen: true,
+      queryClient,
+      conversationId: nested.id,
+      conversationTitle: nested.title,
+      actionConversation: nested,
+      serverInfo: { ...SERVER_INFO_OFFLINE_FALLBACK, sibling_sessions: true },
+    });
+    onTestFinished(() => {
+      view.unmount();
+      queryClient.clear();
+    });
+    expect(screen.getByRole("button", { name: "Nested agent" })).toBeInTheDocument();
+
+    act(() => writeNestedAgentsPlacement("title"));
+    fireEvent.pointerDown(
+      screen.getByRole("button", { name: "Nested agent, switch between nested sessions" }),
+      { button: 0 },
+    );
+    const parentItem = screen.getByRole("menuitem", { name: "Parent session" });
+    const nestedItem = screen.getByRole("menuitem", { name: "Nested agent" });
+    expect(parentItem).toHaveAttribute("href", "/c/parent");
+    expect(parentItem).not.toHaveAttribute("aria-current");
+    expect(nestedItem).toHaveAttribute("href", "/c/nested");
+    expect(nestedItem).toHaveAttribute("aria-current", "page");
+    expect(screen.getByRole("menuitem", { name: "New nested agent" })).toHaveAttribute(
+      "href",
+      "/?sibling=nested",
+    );
+
+    act(() => writeNestedAgentsPlacement("sidebar"));
+    expect(screen.queryByTestId("header-session-family-switcher")).toBeNull();
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(screen.getByRole("button", { name: "Nested agent" })).toBeInTheDocument();
+  });
+
+  it.each([false, true])(
+    "preserves compact phone headers for a named Factory (mobile=%s)",
+    (mobile) => {
+      isMobileMock.mockReturnValue(mobile);
+      renderHeader({
+        sidebarOpen: true,
+        conversationId: "lead-session",
+        conversationTitle: "Lead",
+        projectName: "Example Factory",
+        projectLinkTo: "/projects/Example%20Factory?projectId=example",
+      });
+      if (mobile) expect(screen.queryByRole("navigation", { name: "Conversation" })).toBeNull();
+      else
+        expect(screen.getByRole("navigation", { name: "Conversation" })).toHaveTextContent(
+          "Example Factory/Lead",
+        );
+    },
+  );
   it("renders nothing in the breadcrumb without a resolved title", () => {
     // Landing composer (no conversationId) / snapshot still loading.
     renderHeader({ sidebarOpen: true });
@@ -673,6 +759,62 @@ describe("ChatHeader — Chat/Terminal switcher wiring", () => {
     renderHeaderWithSession(null);
     expect(screen.queryByRole("group", { name: /switch between chat and terminal/i })).toBeNull();
   });
+});
+
+describe("ChatHeader — the switch in the chat pane's strip", () => {
+  it("renders the Chat/Terminal switch in the chat pane's spot while one is claimed", () => {
+    const view = renderHeaderWithSession(makeTerminalFirstCtx());
+    const header = view.container.querySelector("header")!;
+    const switchIn = (root: ParentNode) =>
+      root.querySelector('[role="group"][aria-label="Switch between chat and terminal"]');
+    expect(switchIn(header)).toHaveAttribute("data-variant", "header");
+
+    const spot = document.createElement("span");
+    document.body.append(spot);
+    act(() => claimChatPaneViewToggleHost("sess-1", spot));
+    // The claim is module-wide: let it go even when an assertion below fails.
+    onTestFinished(() => {
+      releaseChatPaneViewToggleHost("sess-1", spot);
+      spot.remove();
+    });
+    expect(switchIn(header)).toBeNull();
+    expect(switchIn(spot)).toHaveAttribute("data-variant", "pane");
+    // One switch, so its chord stays bound once.
+    expect(
+      screen.getAllByRole("group", { name: /switch between chat and terminal/i }),
+    ).toHaveLength(1);
+
+    act(() => releaseChatPaneViewToggleHost("sess-1", spot));
+    expect(switchIn(header)).toHaveAttribute("data-variant", "header");
+  });
+});
+
+describe("ChatHeader — warm header workspace ownership", () => {
+  it.each(["sess-a", null])(
+    "keeps the toolbar in the URL-owned spot %s while the header is B",
+    (workspaceId) => {
+      const spotA = document.createElement("span");
+      const spotB = document.createElement("span");
+      document.body.append(spotA, spotB);
+      claimChatPaneViewToggleHost("sess-a", spotA);
+      claimChatPaneViewToggleHost("sess-b", spotB);
+      onTestFinished(() => {
+        releaseChatPaneViewToggleHost("sess-a", spotA);
+        releaseChatPaneViewToggleHost("sess-b", spotB);
+        spotA.remove();
+        spotB.remove();
+      });
+      const view = renderHeaderWithSession(makeTerminalFirstCtx(), {
+        conversationId: "sess-b",
+        workspaceConversationId: workspaceId,
+      });
+      const root = workspaceId ? spotA : view.container.querySelector("header")!;
+      expect(
+        root.querySelector('[role="group"][aria-label="Switch between chat and terminal"]'),
+      ).not.toBeNull();
+      expect(spotB).toBeEmptyDOMElement();
+    },
+  );
 });
 
 describe("ChatHeader — floating mobile controls", () => {
@@ -1218,5 +1360,75 @@ describe("ChatHeader — title-adjacent conversation actions", () => {
     expect(screen.queryByRole("button", { name: "Conversation actions" })).toBeNull();
     expect(screen.getByRole("link", { name: "Back to parent session" })).toBeInTheDocument();
     expect(screen.getByText("reviewer")).toBeInTheDocument();
+  });
+});
+
+describe("ChatHeader — UI feature overrides", () => {
+  const serverInfo = {
+    ...SERVER_INFO_OFFLINE_FALLBACK,
+    features: { quick_pick_palette: true, canvas: false, session_overview: true },
+  };
+
+  it("hides the warning with no effective overrides", () => {
+    renderHeader({ sidebarOpen: true, serverInfo });
+    expect(screen.queryByRole("button", { name: /UI feature flags overridden/ })).toBeNull();
+  });
+
+  it.each([false, true])("names overrides and opens the picker (mobile: %s)", async (mobile) => {
+    isMobileMock.mockReturnValue(mobile);
+    expect(writeUiFeatureOverride("canvas", false)).toBe(true);
+    expect(writeUiFeatureOverride("session_overview", false)).toBe(true);
+    resetUiFeatureOverridesForTests();
+    renderHeader({ sidebarOpen: true, serverInfo });
+    const label = "UI feature flags overridden: Canvas Off, Session cost sidebar Off";
+    const button = screen.getByRole("button", { name: label });
+    expect(button).toHaveClass("text-warning");
+    fireEvent.pointerMove(button, { pointerType: "mouse" });
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(label);
+    fireEvent.click(button);
+    expect(useFeatureFlagsPickerStore.getState().open).toBe(true);
+  });
+
+  it.each<Record<string, boolean>>([
+    { quick_pick_palette: false, canvas: false },
+    { quick_pick_palette: true },
+  ])("hides stored decisions when the gate is disabled or flags are unreported", (features) => {
+    expect(writeUiFeatureOverride("canvas", true)).toBe(true);
+    resetUiFeatureOverridesForTests();
+    renderHeader({
+      sidebarOpen: true,
+      serverInfo: { ...serverInfo, features },
+    });
+    expect(screen.queryByRole("button", { name: /UI feature flags overridden/ })).toBeNull();
+  });
+});
+
+describe("ChatHeader — right panel toggle beside a sidebar that collapses itself", () => {
+  const toggle = (name: string) => screen.queryByRole("button", { name });
+
+  it("hides while the sidebar is open, so its own Collapse button is the only one", () => {
+    renderHeader({
+      sidebarOpen: true,
+      conversationId: "conv_tabs",
+      rightPanelOpen: true,
+      rightPanelCollapsesItself: true,
+    });
+    expect(toggle("Collapse right panel")).toBeNull();
+    expect(toggle("Expand right panel")).toBeNull();
+  });
+
+  it("shows Expand right panel while the sidebar is collapsed", () => {
+    renderHeader({
+      sidebarOpen: true,
+      conversationId: "conv_tabs",
+      rightPanelOpen: false,
+      rightPanelCollapsesItself: true,
+    });
+    expect(toggle("Expand right panel")).not.toBeNull();
+  });
+
+  it("keeps Collapse right panel when the sidebar has no corner button of its own", () => {
+    renderHeader({ sidebarOpen: true, conversationId: "conv_tabs", rightPanelOpen: true });
+    expect(toggle("Collapse right panel")).not.toBeNull();
   });
 });

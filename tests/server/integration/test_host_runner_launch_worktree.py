@@ -413,16 +413,20 @@ async def test_concurrent_source_launch_cannot_overtake_worktree_launch(
     monkeypatch.setattr(hosts_routes, "_resolve_agent_harness", _resolve_and_signal)
     session_id = await _bare_session(client, "wt-race-agent")
 
-    worktree_launch = asyncio.create_task(
-        _launch(client, session_id, git={"branch_name": "feature/b"})
-    )
-    await asyncio.wait_for(cap.create_started.wait(), timeout=budget(1.0))
+    # The events establish ordering; request preflight is not a latency assertion.
+    async with asyncio.timeout(budget(10.0)), asyncio.TaskGroup() as launches:
+        worktree_launch = launches.create_task(
+            _launch(client, session_id, git={"branch_name": "feature/b"})
+        )
+        try:
+            await cap.create_started.wait()
+            source_launch = launches.create_task(_launch(client, session_id, git=None))
+            await source_harness_resolved.wait()
+        finally:
+            create_gate.set()
 
-    source_launch = asyncio.create_task(_launch(client, session_id, git=None))
-    await asyncio.wait_for(source_harness_resolved.wait(), timeout=budget(1.0))
-    create_gate.set()
-
-    worktree_response, source_response = await asyncio.gather(worktree_launch, source_launch)
+    worktree_response = worktree_launch.result()
+    source_response = source_launch.result()
     assert worktree_response.status_code == 200, worktree_response.text
     assert source_response.status_code == 400, source_response.text
     assert len(cap.create) == 1
@@ -503,12 +507,13 @@ async def test_cancellation_waits_for_host_binding_before_rollback(
     binding_fails: bool,
 ) -> None:
     """Cancellation cannot race rollback against the host-binding write."""
-    bind_started = threading.Event()
+    loop = asyncio.get_running_loop()
+    bind_started = asyncio.Event()
     release_bind = threading.Event()
     original_set_host_id = SqlAlchemyConversationStore.set_host_id
 
     def _delayed_set_host_id(*args: Any, **kwargs: Any) -> Any:
-        bind_started.set()
+        loop.call_soon_threadsafe(bind_started.set)
         assert release_bind.wait(timeout=budget(2.0))
         if binding_fails:
             raise RuntimeError("host binding persistence failed")
@@ -542,7 +547,7 @@ async def test_cancellation_waits_for_host_binding_before_rollback(
     launch_task = asyncio.create_task(
         _launch(client, session_id, git={"branch_name": "feature/cancel"})
     )
-    assert await asyncio.to_thread(bind_started.wait, budget(2.0))
+    assert await asyncio.wait_for(bind_started.wait(), timeout=budget(2.0))
     launch_task.cancel()
     release_bind.set()
     with pytest.raises(asyncio.CancelledError):

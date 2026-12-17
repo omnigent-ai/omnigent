@@ -25,9 +25,11 @@ from omnigent.host.workspace_git import runner
 from omnigent.host.workspace_git.runner import (
     Deadline,
     GitError,
+    GitOutput,
     GitProblem,
     GitRepository,
     check_revision,
+    failure,
     is_object_name,
     parse_behavior_configuration,
     parse_version,
@@ -214,6 +216,134 @@ async def test_the_hosts_git_environment_cannot_redirect_the_repository(
     assert listed == b"a.txt\0"
 
 
+def _bare_store(path: Path) -> Path:
+    subprocess.run(["git", "init", "-q", "--bare", str(path)], check=True)
+    return path
+
+
+def _tree_state(root: Path) -> dict[str, bytes]:
+    return {str(f.relative_to(root)): f.read_bytes() for f in root.rglob("*") if f.is_file()}
+
+
+@pytest.mark.parametrize(
+    "folder",
+    ["repo", "re:po", 'a "quoted" \\ folder', "café"],
+    ids=["plain", "a colon", "a quote and a backslash", "non-ASCII"],
+)
+async def test_a_store_reads_the_checkouts_objects_and_writes_only_into_itself(
+    tmp_path: Path, folder: str
+) -> None:
+    # Git splits the objects path it's given at each colon unless it's quoted.
+    root = _repository(tmp_path / folder)
+    (root / "new.txt").write_text("n\n")
+    store = _bare_store(tmp_path / "store")
+    checkout = await _discover(root)
+    before = _tree_state(root / ".git")
+
+    repository = await GitRepository.for_store(checkout, store, store / "index", Deadline(10))
+    head = _git(root, "rev-parse", "HEAD").strip()
+    await repository.run(["read-tree", head], deadline=Deadline(10), background=True)
+    await repository.run(["add", "-A", "--", "new.txt"], deadline=Deadline(10), background=True)
+    tree = (await repository.run(["write-tree"], deadline=Deadline(10))).decode().strip()
+    listed = await repository.run(["ls-tree", "--name-only", "-z", tree], deadline=Deadline(10))
+
+    assert listed == b"a.txt\0new.txt\0"
+    assert (
+        _tree_state(root / ".git") == before
+    )  # the checkout's index and objects are as they were
+    assert (store / "index").is_file()
+
+
+def test_an_alternate_objects_path_is_one_c_quoted_entry() -> None:
+    from omnigent.host.workspace_git.runner import quoted_alternate
+
+    assert quoted_alternate(Path("/work/re:po/.git/objects")) == '"/work/re:po/.git/objects"'
+    assert quoted_alternate(Path('/a "b" \\c')) == '"/a \\"b\\" \\\\c"'
+    assert quoted_alternate(Path("/tab\there")) == '"/tab\\011here"'
+    assert quoted_alternate(Path("/café")) == '"/café"'
+
+
+def test_only_a_stores_own_variables_can_be_added_to_gits_environment() -> None:
+    from omnigent.host.workspace_git import runner
+
+    allowed = runner._environment(
+        store={"GIT_INDEX_FILE": "/i", "GIT_ALTERNATE_OBJECT_DIRECTORIES": "/o"}
+    )
+    assert allowed["GIT_INDEX_FILE"] == "/i"
+    for name in ("GIT_DIR", "GIT_CONFIG_PARAMETERS", "GIT_EXEC_PATH", "GIT_CONFIG_GLOBAL"):
+        with pytest.raises(ValueError):
+            runner._environment(store={name: "/x"})
+
+
+async def test_a_stores_filters_come_from_its_own_and_the_global_config_not_the_checkouts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A driver planted in the checkout's config can't run in the store; global ones blank."""
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / ".gitconfig").write_text('[filter "lfs"]\n\tclean = false\n\trequired = true\n')
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    root = _repository(tmp_path / "repo")
+    ran = tmp_path / "ran"
+    _git(root, "config", "filter.evil.clean", f"touch {ran}; cat")
+    (root / ".gitattributes").write_text("*.txt filter=evil\n*.bin filter=lfs\n")
+    (root / "new.txt").write_text("n\n")
+    (root / "new.bin").write_text("b\n")
+    store = _bare_store(tmp_path / "store")
+    checkout = await _discover(root)
+
+    repository = await GitRepository.for_store(checkout, store, store / "index", Deadline(10))
+    await repository.run(["add", "-A", "--", "new.txt", "new.bin"], deadline=Deadline(10))
+
+    assert repository.filter_drivers == frozenset({"lfs"})
+    assert not ran.exists()
+
+
+async def test_background_calls_leave_the_repositorys_slots_to_requests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.host.workspace_git import runner
+
+    root = _fake_git(tmp_path, monkeypatch, 'case "$*" in *sleep-now*) sleep 5;; esac\nexit 0\n')
+    repository = await _discover(root)
+    slow = [
+        asyncio.ensure_future(
+            repository.run(["sleep-now"], deadline=Deadline(10), background=True)
+        )
+        for _ in range(runner._BACKGROUND_CONCURRENCY)
+    ]
+    await asyncio.sleep(0.3)  # custom-lint: disable=sleep-then-assert -- the walks have started
+    started = asyncio.get_running_loop().time()
+    await repository.run(["status"], deadline=Deadline(2))
+
+    assert asyncio.get_running_loop().time() - started < 1.0
+    for task in slow:
+        task.cancel()
+    await asyncio.gather(*slow, return_exceptions=True)
+
+
+async def test_only_check_ignore_runs_without_literal_pathspecs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """check-ignore refuses literal pathspecs; every other command keeps them."""
+    root = _fake_git(
+        tmp_path,
+        monkeypatch,
+        'printf "%s %s" "${GIT_LITERAL_PATHSPECS:-unset}" "${GIT_DIR:-unset}"\n',
+    )
+    monkeypatch.setenv("GIT_LITERAL_PATHSPECS", "1")
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / "decoy"))
+    repository = await _discover(root)
+
+    checked = await repository.run(["check-ignore", "-z", "--stdin"], deadline=Deadline(10))
+    listed = await repository.run(["ls-files", "-z"], deadline=Deadline(10))
+
+    # The host's own GIT_* variables stay dropped either way.
+    assert checked == b"unset unset"
+    assert listed == b"1 unset"
+
+
 async def test_configured_helpers_hooks_and_filters_never_run(tmp_path: Path) -> None:
     """fsmonitor, hooks, filter drivers, per-driver and external diff, and textconv are all off."""
     root = _repository(tmp_path / "repo")
@@ -312,12 +442,47 @@ async def test_output_past_its_cap_is_refused_or_kept_partially(
     partial = await repository.run_unchecked(
         ["ls-files"], deadline=Deadline(10), stdout_bytes=100_000, allow_partial=True
     )
+    chunks: list[bytes] = []
+    streamed = await repository.run_unchecked(
+        ["ls-files"],
+        deadline=Deadline(10),
+        stdout_bytes=100_000,
+        allow_partial=True,
+        stdout_sink=chunks.append,
+    )
 
     assert flooded.value.problem is GitProblem.OUTPUT_TOO_LARGE
     assert partial.overflowed and len(partial.stdout) == 100_000
+    # A sink takes the same bytes as they arrive, and none are kept.
+    assert streamed.overflowed and streamed.stdout == b""
+    assert b"".join(chunks) == partial.stdout
 
 
-async def test_failures_summarize_gits_last_error_line(
+async def test_a_sink_that_fails_ends_git_and_raises_its_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pids = tmp_path / "pids"
+    root = _fake_git(
+        tmp_path,
+        monkeypatch,
+        f"echo $$ >> {pids}\nsleep 60 & echo $! >> {pids}\necho a.txt\nwait\n",
+    )
+    repository = await _discover(root)
+
+    def refuse(_chunk: bytes) -> None:
+        raise RuntimeError("the reader refused the output")
+
+    with pytest.raises(RuntimeError, match="the reader refused the output"):
+        await repository.run_unchecked(
+            ["ls-files"], deadline=Deadline(10), allow_partial=True, stdout_sink=refuse
+        )
+
+    leftover = [int(pid) for pid in pids.read_text().split()]
+    assert len(leftover) == 2
+    assert not any(_alive(pid) for pid in leftover)
+
+
+async def test_failures_report_the_exit_code(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root = _fake_git(tmp_path, monkeypatch, "echo first >&2\necho 'fatal: last' >&2\nexit 128\n")
@@ -327,7 +492,7 @@ async def test_failures_summarize_gits_last_error_line(
         await repository.run(["ls-files"], deadline=Deadline(10))
 
     assert failed.value.problem is GitProblem.FAILED
-    assert failed.value.detail == "fatal: last"
+    assert failed.value.detail == "git ls-files exited with 128"
 
 
 async def test_concurrency_is_held_per_host_and_per_repository(
@@ -633,9 +798,11 @@ async def test_partial_output_never_signals_a_reaped_git(
     reaped = _guard_signals(monkeypatch)
     real_read_capped = runner._read_capped
 
-    async def read_after_git_exits(stream: asyncio.StreamReader, limit: int) -> tuple[bytes, bool]:
+    async def read_after_git_exits(
+        stream: asyncio.StreamReader, limit: int, *rest: object
+    ) -> tuple[bytes, bool]:
         await asyncio.sleep(0.5)
-        return await real_read_capped(stream, limit)
+        return await real_read_capped(stream, limit, *rest)  # type: ignore[arg-type]
 
     monkeypatch.setattr(runner, "_read_capped", read_after_git_exits)
 
@@ -645,3 +812,159 @@ async def test_partial_output_never_signals_a_reaped_git(
 
     assert output.overflowed and len(output.stdout) == 1000
     assert reaped == []
+
+
+@pytest.mark.parametrize(
+    ("stderr", "detail"),
+    [
+        (
+            "fatal: not a git repository: '/srv/main/.git/worktrees/work'",
+            "fatal: not a git repository: '<path>'",
+        ),
+        (
+            "fatal: not a git repository: '/srv/my repo/.git/worktrees/work'",
+            "fatal: not a git repository: '<path>'",
+        ),
+        (
+            "fatal: cannot chdir to /srv/my repo/sub: No such file or directory",
+            "fatal: cannot chdir to <path>: No such file or directory",
+        ),
+        # Unquoted, a path's end can't be told from the words after it, so they go too.
+        ("error: C:\\repo\\.git\\index is locked", "error: <path>"),
+    ],
+)
+def test_a_failed_git_call_leaves_absolute_paths_out_of_verbose_detail(
+    stderr: str, detail: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(runner.VERBOSE_GIT_FAILURES_ENV_VAR, "1")
+    error = failure(
+        GitOutput(stdout=b"", returncode=128, stderr=f"warning: first\n{stderr}\n"), "status"
+    )
+
+    assert error.problem is GitProblem.FAILED
+    assert error.detail == f"git status exited with 128: {detail}"
+
+
+_GIT_ERROR_LINES = ("sample-line-one", "sample-line-two")
+
+
+def test_workspace_git_failure_detail_has_no_git_output() -> None:
+    stderr = (
+        "\n".join(
+            f"error: object directory .git/objects/{line} does not exist"
+            for line in _GIT_ERROR_LINES
+        )
+        + "\nfatal: not a git repository"
+    )
+    error = failure(GitOutput(stdout=b"", returncode=128, stderr=stderr), "status")
+    assert error.problem is GitProblem.FAILED
+    assert error.detail == "git status exited with 128"
+    assert all(line not in str(error) for line in _GIT_ERROR_LINES)
+
+
+@pytest.mark.parametrize(
+    ("stderr", "problem"),
+    [
+        (
+            "fatal: Unable to create '/srv/repo/.git/index.lock': File exists.\n\n"
+            "Another git process seems to be running in this repository",
+            GitProblem.INDEX_LOCKED,
+        ),
+        ("fatal: bad revision 'origin/main'", GitProblem.UNKNOWN_REVISION),
+        (
+            "fatal: ambiguous argument 'nope': unknown revision or path not in the working tree.",
+            GitProblem.UNKNOWN_REVISION,
+        ),
+    ],
+)
+def test_known_git_messages_are_named_without_git_output(stderr: str, problem: GitProblem) -> None:
+    error = failure(GitOutput(stdout=b"", returncode=128, stderr=stderr), "diff")
+    assert error.problem is problem
+    assert error.detail == f"git diff exited with 128: {problem.value}"
+    assert "/srv/repo" not in error.detail
+    assert "origin/main" not in error.detail
+
+
+def test_a_partial_clone_gate_keeps_its_own_reason() -> None:
+    stderr = "fatal: partial clone needs Git 2.44 or newer for this read"
+    error = failure(GitOutput(stdout=b"", returncode=128, stderr=stderr), "show")
+    assert error.problem is GitProblem.PARTIAL_CLONE_NEEDS_NEWER_GIT
+
+
+def test_known_problems_reach_the_compare_ui_as_a_git_failure_with_their_detail() -> None:
+    from omnigent.api.workspace.v1alpha1.workspace_pb2 import COMPARISON_PROBLEM_GIT_FAILED
+    from omnigent.host.workspace_git.working_copy import as_unavailable
+
+    error = failure(
+        GitOutput(stdout=b"", returncode=128, stderr="fatal: bad revision 'x'"), "diff"
+    )
+    unavailable = as_unavailable(error)
+    assert unavailable.problem == COMPARISON_PROBLEM_GIT_FAILED
+    assert unavailable.detail == f"git diff exited with 128: {GitProblem.UNKNOWN_REVISION.value}"
+
+
+def test_the_verbose_switch_puts_gits_last_line_back_without_absolute_paths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.host.workspace_git.runner import VERBOSE_GIT_FAILURES_ENV_VAR
+
+    stderr = "warning: first\nfatal: not a git repository: '/srv/main/.git/worktrees/work'"
+    output = GitOutput(stdout=b"", returncode=128, stderr=stderr)
+    monkeypatch.delenv(VERBOSE_GIT_FAILURES_ENV_VAR, raising=False)
+    assert failure(output, "status").detail == "git status exited with 128"
+    monkeypatch.setenv(VERBOSE_GIT_FAILURES_ENV_VAR, "1")
+    assert (
+        failure(output, "status").detail
+        == "git status exited with 128: fatal: not a git repository: '<path>'"
+    )
+
+
+@pytest.mark.parametrize(
+    ("stderr", "problem"),
+    [
+        ("fatal: .git/index: index file smaller than expected", GitProblem.INDEX_CORRUPT),
+        ("error: bad signature 0x00000000\nfatal: index file corrupt", GitProblem.INDEX_CORRUPT),
+        ("fatal: bad config line 6 in file .git/config", GitProblem.CONFIG_INVALID),
+        (
+            'error: open("/srv/repo/.git/index"): Permission denied\nfatal: unable to read index',
+            GitProblem.PERMISSION_DENIED,
+        ),
+        (
+            "fatal: detected dubious ownership in repository at '/srv/repo'\n"
+            "To add an exception for this directory, call:\n\n"
+            "\tgit config --global --add safe.directory /srv/repo",
+            GitProblem.DUBIOUS_OWNERSHIP,
+        ),
+    ],
+)
+def test_common_git_failures_get_fixed_reasons(stderr: str, problem: GitProblem) -> None:
+    error = failure(GitOutput(stdout=b"", returncode=128, stderr=stderr), "status")
+    assert error.problem is problem
+    assert error.detail == f"git status exited with 128: {problem.value}"
+    assert "/srv/repo" not in error.detail
+
+
+def test_a_failure_keeps_gits_stderr_in_the_warning_log(caplog: pytest.LogCaptureFixture) -> None:
+    import logging
+
+    with caplog.at_level(logging.WARNING, logger="omnigent.host.workspace_git.runner"):
+        failure(
+            GitOutput(stdout=b"", returncode=128, stderr="fatal: something new from Git"), "diff"
+        )
+    assert "fatal: something new from Git" in caplog.text
+
+
+def test_verbose_details_keep_the_300_character_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    from omnigent.host.workspace_git.runner import VERBOSE_GIT_FAILURES_ENV_VAR
+
+    monkeypatch.setenv(VERBOSE_GIT_FAILURES_ENV_VAR, "1")
+    detail = failure(GitOutput(stdout=b"", returncode=1, stderr="x" * 1000), "diff").detail
+    assert detail == "git diff exited with 1: " + "x" * 300
+
+
+def test_the_verbose_switch_reaches_spawned_runners() -> None:
+    """The host filters a runner's env through an allowlist; the opt-in must pass it."""
+    from omnigent.host import connect
+    from omnigent.host.workspace_git.runner import VERBOSE_GIT_FAILURES_ENV_VAR
+
+    assert VERBOSE_GIT_FAILURES_ENV_VAR in connect._RUNNER_ENV_ALLOWLIST

@@ -4,9 +4,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 
+import { receiveLaunchNote } from "@/shell/floatingComposer/floatingLaunch";
+
 import { useFloatingComposerSupport } from "./useFloatingComposerSupport";
 
 vi.mock("@/lib/CapabilitiesContext", () => ({ useServerInfo: vi.fn() }));
+vi.mock("@/shell/floatingComposer/floatingLaunch", () => ({ receiveLaunchNote: vi.fn() }));
 
 const announceSupport = vi.fn();
 let getDesktopFeatures: ReturnType<typeof vi.fn>;
@@ -128,9 +131,36 @@ describe("useFloatingComposerSupport", () => {
     renderHook(() => useFloatingComposerSupport());
     await waitFor(() =>
       expect(warn).toHaveBeenCalledWith(
-        "[floatingComposer] couldn't announce support:",
+        "[floatingComposer] couldn't announce support or take launches:",
         expect.any(Error),
       ),
     );
+  });
+
+  it("subscribes to launch notes only after announcing, forwards each event, and unsubscribes on unmount", async () => {
+    const order: string[] = [];
+    announceSupport.mockImplementation(() => order.push("announce"));
+    const unsubscribe = vi.fn();
+    const onLaunchNote = vi.fn(() => {
+      order.push("subscribe");
+      return unsubscribe;
+    });
+    stubShell({
+      kind: "electron",
+      getDesktopFeatures,
+      floatingComposer: { announceSupport, onLaunchNote },
+    });
+    const { unmount } = renderHook(() => useFloatingComposerSupport());
+    await waitFor(() => expect(onLaunchNote).toHaveBeenCalledTimes(1));
+    expect(order).toEqual(["announce", "subscribe"]);
+    // Each event the shell sends reaches the window's launch-note handling.
+    const [deliver] = onLaunchNote.mock.calls[0] as unknown as [
+      (event: { kind: "withdraw"; sessionId: string; stableId: string }) => void,
+    ];
+    const event = { kind: "withdraw" as const, sessionId: "conv_1", stableId: "d".repeat(32) };
+    deliver(event);
+    expect(receiveLaunchNote).toHaveBeenCalledWith(event);
+    unmount();
+    expect(unsubscribe).toHaveBeenCalledTimes(1);
   });
 });

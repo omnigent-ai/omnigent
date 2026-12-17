@@ -100,7 +100,9 @@ describe("useRecentPullRequestFacts", () => {
   });
 
   it("starts from nothing on a cold cache and follows details another view reads", async () => {
-    const { client, result } = setup({ conversationId: "conv", urls: [URL_338, URL_321] });
+    // Asked for as the link spelled it; the host answers with the owner and repo lowercased.
+    const asked = "https://github.com/Example-Org/Widgets/pull/338";
+    const { client, result } = setup({ conversationId: "conv", urls: [asked, URL_321] });
     expect(result.current.details.size).toBe(0);
     act(() => {
       client.setQueryData(
@@ -120,8 +122,33 @@ describe("useRecentPullRequestFacts", () => {
     await waitFor(() =>
       expect(result.current.details.get(URL_321)?.title).toBe("Retry flaky uploads"),
     );
+    const readAt = Date.UTC(2026, 0, 1, 10, 0);
+    act(() => {
+      client.setQueryData(
+        ["github-info", "conv", asked],
+        detailInfo({ url: URL_338, number: 338, title: "Show authors", author: "jane-doe" }),
+        { updatedAt: readAt },
+      );
+    });
+    await waitFor(() =>
+      expect(result.current.details.get(asked)).toMatchObject({ author: "jane-doe" }),
+    );
+    expect(result.current.detailsUpdatedAt?.get(asked)).toBe(readAt);
     // Every recent PR is looked up, but only in the cache.
     expect(prRequests()).toEqual([]);
+  });
+
+  it("says when each PR's details were read, as the cache does", async () => {
+    const { client, result } = setup({ conversationId: "conv", urls: [URL_321] });
+    const readAt = Date.UTC(2026, 0, 1, 10, 0);
+    act(() => {
+      client.setQueryData(
+        ["github-info", "conv", URL_321],
+        detailInfo({ url: URL_321, number: 321, title: "Retry uploads", author: "sam-lee" }),
+        { updatedAt: readAt },
+      );
+    });
+    await waitFor(() => expect(result.current.detailsUpdatedAt?.get(URL_321)).toBe(readAt));
   });
 
   it("reads the selected PR's details from the session's own info", async () => {
@@ -139,6 +166,84 @@ describe("useRecentPullRequestFacts", () => {
     });
     await waitFor(() => expect(result.current.linked).toHaveLength(1));
     expect(result.current.details.get(URL_338)).toMatchObject({ author: "jane-doe" });
+  });
+
+  it("keeps the later read when the session's info and the PR's own query both hold its details", async () => {
+    const earlier = Date.UTC(2026, 0, 1, 10, 0);
+    const later = Date.UTC(2026, 0, 1, 11, 0);
+    const read = (state: "OPEN" | "MERGED") =>
+      ({ url: URL_338, number: 338, title: "Show authors", author: "jane-doe", state }) as const;
+    const readBoth = (session: number, own: number) => {
+      const { client, result, unmount } = setup({ conversationId: "conv", urls: [URL_338] });
+      act(() => {
+        client.setQueryData(
+          ["github-info", "conv"],
+          { ...sessionInfo([]), pr: read(session > own ? "MERGED" : "OPEN") as PullRequest },
+          { updatedAt: session },
+        );
+        client.setQueryData(
+          ["github-info", "conv", URL_338],
+          detailInfo(read(own > session ? "MERGED" : "OPEN")),
+          { updatedAt: own },
+        );
+      });
+      return { result, unmount };
+    };
+
+    // The session's info read the merge after the PR's own query last ran.
+    const sessionLater = readBoth(later, earlier);
+    await waitFor(() =>
+      expect(sessionLater.result.current.details.get(URL_338)?.state).toBe("MERGED"),
+    );
+    expect(sessionLater.result.current.detailsUpdatedAt?.get(URL_338)).toBe(later);
+    sessionLater.unmount();
+
+    // And the other way round.
+    const ownLater = readBoth(earlier, later);
+    await waitFor(() => expect(ownLater.result.current.details.get(URL_338)?.state).toBe("MERGED"));
+    expect(ownLater.result.current.detailsUpdatedAt?.get(URL_338)).toBe(later);
+  });
+
+  it("follows the new pull request page's reads the session owns, without fetching", async () => {
+    const { client, result } = setup({ conversationId: "conv", urls: [URL_338, URL_321] });
+    act(() => {
+      client.setQueryData(
+        ["pr-page-github-info", "other", URL_338],
+        detailInfo({ url: URL_338, number: 338, title: "Another session's read" }),
+      );
+    });
+    expect(result.current.details.has(URL_338)).toBe(false);
+    act(() => {
+      client.setQueryData(
+        ["pr-page-github-info", "conv", URL_321],
+        detailInfo({ url: URL_321, number: 321, title: "Retry uploads" }),
+      );
+      // The new page's read of the session's own branch.
+      client.setQueryData(["pr-page-github-info", "conv"], {
+        ...sessionInfo([]),
+        pr: { url: URL_338, number: 338, title: "Show who wrote each review comment" },
+      });
+    });
+    await waitFor(() => expect(result.current.details.get(URL_321)?.title).toBe("Retry uploads"));
+    expect(result.current.details.get(URL_338)?.title).toBe("Show who wrote each review comment");
+    expect(prRequests()).toEqual([]);
+  });
+
+  it("keeps the later read when the classic and new pages both hold a PR's details", async () => {
+    const { client, result } = setup({ conversationId: "conv", urls: [URL_321] });
+    act(() => {
+      client.setQueryData(
+        ["github-info", "conv", URL_321],
+        detailInfo({ url: URL_321, number: 321, title: "Earlier title" }),
+        { updatedAt: Date.UTC(2026, 0, 1, 10, 0) },
+      );
+      client.setQueryData(
+        ["pr-page-github-info", "conv", URL_321],
+        detailInfo({ url: URL_321, number: 321, title: "Later title" }),
+        { updatedAt: Date.UTC(2026, 0, 1, 11, 0) },
+      );
+    });
+    await waitFor(() => expect(result.current.details.get(URL_321)?.title).toBe("Later title"));
   });
 
   it("drops details cached for another session", async () => {

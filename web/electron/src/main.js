@@ -39,6 +39,7 @@ const { createConnectionLoading } = require("./connection_loading");
 const { createAboutWindow, resolveAppIconDataUrl } = require("./about_window");
 const { registerFileReveal } = require("./fileReveal");
 const { registerFolderChooser } = require("./folderChooser");
+const { registerTerminalLocalPaths } = require("./terminalLocalPaths");
 const { readFindSeed } = require("./findSeed");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -46,6 +47,11 @@ const { pathToFileURL } = require("node:url");
 const { omnigentBuild } = require("../package.json");
 const { execFile } = require("node:child_process");
 const { registerLocalhostCors } = require("./localhost_cors");
+const {
+  createCustomRequestHeadersHook,
+  savedCustomRequestHeaders,
+} = require("./custom_request_headers");
+const { createCustomRequestHeadersWindow } = require("./custom_request_headers_window");
 const { isLoopbackPreviewUrl } = require("./browserUrlPolicy");
 const {
   registerBrowserPermissions,
@@ -60,6 +66,7 @@ const {
   normalizeSavedServerUrl,
   fetchServerManifest,
   isDatabricksManagedServerUrl,
+  isDatabricksOAuthServerUrl,
   isLoopbackServerUrl,
   databricksWorkspaceUiUrl,
   PRE_MANIFEST_BASELINE,
@@ -67,6 +74,12 @@ const {
   sanitizeServerName,
 } = require("./url");
 const { parseOmnigentDeepLink, chooseDeepLinkStrategy, acceptCliDeepLink } = require("./deepLink");
+const { startDesktopOpenServer } = require("./desktopOpenServer");
+const {
+  createDatabricksHostIdentities,
+  connectedWorkspacesBehind,
+  pageWorkspaceId,
+} = require("./databricksFrontDoor");
 const {
   parseServerLabels,
   serverLabel,
@@ -81,13 +94,26 @@ const { createReconnectOverlay } = require("./reconnect_overlay");
 const { createBrowserViewRegistry } = require("./browserViewRegistry");
 const { registerBrowserTabsIpc } = require("./browserTabs");
 const { createBrowserViewBoundsController } = require("./browserViewBounds");
+const { routeFindShortcut, pageFindScript } = require("./findShortcut");
 const { goBack, goForward, registerBrowserIpc } = require("./browserIpc");
 const { isBrowserViewFocused, sharedDesignTools } = require("./designTools");
+const {
+  addTrustedRemoteHost,
+  isTrustedRemoteContext,
+  readTrustedRemoteHosts,
+  removeTrustedRemoteHost,
+  serializeTrustedRemoteHosts,
+  normalizeTrustedHostId,
+} = require("./trustedRemoteHosts");
+const { createTrustedRemoteHostRequests } = require("./trustedRemoteHostRequests");
+const { normalizedServerTarget } = require("./hostStatusIdentity");
 const { arcaTarget, createArcaIdentityStore, isArcaAgentContext } = require("./arcaIdentity");
 const {
   createHostThisMachineChecker,
+  isHostThisMachine: isHostThisMachineNow,
   SESSION_HOST_PROTOCOL,
   SSH_PREVIEW_PROTOCOL,
+  TRUSTED_REMOTE_PREVIEW_PROTOCOL,
 } = require("./hostIdentity");
 const { isDeveloperModeEnabled } = require("./developer_mode");
 const { DEV_DOMAIN, getDevUserDefault } = require("./dev_preferences");
@@ -143,9 +169,11 @@ const {
   createFloatingComposerPreloader,
   fadeInFloatingComposer,
   floatingComposerAppPagePath,
+  floatingComposerLaunchNote,
   floatingComposerSessionPath,
   floatingComposerWindowOptions,
 } = require("./floating_composer_window");
+const { createFloatingLaunchNotes } = require("./floating_launch_notes");
 const {
   createFloatingComposerSupport,
   floatingComposerTarget,
@@ -153,9 +181,17 @@ const {
   serverPageOf,
 } = require("./floating_composer_support");
 const {
+  menuStateChanged,
   registerDesktopCommandStateReset,
+  registerPickListMenuYield,
   sanitizeDesktopCommandState,
 } = require("./desktopCommands");
+const {
+  SESSION_WINDOW_SIZE,
+  findSessionWindow,
+  sessionWindowPath,
+  withoutSessionWindowQuery,
+} = require("./sessionWindows");
 const omnigentCli = require("./omnigent_cli");
 const { workspaceSocketRequest } = require("./workspaceSocket");
 const { createWorkspaceSshForwards } = require("./workspaceSshForwards");
@@ -174,6 +210,9 @@ const SETUP_PAGE = path.join(__dirname, "..", "setup", "index.html");
 
 /** Shell-owned About page opened from the application menu. */
 const ABOUT_PAGE = path.join(__dirname, "..", "about", "index.html");
+
+/** Shell-owned editor for the Debug menu's custom request headers. */
+const CUSTOM_REQUEST_HEADERS_PAGE = path.join(__dirname, "..", "custom-headers", "index.html");
 
 /** The setup page's file:// URL, for verifying IPC sender frames. */
 const SETUP_PAGE_URL = pathToFileURL(SETUP_PAGE);
@@ -355,6 +394,14 @@ function developerModeEnabled() {
   });
 }
 
+/**
+ * @param {number} count Active custom request headers.
+ * @returns {string}
+ */
+function customRequestHeadersMenuLabel(count) {
+  return count > 0 ? `Custom Request Headers (${count} active)…` : "Custom Request Headers…";
+}
+
 /** Read the current managed server list from macOS without persisting it. */
 function managedServerUrls() {
   return getManagedServerUrls({ platform: process.platform, getUserDefault });
@@ -386,7 +433,26 @@ const sshHosts = createSshHostStore(() => path.join(app.getPath("userData"), "ss
   onChange: onSshDestinationChanged,
 });
 const workspaceSshForwards = createWorkspaceSshForwards();
-const sshTargetChecks = createSshTargetChecks({ record: sshHosts.record });
+// Servers the user let read session files over SSH, saved in settings.json.
+const sshFileAccessServers = (settings) =>
+  Array.isArray(settings.ssh_file_access_servers) ? settings.ssh_file_access_servers : [];
+const sshTargetChecks = createSshTargetChecks({
+  record: sshHosts.record,
+  isServerAllowed: (serverUrl) => {
+    try {
+      return sshFileAccessServers(loadSettings({ strict: true })).includes(serverUrl);
+    } catch {
+      return false;
+    }
+  },
+  allowServer: (serverUrl) => {
+    const settings = loadSettings({ strict: true });
+    const servers = sshFileAccessServers(settings);
+    if (servers.includes(serverUrl)) return;
+    settings.ssh_file_access_servers = [...servers, serverUrl];
+    saveSettings(settings);
+  },
+});
 // Preview identity proofs must not approve workspace file access.
 const sshPreviewDestinations = createSshHostStore(
   () => path.join(app.getPath("userData"), "ssh-preview-hosts.json"),
@@ -423,24 +489,68 @@ async function approveSshPreviewHost(win, serverUrl, destination, needsVerificat
   return win.isDestroyed() || windows.get(win)?.serverUrl !== serverUrl ? null : response === 1;
 }
 
+/** Persisted trusted remote hosts, reread on each check so hand edits apply. */
+const trustedRemoteHostRequests = createTrustedRemoteHostRequests({
+  isTrusted: (serverUrl, hostId) => {
+    try {
+      return isTrustedRemoteContext(
+        readTrustedRemoteHosts(loadSettings({ strict: true }).trusted_remote_hosts),
+        { serverTarget: serverUrl, sourceHostId: hostId },
+        serverUrl,
+      );
+    } catch {
+      return false;
+    }
+  },
+  add: (serverUrl, hostId) => {
+    const settings = loadSettings({ strict: true });
+    const result = addTrustedRemoteHost(settings.trusted_remote_hosts, serverUrl, hostId);
+    if (result.added) {
+      settings.trusted_remote_hosts = result.entries;
+      saveSettings(settings);
+    }
+    return result.added;
+  },
+});
+
+/** Ask in the shell before persisting localhost access for a remote host. */
+async function approveTrustedRemoteHost(win, serverUrl, hostId) {
+  if (!win || win.isDestroyed()) return null;
+  const { response } = await dialog.showMessageBox(win, {
+    type: "question",
+    buttons: ["Not now", "Trust this host"],
+    defaultId: 0,
+    cancelId: 0,
+    message: `Let sessions on "${new URL(serverUrl).host}" open localhost pages?`,
+    detail:
+      `Server: ${serverUrl}\nHost ID: ${hostId}\n\n` +
+      "Sessions there, and their agents, could then open localhost, 127.0.0.1 and *.localhost pages in the Browser pane. Those are this computer's own ports, including any you forward from that host. Trust stays in place until you remove it in Settings, and the host's port must already be forwarded to this computer.\n\n" +
+      "Only trust hosts you recognize with access to this computer's local services.",
+  });
+  return win.isDestroyed() ? null : response === 1;
+}
+
 /**
  * Ask, in a dialog the page can't draw over, before SSH runs with a destination
  * the page suggested. Null when there is no window to ask in.
  */
 async function approveSshTarget(win, serverUrl, alias) {
   if (!win || win.isDestroyed()) return null;
+  const { host } = new URL(serverUrl);
   const { response } = await dialog.showMessageBox(win, {
     type: "question",
     buttons: ["Not now", "Allow"],
     defaultId: 0,
     cancelId: 0,
-    message: `Read this session's files over SSH from "${alias}"?`,
+    message: `Read session files over SSH for ${host}?`,
     detail:
-      `${new URL(serverUrl).host} says this session's host runs on the SSH destination "${alias}". ` +
+      `Server: ${serverUrl}\n\n` +
+      `${host} says this session's host runs on the SSH destination "${alias}". ` +
       "Omnigent would connect with your SSH config and keys, check that the host is there, and read files from it directly instead of through the server.\n\n" +
-      `Allow only if you recognize "${alias}".`,
+      "Allow covers every SSH destination this server suggests from now on, so Omnigent won't ask again for it. To be asked again for its new hosts, remove it from ssh_file_access_servers in the app's settings.json.\n\n" +
+      "Allow only if you trust this server.",
   });
-  return response === 1;
+  return win.isDestroyed() || windows.get(win)?.serverUrl !== serverUrl ? null : response === 1;
 }
 
 function startArcaHostConnect(serverUrl, deps) {
@@ -456,8 +566,28 @@ function startArcaHostConnect(serverUrl, deps) {
 const arcaConnectFlow = createArcaConnectFlow({
   BrowserWindow,
   ipcMain,
+  screen,
   pagePath: path.join(__dirname, "..", "arca-connect", "index.html"),
   preloadPath: path.join(__dirname, "arca_connect_preload.js"),
+  readAppearance: (parent) =>
+    parent?.webContents.executeJavaScript(`(() => {
+    const scope = document.querySelector(".omnigent-app");
+    const root = scope?.firstElementChild ?? document.documentElement;
+    const styles = getComputedStyle(root);
+    const dark = Boolean(root.closest(".dark"));
+    const properties = [
+      "--background", "--card-solid", "--popover", "--popover-foreground", "--muted", "--muted-foreground",
+      "--foreground-tertiary", "--secondary", "--border", "--menu-surface-border",
+      "--primary-cta", "--primary-cta-foreground", "--ring", "--brand-accent", "--success",
+      "--text-ui", "--text-sm", "--ui-font-family"
+    ];
+    const tokens = Object.fromEntries(properties.map((name) => [name, styles.getPropertyValue(name).trim()]));
+    tokens["--popover"] = dark
+      ? styles.getPropertyValue("--menu-surface-bg").trim() || tokens["--popover"]
+      : "#fff";
+    tokens["--danger"] = styles.getPropertyValue("--destructive").trim();
+    return { tokens, colorScheme: dark ? "dark" : "light" };
+  })()`),
   startConnect: (serverUrl, onOutput) => startArcaHostConnect(serverUrl, { onOutput }),
   startLogin: (serverUrl) => arca.startArcaLogin(serverUrl),
   loginCommandLine: (serverUrl) => {
@@ -979,14 +1109,54 @@ function popupResponseHeadersHook(details) {
 }
 
 /**
+ * The saved custom request headers (null until first read): the request hook
+ * asks on every request. Saving from the editor clears it.
+ *
+ * @type {{ name: string, value: string }[] | null}
+ */
+let cachedCustomRequestHeaders = null;
+
+/**
+ * The custom request headers in effect: the saved list while the Debug menu
+ * is enabled, else none (a build without the menu could not clear them).
+ *
+ * @returns {{ name: string, value: string }[]}
+ */
+function activeCustomRequestHeaders() {
+  cachedCustomRequestHeaders ??= savedCustomRequestHeaders(loadSettings().custom_request_headers);
+  if (cachedCustomRequestHeaders.length === 0) return cachedCustomRequestHeaders;
+  // Asked every time, not cached: the Debug menu can be turned off while running.
+  return developerModeEnabled() ? cachedCustomRequestHeaders : [];
+}
+
+/**
+ * First-look request hook (composed into localhost_cors's single
+ * onBeforeSendHeaders registration): add the developer's custom request
+ * headers to requests bound for a server some window is connected to.
+ */
+const customRequestHeadersHook = createCustomRequestHeadersHook({
+  getHeaders: activeCustomRequestHeaders,
+  isServerOrigin: isPinnedServerUrl,
+});
+
+/**
  * Allow pages on trusted origins to call localhost services (auth helpers,
  * local runners) by injecting CORS/preflight headers on localhost responses
  * — see localhost_cors.js for the mechanism and isLocalhostTrustedOrigin
- * for the trust scope. The OAuth-popup COOP strip composes in here because
- * Electron allows one onHeadersReceived listener per session.
+ * for the trust scope. The OAuth-popup COOP strip and the custom request
+ * headers compose in here because Electron allows one listener per webRequest
+ * event per session.
  */
 function registerLocalhostAccess() {
-  registerLocalhostCors(session.defaultSession, isLocalhostTrustedOrigin, popupResponseHeadersHook);
+  registerLocalhostCors(
+    session.defaultSession,
+    isLocalhostTrustedOrigin,
+    popupResponseHeadersHook,
+    // The hook widens the request listener from localhost to every request, so
+    // only a build with the Debug menu pays for it. Developer mode is read at
+    // launch, like the menu itself.
+    developerModeEnabled() ? customRequestHeadersHook : undefined,
+  );
 }
 
 // Per-window timestamp of the last expired-session reload, so a host whose SSO
@@ -1432,16 +1602,16 @@ function registerSessionExpiryAccess() {
  * name AND icon are read from the generic prebuilt Electron.app bundle, so they
  * show "Electron" + the atom logo; the correct name/icon only land in a
  * packaged build (electron-builder reads productName + icon.icns). We can't
- * change the dock NAME in dev, but `app.dock.setIcon` lets us at least show the
- * real icon. No-op off macOS / if the image fails to load.
+ * change the dock NAME in dev, but `app.dock.setIcon` lets us at least show an
+ * icon. Dev builds, packaged or not, show the amber dev icon so they stand
+ * apart from an installed Omnigent. No-op off macOS / if the image fails to load.
  */
 function applyDockIcon() {
   if (process.platform !== "darwin" || !app.dock) return;
-  // Packaged builds get the bundle icon (Assets.car / icon.icns), which has
-  // the standard margins and dynamic-icon support; overriding it with the
-  // full-bleed PNG would render oversized in the Dock.
-  if (app.isPackaged) return;
-  const img = nativeImage.createFromPath(ICON_PNG);
+  // Release builds keep the bundle icon (Assets.car / icon.icns), which has
+  // dynamic-icon support.
+  if (!isDevBuild) return;
+  const img = nativeImage.createFromPath(path.join(__dirname, "..", "icons", "dev", "icon.png"));
   if (!img.isEmpty()) app.dock.setIcon(img);
 }
 
@@ -1474,6 +1644,8 @@ function applyDockIcon() {
  * @property {import("./desktopCommands").DesktopCommandState | null} [desktopCommands]
  *   Menu commands this window's SPA last reported it can act on (see
  *   desktopCommands.js); absent until a supporting web bundle reports.
+ * @property {string | null} [shownConversationId] The conversation this window's
+ *   page reported it has loaded; absent or null until it does.
  *
  * @type {Map<BrowserWindow, WindowState>}
  */
@@ -1859,6 +2031,8 @@ const rightSidebarWindow = createRightSidebarWindow({
 
 // Main-window documents that can render the floating New Agent panel (see registerIpc).
 const floatingComposerSupport = createFloatingComposerSupport();
+// Launch messages a routed main window may send itself (see the open-in-main-window handler).
+const floatingLaunchNotes = createFloatingLaunchNotes();
 
 // "Show Omnigent from anywhere" (opt-in). macOS needs app-level activation to
 // come forward from another app. The floating panel's ⇧⌘Space is held only while a
@@ -1907,6 +2081,7 @@ let appQuitting = false;
 /** The floating panels' controller, built on first use. */
 function floatingComposer() {
   floatingComposerController ??= createFloatingComposerController({
+    getFocusedWindow: () => BrowserWindow.getFocusedWindow(),
     createPanel: (serverUrl) => {
       const panel = createWindow(undefined, {
         role: "panel",
@@ -1941,6 +2116,7 @@ function floatingComposer() {
     present: (panel, show) =>
       fadeInFloatingComposer(panel, show, {
         reduceMotion: systemPreferences.getAnimationSettings?.().prefersReducedMotion === true,
+        focused: () => BrowserWindow.getFocusedWindow() === panel,
       }),
   });
   return floatingComposerController;
@@ -2020,6 +2196,18 @@ function serverPageShown(win) {
 }
 
 /**
+ * The window a panel route for `serverUrl` goes to: the most recent one showing its app.
+ *
+ * @param {string | null | undefined} serverUrl
+ * @returns {BrowserWindow | undefined}
+ */
+function appWindowOfServer(serverUrl) {
+  return mainWindowsByRecency(mainWindowFocusOrder, mainWindows()).find(
+    (win) => windows.get(win)?.serverUrl === serverUrl && serverPageShown(win) === "app",
+  );
+}
+
+/**
  * Signing out of a server, however it started, lands its windows on its sign-in page. The
  * server's panel holds the signed-out account's draft, so it closes then.
  *
@@ -2061,6 +2249,26 @@ const aboutWindow = createAboutWindow({
   onClosed: (parent) => updateOverlay.unsuppress(parent),
   aboutPage: ABOUT_PAGE,
   preloadPath: path.join(__dirname, "about_preload.js"),
+});
+
+/** Shell-owned editor for the Debug menu's custom request headers. */
+const customRequestHeadersWindow = createCustomRequestHeadersWindow({
+  BrowserWindow,
+  ipcMain,
+  nativeTheme,
+  getHeaders: () => savedCustomRequestHeaders(loadSettings().custom_request_headers),
+  saveHeaders: (headers) => {
+    // Strict: an unreadable settings file fails the save instead of being overwritten.
+    const settings = loadSettings({ strict: true });
+    if (headers.length > 0) settings.custom_request_headers = headers;
+    else delete settings.custom_request_headers;
+    saveSettings(settings);
+    cachedCustomRequestHeaders = null;
+    buildMenu();
+  },
+  isEnabled: developerModeEnabled,
+  editorPage: CUSTOM_REQUEST_HEADERS_PAGE,
+  preloadPath: path.join(__dirname, "custom_request_headers_preload.js"),
 });
 
 const connectionLoading = createConnectionLoading({ BrowserWindow });
@@ -2129,10 +2337,15 @@ function settingsPath() {
   return path.join(app.getPath("userData"), "settings.json");
 }
 
-function loadSettings() {
+function loadSettings({ strict = false } = {}) {
   try {
-    return JSON.parse(fs.readFileSync(settingsPath(), "utf8"));
-  } catch {
+    const settings = JSON.parse(fs.readFileSync(settingsPath(), "utf8"));
+    if (strict && (!settings || typeof settings !== "object" || Array.isArray(settings))) {
+      throw new Error("Desktop settings must be a JSON object.");
+    }
+    return settings;
+  } catch (error) {
+    if (strict && error.code !== "ENOENT") throw error;
     // Missing/corrupt file → empty settings (first launch).
     return {};
   }
@@ -2978,6 +3191,7 @@ function registerNavigationFallbacks(win) {
  *   path?: string,
  *   role?: string,
  *   windowOptions?: Electron.BrowserWindowConstructorOptions,
+ *   sessionWindowId?: string,
  * }} [opts]
  *   ``ephemeral: true`` creates a debug multi-server window: it opens on the
  *   setup page (ignoring the saved server) and a URL connected from it is
@@ -2986,19 +3200,26 @@ function registerNavigationFallbacks(win) {
  *   A ``role`` other than ``"main"`` builds a panel from ``windowOptions``: it
  *   loads and signs in like any window, but skips the main window's saved
  *   bounds, placement and update overlay, and app-level actions skip it.
+ *   ``sessionWindowId`` marks a main window popped out for one session: it
+ *   opens at the session-window size and never saves its bounds as the main
+ *   window's.
  * @returns {BrowserWindow}
  */
 function createWindow(targetUrl, opts = {}) {
   const ephemeral = opts.ephemeral === true;
   const role = opts.role ?? "main";
   const isMain = role === "main";
-  const savedBounds = isMain ? loadSavedWindowBounds() : null;
+  const sessionWindowId = isMain ? opts.sessionWindowId : undefined;
+  const savedBounds = isMain && !sessionWindowId ? loadSavedWindowBounds() : null;
+  const defaultSize = sessionWindowId ? SESSION_WINDOW_SIZE : { width: 1280, height: 860 };
   const mainWindowOptions = {
-    width: savedBounds?.width ?? 1280,
-    height: savedBounds?.height ?? 860,
+    width: savedBounds?.width ?? defaultSize.width,
+    height: savedBounds?.height ?? defaultSize.height,
     // Without saved coordinates Electron centers the window.
     ...(savedBounds ? { x: savedBounds.x, y: savedBounds.y } : {}),
-    minWidth: 720,
+    // Narrow enough to tile beside other windows; the docked sidebar (at most half the window)
+    // still leaves the chat room for its composer.
+    minWidth: 480,
     // Tall enough that the bundled setup page (logo, Start-locally, divider,
     // URL field, Connect, and a few recents) fits without overflowing.
     minHeight: 600,
@@ -3091,6 +3312,7 @@ function createWindow(targetUrl, opts = {}) {
     serverUrl: destination ? serverUrl : null,
     ephemeral,
     role,
+    ...(sessionWindowId ? { sessionWindowId } : {}),
     badgeCount: 0,
     // Per-conversation embedded-browser view registry for this window.
     browserRegistry: createBrowserRegistryForWindow(win),
@@ -3224,12 +3446,17 @@ function createWindow(targetUrl, opts = {}) {
 
   registerNavigationFallbacks(win);
   registerBrowserViewDetachOnNavigate(win);
+  registerConversationShownReset(win);
   registerDesktopCommandStateReset(win.webContents, () => {
     const state = windows.get(win);
     if (!state?.desktopCommands) return;
     state.desktopCommands = null;
     if (BrowserWindow.getFocusedWindow() === win) buildMenu();
   });
+  registerPickListMenuYield(
+    win.webContents,
+    () => windows.get(win)?.desktopCommands?.pickListFocused === true,
+  );
   // macOS trackpad swipes step back and forward, like a browser.
   win.on("swipe", (_event, direction) => {
     if (direction === "left") goInHistory(win, "go-back");
@@ -3270,7 +3497,7 @@ function createWindow(targetUrl, opts = {}) {
   if (isMain) {
     cascadeIfCovering(win);
     if (savedBounds?.maximized) win.maximize();
-    trackWindowBounds(win);
+    if (!sessionWindowId) trackWindowBounds(win);
     closePanelsOnSignIn(win);
   }
   return win;
@@ -3288,6 +3515,8 @@ const MAX_SPELL_SUGGESTIONS = 5;
  *   - spelling suggestions + "Add to Dictionary" over a misspelled word
  *     (`spellcheck: true` is set on the window's webPreferences),
  *   - Copy Link Address over a link,
+ *   - Copy Image over an image (e.g. a previewed PNG — the shell menu is the
+ *     only copy affordance for it; there is no browser-native fallback),
  *   - Cut / Copy / Paste / Select All in editable fields, Copy over a
  *     text selection — each enabled per Chromium's `editFlags`.
  * Right-clicking dead space shows nothing (no popup) rather than a menu
@@ -3318,6 +3547,14 @@ function attachContextMenu(win) {
       template.push({
         label: "Copy Link Address",
         click: () => clipboard.writeText(params.linkURL),
+      });
+      template.push({ type: "separator" });
+    }
+
+    if (params.mediaType === "image" && params.hasImageContents) {
+      template.push({
+        label: "Copy Image",
+        click: () => win.webContents.copyImageAt(params.x, params.y),
       });
       template.push({ type: "separator" });
     }
@@ -3546,7 +3783,7 @@ function isFindBarSender(event) {
  */
 function newWindow() {
   const win = activeWindow();
-  const current = win?.webContents.getURL();
+  const current = withoutSessionWindowQuery(win?.webContents.getURL());
   // Cloning an ephemeral (multi-server) window keeps the clone
   // ephemeral, so Change Server… from it still won't touch saved settings.
   // The clone's server is its source's, not its /c/<id> URL (browserTabs.js keys tabs by it).
@@ -3896,17 +4133,14 @@ async function confirmHostEnrollment(win) {
 }
 
 /**
- * OS-level attention cue for a notification fired while the app is frontmost,
- * where the banner is suppressed by the OS. On macOS we bounce the dock icon
- * (`informational` = a single gentle bounce); on Windows/Linux we flash the
- * window frame. No-op when the window is the foreground, actively-focused
- * surface AND nothing is queued — but we always cue here because the web layer
- * only calls notify for sessions the user is NOT actively viewing, so a cue is
- * always warranted. Wrapped in try/catch: a cue must never break notifying.
+ * Background attention cue: macOS only bounces the dock icon while the app is
+ * unfocused; Windows/Linux only flash an unfocused window. Foreground banners
+ * are requested separately by Electron and remain subject to OS settings.
  */
 function signalForeground() {
   try {
     if (process.platform === "darwin" && app.dock) {
+      if (activeWindow()?.isFocused()) return;
       // "informational" bounces once; "critical" bounces until focused. We use
       // the gentler one — this is an FYI, not an alert.
       app.dock.bounce("informational");
@@ -3920,12 +4154,9 @@ function signalForeground() {
 }
 
 // ---------------------------------------------------------------------------
-// Notification sound (macOS). The frontmost app's own OS-notification sound is
-// suppressed by macOS, so to make the alert audible in BOTH the foreground and
-// the background we play a system sound ourselves with `afplay` and mute the
-// toast's built-in sound (see the notify handler). The chosen sound and the
-// on/off switch live in the native Notifications menu, persisted in settings
-// (`notification_sound_enabled`, `notification_sound_name`).
+// Play the selected macOS sound via `afplay` in foreground and background.
+// We explicitly silence the native toast to avoid duplicate sound. Preferences
+// live in Settings → Notifications and persist in settings.json.
 // ---------------------------------------------------------------------------
 
 const SYSTEM_SOUNDS_DIR = "/System/Library/Sounds";
@@ -3971,11 +4202,27 @@ function systemSoundNames() {
 
 /**
  * Whether the notification sound is enabled. Opt-in: OFF unless the user has
- * explicitly turned it on via the Notifications menu, so a fresh install stays
+ * explicitly turned it on in Settings → Notifications, so a fresh install stays
  * silent until the user asks for sound.
  */
 function notificationSoundEnabled() {
   return loadSettings().notification_sound_enabled === true;
+}
+
+function currentNotificationMode() {
+  return loadSettings().notification_mode === "always" ? "always" : "when-away";
+}
+
+function broadcastNotificationMode(mode) {
+  for (const [win, state] of windows) {
+    if (state.origin && !win.isDestroyed()) {
+      try {
+        win.webContents.send("omnigent:notification-mode-changed", mode);
+      } catch {
+        // Window torn down between the check and the send.
+      }
+    }
+  }
 }
 
 /**
@@ -3996,7 +4243,7 @@ function currentNotificationSoundName() {
 /**
  * Play a macOS system sound by name via `afplay`, fire-and-forget. No-op off
  * macOS (afplay is macOS-only). Used both for live notifications and for the
- * menu's pick-to-preview.
+ * explicit sound preview.
  *
  * @param {string} name A name from `systemSoundNames()`, e.g. `"Glass"`.
  */
@@ -4039,6 +4286,13 @@ function shouldPlayNotificationSound(key) {
   lastSoundAtByKey.set(key, now);
   return true;
 }
+
+// Electron never emits `click` for a garbage-collected Notification, so the
+// notify handler keeps each one alive until it is clicked or fails to show. The
+// cap bounds the ones dismissed without a click, whose `close` isn't reliable.
+const MAX_RETAINED_NOTIFICATIONS = 100;
+/** @type {Set<Electron.Notification>} */
+const retainedNotifications = new Set();
 
 /**
  * Forget the saved server URL and return the focused window to the bundled
@@ -4249,7 +4503,14 @@ function buildMenu() {
         id: "find",
         label: "Find…",
         accelerator: "CmdOrCtrl+F",
-        click: () => {
+        click: async () => {
+          // A find in the page (the composer's, a terminal's, a review's) wins when it claims the
+          // key, in the main window or a panel.
+          const focused = BrowserWindow.getFocusedWindow();
+          const pageClaimed = focused
+            ? await focused.webContents.executeJavaScript(pageFindScript(isMac)).catch(() => false)
+            : false;
+          if (routeFindShortcut(pageClaimed) === "page") return;
           const target = findTargetForShortcut();
           if (target) openFindBar(target);
         },
@@ -4411,44 +4672,12 @@ function buildMenu() {
           },
         ],
       },
+      {
+        id: "custom_request_headers",
+        label: customRequestHeadersMenuLabel(activeCustomRequestHeaders().length),
+        click: () => customRequestHeadersWindow.open(activeWindow()),
+      },
     ];
-
-    // macOS notification-sound settings: an on/off switch plus a picker of
-    // system sounds. Selections persist in settings.json and are read live by
-    // the notify handler, so a change applies to the next notification without
-    // a relaunch. macOS-only because playback uses `afplay`.
-    if (isMac) {
-      /** @type {Electron.MenuItemConstructorOptions[]} */
-      const soundChoices = systemSoundNames().map((name) => ({
-        id: `notification_sound_${name}`,
-        label: name,
-        type: "radio",
-        checked: currentNotificationSoundName() === name,
-        click: () => {
-          const settings = loadSettings();
-          settings.notification_sound_name = name;
-          saveSettings(settings);
-          // Pick-to-preview: play the choice immediately so the user hears it,
-          // even when the sound is currently toggled off.
-          playSystemSound(name);
-        },
-      }));
-      debugSubmenu.push(
-        { type: "separator" },
-        {
-          id: "notification_sound_enabled",
-          label: "Play Notification Sound",
-          type: "checkbox",
-          checked: notificationSoundEnabled(),
-          click: (item) => {
-            const settings = loadSettings();
-            settings.notification_sound_enabled = item.checked;
-            saveSettings(settings);
-          },
-        },
-        { label: "Sound", submenu: soundChoices },
-      );
-    }
 
     debugSubmenu.push({ type: "separator" }, { role: "toggleDevTools" });
 
@@ -4729,6 +4958,12 @@ function createBrowserRegistryForWindow(win) {
             isDatabricksManagedServerUrl(target),
           serverTarget: target,
         }) ||
+        (context?.hostIsTrustedRemotePreview === true &&
+          isTrustedRemoteContext(
+            readTrustedRemoteHosts(loadSettings().trusted_remote_hosts),
+            context,
+            windows.get(win)?.serverUrl,
+          )) ||
         context?.hostIsThisMachine === true ||
         (context?.hostIsSshPreview === true &&
           sshPreviewHosts.allows(windows.get(win)?.serverUrl, context?.sourceHostId))
@@ -4754,6 +4989,9 @@ function createBrowserRegistryForWindow(win) {
       }
     },
     isHostFocused: () => !win.isDestroyed() && win.isFocused(),
+    focusHost: () => {
+      if (!win.isDestroyed()) win.webContents.focus();
+    },
     // Renderer measures in CSS px; convert to window DIPs using the host
     // webContents zoom factor (Cmd+/Cmd- changes this out from under us).
     getHostZoomFactor: () => {
@@ -4769,12 +5007,24 @@ function createBrowserRegistryForWindow(win) {
       Menu.buildFromTemplate(items).popup({ window: win });
     },
   });
+  // A reloaded or replaced renderer asks again for the page keys it handles; an older
+  // bundle never asks, so pages keep them.
   win.webContents.on("did-start-navigation", (_event, _url, isInPlace, isMainFrame) => {
     if (isMainFrame && !isInPlace) {
       registry.setRecentSessionSwitchSupported(false);
+      registry.holdForwardedChords();
       registry.setOpenTabSupported(false);
     }
   });
+  // A new document, or an error page, asks for its own keys. A navigation that stopped
+  // without one, such as a cancelled reload, left the old renderer, which keeps them.
+  win.webContents.on("did-navigate", () => registry.releaseForwardedChords(false));
+  win.webContents.on("did-fail-load", (_event, errorCode, _description, _url, isMainFrame) => {
+    if (isMainFrame && errorCode !== ERR_ABORTED) registry.releaseForwardedChords(false);
+  });
+  win.webContents.on("did-stop-loading", () => registry.releaseForwardedChords(true));
+  // A crashed renderer can't take the keys it asked for.
+  win.webContents.on("render-process-gone", () => registry.setForwardedChords([]));
   return registry;
 }
 
@@ -4892,6 +5142,60 @@ function registerIpc() {
     setWindowServerUrl(win, null);
     win.webContents.stop();
     return true;
+  });
+  ipcMain.handle("omnigent:get-notification-mode", (event) => {
+    if (!isPinnedOriginSender(event)) return "when-away";
+    return currentNotificationMode();
+  });
+  const notificationSettings = () => ({
+    mode: currentNotificationMode(),
+    soundEnabled: notificationSoundEnabled(),
+    soundName: currentNotificationSoundName(),
+    sounds: systemSoundNames(),
+  });
+  const requireNotificationSettingsSender = (event) => {
+    if (!isPinnedOriginSender(event) || process.platform !== "darwin") {
+      throw new Error("Notification settings require a connected macOS window");
+    }
+  };
+  ipcMain.handle("omnigent:get-notification-settings", (event) => {
+    if (!isPinnedOriginSender(event) || process.platform !== "darwin") return null;
+    return notificationSettings();
+  });
+  ipcMain.handle("omnigent:set-notification-settings", (event, patch) => {
+    requireNotificationSettingsSender(event);
+    const allowedKeys = new Set(["mode", "soundEnabled", "soundName"]);
+    if (
+      !patch ||
+      typeof patch !== "object" ||
+      Array.isArray(patch) ||
+      Object.keys(patch).some((key) => !allowedKeys.has(key)) ||
+      (patch.mode !== undefined && !["always", "when-away"].includes(patch.mode)) ||
+      (patch.soundEnabled !== undefined && typeof patch.soundEnabled !== "boolean") ||
+      (patch.soundName !== undefined && !systemSoundNames().includes(patch.soundName))
+    ) {
+      throw new Error("Invalid notification settings");
+    }
+    const settings = loadSettings({ strict: true });
+    if (patch.mode !== undefined) settings.notification_mode = patch.mode;
+    if (patch.soundEnabled !== undefined) settings.notification_sound_enabled = patch.soundEnabled;
+    if (patch.soundName !== undefined) settings.notification_sound_name = patch.soundName;
+    saveSettings(settings);
+    // Broadcast only after the complete patch is durably saved.
+    broadcastNotificationMode(settings.notification_mode === "always" ? "always" : "when-away");
+    return notificationSettings();
+  });
+  ipcMain.handle("omnigent:preview-notification-sound", (event, name) => {
+    requireNotificationSettingsSender(event);
+    if (!systemSoundNames().includes(name)) throw new Error("Unknown notification sound");
+    // An explicit preview works even when notification sounds are disabled.
+    playSystemSound(name);
+  });
+  ipcMain.handle("omnigent:open-notification-settings", (event) => {
+    requireNotificationSettingsSender(event);
+    return shell.openExternal(
+      "x-apple.systempreferences:com.apple.Notifications-Settings.extension",
+    );
   });
   // Setup page → persist URL and navigate the SENDING window to it. We target
   // the window that owns the setup page (via its webContents) rather than a
@@ -5365,14 +5669,47 @@ function registerIpc() {
   ipcMain.on("omnigent:set-desktop-command-state", (event, state) => {
     if (!isPinnedOriginSender(event)) return;
     const win = BrowserWindow.fromWebContents(event.sender);
-    windows.get(win).desktopCommands = sanitizeDesktopCommandState(state);
-    if (BrowserWindow.getFocusedWindow() === win) buildMenu();
+    const previous = windows.get(win).desktopCommands;
+    const next = sanitizeDesktopCommandState(state);
+    windows.get(win).desktopCommands = next;
+    // A report that only moves pick-list focus leaves the menu as it is.
+    if (menuStateChanged(previous, next) && BrowserWindow.getFocusedWindow() === win) buildMenu();
+  });
+
+  // The conversation this window's page has loaded for its signed-in user. A
+  // browser's hand-off waits for this rather than for the address alone.
+  ipcMain.on("omnigent:conversation-shown", (event, conversationId) => {
+    if (!isPinnedOriginSender(event)) return;
+    const state = windows.get(BrowserWindow.fromWebContents(event.sender));
+    if (state)
+      state.shownConversationId = typeof conversationId === "string" ? conversationId : null;
   });
 
   // Close (⌘W) on the new-session page, once the page's own dialog confirmed it.
   ipcMain.handle("omnigent:close-window", (event) => {
     if (!isPinnedOriginSender(event)) return false;
     BrowserWindow.fromWebContents(event.sender)?.close();
+    return true;
+  });
+
+  // "Open in new window": the session in its own window on the sender's server. The server
+  // comes from main's window state, never the page; a session already popped out comes forward.
+  ipcMain.handle("omnigent:open-session-window", (event, sessionId) => {
+    if (!isPinnedOriginSender(event)) return false;
+    const routePath = sessionWindowPath(sessionId);
+    const state = windows.get(BrowserWindow.fromWebContents(event.sender));
+    if (routePath === null || !state?.serverUrl) return false;
+    const existing = findSessionWindow(windows, { serverUrl: state.serverUrl, sessionId });
+    if (existing) {
+      focusAndRestore(existing);
+      return true;
+    }
+    createWindow(undefined, {
+      serverUrl: state.serverUrl,
+      path: routePath,
+      ephemeral: state.ephemeral === true,
+      sessionWindowId: sessionId,
+    });
     return true;
   });
 
@@ -5412,7 +5749,10 @@ function registerIpc() {
     if (!isPinnedOriginSender(event)) {
       throw new Error("get-global-shortcut is only available to a connected server page");
     }
-    return requireSettingsShortcut(id).current();
+    const shortcut = requireSettingsShortcut(id);
+    // Opening Settings is the user's cue to retry a chord another app may have released.
+    shortcut.refresh();
+    return shortcut.current();
   });
   ipcMain.handle("omnigent:set-global-shortcut", (event, setting, id = "show") => {
     if (!isPinnedOriginSender(event)) {
@@ -5485,6 +5825,8 @@ function registerIpc() {
       contents.removeListener("render-process-gone", revoke);
       contents.removeListener("destroyed", revoke);
       floatingComposerSupport.revoke(contents.id);
+      // The document is replaced or gone: its shown notes leave with it, and queued ones wait.
+      floatingLaunchNotes.forgetDocument(contents);
       // A panel built ahead goes once its server has had no supporting page for a while; a
       // reload announces again within moments, which calls the release off.
       if (!floatingComposerSupport.serves(serverUrl)) {
@@ -5529,37 +5871,80 @@ function registerIpc() {
     else floatingComposerController.filePickerClosed(panel);
   });
 
-  // From the panel: a session it launched, or an app page it links to, in a main window of
-  // its server. The panel then hides.
-  ipcMain.handle("omnigent:floating-composer:open-in-main-window", (event, routePath) => {
+  // From the panel: a session it launched, or an app page it links to, in a main window of its
+  // server. A launch's note shows its message there; the panel posts the message itself.
+  ipcMain.handle(
+    "omnigent:floating-composer:open-in-main-window",
+    (event, routePath, _retiredMessage, launchNote) => {
+      const panel = BrowserWindow.fromWebContents(event.sender);
+      if (!isPinnedOriginSender(event) || !floatingComposerController?.isPanel(panel)) {
+        return { ok: false, error: "not-composer" };
+      }
+      const sessionPath = floatingComposerSessionPath(routePath);
+      const openPath = sessionPath ?? floatingComposerAppPagePath(routePath);
+      if (openPath === null) return { ok: false, error: "bad-path" };
+      // Bound by main when it built the panel; never taken from the page.
+      const serverUrl = floatingComposerController.serverUrlFor(panel);
+      // Only a window showing its server's app hears the route, not one on setup or sign-in.
+      const target = appWindowOfServer(serverUrl);
+      // A window still connecting would drop the route when its page loads; the panel stays.
+      if (target && connectionAttempts.get(target)?.pending === true) {
+        return { ok: false, error: "window-loading" };
+      }
+      const note =
+        sessionPath === null
+          ? null
+          : floatingComposerLaunchNote(launchNote, sessionPath.slice("/c/".length));
+      // A launched session or a linked page comes forward, over the app the user was in.
+      if (target) {
+        // Sent to the same webContents before the route, so the note is in place when it opens.
+        if (note !== null)
+          floatingLaunchNotes.deliver(target.webContents, note, serverUrl, event.sender);
+        sendOpenPath(target, openPath);
+        focusAndRestore(target);
+      } else {
+        const win = createWindow(undefined, { serverUrl, path: openPath });
+        if (note !== null)
+          floatingLaunchNotes.deliver(win.webContents, note, serverUrl, event.sender);
+      }
+      // focusAndRestore already brought the app forward on macOS.
+      if (!target || process.platform !== "darwin") app.focus({ steal: true });
+      // After a launch the next open starts at the default placement again.
+      floatingComposerController.hide(panel, { resetFrame: sessionPath !== null });
+      return { ok: true };
+    },
+  );
+
+  // From a main window's top document: whether it shows the launch notes sent to its server.
+  // Its unsubscribe sends false.
+  ipcMain.on("omnigent:floating-composer:launch-notes", (event, subscribed) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (!isPinnedOriginSender(event) || !isMainWindow(win)) return;
+    if (event.senderFrame !== event.sender.mainFrame) return;
+    if (subscribed !== true) floatingLaunchNotes.forgetTaker(event.sender);
+    else if (floatingComposerSupport.supports(event.sender.id, windows.get(win).serverUrl)) {
+      floatingLaunchNotes.addTaker(event.sender, windows.get(win).serverUrl);
+    }
+  });
+
+  // From the panel: its launch gave up on the message, so the note leaves the window holding it.
+  ipcMain.on("omnigent:floating-composer:launch-note-withdraw", (event, withdrawal) => {
     const panel = BrowserWindow.fromWebContents(event.sender);
-    if (!isPinnedOriginSender(event) || !floatingComposerController?.isPanel(panel)) {
-      return { ok: false, error: "not-composer" };
+    if (!isPinnedOriginSender(event) || !floatingComposerController?.isPanel(panel)) return;
+    const { sessionId, stableId } = withdrawal ?? {};
+    if (typeof sessionId === "string" && typeof stableId === "string") {
+      floatingLaunchNotes.withdraw(sessionId, stableId, event.sender);
     }
-    const sessionPath = floatingComposerSessionPath(routePath);
-    const openPath = sessionPath ?? floatingComposerAppPagePath(routePath);
-    if (openPath === null) return { ok: false, error: "bad-path" };
-    // Bound by main when it built the panel; never taken from the page.
-    const serverUrl = floatingComposerController.serverUrlFor(panel);
-    // Only a window showing its server's app hears the route, not one on setup or sign-in.
-    const target = mainWindowsByRecency(mainWindowFocusOrder, mainWindows()).find(
-      (win) => windows.get(win)?.serverUrl === serverUrl && serverPageShown(win) === "app",
-    );
-    // A window still connecting would drop the route when its page loads; the panel stays.
-    if (target && connectionAttempts.get(target)?.pending === true) {
-      return { ok: false, error: "window-loading" };
+  });
+
+  // From the panel: its message was posted, so the copy takes the note's place.
+  ipcMain.on("omnigent:floating-composer:launch-note-settle", (event, settlement) => {
+    const panel = BrowserWindow.fromWebContents(event.sender);
+    if (!isPinnedOriginSender(event) || !floatingComposerController?.isPanel(panel)) return;
+    const { sessionId, stableId } = settlement ?? {};
+    if (typeof sessionId === "string" && typeof stableId === "string") {
+      floatingLaunchNotes.settle(sessionId, stableId, event.sender);
     }
-    // A launched session or a linked page comes forward, over the app the user was in.
-    if (target) {
-      sendOpenPath(target, openPath);
-      focusAndRestore(target);
-    } else {
-      createWindow(undefined, { serverUrl, path: openPath });
-    }
-    app.focus({ steal: true });
-    // After a launch the next open starts at the default placement again.
-    floatingComposerController.hide(panel, { resetFrame: sessionPath !== null });
-    return { ok: true };
   });
 
   // Dock/taskbar badge. Each window's SPA reports ITS unread count; the
@@ -5579,14 +5964,9 @@ function registerIpc() {
   // OS notification via the main-process Notification API. Clicking focuses
   // the app window (the useful default). Resolves true when shown.
   //
-  // Foreground caveat (esp. macOS): the OS suppresses the BANNER for a
-  // notification posted by the frontmost app — it still lands in Notification
-  // Center, but no toast appears, which reads as "notifications only work when
-  // backgrounded." The web layer already decides WHETHER to notify (it fires
-  // for any session except the one you're actively viewing), so when the
-  // window is focused we add an OS-level attention cue the frontmost app CAN
-  // show: bounce the macOS dock icon / flash the taskbar frame. That makes a
-  // non-open session's turn-end noticeable even with the app in front.
+  // Electron requests foreground presentation on macOS, so native banners can
+  // appear while the app is frontmost (including the active conversation in
+  // Always mode). Dock bounce/taskbar flash only provide attention while unfocused.
   ipcMain.handle("omnigent:notify", (event, params) => {
     if (!isPinnedOriginSender(event)) {
       // The contract is "resolves false when not shown" — a foreign page
@@ -5603,12 +5983,9 @@ function registerIpc() {
       // isPinnedOriginSender above guarantees a pinned, parseable origin.
       title = `[${serverDisplayName(origin)}] ${title}`;
     }
-    // On macOS we play the notification sound ourselves (afplay, after show())
-    // so the alert is audible in the foreground too — macOS suppresses the
-    // frontmost app's OWN notification sound, so we mute the toast there and
-    // play it explicitly, which also keeps the cue consistent when backgrounded
-    // (no double sound). Off macOS, let the OS play its default sound, gated on
-    // the same enable switch.
+    // On macOS, silence the toast and play the selected sound via afplay after
+    // show(), avoiding duplicate audio. Elsewhere, use the OS default sound
+    // gated on the same enable switch.
     const isMac = process.platform === "darwin";
     const soundOn = notificationSoundEnabled();
     const notification = new Notification({
@@ -5622,6 +5999,7 @@ function registerIpc() {
     // Focus the window that fired the notification (so a click lands on the
     // right one in a multi-window setup), falling back to any open window.
     notification.on("click", () => {
+      retainedNotifications.delete(notification);
       const win = BrowserWindow.fromWebContents(event.sender) ?? activeWindow();
       if (win) {
         if (win.isMinimized()) win.restore();
@@ -5639,10 +6017,15 @@ function registerIpc() {
         }
       }
     });
+    notification.on("failed", () => retainedNotifications.delete(notification));
+    retainedNotifications.add(notification);
+    if (retainedNotifications.size > MAX_RETAINED_NOTIFICATIONS) {
+      retainedNotifications.delete(retainedNotifications.values().next().value);
+    }
     notification.show();
     signalForeground();
     // Foreground + background audible cue on macOS: play the user's chosen
-    // system sound. macOS muted the toast's own sound above, so this is the one
+    // system sound. We muted the toast's own sound above, so this is the one
     // and only sound. Throttled per session so a chunked/flapping response
     // sounds once, not once per intermediate notification.
     if (isMac && soundOn && shouldPlayNotificationSound(navigatePath || title)) {
@@ -5783,6 +6166,14 @@ function registerIpc() {
     isPinnedOriginSender,
   });
 
+  registerTerminalLocalPaths({
+    ipcMain,
+    isPinnedOriginSender,
+    serverUrlForEvent: senderServerUrl,
+    // Uncached: the check after the stat must see enrollment that ended during it.
+    isHostThisMachine: isHostThisMachineNow,
+  });
+
   // SPA → this machine's identity: is the CLI installed, and its host id. Both
   // come from local config (no `omnigent host status` subprocess), so this is
   // instant — it lets the new-session picker tag/connect "this machine" without
@@ -5850,6 +6241,7 @@ function registerIpc() {
   // The module owns the handlers and their trusted-sender + consent gates.
   updater.registerIpc();
   aboutWindow.registerIpc();
+  customRequestHeadersWindow.registerIpc();
   browserPermissionPrompt.registerIpc();
   updateOverlay.registerIpc();
   returnBanner.registerIpc();
@@ -5965,11 +6357,86 @@ function registerIpc() {
       // v10 values); the SPA hides the toolbar button everywhere else.
       chromeCookieImport: process.platform === "darwin",
       sshLocalhostPreview: process.platform !== "win32",
+      trustedRemoteLocalhostPreview: true,
       // The floating New Agent panel is a macOS panel window.
       floatingComposer: process.platform === "darwin",
       // Settings can read and change the panel's shortcut by id.
       floatingComposerShortcut: process.platform === "darwin",
+      // Own paths of items dropped on a terminal on this machine; typed as POSIX shell words.
+      ...(process.platform === "win32" ? {} : { terminalLocalPaths: { version: 1 } }),
     };
+  });
+
+  // Each connected server manages only its own entries; all grants need shell consent.
+  const trustedRemoteHostsResult = (event) => {
+    if (!isPinnedOriginSender(event)) {
+      return {
+        ok: false,
+        error: "trusted remote hosts are only available to a connected server page",
+      };
+    }
+    const serverUrl = normalizedServerTarget(senderServerUrl(event));
+    if (!serverUrl) return { ok: false, error: "This window is not connected to a server." };
+    try {
+      return {
+        ok: true,
+        serverUrl,
+        hosts: serializeTrustedRemoteHosts(
+          loadSettings({ strict: true }).trusted_remote_hosts,
+        ).filter((entry) => entry.server_url === serverUrl),
+      };
+    } catch {
+      return {
+        ok: false,
+        error: "Could not read desktop settings. Repair settings.json and retry.",
+      };
+    }
+  };
+  const requestTrustedRemoteHost = (event, serverUrl, hostId) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    const current = () =>
+      win &&
+      !win.isDestroyed() &&
+      isPinnedOriginSender(event) &&
+      normalizedServerTarget(senderServerUrl(event)) === serverUrl;
+    return trustedRemoteHostRequests.request(serverUrl, hostId, async () => {
+      if (!current()) return null;
+      loadSettings({ strict: true });
+      const answer = await approveTrustedRemoteHost(win, serverUrl, hostId);
+      return current() ? answer : null;
+    });
+  };
+  ipcMain.handle("omnigent:get-trusted-remote-hosts", (event) => trustedRemoteHostsResult(event));
+  ipcMain.handle("omnigent:add-trusted-remote-host", async (event, serverUrl, hostId) => {
+    const listed = trustedRemoteHostsResult(event);
+    if (!listed.ok) return listed;
+    const host = normalizeTrustedHostId(hostId);
+    if (normalizedServerTarget(serverUrl) !== listed.serverUrl || !host) {
+      return { ...listed, ok: false, error: "Enter a host ID for this window's server." };
+    }
+    const allowed = await requestTrustedRemoteHost(event, listed.serverUrl, host);
+    if (!allowed) {
+      return {
+        ok: false,
+        error: trustedRemoteHostRequests.hint(listed.serverUrl, host) ?? "Trust was not saved.",
+      };
+    }
+    return { ...trustedRemoteHostsResult(event), added: true };
+  });
+  ipcMain.handle("omnigent:remove-trusted-remote-host", (event, serverUrl, hostId) => {
+    const listed = trustedRemoteHostsResult(event);
+    if (!listed.ok) return listed;
+    if (normalizedServerTarget(serverUrl) !== listed.serverUrl) {
+      return { ...listed, ok: false, error: "Manage trusted hosts from their server's window." };
+    }
+    const settings = loadSettings({ strict: true });
+    const result = removeTrustedRemoteHost(settings.trusted_remote_hosts, serverUrl, hostId);
+    if (!result.removed) {
+      return { ...listed, ok: false, error: "That trusted host was not listed." };
+    }
+    settings.trusted_remote_hosts = result.entries;
+    saveSettings(settings);
+    return { ...trustedRemoteHostsResult(event), removed: true };
   });
 
   // SPA → a workspace API call on a session host's local socket. The socket and
@@ -6213,10 +6680,21 @@ function registerIpc() {
     getAgentContextForEvent: (event, opts) => {
       const win = BrowserWindow.fromWebContents(event.sender);
       const sourceHostId = typeof opts?.sourceHostId === "string" ? opts.sourceHostId : null;
+      // Explicit grants follow the resolved server, including sign-in redirects.
+      const serverTarget = normalizedServerTarget(senderServerUrl(event));
       // Page supplies the session host ID; main verifies this machine's identity and live enrollment.
       return {
         serverTarget: arcaTarget(windowArcaServerUrl(win)),
         sourceHostId,
+        ...(opts?.sessionHostProtocol === SESSION_HOST_PROTOCOL &&
+        opts?.trustedRemotePreviewProtocol === TRUSTED_REMOTE_PREVIEW_PROTOCOL &&
+        isTrustedRemoteContext(
+          readTrustedRemoteHosts(loadSettings().trusted_remote_hosts),
+          { serverTarget, sourceHostId },
+          serverTarget,
+        )
+          ? { hostIsTrustedRemotePreview: true, serverTarget }
+          : {}),
         ...(opts?.sessionHostProtocol === SESSION_HOST_PROTOCOL &&
         opts?.sshPreviewProtocol === SSH_PREVIEW_PROTOCOL &&
         sshPreviewHosts.allows(windows.get(win)?.serverUrl, sourceHostId)
@@ -6236,6 +6714,7 @@ function registerIpc() {
       sourceHostId,
       rememberedArcaHostId,
       sourceIsArcaHost,
+      onRecoveryRequested,
     ) => {
       const context = arcaPreviewRecoveryContextForEvent(
         event,
@@ -6245,6 +6724,7 @@ function registerIpc() {
         sourceIsArcaHost,
       );
       if (!context) return false;
+      onRecoveryRequested?.();
       const { target } = context;
       if (pendingPreviewReconnects.has(target)) return false;
       const declinedUntil = arcaPreviewDeclinedUntil.get(target) ?? 0;
@@ -6293,19 +6773,51 @@ function registerIpc() {
         opts?.sourceSshTarget,
       );
     },
+    requestTrustedRemoteHostForEvent: async (event, url, opts) => {
+      const win = BrowserWindow.fromWebContents(event.sender);
+      const sourceHostId = normalizeTrustedHostId(opts?.sourceHostId);
+      if (
+        !win ||
+        opts?.sessionHostProtocol !== SESSION_HOST_PROTOCOL ||
+        opts?.trustedRemotePreviewProtocol !== TRUSTED_REMOTE_PREVIEW_PROTOCOL ||
+        win.isDestroyed() ||
+        !isPinnedOriginSender(event) ||
+        !isLoopbackPreviewUrl(url)
+      ) {
+        return false;
+      }
+      const serverUrl = normalizedServerTarget(senderServerUrl(event));
+      if (!serverUrl) return false;
+      // A declined or failed SSH check must not lead to another permission question.
+      if (sshPreviewHosts.hint(senderServerUrl(event), opts?.sourceHostId)) return false;
+      return requestTrustedRemoteHost(event, serverUrl, sourceHostId);
+    },
     getAgentNavigationHintForEvent: (
       event,
       url,
       sourceHostId,
       rememberedArcaHostId,
       sourceIsArcaHost,
+      localhostBlocked = false,
+      trustedRemotePreviewProtocol,
     ) => {
       const previewHint = isLoopbackPreviewUrl(url)
         ? sshPreviewHosts.hint(senderServerUrl(event), sourceHostId)
         : null;
       if (previewHint) return previewHint;
       const targetContext = previewRecoveryTargetForEvent(event, url);
-      if (!targetContext) return null;
+      if (!targetContext) {
+        if (!localhostBlocked || !isLoopbackPreviewUrl(url) || !sourceHostId) return null;
+        if (trustedRemotePreviewProtocol !== TRUSTED_REMOTE_PREVIEW_PROTOCOL) {
+          return "This server's web app does not support settings-based localhost previews. Update it, then retry.";
+        }
+        const serverUrl = normalizedServerTarget(senderServerUrl(event));
+        if (!serverUrl) return null;
+        const declinedHint = trustedRemoteHostRequests.hint(serverUrl, sourceHostId);
+        if (declinedHint) return declinedHint;
+        const entry = JSON.stringify({ server_url: serverUrl, host_id: sourceHostId });
+        return `To allow localhost previews from this session's host, trust it in Settings, or add ${entry} to trusted_remote_hosts in the desktop settings.json, then retry the preview.`;
+      }
       if (typeof rememberedArcaHostId !== "string") {
         return "Open New session > Host > Run on Arca to restore its connection details, then retry the preview.";
       }
@@ -6411,14 +6923,18 @@ function rememberServerUrl(serverUrl) {
 }
 
 /**
- * Restore (if minimized) and focus a window. No-op when absent/destroyed.
+ * Restore (if minimized) and bring a window in front of other apps. No-op when
+ * absent/destroyed.
  *
  * @param {BrowserWindow | null | undefined} win
  */
 function focusAndRestore(win) {
   if (!win || win.isDestroyed()) return;
   if (win.isMinimized()) win.restore();
+  win.show();
   win.focus();
+  // A request from a browser page doesn't activate the app the way an OS link does.
+  if (process.platform === "darwin") app.focus({ steal: true });
 }
 
 /**
@@ -6607,6 +7123,115 @@ async function confirmOpenDeepLink(parent, targetOrigin) {
     noLink: true,
   });
   return response === 1;
+}
+
+/**
+ * The loopback listener a server's web page uses to hand a conversation to this
+ * app (see README "Opening a conversation from the browser"); null until ready,
+ * and when every port is taken.
+ *
+ * @type {{ port: number, close: () => Promise<void> } | null}
+ */
+let desktopOpenServer = null;
+
+/** How long a browser's hand-off waits for a window to show the conversation, and how often it looks. */
+let browserHandoffTimeoutMs = 8000;
+const BROWSER_HANDOFF_POLL_MS = 100;
+
+/**
+ * Forget the conversation a window's page reported once that page is gone: a
+ * new document, or a crashed one, hasn't shown anything yet.
+ *
+ * @param {BrowserWindow} win
+ */
+function registerConversationShownReset(win) {
+  const forget = () => {
+    const state = windows.get(win);
+    if (state) state.shownConversationId = null;
+  };
+  win.webContents.on("did-navigate", forget);
+  win.webContents.on("render-process-gone", forget);
+}
+
+/**
+ * Whether a main window on this deep link's server reported that its page has
+ * loaded the conversation. The address alone doesn't say so: a signed-out page
+ * sits on the conversation's address before it goes to sign-in. A page too old
+ * to report never counts.
+ *
+ * @param {{ origin: string, path: string }} target A parsed deep link.
+ * @returns {boolean}
+ */
+function showsConversation(target) {
+  const conversationId = /^\/c\/([^/?]+)/.exec(target.path)?.[1];
+  if (!conversationId) return false;
+  return mainWindows().some(
+    (win) =>
+      pinnedOrigin(win) === target.origin &&
+      serverPageShown(win) === "app" &&
+      windows.get(win)?.shownConversationId === conversationId,
+  );
+}
+
+/**
+ * Open a conversation a browser page handed over, and report whether a window
+ * ended up showing it, so the page stays put when the app could not.
+ *
+ * @param {string} link e.g. ``"omnigent://localhost:8000/c/conv_abc"``.
+ * @returns {Promise<boolean>}
+ */
+async function openConversationFromBrowser(link) {
+  const target = parseOmnigentDeepLink(link);
+  if (!target) return false;
+  enqueueDeepLink(link);
+  const deadline = Date.now() + browserHandoffTimeoutMs;
+  while (!showsConversation(target)) {
+    if (Date.now() >= deadline) return false;
+    // oxlint-disable-next-line no-await-in-loop -- polling until the window has navigated
+    await new Promise((resolve) => {
+      setTimeout(resolve, BROWSER_HANDOFF_POLL_MS);
+    });
+  }
+  return true;
+}
+
+/**
+ * Listen for conversations handed over by the web page of a server the user
+ * has connected this app to. Other origins are refused, so a page can never
+ * make the app connect to a new server or show a prompt.
+ */
+async function startDesktopOpenListener() {
+  const isConnected = (origin) => knownOrigins().includes(origin) || isPinnedServerUrl(origin);
+  const { identityOf } = createDatabricksHostIdentities({
+    isDatabricksHost: isDatabricksOAuthServerUrl,
+  });
+  // A Databricks account's shared host serves pages for workspaces the app reaches on their own hosts.
+  const workspacesBehind = (origin) => {
+    const pinned = [...windows.values()].map((state) => state.origin).filter(Boolean);
+    return connectedWorkspacesBehind(
+      origin,
+      [...new Set([...knownOrigins(), ...pinned])],
+      identityOf,
+    );
+  };
+  // Asked ahead, so the first page to look for the app isn't kept waiting on these hosts.
+  for (const origin of knownOrigins()) void identityOf(origin);
+  desktopOpenServer = await startDesktopOpenServer({
+    isKnownOrigin: (origin) =>
+      isConnected(origin) || workspacesBehind(origin).then((behind) => behind.length > 0),
+    serverOriginFor: async (origin, pageUrl) => {
+      if (isConnected(origin)) return origin;
+      const workspaceId = pageWorkspaceId(origin, pageUrl);
+      const workspaces = workspaceId === null ? [] : await workspacesBehind(origin);
+      return workspaces.find((workspace) => workspace.workspaceId === workspaceId)?.origin ?? null;
+    },
+    openLink: openConversationFromBrowser,
+  });
+  console.log(
+    desktopOpenServer
+      ? `[omnigent] desktop-open: listening on 127.0.0.1:${desktopOpenServer.port}`
+      : "[omnigent] desktop-open: no free port; pages can't hand conversations to this app",
+  );
 }
 
 /** Deep links awaiting handling, in arrival order. */
@@ -6855,6 +7480,7 @@ if (!gotLock) {
     // (`electron .`) clicks route to the running dev instance too. No-op
     // (returns false) when another app is already the default handler.
     app.setAsDefaultProtocolClient("omnigent");
+    void startDesktopOpenListener();
     // If a deep link arrived before ready (macOS open-url, or Windows/Linux
     // argv), open it instead of the default launch window; the drain's
     // fallback opens a default window if a consent is cancelled. Otherwise
@@ -6892,6 +7518,7 @@ if (!gotLock) {
 
   app.on("will-quit", () => {
     globalShortcut.unregisterAll();
+    void desktopOpenServer?.close();
     workspaceSshForwards.closeAll();
   });
   app.on("window-all-closed", () => {

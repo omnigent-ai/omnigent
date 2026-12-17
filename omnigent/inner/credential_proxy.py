@@ -496,6 +496,9 @@ class DatabricksProfileTokenProvider:
                 code=ErrorCode.INVALID_INPUT,
             )
         self.hostname = hostname.lower()
+        # Unified hosts front many workspaces under one hostname; the profile's
+        # recorded workspace id is the selector their APIs route by.
+        self.workspace_id = str(getattr(self._config, "workspace_id", "") or "").strip() or None
 
     def resolve(self) -> str:
         """

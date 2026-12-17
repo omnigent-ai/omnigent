@@ -85,7 +85,7 @@ def _attach(page: Page, names: list[str]) -> None:
         [
             {
                 "name": name,
-                "mimeType": "video/webm" if name.endswith(".webm") else "text/plain",
+                "mimeType": "video/x-msvideo" if name.endswith(".avi") else "text/plain",
                 "buffer": b"geometry",
             }
             for name in names
@@ -210,7 +210,7 @@ def test_content_and_action_controls_follow_shared_inset_lines(
     if surface == "landing":
         chat.harness = "claude-native"
     _surface(page, chat, surface, DESKTOP)
-    _attach(page, ["alpha.txt", "clip.webm"])
+    _attach(page, ["alpha.txt", "clip.avi"])
     card = box(page.locator("[data-composer-card]"))
     input_box = box(_input(page, surface))
     chip = box(page.get_by_role("button", name="Remove alpha.txt").locator(".."))
@@ -838,6 +838,33 @@ def test_chat_width_scales_while_prose_remains_readable(
         page.mouse.up()
         page.wait_for_function(
             "document.querySelector('.chat-conversation-content').clientWidth < 1024"
+        )
+        for marker in ("Responsive prose width marker.", "Responsive table width marker."):
+            paragraph = page.get_by_text(marker, exact=False)
+            assert box(paragraph)["width"] == pytest.approx(80 * widths["ch"], abs=TOLERANCE)
+
+        # Between 64rem and 67.5rem of pane the column's centered padding still
+        # starves its content box below 64rem, so prose must stay on 80ch —
+        # a pane-width query any narrower would widen prose here.
+        pane_box = box(page.locator('[class~="@container/chat"]'))
+        target_low, target_high = 1032, 1072
+        for _ in range(5):
+            pane_width = page.evaluate(
+                "document.querySelector('.chat-conversation-content').clientWidth"
+            )
+            if target_low <= pane_width <= target_high:
+                break
+            handle = box(workspace.get_by_label("Resize panel"))
+            x, y = handle["x"] + handle["width"] / 2, handle["y"] + handle["height"] / 2
+            page.mouse.move(x, y)
+            page.mouse.down()
+            page.mouse.move(pane_box["x"] + (target_low + target_high) / 2, y, steps=10)
+            page.mouse.up()
+            page.wait_for_timeout(150)
+        assert (
+            target_low
+            <= page.evaluate("document.querySelector('.chat-conversation-content').clientWidth")
+            <= target_high
         )
         for marker in ("Responsive prose width marker.", "Responsive table width marker."):
             paragraph = page.get_by_text(marker, exact=False)

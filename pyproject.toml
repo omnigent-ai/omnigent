@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "omnigent"
 # Keep in sync with omnigent/version.py's VERSION constant.
-version = "0.24.0.dev0"
+version = "0.27.0.dev0"
 description = "Omnigent: declarative agent authoring and runtime framework"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -26,8 +26,8 @@ dependencies = [
     # one version, so a published `omnigent==X` must resolve the SDK wheels
     # built alongside it (release-omnigent.yml verifies these pins match the
     # release tag). Local/editable installs still resolve via tool.uv.sources.
-    "omnigent-client==0.24.0.dev0",
-    "omnigent-ui-sdk==0.24.0.dev0",
+    "omnigent-client==0.27.0.dev0",
+    "omnigent-ui-sdk==0.27.0.dev0",
     # Merged from omnigent + omnigent.
     "pyyaml>=6.0,<7",
     # OpenClaw stores its wrapped acpx registry as JSON5.
@@ -37,8 +37,14 @@ dependencies = [
     "openai>=1.0,<2.45",
     # >=14: the `e2b` extra's SDK (>=2.26) needs rich>=14 (was >=13,<14).
     "rich>=14,<16",
+    # The Chrome browser's "Copy from my Chrome" decrypts Chrome's cookies (AES)
+    # and encodes site names as Chrome does (UTS #46).
+    "cryptography>=42",
+    "idna>=3.7",
     "prompt_toolkit>=3.0,<4",
     "mcp>=1.0,<2",
+    # Space collection schemas and action params (omnigent/spaces/); mcp already needs >=4.20.
+    "jsonschema>=4.20,<5",
     "starlette>=1.0.1,<2",
     "uvicorn[standard]>=0.30,<1",
     # websockets >=15 asyncio client hangs on macOS before emitting any handshake
@@ -49,6 +55,10 @@ dependencies = [
     # Portable zombie-aware PID liveness checks for the host daemon
     # lifecycle (omnigent/host/local_server.py).
     "psutil>=5.9,<8",
+    # Ranks file paths for the workspace API's fuzzy file search
+    # (omnigent/host/workspace_fuzzy.py). Prebuilt abi3 wheels for macOS,
+    # Linux (glibc and musl) and Windows.
+    "frizbee>=0.13,<1",
     # CEL (Common Expression Language) for inline policy evaluation.
     # Non-Turing-complete, side-effect-free, guaranteed to terminate.
     # NOT pure-Python: cel-python hard-depends on google-re2 (a C++ extension,
@@ -93,7 +103,9 @@ dependencies = [
     "zstandard>=0.22,<1",
     "tiktoken>=0.7,<1",
     # Server performance metrics use the no-op API even when tracing is off.
-    "opentelemetry-api>=1.20,<2",
+    # 1.46.0 made get_logger's arguments keyword-only (1.46.1 reverted that), so
+    # FastAPI's native telemetry before 0.165.2 failed every request with it.
+    "opentelemetry-api>=1.20,<2,!=1.46.0",
     # The Claude Code and OpenAI Agents harnesses are part of the
     # baseline install — every CUJ command in the README depends on at
     # least one of them, so making them optional just forces every user
@@ -156,6 +168,7 @@ all = [
     "opentelemetry-exporter-otlp-proto-http>=1.20,<2",
     "opentelemetry-instrumentation-fastapi>=0,<1",
     "opentelemetry-instrumentation-httpx>=0,<1",
+    "opentelemetry-instrumentation-logging>=0.61b0,<1",
     "opentelemetry-instrumentation-sqlalchemy>=0,<1",
 ]
 # From omnigent.
@@ -176,8 +189,9 @@ vertex = ["google-auth>=2.0,<3"]
 modal = ["modal>=1.0,<2"]
 # Daytona sandbox launcher (`omnigent sandbox --provider daytona` and
 # server-managed `sandbox.provider: daytona`).
-# Same lazy-import posture as the modal extra. Pre-1.0 SDK: pin minor.
-daytona = ["daytona>=0.180,<1"]
+# Same lazy-import posture as the modal extra. The launcher uses SDK 2.x's
+# v0 namespace, which needs the v0-sdk extra.
+daytona = ["daytona[v0-sdk]>=2,<3"]
 # Blaxel sandbox launcher (`omnigent sandbox --provider blaxel` and
 # server-managed `sandbox.provider: blaxel`).
 blaxel = ["blaxel>=0.4.1,<0.5"]
@@ -237,6 +251,7 @@ tracing = [
     "opentelemetry-exporter-otlp-proto-http>=1.20,<2",
     "opentelemetry-instrumentation-fastapi>=0,<1",
     "opentelemetry-instrumentation-httpx>=0,<1",
+    "opentelemetry-instrumentation-logging>=0.61b0,<1",
     "opentelemetry-instrumentation-sqlalchemy>=0,<1",
 ]
 agents-sdk = [
@@ -286,6 +301,10 @@ hindsight = ["hindsight-client>=0.4.0"]
 # needs no client at runtime. Installing this extra is the opt-in signal that
 # surfaces both tools in the onboarding assistant's builtin list.
 nimble = ["nimble-python>=1.2.0,<2"]
+# WebRouter backend for `web_search` (`search_provider: webrouter`). The backend
+# imports the library lazily, so only users who select it need this extra.
+# Pre-1.0 library: pin below 1.
+webrouter = ["webrouter>=0.17,<1"]
 # Slack integration (`omni integration slack`). The @omnigent socket-mode bot
 # lives in the separate `omnigent-slack` package (heavy deps — slack_bolt /
 # aiohttp — kept out of the baseline install). The CLI launches it as a
@@ -299,7 +318,7 @@ nimble = ["nimble-python>=1.2.0,<2"]
 # (`omnigent-client`, `omnigent-ui-sdk`) and the sub-package's own
 # `[project].version` in `integrations/slack/pyproject.toml`.
 slack = [
-    "omnigent-slack==0.24.0.dev0",
+    "omnigent-slack==0.27.0.dev0",
 ]
 # PostgreSQL storage backend. The server builds a psycopg engine whenever
 # the database URI is Postgres (``OMNIGENT_DATABASE_URI=postgresql+psycopg://…``
@@ -362,6 +381,7 @@ test = [
     # and execute the real packages against mocks.
     "hindsight-client>=0.4.0",
     "nimble-python>=1.2.0,<2",
+    "webrouter>=0.17,<1",
     "connectrpc>=0.13,<0.14",
     "pytest-asyncio>=0.21",
     "pytest-xdist>=3.6",
@@ -450,6 +470,14 @@ conflicts = [
     [{ group = "lint" }, { extra = "antigravity" }],
 ]
 
+# wcmatch 10.1 has CVE-2026-132276 (GHSA-53pm-wgxf-c6qf), fixed in 11.2. e2b
+# 2.26 caps wcmatch below 11, and every e2b release that lifts the cap needs
+# connectrpc<0.13, which the `databricks` and `workspace-api` extras and the
+# test group cannot use. e2b only calls wcmatch's glob when building a
+# template, which omnigent never does, and that path behaves the same on 11.2.
+# Drop this once an e2b release accepts connectrpc 0.13.
+override-dependencies = ["wcmatch>=11.2,<12"]
+
 # Share the repository lockfile with standalone automation packages.
 [tool.uv.workspace]
 members = [".github/triage_v2"]
@@ -472,6 +500,7 @@ where = ["."]
 include = ["omnigent*"]
 
 [tool.setuptools.package-data]
+"omnigent.harnesses.claude_native" = ["shells/bash", "shells/zsh"]
 "omnigent.db" = ["alembic.ini"]
 "omnigent.db.migrations" = ["script.py.mako"]
 "omnigent.resources.examples" = ["*.yaml", "*.sh", "debby/**/*", "polly/**/*"]
@@ -479,8 +508,9 @@ include = ["omnigent*"]
 "omnigent.resources.pi" = ["*.cjs"]
 "omnigent.resources.pi_native" = ["*.js", "*.cjs"]
 "omnigent.resources.pi_gateway" = ["*.js"]
+"omnigent.resources.chrome_browser" = ["*.mjs"]
 "omnigent.resources.scripts" = ["*.sh"]
-"omnigent.resources.skills" = ["*/SKILL.md"]
+"omnigent.resources.skills" = ["*/SKILL.md", "*/references/*", "*/scripts/*"]
 # include UI assets in build, plus the static API-only landing page served
 # at "/" when no web UI bundle is present
 "omnigent.server" = ["static/web-ui/**/*", "static/api_only_landing.html"]
@@ -527,6 +557,7 @@ markers = [
     "model(name, ...): one arg pins this test to that model overriding the suite-wide --model CLI default; multiple args fan the test out across all listed models via indirect parametrize.",
     "model_pinned: opt out of tests/_model_pools.py spreading and retry rotation; literal model strings are used as written.",
     "flaky(reruns=2, reruns_delay=0): rerun a nondeterministic test on failure (pytest-rerunfailures). Use for tests flaky due to timing/scheduling races (e.g. PTY drain timing), NOT real-LLM nondeterminism — those use llm_flaky, which rotates models per attempt.",
+    "crdb_schema_ddl: a test that runs CockroachDB schema DDL and holds the schema lock. The 25.2 CI lane runs these in their own single-process entry.",
     "llm_flaky(reruns=2, reruns_delay=1): rerun a nondeterministic real-LLM test on failure, rotating to a different model each attempt (tests/_model_pools.py). Never apply to heavy e2e tests that can hit the CI --timeout=180 cap (rerun + loadscope can crash the shard).",
     "in_process_sessions: run a server integration test with the legacy in-process sessions path instead of sessions-native runner dispatch.",
     "nightly: runs only in the scheduled/dispatch pass of its suite; PR and push runs exclude it via -m 'not nightly'. Remove the marker to promote a burned-in test to the PR gate.",

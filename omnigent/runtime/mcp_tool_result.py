@@ -54,6 +54,12 @@ def canonical_image_payload(data: str, media_type: str) -> str | None:
     :param media_type: Declared MIME type, e.g. ``"image/png"``.
     :returns: Canonical base64, or ``None`` when the payload is unusable.
     """
+    payload = _decode_image_payload(data, media_type)
+    return payload[0] if payload is not None else None
+
+
+def _decode_image_payload(data: str, media_type: str) -> tuple[str, bytes] | None:
+    """Canonicalize an image payload, retaining its bytes for container validation."""
     magic = _IMAGE_MAGIC_BY_MEDIA_TYPE.get(media_type)
     if magic is None:
         return None
@@ -69,7 +75,7 @@ def canonical_image_payload(data: str, media_type: str) -> str | None:
         return None
     if media_type == "image/webp" and decoded[8:12] != b"WEBP":
         return None
-    return padded
+    return padded, decoded
 
 
 def native_image_payload(data: str, media_type: str) -> str | None:
@@ -81,9 +87,10 @@ def native_image_payload(data: str, media_type: str) -> str | None:
     length before any decode, and the declared dimensions are checked from
     the (cheap) header parse before ``load()`` materializes the pixel buffer.
     """
-    canonical = canonical_image_payload(data, media_type)
-    if canonical is None:
+    payload = _decode_image_payload(data, media_type)
+    if payload is None:
         return None
+    canonical, decoded = payload
     from PIL import Image
 
     from omnigent.runtime.content_resolver import (
@@ -93,7 +100,6 @@ def native_image_payload(data: str, media_type: str) -> str | None:
 
     if len(canonical) // 4 * 3 > MAX_IMAGE_UPLOAD_BYTES:
         return None
-    decoded = base64.b64decode(canonical)
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)

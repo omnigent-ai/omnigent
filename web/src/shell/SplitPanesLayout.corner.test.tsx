@@ -28,7 +28,6 @@ const T_SPLIT: TerminalSplitState = {
 function setup({
   split = T_SPLIT,
   zoomedKey = null as string | null,
-  cards = false,
   withStrip = false,
   sizing = (() => null) as () => PaneSizing | null,
 } = {}) {
@@ -53,7 +52,6 @@ function setup({
         zoomedKey={zoomed}
         onUnzoom={() => {}}
         sizing={sizing}
-        cards={cards}
         strip={withStrip ? { paneOf: (key) => ({ name: key, commands: null }) } : undefined}
       />
     );
@@ -84,7 +82,7 @@ function dragHandle(corner: HTMLElement, x: number, y: number, pressed: HTMLElem
   };
   corner.hasPointerCapture = () => captured;
   fireEvent.pointerDown(pressed, { pointerId: 1 });
-  fireEvent.pointerMove(corner, { pointerId: 1, clientX: x, clientY: y });
+  fireEvent.pointerMove(corner, { pointerId: 1, buttons: 1, clientX: x, clientY: y });
 }
 
 afterEach(() => {
@@ -93,8 +91,8 @@ afterEach(() => {
 });
 
 describe("a split's divider corner", () => {
-  it.each([false, true])("drags both dividers at once, saved as one change (cards %s)", (cards) => {
-    const { onResize } = setup({ cards });
+  it("drags both dividers at once, saved as one change", () => {
+    const { onResize } = setup();
     const [corner] = corners();
     expect(corners()).toHaveLength(1);
     expect(corner).toHaveStyle({ left: "calc(40% - 6px)", top: "calc(50% - 6px)" });
@@ -215,7 +213,7 @@ describe("a split's divider corner", () => {
     expect(pane("b")).toHaveStyle({ top: "50%" });
     expect(corner.isConnected).toBe(true);
     // The drag goes on with the same handle, though the dividers no longer cross there.
-    fireEvent.pointerMove(corner, { pointerId: 1, clientX: 650, clientY: 150 });
+    fireEvent.pointerMove(corner, { pointerId: 1, buttons: 1, clientX: 650, clientY: 150 });
     expect(pane("c")).toHaveStyle({ left: "65%" });
     fireEvent.pointerUp(corner, { pointerId: 1 });
 
@@ -247,7 +245,7 @@ describe("a split's divider corner", () => {
     dragHandle(corner, 600, 350);
     // The last move and the release in one batch: nothing renders between them.
     act(() => {
-      fireEvent.pointerMove(corner, { pointerId: 1, clientX: 700, clientY: 400 });
+      fireEvent.pointerMove(corner, { pointerId: 1, buttons: 1, clientX: 700, clientY: 400 });
       fireEvent.pointerUp(corner, { pointerId: 1 });
     });
     expect(onResize).toHaveBeenCalledExactlyOnceWith(settled);
@@ -322,7 +320,7 @@ describe("a split's divider corner", () => {
     const [divider] = screen.getAllByTestId("terminal-split-divider");
     dragHandle(divider, 950, 250);
     expect(pane("a")).toHaveStyle({ width: "90%" });
-    fireEvent.pointerMove(divider, { pointerId: 1, clientX: 880, clientY: 250 });
+    fireEvent.pointerMove(divider, { pointerId: 1, buttons: 1, clientX: 880, clientY: 250 });
     expect(pane("a")).toHaveStyle({ width: "88%" });
     fireEvent.pointerUp(divider, { pointerId: 1 });
     expect(onResize).toHaveBeenCalledWith([{ path: [], ratio: 0.88 }]);
@@ -348,7 +346,7 @@ describe("a split's divider corner", () => {
     };
     rerender(promoted);
     expect(paneDividerDrag.dragging()).toBe(false);
-    fireEvent.pointerMove(root, { pointerId: 1, clientX: 800, clientY: 250 });
+    fireEvent.pointerMove(root, { pointerId: 1, buttons: 1, clientX: 800, clientY: 250 });
     fireEvent.pointerUp(root, { pointerId: 1 });
     expect(pane("b")).toHaveStyle({ width: "50%" });
     expect(onResize).not.toHaveBeenCalled();
@@ -387,24 +385,8 @@ describe("a split's divider corner", () => {
     expect(corners()).toHaveLength(0);
   });
 
-  it("draws no resize hint between floating panes, as the sidebars' edges don't, but shows focus", () => {
+  it("draws a hover line on the dividers and a dot on the corner", () => {
     const line = (divider: HTMLElement) => divider.firstElementChild as HTMLElement;
-    setup({ cards: true, withStrip: true });
-    const dividers = screen.getAllByTestId("terminal-split-divider");
-    expect(dividers).toHaveLength(2);
-    for (const divider of dividers) {
-      expect(line(divider).className).not.toMatch(/group-hover:/);
-      // The keyboard's focus still shows where it is.
-      expect(line(divider).className).toMatch(/group-focus-visible:bg-ring/);
-    }
-    expect(dividers.map((divider) => divider.className)).toEqual([
-      expect.stringMatching(/cursor-col-resize/),
-      expect.stringMatching(/cursor-row-resize/),
-    ]);
-    expect(corners()).toHaveLength(1);
-    expect(screen.queryByTestId("terminal-split-corner-dot")).toBeNull();
-    cleanup();
-    // Panes that meet at a drawn line keep its hover, and the corner its dot.
     setup({ withStrip: true });
     for (const divider of screen.getAllByTestId("terminal-split-divider")) {
       expect(line(divider).className).toMatch(/group-hover:bg-ring/);

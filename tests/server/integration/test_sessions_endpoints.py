@@ -31,6 +31,7 @@ from starlette.datastructures import Headers
 
 from omnigent.entities import (
     USER_SESSION_TITLE_MAX_CHARS,
+    ErrorData,
     FunctionCallData,
     MessageData,
     NewConversationItem,
@@ -58,9 +59,11 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
 from omnigent.stores.host_store import HostStore
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from omnigent.tools.builtins.load_skill import format_skill_meta_text
+from tests._helpers.statements import recorded_statements
 from tests.debug_log_helpers import capture_debug_rows
-from tests.server.helpers import create_test_agent
+from tests.server.helpers import create_test_agent, register_test_runner
 
 pytestmark = pytest.mark.asyncio
 
@@ -308,6 +311,7 @@ async def test_first_message_schedules_background_semantic_title(
     async def get_runner_client(
         _session_id: str,
         _runner_router: object,
+        **_kwargs: object,
     ) -> httpx.AsyncClient:
         return fake_runner
 
@@ -378,6 +382,7 @@ async def test_create_titled_session_keeps_title_after_first_message(
     async def get_runner_client(
         _session_id: str,
         _runner_router: object,
+        **_kwargs: object,
     ) -> httpx.AsyncClient:
         return fake_runner
 
@@ -458,6 +463,65 @@ async def test_client_meta_and_external_messages_do_not_infer_user_authorship(
     assert message["content"] == item_data["content"]
     assert message.get("is_meta", False) is (event_type == "message")
     assert "user_authored" not in message
+    assert "origin" not in message
+
+
+async def test_a_user_message_keeps_the_origin_its_client_set(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A /loop run arrives tagged ``origin: "loop"``; the items API echoes the tag."""
+    agent = await create_test_agent(client)
+    session = await _create_session(client, agent["id"])
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _request: httpx.Response(202, json={"queued": True})),
+        base_url="http://runner",
+    ) as fake_runner:
+        _route_to_runner(monkeypatch, fake_runner)
+        response = await client.post(
+            f"/v1/sessions/{session['id']}/events",
+            json={
+                "type": "message",
+                "data": {
+                    "role": "user",
+                    "origin": "loop",
+                    "content": [{"type": "input_text", "text": "check CI"}],
+                },
+            },
+        )
+        assert response.status_code == 202, response.text
+
+    items = (await client.get(f"/v1/sessions/{session['id']}/items")).json()["data"]
+    [message] = [item for item in items if item["type"] == "message"]
+    assert message["content"] == [{"type": "input_text", "text": "check CI"}]
+    assert (message["origin"], message["user_authored"]) == ("loop", True)
+    assert not message.get("is_meta")
+
+
+async def test_a_posted_message_reads_its_agent_row_once(
+    client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every check that needs the bound agent shares one read of its row."""
+    agent = await create_test_agent(client)
+    session = await _create_session(client, agent["id"], title="already titled")
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _request: httpx.Response(202, json={"queued": True})),
+        base_url="http://runner",
+    ) as fake_runner:
+        _route_to_runner(monkeypatch, fake_runner)
+        with recorded_statements(db_uri) as statements:
+            response = await client.post(
+                f"/v1/sessions/{session['id']}/events",
+                json={
+                    "type": "message",
+                    "data": {
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "hello"}],
+                    },
+                },
+            )
+    assert response.status_code == 202, response.text
+    agent_row_reads = [statement for statement in statements if "FROM agents" in statement]
+    assert len(agent_row_reads) == 1
 
 
 async def test_sidebar_rename_wins_in_flight_background_title(
@@ -492,6 +556,7 @@ async def test_sidebar_rename_wins_in_flight_background_title(
     async def get_runner_client(
         _session_id: str,
         _runner_router: object,
+        **_kwargs: object,
     ) -> httpx.AsyncClient:
         return fake_runner
 
@@ -565,6 +630,7 @@ async def test_background_title_failure_does_not_break_subsequent_user_turn(
     async def get_runner_client(
         _session_id: str,
         _runner_router: object,
+        **_kwargs: object,
     ) -> httpx.AsyncClient:
         return fake_runner
 
@@ -778,6 +844,71 @@ async def test_native_transcript_preserves_browser_title_preference(
         finally:
             for pending in pending_inputs.snapshot_for(session_id):
                 pending_inputs.resolve(session_id, pending["pending_id"])
+
+
+async def test_a_message_a_native_terminal_cannot_take_is_reported_rejected(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A native terminal that definitively can't start consumes the message into a failed
+    turn, and the accepted reply says so: a sender that needs the prompt to run, like the
+    composer's /loop first run, would otherwise count it as sent."""
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes import sessions as sessions_module
+
+    failure = ErrorData(
+        source="execution",
+        code="native_terminal_start_failed",
+        message="Native Codex requires the 'codex' CLI on PATH.",
+    )
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.orchestration._ensure_native_terminal_ready",
+        AsyncMock(return_value=_NativeTerminalEnsureOutcome(error=failure)),
+    )
+    monkeypatch.setattr(
+        sessions_module, "_ensure_runner_session_initialized", AsyncMock(return_value=False)
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _request: httpx.Response(202, json={})),
+        base_url="http://runner",
+    ) as runner:
+        monkeypatch.setattr(sessions_module, "_get_runner_client", AsyncMock(return_value=runner))
+        monkeypatch.setattr(
+            "omnigent.server.routes._sessions.orchestration._get_runner_client",
+            AsyncMock(return_value=runner),
+        )
+        agent = await create_test_agent(client, name="claude-native-ui")
+        session = await _create_session(
+            client,
+            agent["id"],
+            labels={"omnigent.ui": "terminal", "omnigent.wrapper": "claude-code-native-ui"},
+        )
+        posted = await client.post(
+            f"/v1/sessions/{session['id']}/events",
+            json={
+                "type": "message",
+                "data": {
+                    "role": "user",
+                    "origin": "loop",
+                    "content": [{"type": "input_text", "text": "check CI"}],
+                },
+            },
+        )
+    assert posted.status_code == 202, posted.text
+    body = posted.json()
+    assert body == {
+        "queued": True,
+        "item_id": body["item_id"],
+        "rejected": True,
+        "reason": failure.message,
+    }
+    # The message is consumed beside the error it met, not held for a later delivery.
+    assert not pending_inputs.has_pending(session["id"])
+    items = (await client.get(f"/v1/sessions/{session['id']}")).json()["items"]
+    assert [(item["id"] == body["item_id"], item["type"]) for item in items[-2:]] == [
+        (True, "message"),
+        (False, "error"),
+    ]
+    assert items[-1]["data"]["code"] == failure.code
 
 
 @pytest.mark.parametrize(
@@ -1385,6 +1516,65 @@ async def test_external_background_work_sets_sidebar_flag_without_status_edge(
     assert (await listed_item())["status"] == status_before
 
 
+_BACKGROUND_WORK = {"type": "external_background_work", "data": {"running": True}}
+_TERMINAL_BLOCK = {
+    "type": "external_session_status",
+    "data": {"status": "running", "blocked_on": "permission prompt"},
+}
+
+
+@pytest.mark.parametrize(
+    ("events", "runner_offline", "expected"),
+    [
+        ([_BACKGROUND_WORK, _TERMINAL_BLOCK], False, (True, "permission prompt")),
+        ([_BACKGROUND_WORK], True, (False, None)),
+        ([_TERMINAL_BLOCK], True, (False, None)),
+    ],
+    ids=["online", "offline-stale-background-work", "offline-stale-terminal-block"],
+)
+async def test_session_read_reports_attention_fields_like_the_list(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    events: list[dict[str, Any]],
+    runner_offline: bool,
+    expected: tuple[bool, str | None],
+) -> None:
+    """A single-session read carries ``blocked_on`` and ``background_work_running``.
+
+    Status readers that open one session, such as the Factory Team panel, need the
+    the attention fields the session list reports. Like the live session updates,
+    it clears them when the session's runner is known to be offline.
+    """
+    from omnigent.server.routes import sessions as sessions_module
+
+    agent = await create_test_agent(client)
+    session = await _create_session(client, agent["id"])
+    try:
+        for event in events:
+            resp = await client.post(f"/v1/sessions/{session['id']}/events", json=event)
+            assert resp.status_code in (200, 202), resp.text
+        if runner_offline:
+            # A runner with no tunnel that stored its report before it died. Binding it
+            # resets the stored flag, so the stale report is written afterwards.
+            store = SqlAlchemyConversationStore(db_uri)
+            store.set_runner_id(session["id"], "runner-gone")
+            if _BACKGROUND_WORK in events:
+                store.set_background_work_running(session["id"], True)
+        read = (await client.get(f"/v1/sessions/{session['id']}")).json()
+        assert read["runner_online"] is not runner_offline
+        assert (read["background_work_running"], read["blocked_on"]) == expected
+        if not runner_offline:
+            listed = next(
+                s
+                for s in (await client.get("/v1/sessions")).json()["data"]
+                if s["id"] == session["id"]
+            )
+            assert (listed["background_work_running"], listed.get("blocked_on")) == expected
+    finally:
+        sessions_module._session_status_cache.pop(session["id"], None)
+        sessions_module._session_blocked_on_cache.pop(session["id"], None)
+
+
 async def test_external_background_work_from_a_replaced_runner_is_rejected(
     client: httpx.AsyncClient,
     db_uri: str,
@@ -1863,9 +2053,13 @@ async def test_external_subagent_start_mints_child_session(
     assert child["labels"].get("omnigent.claude_native.tool_use_id") == tool_use_id
 
 
+@pytest.mark.parametrize("factory", [False, True])
 async def test_session_event_batch_is_ordered_and_idempotent(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
+    app: FastAPI,
+    db_uri: str,
+    factory: bool,
 ) -> None:
     """A retried child batch persists and publishes each source item once."""
     published: list[dict[str, Any]] = []
@@ -1879,6 +2073,8 @@ async def test_session_event_batch_is_ordered_and_idempotent(
         agent["id"],
         labels={"omnigent.wrapper": "claude-code-native-ui"},
     )
+    project = SqlAlchemyProjectStore(db_uri).create(uuid.uuid4().hex, "Batch events", user_id=None)
+    SqlAlchemyConversationStore(db_uri).set_conversation_project(parent["id"], project.id)
     start = await client.post(
         f"/v1/sessions/{parent['id']}/events",
         json={
@@ -1919,6 +2115,27 @@ async def test_session_event_batch_is_ordered_and_idempotent(
             },
         },
     ]
+
+    from omnigent.server.feature_flags import resolve_feature_flags
+    from tests.server.integration.test_sessions_attribution import _bind_runner
+
+    app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory" if factory else ""}
+    )
+    client.headers.update(_bind_runner(db_uri, child_id))
+    if factory:
+        denied = await client.post(
+            f"/v1/sessions/{child_id}/events",
+            json=[
+                *batch,
+                {
+                    "type": "external_session_superseded",
+                    "data": {"target_conversation_id": "e" * 32},
+                },
+            ],
+        )
+        assert denied.status_code == 404, denied.text
+        assert (await client.get(f"/v1/sessions/{child_id}/items")).json()["data"] == []
 
     first = await client.post(f"/v1/sessions/{child_id}/events", json=batch)
     assert first.status_code == 202, first.text
@@ -2195,12 +2412,30 @@ async def test_session_event_body_limit_applies_without_content_length(
     assert "10 MiB" in response.text
 
 
+@pytest.mark.parametrize("factory", [False, True])
 async def test_session_event_batch_rejects_empty_or_more_than_100_events(
     client: httpx.AsyncClient,
+    app,
+    db_uri,
+    monkeypatch,
+    factory: bool,
 ) -> None:
     """Event arrays have explicit non-empty and count bounds."""
     agent = await create_test_agent(client)
     session = await _create_session(client, agent["id"])
+
+    from unittest.mock import AsyncMock
+
+    from omnigent.server.feature_flags import resolve_feature_flags
+    from omnigent.server.routes.sessions import routes_events
+    from tests.server.integration.test_sessions_attribution import _bind_runner
+
+    app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory" if factory else ""}
+    )
+    client.headers.update(_bind_runner(db_uri, session["id"]))
+    authorize = AsyncMock(side_effect=AssertionError("batch must be bounded first"))
+    monkeypatch.setattr(routes_events, "require_session_events", authorize)
 
     empty = await client.post(f"/v1/sessions/{session['id']}/events", json=[])
     assert empty.status_code == 400
@@ -2212,6 +2447,8 @@ async def test_session_event_batch_rejects_empty_or_more_than_100_events(
     )
     assert too_many.status_code == 400
     assert "100-event limit" in too_many.text
+
+    authorize.assert_not_called()
 
 
 async def test_external_acp_subagent_start_mints_child_without_a_vendor_wrapper(
@@ -2611,8 +2848,10 @@ async def test_external_subagent_start_is_idempotent_on_subagent_id(
     assert len(children) == 1
 
 
+@pytest.mark.parametrize("archived", [False, True])
 async def test_external_subagent_start_adopts_unlabeled_title_collision(
     client: httpx.AsyncClient,
+    archived: bool,
 ) -> None:
     """
     Redelivery adopts (and heals) an existing child row that carries the
@@ -2626,7 +2865,8 @@ async def test_external_subagent_start_adopts_unlabeled_title_collision(
     ``NameAlreadyExistsError`` became a 500, and after retry exhaustion
     the forwarder parked the sub-agent — it silently never appeared in
     the rail. The handler must adopt the row by title, re-stamp its
-    labels, and return its id instead.
+    labels, and return its id instead. An archived row still holds its
+    title in the unique index, so it's adopted the same way and stays archived.
     """
     agent = await create_test_agent(client)
     parent = await _create_session(
@@ -2649,39 +2889,93 @@ async def test_external_subagent_start_adopts_unlabeled_title_collision(
     )
     assert seeded.status_code == 201, seeded.text
     seeded_id = seeded.json()["id"]
+    if archived:
+        archive = await client.patch(f"/v1/sessions/{seeded_id}", json={"archived": True})
+        assert archive.status_code == 200, archive.text
 
-    payload = {
-        "type": "external_subagent_start",
-        "data": {
-            "subagent_id": "a5c7effac5a9a35ab",
-            "agent_type": "Explore",
-            "description": "Trace the auth flow",
-            "tool_use_id": "toolu_016PwCnwmHv8h7kVpWLVd9YX",
-        },
-    }
-    resp = await client.post(f"/v1/sessions/{parent['id']}/events", json=payload)
+    resp = await client.post(f"/v1/sessions/{parent['id']}/events", json=_EXPLORE_SUBAGENT_START)
     # 200/202, NOT 500 — the duplicate-title collision must be adopted,
     # not escape as an unhandled NameAlreadyExistsError.
     assert resp.status_code in (200, 202), f"unexpected status {resp.status_code}: {resp.text}"
     assert resp.json()["child_session_id"] == seeded_id
 
     children = (await client.get(f"/v1/sessions/{parent['id']}/child_sessions")).json()["data"]
-    # Exactly one child: adoption must not mint a sibling row.
-    assert len(children) == 1
-    child = children[0]
-    assert child["id"] == seeded_id
+    # Adoption must not mint a sibling row; the rail lists live children only.
+    assert [child["id"] for child in children] == ([] if archived else [seeded_id])
+    child = (await client.get(f"/v1/sessions/{seeded_id}")).json()
+    assert child["archived"] is archived
     # Labels are healed so the NEXT delivery resolves via the fast
     # label lookup instead of re-tripping the unique index.
     assert child["labels"]["omnigent.claude_native.subagent_id"] == "a5c7effac5a9a35ab"
     assert child["labels"]["omnigent.claude_native.description"] == "Trace the auth flow"
 
-    # Redelivery now takes the label-lookup path to the same id.
-    again = await client.post(f"/v1/sessions/{parent['id']}/events", json=payload)
+    again = await client.post(f"/v1/sessions/{parent['id']}/events", json=_EXPLORE_SUBAGENT_START)
     assert again.json()["child_session_id"] == seeded_id
+
+
+_EXPLORE_SUBAGENT_START = {
+    "type": "external_subagent_start",
+    "data": {
+        "subagent_id": "a5c7effac5a9a35ab",
+        "agent_type": "Explore",
+        "description": "Trace the auth flow",
+        "tool_use_id": "toolu_016PwCnwmHv8h7kVpWLVd9YX",
+    },
+}
+
+
+async def test_external_subagent_start_conflicts_when_the_colliding_child_vanishes(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A title collision whose row is deleted before it's looked up answers a
+    retryable 409, never a 500, and the retry registers the sub-agent.
+    """
+    from omnigent.server import session_live_state
+    from omnigent.server.routes._sessions import helpers
+
+    agent = await create_test_agent(client)
+    parent = await _create_session(
+        client,
+        agent["id"],
+        labels={"omnigent.wrapper": "claude-code-native-ui"},
+    )
+    seeded = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "parent_session_id": parent["id"],
+            "title": "Explore:a5c7effac5a9a35ab",
+        },
+    )
+    assert seeded.status_code == 201, seeded.text
+    seeded_id = seeded.json()["id"]
+    loop = asyncio.get_running_loop()
+    real_lookup = helpers._find_subagent_child_by_title
+
+    def lookup_after_deletion(*args: Any, **kwargs: Any) -> Any:
+        # The colliding row is deleted between the insert's check and this lookup.
+        deletion = session_live_state.conversation_store().delete_conversation(seeded_id)
+        asyncio.run_coroutine_threadsafe(deletion, loop).result(timeout=30)
+        return real_lookup(*args, **kwargs)
+
+    monkeypatch.setattr(helpers, "_find_subagent_child_by_title", lookup_after_deletion)
+    events_url = f"/v1/sessions/{parent['id']}/events"
+
+    resp = await client.post(events_url, json=_EXPLORE_SUBAGENT_START)
+
+    assert resp.status_code == 409, f"unexpected status {resp.status_code}: {resp.text}"
+    assert resp.json()["error"]["code"] == "conflict"
+    monkeypatch.setattr(helpers, "_find_subagent_child_by_title", real_lookup)
+    retry = await client.post(events_url, json=_EXPLORE_SUBAGENT_START)
+    assert retry.status_code in (200, 202), f"unexpected status {retry.status_code}: {retry.text}"
+    assert retry.json()["child_session_id"] != seeded_id
 
 
 async def test_external_subagent_start_idempotency_pages_beyond_first_100(
     client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
     Idempotency must page through all children, not just the newest 100.
@@ -2693,6 +2987,10 @@ async def test_external_subagent_start_idempotency_pages_beyond_first_100(
     ones on top, then re-post the older payload and assert the same
     child id comes back (one row total for that id).
     """
+    # A store that reads label windows gets more than one window of newer children too.
+    monkeypatch.setattr(
+        "omnigent.stores.conversation_store.sqlalchemy_store._CHILD_LABEL_WINDOW", 50
+    )
     agent = await create_test_agent(client)
     parent = await _create_session(
         client,
@@ -2713,6 +3011,9 @@ async def test_external_subagent_start_idempotency_pages_beyond_first_100(
         },
     )
     older_child_id = older.json()["child_session_id"]
+    # Renamed, so only the label can find it again: the retry's title no longer collides.
+    renamed = await client.patch(f"/v1/sessions/{older_child_id}", json={"title": "renamed"})
+    assert renamed.status_code == 200, renamed.text
 
     # 100 mirrors the page limit; push enough to require a second page.
     for index in range(101):
@@ -2928,6 +3229,8 @@ async def test_skill_slash_command_persists_visible_item_and_hidden_meta_message
             # The advanced browser tools switch was off at creation.
             "browser_agent_tools": False,
             "browser_trusted_input": False,
+            # The server's live host-Chrome answer, off here.
+            "chrome_browser_agent_tools": False,
             # The forwarded message is the meta item; its store id lets the
             # runner dedup it on a cold-cache history reload.
             "persisted_item_id": meta["id"],
@@ -4745,6 +5048,90 @@ async def test_list_sessions_pending_count_falls_back_to_row_for_bound_session(
     store.set_pending_elicitation_count(session_id, 0)
 
 
+@pytest.mark.parametrize(
+    ("holds_runner", "child_runner", "child_read_fails", "expected_count"),
+    [
+        pytest.param(True, None, False, 0, id="repairs-on-runner-replica"),
+        pytest.param(False, None, False, 1, id="keeps-count-off-runner-replica"),
+        pytest.param(
+            True, "runner_child_replica", False, 1, id="keeps-child-prompt-from-another-replica"
+        ),
+        pytest.param(
+            True, "runner_stale_pending", False, 0, id="repairs-a-stale-child-on-the-same-runner"
+        ),
+        pytest.param(True, None, True, 1, id="serves-snapshot-when-repair-fails"),
+    ],
+)
+async def test_get_session_repairs_stale_pending_count_from_a_complete_index(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    holds_runner: bool,
+    child_runner: str | None,
+    child_read_fails: bool,
+    expected_count: int,
+) -> None:
+    """Detail reads repair stale pending counts without clearing prompts owned elsewhere.
+
+    :param app: The app behind ``client``; its tunnel registry gets the runner.
+    :param client: Test HTTP client backed by the real app.
+    :param db_uri: The app's DB, opened directly to seed the stored counts.
+    :param monkeypatch: Breaks the repair's child read in the failure case.
+    :param holds_runner: Whether this replica holds the session's runner.
+    :param child_runner: The runner of a child whose stored count is 1, if any.
+    :param child_read_fails: Whether the repair's child read raises.
+    :param expected_count: The listed count once the session has been opened.
+    """
+    from omnigent.runtime import pending_elicitations
+    from omnigent.server import session_live_state
+
+    agent = await create_test_agent(client)
+    session = await _create_session(client, agent["id"])
+    session_id = session["id"]
+    pending_elicitations.reset_for_tests()
+    if holds_runner:
+        register_test_runner(app, "runner_stale_pending")
+    store = SqlAlchemyConversationStore(db_uri)
+    assert store.set_runner_id(session_id, "runner_stale_pending")
+    store.set_pending_elicitation_count(session_id, 1)
+    if child_runner is not None:
+        child = store.create_conversation(
+            kind="sub_agent",
+            parent_conversation_id=session_id,
+            agent_id=agent["id"],
+            runner_id=child_runner,
+        )
+        store.set_pending_elicitation_count(child.id, 1)
+    if child_read_fails:
+
+        def _fail(*_args: object, **_kwargs: object) -> list[tuple[str, int]]:
+            raise RuntimeError("child read failed")
+
+        monkeypatch.setattr(
+            session_live_state.conversation_store(), "list_child_conversation_ids_page", _fail
+        )
+
+    async def listed_count() -> int:
+        resp = await client.get("/v1/sessions")
+        assert resp.status_code == 200
+        return next(r for r in resp.json()["data"] if r["id"] == session_id)[
+            "pending_elicitations_count"
+        ]
+
+    assert await listed_count() == 1
+
+    resp = await client.get(
+        f"/v1/sessions/{session_id}",
+        params={"include_items": "false", "include_live_status": "false"},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["pending_elicitations"] == []
+    # One worker applies live-state writes in order, so this lands after any repair.
+    await asyncio.wrap_future(session_live_state.submit("test barrier", lambda: None))
+    assert await listed_count() == expected_count
+
+
 async def test_get_session_includes_runner_online(
     client: httpx.AsyncClient,
 ) -> None:
@@ -5010,6 +5397,50 @@ async def test_list_session_items_404_for_nonexistent(
     assert resp.status_code == 404
 
 
+async def test_list_session_items_round_trips_unicode_floats_nested_keys_and_aliases(
+    client: httpx.AsyncClient,
+) -> None:
+    """The items page returns item values as stored, with aliased fields under their alias."""
+    agent = await create_test_agent(client)
+    session = await _create_session(client, agent["id"])
+    content = [
+        {"type": "output_text", "text": 'héllo ☃ 🚀   "quoted" \\ tab\t'},
+        {
+            "type": "tool_use",
+            "id": "toolu_1",
+            "name": "Probe",
+            "input": {
+                "nested": {"ünï": "ç", "values": [1, 2.5, 1e-07, -0.0, True, None, 2**40]},
+                # Stored user JSON keeps keys jsonable_encoder's sqlalchemy_safe used to drop.
+                "_sa_note": "kept",
+            },
+        },
+    ]
+    posted = await client.post(
+        f"/v1/sessions/{session['id']}/events",
+        json={
+            "type": "external_conversation_item",
+            "data": {
+                "item_type": "message",
+                "item_data": {"role": "assistant", "agent": "worker", "content": content},
+                "source_id": "serialization-probe",
+            },
+        },
+    )
+    assert posted.status_code in (200, 201, 202), posted.text
+
+    resp = await client.get(f"/v1/sessions/{session['id']}/items", params={"order": "desc"})
+
+    assert resp.status_code == 200
+    assert resp.headers["content-type"] == "application/json"
+    page = resp.json()
+    item = next(i for i in page["data"] if i.get("content") == content)
+    assert item["model"] == "worker"
+    assert "agent" not in item
+    assert page["object"] == "list"
+    assert page["first_id"] == page["data"][0]["id"]
+
+
 async def test_list_session_items_big_page_survives_bounded_read_backend(
     client: httpx.AsyncClient,
     db_uri: str,
@@ -5142,6 +5573,44 @@ async def test_get_session_labels_returns_labels_only(
     }
 
 
+async def test_get_session_labels_reads_only_the_keys_asked_for(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A keyed labels read loads and returns only those keys, however many others exist."""
+    from omnigent.stores.conversation_store import sqlalchemy_store
+
+    agent = await create_test_agent(client)
+    unrelated = {f"note.{index}": "x" for index in range(30)}
+    session = await _create_session(
+        client, agent["id"], labels={**unrelated, "omnigent.browser_agent_tools": "trusted"}
+    )
+    reads: list[tuple[str, ...] | None] = []
+    original = sqlalchemy_store._fetch_labels
+
+    def recording(*args: Any, **kwargs: Any) -> Any:
+        reads.append(kwargs.get("keys"))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(sqlalchemy_store, "_fetch_labels", recording)
+
+    resp = await client.get(
+        f"/v1/sessions/{session['id']}/labels",
+        params={"key": "omnigent.browser_agent_tools"},
+    )
+
+    assert resp.status_code == 200
+    assert resp.json() == {
+        "id": session["id"],
+        "labels": {"omnigent.browser_agent_tools": "trusted"},
+    }
+    assert reads and all(keys == ("omnigent.browser_agent_tools",) for keys in reads)
+    too_many = await client.get(
+        f"/v1/sessions/{session['id']}/labels",
+        params={"key": [f"note.{index}" for index in range(17)]},
+    )
+    assert too_many.status_code == 400, too_many.text
+
+
 async def test_post_external_assistant_message_persists_and_streams(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
@@ -5245,6 +5714,51 @@ async def test_post_external_assistant_message_rejects_over_length_response_id(
     assert [item["response_id"] for item in items] == [at_limit]
 
 
+@pytest.mark.parametrize("kind", ["input", "output"])
+async def test_direct_terminal_event_cannot_claim_pending_submission(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+) -> None:
+    """Client-authored terminal history cannot acknowledge another queued input."""
+    from omnigent.runtime import pending_inputs
+
+    agent = await create_test_agent(client)
+    session = await _create_session(client, agent["id"])
+    sid = session["id"]
+    pending_id = pending_inputs.record(
+        sid, [{"type": "input_text", "text": "!ls"}], stable_id="a" * 32
+    )
+    try:
+        async with _runtime_runner(
+            lambda _request: httpx.Response(202, json={"queued": True})
+        ) as runner:
+            _route_to_runner(monkeypatch, runner)
+            response = await client.post(
+                f"/v1/sessions/{sid}/events",
+                json={
+                    "type": "terminal_command",
+                    "data": {
+                        "kind": kind,
+                        "input": "unrelated",
+                        "stdout": "result",
+                        "submission": {"pending_id": pending_id, "stable_id": "a" * 32},
+                    },
+                },
+            )
+        assert response.status_code == 202, response.text
+        history = await client.get(f"/v1/sessions/{sid}/items")
+        assert history.status_code == 200
+        [item] = [item for item in history.json()["data"] if item["type"] == "terminal_command"]
+        if kind == "input":
+            assert item["submission"] == {}
+        else:
+            assert "submission" not in item
+        assert [entry["pending_id"] for entry in pending_inputs.snapshot_for(sid)] == [pending_id]
+    finally:
+        pending_inputs.resolve(sid, pending_id)
+
+
 async def test_post_external_conversation_item_persists_and_streams_visible_items(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
@@ -5313,7 +5827,17 @@ async def test_post_external_conversation_item_persists_and_streams_visible_item
         },
     ]
 
+    from omnigent.runtime import pending_inputs
+
+    pending_id = None
     for event_data in events:
+        if (
+            event_data["item_type"] == "terminal_command"
+            and event_data["item_data"]["kind"] == "input"
+        ):
+            pending_id = pending_inputs.record(
+                session["id"], [{"type": "input_text", "text": "!pwd"}], stable_id="a" * 32
+            )
         resp = await client.post(
             f"/v1/sessions/{session['id']}/events",
             json={"type": "external_conversation_item", "data": event_data},
@@ -5342,13 +5866,24 @@ async def test_post_external_conversation_item_persists_and_streams_visible_item
         "input": "pwd",
         "stdout": None,
         "stderr": None,
+        "submission": {"pending_id": pending_id, "stable_id": "a" * 32},
     }
     assert body["items"][5]["data"] == {
         "kind": "output",
         "input": None,
         "stdout": "/tmp/project",
         "stderr": "",
+        "submission": None,
     }
+    assert pending_inputs.snapshot_for(session["id"]) == []
+    history = await client.get(f"/v1/sessions/{session['id']}/items")
+    assert history.status_code == 200
+    terminal_input = next(
+        item
+        for item in history.json()["data"]
+        if item["type"] == "terminal_command" and item["kind"] == "input"
+    )
+    assert terminal_input["submission"] == {"pending_id": pending_id, "stable_id": "a" * 32}
 
     assert [event["type"] for _, event in published] == [
         "session.input.consumed",
@@ -5363,6 +5898,7 @@ async def test_post_external_conversation_item_persists_and_streams_visible_item
     assert published[2][1]["item"]["type"] == "function_call_output"
     assert published[3][1]["item"]["type"] == "message"
     assert published[3][1]["message_id"] == "codex:thread_1:turn_1:agentMessage:item_1"
+    assert published[4][1]["item"]["submission"] == terminal_input["submission"]
     assert published[4][1]["item"]["type"] == "terminal_command"
     assert published[5][1]["item"]["type"] == "terminal_command"
 
@@ -6616,6 +7152,14 @@ _CODEX_PROVIDER_DISK_FULL_CARD = {
             {},
         ),
         (
+            "Please run /login · API Error: 403 Endpoint example-model has a rate limit set to 0.",
+            "model_endpoint_disabled",
+            {},
+            "claude-code-native-ui",
+            False,
+            {},
+        ),
+        (
             _OLD_CLI_DETAIL,
             "client_update_required",
             _OLD_CLI_CARD,
@@ -6764,19 +7308,31 @@ async def test_native_failures_are_coded_live_and_after_reload(
     error = failed_events[0]["error"]
     assert error is not None
     assert error["code"] == expected_code
-    assert error["message"] == detail
+    if expected_code == "model_endpoint_disabled":
+        assert error["message"] == (
+            "The selected model endpoint is disabled because its configured rate limit is 0."
+        )
+    else:
+        assert error["message"] == detail
     for field in ("title", "cause", "remediation"):
         assert error[field] == card.get(field)
 
     snapshot_resp = await client.get(f"/v1/sessions/{session_id}")
     assert snapshot_resp.status_code == 200, snapshot_resp.text
     assert snapshot_resp.json()["status"] == "failed"
+    display_message = error["message"]
     assert snapshot_resp.json()["last_task_error"] == {
         "code": expected_code,
-        "message": detail,
+        "message": display_message,
         "agent_name": wrapper,
         **card,
     }
+    assert detail in [
+        block.get("text")
+        for item in snapshot_resp.json()["items"]
+        if item.get("type") == "message"
+        for block in item.get("data", {}).get("content", [])
+    ]
     assert partial_text in [
         block.get("text")
         for item in snapshot_resp.json()["items"]
@@ -6837,37 +7393,24 @@ async def test_codex_provider_token_failure_keeps_its_recovery_after_reload(
     assert {key: snapshot_resp.json()["last_task_error"][key] for key in card} == card
 
 
-async def test_post_external_session_status_propagates_runner_delivery_failure(
+async def _post_terminal_status_to_runner_without_parent_inbox(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """
-    Runner delivery failure for a non-Codex sub-agent is preserved by AP.
-
-    Native child terminal status is only successful when the runner confirms
-    delivery to the parent's inbox. If Omnigent returned ``{"queued": false}`` after
-    a runner 503, the child forwarder would believe the result was ACKed while
-    the parent never receives it.
-    """
+    *,
+    parent_runner_id: str | None,
+    db_uri: str,
+    reason: str = "missing_parent_inbox",
+) -> tuple[dict[str, Any], httpx.Response]:
+    """Post a child's terminal status while its runner can't confirm delivery for *reason*."""
 
     def _handler(request: httpx.Request) -> httpx.Response:
-        """
-        Reject the forwarded terminal status like a runner missing parent state.
-
-        :param request: Request sent to the fake runner.
-        :returns: Session-create acceptance or 503 delivery-not-confirmed
-            response.
-        """
         if request.method == "POST" and request.url.path == "/v1/sessions":
             body = json.loads(request.content)
             return httpx.Response(201, json={"id": body["session_id"]})
         assert request.url.path.endswith("/events")
         return httpx.Response(
             503,
-            json={
-                "error": "subagent_delivery_not_confirmed",
-                "reason": "missing_parent_inbox",
-            },
+            json={"error": "subagent_delivery_not_confirmed", "reason": reason},
         )
 
     async with httpx.AsyncClient(
@@ -6877,6 +7420,10 @@ async def test_post_external_session_status_propagates_runner_delivery_failure(
         _route_to_runner(monkeypatch, fake_runner)
         agent = await create_test_agent(client, sub_agents=[{"name": "worker"}])
         parent = await _create_session(client, agent["id"])
+        if parent_runner_id is not None:
+            assert SqlAlchemyConversationStore(db_uri).set_runner_id(
+                parent["id"], parent_runner_id
+            )
         child_resp = await client.post(
             "/v1/sessions",
             json={
@@ -6888,11 +7435,65 @@ async def test_post_external_session_status_propagates_runner_delivery_failure(
         )
         assert child_resp.status_code == 201, child_resp.text
         child = child_resp.json()
-
         status_resp = await client.post(
             f"/v1/sessions/{child['id']}/events",
             json={"type": "external_session_status", "data": {"status": "idle"}},
         )
+    return child, status_resp
+
+
+async def test_post_external_session_status_accepts_a_parent_without_a_runner(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    db_uri: str,
+) -> None:
+    """A parent with no runner binding has no inbox to wake: the stored status is accepted."""
+    child, status_resp = await _post_terminal_status_to_runner_without_parent_inbox(
+        client, monkeypatch, parent_runner_id=None, db_uri=db_uri
+    )
+
+    assert status_resp.status_code == 202, status_resp.text
+    assert status_resp.json() == {
+        "queued": False,
+        "parent_notified": False,
+        "reason": "parent_has_no_runner",
+    }
+    snapshot = await client.get(f"/v1/sessions/{child['id']}")
+    assert snapshot.status_code == 200, snapshot.text
+    assert snapshot.json()["status"] == "idle"
+
+
+async def test_post_external_session_status_keeps_other_delivery_failures_without_a_runner(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    db_uri: str,
+) -> None:
+    """Only a missing parent inbox is excused; a runner missing the child's work still fails."""
+    _child, status_resp = await _post_terminal_status_to_runner_without_parent_inbox(
+        client, monkeypatch, parent_runner_id=None, db_uri=db_uri, reason="missing_work_entry"
+    )
+
+    assert status_resp.status_code == 503, status_resp.text
+    assert "missing_work_entry" in status_resp.json()["error"]["message"]
+
+
+async def test_post_external_session_status_propagates_runner_delivery_failure(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    db_uri: str,
+) -> None:
+    """
+    Runner delivery failure for a sub-agent of a runner-bound parent is preserved.
+
+    Native child terminal status is only successful when the runner confirms
+    delivery to the parent's inbox. A parent bound to a runner may still get
+    that inbox, so if Omnigent returned ``{"queued": false}`` after a runner
+    503, the child forwarder would stop resending a result the parent may
+    never receive.
+    """
+    child, status_resp = await _post_terminal_status_to_runner_without_parent_inbox(
+        client, monkeypatch, parent_runner_id="runner-parent", db_uri=db_uri
+    )
 
     assert status_resp.status_code == 503, status_resp.text
     error = status_resp.json()["error"]
@@ -7708,6 +8309,33 @@ async def test_external_session_usage_cost_is_monotonic(
     usage = _read_session_usage(db_uri, session["id"])
     assert usage.get("total_cost_usd") == 0.90
     assert usage.get("policy_cost_usd") == 0.95
+
+
+async def test_policy_cost_seed_advances_with_spend_after_a_lower_policy_report(
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """New displayed spend still raises a continue fire's seed once a fresh forwarder
+    reports a policy cost below the stored peak, e.g. after a Claude cold resume."""
+    from omnigent.runtime.policies.builder import _policy_usage_seed
+
+    agent = await create_test_agent(client)
+    session = await _create_session(client, agent["id"])
+    store = SqlAlchemyConversationStore(db_uri)
+
+    seeds = []
+    for display_cost, policy_cost in ((30.0, 90.0), (45.0, 45.0), (60.0, 60.0)):
+        resp = await client.post(
+            f"/v1/sessions/{session['id']}/events",
+            json={
+                "type": "external_session_usage",
+                "data": {"cumulative_cost_usd": display_cost, "policy_cost_usd": policy_cost},
+            },
+        )
+        assert resp.status_code == 202, resp.text
+        seeds.append(_policy_usage_seed(session["id"], store)["total_cost_usd"])
+
+    assert seeds == [90.0, 105.0, 120.0]
 
 
 async def test_external_session_usage_codex_tokens_priced(
@@ -10902,8 +11530,11 @@ async def test_stop_session_forwards_stop_session_event_to_runner(
     fires and addresses the runner's per-session ``/events`` path with
     the right body — a regression that dropped the forward, mangled
     the body, or hit the wrong URL would silently make the web UI's
-    "Stop session" button a no-op.
+    "Stop session" button a no-op. The confirmed stop also ends a run
+    interruption, so the Inbox stops offering to resume it.
     """
+    from omnigent.server import session_live_state
+    from omnigent.stores.conversation_store import RUN_INTERRUPTED_AT_LABEL_KEY
 
     forwarded: list[_ForwardedEffort] = []
 
@@ -10925,6 +11556,8 @@ async def test_stop_session_forwards_stop_session_event_to_runner(
                 "omnigent.wrapper": "claude-code-native-ui",
             },
         )
+        store = session_live_state.conversation_store()
+        store.set_labels(session["id"], {RUN_INTERRUPTED_AT_LABEL_KEY: "1700000000"})
 
         resp = await client.post(
             f"/v1/sessions/{session['id']}/events",
@@ -10936,6 +11569,7 @@ async def test_stop_session_forwards_stop_session_event_to_runner(
             f"stop_session is a control event and must return "
             f"{{'queued': False}}; got {resp.json()!r}"
         )
+        assert store.get_conversation(session["id"]).labels[RUN_INTERRUPTED_AT_LABEL_KEY] == ""
 
     # Exactly one POST to the session's /events path, carrying the
     # stop_session type. 0 = the Omnigent branch didn't forward (no-op stop
@@ -10980,8 +11614,11 @@ async def test_stop_session_surfaces_runner_failure_as_error(
     instead, so the frontend mutation lands in its error state and
     can tell the user the stop didn't land. The bare-ConnectionError
     leg pins the WS-tunnel transport error mapping to the same clean
-    RUNNER_UNAVAILABLE 503 rather than leaking a raw 500.
+    RUNNER_UNAVAILABLE 503 rather than leaking a raw 500. The session's run
+    interruption stays, since its run was never stopped.
     """
+    from omnigent.server import session_live_state
+    from omnigent.stores.conversation_store import RUN_INTERRUPTED_AT_LABEL_KEY
 
     def _handler(request: httpx.Request) -> httpx.Response:
         """Snapshot GETs pass; the stop POST gets the runner failure."""
@@ -11004,6 +11641,8 @@ async def test_stop_session_surfaces_runner_failure_as_error(
                 "omnigent.wrapper": "claude-code-native-ui",
             },
         )
+        store = session_live_state.conversation_store()
+        store.set_labels(session["id"], {RUN_INTERRUPTED_AT_LABEL_KEY: "1700000000"})
 
         resp = await client.post(
             f"/v1/sessions/{session['id']}/events",
@@ -11024,6 +11663,8 @@ async def test_stop_session_surfaces_runner_failure_as_error(
     assert session["id"] not in _interrupt_fenced_sessions, (
         "a failed stop_session must remove the interrupt fence it installed"
     )
+    interrupted_at = store.get_conversation(session["id"]).labels[RUN_INTERRUPTED_AT_LABEL_KEY]
+    assert interrupted_at == "1700000000"
 
 
 async def test_stop_session_no_runner_lifts_stop_fence(
@@ -11038,9 +11679,12 @@ async def test_stop_session_no_runner_lifts_stop_fence(
     not raise. The fence installed just before the forward must not
     outlive that no-op: nothing else would ever lift it, and the
     interrupt branch already unfences in the same no-client situation.
+    The stop still ends a run interruption: no runner is left to resume it.
     """
     from omnigent.runtime import set_runner_client
+    from omnigent.server import session_live_state
     from omnigent.server.routes.sessions import _interrupt_fenced_sessions
+    from omnigent.stores.conversation_store import RUN_INTERRUPTED_AT_LABEL_KEY
 
     # Pin the no-runner precondition: no global fallback client either.
     set_runner_client(None)
@@ -11049,6 +11693,8 @@ async def test_stop_session_no_runner_lifts_stop_fence(
         agent = await create_test_agent(client)
         session = await _create_session(client, agent["id"])
         session_id = session["id"]
+        store = session_live_state.conversation_store()
+        store.set_labels(session_id, {RUN_INTERRUPTED_AT_LABEL_KEY: "1700000000"})
 
         resp = await client.post(
             f"/v1/sessions/{session_id}/events",
@@ -11056,6 +11702,7 @@ async def test_stop_session_no_runner_lifts_stop_fence(
         )
         # No runner resolved = no-op success, not a RUNNER_UNAVAILABLE 503.
         assert resp.status_code == 202, resp.text
+        assert store.get_conversation(session_id).labels[RUN_INTERRUPTED_AT_LABEL_KEY] == ""
         assert session_id not in _interrupt_fenced_sessions, (
             "a no-runner stop_session must remove the fence it installed — "
             "nothing else would ever lift it"
@@ -12376,6 +13023,108 @@ async def test_session_snapshot_reports_its_permission_mode(
     assert snapshot.json()["permission_mode"] == expected
 
 
+_CLAUDE_AUTO = PERMISSION_LAUNCH_ARGS["claude-native"]["auto"]
+
+
+@pytest.mark.parametrize(
+    ("config", "extra", "expected"),
+    [
+        # A create that names its harness starts as before unless it asks.
+        pytest.param({"harness": "claude-native"}, {}, None, id="claude-unchanged"),
+        pytest.param({"harness": "codex-native"}, {}, None, id="codex-unchanged"),
+        pytest.param(
+            {"harness": "claude-native"}, {"automatic_approval": True}, _CLAUDE_AUTO, id="claude"
+        ),
+        pytest.param(
+            {"harness": "codex-native"}, {"automatic_approval": True}, _APPROVE_FOR_ME, id="codex"
+        ),
+        pytest.param(
+            {"harness": "claude-native"}, {"automatic_approval": False}, None, id="opt-out"
+        ),
+        pytest.param(
+            {"harness": "claude-native"},
+            {"automatic_approval": True, "terminal_launch_args": ["--model", "opus"]},
+            ["--model", "opus"],
+            id="explicit-args",
+        ),
+        pytest.param(
+            {"harness": "claude-native"},
+            {"automatic_approval": True, "permission_mode": "default"},
+            ["--permission-mode", "default"],
+            id="explicit-mode",
+        ),
+        pytest.param(
+            {"harness": "codex-native", "permission_mode": "default"},
+            {"automatic_approval": True},
+            None,
+            id="spec-mode",
+        ),
+        pytest.param(
+            {"harness": "codex-native"},
+            {
+                "automatic_approval": True,
+                "labels": {"omnigent.codex_native.bypass_sandbox": "1"},
+            },
+            None,
+            id="codex-bypass",
+        ),
+        pytest.param(
+            {"harness": "codex-native"},
+            {
+                "automatic_approval": True,
+                "labels": {"omnigent.codex_native.bridge_id": "conv_cleared"},
+            },
+            None,
+            id="codex-clear-replacement",
+        ),
+        pytest.param(
+            {"harness": "claude-native"},
+            {
+                "automatic_approval": True,
+                "labels": {"omnigent.claude_native.bridge_id": "conv_cleared"},
+            },
+            None,
+            id="claude-clear-replacement",
+        ),
+    ],
+)
+async def test_create_applies_automatic_approval_on_request(
+    client: httpx.AsyncClient,
+    config: dict[str, str],
+    extra: dict[str, Any],
+    expected: list[str] | None,
+) -> None:
+    """A create that picks its own harness starts in automatic review only if it asks."""
+    agent = await create_test_agent(client, executor={"type": "omnigent", "config": config})
+
+    created = await client.post("/v1/sessions", json={"agent_id": agent["id"], **extra})
+
+    assert created.status_code == 201, created.text
+    assert created.json()["terminal_launch_args"] == expected
+
+
+async def test_automatic_approval_skips_child_sessions(
+    client: httpx.AsyncClient,
+) -> None:
+    """A nested session keeps inheriting its parent, even when it asks for automatic review."""
+    parent_agent = await create_test_agent(client)
+    child_agent = await create_test_agent(
+        client, executor={"type": "omnigent", "config": {"harness": "claude-native"}}
+    )
+
+    created = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": child_agent["id"],
+            "parent_session_id": parent_agent["_session_id"],
+            "automatic_approval": True,
+        },
+    )
+
+    assert created.status_code == 201, created.text
+    assert created.json()["terminal_launch_args"] is None
+
+
 @pytest.mark.parametrize("runner_status", [None, 503], ids=["no_runner", "runner_rejects"])
 async def test_patch_approval_mode_requires_live_runner_before_persisting(
     client: httpx.AsyncClient,
@@ -13690,8 +14439,10 @@ async def test_external_antigravity_subagent_start_title_survives_a_colon_in_the
     assert child["labels"]["omnigent.antigravity_native.agent_role"] == "Review: routing and auth"
 
 
+@pytest.mark.parametrize("archived", [False, True])
 async def test_external_codex_subagent_start_adopts_unlabeled_title_collision(
     client: httpx.AsyncClient,
+    archived: bool,
 ) -> None:
     """
     Codex re-registration adopts an existing child row that carries the
@@ -13701,7 +14452,8 @@ async def test_external_codex_subagent_start_adopts_unlabeled_title_collision(
     between ``create_conversation`` and ``set_labels`` leaves a row the
     label-based recovery lookup can't see, so without the title
     fallback every redelivery re-trips the ``(parent, title)`` unique
-    index and 500s forever.
+    index and 500s forever. An archived row is adopted the same way and
+    stays archived.
     """
     agent = await create_test_agent(client)
     parent = await _create_session(
@@ -13721,6 +14473,9 @@ async def test_external_codex_subagent_start_adopts_unlabeled_title_collision(
     )
     assert seeded.status_code == 201, seeded.text
     seeded_id = seeded.json()["id"]
+    if archived:
+        archive = await client.patch(f"/v1/sessions/{seeded_id}", json={"archived": True})
+        assert archive.status_code == 200, archive.text
 
     resp = await client.post(
         f"/v1/sessions/{parent['id']}/events",
@@ -13738,14 +14493,13 @@ async def test_external_codex_subagent_start_adopts_unlabeled_title_collision(
     assert resp.json()["child_session_id"] == seeded_id
 
     children = (await client.get(f"/v1/sessions/{parent['id']}/child_sessions")).json()["data"]
-    # Exactly one child: adoption must not mint a sibling row.
-    assert len(children) == 1
-    assert children[0]["id"] == seeded_id
+    # Adoption must not mint a sibling row; the rail lists live children only.
+    assert [child["id"] for child in children] == ([] if archived else [seeded_id])
+    child = (await client.get(f"/v1/sessions/{seeded_id}")).json()
+    assert child["archived"] is archived
     # Thread-id label is healed so future deliveries resolve via the
     # normal label lookup.
-    assert (
-        children[0]["labels"]["omnigent.codex_native.subagent_thread_id"] == "thread_child_gamma"
-    )
+    assert child["labels"]["omnigent.codex_native.subagent_thread_id"] == "thread_child_gamma"
 
     # Redelivery now takes the label-lookup path to the same id.
     again = await client.post(
@@ -13876,11 +14630,13 @@ async def test_native_message_persisted_when_runner_offline(
             "data": {"role": "user", "content": [{"type": "input_text", "text": "hello"}]},
         },
     )
-    # Queued (not RUNNER_UNAVAILABLE) and the persisted user item is returned.
+    # Queued (not RUNNER_UNAVAILABLE) and the persisted user item is returned, marked
+    # rejected: the turn failed before any harness ran, so nothing will deliver it.
     assert resp.status_code == 202, resp.text
     body = resp.json()
     assert body["queued"] is True
     assert body.get("item_id"), f"expected a persisted item_id, got {body}"
+    assert body["rejected"] is True
 
     items = (await client.get(f"/v1/sessions/{sid}/items")).json()["data"]
     # The user's message is durable history — the whole point of the fix.
@@ -13894,6 +14650,7 @@ async def test_native_message_persisted_when_runner_offline(
     error_items = [i for i in items if i["type"] == "error"]
     assert len(error_items) == 1, f"expected one error item, got {items}"
     assert error_items[0]["code"] == "runner_failed_to_start"
+    assert body["reason"] == error_items[0]["message"]
 
     # The turn settles failed (not 5xx); the durable error item above is
     # what the web re-renders on reload via itemsToBlocks. (The separate
@@ -14022,8 +14779,8 @@ async def test_native_message_to_gone_runner_still_persisted_when_recoverable(
 
     resp = await _post_native_message(client, sid)
     assert "No host can restart" not in resp.text
-    # A sub-agent's send also tries to wake its runner-less parent, which answers 503.
-    assert resp.status_code == (503 if case == "sub_agent" else 202), resp.text
+    # A sub-agent's parent can't be woken either; its recorded turn is still acknowledged.
+    assert resp.status_code == 202, resp.text
     items = (await client.get(f"/v1/sessions/{sid}/items")).json()["data"]
     errors = [i for i in items if i["type"] == "error"]
     assert len(errors) == 1, items
@@ -14450,3 +15207,25 @@ async def test_external_error_item_model_unavailable_card_live_and_after_reload(
         assert shown["message"] == item_data["message"]
         for field, value in card.items():
             assert shown.get(field) == value, (field, shown)
+
+
+@pytest.mark.parametrize("empty_cursor", ["after", "before"])
+async def test_session_items_empty_cursor_behaves_like_omitted(
+    client: httpx.AsyncClient,
+    empty_cursor: str,
+) -> None:
+    """``GET /items?after=`` and ``?before=`` (empty) match an unfiltered read.
+
+    :param client: The test HTTP client.
+    :param empty_cursor: Which cursor parameter to send empty.
+    """
+    agent = await create_test_agent(client, name="empty-cursor-items-agent")
+    session = (await client.post("/v1/sessions", json={"agent_id": agent["id"]})).json()
+    url = f"/v1/sessions/{session['id']}/items"
+
+    omitted = await client.get(url)
+    with_empty = await client.get(url, params={empty_cursor: ""})
+
+    assert omitted.status_code == 200, omitted.text
+    assert with_empty.status_code == 200, with_empty.text
+    assert with_empty.json()["data"] == omitted.json()["data"]

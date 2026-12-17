@@ -9,6 +9,7 @@ import type {
   PullRequestInfo,
 } from "@/hooks/usePullRequests";
 import * as pullRequestHooks from "@/hooks/usePullRequests";
+import { setOmnigentHostConfig } from "@/lib/host";
 import {
   PULL_REQUEST_CONCURRENCY,
   PULL_REQUEST_REFRESH_MS,
@@ -108,6 +109,7 @@ describe("PullRequestQueue", () => {
 
 describe("useLivePullRequests", () => {
   beforeEach(() => {
+    setOmnigentHostConfig({});
     vi.mocked(pullRequestHooks.fetchPullRequestInfo).mockReset();
   });
 
@@ -206,6 +208,101 @@ describe("useLivePullRequests", () => {
     });
     await waitFor(() => expect(pullRequestHooks.fetchPullRequestInfo).toHaveBeenCalledTimes(3));
     vi.useRealTimers();
+  });
+
+  it("uses the host-provided Canvas pull-request refresh and retry intervals", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const refreshMs = 35_000;
+    const retryMs = 1_000;
+    setOmnigentHostConfig({
+      pollIntervals: {
+        canvasPullRequests: refreshMs / 1000,
+        canvasPullRequestRetry: retryMs / 1000,
+      },
+    });
+    vi.mocked(pullRequestHooks.fetchPullRequestInfo)
+      .mockRejectedValueOnce(new Error("runner offline"))
+      .mockResolvedValue(info(null));
+    renderHook(() => useLivePullRequests([session("s", "main")]), { wrapper });
+    await waitFor(() => expect(pullRequestHooks.fetchPullRequestInfo).toHaveBeenCalledTimes(1));
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(retryMs + 50);
+    });
+    await waitFor(() => expect(pullRequestHooks.fetchPullRequestInfo).toHaveBeenCalledTimes(2));
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(retryMs + 50);
+    });
+    expect(pullRequestHooks.fetchPullRequestInfo).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(refreshMs);
+    });
+    await waitFor(() => expect(pullRequestHooks.fetchPullRequestInfo).toHaveBeenCalledTimes(3));
+    vi.useRealTimers();
+  });
+
+  it("refreshes at the host's refresh interval when its retry interval is longer", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const refreshMs = 120_000;
+    setOmnigentHostConfig({
+      pollIntervals: { canvasPullRequests: refreshMs / 1000, canvasPullRequestRetry: 300 },
+    });
+    vi.mocked(pullRequestHooks.fetchPullRequestInfo)
+      .mockResolvedValueOnce(info(openPr(FORGE_URL)))
+      .mockResolvedValue(info({ ...openPr(FORGE_URL), state: "MERGED" }));
+    const sessions = [session("s", "main")];
+    const { result } = renderHook(() => useLivePullRequests(sessions), { wrapper });
+    await waitFor(() => expect(result.current.s?.state).toBe("OPEN"));
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(refreshMs + 50);
+    });
+    await waitFor(() => expect(result.current.s?.state).toBe("MERGED"));
+    vi.useRealTimers();
+  });
+
+  it("asks the runner again at a host refresh interval shorter than the shared cache", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const refreshMs = 10_000;
+    setOmnigentHostConfig({
+      pollIntervals: { canvasPullRequests: refreshMs / 1000, canvasPullRequestRetry: 60 },
+    });
+    const actual = await vi.importActual<typeof pullRequestHooks>("@/hooks/usePullRequests");
+    vi.mocked(pullRequestHooks.fetchPullRequestInfo).mockImplementation(
+      actual.fetchPullRequestInfo,
+    );
+    // Each runner answer takes a moment; the PR merges after the first one.
+    let lookups = 0;
+    vi.stubGlobal("fetch", async (url: string) => {
+      if (!url.endsWith("/v1/sessions/s/resources/github"))
+        return new Response(null, { status: 404 });
+      await new Promise((resolve) => {
+        setTimeout(resolve, 500);
+      });
+      const state = lookups++ === 0 ? "OPEN" : "MERGED";
+      return new Response(JSON.stringify(info({ ...openPr(FORGE_URL), state })));
+    });
+    try {
+      const sessions = [session("s", "main")];
+      const { result } = renderHook(() => useLivePullRequests(sessions), { wrapper });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(600);
+      });
+      await waitFor(() => expect(result.current.s?.state).toBe("OPEN"));
+
+      // The refresh falls due at 10 s and its answer arrives half a second later.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(refreshMs - 600);
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(600);
+      });
+      await waitFor(() => expect(result.current.s?.state).toBe("MERGED"));
+    } finally {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
   });
 
   it("ignores pull requests without an https URL", async () => {

@@ -88,6 +88,21 @@ describe("typesIntoComposer", () => {
       expect(typesIntoComposer(event, conversation), event.key).toBe(false);
     }
   });
+
+  it("takes keys only from focus inside the conversation when focus on nothing doesn't count", () => {
+    const { conversation, byId } = layout();
+    const insideOnly = { whenNothingFocused: false };
+    expect(typesIntoComposer(key({ key: "h" }), conversation, insideOnly)).toBe(false);
+    conversation.tabIndex = -1;
+    conversation.focus();
+    expect(typesIntoComposer(key({ key: "h" }), conversation, insideOnly)).toBe(true);
+    byId("copy").focus();
+    expect(typesIntoComposer(key({ key: "h" }), conversation, insideOnly)).toBe(true);
+    for (const id of ["other", "sidebar"]) {
+      byId(id).focus();
+      expect(typesIntoComposer(key({ key: "h" }), conversation, insideOnly), id).toBe(false);
+    }
+  });
 });
 
 describe("useTypeToComposer", () => {
@@ -95,7 +110,7 @@ describe("useTypeToComposer", () => {
     const { conversation } = layout();
     const focusComposer = vi.fn();
     const { rerender } = renderHook(
-      ({ enabled }) => useTypeToComposer(focusComposer, { current: conversation }, enabled),
+      ({ enabled }) => useTypeToComposer(focusComposer, { current: conversation }, { enabled }),
       { initialProps: { enabled: true } },
     );
 
@@ -104,6 +119,29 @@ describe("useTypeToComposer", () => {
     rerender({ enabled: false });
     window.dispatchEvent(key({ key: "h" }));
     expect(focusComposer).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves keys typed with focus on nothing to the main chat beside a side chat", () => {
+    document.body.innerHTML = `
+      <div id="main"><p>main reply</p></div>
+      <div id="side" tabindex="-1"><p>side reply</p></div>`;
+    const focusMain = vi.fn();
+    const focusSide = vi.fn();
+    renderHook(() => {
+      useTypeToComposer(focusMain, { current: document.getElementById("main") });
+      const side = { current: document.getElementById("side") };
+      useTypeToComposer(focusSide, side, { whenNothingFocused: false });
+    });
+
+    document.body.dispatchEvent(key({ key: "h" }));
+    expect(focusMain).toHaveBeenCalledTimes(1);
+    expect(focusSide).not.toHaveBeenCalled();
+
+    // A click in the side chat's transcript focuses it: its composer takes the keys.
+    document.getElementById("side")!.focus();
+    document.getElementById("side")!.dispatchEvent(key({ key: "h" }));
+    expect(focusSide).toHaveBeenCalledTimes(1);
+    expect(focusMain).toHaveBeenCalledTimes(1);
   });
 });
 

@@ -1,7 +1,7 @@
 /// <reference types="node" />
 // Node types via explicit reference: the app tsconfig is browser-only, and
 // importing index.css?raw instead yields "" under vitest's CSS stubbing.
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 // lightningcss is the minifier @tailwindcss/vite runs during `vite build`
 // (resolved from its dependency tree, so we test the version the build uses).
 import { transform } from "lightningcss";
@@ -10,6 +10,7 @@ import { type ComponentProps, createElement } from "react";
 import { createPortal } from "react-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, render } from "@testing-library/react";
+import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { TooltipProvider } from "./components/ui/tooltip";
@@ -731,6 +732,7 @@ describe("index.css native safe-area layout on the rendered WorkspacePanel", () 
           openTerminals: [],
           selectedTerminalKey: null,
           onCloseTerminal: () => {},
+          onCloseTerminals: () => {},
           maximized: false,
           onToggleMaximized: () => {},
           permissionLevel: null,
@@ -742,9 +744,14 @@ describe("index.css native safe-area layout on the rendered WorkspacePanel", () 
       ),
       {
         container: shell,
-        // The panel reads session snapshots for its tab labels.
+        // The panel reads session snapshots for its tab labels, and the URL for
+        // a space filling the screen.
         wrapper: ({ children }) =>
-          createElement(QueryClientProvider, { client: queryClient }, children),
+          createElement(
+            MemoryRouter,
+            null,
+            createElement(QueryClientProvider, { client: queryClient }, children),
+          ),
       },
     );
     const rail = shell.querySelector<HTMLElement>('aside[aria-label="Workspace"]');
@@ -828,6 +835,19 @@ describe("index.css table link wrapping rule", () => {
     expect(link.matches(selector)).toBe(false);
     link.parentElement?.remove();
   });
+
+  it.each([
+    ["inside a table cell", "table-cell", true],
+    ["outside a table", null, false],
+  ])("treats a PR link drawn with its status %s the same way", (_where, cellAttr, matches) => {
+    // A PR link with its status leaves Streamdown's link attribute off, as its color rule
+    // would hide the state's, and carries its state instead.
+    const link = makeLink(cellAttr);
+    link.removeAttribute("data-streamdown");
+    link.setAttribute("data-pull-request-state", "open");
+    expect(link.matches(selector)).toBe(matches);
+    link.parentElement?.remove();
+  });
 });
 
 /* Pins the table-cell `overflow-wrap: break-word` override so it applies to the cells and never leaks into prose outside a table. */
@@ -871,11 +891,82 @@ describe("index.css table cell wrapping rule", () => {
 
   it("is declared after the link-in-cell rule, consistent with it rather than fighting it", () => {
     const linkRuleIndex = cssSource.indexOf(
-      '[data-streamdown="table-cell"], [data-streamdown="table-header-cell"])\n  [data-streamdown="link"]',
+      '[data-streamdown="table-cell"], [data-streamdown="table-header-cell"])\n  :is([data-streamdown="link"], [data-pull-request-state])',
     );
     const cellRuleIndex = cssSource.indexOf(rule ?? " ");
     expect(linkRuleIndex).toBeGreaterThan(-1);
     expect(cellRuleIndex).toBeGreaterThan(linkRuleIndex);
+  });
+});
+
+/* Regression test for the "tables squeeze into the narrow reading column" report.
+ *
+ * The transcript capped every message block at the chat column's width, so a
+ * wide Markdown table only used the column even when the pane had acres of
+ * space beside it. The wrapper now sizes to its table's content: tables
+ * narrower than the column keep today's full column width, wider ones grow
+ * only as far as they need, capped short of the pane's right edge.
+ * Asserted at the CSS level: jsdom does no layout, and the geometry only
+ * resolves in a real container-query engine (covered by the browser journeys).
+ */
+describe("index.css chat table breakout", () => {
+  // The @container-gated breakout rule: its innermost declaration block.
+  const breakoutRule = cssBlocks.find(
+    ([block]) =>
+      block.includes('.chat-markdown [data-streamdown="table-wrapper"]') && /width\s*:/.test(block),
+  )?.[0];
+
+  it("has the breakout rule this test exists to protect", () => {
+    expect(breakoutRule, "the table breakout rule is gone from index.css").toBeDefined();
+    // Content-aware sizing: the wrapper hugs its table's unwrapped width,
+    // never shrinks below the column, and never grows past the breakout cap.
+    expect(breakoutRule).toContain("width: max-content");
+    expect(breakoutRule).toContain("min-width: 100%");
+    expect(breakoutRule).toMatch(/max-width\s*:\s*calc\(100% \+ var\(--chat-table-breakout\)\)/);
+  });
+
+  it("only breaks out under the transcript pane's container, not on other markdown surfaces", () => {
+    // A markdown surface without the `chat` container must keep the
+    // column-bound table: without the gate, container units would fall back
+    // to the small viewport and could push tables past a narrow pane.
+    const before = cssSource.slice(0, cssSource.indexOf(breakoutRule!));
+    const opens = (before.match(/\{/g) ?? []).length;
+    const closes = (before.match(/\}/g) ?? []).length;
+    expect(opens - closes, "the breakout rule must sit inside @container chat").toBe(1);
+    expect(before.slice(before.lastIndexOf("@container"))).toMatch(
+      /@container chat \(min-width: 0px\) \{/,
+    );
+  });
+
+  it("caps the breakout short of the pane's right edge so the scroller never scrolls sideways", () => {
+    // The breakout budget is derived from the pane (100cqw) minus the column,
+    // and the constant inset must exceed the column's largest padding
+    // (1.75rem) plus the scroll gutter, or wide tables would clip or scroll.
+    expect(breakoutRule).toContain("max(");
+    expect(breakoutRule).toContain("100cqw");
+    expect(breakoutRule).toContain("var(--chat-column-width, 48rem)");
+    expect(breakoutRule).toContain("2.5rem");
+  });
+
+  it("keeps the chat column container-free so pane units resolve for chat content", () => {
+    // Container units resolve against the NEAREST container; if the column
+    // declared one again, 100cqw would measure the column and the breakout
+    // would silently compute to zero.
+    expect(cssSource).not.toContain("container: chat-column");
+    expect(cssSource).not.toContain("@container chat-column");
+  });
+
+  it("re-homes the 120ch prose bump to the pane width that reached it", () => {
+    // The old chat-column query measured the column's CONTENT box at 64rem.
+    // After the column's worst-case centered padding (2x1.75rem), that content
+    // box reaches 64rem only once the pane reaches 67.5rem — and only on the
+    // >=2561px viewport step that lets --chat-column-width reach 64rem at all.
+    // The gate pair must keep both halves, or starved panes widen prose.
+    const bump = cssSource.match(
+      /@media \(min-width: 2561px\) \{\s*@container chat \(min-width: 67\.5rem\) \{[\s\S]*?\n\s*\}\n\}/,
+    );
+    expect(bump, "the 120ch prose bump lost its viewport or pane gate").not.toBeNull();
+    expect(bump![0]).toContain("--chat-prose-width: 120ch");
   });
 });
 
@@ -920,6 +1011,33 @@ describe("index.css sidebar canvas", () => {
     expect(peekBackgroundRule).toContain("background-color: var(--card-solid)");
   });
 });
+
+/** Each top-level rule in `css`: its selector and its whole body, nested rules included. */
+function topLevelRules(css: string): { selector: string; body: string }[] {
+  // A comment's ";" or braces aren't the stylesheet's.
+  const source = css.replace(/\/\*[\s\S]*?\*\//g, "");
+  const rules: { selector: string; body: string }[] = [];
+  let depth = 0;
+  let start = 0;
+  let open = 0;
+  for (let index = 0; index < source.length; index += 1) {
+    const char = source[index];
+    if (char === "{") {
+      if (depth === 0) open = index;
+      depth += 1;
+    } else if (char === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        const selector = source.slice(start, open).replace(/\s+/g, " ").trim();
+        rules.push({ selector, body: source.slice(open + 1, index) });
+        start = index + 1;
+      }
+    } else if (char === ";" && depth === 0) {
+      start = index + 1;
+    }
+  }
+  return rules;
+}
 
 describe("index.css composer and menu surfaces", () => {
   const darkTokens = cssSource.match(/\.dark \{\s*--app-shell-bg:[\s\S]*?\n\}/)?.[0];
@@ -1281,6 +1399,25 @@ describe("index.css electron-mac window drag region", () => {
     expect(controlsSelector).not.toContain(":has(");
   });
 
+  it("anchors no descendant selector on a root :has() so DOM edits stay cheap", () => {
+    const parenthesized = String.raw`\((?:[^()]|\([^()]*\))*\)`;
+    const compoundTail = String.raw`(?:\[[^\]]*\]|:[\w-]+(?:${parenthesized})?)*`;
+    const rootHasWithDescendant = new RegExp(
+      String.raw`(?<![\w.#-])(?:html|body|:root)${compoundTail}:has${parenthesized}${compoundTail}` +
+        String.raw`(?:\s*[>+~]\s*|\s+)[^\s{,)]`,
+    );
+    for (const selector of [
+      "html[data-electron-mac]:has([data-fullscreen-overlay]) .actions {",
+      "html:has(:not(.x)) .y {",
+      "html:has(.x)[data-a]>.y {",
+    ]) {
+      expect(selector).toMatch(rootHasWithDescendant);
+    }
+    expect("html:has(.x), .y {").not.toMatch(rootHasWithDescendant);
+    const uncommentedCss = cssSource.replace(/\/\*[\s\S]*?\*\//g, "");
+    expect(uncommentedCss).not.toMatch(rootHasWithDescendant);
+  });
+
   it("covers the full width and height of the desktop header", () => {
     expect(dragRule).toContain("inset: 0 0 auto 0");
     expect(dragRule).toContain("height: var(--mac-titlebar-height)");
@@ -1539,7 +1676,7 @@ describe("index.css electron-mac sidebar header", () => {
       .filter((block) => /\.electron-sidebar-header-actions \{\s*display: none;/.test(block))
       .map((block) => block.slice(0, block.indexOf("{")).trim());
     expect(clusterHidingSelectors).toEqual([
-      "html[data-electron-mac]:has([data-fullscreen-overlay]) .electron-sidebar-header-actions",
+      "html[data-electron-mac][data-fullscreen-overlay-open] .electron-sidebar-header-actions",
     ]);
   });
 
@@ -1748,5 +1885,66 @@ describe("index.css pane strip window-corner inset", () => {
     expect(
       ruleFor("html[data-electron-mac] [data-pane-strip][data-pane-strip-title-bar-row]"),
     ).toContain("height: var(--pane-window-top-row)");
+  });
+});
+
+describe("space Create session dimming", () => {
+  const rule = topLevelRules(indexCssSource).find((candidate) =>
+    candidate.selector.includes("[data-space-session-scrim]"),
+  );
+
+  it("drops the sidebar under the dimming only while the root is marked", () => {
+    // The sidebar carries z-50 on desktop, above the menu's z-49 scrim; without this it stays
+    // bright while everything else dims. A :has() over the page would restyle it on every
+    // DOM change, so the menu marks the root instead.
+    expect(rule?.selector).not.toContain(":has(");
+    const sidebar = document.createElement("aside");
+    sidebar.className = "conversations-sidebar";
+    sidebar.style.position = "relative";
+    document.body.appendChild(sidebar);
+    const root = document.documentElement;
+    withStyle(
+      `.conversations-sidebar { z-index: 50; }\n${rule?.selector} { ${rule?.body} }`,
+      () => {
+        expect(getComputedStyle(sidebar).zIndex).toBe("50");
+        root.setAttribute("data-space-session-scrim", "");
+        expect(getComputedStyle(sidebar).zIndex).toBe("auto");
+        root.removeAttribute("data-space-session-scrim");
+        expect(getComputedStyle(sidebar).zIndex).toBe("50");
+      },
+    );
+    sidebar.remove();
+  });
+});
+
+/** The body of the first top-level `selector {` rule in index.css, up to its closing brace. */
+function topLevelRuleBody(selector: string): string {
+  const start = indexCssSource.indexOf(`\n${selector} {\n`);
+  if (start === -1) return "";
+  const end = indexCssSource.indexOf("\n}\n", start);
+  return indexCssSource.slice(start, end);
+}
+
+describe("named status hues", () => {
+  // Every `status-<hue>` the app's sources name, such as merged pull requests' purple.
+  const usedHues = new Set(
+    (readdirSync("src", { recursive: true }) as string[])
+      .filter((file) => /\.(tsx?|css)$/.test(file) && !/\.test\.|(^|\/)index\.css$/.test(file))
+      .flatMap((file) => [
+        ...readFileSync(`src/${file}`, "utf8").matchAll(
+          /\b(?:text|bg|border|fill|stroke|ring|outline|decoration|from|to|via)-status-([a-z]+)\b|var\(--status-([a-z]+)\)/g,
+        ),
+      ])
+      .map((match) => match[1] ?? match[2]!),
+  );
+
+  it("finds the hues the pull request states use", () => {
+    expect([...usedHues]).toEqual(expect.arrayContaining(["green", "red", "purple"]));
+  });
+
+  it.each([...usedHues])("defines %s for light and dark, with its utility color", (hue) => {
+    expect(indexCssSource).toContain(`--color-status-${hue}: var(--status-${hue});`);
+    expect(topLevelRuleBody(":root")).toMatch(new RegExp(`--status-${hue}: [^;]+;`));
+    expect(topLevelRuleBody(".dark")).toMatch(new RegExp(`--status-${hue}: [^;]+;`));
   });
 });
