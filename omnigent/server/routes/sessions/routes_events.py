@@ -386,6 +386,7 @@ from omnigent.telemetry.request_headers import (
 from omnigent.telemetry.request_headers import (
     parse_installation_id_header as _tel_parse_installation_id,
 )
+from omnigent.tools.builtins.session_message import PEER_SEND_WAKE_WAIT_S
 from omnigent.tools.client_specified import parse_client_side_tool_specs
 from omnigent.util.session_lifecycle import (
     CLOSED_LABEL_KEY,
@@ -889,6 +890,17 @@ def _client_holds_host_offline_sends(headers: Mapping[str, str]) -> bool:
 def _host_offline_hold_message() -> str:
     """Return the refusal text for a send the client holds until the host reconnects."""
     return "The host for this session is offline. Your message will be sent when it reconnects."
+
+
+def _peer_wake_wait_s(peer_message: bool, headers: Mapping[str, str]) -> float | None:
+    """Return the wake wait for a peer send whose sender retries a 503, else ``None``.
+
+    Other sends keep the full rendezvous wait; a peer send without the hold header
+    (an older runner) keeps it too, since it cannot retry the 503.
+    """
+    if peer_message and _client_holds_host_offline_sends(headers):
+        return PEER_SEND_WAKE_WAIT_S
+    return None
 
 
 def _sandbox_starting_message(provider_hint: str | None) -> str:
@@ -4149,6 +4161,7 @@ def register_events_routes(
                     app_state=request.app.state,
                     conversation_store=conversation_store,
                     request=request,
+                    launch_wait_s=_peer_wake_wait_s(peer_message, request.headers),
                 ),
                 headers=request.headers,
             )
@@ -4366,6 +4379,7 @@ def register_events_routes(
                             app_state=request.app.state,
                             conversation_store=conversation_store,
                             request=request,
+                            launch_wait_s=_peer_wake_wait_s(peer_message, request.headers),
                         ),
                         headers=request.headers,
                     ):

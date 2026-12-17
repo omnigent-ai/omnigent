@@ -10,16 +10,25 @@ from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.session_host import normalize_session_id
 from omnigent.tools.builtins.session_message import (
     INVALID_SESSION_MESSAGE_TARGET,
+    LAUNCH_FAILED_MESSAGE_PREFIX,
+    PEER_SEND_WAKE_WAIT_S,
     SESSION_MESSAGE_MAX_CHARS,
     SESSION_MESSAGE_ROUTER_ALIASES,
     peer_session_messaging_enabled,
 )
 from omnigent.util.http_retry import clearly_unaccepted, retry_unaccepted
 
+# Covers a cold managed wake (about 85 s) plus its held attempts, each answered after
+# PEER_SEND_WAKE_WAIT_S, so the sender retries several times before giving up.
+SESSION_MESSAGE_SEND_BUDGET_S = 150.0
+# With less budget than this left, a new attempt could not be answered before its read timeout.
+_MIN_ATTEMPT_S = PEER_SEND_WAKE_WAIT_S + 5.0
+
 # A failed send's ``delivery``: "refused" when nothing was queued, "unconfirmed" when it
 # may have been. Accepted sends return only the server's acknowledgement.
 _Delivery = Literal["refused", "unconfirmed"]
 _UNCONFIRMED_ERROR = "Delivery could not be confirmed; do not automatically resend"
+_REFUSED_ERROR = "Session message was not delivered; nothing was queued, so it is safe to resend"
 # routes_events._refuse_offline_host_send, _await_managed_launch_for_send and
 # RunnerRouter.require_runtime_support raise these codes before dispatch can persist input;
 # storage/runner unavailability can follow a save. A 429 comes from a rate limiter, which
@@ -106,7 +115,12 @@ async def execute_message_tool(
     if not peer_session_messaging_enabled():
         return _failed_send("Messaging other sessions is disabled on this runner", "refused")
 
+    last_refusal: list[httpx.HTTPStatusError] = []
+
     async def send(timeout: float) -> httpx.Response:
+        # Out of time for another answer: the last refusal, not a timeout, is the outcome.
+        if last_refusal and timeout < _MIN_ATTEMPT_S:
+            raise last_refusal[-1]
         path = f"/v1/sessions/{target}/events"
         payload = {"type": "session_message", "data": {"message": message}}
         headers = {
@@ -116,11 +130,17 @@ async def execute_message_tool(
         assert client is not None
         response = await client.post(path, headers=headers, json=payload, timeout=timeout)
         if response.status_code in (429, 503):
-            response.raise_for_status()
+            try:
+                response.raise_for_status()
+            except httpx.HTTPStatusError as refusal:
+                last_refusal[:] = [refusal]
+                raise
         return response
 
     try:
-        response = await retry_unaccepted(send, budget=60, retryable=_retryable_send_failure)
+        response = await retry_unaccepted(
+            send, budget=SESSION_MESSAGE_SEND_BUDGET_S, retryable=_retryable_send_failure
+        )
         if response.status_code >= 500 or response.status_code in (408, 429):
             raise httpx.HTTPError("Delivery acknowledgement unavailable")
     except httpx.HTTPError as error:
@@ -132,18 +152,21 @@ async def execute_message_tool(
                     "refused",
                     detail=reason if isinstance(reason, str) else error.response.text[:1000],
                 )
-            return _failed_send("Session message was not accepted; retry later", "refused")
+            return _failed_send(_REFUSED_ERROR, "refused")
         if isinstance(error, httpx.HTTPStatusError) and error.response.status_code == 503:
             detail = _server_error(error.response)
             message = detail.get("message")
-            if (
-                detail.get("code") == ErrorCode.RUNNER_UNAVAILABLE
-                and isinstance(message, str)
-                and message.startswith(_PERSISTED_MESSAGE)
-            ):
-                return json.dumps(
-                    {"queued": True, "detail": "Queued for delivery when the session reconnects"}
-                )
+            if detail.get("code") == ErrorCode.RUNNER_UNAVAILABLE and isinstance(message, str):
+                if message.startswith(_PERSISTED_MESSAGE):
+                    return json.dumps(
+                        {
+                            "queued": True,
+                            "detail": "Queued for delivery when the session reconnects",
+                        }
+                    )
+                # A launch that failed before the server saved the message.
+                if message.startswith(LAUNCH_FAILED_MESSAGE_PREFIX):
+                    return _failed_send(_REFUSED_ERROR, "refused", detail=message)
         return _failed_send(_UNCONFIRMED_ERROR, "unconfirmed")
     except (TimeoutError, ValueError):
         return _failed_send(_UNCONFIRMED_ERROR, "unconfirmed")
