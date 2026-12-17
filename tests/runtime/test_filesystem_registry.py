@@ -2529,6 +2529,40 @@ def test_git_line_counts_numstat_failure_degrades_but_status_intact(
     assert rec["lines_removed"] is None, rec
 
 
+@pytest.mark.parametrize("staged", [False, True], ids=["untracked-only", "staged-new-file"])
+def test_git_numstat_runs_only_when_a_tracked_change_exists(
+    tmp_path: Path, monkeypatch, staged: bool
+) -> None:
+    """`git diff HEAD` lists tracked changes only, so untracked files alone never run it.
+
+    A staged new file is a tracked change and still gets its line count.
+    """
+    _init_git_with_commit(tmp_path, "f.py", "a\nb\n")
+    (tmp_path / "new.py").write_text("x\ny\n")
+    if staged:
+        subprocess.run(
+            ["git", "add", "new.py"], cwd=tmp_path, check=True, capture_output=True, env=_git_env()
+        )
+
+    reg = GitFilesystemRegistry(watch_path=tmp_path, git_root=tmp_path)
+    real_run = subprocess.run
+    numstat_calls = 0
+
+    def _count_numstat(argv, *args, **kwargs):
+        nonlocal numstat_calls
+        if isinstance(argv, list) and "--numstat" in argv:
+            numstat_calls += 1
+        return real_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr("omnigent.runtime.filesystem_registry.subprocess.run", _count_numstat)
+
+    [rec] = reg.list_changed_files("any-conv", limit=100)
+    assert rec["path"] == "new.py"
+    assert numstat_calls == (1 if staged else 0)
+    if staged:
+        assert rec["lines_added"] == 2
+
+
 def test_git_list_tracked_files_is_relative_to_the_requested_subdir(tmp_path: Path) -> None:
     """Search relies on the index for repos too big to walk, so the listing must
     cover every tracked file, ignore untracked ones, and re-root under a scoped

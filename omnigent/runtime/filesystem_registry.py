@@ -1322,7 +1322,10 @@ class GitFilesystemRegistry(FilesystemRegistry):
             lines = self._status_lines(argv + self._skip_dir_pathspecs(), "list_changed_files")
         lines = self._expand_untracked_directories(lines)
 
-        numstat = self._run_git_numstat()
+        # Only tracked changes appear in `git diff HEAD`; without one the diff is empty,
+        # and on a big repository it can run until it times out.
+        has_tracked_change = any(not line.startswith(("??", "!!")) for line in lines)
+        numstat = self._run_git_numstat() if has_tracked_change else {}
         records: list[dict[str, Any]] = []
         untracked: set[str] = set()
         for line in lines:
