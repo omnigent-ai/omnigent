@@ -327,6 +327,64 @@ describe("useSessionJournal", () => {
     },
   );
 
+  it("shares fallback ticks until the last reader leaves and recovers a stalled refetch", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    respond(journalPage([journalEntry(0)]));
+    const first = renderHook(({ id }) => useSessionJournal(id, true), {
+      wrapper,
+      initialProps: { id: SESSION },
+    });
+    const second = renderHook(() => useSessionJournal(SESSION, true), { wrapper });
+    await waitFor(() => expect(second.result.current.entries).toHaveLength(1));
+    const tick = () => act(async () => vi.advanceTimersByTimeAsync(JOURNAL_FALLBACK_REFETCH_MS));
+    await tick();
+    expect(authenticatedFetch).toHaveBeenCalledTimes(2);
+    await tick();
+    expect(authenticatedFetch).toHaveBeenCalledTimes(3);
+
+    first.rerender({ id: "temp:pending" });
+    let finish!: (response: Response) => void;
+    vi.mocked(authenticatedFetch).mockReturnValueOnce(
+      new Promise<Response>((resolve) => {
+        finish = resolve;
+      }),
+    );
+    await tick();
+    respond(journalPage([journalEntry(1)]));
+    await tick();
+    await waitFor(() => expect(second.result.current.entries).toHaveLength(2));
+    await act(async () => finish(new Response(JSON.stringify(journalPage([])))));
+    expect(second.result.current.entries.map((entry) => entry.position)).toEqual([0, 1]);
+    expect(authenticatedFetch).toHaveBeenCalledTimes(5);
+    second.unmount();
+    await tick();
+    expect(authenticatedFetch).toHaveBeenCalledTimes(5);
+  });
+
+  it("polls each session and each query client from its own cursor", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const otherClient = new QueryClient();
+    respond(...[0, 1, 2].map((position) => journalPage([journalEntry(position)])));
+    const first = renderHook(() => useSessionJournal(SESSION, true), { wrapper });
+    const other = renderHook(() => useSessionJournal("conv_other", true), { wrapper });
+    const separate = renderHook(() => useSessionJournal(SESSION, true), {
+      wrapper: ({ children }) => (
+        <QueryClientProvider client={otherClient}>{children}</QueryClientProvider>
+      ),
+    });
+    await waitFor(() => {
+      for (const view of [first, other, separate])
+        expect(view.result.current.isLoading).toBe(false);
+    });
+    await act(async () => vi.advanceTimersByTimeAsync(JOURNAL_FALLBACK_REFETCH_MS));
+    expect(
+      requestedQueries()
+        .slice(3)
+        .map((query) => query.get("after"))
+        .sort(),
+    ).toEqual(["e0", "e1", "e2"]);
+  });
+
   it("reads nothing while disabled or for a provisional session", () => {
     renderHook(() => useSessionJournal(SESSION, false), { wrapper });
     renderHook(() => useSessionJournal("temp:pending", true), { wrapper });

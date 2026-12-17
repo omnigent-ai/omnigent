@@ -13,6 +13,7 @@ import {
   type InfiniteData,
   type Query,
   type QueryClient,
+  type RefetchOptions,
 } from "@tanstack/react-query";
 import { useEffect, useMemo, useSyncExternalStore } from "react";
 import {
@@ -38,6 +39,43 @@ type JournalData = InfiniteData<JournalPage, string | null>;
 // A response can predate live events received during its fetch. Keep those
 // events until the response is installed; query GC releases abandoned buffers.
 const liveEntriesDuringFetch = new WeakMap<Query, Map<string, JournalEntry>>();
+
+type JournalReader = (options?: RefetchOptions) => void;
+interface JournalPoll {
+  readers: Set<JournalReader>;
+  stop: () => void;
+}
+const fallbackPolls = new WeakMap<QueryClient, Map<string, JournalPoll>>();
+
+// The transcript and Tasks tab share a cache, but their refetch callbacks follow
+// their own observers. Tick just one reader that's still on this session.
+function subscribeJournalPoll(client: QueryClient, conversationId: string, read: JournalReader) {
+  let polls = fallbackPolls.get(client);
+  if (!polls) {
+    polls = new Map();
+    fallbackPolls.set(client, polls);
+  }
+  let poll = polls.get(conversationId);
+  if (!poll) {
+    const readers = new Set<JournalReader>();
+    const current = () => readers.values().next().value;
+    // A regular tick can replace a stalled refetch. Resuming joins a catch-up in flight.
+    const stop = startVisibleInterval(
+      () => current()?.(),
+      JOURNAL_FALLBACK_REFETCH_MS,
+      () => current()?.({ cancelRefetch: false }),
+    );
+    poll = { readers, stop };
+    polls.set(conversationId, poll);
+  }
+  poll.readers.add(read);
+  return () => {
+    poll.readers.delete(read);
+    if (poll.readers.size > 0) return;
+    poll.stop();
+    polls.delete(conversationId);
+  };
+}
 
 function newestEntry(data: JournalData | undefined): JournalEntry | undefined {
   let newest: JournalEntry | undefined;
@@ -214,12 +252,8 @@ export function useSessionJournal(
   }, [active, conversationId, queryClient, catchUp]);
   useEffect(() => {
     if (!active || (streamOpen && !catchUpError) || query.status !== "success") return;
-    return startVisibleInterval(
-      () => void catchUp(),
-      JOURNAL_FALLBACK_REFETCH_MS,
-      () => void catchUp({ cancelRefetch: false }),
-    );
-  }, [active, streamOpen, catchUpError, catchUp, query.status]);
+    return subscribeJournalPoll(queryClient, conversationId, catchUp);
+  }, [active, conversationId, queryClient, streamOpen, catchUpError, catchUp, query.status]);
 
   // When older pages exist, the current plan and its steps' statuses may be
   // among them, so read those two kinds on their own. Shares the journal's key

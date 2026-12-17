@@ -7201,7 +7201,7 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     const view = renderHook(
       () => {
         useRunnerHealth(sessions);
-        // The shell has consumers in the transcript, Tasks tab and tab-opening helper.
+        // Multiple shell consumers must share one journal poll, including on resume.
         useSessionJournal("conv_journal_fallback", true);
         useSessionJournal("conv_journal_fallback", true);
         return useSessionJournal("conv_journal_fallback", true);
@@ -7247,17 +7247,17 @@ describe("chatStore — startStreamPump reconnect loop", () => {
       await advanceWithHeartbeats(() => sinks.at(-1)!, 75_000);
     });
     expect(counts().map((count, index) => count - before[index])).toEqual(
-      reducedPolling ? [0, 0, 0] : [7, 1, 6],
+      reducedPolling ? [0, 0, 0] : [7, 1, 2],
     );
     await show(false);
     expect(counts().map((count, index) => count - before[index])).toEqual(
-      reducedPolling ? [1, 1, 1] : [7, 1, 6],
+      reducedPolling ? [1, 1, 1] : [7, 1, 2],
     );
     const caughtUp = counts();
     await act(async () => {
       await advanceWithHeartbeats(() => sinks.at(-1)!, 60_000);
     });
-    expect(counts().map((count, index) => count - caughtUp[index])).toEqual([6, 1, 6]);
+    expect(counts().map((count, index) => count - caughtUp[index])).toEqual([6, 1, 2]);
   };
   it.each([true, false])(
     "uses the hidden-tab polling policy with reduced_ui_polling=%s",
