@@ -178,7 +178,21 @@ class CliTrimTest(LoaderTrimTestCase):
             mock.patch.object(local_module, "IMPORT_READ_BUDGET_BYTES", path.stat().st_size // 4)
         )
         self.enterContext(mock.patch.object(local_module, "IMPORT_MAX_ITEMS", 1000))
-        (payload,), _calls, result = self._import()
+        posts: list[dict[str, Any]] = []
+
+        def _post(url: str, *, json: dict[str, Any], **kwargs: Any) -> httpx.Response:
+            posts.append(json)
+            body = {
+                "session_id": "conv_new",
+                "status": "imported",
+                "item_count": len(json["items"]),
+            }
+            return httpx.Response(201, json=body, request=httpx.Request("POST", url))
+
+        self.enterContext(mock.patch("httpx.post", side_effect=_post))
+        result = _import_from(self.home, "--harness", "claude", "--session", _CLAUDE_ID)
+        assert result.exit_code == 0, result.output
+        (payload,) = posts
         assert payload["items"][-1]["data"]["message"].endswith("later history was left out.")
         imports_module.ImportSessionRequest.model_validate(payload)
         count = len(payload["items"])
@@ -198,14 +212,9 @@ class CliTrimTest(LoaderTrimTestCase):
         path.write_text("\n".join([*lines, json.dumps(prompt)]) + "\n", encoding="utf-8")
         budget = sum(len(line) + 1 for line in lines)
         self.enterContext(mock.patch.object(local_module, "IMPORT_READ_BUDGET_BYTES", budget))
-        self.enterContext(mock.patch("omnigent.cli._resolve_attach_server", return_value=_BASE))
         post = self.enterContext(mock.patch("httpx.post"))
         # Only a batch import offers a retry.
-        result = CliRunner().invoke(
-            cli,
-            ["import", "--harness", "claude", "--last", "1"],
-            env={"HOME": str(self.home), "OMNIGENT_CONFIG_HOME": str(self.home / ".omnigent")},
-        )
+        result = _import_from(self.home, "--harness", "claude", "--last", "1")
         assert result.exit_code == 1, result.output
         assert (
             f"Failed {_CLAUDE_ID}: Couldn't read Claude Code session {_CLAUDE_ID}: its transcript "
@@ -213,6 +222,19 @@ class CliTrimTest(LoaderTrimTestCase):
         )
         assert "Run the same command again" not in result.output
         post.assert_not_called()
+
+
+def _import_from(home: Path, *args: str) -> Any:
+    """Run ``omnigent import`` against ``_BASE`` with every harness's sessions under ``home``."""
+    return CliRunner().invoke(
+        cli,
+        ["import", "--server", _BASE, *args],
+        env={
+            "HOME": str(home),
+            "OMNIGENT_CONFIG_HOME": str(home / ".omnigent"),
+            "PI_CODING_AGENT_DIR": str(home / ".pi" / "agent"),
+        },
+    )
 
 
 def write_pi_transcript(home: Path, session_id: str, entries: list[tuple[str, str]]) -> None:
@@ -275,13 +297,8 @@ class CliResendTest(LoaderTrimTestCase):
             }
             return httpx.Response(201, json=body, request=request)
 
-        self.enterContext(mock.patch("omnigent.cli._resolve_attach_server", return_value=_BASE))
         self.enterContext(mock.patch("httpx.post", side_effect=_post))
-        result = CliRunner().invoke(
-            cli,
-            ["import", "--harness", "pi", "--session", _PI_ID],
-            env={"HOME": str(self.home), "OMNIGENT_CONFIG_HOME": str(self.home / ".omnigent")},
-        )
+        result = _import_from(self.home, "--harness", "pi", "--session", _PI_ID)
         assert result.exit_code == 0, result.output
         return posts, result
 

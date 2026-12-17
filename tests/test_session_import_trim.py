@@ -573,6 +573,39 @@ class LoaderShapeTest(LoaderTrimTestCase):
         assert load_local_session("codex", _CODEX_ID).title == "Codex rename"
 
 
+class _RecordingFile:
+    """A real binary file object that records the size of each read made through it."""
+
+    def __init__(self, handle: Any, sizes: list[int]) -> None:
+        self._handle = handle
+        self._sizes = sizes
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._handle, name)
+
+    def __enter__(self) -> _RecordingFile:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._handle.close()
+
+    def __iter__(self) -> _RecordingFile:
+        return self
+
+    def __next__(self) -> bytes:
+        return self._record(next(self._handle))
+
+    def read(self, size: int = -1) -> bytes:
+        return self._record(self._handle.read(size))
+
+    def readline(self, size: int = -1) -> bytes:
+        return self._record(self._handle.readline(size))
+
+    def _record(self, data: bytes) -> bytes:
+        self._sizes.append(len(data))
+        return data
+
+
 class BudgetTestCase(LoaderTrimTestCase):
     """Real transcripts with a small read budget; the cap is large unless a test lowers it."""
 
@@ -586,6 +619,21 @@ class BudgetTestCase(LoaderTrimTestCase):
 
     def budget(self, size: int) -> None:
         self.enterContext(mock.patch.object(local_module, "IMPORT_READ_BUDGET_BYTES", size))
+
+    def binary_reads(self, path: Path) -> list[int]:
+        """The size of each read from ``path`` opened in binary, from now on.
+
+        The start search, the candidate checks and the budgeted read open it that way.
+        """
+        sizes: list[int] = []
+        real_open = Path.open
+
+        def opening(target: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+            handle = real_open(target, mode, *args, **kwargs)
+            return _RecordingFile(handle, sizes) if target == path and "b" in mode else handle
+
+        self.enterContext(mock.patch.object(Path, "open", opening))
+        return sizes
 
     def full_read(self, source: str, session_id: str, **kwargs: Any) -> Any:
         """The same transcript read without a budget."""
@@ -636,12 +684,16 @@ class ClaudeBudgetTest(BudgetTestCase):
     def test_a_giant_later_record_ends_the_read_before_it(self) -> None:
         records = [
             *_claude_turn(0),
+            _summary("summary"),
+            *_claude_turn(1),
             {"type": "user", "message": {"role": "user", "content": "B" * 20_000}},
         ]
-        records += [r for n in range(1, 5) for r in _claude_turn(n)]
-        _write_claude(self.home, _CLAUDE_ID, records)
+        records += [r for n in range(2, 5) for r in _claude_turn(n)]
+        path = _write_claude(self.home, _CLAUDE_ID, records)
+        reads = self.binary_reads(path)
         session = load_local_session("claude", _CLAUDE_ID)
-        assert [i.type for i in session.items] == [
+        assert _text(session.items[0]) == "summary"
+        assert [i.type for i in session.items[1:]] == [
             "message",
             "message",
             "function_call",
@@ -649,6 +701,60 @@ class ClaudeBudgetTest(BudgetTestCase):
             "error",
         ]
         assert session.later_history_omitted is True
+        # Neither finding the summary nor reading from it takes the giant record whole.
+        assert max(reads) <= 4096 + 1
+
+    def test_records_that_say_they_are_not_summaries_are_not_candidates(self) -> None:
+        # Each record sits past what the read from the summary reaches, so only a check
+        # of it as a start would read it.
+        not_summary = {
+            "type": "user",
+            "isCompactSummary": False,
+            "message": {"role": "user", "content": "C" * 3_000},
+        }
+        records = [r for n in range(10) for r in _claude_turn(n)]
+        records.append(_summary("summary"))
+        records += [r for n in range(10, 40) for r in _claude_turn(n)]
+        records += [not_summary] * 3
+        path = _write_claude(self.home, _CLAUDE_ID, records)
+        reads = self.binary_reads(path)
+        session = load_local_session("claude", _CLAUDE_ID)
+        assert _text(session.items[0]) == "summary"
+        assert max(reads) < 3_000
+
+    def test_a_candidate_larger_than_the_budget_is_skipped(self) -> None:
+        # The read couldn't hold a start record this large, so it starts at the summary
+        # before it, and the large one isn't read at all.
+        records = [r for n in range(10) for r in _claude_turn(n)]
+        records.append(_summary("first summary"))
+        records += [r for n in range(10, 12) for r in _claude_turn(n)]
+        records.append(_summary("S" * 20_000))
+        records += [r for n in range(12, 14) for r in _claude_turn(n)]
+        path = _write_claude(self.home, _CLAUDE_ID, records)
+        reads = self.binary_reads(path)
+        session = load_local_session("claude", _CLAUDE_ID)
+        assert _text(session.items[0]) == "first summary"
+        assert _text(session.items[1]) == "turn 10"
+        assert session.later_history_omitted is True
+        assert max(reads) <= 4096 + 1
+
+    def test_checks_that_use_up_the_budget_start_the_read_at_the_beginning(self) -> None:
+        # Candidates that convert to no summary are checked from the last back. Once the
+        # next check would read past the budget the search stops, and the read starts at
+        # the beginning as it would without a compaction: the summary it reads is kept in place.
+        records = [*_claude_turn(0), _summary("summary"), *_claude_turn(1)]
+        records += [{"type": "user", "isCompactSummary": True}] * 30
+        path = _write_claude(self.home, _CLAUDE_ID, records)
+        marker_lines = [
+            line for line in path.read_bytes().splitlines(keepends=True) if b"Summary" in line
+        ]
+        assert sum(len(line) for line in marker_lines[1:]) > 4096
+        session = load_local_session("claude", _CLAUDE_ID)
+        assert [_text(item) for item in session.items if isinstance(item.data, MessageData)][
+            :4
+        ] == ["turn 0", "ok 0", "summary", "turn 1"]
+        assert session.later_history_omitted is True
+        assert session.trimmed is False
 
     def test_a_partial_trailing_line_past_the_budget_only_ends_the_read(self) -> None:
         records = [r for n in range(5) for r in _claude_turn(n)]
@@ -723,24 +829,11 @@ class ClaudeBudgetTest(BudgetTestCase):
         assert session.later_history_omitted is True
         assert session.title == "turn 10"
 
-    def test_budgeted_read_starts_at_the_latest_summary_and_discloses_the_trim(self) -> None:
-        # The agent resumes from the summary, so a budgeted read starts there. The turns the
-        # compaction kept before it are not read, and the import says the older history was
-        # cut.
-        lines = [json.dumps(r) for r in _retained_compaction_transcript()]
-        _write_claude(self.home, _CLAUDE_ID, lines)
-        self.budget(sum(len(line.encode()) + 1 for line in lines[1:]))
-        session = load_local_session("claude", _CLAUDE_ID)
-        texts = [_text(item) for item in session.items if isinstance(item.data, MessageData)]
-        assert _text(session.items[0]) == "summary of older context"
-        assert "continue the retained request" not in texts
-        assert session.later_history_omitted is False
-        assert session.trimmed is True
-
     def test_budgeted_read_from_the_summary_drops_the_turns_before_it(self) -> None:
-        # Turns between a compaction's kept turns and its summary are discarded, and the turns
-        # the compaction kept sit before the summary too: a read from the summary imports
-        # neither.
+        # The agent resumes from the summary, so a budgeted read starts there. Turns between a
+        # compaction's kept turns and its summary are discarded, and the turns the compaction
+        # kept sit before the summary too: a read from the summary imports neither, and the
+        # import says the older history was cut.
         records = retained_compaction_transcript(session_id=_CLAUDE_ID)
         discarded = claude_record(
             "user", "discarded", "result", "discarded prompt", session_id=_CLAUDE_ID
@@ -758,6 +851,8 @@ class ClaudeBudgetTest(BudgetTestCase):
         session = load_local_session("claude", _CLAUDE_ID)
         texts = [_text(item) for item in session.items if isinstance(item.data, MessageData)]
         assert texts == ["summary of older context", "post-compaction request"]
+        assert "continue the retained request" not in texts
+        assert session.later_history_omitted is False
         assert session.trimmed is True
 
     def test_budgeted_full_history_import_reads_the_whole_transcript(self) -> None:
@@ -838,6 +933,9 @@ class CodexBudgetTest(BudgetTestCase):
 
     def test_codex_giant_later_record_ends_the_read_before_it(self) -> None:
         lines = [*_codex_turn(0), *_codex_turn(1, prompt="E" * 20_000), *_codex_turn(2)]
-        _write_codex(self.home, _CODEX_ID, lines)
+        path = _write_codex(self.home, _CODEX_ID, lines)
+        reads = self.binary_reads(path)
         session = load_local_session("codex", _CODEX_ID)
         assert len(session.items) == 1 + 4 + 1 and session.later_history_omitted is True
+        # Neither the search for a compaction nor the read takes the giant record whole.
+        assert max(reads) <= 4096 + 1

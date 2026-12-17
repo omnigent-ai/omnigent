@@ -82,39 +82,9 @@ class HomeTestCase(unittest.TestCase):
 
 
 class ReadBudgetTest(HomeTestCase):
-    """Kiro and Kimi stop at the read budget with the notice."""
-
-    def _assert_budgeted(self, source: str, session_id: str, path: Path, prefix: str) -> None:
-        session = self.load(source, session_id, path.stat().st_size // 4)
-        assert session.later_history_omitted is True
-        notice = session.items[-1].data
-        assert isinstance(notice, ErrorData)
-        assert notice.message.endswith("later history was left out.")
-        texts = _texts(session)
-        assert texts[0] == f"{prefix} 0"
-        # Roughly a quarter of the file, never all of it.
-        assert 0 < len(texts) < 100
-        assert len(_texts(self.load(source, session_id, None))) >= 100
-
-    def test_kiro(self) -> None:
-        self._assert_budgeted("kiro", "k1", kiro(self.home, "k1", 200), "kiro")
-
-    def test_kimi(self) -> None:
-        self._assert_budgeted("kimi", "session_1", kimi(self.home, "session_1", 200), "kimi")
-
-    def test_budget_stop_keeps_room_for_the_notice_under_the_item_cap(self) -> None:
-        path = kiro(self.home, "k1", 50)
-        with mock.patch.object(local_module, "IMPORT_MAX_ITEMS", 5):
-            session = self.load("kiro", "k1", path.stat().st_size // 2)
-        assert len(session.items) == 5
-        notice = session.items[-1].data
-        assert isinstance(notice, ErrorData)
-        assert notice.message.endswith("later history was left out.")
-
-
-class WithinBudgetTest(HomeTestCase):
     def test_a_transcript_as_large_as_the_budget_reads_whole(self) -> None:
-        # One byte less and the read stops before the last line.
+        # One byte less and the read stops before the last line: what was read is kept,
+        # and the notice says the rest was left out.
         cases = {
             "claude": (
                 _CLAUDE_ID,
@@ -132,6 +102,18 @@ class WithinBudgetTest(HomeTestCase):
                 short = self.load(source, session_id, size - 1)
                 assert short.later_history_omitted is True
                 assert _texts(short) == _texts(whole)[:-1]
+                notice = short.items[-1].data
+                assert isinstance(notice, ErrorData)
+                assert notice.message.endswith("later history was left out.")
+
+    def test_budget_stop_keeps_room_for_the_notice_under_the_item_cap(self) -> None:
+        path = kiro(self.home, "k1", 50)
+        with mock.patch.object(local_module, "IMPORT_MAX_ITEMS", 5):
+            session = self.load("kiro", "k1", path.stat().st_size // 2)
+        assert len(session.items) == 5
+        notice = session.items[-1].data
+        assert isinstance(notice, ErrorData)
+        assert notice.message.endswith("later history was left out.")
 
 
 class UnreadableTest(HomeTestCase):

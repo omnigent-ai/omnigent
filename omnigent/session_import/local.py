@@ -7,6 +7,7 @@ import contextlib
 import dataclasses
 import json
 import logging
+import mmap
 import os
 import re
 import tempfile
@@ -357,25 +358,49 @@ def _over_read_budget(path: Path) -> bool:
         return False
 
 
-def _last_start_offset(
-    path: Path, marker: bytes, starts_at: Callable[[Path, int, int], bool]
-) -> int:
-    """Byte offset of a transcript's last line that ``starts_at`` confirms, ``0`` if none.
+# The records a budgeted read can start at; the format's own reader confirms each.
+_CLAUDE_SUMMARY_MARKER = re.compile(rb'"isCompactSummary":\s*true')
+_CODEX_COMPACTION_MARKER = re.compile(rb'"type":\s*"compacted"')
 
-    Only lines holding ``marker`` are candidates, so the scan decodes almost nothing.
-    ``starts_at(path, offset, length)`` reads one candidate with the format's own reader,
-    so the start is a record that reader converts as the full read would.
+
+def _last_start_offset(
+    path: Path, marker: re.Pattern[bytes], starts_at: Callable[[Path, int, int], bool]
+) -> int:
+    """Byte offset of the last line ``marker`` matches that ``starts_at`` confirms, else ``0``.
+
+    The search runs over a memory map, so finding candidates copies no line.
+    ``starts_at(path, offset, length)`` reads one candidate line with the format's own
+    reader, from the last candidate back. A candidate longer than the read budget is
+    skipped, since the budgeted read couldn't hold it, and the checks stop once the next
+    candidate would take the bytes they read past the budget. When no candidate is
+    confirmed within that, the read starts at the beginning, as without a compaction.
     """
+    budget = IMPORT_READ_BUDGET_BYTES
+    if budget is None:
+        return 0
     candidates: list[tuple[int, int]] = []
-    offset = 0
     with path.open("rb") as handle:
-        for raw in handle:
-            if marker in raw:
-                candidates.append((offset, len(raw)))
-            offset += len(raw)
-    return next(
-        (start for start, length in reversed(candidates) if starts_at(path, start, length)), 0
-    )
+        if os.fstat(handle.fileno()).st_size == 0:
+            return 0
+        with mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as view:
+            line_end = 0
+            for match in marker.finditer(view):
+                if match.start() < line_end:
+                    continue
+                start = view.rfind(b"\n", 0, match.start()) + 1
+                newline = view.find(b"\n", match.end())
+                line_end = len(view) if newline < 0 else newline + 1
+                candidates.append((start, line_end - start))
+    allowance = budget
+    for start, length in reversed(candidates):
+        if length > budget:
+            continue
+        if length > allowance:
+            break
+        allowance -= length
+        if starts_at(path, start, length):
+            return start
+    return 0
 
 
 def _budgeted_session(session: LocalSessionImport, read: TranscriptRead) -> LocalSessionImport:
@@ -1121,7 +1146,7 @@ def load_claude_session(
     # Past the budget, a compacted transcript is read from its last summary, which the
     # agent resumes from; the turns that compaction kept before the summary aren't read.
     byte_offset = (
-        _last_start_offset(transcript_path, b'"isCompactSummary"', _claude_summary_at)
+        _last_start_offset(transcript_path, _CLAUDE_SUMMARY_MARKER, _claude_summary_at)
         if budgeted and _exceeds_compaction_trim_size(transcript_path)
         else 0
     )
@@ -1130,9 +1155,10 @@ def load_claude_session(
     )
     # A large transcript has almost certainly compacted; by default import only what
     # the agent would still see (from the last compaction boundary). See
-    # docs/session-compaction.md. A read from the summary has nothing before it to keep.
+    # docs/session-compaction.md. A budgeted read is kept as read: it starts at the last
+    # summary it could confirm, or at the beginning.
     source_items: Sequence[ClaudeTranscriptItem] = parsed.items
-    if not full_history and not byte_offset and _exceeds_compaction_trim_size(transcript_path):
+    if not full_history and not budgeted and _exceeds_compaction_trim_size(transcript_path):
         source_items = _items_from_last_compaction(parsed.items, transcript_path)
     compacted = full_history and any(item.is_compact_summary for item in source_items)
     records = _claude_compaction_records(transcript_path) if compacted else {}
@@ -1783,7 +1809,9 @@ def load_codex_session(
         # Past the budget, the read starts at the last compaction, as an import over the
         # caps does. A fork without one still reads all the history it inherits, so the
         # budget can't bound its read; it reads whole rather than lose its latest turns.
-        byte_offset = _last_start_offset(rollout_path, b'"compacted"', _codex_compaction_at)
+        byte_offset = _last_start_offset(
+            rollout_path, _CODEX_COMPACTION_MARKER, _codex_compaction_at
+        )
         if byte_offset or _codex_history_base(head) is None:
             byte_limit = IMPORT_READ_BUDGET_BYTES
     read = TranscriptRead()
