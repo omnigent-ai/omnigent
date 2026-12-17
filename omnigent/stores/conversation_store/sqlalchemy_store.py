@@ -5618,6 +5618,30 @@ class SqlAlchemyConversationStore(ConversationStore):
         with self._conv_session("read_labels_by_key") as session:
             return _fetch_labels(session, conversation_id, keys=keys)
 
+    def get_labels_bounded(
+        self, conversation_id: str, *, limit: int
+    ) -> tuple[dict[str, str], bool]:
+        if limit < 1:
+            raise ValueError("A positive label limit is required")
+        statement = _SELECT_LABELS.order_by(_CONVERSATION_LABELS.c.key).limit(limit + 1)
+        with self._conv_session("read_bounded_session_labels") as session:
+            rows = (
+                session.execute(
+                    statement,
+                    {"workspace_id": current_workspace_id(), "conversation_id": conversation_id},
+                )
+                .tuples()
+                .all()
+            )
+        return (
+            {
+                key: value
+                for key, value in rows[:limit]
+                if not key.startswith(RECOVERY_LABEL_PREFIX)
+            },
+            len(rows) > limit,
+        )
+
     def arm_loop(self, conversation_id: str, timer_id: str) -> str | None:
         key = LOOP_TIMER_LABEL_KEY
 

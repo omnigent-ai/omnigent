@@ -350,6 +350,7 @@ class FilesystemAttachmentsInfo(BaseModel):
 
 class ServerInfoResponse(BaseModel):
     factory_available: bool = False
+    factory_manager_connections: bool = False
     factory_ticket_cleanup: bool = True
     accounts_enabled: bool
     single_user: bool
@@ -5263,6 +5264,7 @@ def create_app(
                 "factory_available": (
                     app.state.factory is not None and app.state.factory.may_be_enabled()
                 ),
+                "factory_manager_connections": app.state.factory is not None,
                 "accounts_enabled": accounts_enabled,
                 "single_user": single_user,
                 "login_url": login_url,

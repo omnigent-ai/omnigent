@@ -1025,6 +1025,17 @@ async def _run_fire_for_task(
         deps.app_state, deps.scheduled_task_store, task, recorder.check
     )
     if manager_problem is not None:
+        if manager_problem[1] == "project_intake_unavailable":
+            from omnigent.factory.source_intake import pause_unavailable_task
+
+            # Stop automatic retries until the creator restores access and resumes.
+            await recorder.check()
+            await asyncio.to_thread(
+                pause_unavailable_task,
+                getattr(deps.app_state, "factory", None),
+                deps.scheduled_task_store,
+                task,
+            )
         await recorder.finish("skipped", error=manager_problem[0], error_code=manager_problem[1])
         return
     if is_proactive_task(task):
@@ -1477,7 +1488,9 @@ async def _release_replaceable_session(deps: FireDeps, task: ScheduledTask) -> S
         )
     if conv is not None and not retry and not await _sandbox_never_started(deps, task, conv):
         return task
-    if factory_target(task.prompt) is not None and not retry:
+    from omnigent.factory.source_intake import is_source_intake
+
+    if factory_target(task.prompt) is not None and not is_source_intake(task.prompt) and not retry:
         # A manager's session is only replaced through Repair, never silently.
         raise _CannotLaunchScheduledFire(
             "The Slack manager's session is missing; use Repair",
@@ -2155,7 +2168,11 @@ def _automations_off_for_owner(deps: FireDeps, task: ScheduledTask) -> bool:
     The gate also hides the routes that pause and delete a task, so a task its owner
     can't stop doesn't run. Proactive tasks and Factory managers have their own gates.
     """
-    if is_proactive_task(task) or factory_target(task.prompt) is not None:
+    from omnigent.factory.source_intake import is_source_intake
+
+    if is_proactive_task(task) or (
+        factory_target(task.prompt) is not None and not is_source_intake(task.prompt)
+    ):
         return False
     # The per-caller gate alone: a running scheduler already has automations on.
     gate = getattr(deps.app_state, "automations", None)
@@ -2639,9 +2656,11 @@ def _session_labels(
         labels[REQUESTED_HOST_ID_LABEL_KEY] = managed_host_id
     if (target := factory_target(task.prompt)) is not None:
         from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
+        from omnigent.factory.source_intake import INTAKE_TARGET_LABEL, is_source_intake
 
-        # Marks a Slack manager's session from its first fire, before any forward does.
         labels[MANAGER_TARGET_LABEL] = ":".join(target)
+        if is_source_intake(task.prompt):
+            labels[INTAKE_TARGET_LABEL] = ":".join(target)
     if not task.notifications:
         labels.update(muted_labels(task.user_id))
     return labels

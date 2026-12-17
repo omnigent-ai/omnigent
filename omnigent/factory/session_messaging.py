@@ -12,6 +12,7 @@ from omnigent.factory.instructions import fenced_data
 if TYPE_CHECKING:
     from omnigent.entities import Conversation
     from omnigent.factory.runtime import FactoryRuntime
+    from omnigent.factory.source_intake import IntakeAuthorization
     from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 
 # Clients cannot change this label, even when Factory is disabled.
@@ -22,6 +23,9 @@ MANAGER_TARGET_LABEL = "omnigent.factory_slack_target"
 class ForwardingDestination:
     session_id: str
     context: str
+    source_intake: bool = False
+    intake_authorization: IntakeAuthorization | None = None
+    conversation: Conversation | None = None
 
 
 def forwarding_destination(
@@ -30,15 +34,21 @@ def forwarding_destination(
     source: Conversation,
     *,
     input_available: bool = True,
+    target_id: str | None = None,
 ) -> ForwardingDestination | None:
     """Run the beta hook only when the server has a Factory runtime."""
+    from omnigent.factory.source_intake import INTAKE_TARGET_LABEL
+
     if factory is None:
-        if source.labels.get(MANAGER_TARGET_LABEL):
+        if source.labels.get(MANAGER_TARGET_LABEL) or source.labels.get(INTAKE_TARGET_LABEL):
             raise OmnigentError("Slack forwarding is not available", code=ErrorCode.FORBIDDEN)
         return None
     from omnigent.factory.beta.slack_forwarding import forwarding_destination as destination
 
-    return destination(factory, tasks, source, input_available=input_available)
+    resolved = destination(factory, tasks, source, input_available=input_available)
+    if resolved is not None and target_id is not None and resolved.session_id != target_id:
+        raise OmnigentError("Slack forwarding is not available", code=ErrorCode.FORBIDDEN)
+    return resolved
 
 
 def forwarding_context(
@@ -50,11 +60,11 @@ def forwarding_context(
     input_available: bool = True,
 ) -> str | None:
     """Validate a concrete destination after the messaging path resolves its alias."""
-    destination = forwarding_destination(factory, tasks, source, input_available=input_available)
+    destination = forwarding_destination(
+        factory, tasks, source, input_available=input_available, target_id=target_id
+    )
     if destination is None:
         return None
-    if destination.session_id != target_id:
-        raise OmnigentError("Slack forwarding is not available", code=ErrorCode.FORBIDDEN)
     return destination.context
 
 
@@ -89,4 +99,6 @@ def came_through_link(text: str, project_id: str, binding_id: str) -> bool:
 
 def forwarded_message(context: str, message: str) -> str:
     """Fence the manager's whole message, including its claimed metadata."""
+    if context.startswith("Source intake for project "):
+        return f"{context}\n\n{fenced_data('SOURCE_INTAKE', 'Source item', message)}"
     return f"{context}\n\n{fenced_data('SLACK_REQUEST', 'Slack channel member', message)}"

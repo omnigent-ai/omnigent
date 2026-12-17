@@ -61,7 +61,10 @@ from omnigent.spec.types import (
     StateUpdate,
 )
 from omnigent.stores.conversation_store import (
+    CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
     CODEX_NATIVE_COLLABORATION_MODE_LABEL_KEY,
+    LAST_TASK_ERROR_CODE_LABEL_KEY,
+    LAST_TASK_ERROR_MESSAGE_LABEL_KEY,
     RUNNER_LIVENESS_TTL_S,
 )
 
@@ -262,7 +265,7 @@ _CODEX_NATIVE_COLLABORATION_MODES: frozenset[str] = frozenset({"default", "plan"
 # Current permission mode of a live claude-native session.
 # ``terminal_launch_args`` records only the launch mode, so this label is what
 # the web UI reads back after a reload.
-_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY = "omnigent.claude_native.permission_mode"
+_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY = CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY
 
 
 # Permission modes switchable on a running session — the ones Claude
@@ -319,10 +322,10 @@ _LAST_CONTEXT_WINDOW_LABEL_KEY: str = "omnigent.last_context_window"
 _LAST_TASK_ERROR_AT_LABEL_KEY: str = "omnigent.last_task_error_at"
 
 
-_LAST_TASK_ERROR_CODE_LABEL_KEY: str = "omnigent.last_task_error_code"
+_LAST_TASK_ERROR_CODE_LABEL_KEY: str = LAST_TASK_ERROR_CODE_LABEL_KEY
 
 
-_LAST_TASK_ERROR_MESSAGE_LABEL_KEY: str = "omnigent.last_task_error_message"
+_LAST_TASK_ERROR_MESSAGE_LABEL_KEY: str = LAST_TASK_ERROR_MESSAGE_LABEL_KEY
 
 
 _LAST_TASK_ERROR_AGENT_NAME_LABEL_KEY: str = "omnigent.last_task_error_agent_name"

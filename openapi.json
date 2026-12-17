@@ -8974,6 +8974,11 @@
             "title": "Factory Available",
             "type": "boolean"
           },
+          "factory_manager_connections": {
+            "default": false,
+            "title": "Factory Manager Connections",
+            "type": "boolean"
+          },
           "factory_project_runtime_validation": {
             "default": true,
             "title": "Factory Project Runtime Validation",

@@ -800,6 +800,7 @@ export function factoryWatcherTarget(
     const config = JSON.parse(header[1]);
     const target = config?.factoryTarget;
     return config?.source === "slack" &&
+      config.factoryIntake === undefined &&
       typeof target?.projectId === "string" &&
       /^[0-9a-f]{32}$/.test(target.projectId) &&
       typeof target?.bindingId === "string" &&

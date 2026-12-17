@@ -19,7 +19,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
-from omnigent.entities import Project
+from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server import session_sharing
 from omnigent.server.auth import LEVEL_READ, SharingMode, workspace_sharing_blocked
@@ -182,6 +182,37 @@ class SharingPolicyProvider:
     def revoke(self, project: Project, user_id: str, *, actor: str) -> None:
         self.inner.revoke(project, user_id, actor=actor)
 
+    def session_level_from_project(
+        self, project: Project, user_id: str, checked_level: int, conversation: Conversation
+    ) -> int | None:
+        """Reuse the checked grant without lifting the live session-sharing cap."""
+        mode = factory_sharing_mode(self._state)
+        if mode == SharingMode.OFF:
+            return None
+        reader = getattr(self.inner, "session_level_from_project", None)
+        level = (
+            reader(project, user_id, checked_level, conversation)
+            if reader is not None
+            else self.inner.session_levels(user_id, [conversation.id]).get(conversation.id)
+        )
+        return self._session_level(level, mode, conversation)
+
+    @staticmethod
+    def _session_level(
+        level: int | None, mode: SharingMode, conversation: Conversation | None
+    ) -> int | None:
+        if mode not in _READ_ONLY_MODES:
+            return level
+        if level not in GRANTABLE_LEVELS:
+            return None
+        if mode == SharingMode.RESTRICTED_READ_ONLY and (
+            conversation is None
+            or not conversation.workspace
+            or workspace_sharing_blocked(conversation.workspace)
+        ):
+            return None
+        return LEVEL_READ
+
     def session_levels(self, user_id: str, session_ids: Sequence[str]) -> dict[str, int]:
         """The inner levels, READ at most under the read-only modes, and none under
         ``restricted_read_only`` for a session in a home, root or unknown directory."""
@@ -192,24 +223,20 @@ class SharingPolicyProvider:
         if mode not in _READ_ONLY_MODES:
             return levels
         levels = {
-            session_id: LEVEL_READ
-            for session_id, level in levels.items()
-            if level in GRANTABLE_LEVELS
+            session_id: level for session_id, level in levels.items() if level in GRANTABLE_LEVELS
         }
-        if mode == SharingMode.RESTRICTED_READ_ONLY and levels:
-            found = (
-                self._conversations.get_conversations(list(levels), label_keys=())
-                if self._conversations is not None
-                else {}
-            )
-            levels = {
-                session_id: level
-                for session_id, level in levels.items()
-                if (session := found.get(session_id)) is not None
-                and session.workspace
-                and not workspace_sharing_blocked(session.workspace)
-            }
-        return levels
+        found = (
+            self._conversations.get_conversations(list(levels), label_keys=())
+            if mode == SharingMode.RESTRICTED_READ_ONLY
+            and levels
+            and self._conversations is not None
+            else {}
+        )
+        return {
+            session_id: capped
+            for session_id, level in levels.items()
+            if (capped := self._session_level(level, mode, found.get(session_id))) is not None
+        }
 
     def on_project_created(self, project: Project) -> None:
         self.inner.on_project_created(project)

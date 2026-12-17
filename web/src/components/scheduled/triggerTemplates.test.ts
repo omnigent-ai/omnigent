@@ -1478,6 +1478,38 @@ describe("trigger header", () => {
     } satisfies TriggerConfig;
   }
 
+  it.each(["jira", "linear", "github", "pagerduty"] as const)(
+    "keeps %s private intake compatible with the watcher envelope and task binding",
+    (provider) => {
+      const factoryIntake = { projectId: "a".repeat(32), bindingId: "0".repeat(32) };
+      const saved = config(provider, { factoryIntake, linkBack: false });
+      const prompt = encodeTriggerPrompt(saved, CTX);
+      expect(decodeTriggerPrompt(prompt)).toEqual(saved);
+      const newline = prompt.indexOf("\n");
+      const header = JSON.parse(
+        prompt.slice("<!-- omnigent-trigger v1 ".length, newline - " -->".length),
+      );
+      expect(header.source).toBe("slack");
+      expect(header.factoryIntake).toEqual({ v: 1, provider });
+      header.factoryTarget.bindingId = "b".repeat(32);
+      const bound = `<!-- omnigent-trigger v1 ${JSON.stringify(header)} -->${prompt.slice(newline)}`;
+      expect(decodeTriggerPrompt(bound)?.factoryIntake).toEqual({
+        ...factoryIntake,
+        bindingId: "b".repeat(32),
+      });
+      expect(triggerPromptSource(bound)).toBe(provider);
+      expect(stripTriggerHeader(bound)).toContain('session_id "lead"');
+      expect(stripTriggerHeader(bound)).not.toContain("sys_session_create");
+      expect(stripTriggerHeader(bound)).toContain("Do not post source comments");
+      header.factoryIntake.v = 2;
+      expect(
+        decodeTriggerPrompt(
+          `<!-- omnigent-trigger v1 ${JSON.stringify(header)} -->${prompt.slice(newline)}`,
+        ),
+      ).toBeNull();
+    },
+  );
+
   it("keeps a Factory Slack target in the existing trigger header and never creates a task session", () => {
     const factoryTarget = { projectId: "a".repeat(32), bindingId: "b".repeat(32) };
     const saved = config("slack", { factoryTarget });

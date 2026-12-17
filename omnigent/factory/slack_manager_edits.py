@@ -32,6 +32,10 @@ def manager_mutation_guard(
 
     A project opt-out keeps its watchers managed: they stay inert and cannot run.
     """
+    from omnigent.factory.source_intake import is_source_intake
+
+    if is_source_intake(task.prompt):
+        return None
     target = factory_target(task.prompt)
     if target is None:
         return None

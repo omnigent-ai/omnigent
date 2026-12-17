@@ -86,18 +86,29 @@ def forwarding_destination(
     scheduled-task label means no added read, even with Factory enabled.
     """
     from omnigent.factory.beta.slack_link import claimed_binding, record
+    from omnigent.factory.source_intake import INTAKE_TARGET_LABEL, is_source_intake
 
     task_id = source.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY)
     if not task_id:
-        if source.labels.get(MANAGER_TARGET_LABEL):
+        if source.labels.get(MANAGER_TARGET_LABEL) or source.labels.get(INTAKE_TARGET_LABEL):
             raise OmnigentError("Slack forwarding is not available", code=ErrorCode.FORBIDDEN)
         return None
     marked = source.labels.get(MANAGER_TARGET_LABEL)
-    if marked and (factory is None or not factory.may_be_enabled() or not factory.beta_ready()):
+    if marked and (
+        factory is None
+        or not factory.may_be_enabled()
+        or (not source.labels.get(INTAKE_TARGET_LABEL) and not factory.beta_ready())
+    ):
         raise OmnigentError("Slack forwarding is not available", code=ErrorCode.FORBIDDEN)
     # Read only the core task while the deployment gate is closed. Generic
     # scheduled sessions still use ordinary messaging in that case.
     task = tasks.get(task_id) if tasks is not None else None
+    if source.labels.get(INTAKE_TARGET_LABEL) or (
+        task is not None and is_source_intake(task.prompt)
+    ):
+        from omnigent.factory.source_intake import forwarding_destination as intake_destination
+
+        return intake_destination(factory, task, source, input_available=input_available)
     target = factory_target(task.prompt) if task is not None else None
     if target is None and not marked:
         return None

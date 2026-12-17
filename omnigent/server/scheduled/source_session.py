@@ -74,7 +74,9 @@ def run_prompt_text(task: ScheduledTask) -> str:
     text = task.prompt
     if task.source_session_id is not None:
         text = task.prompt.strip() or SOURCE_RUN_OPENER
-    if factory_target(task.prompt) is None:
+    from omnigent.factory.source_intake import is_source_intake
+
+    if factory_target(task.prompt) is None or is_source_intake(task.prompt):
         return text
     checkpoint = MANAGER_CHECKPOINT.get()
     if checkpoint is not None:

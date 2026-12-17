@@ -10,6 +10,8 @@ import { testAgent } from "@/test/agentFixtures";
 import type * as ScheduledTasksApiModule from "@/lib/scheduledTasksApi";
 
 import React from "react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import * as projectsApi from "@/lib/projectsApi";
 import userEvent from "@testing-library/user-event";
 import {
   act,
@@ -118,6 +120,10 @@ const projectsQuery = vi.hoisted(() => ({
   current: { data: undefined as unknown, isPending: false, isSuccess: false, isError: false },
 }));
 const resolveOrCreateProjectId = vi.hoisted(() => vi.fn());
+vi.mock("@/lib/projectsApi", async (importOriginal) => ({
+  ...(await importOriginal<typeof projectsApi>()),
+  getProject: vi.fn(),
+}));
 const setConversationMuted = vi.hoisted(() => vi.fn());
 vi.mock("@/hooks/useConversations", () => ({
   useProjects: () => projectsQuery.current,
@@ -438,21 +444,24 @@ function render(
     info?: Partial<typeof SERVER_INFO_OFFLINE_FALLBACK>;
   } = {},
 ) {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const view = renderBase(ui, {
     wrapper: ({ children }) => (
-      <CapabilitiesProvider
-        info={{
-          ...SERVER_INFO_OFFLINE_FALLBACK,
-          features: { automations_v2: true },
-          scheduled_task_harness_settings: true,
-          scheduled_task_approval_skipping_modes: true,
-          scheduled_task_worktrees: true,
-          scheduled_task_trigger_headers: true,
-          ...info,
-        }}
-      >
-        {children}
-      </CapabilitiesProvider>
+      <QueryClientProvider client={client}>
+        <CapabilitiesProvider
+          info={{
+            ...SERVER_INFO_OFFLINE_FALLBACK,
+            features: { automations_v2: true },
+            scheduled_task_harness_settings: true,
+            scheduled_task_approval_skipping_modes: true,
+            scheduled_task_worktrees: true,
+            scheduled_task_trigger_headers: true,
+            ...info,
+          }}
+        >
+          {children}
+        </CapabilitiesProvider>
+      </QueryClientProvider>
     ),
   });
   function expand() {
@@ -3482,6 +3491,28 @@ describe("CreateScheduledTaskDialog project", () => {
     fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
     await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
     expect(updateMutateAsync.mock.calls[0][0].input).toMatchObject({ projectId: null });
+  });
+
+  it("keeps a managed shared project when saving an automation outside the owner's list", async () => {
+    vi.mocked(projectsApi.getProject).mockResolvedValueOnce({
+      id: "shared-project",
+      name: "Shared intake",
+      config: {},
+    });
+    render(
+      <CreateScheduledTaskDialog
+        open
+        onOpenChange={vi.fn()}
+        editingTask={scheduledTask({ projectId: "shared-project" })}
+      />,
+      { info: { scheduled_task_projects: true, factory_available: true } },
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("task-project-trigger")).toHaveTextContent("Shared intake"),
+    );
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+    await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+    expect(updateMutateAsync.mock.calls[0][0].input).not.toHaveProperty("projectId");
   });
 
   it("moves an edited task to another existing project", async () => {
@@ -9142,4 +9173,59 @@ describe("a new automation's random minute", () => {
       expect(await submittedRule()).toBe(`FREQ=DAILY;BYHOUR=${hour};BYMINUTE=${minute}`);
     },
   );
+});
+
+describe("private Manager source intake", () => {
+  it("creates and edits a private intake without filing its session or creating workers", async () => {
+    const project = { id: "a".repeat(32), name: "Shared project" };
+    const info = {
+      scheduled_task_projects: true,
+      scheduled_task_session_modes: true,
+      factory_manager_connections: true,
+    };
+    const view = render(
+      <CreateScheduledTaskDialog
+        open
+        onOpenChange={vi.fn()}
+        initialTrigger="jira"
+        initialProject={project}
+        factoryIntakePreset
+        privateFactoryIntake
+      />,
+      { info },
+    );
+    fireEvent.change(screen.getByTestId("task-trigger-scope"), { target: { value: "EX" } });
+    fireEvent.change(screen.getByTestId("task-trigger-instructions"), {
+      target: { value: "Create a ticket." },
+    });
+    expect(screen.queryByTestId("task-project-trigger")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("task-worker-settings")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("task-trigger-session-mode-field")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
+    const input = mutateAsync.mock.calls[0][0];
+    expect(input).not.toHaveProperty("projectId");
+    expect(input.sessionMode).toBe("continue");
+    expect(decodeTriggerPrompt(input.prompt)?.factoryIntake?.projectId).toBe(project.id);
+    view.unmount();
+    const bound = input.prompt.replace(
+      '"bindingId":"' + "0".repeat(32) + '"',
+      '"bindingId":"' + "b".repeat(32) + '"',
+    );
+    render(
+      <CreateScheduledTaskDialog
+        open
+        onOpenChange={vi.fn()}
+        editingTask={scheduledTask({ prompt: bound, projectId: null, sessionMode: "continue" })}
+      />,
+      { info },
+    );
+    expect(screen.queryByTestId("task-project-trigger")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("task-worker-settings")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+    await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+    const update = updateMutateAsync.mock.calls[0][0].input;
+    expect(update).not.toHaveProperty("projectId");
+    expect(decodeTriggerPrompt(update.prompt)?.factoryIntake?.bindingId).toBe("b".repeat(32));
+  });
 });

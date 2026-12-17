@@ -14,6 +14,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
+import sqlalchemy as sa
 
 from omnigent.entities import (
     FunctionCallData,
@@ -24,6 +25,7 @@ from omnigent.entities import (
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.beta import slack_link
 from omnigent.factory.slack_trigger import factory_target
+from tests._helpers.statements import recorded_statements
 from tests.server.scheduled.test_fire import FakeStartupInputs, _drain_managed_launches
 from tests.server.test_factory_beta_slack_link import (  # noqa: F401 - the make fixture
     CHANNEL,
@@ -307,6 +309,109 @@ async def _old_watcher(
     binding, watcher = await _started_watcher(app, client, project, fake, monkeypatch)
     _finish_runs(app, watcher.id)
     return app, client, project, binding, watcher
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "damage,context_full,as_manager",
+    [
+        (None, False, True),
+        ("origin", False, True),
+        ("owner", False, True),
+        ("second-grant", False, True),
+        (None, True, False),
+        (None, True, True),
+    ],
+)
+async def test_manager_repairs_only_the_links_bound_private_sandbox_watcher(
+    make: Any,  # noqa: F811
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    damage: str | None,
+    context_full: bool,
+    as_manager: bool,
+) -> None:
+    from omnigent.factory.share_provider import SqlProjectShareProvider
+    from omnigent.server.auth import LEVEL_MANAGE
+    from tests.server.test_factory_beta import ALICE, BOB
+    from tests.server.test_factory_beta_slack_link import BOB_HEADERS
+
+    fake = _fake_launcher()
+    app, client, project, binding, watcher = await _old_watcher(make, fake, monkeypatch)
+    factory = app.state.factory
+    SqlProjectShareProvider(db_uri).grant(factory.project(project), BOB, LEVEL_MANAGE, actor=ALICE)
+    if damage == "origin":
+        from tests.server.helpers import create_test_session
+
+        unrelated = await create_test_session(client)
+        watcher = app.state.scheduled_task_store.update(watcher.id, session_id=unrelated["id"])
+    elif damage == "owner":
+        from omnigent.server.auth import LEVEL_OWNER
+
+        permissions = app.state.permission_store
+        assert permissions.revoke(ALICE, watcher.session_id)
+        permissions.grant(BOB, watcher.session_id, LEVEL_OWNER)
+    elif damage == "second-grant":
+        from omnigent.server.auth import LEVEL_READ
+
+        app.state.permission_store.grant(BOB, watcher.session_id, LEVEL_READ)
+    facts = _seed_record(app, watcher.session_id)
+    factory.conversation_store.set_labels(
+        watcher.session_id, {f"unrelated.{index}": "value" for index in range(100)}
+    )
+    if context_full:
+        factory.conversation_store.set_labels(
+            watcher.session_id,
+            {
+                "omnigent.last_task_error_code": "context_length_exceeded",
+                "omnigent.last_task_error_message": "Context limit reached",
+            },
+        )
+    else:
+        began = int(time.time()) - 20 * 60
+        app.state.scheduled_task_store.create_run(
+            uuid.uuid4().hex, watcher.id, "running", began, conversation_id=watcher.session_id
+        )
+        factory.conversation_store.set_session_live_status(watcher.session_id, "running")
+    stopped = []
+
+    async def stop(_request: Any, session_id: str, owner: str) -> None:
+        stopped.append((session_id, owner))
+        factory.conversation_store.set_session_live_status(session_id, "idle")
+
+    monkeypatch.setattr(app.state, "role_session_stop", stop, raising=False)
+    with recorded_statements(engines=[sa.Engine]) as statements:
+        response = await client.post(
+            f"{_links(project)}/{binding['id']}/repair", headers=BOB_HEADERS if as_manager else {}
+        )
+    assert response.status_code == 200, response.text
+    privacy_reads = [
+        sql
+        for sql in statements
+        if "FROM conversation_labels" in sql and "key IN (?, ?)" in sql.replace('"', "")
+    ]
+    assert len(privacy_reads) == 2, "\n".join(statements)
+    assert stopped == ([] if damage or context_full else [(watcher.session_id, ALICE)])
+    if damage:
+        assert (
+            factory.conversation_store.get_conversation(watcher.session_id).live_status
+            == "running"
+        )
+        assert not (await _shown(client, project, binding["id"]))["manager_recovery"]["complete"]
+    if as_manager:
+        assert (
+            "manager_task_id" not in response.json() and "manager_recovery" not in response.json()
+        )
+    shown = await _shown(client, project, binding["id"])
+    replacement = app.state.scheduled_task_store.get(shown["manager_task_id"])
+    assert replacement.user_id == ALICE and replacement.execution_target == "managed_sandbox"
+    assert app.state.scheduled_task_store.get(watcher.id).state == "deleted"
+    if context_full:
+        from omnigent.factory.beta.slack_recovery import RECOVERY_FIELD, recovery_residual
+
+        record = _binding_payload(app, project, binding["id"])[RECOVERY_FIELD]
+        replacement, prompt = await _deliver(app, replacement.id, fake, monkeypatch)
+        _assert_full_record(prompt, recovery_residual(record), facts)
 
 
 def _crash_once(monkeypatch: Any, owner: Any, name: str, error: Exception) -> None:

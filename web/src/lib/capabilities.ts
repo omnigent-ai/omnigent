@@ -122,6 +122,8 @@ export interface ServerInfo {
   memory_search?: boolean;
   /** Ticket routes may serve an enabled project owner, independent of the viewer’s flag. */
   factory_available?: boolean;
+  /** Manager connection writes are supported; absent servers remain read-only. */
+  factory_manager_connections?: boolean;
   ticket_activity_push?: boolean;
   /** The server enforces the browser's Admin view cookie; absent on older servers. */
   admin_view?: boolean;
@@ -895,6 +897,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         memory: data.memory === true,
         memory_search: data.memory_search === true,
         factory_available: data.factory_available === true,
+        factory_manager_connections: data.factory_manager_connections === true,
         sibling_sessions: data.sibling_sessions === true,
         session_nest_moves: data.session_nest_moves === true,
         sibling_session_destinations: parseSiblingSessionDestinations(

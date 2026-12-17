@@ -1937,6 +1937,33 @@ def create_scheduled_tasks_router(
             permission_store=permission_store,
         )
         await require_automation_scope(request, body.session_id, body.project_id, rrule=body.rrule)
+        from omnigent.factory.source_intake import authorized_project, bind_intake, intake_target
+
+        intake = intake_target(body.prompt or "")
+        if intake is not None:
+            if (
+                request_from_agent(request)
+                or body.project_id is not None
+                or body.session_id is not None
+                or body.source_session_id is not None
+                or body.session_mode != "continue"
+                or body.kind != "automation"
+                or body.workflow_id is not None
+                or body.trigger_config is not None
+            ):
+                raise OmnigentError(
+                    "Project intakes need a new private continuation", code=ErrorCode.INVALID_INPUT
+                )
+            project = await asyncio.to_thread(
+                authorized_project,
+                getattr(request.app.state, "factory", None),
+                intake,
+                _project_owner(owner),
+            )
+            if project.user_id == _project_owner(owner):
+                raise OmnigentError(
+                    "Use the owner's ordinary project intake", code=ErrorCode.INVALID_INPUT
+                )
         _reject_proactive_agent(body.agent_id)
         workflow: Workflow | None = None
         if body.workflow_id is not None:
@@ -2021,6 +2048,8 @@ def create_scheduled_tasks_router(
         registration: asyncio.Lock | None = None
         try:
             async with _allocated_task_id(owner_id, body.name) as task_id:
+                if intake is not None:
+                    prompt = bind_intake(prompt, task_id)
                 host_id = joined_sandbox or body.host_id
                 source: Conversation | None = None
                 source_up_to = ""
@@ -3194,6 +3223,33 @@ def create_scheduled_tasks_router(
                     fields["project_id"] = await _owned_project_id(
                         project_owner, fields["project_id"]
                     )
+                from omnigent.factory.source_intake import intake_target, validate_task
+
+                previous_intake = intake_target(existing.prompt)
+                current_intake = intake_target(fields.get("prompt", existing.prompt))
+                if previous_intake is not None or current_intake is not None:
+                    if previous_intake != current_intake:
+                        raise OmnigentError(
+                            "Create another intake to change its destination",
+                            code=ErrorCode.INVALID_INPUT,
+                        )
+                    candidate = replace(existing, **fields)
+                    if (
+                        candidate.session_id is not None
+                        and candidate.session_id != existing.session_id
+                    ):
+                        raise OmnigentError(
+                            "Project intakes cannot attach an existing session",
+                            code=ErrorCode.INVALID_INPUT,
+                        )
+                    if request_from_agent(request):
+                        raise OmnigentError(
+                            "Project intake settings require their owner", code=ErrorCode.FORBIDDEN
+                        )
+                    if fields != {"state": "paused"}:
+                        await asyncio.to_thread(
+                            validate_task, getattr(request.app.state, "factory", None), candidate
+                        )
                 # Off the event loop: a deployment's store may call out while it writes.
                 updating = asyncio.ensure_future(
                     asyncio.to_thread(

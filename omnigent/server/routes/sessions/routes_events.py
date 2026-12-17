@@ -346,8 +346,7 @@ from omnigent.server.session_live_state import (
 )
 from omnigent.server.session_metadata_logging import log_session_metadata
 from omnigent.server.session_orchestration import (
-    peer_message_context,
-    require_orchestration_source,
+    require_orchestration_authorization,
 )
 from omnigent.server.startup_inputs import StartupDispatch, StartupInputContext, session_inputs
 from omnigent.server.subagent_activity import (
@@ -1998,8 +1997,8 @@ def register_events_routes(
                 raise OmnigentError(
                     "Session messages require a runner HTTP request", code=ErrorCode.FORBIDDEN
                 )
-            source = await asyncio.to_thread(
-                require_orchestration_source,
+            authorization = await asyncio.to_thread(
+                require_orchestration_authorization,
                 request,
                 user_id,
                 conversation_store,
@@ -2007,6 +2006,7 @@ def register_events_routes(
                 target_id=session_id,
                 manager_alias=manager_alias,
             )
+            source = authorization.source
             factory_message_actor = getattr(request.state, "factory_message_actor", None)
             if factory_message_actor is not None and not getattr(
                 request.state, "factory_message_project_active", False
@@ -2022,9 +2022,7 @@ def register_events_routes(
                 orchestration_message,
             )
 
-            context = await asyncio.to_thread(
-                peer_message_context, request.app.state, source, session_id
-            )
+            context = authorization.destination.context if authorization.destination else None
             if context is not None:
                 forwarding_source_id = source.id
             from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL, TURN_LEVEL_CAP_LABEL
@@ -2048,7 +2046,10 @@ def register_events_routes(
                     enabled,
                 )
 
-                caps_enabled = enabled(request.app, user_id)
+                intake_owner = getattr(request.state, "factory_intake_project_owner", None)
+                caps_enabled = enabled(request.app, intake_owner or user_id)
+                if intake_owner is not None and not caps_enabled:
+                    raise cap_not_preserved()
                 forwarding_cap = effective_level_cap(source.labels, forwarded=caps_enabled)
                 if context is not None and caps_enabled:
                     forwarding_cap = (
@@ -2379,22 +2380,17 @@ def register_events_routes(
         async def refuse_forwarding_unavailable() -> None:
             # Refuse before persisting: older startup drainers cannot revalidate Slack.
             if forwarding_source_id is not None:
-                current_source = await asyncio.to_thread(
-                    require_orchestration_source,
+                await asyncio.to_thread(
+                    require_orchestration_authorization,
                     cast(Request, request),
                     user_id,
                     conversation_store,
                     permission_store,
                     target_id=session_id,
                     manager_alias=manager_alias,
-                )
-                await asyncio.to_thread(
-                    peer_message_context,
-                    request.app.state,
-                    current_source,
-                    session_id,
                     input_available=False,
                 )
+
                 raise OmnigentError("Slack forwarding is not available", code=ErrorCode.FORBIDDEN)
 
         async def unless_forward_unavailable[T](attempt: Awaitable[T]) -> T:
@@ -2431,8 +2427,8 @@ def register_events_routes(
                 return None
             await refuse_forwarding_unavailable()
             if peer_message:
-                current_source = await asyncio.to_thread(
-                    require_orchestration_source,
+                await asyncio.to_thread(
+                    require_orchestration_authorization,
                     request,
                     user_id,
                     conversation_store,
@@ -2440,9 +2436,7 @@ def register_events_routes(
                     target_id=session_id,
                     manager_alias=manager_alias,
                 )
-                await asyncio.to_thread(
-                    peer_message_context, request.app.state, current_source, session_id
-                )
+
             # Identity is needed for deferred authorization; a saved task stays
             # accepted after later sharing.
             saved = await startup.enqueue(
@@ -4903,8 +4897,8 @@ def register_events_routes(
                     exc_info=True,
                 )
         if peer_message:
-            current_source = await asyncio.to_thread(
-                require_orchestration_source,
+            await asyncio.to_thread(
+                require_orchestration_authorization,
                 cast(Request, request),
                 user_id,
                 conversation_store,
@@ -4912,9 +4906,7 @@ def register_events_routes(
                 target_id=session_id,
                 manager_alias=manager_alias,
             )
-            await asyncio.to_thread(
-                peer_message_context, request.app.state, current_source, session_id
-            )
+
         start_fire_stage("prompt_prepare", session_id=session_id)
         pending_background_title = prepare_background_session_title(
             coordinator=background_title_coordinator,

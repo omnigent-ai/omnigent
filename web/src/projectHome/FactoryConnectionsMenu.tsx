@@ -33,11 +33,19 @@ const CreateScheduledTaskDialog = lazy(() =>
 const SOURCES = ["jira", "linear", "github", "pagerduty"] as const;
 type Source = (typeof SOURCES)[number];
 
+function sourceSummary(connections: ProjectConnections, provider: Source): string {
+  const source = connections.sources.find((item) => item.provider === provider);
+  if (!source) return connections.source_scan_complete ? "Not configured" : "Unknown";
+  const state = source.states.map((value) => value.replaceAll("_", " ")).join(", ");
+  return `${source.automation_count}${connections.source_scan_complete ? "" : "+"} configured${state ? ` · ${state}` : ""}`;
+}
+
 interface ConnectionsProps {
   projectId: string;
   projectName: string;
   initialStage?: { id: string; name: string };
   owner: boolean;
+  canManage?: boolean;
   slackAvailable?: boolean;
   compact?: boolean;
 }
@@ -45,6 +53,9 @@ interface ConnectionsProps {
 /** Queries live inside the open panel, so a closed control never starts polling. */
 export function FactoryConnectionsMenu(props: ConnectionsProps) {
   const info = useServerInfo();
+  const canManage =
+    props.owner ||
+    (props.canManage === true && info !== "loading" && info.factory_manager_connections === true);
   const automations = useAutomationsEnabled();
   const rebasePath = useRebasePath();
   const titleId = useId();
@@ -65,6 +76,7 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
     info !== "loading" &&
     info.scheduled_task_projects === true &&
     info.scheduled_task_session_modes === true &&
+    (props.owner || info.scheduled_task_trigger_headers === true) &&
     isFeatureEnabled(info, "session_orchestration");
   const sharedFactoryOn = useFactoryFeature();
   const factoryOn = props.owner ? isFeatureEnabled(info, "factory") : sharedFactoryOn;
@@ -106,9 +118,10 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
             Connections
           </h2>
           {open &&
-            (props.owner ? (
-              <OwnerConnections
+            (canManage ? (
+              <ManageConnections
                 {...props}
+                connections={connections.data}
                 sourcesAvailable={sourcesAvailable}
                 onSetup={(provider) => {
                   setOpen(false);
@@ -147,16 +160,21 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
             <DialogHeader>
               <DialogTitle>Connections · Slack channels</DialogTitle>
             </DialogHeader>
-            <FactorySlackLinksSettings projectId={props.projectId} canManage={props.owner} />
+            <FactorySlackLinksSettings
+              projectId={props.projectId}
+              canManage={canManage}
+              owner={props.owner}
+            />
           </DialogContent>
         </Dialog>
       )}
-      {props.owner && sourcesAvailable && source !== null && preset && (
+      {canManage && sourcesAvailable && source !== null && preset && (
         <Suspense fallback={<Spinner aria-label="Loading automation setup" />}>
           <CreateScheduledTaskDialog
             open
             initialTrigger={source}
             factoryIntakePreset
+            privateFactoryIntake={!props.owner}
             initialName={preset.name}
             initialPrompt={preset.instructions}
             initialProject={{ id: props.projectId, name: props.projectName }}
@@ -213,19 +231,11 @@ function ReaderConnections({
   return (
     <div className="space-y-1 pt-2 text-sm">
       {SOURCES.map((provider) => {
-        const configured = connections.sources.find((source) => source.provider === provider);
-        const state = configured?.states.map((value) => value.replaceAll("_", " ")).join(", ");
-        const stateSuffix = state ? ` · ${state}` : "";
-        let summary = connections.source_scan_complete ? "Not configured" : "Unknown";
-        if (configured) {
-          const more = connections.source_scan_complete ? "" : "+";
-          summary = `${configured.automation_count}${more} configured${stateSuffix}`;
-        }
         return (
           <div key={provider} className="flex items-start justify-between gap-3 border-t py-2">
             <div>
               <p className="font-medium">{triggerServiceName(provider)}</p>
-              <p className="text-muted-foreground">{summary}</p>
+              <p className="text-muted-foreground">{sourceSummary(connections, provider)}</p>
             </div>
           </div>
         );
@@ -257,22 +267,29 @@ function ReaderConnections({
   );
 }
 
-function OwnerConnections({
+function ManageConnections({
   projectId,
   initialStage,
   onSetup,
   onOpenSlackSettings,
   slackAvailable,
   sourcesAvailable,
+  connections,
 }: ConnectionsProps & {
   onSetup: (source: Source) => void;
   onOpenSlackSettings: () => void;
   sourcesAvailable: boolean;
+  connections: ProjectConnections | null | undefined;
 }) {
   return (
     <>
       {sourcesAvailable && (
-        <SourceConnections projectId={projectId} initialStage={initialStage} onSetup={onSetup} />
+        <SourceConnections
+          projectId={projectId}
+          initialStage={initialStage}
+          onSetup={onSetup}
+          connections={connections}
+        />
       )}
       <section aria-label="Slack" className="space-y-2 border-t pt-3 text-sm">
         <h3 className="font-medium">Slack</h3>
@@ -293,15 +310,17 @@ function SourceConnections({
   projectId,
   initialStage,
   onSetup,
+  connections,
 }: {
   projectId: string;
   initialStage?: { id: string; name: string };
   onSetup: (source: Source) => void;
+  connections: ProjectConnections | null | undefined;
 }) {
   const info = useServerInfo();
   const tasks = useScheduledTasks();
   const setupReasonId = useId();
-  const connections = info === "loading" ? [] : (info.enabled_connections ?? []);
+  const accountConnections = info === "loading" ? [] : (info.enabled_connections ?? []);
   return (
     <>
       <p className="text-sm text-muted-foreground">Your automations · Runs use your accounts.</p>
@@ -332,16 +351,17 @@ function SourceConnections({
         const rows = (tasks.data ?? []).filter(
           (task) =>
             task.viewerRole !== "viewer" &&
-            task.projectId === projectId &&
+            (task.projectId === projectId ||
+              decodeTriggerPrompt(task.prompt)?.factoryIntake?.projectId === projectId) &&
             task.sessionMode === "continue" &&
             triggerPromptSource(task.prompt) === provider,
         );
         const accountPath =
           provider === "github"
-            ? connections.includes("github")
+            ? accountConnections.includes("github")
               ? "/settings/integrations"
               : null
-            : connections.includes("mcp")
+            : accountConnections.includes("mcp")
               ? "/settings/mcp"
               : null;
         return (
@@ -351,6 +371,11 @@ function SourceConnections({
             className="space-y-2 border-t pt-3 text-sm"
           >
             <h3 className="font-medium">{triggerServiceName(provider)}</h3>
+            {connections && (
+              <p className="text-muted-foreground">
+                Project: {sourceSummary(connections, provider)}
+              </p>
+            )}
             {rows.map((task) => {
               const config = decodeTriggerPrompt(task.prompt);
               const scope =

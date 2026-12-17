@@ -96,24 +96,34 @@ function RepairNotice({ recovery }: { recovery: SlackManagerRecovery }) {
 export function FactorySlackLinksSettings({
   projectId,
   canManage,
+  owner,
 }: {
   projectId: string;
   canManage: boolean;
+  owner: boolean;
 }) {
   const info = useServerInfo();
   const sharedFactoryOn = useFactoryFeature();
-  const featureOn = canManage ? isFeatureEnabled(info, "factory") : sharedFactoryOn;
+  const featureOn = owner ? isFeatureEnabled(info, "factory") : sharedFactoryOn;
   return featureOn ? (
-    <ProjectSlackLinksSettings projectId={projectId} canManage={canManage} />
+    <ProjectSlackLinksSettings
+      projectId={projectId}
+      canManage={
+        owner || (canManage && info !== "loading" && info.factory_manager_connections === true)
+      }
+      owner={owner}
+    />
   ) : null;
 }
 
 function ProjectSlackLinksSettings({
   projectId,
   canManage,
+  owner,
 }: {
   projectId: string;
   canManage: boolean;
+  owner: boolean;
 }) {
   const settings = useQuery({
     queryKey: factoryKeys.optIn(projectId),
@@ -144,15 +154,17 @@ function ProjectSlackLinksSettings({
       </p>
     );
   }
-  return <EnabledSlackLinksSettings projectId={projectId} canManage={canManage} />;
+  return <EnabledSlackLinksSettings projectId={projectId} canManage={canManage} owner={owner} />;
 }
 
 function EnabledSlackLinksSettings({
   projectId,
   canManage,
+  owner,
 }: {
   projectId: string;
   canManage: boolean;
+  owner: boolean;
 }) {
   const queryClient = useQueryClient();
   const linksKey = factoryKeys.slackLinks(projectId);
@@ -255,7 +267,7 @@ function EnabledSlackLinksSettings({
     submit();
   };
 
-  if (canManage && links.error instanceof ApiError && links.error.status === 404) return null;
+  if (owner && links.error instanceof ApiError && links.error.status === 404) return null;
 
   return (
     <section className="flex flex-col gap-3 border-t pt-4" aria-labelledby={titleId}>
@@ -270,10 +282,16 @@ function EnabledSlackLinksSettings({
         </p>
       </div>
 
-      {canManage && (
+      {owner && (
         <p className="text-muted-foreground text-sm">
           Manage the watcher here. Open watcher shows its status and history. Start the Lead to
           receive requests.
+        </p>
+      )}
+      {canManage && !owner && (
+        <p className="text-muted-foreground text-sm">
+          Channel requests go to this project’s Lead. The watcher uses the project owner’s setup;
+          its session and history stay private.
         </p>
       )}
       {links.isPending ? (
@@ -308,10 +326,10 @@ function EnabledSlackLinksSettings({
                     {current.channel_name && current.team_id ? ` · ${current.team_id}` : ""}
                   </p>
                 )}
-                {canManage && current.manager_reason && (
+                {owner && current.manager_reason && (
                   <p className="text-muted-foreground text-xs">{current.manager_reason}</p>
                 )}
-                {canManage && current.manager_recovery && (
+                {owner && current.manager_recovery && (
                   <RepairNotice recovery={current.manager_recovery} />
                 )}
                 {canManage && current.manager_state === "needs_repair" && (
@@ -337,7 +355,7 @@ function EnabledSlackLinksSettings({
                     Repair
                   </Button>
                 )}
-                {canManage && current.manager_task_id && (
+                {owner && current.manager_task_id && (
                   <Link
                     to={`/tasks/${encodeURIComponent(current.manager_task_id)}`}
                     className="text-sm underline"

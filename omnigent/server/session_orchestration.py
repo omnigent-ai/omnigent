@@ -1,6 +1,7 @@
 """Owner-authorized orchestration with same-project Factory peer messaging."""
 
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from fastapi import Request
@@ -8,6 +9,7 @@ from fastapi import Request
 from omnigent.db.db_models import normalize_uuid
 from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.session_messaging import ForwardingDestination
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
@@ -251,6 +253,12 @@ def require_named_source_private(
     )
 
 
+@dataclass(frozen=True)
+class OrchestrationAuthorization:
+    source: Conversation
+    destination: ForwardingDestination | None
+
+
 def require_orchestration_source(
     request: Request,
     user_id: str | None,
@@ -260,6 +268,26 @@ def require_orchestration_source(
     target_id: str | None = None,
     manager_alias: bool = False,
 ) -> Conversation:
+    return require_orchestration_authorization(
+        request,
+        user_id,
+        conversations,
+        permissions,
+        target_id=target_id,
+        manager_alias=manager_alias,
+    ).source
+
+
+def require_orchestration_authorization(
+    request: Request,
+    user_id: str | None,
+    conversations: ConversationStore,
+    permissions: PermissionStore | None,
+    *,
+    target_id: str | None = None,
+    manager_alias: bool = False,
+    input_available: bool = True,
+) -> OrchestrationAuthorization:
     """Check the bound runner, private sender and optional destination.
 
     The destination accepts the caller's own session or one they can edit.
@@ -275,9 +303,11 @@ def require_orchestration_source(
     if not user_id or permissions is None:
         raise OmnigentError("Session orchestration requires ownership", code=ErrorCode.FORBIDDEN)
     request.state.factory_message_project_active = False
+    request.state.factory_intake_project_owner = None
     target_root: Conversation | None = None
     project_message = False
     ownership_cache: dict[str, Conversation | None] = {}
+    destination: ForwardingDestination | None = None
 
     def destination_root() -> Conversation:
         nonlocal target_root
@@ -342,15 +372,48 @@ def require_orchestration_source(
             )
     if target_id is not None:
         from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
+        from omnigent.factory.source_intake import INTAKE_TARGET_LABEL
 
-        if source.labels.get(MANAGER_TARGET_LABEL) and not manager_alias:
+        intake = bool(source.labels.get(INTAKE_TARGET_LABEL))
+        if (source.labels.get(MANAGER_TARGET_LABEL) or intake) and not manager_alias:
             raise OmnigentError(
-                "Associated Slack managers must message lead or orchestrator",
+                "Associated intake sessions must message lead or orchestrator",
                 code=ErrorCode.FORBIDDEN,
             )
         # Resolve the manager's live router before checking a stale destination,
         # so a stopped router produces the dedicated, retryable refusal.
-        peer_message_context(request.app.state, source, target_id)
+        destination = peer_message_destination(
+            request.app.state, source, target_id, input_available=input_available
+        )
+        if intake:
+            from omnigent.server.routes._auth_helpers import require_access_and_level_sync
+
+            if (
+                destination is None
+                or not destination.source_intake
+                or destination.intake_authorization is None
+                or destination.conversation is None
+            ):
+                raise OmnigentError("Project intake is unavailable", code=ErrorCode.FORBIDDEN)
+            authorization = destination.intake_authorization
+            access = require_access_and_level_sync(
+                user_id,
+                target_id,
+                LEVEL_EDIT,
+                permissions,
+                conversations,
+                conversation=destination.conversation,
+                project_level_resolver=lambda conversation, own_level: authorization.session_level(
+                    request.app.state.factory, user_id, target_id, conversation, own_level
+                ),
+            )
+            target = access.conversation or destination.conversation
+            if target is None or target.archived or is_session_closed(target.labels, target.title):
+                raise OmnigentError("Project intake is unavailable", code=ErrorCode.FORBIDDEN)
+            # Only the cap gate uses the project owner; the Manager remains the sender.
+            request.state.factory_intake_project_owner = authorization.project.user_id
+            request.state.factory_same_project_message = False
+            return OrchestrationAuthorization(source, destination)
         target = destination_root()
         if source.id == normalize_uuid(target_id):
             raise OmnigentError("Choose another session", code=ErrorCode.INVALID_INPUT)
@@ -360,7 +423,7 @@ def require_orchestration_source(
             and source_root.project_id
             and source_root.project_id == target.project_id
         )
-    return source
+    return OrchestrationAuthorization(source, destination)
 
 
 def orchestration_message(
@@ -394,8 +457,17 @@ def orchestration_message(
 def peer_message_context(
     state: Any, source: Conversation, target_id: str, *, input_available: bool = True
 ) -> str | None:
+    destination = peer_message_destination(
+        state, source, target_id, input_available=input_available
+    )
+    return destination.context if destination is not None else None
+
+
+def peer_message_destination(
+    state: Any, source: Conversation, target_id: str, *, input_available: bool = True
+) -> ForwardingDestination | None:
     """Apply the associated manager's restriction after ordinary source verification."""
-    from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL, forwarding_context
+    from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL, forwarding_destination
 
     if source.labels.get(MANAGER_TARGET_LABEL) and (
         not state.feature_flags.enabled(Feature.SESSION_ORCHESTRATION)
@@ -403,12 +475,12 @@ def peer_message_context(
     ):
         raise OmnigentError("Messaging other sessions is disabled", code=ErrorCode.FORBIDDEN)
 
-    return forwarding_context(
+    return forwarding_destination(
         getattr(state, "factory", None),
         getattr(state, "scheduled_task_store", None),
         source,
-        target_id,
         input_available=input_available,
+        target_id=target_id,
     )
 
 
