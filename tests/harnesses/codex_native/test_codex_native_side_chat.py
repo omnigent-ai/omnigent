@@ -906,6 +906,7 @@ async def test_side_effort_reset_without_live_model_does_not_submit() -> None:
         ("unconfigured", "parent-before", True),
         ("mismatch", "parent-before", True),
         ("policy", "parent-before", True),
+        ("retry-refused", "parent-before", True),
     ],
     ids=[
         "live",
@@ -917,6 +918,7 @@ async def test_side_effort_reset_without_live_model_does_not_submit() -> None:
         "provider-unconfigured",
         "provider-mismatch",
         "provider-policy-conflict",
+        "provider-retry-refused",
     ],
 )
 async def test_resume_side_chat_keeps_its_thread_and_saved_context(
@@ -1002,6 +1004,13 @@ async def test_resume_side_chat_keeps_its_thread_and_saved_context(
         parent_session_id="conv_parent", child_usage_baseline_dir=tmp_path
     )
     calls: list[tuple[str, _JsonObject]] = []
+    retry_error = CodexAppServerResponseError(
+        {
+            "code": -32600,
+            "message": "provider still refused",
+            "data": {"type": "modelProviderMismatch", "currentModelProvider": "required_provider"},
+        }
+    )
 
     async def request(method: str, params: _JsonObject) -> _JsonObject:
         assert state.session_for_child_thread(thread_id) == "conv_side"
@@ -1037,10 +1046,13 @@ async def test_resume_side_chat_keeps_its_thread_and_saved_context(
                     },
                 },
             }
-            raise CodexAppServerResponseError({"code": -32600, **errors[failure]})
+            error_kind = "mismatch" if failure == "retry-refused" else failure
+            raise CodexAppServerResponseError({"code": -32600, **errors[error_kind]})
         if method == "thread/resume" and "path" in params:
             assert state.child_usage_baselines[thread_id] == (0, 0, 0)
             assert read_child_usage_baselines(tmp_path)[thread_id] == (0, 0, 0)
+            if failure == "retry-refused":
+                raise retry_error
         return {"result": {"thread": {"id": thread_id}}}
 
     codex_client = SimpleNamespace(request=request)
@@ -1057,15 +1069,23 @@ async def test_resume_side_chat_keeps_its_thread_and_saved_context(
                 assert state.session_for_child_thread(thread_id) is None
                 assert len([method for method, _ in calls if method == "thread/resume"]) == 1
                 return
-            await side_chat.resume_side_chat(tmp_path, "conv_side")
-            await side_chat.resume_side_chat(tmp_path, "conv_side")
+            if failure == "retry-refused":
+                with pytest.raises(CodexAppServerResponseError) as raised:
+                    await side_chat.resume_side_chat(tmp_path, "conv_side")
+                assert raised.value is retry_error
+            else:
+                await side_chat.resume_side_chat(tmp_path, "conv_side")
+                await side_chat.resume_side_chat(tmp_path, "conv_side")
         finally:
             side_chat.unregister_side_chat_forwarder(tmp_path, codex_client)
 
     resume_calls = [params for method, params in calls if method == "thread/resume"]
     assert len(resume_calls) == (2 if failure else 1)
-    assert state.session_for_child_thread(thread_id) == "conv_side"
-    assert not state.needs_child_thread_backfill(thread_id)
+    if failure == "retry-refused":
+        assert state.session_for_child_thread(thread_id) is None
+    else:
+        assert state.session_for_child_thread(thread_id) == "conv_side"
+        assert not state.needs_child_thread_backfill(thread_id)
     expected_baseline = (0, 0, 0) if failure else (400, 200, 100)
     assert state.child_usage_baselines[thread_id] == expected_baseline
     assert read_child_usage_baselines(tmp_path)[thread_id] == expected_baseline
@@ -1075,7 +1095,9 @@ async def test_resume_side_chat_keeps_its_thread_and_saved_context(
         assert params["excludeTurns"] is True
         records = [json.loads(line) for line in Path(params["path"]).read_text().splitlines()]
         expected_provider = (
-            "required_provider" if failure in {"mismatch", "policy"} else "provider_override"
+            "required_provider"
+            if failure in {"mismatch", "policy", "retry-refused"}
+            else "provider_override"
         )
         assert records[0]["payload"]["model_provider"] == expected_provider
         if failure != "missing":
@@ -1354,64 +1376,3 @@ async def test_resume_side_chat_restamps_local_history_fallback(
     assert request.await_args_list[-1].args[1]["modelProvider"] == "new_provider"
     assert request.await_args_list[-1].args[1]["path"] == str(path)
     assert read_child_usage_baselines(tmp_path)[thread_id] == (0, 0, 0)
-
-
-@pytest.mark.asyncio
-async def test_resume_side_chat_provider_recovery_retries_only_once(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    child = {
-        "id": "conv_side",
-        "kind": "sub_agent",
-        "parent_session_id": "conv_parent",
-        "labels": {
-            "omnigent.wrapper": "codex-native-ui-subagent",
-            "omnigent.codex_native.subagent_thread_id": "thread_side",
-            "omnigent.codex_native.agent_nickname": "Side chat",
-        },
-    }
-    rollout = tmp_path / "rollout.jsonl"
-    rollout.write_text(
-        json.dumps({"type": "session_meta", "payload": {"model_provider": "old"}}) + "\n"
-    )
-    monkeypatch.setattr(
-        side_chat, "_rebuild_side_chat_rollout", AsyncMock(return_value=(rollout, "new"))
-    )
-    refusal = CodexAppServerResponseError(
-        {
-            "code": -32600,
-            "message": "provider mismatch",
-            "data": {
-                "type": "modelProviderMismatch",
-                "modelProvider": "old",
-                "currentModelProvider": "new",
-            },
-        }
-    )
-    retry_error = CodexAppServerResponseError(
-        {
-            "code": -32600,
-            "message": "provider still refused",
-            "data": {"type": "modelProviderMismatch", "currentModelProvider": "new"},
-        }
-    )
-    request = AsyncMock(side_effect=[refusal, retry_error])
-    codex_client: Any = SimpleNamespace(request=request)
-    state = fwd._CodexForwarderState(
-        parent_session_id="conv_parent", child_usage_baseline_dir=tmp_path
-    )
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(lambda request: httpx.Response(200, json=child)),
-        base_url="http://test",
-    ) as ap_client:
-        side_chat.register_side_chat_forwarder(
-            tmp_path, codex_client=codex_client, ap_client=ap_client, forwarder_state=state
-        )
-        try:
-            with pytest.raises(CodexAppServerResponseError) as raised:
-                await side_chat.resume_side_chat(tmp_path, "conv_side")
-            assert raised.value is retry_error
-        finally:
-            side_chat.unregister_side_chat_forwarder(tmp_path, codex_client)
-    assert request.await_count == 2
-    assert state.session_for_child_thread("thread_side") is None
