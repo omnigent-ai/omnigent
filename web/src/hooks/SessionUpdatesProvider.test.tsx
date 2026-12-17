@@ -31,6 +31,7 @@ import {
 } from "@/lib/sessionMute";
 import { childSessionsQueryKey } from "@/hooks/useChildSessions";
 import { commentsQueryKey } from "@/hooks/useComments";
+import { sessionDescendantsQueryKey } from "@/hooks/useSessionDescendants";
 
 // Mock the socket transport so setWatched is observable and start/stop are
 // inert. subscribe/subscribeStatus return no-op unsubscribers.
@@ -1985,6 +1986,43 @@ describe("SessionUpdatesProvider sub-agent tree refetches", () => {
       ([filters]) => JSON.stringify((filters as { queryKey?: unknown })?.queryKey) === key,
     );
   }
+
+  it("refreshes a tree without scanning the query cache per child or parent", async () => {
+    const client = new QueryClient();
+    const parents = Array.from({ length: 10 }, (_, i) => {
+      const id = `conv_${i}`;
+      const children = Array.from({ length: 10 }, (_child, j) => `${id}_child_${j}`);
+      return {
+        id,
+        rows: children.map((child) => childRow(child, id)),
+        fetchChildren: mountChildList(client, id, children),
+      };
+    });
+    seedConversations(
+      client,
+      parents.map(({ id }) => id),
+    );
+    const rows = parents.flatMap((parent) => parent.rows);
+    const unrelated = mountChildList(client, "other", ["other_child"]);
+    const descendants = sessionDescendantsQueryKey(parents[0].id);
+    client.setQueryData(descendants, { rows: [] });
+    renderProvider(client, ["/"]);
+    const handler = frameHandler();
+    const scans = vi.spyOn(client.getQueryCache(), "getAll");
+    onTestFinished(() => scans.mockRestore());
+
+    act(() => handler({ type: "snapshot", items: rows.slice(0, 1) }));
+    const singleRowScans = scans.mock.calls.length;
+    await waitFor(() => expect(parents[0].fetchChildren).toHaveBeenCalledTimes(1));
+    parents[0].fetchChildren.mockClear();
+    scans.mockClear();
+    act(() => handler({ type: "snapshot", items: rows }));
+
+    expect(scans.mock.calls.length).toBeLessThanOrEqual(singleRowScans);
+    for (const { fetchChildren } of parents) expect(fetchChildren).toHaveBeenCalledTimes(1);
+    expect(unrelated).not.toHaveBeenCalled();
+    expect(client.getQueryState(descendants)?.isInvalidated).toBe(false);
+  });
 
   it("does not refetch a mounted child list when a snapshot restates unchanged rows", async () => {
     const client = new QueryClient();
