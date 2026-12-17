@@ -8,7 +8,13 @@ from unittest.mock import AsyncMock
 import pytest
 import tomlkit
 
-from omnigent.errors import ErrorCategory, ErrorImpact, classify_exception
+from omnigent.errors import (
+    ErrorCategory,
+    ErrorCode,
+    ErrorImpact,
+    OmnigentError,
+    classify_exception,
+)
 from omnigent.harnesses.codex_native import app_server, launch_args
 from omnigent.harnesses.codex_native.launch_args import (
     absolute_codex_path,
@@ -734,3 +740,52 @@ def test_reject_reserved_codex_transport_args_allows(allowed_args: list[str]) ->
     )
     # Omnigent still appends exactly its own single attach.
     assert result[-2:] == ["--remote", "ws://127.0.0.1:9876"]
+
+
+@pytest.mark.parametrize("args", [("--permission-mode", "auto"), ("--permission-mode=plan",)])
+def test_claude_permission_mode_rejected_before_codex_launch(args: tuple[str, ...]) -> None:
+    with pytest.raises(OmnigentError, match="--permission-mode") as caught:
+        app_server.build_codex_remote_args(
+            codex_args=args, thread_id=None, remote_url="ws://127.0.0.1:9876"
+        )
+    assert caught.value.code == ErrorCode.HARNESS_NOT_CONFIGURED
+    assert "Claude Code" in str(caught.value)
+    assert "without" in str(caught.value)
+
+
+@pytest.mark.parametrize("args", [("-p", "work"), ("--", "--permission-mode")])
+def test_codex_args_allow_profile_and_prompt_permission_mode(args: tuple[str, ...]) -> None:
+    app_server.build_codex_remote_args(
+        codex_args=args, thread_id=None, remote_url="ws://127.0.0.1:9876"
+    )
+
+
+def test_codex_args_allow_permission_mode_as_option_value() -> None:
+    app_server.build_codex_remote_args(
+        codex_args=("--model", "--permission-mode"),
+        thread_id=None,
+        remote_url="ws://127.0.0.1:9876",
+    )
+
+
+def test_server_rejects_claude_permission_mode_before_cli_discovery(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def unexpected_discovery() -> None:
+        pytest.fail("invalid saved arguments must fail before preparing an app-server")
+
+    monkeypatch.setattr(app_server, "_find_codex_cli", unexpected_discovery)
+    with pytest.raises(OmnigentError, match="--permission-mode") as caught:
+        app_server.build_codex_native_server(
+            socket_path=tmp_path / "codex.sock",
+            codex_home=tmp_path / "codex-home",
+            cwd=tmp_path,
+            model=None,
+            profile=None,
+            bridge_dir=tmp_path / "bridge",
+            ap_server_url=None,
+            ap_auth_headers={},
+            terminal_launch_args=("--permission-mode", "auto"),
+        )
+    assert caught.value.code == ErrorCode.HARNESS_NOT_CONFIGURED
+    assert isinstance(caught.value, ValueError)

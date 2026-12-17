@@ -6,7 +6,7 @@ import copy
 import os
 import re
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -131,30 +131,51 @@ _RESERVED_CODEX_TRANSPORT_TOKENS = frozenset(
 )
 
 
-def reserved_codex_transport_arg(args: Sequence[str]) -> str | None:
-    """Return the first pass-through Codex arg that selects or attaches the runner-owned transport.
-
-    Scoped to Codex (the runner owns ``app-server``/``--listen``/``--remote``);
-    option *values* are never flagged (``--model app-server`` passes), and tokens
-    after a ``--`` prompt separator are left alone.
-
-    :param args: Caller pass-through Codex CLI args (``terminal_launch_args``).
-    :returns: The reserved token, e.g. ``"app-server"``, or ``None``.
-    """
+def _codex_argument_indices(args: Sequence[str]) -> Iterator[int]:
+    """Visit arguments before the prompt separator, excluding option values."""
     index = 0
-    while index < len(args):
+    while index < len(args) and args[index] != "--":
         arg = args[index]
-        if arg == "--":
-            break
-        if arg.split("=", 1)[0] in _CODEX_VALUE_FLAGS:
-            # Skip the option and its value (an attached ``=`` form carries its own).
-            index += 1 if "=" in arg else 2
-            continue
-        token = arg.split("=", 1)[0]
+        yield index
+        if arg.split("=", 1)[0] in _CODEX_VALUE_FLAGS and "=" not in arg:
+            index += 2
+        else:
+            index += 1
+
+
+def reserved_codex_transport_arg(args: Sequence[str]) -> str | None:
+    """Return a runner-owned transport token, excluding values and prompt text."""
+    for index in _codex_argument_indices(args):
+        token = args[index].split("=", 1)[0]
         if token in _RESERVED_CODEX_TRANSPORT_TOKENS:
             return token
-        index += 1
     return None
+
+
+def without_codex_flag(args: Sequence[str], flag: str) -> list[str]:
+    """Remove a boolean flag without removing option values or prompt text."""
+    drop = {index for index in _codex_argument_indices(args) if args[index] == flag}
+    return [arg for index, arg in enumerate(args) if index not in drop]
+
+
+class CodexPermissionModeArgsError(OmnigentError, ValueError):
+    """A Claude Code permission flag cannot configure Codex."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "--permission-mode is a Claude Code flag that Codex does not accept. "
+            "Start the Codex session without it, or select the mode in the UI.",
+            code=ErrorCode.HARNESS_NOT_CONFIGURED,
+        )
+
+
+def reject_claude_permission_mode(args: Sequence[str]) -> None:
+    """Reject a Claude Code permission flag that Codex cannot interpret."""
+    if any(
+        args[index].split("=", 1)[0] == "--permission-mode"
+        for index in _codex_argument_indices(args)
+    ):
+        raise CodexPermissionModeArgsError()
 
 
 class CodexTransportArgsError(OmnigentError, ValueError):

@@ -67,10 +67,12 @@ from omnigent.harnesses.codex_native.launch_args import (
     codex_workspace_roots,
     materialize_codex_config_profile,
     read_codex_mcp_servers,
+    reject_claude_permission_mode,
     reject_reserved_codex_transport_args,
     validate_codex_config_profile_state,
     without_codex_add_dirs,
     without_codex_config_profile,
+    without_codex_flag,
     without_codex_positional_prompt,
 )
 from omnigent.harnesses.codex_native.process_registry import (
@@ -4569,6 +4571,7 @@ def build_codex_native_server(
     :raises ValueError: If launch arguments select the runner-owned transport.
     """
     reject_reserved_codex_transport_args(terminal_launch_args)
+    reject_claude_permission_mode(terminal_launch_args)
     resolved_codex = codex_path or _find_codex_cli()
     if not resolved_codex:
         raise ImportError(
@@ -6215,6 +6218,7 @@ def build_codex_remote_args(
     # below; reject caller pass-through args that would re-select or re-attach
     # that transport (e.g. ``codex app-server … --remote``, which clap rejects).
     reject_reserved_codex_transport_args(codex_args)
+    reject_claude_permission_mode(codex_args)
     if thread_id is not None:
         # Codex submits a positional ahead of ``resume`` as a new prompt to the
         # resumed thread; the persisted launch prompt was meant for the first start.
@@ -6234,7 +6238,14 @@ def build_codex_remote_args(
         passthrough = normalize_codex_permission_launch_args(codex_args)
     passthrough = without_codex_config_profile(passthrough)
     if bypass_hook_trust:
-        passthrough = [_CODEX_BYPASS_HOOK_TRUST_FLAG, *passthrough]
+        configured_codex_args = tuple(
+            without_codex_flag(configured_codex_args, _CODEX_BYPASS_HOOK_TRUST_FLAG)
+        )
+        passthrough = without_codex_flag(passthrough, _CODEX_BYPASS_HOOK_TRUST_FLAG)
+        if "--" in configured_codex_args:
+            configured_codex_args = (_CODEX_BYPASS_HOOK_TRUST_FLAG, *configured_codex_args)
+        else:
+            passthrough = [_CODEX_BYPASS_HOOK_TRUST_FLAG, *passthrough]
     if thread_id is None:
         # Codex refuses --add-dir with --remote; app-server startup writes
         # those roots into the private config (see CodexNativeAppServer.start).

@@ -2225,6 +2225,71 @@ def test_build_codex_remote_args_bypass_hook_trust_with_resume() -> None:
     assert args.index("--dangerously-bypass-hook-trust") < args.index("resume")
 
 
+@pytest.mark.parametrize("thread_id", [None, "thread-abc"])
+@pytest.mark.parametrize("source", ["codex_args", "configured_codex_args", "both"])
+def test_build_codex_remote_args_deduplicates_hook_trust(
+    thread_id: str | None, source: str
+) -> None:
+    flag = "--dangerously-bypass-hook-trust"
+    args = codex_native_app_server.build_codex_remote_args(
+        codex_args=(flag,) if source in {"codex_args", "both"} else (),
+        configured_codex_args=(flag,) if source in {"configured_codex_args", "both"} else (),
+        thread_id=thread_id,
+        remote_url="ws://127.0.0.1:9876",
+        bypass_hook_trust=True,
+    )
+    assert args.count(flag) == 1
+
+
+def test_build_codex_remote_args_keeps_user_hook_trust_without_bypass() -> None:
+    flag = "--dangerously-bypass-hook-trust"
+    args = codex_native_app_server.build_codex_remote_args(
+        codex_args=(flag,),
+        thread_id=None,
+        remote_url="ws://127.0.0.1:9876",
+        bypass_hook_trust=False,
+    )
+    assert args.count(flag) == 1
+
+
+def test_build_codex_remote_args_preserves_hook_trust_after_separator() -> None:
+    flag = "--dangerously-bypass-hook-trust"
+    args = codex_native_app_server.build_codex_remote_args(
+        codex_args=(flag, "--", flag),
+        thread_id=None,
+        remote_url="ws://127.0.0.1:9876",
+        bypass_hook_trust=True,
+    )
+    separator = args.index("--")
+    assert args[:separator].count(flag) == 1
+    assert args[separator + 1] == flag
+
+
+def test_build_codex_remote_args_preserves_configured_prompt_flag() -> None:
+    flag = "--dangerously-bypass-hook-trust"
+    args = codex_native_app_server.build_codex_remote_args(
+        codex_args=(),
+        configured_codex_args=(flag, "--", flag),
+        thread_id=None,
+        remote_url="ws://127.0.0.1:9876",
+        bypass_hook_trust=True,
+    )
+    separator = args.index("--")
+    assert args[:separator].count(flag) == 1
+    assert args[separator + 1] == flag
+
+
+def test_build_codex_remote_args_keeps_hook_trust_as_option_value() -> None:
+    flag = "--dangerously-bypass-hook-trust"
+    args = codex_native_app_server.build_codex_remote_args(
+        codex_args=("--model", flag),
+        thread_id=None,
+        remote_url="ws://127.0.0.1:9876",
+        bypass_hook_trust=True,
+    )
+    assert args[args.index("--model") + 1] == flag
+
+
 def test_build_codex_remote_args_bypass_hook_trust_default_false() -> None:
     """``bypass_hook_trust`` defaults to ``False``; flag is absent."""
     args = codex_native_app_server.build_codex_remote_args(
