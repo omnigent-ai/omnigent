@@ -12756,6 +12756,79 @@ it.each([
   expect(activity?.lines.map((line) => line.title) ?? []).toEqual(titles);
 });
 
+describe("Rules sharing", () => {
+  it.each([
+    { owner: true, level: LEVEL_MANAGE, label: "Owner", shares: "empty" },
+    { owner: false, level: LEVEL_MANAGE, label: "Manager", shares: "empty" },
+    { owner: false, level: LEVEL_MANAGE, label: "Manager", shares: "populated" },
+    { owner: false, level: LEVEL_MANAGE, label: "Manager", shares: "continuation" },
+    { owner: false, level: LEVEL_READ, label: "Viewer", shares: "denied" },
+    { owner: false, level: LEVEL_EDIT, label: "Editor", shares: "denied" },
+  ])(
+    "shows caller identity and explicit grants: $label, $shares",
+    async ({ owner, level, label, shares }) => {
+      const recorded = serve({
+        owned: owner,
+        level,
+        betaAvailable: true,
+        override: (_method, path, _body, url) => {
+          if (path !== `/v1/projects/${PROJECT_ID}/factory/shares`) return undefined;
+          return [
+            200,
+            {
+              data:
+                shares === "populated" || url.searchParams.has("after")
+                  ? [{ user_id: "viewer@example.test", level: "viewer", factory_enabled: true }]
+                  : [],
+              next_cursor:
+                shares === "continuation" && !url.searchParams.has("after") ? "access-next" : null,
+            },
+          ];
+        },
+      });
+      const client = renderHome(true, "/projects/Payments?tab=rules&rules_section=people", {
+        sidebar: owner,
+      });
+      const section = within(await screen.findByRole("region", { name: "Ownership & access" }));
+      expect(
+        section.getByText(
+          `${owner ? "You own this project." : "You do not own this project."} Your access: ${label}.`,
+        ),
+      ).toBeVisible();
+      if (shares === "denied") {
+        expect(
+          section.getByText("Only a Manager or the owner can view shared access."),
+        ).toBeVisible();
+        expect(recorded.filter(({ path }) => path.includes("/factory/shares"))).toEqual([]);
+      } else {
+        await section.findByText("The owner has implicit access and is not listed here.");
+        expect(section.queryByText(/Loaded shares/)).toBeNull();
+        if (shares !== "populated") {
+          expect(
+            section.getByText(
+              shares === "continuation" ? "No explicit shares loaded yet." : "No explicit shares.",
+            ),
+          ).toBeVisible();
+          expect(section.queryByRole("list")).toBeNull();
+          expect(section.queryByText("Explicit shared-access grants:")).toBeNull();
+        }
+        if (shares === "continuation") {
+          expect(section.queryByText("No explicit shares.")).toBeNull();
+          fireEvent.click(section.getByRole("button", { name: "Load more access" }));
+        }
+        if (shares !== "empty") {
+          expect(await section.findByText("viewer@example.test · viewer")).toBeVisible();
+          expect(section.getByText("Explicit shared-access grants:")).toBeVisible();
+          expect(section.getAllByRole("listitem")).toHaveLength(1);
+          expect(section.queryByText(/No explicit shares/)).toBeNull();
+        }
+        expect(section.queryByRole("button", { name: "Load more access" })).toBeNull();
+      }
+      client.clear();
+    },
+  );
+});
+
 describe("Rules contents", () => {
   const rows = [
     { level: LEVEL_READ, owner: false },

@@ -34,6 +34,7 @@ import { useScrollRestore } from "./useScrollRestore";
 import { useEditorAutoSave } from "./useEditorAutoSave";
 import { MarkdownCommentPlugin } from "./MarkdownCommentPlugin";
 import { MarkdownLinkBubble } from "./MarkdownLinkBubble";
+import { LinkFormShortcut } from "./markdownLinkEdit";
 import { MarkdownSearchBar } from "./MarkdownSearchBar";
 import {
   createCommentDecorationExtension,
@@ -354,6 +355,7 @@ function MarkdownRichTextViewerInner({
       createCommentDecorationExtension(commentStateRef),
       createSearchDecorationExtension(searchStateRef),
       MarkdownClipboard,
+      LinkFormShortcut,
     ],
     // commentStateRef is stable and a path change remounts this component
     // (editorKey), so the closed-over conversationId/path can't go stale;

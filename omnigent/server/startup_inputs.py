@@ -52,6 +52,7 @@ from omnigent.stores.conversation_store import (
     PENDING_INPUT_RESPONSE_ID,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     STARTUP_LABEL,
+    STARTUP_WITHDRAWN,
     ConversationNotFoundError,
     ConversationStore,
     DeliveryClaim,
@@ -62,10 +63,6 @@ from omnigent.stores.host_store import host_is_live
 from omnigent.util.backoff import retry_delay
 
 _logger = logging.getLogger(__name__)
-# Terminal startup state of a launch withdrawn before it ran (a refused or
-# superseded move). Nothing queues behind it, and an input admitted just before
-# it was set settles itself when it sees it.
-STARTUP_WITHDRAWN = "withdrawn"
 # The move claim a startup was withdrawn or failed under. A move settles while
 # it still holds the session, so a message held for it can be saved after; this
 # tells that message the startup is settled, while a later move's claim, held
@@ -877,8 +874,9 @@ class ManagedStartupInputs:
         The session keeps running where it is (its old host, or one that took
         it before the sandbox was ready). Messages held for the sandbox were
         never sent: they are failed with *message* so the user can send them
-        again. The startup becomes :data:`STARTUP_WITHDRAWN` first, so later
-        messages reach that host and one admitted meanwhile settles itself.
+        again. A pending startup becomes :data:`STARTUP_WITHDRAWN` first, so
+        later messages reach that host and one admitted meanwhile settles itself.
+        A create withdrawn after a failed attach keeps that failure.
 
         :param session_id: The session the launch was for.
         :param message: Transcript note for the held messages, e.g. why they
@@ -886,11 +884,22 @@ class ManagedStartupInputs:
         :param move_claim: The claim of the move whose launch this was, or
             ``None`` for a create's launch.
         """
-        labels = {STARTUP_LABEL: STARTUP_WITHDRAWN}
-        if move_claim is not None:
-            labels[STARTUP_SETTLED_BY_LABEL] = move_claim
         with contextlib.suppress(ConversationNotFoundError):
-            await asyncio.to_thread(self.conversations.set_labels, session_id, labels)
+            if move_claim is None:
+                # A late create must not overwrite another replica's failed attach.
+                await asyncio.to_thread(
+                    self.conversations.replace_label_if,
+                    session_id,
+                    STARTUP_LABEL,
+                    expected="pending",
+                    value=STARTUP_WITHDRAWN,
+                )
+            else:
+                await asyncio.to_thread(
+                    self.conversations.set_labels,
+                    session_id,
+                    {STARTUP_LABEL: STARTUP_WITHDRAWN, STARTUP_SETTLED_BY_LABEL: move_claim},
+                )
         undelivered = False
         for item in await asyncio.to_thread(self.conversations.list_pending_inputs, session_id):
             if item.status == "in_progress":

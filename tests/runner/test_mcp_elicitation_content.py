@@ -26,6 +26,7 @@ import httpx
 import pytest
 from mcp.types import ElicitRequestFormParams, ErrorData
 
+from omnigent.planes.routes import iter_effective_routes
 from omnigent.runner import pending_approvals
 from omnigent.runner.mcp_manager import RunnerMcpManager
 from omnigent.tools._elicitation_schema import build_accept_content_from_schema
@@ -500,8 +501,8 @@ async def test_reconnecting_session_stream_replays_only_unanswered_forms(
     )
     endpoint = next(
         route.endpoint
-        for route in app.routes
-        if getattr(route, "path", None) == "/v1/sessions/{session_id}/stream"
+        for route in iter_effective_routes(app.routes)
+        if route.path == "/v1/sessions/{session_id}/stream"
     )
     pending_elicitations.reset_for_tests()
     transport = httpx.ASGITransport(app=app)
@@ -620,8 +621,8 @@ async def test_dead_sdk_harness_drops_only_its_own_pending_forms(
         app.state.drain_session_streams()
         endpoint = next(
             route.endpoint
-            for route in app.routes
-            if getattr(route, "path", None) == "/v1/sessions/{session_id}/stream"
+            for route in iter_effective_routes(app.routes)
+            if route.path == "/v1/sessions/{session_id}/stream"
         )
         stream = (await endpoint(SESSION)).body_iterator
         await anext(stream)

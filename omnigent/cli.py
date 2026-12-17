@@ -8689,6 +8689,14 @@ def session_import(input_path: str, title: str | None, server: str | None) -> No
     metavar="NAME",
     help="Sandbox provider for --host-type managed, e.g. modal. Defaults to the server's first.",
 )
+@click.option(
+    "--mcp-service",
+    "mcp_services",
+    multiple=True,
+    metavar="SERVICE_ID",
+    help="Enable a server-configured MCP registry service; repeat for several. "
+    "List them with GET /v1/mcp-registry/services.",
+)
 @click.option("-m", "--message", default=None, help="First message to queue.")
 @click.option(
     "--message-file",
@@ -8714,6 +8722,7 @@ def session_create(
     host_id: str | None,
     host_type: Literal["external", "managed"],
     sandbox_provider: str | None,
+    mcp_services: tuple[str, ...],
     message: str | None,
     message_file: TextIO | None,
     server: str | None,
@@ -8735,6 +8744,7 @@ def session_create(
       omnigent session create --agent codex --project-id proj_123 --message-file task.md
       id=$(omnigent session create --agent claude --permission-mode auto --message-file -)
       omnigent session create --agent-id ag_123 --host-type managed --workspace https://github.com/org/repo#main
+      omnigent session create --agent claude --mcp-service github --mcp-service jira -m "Triage"
     """
 
     from omnigent.chat import _remote_headers
@@ -8835,6 +8845,7 @@ def session_create(
             host_type=host_type,
             sandbox_provider=sandbox_provider,
             initial_message=initial_message,
+            mcp_registry_services=mcp_services,
         )
         session_id = create_session(client, spec)
 

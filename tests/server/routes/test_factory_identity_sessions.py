@@ -658,6 +658,97 @@ async def test_a_session_started_as_an_identity_takes_its_overrides_label_and_bi
     assert conversations.get_conversation(parent_id).host_id == parent_host_id
 
 
+@pytest.mark.parametrize(
+    ("name", "spec", "project", "role", "override", "expected"),
+    [
+        (
+            CLAUDE_NATIVE_AGENT_NAME,
+            "claude-native",
+            "claude-native",
+            "codex-native",
+            None,
+            "codex-native",
+        ),
+        (CODEX_NATIVE_AGENT_NAME, "codex-native", None, "claude-native", None, "claude-native"),
+        (CLAUDE_NATIVE_AGENT_NAME, "claude-native", "codex-native", None, None, "codex-native"),
+        (CLAUDE_NATIVE_AGENT_NAME, "codex-native", None, None, None, "codex-native"),
+        (CLAUDE_NATIVE_AGENT_NAME, "load-error", None, None, None, "claude-native"),
+        ("sdk-parent", "claude-sdk", None, None, None, "codex-native"),
+        ("role-agent", "claude-sdk", None, "codex-native", "acp:goose", "acp:goose"),
+        (CLAUDE_NATIVE_AGENT_NAME, "claude-native", None, None, "unsupported", None),
+    ],
+)
+async def test_role_setup_and_boot_select_the_same_harness(
+    client_for: Any,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    spec: str,
+    project: str | None,
+    role: str | None,
+    override: str | None,
+    expected: str | None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from unittest.mock import patch
+
+    from omnigent.native.native_coding_agents import native_coding_agent_for_harness
+    from omnigent.server.routes._sessions import orchestration
+
+    child = name == "sdk-parent"
+    agent_id = SDK_PARENT_AGENT_ID if child else IDENTITY_AGENT_ID
+    if name.endswith("-native-ui"):
+        agent_id = NATIVE_AGENT_ID
+        monkeypatch.setitem(
+            AGENT_SPECS,
+            agent_id,
+            (name, f"harness: {'claude-native' if spec == 'load-error' else spec}"),
+        )
+    client = client_for("factory")
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    if project:
+        SqlAlchemyProjectStore(db_uri).update(
+            project_id, user_id=ALICE, config={"harness": project}
+        )
+    SqlAlchemyProjectIdentityStore(db_uri).update_identity(
+        project_id,
+        identity_id,
+        actor_user_id=ALICE,
+        agent_id=agent_id,
+        session_overrides={"harness": role} if role else {},
+    )
+    body = {"project_id": project_id, "project_identity_id": identity_id}
+    if child:
+        body["sub_agent_name"] = "default_native"
+    if override:
+        body["harness_override"] = override
+    if spec == "load-error":
+        body = {"agent_id": agent_id}
+        LocalArtifactStore(str(tmp_path / "artifacts")).delete(f"{agent_id}/bundle")
+    with patch.object(
+        orchestration,
+        "_reject_ungatewayed_model_routing",
+        wraps=orchestration._reject_ungatewayed_model_routing,
+    ) as setup:
+        response = await client.post("/v1/sessions", json=body, headers=HEADERS)
+    if expected is None:
+        assert response.status_code == 400 and "invalid harness_override" in response.text
+        return
+    assert response.status_code == 201, response.text
+    session = response.json()
+    if spec == "load-error":
+        assert setup.call_args.args[-1] == expected
+        assert any(
+            record.levelname == "WARNING" and "failed to load" in record.message
+            for record in caplog.records
+        )
+        return
+    assert setup.call_args.args[-1] == session["harness"] == expected
+    native = native_coding_agent_for_harness(expected)
+    assert session["labels"].get("omnigent.wrapper") == (native.wrapper_label if native else None)
+
+
 async def test_with_the_flag_off_the_identity_is_ignored_without_a_factory_query(
     client_for: Any, db_uri: str
 ) -> None:
@@ -5513,17 +5604,27 @@ async def test_role_start_distinguishes_an_absent_agent_from_a_deleted_selection
 
 # Guards that a sandbox project's role launches its own sandbox; missed because role starts
 # build their create fields apart from the project create that already does this.
-@pytest.mark.parametrize("placement", ["sandbox", "sharded-sandbox", "connected-host"])
+@pytest.mark.parametrize(
+    "placement",
+    [
+        "sandbox",
+        "sharded-sandbox",
+        "sharded-keyed-sandbox",
+        "sharded-keyed-sandbox-http",
+        "connected-host",
+    ],
+)
 async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
     client_for: Any, monkeypatch: pytest.MonkeyPatch, placement: str
 ) -> None:
+    from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
     from omnigent.server.managed_hosts import parse_sandbox_config
     from omnigent.server.routes import _host_launch
     from omnigent.server.routes.sessions import routes_core
 
     client = client_for("factory")
     app = client._transport.app
-    monkeypatch.setattr(_host_launch, "_host_sharded", placement == "sharded-sandbox")
+    monkeypatch.setattr(_host_launch, "_host_sharded", placement.startswith("sharded-"))
     app.state.sandbox_config = parse_sandbox_config(
         {
             "server_url": "https://managed-test.example.com",
@@ -5549,7 +5650,13 @@ async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
         f"/v1/projects/{pid}/factory", json={"enabled": True}, headers=HEADERS
     )
     assert enabled.status_code == 200, enabled.text
-    started = await _start(client, pid, "orchestrator")
+    headers = HEADERS.copy()
+    if placement == "sharded-keyed-sandbox-http":
+        _use_role_form(client, "http")
+    slice_key = "a" * 32
+    if placement.startswith("sharded-keyed-"):
+        headers[OMNIGENT_SLICE_KEY_HEADER] = slice_key
+    started = await _start(client, pid, "orchestrator", headers)
     assert started.status_code == 200, started.text
     if placement != "connected-host":
         await poll_until_async(lambda: launches, timeout_s=5)
@@ -5558,7 +5665,11 @@ async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
             tuple(repository.values())
         ]
         assert launch["provider"] == "daytona"
-        assert launch["host_id"] is None
+        if OMNIGENT_SLICE_KEY_HEADER in headers:
+            assert launch["host_id"]
+            assert launch["host_id"] != slice_key
+        else:
+            assert launch["host_id"] is None
     else:
         assert launches == []
 

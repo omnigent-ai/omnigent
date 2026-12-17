@@ -10,6 +10,7 @@ import pytest
 from fastapi import FastAPI
 from starlette.requests import HTTPConnection
 
+from omnigent.planes.routes import iter_effective_routes
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import app as app_module
 from omnigent.server.auth import AuthProvider
@@ -315,7 +316,7 @@ async def test_custom_auth_provider_skips_unified_login_routes(
         auth_provider=_CustomAuthProvider(),
     )
 
-    assert "/auth/login" not in {route.path for route in app.routes if hasattr(route, "path")}
+    assert "/auth/login" not in {route.path for route in iter_effective_routes(app.routes)}
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         response = await client.get("/v1/me")

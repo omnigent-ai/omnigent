@@ -2015,6 +2015,89 @@ describe("WorkflowDetailPage", () => {
     expect(within(list).queryByTestId("workflow-run-descendants-more")).toBeNull();
   });
 
+  it("pauses extra pages when a run is folded and catches up when reopened", async () => {
+    mockWorkflow({});
+    // Folding past cache expiry must not discard a page the reader asked to see.
+    const client = new QueryClient({ defaultOptions: { queries: { gcTime: 30_000 } } });
+    const actual = await vi.importActual<typeof WorkflowHooks>("@/hooks/useWorkflow");
+    vi.mocked(useWorkflowRuns).mockImplementation(actual.useWorkflowRuns);
+    vi.mocked(useWorkflowRunDescendants).mockImplementation(actual.useWorkflowRunDescendants);
+    const [parent, ...children] = Array.from({ length: 42 }, (_, index) => ({
+      id: `run-${index}`,
+      session_id: `session-${index}`,
+      title: `Build ${index}`,
+      started_at: 1,
+      is_current: true,
+      session_status: index === 0 ? "running" : "idle",
+      archived: false,
+      progress: { total: 1, started: 1, done: index === 0 ? 0 : 1, needs_input: 0, failed: 0 },
+    }));
+    let summaries = 0;
+    const cursors: string[] = [];
+    vi.mocked(authenticatedFetch).mockImplementation(async (path) => {
+      const after = new URL(String(path), "https://example.test").searchParams.get("after");
+      if (!after) {
+        summaries++;
+        return Response.json({
+          data: [
+            {
+              ...parent,
+              descendant_runs: children.slice(0, 20),
+              descendant_run_count: children.length,
+              descendant_runs_cursor: "session-20",
+            },
+          ],
+        });
+      }
+      cursors.push(after);
+      return Response.json(
+        after === "session-20"
+          ? { data: children.slice(20, 40), next_cursor: "session-40" }
+          : { data: children.slice(40), next_cursor: null },
+      );
+    });
+
+    vi.useFakeTimers();
+    try {
+      renderPage(client);
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      const toggle = screen.getByTestId("workflow-run-descendants-toggle");
+      fireEvent.click(screen.getByTestId("workflow-run-descendants-more"));
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      fireEvent.click(screen.getByTestId("workflow-run-descendants-more"));
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      expect(screen.getByText("Build 41")).toBeInTheDocument();
+      expect(cursors).toEqual(["session-20", "session-40"]);
+
+      fireEvent.click(toggle);
+      await act(() => vi.advanceTimersByTimeAsync(60_000));
+      expect(summaries).toBe(7);
+      expect(cursors).toHaveLength(2);
+
+      children[40]!.title = "Build finished";
+      fireEvent.click(toggle);
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      expect(screen.getByText("Build finished")).toBeInTheDocument();
+      expect(cursors).toHaveLength(4);
+
+      // A run action while folded should refresh even a fresh page on reopen.
+      fireEvent.click(toggle);
+      children[40]!.title = "Build reviewed";
+      await act(() =>
+        client.invalidateQueries({ queryKey: ["workflow-run-descendants", WORKFLOW.id] }),
+      );
+      expect(cursors).toHaveLength(4);
+      fireEvent.click(toggle);
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      expect(screen.getByText("Build reviewed")).toBeInTheDocument();
+      expect(cursors).toHaveLength(6);
+    } finally {
+      cleanup();
+      client.clear();
+      vi.useRealTimers();
+    }
+  });
+
   it("opens the list below a run when one past the first page is waiting", () => {
     mockWorkflow({});
     mockSavedWorkflows([]);

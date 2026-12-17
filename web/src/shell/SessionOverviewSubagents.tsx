@@ -9,9 +9,9 @@ import { childPrimaryLabel } from "./subagentLabel";
 /** The bound session's direct sub-agents, one line each: name and cost. */
 export function SessionOverviewSubagents() {
   const sessionId = useChatStore((s) => s.conversationId);
-  const { children, isLoading, error } = useChildSessions(sessionId);
-  // Start both reads together, but don't refresh a breakdown with no rows to show.
-  const costs = useAgentCosts(isLoading || children.length > 0 ? sessionId : null);
+  const { children, error } = useChildSessions(sessionId);
+  // The overview gets the session total from chat state; only child rows need a breakdown.
+  const costs = useAgentCosts(children.length > 0 ? sessionId : null);
   // A failed list is not "no sub-agents", so it keeps the section.
   if (children.length === 0 && error === null) return null;
   return (

@@ -27,7 +27,7 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Request
 
 from omnigent.db.account_authority import current_account_user, target_account_scope
 from omnigent.db.db_models import current_workspace_id
-from omnigent.entities import Agent, Conversation
+from omnigent.entities import Agent, Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import FactoryAccess, FactoryAuthority, FactoryCaller, factory_for
 from omnigent.factory.agent_rules import require_agent_keeps_approval, usable_by_identities
@@ -60,6 +60,7 @@ from omnigent.server.auth import LEVEL_MANAGE, RESERVED_USER_LOCAL
 from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
+    STARTUP_LABEL,
     runner_seen_is_fresh,
 )
 from omnigent.telemetry.surface import resolve_session_surface
@@ -365,7 +366,7 @@ async def replace_identity_session(
     identity_id: str,
     expected_session_id: str,
 ) -> dict[str, Any]:
-    """Replace a stuck teammate with a same-workspace continuation fork."""
+    """Continue a stuck teammate in its workspace, or retry an unbound sandbox launch."""
     replace_session = getattr(request.app.state, "role_session_replace", None)
     if replace_session is None:
         raise OmnigentError(
@@ -447,6 +448,18 @@ async def replace_identity_session(
                 "The teammate is waiting for a person's response",
                 code=ErrorCode.CONFLICT,
             )
+        if (
+            session.host_id is None
+            and session.runner_id is None
+            and request.app.state.sandbox_config is not None
+            and request.app.state.sandbox_config.managed_launch_supported
+            and uses_sandbox_placement(target.session_overrides, project.config)
+            and (
+                session.labels.get(STARTUP_LABEL) in {"pending", "failed"}
+                or request.app.state.managed_launches.get(session.id) is not None
+            )
+        ):
+            return project, target, session
         if session.host_id is None or session.workspace is None:
             raise OmnigentError(
                 "The teammate has no workspace to preserve", code=ErrorCode.CONFLICT
@@ -454,31 +467,23 @@ async def replace_identity_session(
         return project, target, session
 
     project, target, session = await asyncio.to_thread(current_target)
-    authority = RoleSessionAuthority.capture()
-    scope = await asyncio.to_thread(request.app.state.factory_owner_scope, project.user_id)
-    with ExitStack() as stack:
-        if authority is not None:
-            stack.enter_context(target_account_scope(authority.user_id, authority.generation))
-        stack.enter_context(scope)
-        current_project, current_target_identity, current_session = await asyncio.to_thread(
-            current_target
-        )
-        if (
-            current_project.id != project.id
-            or current_project.user_id != project.user_id
-            or current_target_identity.id != target.id
-            or current_session.id != session.id
-            or current_session.host_id != session.host_id
-            or current_session.workspace != session.workspace
-        ):
-            raise OmnigentError("The role session changed; retry", code=ErrorCode.CONFLICT)
-        sessions = factory.conversation_store
-        if sessions is None:
-            raise OmnigentError("The role session changed; retry", code=ErrorCode.CONFLICT)
+
+    async def replace_bound(
+        current_project: Project,
+        current_target_identity: ProjectIdentity,
+        current_session: Conversation,
+    ) -> tuple[str, bool]:
         lifecycle = _identity_lifecycle_lock(current_project.id, current_target_identity.id)
 
         async def claim() -> bool:
-            await lifecycle.acquire()
+            try:
+                async with asyncio.timeout(_ROLE_START_WAIT):
+                    await lifecycle.acquire()
+            except TimeoutError as exc:
+                raise OmnigentError(
+                    "The role session is still starting; retry the request",
+                    code=ErrorCode.RUNNER_UNAVAILABLE,
+                ) from exc
             return True
 
         async def revalidate() -> Conversation:
@@ -505,14 +510,58 @@ async def replace_identity_session(
         async def release() -> None:
             lifecycle.release()
 
-        replacement_id, old_archived = await replace_session(
-            request,
-            current_session,
-            current_project.user_id,
-            claim,
-            revalidate,
-            release,
+        return await replace_session(
+            request, current_session, current_project.user_id, claim, revalidate, release
         )
+
+    async def replace_current() -> tuple[str, bool]:
+        authority = RoleSessionAuthority.capture()
+        scope = await asyncio.to_thread(request.app.state.factory_owner_scope, project.user_id)
+        with ExitStack() as stack:
+            if authority is not None:
+                stack.enter_context(target_account_scope(authority.user_id, authority.generation))
+            stack.enter_context(scope)
+            current_project, current_target_identity, current_session = await asyncio.to_thread(
+                current_target
+            )
+            if (
+                current_project.id != project.id
+                or current_project.user_id != project.user_id
+                or current_target_identity.id != target.id
+                or current_session.id != session.id
+                or current_session.host_id != session.host_id
+                or current_session.workspace != session.workspace
+            ):
+                raise OmnigentError("The role session changed; retry", code=ErrorCode.CONFLICT)
+            sessions = factory.conversation_store
+            if sessions is None:
+                raise OmnigentError("The role session changed; retry", code=ErrorCode.CONFLICT)
+            if current_session.host_id is not None:
+                return await replace_bound(
+                    current_project, current_target_identity, current_session
+                )
+
+            # Archive only if provisioning hasn't bound a workspace in the meantime.
+            old_archived = await request.app.state.session_archive(
+                request,
+                current_project.user_id,
+                current_session.id,
+                expected_runner=current_session,
+                expected_identity=(current_project.id, current_target_identity.id),
+                withdraw_startup=True,
+            )
+            if not old_archived:
+                raise OmnigentError("The role session changed; retry", code=ErrorCode.CONFLICT)
+
+        # Start under the original caller's authority, just as a separate Start would.
+        started = await start_identity_session(
+            request, factory, replace(caller, project=current_project), identity_id
+        )
+        return started["session_id"], old_archived
+
+    from omnigent.planes.inprocess import finish_role_restart
+
+    replacement_id, old_archived = await finish_role_restart(session, replace_current())
     return {
         "object": "project.identity.session",
         "identity_id": api_identity_id(target.id),
@@ -590,6 +639,7 @@ async def _start_identity_session(
         return identity
 
     snapshot = await asyncio.to_thread(check_existing_start)
+    from omnigent.server.routes._host_launch import routed_slice_key
     from omnigent.server.routes._session_create_validation import (
         saved_managed_repository,
         server_sandbox_providers,
@@ -743,7 +793,8 @@ async def _start_identity_session(
         ):
             raise OmnigentError("The role settings changed; retry", code=ErrorCode.CONFLICT)
         fields = dict(validated[0].fields)
-        placement = () if fields.get("host_type") == "managed" else ("workspace", "git")
+        managed = fields.get("host_type") == "managed"
+        placement = () if managed else ("workspace", "git")
         for field in ("agent_id", *placement):
             if field not in fields and field in project.config:
                 fields[field] = project.config[field]
@@ -778,6 +829,7 @@ async def _start_identity_session(
             fields=fields,
             identity_source=caller.source_session_id,
             authority=RoleSessionAuthority.capture(),
+            caller_slice_keyed=managed and routed_slice_key(request) is not None,
             client_surface=client_surface,
             browser_agent_tools=browser_labels.get(BROWSER_AGENT_TOOLS_LABEL),
             started_by=started_by,

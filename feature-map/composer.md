@@ -214,8 +214,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   the reset keywords and Fusion pairings are left out — plus a **Default** row
   where the session can go back to the agent's model. The current model is
   checked (not while Smart Routing is on). Typing filters, with an exact id or
-  name first, then prefixes, then substrings. Nothing is highlighted until an
-  exact match or an arrow (or Ctrl-N/Ctrl-P) picks a row. Enter on a highlighted
+  name first, then prefixes, then substrings. A typed filter highlights the
+  first row; with no filter nothing is highlighted until an arrow (or
+  Ctrl-N/Ctrl-P) picks a row. Enter on a highlighted
   row runs `/model <id>` exactly as typing it would; with nothing highlighted it
   submits the typed text. Tab fills the draft without submitting, and Esc hides
   the list until the draft changes. There are three ways in: typing `/model `
@@ -459,6 +460,15 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   agent will read it after its current step. The note wraps on narrow chats
   without shifting the bubble on hover. On touch, these details stay visible
   until read. Reading the message restores full opacity and removes the note.
+- `interrupt-and-send`: while a turn runs, Mod+Alt+Enter (or the zap button on
+  a queued message) stops the turn and sends that message first; the rest of
+  the queue follows in order. This is the way to redirect harnesses, such as
+  Claude Code (SDK), whose steered messages only reach the agent after the turn
+  ends. A refused stop leaves the message at the head of the queue. While the
+  queue is held (waiting for a host or sandbox, a rate limit or the first message's
+  startup) or a stop is already pending, the message only queues and the turn
+  keeps running; a failed send goes again by its Retry. With no turn running,
+  Mod+Alt+Enter sends normally. Side chats do not offer it.
 - `saved-send-waiting`: a message the server accepted and saved but the agent
   hasn't taken yet stays in place after the agent's turn ends, marked "Will be
   delivered when the agent is ready". It shows the same way after a reload or on
@@ -662,6 +672,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   that session. From the file viewer, **Attach to agent** adds a file token to
   the end of the draft.
 - Send while the agent is working to queue a message, then steer it.
+- While the agent is working, type a message and press ⌘⌥↵ (Ctrl+Alt+↵): the
+  turn stops and the message is answered next. Or click the zap button on a
+  queued message to do the same with it.
 - Hover one of your sent messages and click Edit and resend (pencil) to copy
   its text into the message box, revise, and send it as a new message.
   Attachments stay on the original message.
@@ -1380,6 +1393,11 @@ node --test e2e/desktop_dictation_availability.e2e.js`): no mic against a
   preview to close without moving focus or changing the draft. Repeat before
   launch; reload the session to check persistence. The fork dialog has no composer cycle shortcuts; mobile
   without a physical keyboard continues to use the pickers.
+- **`interrupt-and-send`:**
+  `tests/e2e_ui/chat/test_interrupt_and_send.py` drives a claude-sdk session
+  with the real `claude` CLI and the mock model; the store and strip rules have
+  component coverage in `web/src/store/chatStore.test.ts` and
+  `web/src/pages/QueuedMessagesStrip.test.tsx`.
 - **`queue-and-steer`:**
   `tests/e2e_ui/chat/test_queue_steer.py::test_steer_sends_queued_message_while_busy`,
   `tests/e2e_ui/chat/test_composer_bulk_steer.py::test_bulk_steer_retries_the_whole_queue`.
