@@ -904,6 +904,31 @@ def test_genie_readiness_never_shares_the_codex_probe(monkeypatch: pytest.Monkey
     assert result["codex-native"] is True
 
 
+def test_codex_readiness_accepts_omnigent_codex_path_binary_off_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A supported codex selected by ``OMNIGENT_CODEX_PATH`` is ready with codex off PATH.
+
+    The launch runs the override's executable, so readiness must probe that same
+    executable rather than report a supported binary as too old.
+    """
+    from omnigent.harnesses.codex_native import main as codex_native
+
+    empty_path = tmp_path / "empty-path"
+    empty_path.mkdir()
+    codex_bin = _write_fake_executable(tmp_path / "override-bin", "codex", "codex-cli 0.177.0")
+    codex_home = tmp_path / "codex-home"
+    codex_home.mkdir()
+    (codex_home / "auth.json").write_text(
+        '{"auth_mode": "api", "OPENAI_API_KEY": "sk-test"}', encoding="utf-8"
+    )
+    monkeypatch.setenv("PATH", str(empty_path))
+    monkeypatch.setenv("OMNIGENT_CODEX_PATH", str(codex_bin))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+
+    assert codex_native._codex_auth_unavailable_reason() is None
+
+
 @pytest.mark.parametrize(
     ("genie_config", "expected"),
     [

@@ -18,19 +18,6 @@ def _write_codex_auth(path: Path, payload: object) -> None:
     path.write_text(json.dumps(payload), encoding="utf-8")
 
 
-def test_find_codex_cli_honors_omnigent_codex_path_env(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """``_find_codex_cli`` uses ``OMNIGENT_CODEX_PATH`` even when PATH is empty."""
-    codex_bin = tmp_path / "codex"
-    codex_bin.write_text("#!/bin/sh\necho codex-cli 0.177.0\n", encoding="utf-8")
-    codex_bin.chmod(0o755)
-    monkeypatch.setenv("PATH", "")
-    monkeypatch.setenv("OMNIGENT_CODEX_PATH", str(codex_bin))
-
-    assert codex_native._find_codex_cli() == str(codex_bin)
-
-
 def _point_codex_auth_check_at(
     monkeypatch: pytest.MonkeyPatch,
     auth_path: Path,
