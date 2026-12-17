@@ -19,6 +19,7 @@ import {
   type HostedFileCommandId,
   nextFileActionRequest,
   useFileActionStore,
+  useRegisterFileActionHost,
 } from "./fileActionStore";
 import { useFocusedFile } from "./focusedFile";
 import { pathToCopy } from "./target";
@@ -53,6 +54,7 @@ function useFocusedFilePaletteCommands() {
 
 /** Runs each requested action, and offers the focused Files row's actions in ⌘K. */
 export function FileActionHost() {
+  useRegisterFileActionHost();
   useFocusedFilePaletteCommands();
   const request = useFileActionStore(nextFileActionRequest);
   return (

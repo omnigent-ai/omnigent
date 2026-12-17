@@ -10,6 +10,7 @@ import { withBasePath } from "@/lib/basePath";
 import { getOmnigentHostGeneration, getOmnigentServerIdentity } from "@/lib/host";
 import {
   OPEN_SUGGESTION_STATUSES,
+  PROACTIVE_INBOX_QUERY_ROOT,
   applySuggestionUpdate,
   listSuggestions,
   locateSuggestion,
@@ -173,7 +174,7 @@ export function useProactiveInbox(
   const rebasePath = useRebasePath();
   const queryClient = useQueryClient();
   const scopeKey = [
-    "proactive-inbox",
+    PROACTIVE_INBOX_QUERY_ROOT,
     getOmnigentServerIdentity() ?? `mount:${getOmnigentHostGeneration()}`,
     withBasePath(rebasePath("/")),
     viewerId,
@@ -187,10 +188,25 @@ export function useProactiveInbox(
     getNextPageParam: (page) => page.nextCursor ?? undefined,
     enabled,
     staleTime: 60_000,
-    // Suggestions arrive from scheduled runs, so a slow poll is enough.
-    refetchInterval: 300_000,
+    refetchOnWindowFocus: true,
+    refetchInterval: 60_000,
     retry: 1,
   });
+  useEffect(() => {
+    if (!enabled) return;
+    // Electron can stay visible when another app is focused. React Query's
+    // visibility-based focus manager alone would miss the return to its window.
+    const onFocus = () => {
+      if (document.visibilityState !== "visible") return;
+      void queryClient.invalidateQueries(
+        { queryKey: JSON.parse(scopeKeyText) as unknown[] },
+        { cancelRefetch: false },
+      );
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [enabled, queryClient, scopeKeyText]);
+
   const state = scopeState(queryClient, scopeKeyText);
   const [, setPendingVersion] = useState(0);
   useEffect(() => {

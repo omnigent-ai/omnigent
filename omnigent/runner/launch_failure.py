@@ -335,8 +335,23 @@ _BUDGET_EXHAUSTED_FRAGMENTS = (
     "rate limit is set to 0",
 )
 # Claude Code's retry row can cut that message to the pane width, e.g.
-# '403 Budget "example" (00000000-…', before any fragment above.
-_CLAUDE_BUDGET_REJECTION = re.compile(r'\b403 Budget "')
+# '403 Budget "example" (00000000-…', before any fragment above. A narrow pane
+# cuts it to its 10-column minimum, leaving only '403 Budge…' or '403 Budget …'.
+_CLAUDE_BUDGET_REJECTION = re.compile(r'\b403 (?:Budget "|Budge(?:t ?)?…)')
+# An endpoint configured with a zero request rate is disabled, not an account
+# authentication failure. Require Claude's API-error prefix and an HTTP 403.
+_MODEL_ENDPOINT_DISABLED = re.compile(
+    r"\A\s*(?:Please run /login\s*·\s*)?API Error:\s*403\b"
+    r"[\s\S]{0,200}?\bEndpoint\s+[\w.-]+\s+has a rate limit set to 0(?!\d|\.\d)",
+    re.IGNORECASE,
+)
+
+
+def is_model_endpoint_disabled_error(message: str) -> bool:
+    """Return whether a Claude API error names an endpoint configured at rate zero."""
+    return _MODEL_ENDPOINT_DISABLED.search(message) is not None
+
+
 # Match Claude Code's raw output limit, the bridge's guidance, or the forwarder's fallback.
 # Anchor CLI forms so assistant explanations quoting them stay generic.
 _OUTPUT_LIMIT_ERROR = re.compile(
@@ -375,7 +390,9 @@ _CONTENT_POLICY_REFUSAL = re.compile(
     r"\A\s*(?:API Error:\s+[^\r\n]+?(?:['’]s safeguards flagged this message\b"
     r"| can['’]t help with this\. Start a new session to continue\b)"
     r"|(?:API Error:\s+)?Claude Code is unable to respond to this request, "
-    r"which appears to violate our Usage Policy\b)",
+    r"which appears to violate our Usage Policy\b"
+    # A gateway-served OpenAI model's cybersecurity safeguard, relayed by Claude Code.
+    r"|(?:API Error:\s+(?:400\s+)?)?This content was flagged for possible cybersecurity risk\.)",
     re.IGNORECASE,
 )
 # Codex's report that a model provider's ``auth.command`` gave it no token, e.g.
@@ -395,9 +412,10 @@ _LABEL_LIMIT = 256
 def classify_native_turn_error(code: str, message: str) -> str:
     """Refine a native turn's generic code when its text identifies the cause.
 
-    Recognizes rate limits, transient upstream failures, unsupported CLI versions,
-    safeguard refusals, request-size caps and output-token limits. Specific error
-    codes retain precedence over matching text in an unrelated diagnosis.
+    Recognizes disabled model endpoints, rate limits, transient upstream failures,
+    unsupported CLI versions, safeguard refusals, request-size caps and output-token
+    limits. Specific error codes retain precedence over matching text in an unrelated
+    diagnosis.
 
     Also corrects ``codex_reauth_required`` for budget exhaustion and failed provider
     token commands, which ``codex login`` cannot renew.
@@ -420,6 +438,8 @@ def classify_native_turn_error(code: str, message: str) -> str:
         return "budget_exhausted"
     if code not in {"native_turn_error", "codex_turn_error"}:
         return code
+    if is_model_endpoint_disabled_error(message):
+        return "model_endpoint_disabled"
     if _CLIENT_UPDATE_REQUIRED.search(message):
         return "client_update_required"
     if _CONTENT_POLICY_REFUSAL.search(message):
@@ -461,6 +481,8 @@ def turn_error_display_message(code: str, message: str) -> str:
         and is_request_size_rejection(message)
     ):
         return REQUEST_SIZE_OVERFLOW_GUIDANCE
+    if code == "model_endpoint_disabled":
+        return "The selected model endpoint is disabled because its configured rate limit is 0."
     return message
 
 
@@ -763,6 +785,9 @@ _FAILURE_CODE_DESCRIPTIONS: dict[str, str] = {
     "codex_thread_not_started": "Codex stopped before it could start, so this turn never ran.",
     "native_turn_error": "The agent ran into an error during this turn.",
     "rate_limit_exceeded": "The model's rate limit was reached. You can retry this turn.",
+    "model_endpoint_disabled": (
+        "The selected model endpoint is disabled because its configured rate limit is 0."
+    ),
     "transient_upstream_error": (
         "The model service hit a temporary error mid-response; retrying usually "
         "continues the turn."

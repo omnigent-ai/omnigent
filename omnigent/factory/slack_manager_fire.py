@@ -1,0 +1,226 @@
+"""Factory manager polling policy, separate from ordinary scheduled-task dispatch."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
+from typing import TYPE_CHECKING, Any
+
+from omnigent.factory.project_settings import factory_enabled
+from omnigent.factory.slack_trigger import factory_target
+from omnigent.server.routes.scheduled_task_permissions import (
+    owns_scheduled_task,
+    scheduled_task_owner_id,
+)
+
+if TYPE_CHECKING:
+    from omnigent.entities import ScheduledTask
+    from omnigent.stores.scheduled_task_store import ScheduledTaskStore
+
+_logger = logging.getLogger(__name__)
+
+
+def manager_poll_held(app_state: Any, task: ScheduledTask) -> bool:
+    """Whether a saved manager's poll can't run because Factory is off. Runs no query."""
+    if factory_target(task.prompt) is None:
+        return False
+    factory = getattr(app_state, "factory", None)
+    return factory is None or not factory.may_be_enabled() or not factory.enabled_for(task.user_id)
+
+
+async def skip_disabled_manager_fire(
+    app_state: Any, task: ScheduledTask, finish: Callable[..., Awaitable[None]]
+) -> bool:
+    """Hold a saved manager before even the ordinary owner lookup during rollback."""
+    if factory_target(task.prompt) is None:
+        return False
+    factory = getattr(app_state, "factory", None)
+    if factory is not None and factory.may_be_enabled():
+        return False
+    await finish(
+        "skipped",
+        error="Factory is disabled; this run was skipped.",
+        error_code="factory_disabled",
+    )
+    return True
+
+
+# Whether this run's preflight read found the watcher marked as its link's first start.
+PREFLIGHT_MARKED: ContextVar[bool | None] = ContextVar("manager_preflight_marked", default=None)
+
+
+async def manager_fire_problem(
+    app_state: Any,
+    tasks: ScheduledTaskStore,
+    task: ScheduledTask,
+    check: Callable[[], Awaitable[None]],
+) -> tuple[str, str] | None:
+    """Ordinary tasks return without a query; disabled marked managers stay inert."""
+    from omnigent.server.scheduled.source_session import (
+        MANAGER_CHECKPOINT,
+        MANAGER_CHECKPOINT_CLAIM,
+        MANAGER_RECOVERY,
+    )
+
+    # Each run names only the checkpoint and record its own binding read carries.
+    MANAGER_CHECKPOINT.set(None)
+    MANAGER_CHECKPOINT_CLAIM.set(None)
+    MANAGER_RECOVERY.set(None)
+    PREFLIGHT_MARKED.set(None)
+    target = factory_target(task.prompt)
+    if target is None:
+        return None
+    if manager_poll_held(app_state, task):
+        return "Factory is disabled; this run was skipped.", "factory_disabled"
+    factory = app_state.factory
+    project = await asyncio.to_thread(factory.project, target[0], refresh_gate=False)
+    if (
+        project is None
+        or not owns_scheduled_task(task, scheduled_task_owner_id(project.user_id))
+        or not factory_enabled(project.config)
+    ):
+        return "The Slack link or project is unavailable.", "factory_slack_binding_unavailable"
+    preflight = factory.slack_manager_preflight
+    if preflight is None:
+        return "Slack manager preparation is unavailable.", "factory_slack_binding_unavailable"
+    await check()
+    loaded: dict[str, Any] = {}
+    problem = await asyncio.to_thread(preflight, tasks, task, target, loaded=loaded)
+    if problem is not None:
+        _logger.warning("scheduled fire: Slack manager %s did not run: %s", task.id, problem)
+        return problem, "factory_slack_binding_unavailable"
+    publish_manager_checkpoint(app_state, task, loaded.get("binding"))
+    return None
+
+
+def publish_manager_checkpoint(app_state: Any, task: ScheduledTask, payload: Any) -> None:
+    """Name a replaced manager's checkpoint, or its saved record, from the preflight read."""
+    from omnigent.factory.beta.slack_manager import (
+        CHECKPOINT_FIELD,
+        CHECKPOINT_TASK_FIELD,
+        INITIALIZING_FIELD,
+    )
+    from omnigent.factory.beta.slack_recovery import RECOVERY_FIELD, recovery_note
+    from omnigent.server.scheduled.source_session import (
+        MANAGER_CHECKPOINT,
+        MANAGER_CHECKPOINT_CLAIM,
+        MANAGER_RECOVERY,
+    )
+
+    del app_state
+    if payload is None:
+        return
+    PREFLIGHT_MARKED.set(payload.get(INITIALIZING_FIELD) == task.id)
+    record = payload.get(RECOVERY_FIELD)
+    if payload.get(INITIALIZING_FIELD) == task.id and isinstance(record, dict):
+        # Carried until this start binds, so a retried start carries it too.
+        MANAGER_RECOVERY.set(recovery_note(record))
+    target = factory_target(task.prompt)
+    value = payload.get(CHECKPOINT_FIELD)
+    if (
+        target is None
+        or payload.get(CHECKPOINT_TASK_FIELD) != task.id
+        or not isinstance(value, str)
+    ):
+        return
+    MANAGER_CHECKPOINT.set(value)
+    MANAGER_CHECKPOINT_CLAIM.set((target, task.id))
+
+
+async def clear_manager_checkpoint_after_send(app_state: Any) -> None:
+    """Stop naming the checkpoint once this run's prompt was accepted; a skipped run keeps it."""
+    from omnigent.server.scheduled.source_session import MANAGER_CHECKPOINT_CLAIM
+
+    claim = MANAGER_CHECKPOINT_CLAIM.get()
+    factory = getattr(app_state, "factory", None)
+    clear = factory.slack_manager_clear_checkpoint if factory is not None else None
+    if claim is None or clear is None:
+        return
+    MANAGER_CHECKPOINT_CLAIM.set(None)
+    target, task_id = claim
+    try:
+        await asyncio.to_thread(clear, target, task_id)
+    except Exception:
+        # The note repeats on the next run, which the agent's own checkpoint then supersedes.
+        _logger.warning(
+            "Could not clear the checkpoint of Slack manager %s", task_id, exc_info=True
+        )
+
+
+MAX_FIRST_START_ATTEMPTS = 3
+START_RETRY_ADVICE = "Use Repair to try again."
+
+
+def manager_factory(app_state: Any, task: ScheduledTask) -> Any | None:
+    """The factory, for a Slack manager whose owner has Factory on; ``None`` costs no read."""
+    factory = getattr(app_state, "factory", None)
+    if (
+        factory is None
+        or factory_target(task.prompt) is None
+        or not factory.may_be_enabled()
+        or not factory.enabled_for(task.user_id)
+    ):
+        return None
+    return factory
+
+
+async def initializing_first_start_retry(
+    app_state: Any, task: ScheduledTask, *, preflight: bool = False
+) -> bool:
+    """Whether a marked watcher's failed first start may be retried with a fresh session.
+
+    *preflight* reuses this run's preflight read of the marker instead of reading it again.
+    """
+    target = factory_target(task.prompt)
+    factory = manager_factory(app_state, task)
+    if target is None or factory is None or factory.slack_manager_first_start is None:
+        return False
+    marked = PREFLIGHT_MARKED.get() if preflight else None
+    if marked is None:
+        marked = await asyncio.to_thread(factory.slack_manager_first_start, target, task.id)
+    if not marked:
+        return False
+    # A marker can outlive a start that bound; a session that ever ran is never discarded.
+    return task.session_id is None or not await asyncio.to_thread(_session_started, factory, task)
+
+
+def _session_started(factory: Any, task: ScheduledTask) -> bool:
+    """An item besides a failed launch's own notices, a few per launch; a full page counts."""
+    page = factory.conversation_store.list_items(task.session_id, limit=5)
+    return page.has_more or not all(_launch_failed_notice(item) for item in page.data)
+
+
+def _launch_failed_notice(item: Any) -> bool:
+    """``startup_launch_failed`` or ``_<runner id>``; a withdrawn move may have run."""
+    response = item.response_id if item.type == "error" else ""
+    return response.startswith("startup_launch_") and response != "startup_launch_withdrawn"
+
+
+async def record_first_start_failure(app_state: Any, task: ScheduledTask, reason: str) -> None:
+    """Keep why the marked first start gave up, so the watcher reports it while it waits."""
+    from omnigent.factory.beta.slack_manager import START_FAILURE_FIELD
+
+    target = factory_target(task.prompt)
+    factory = manager_factory(app_state, task)
+    if target is None or factory is None or factory.slack_manager_first_start is None:
+        return
+    failure = {START_FAILURE_FIELD: {"task_id": task.id, "reason": reason}}
+    await asyncio.to_thread(factory.slack_manager_first_start, target, task.id, failure)
+
+
+async def clear_manager_initializing(app_state: Any, task: ScheduledTask) -> None:
+    """Drop the first-start marker once the first prompt is saved and bound; a record stays."""
+    from omnigent.factory.beta.slack_manager import INITIALIZING_FIELD, START_FAILURE_FIELD
+
+    target = factory_target(task.prompt)
+    factory = manager_factory(app_state, task)
+    if target is None or factory is None or factory.slack_manager_first_start is None:
+        return
+    cleared = {INITIALIZING_FIELD: None, START_FAILURE_FIELD: None}
+    try:
+        await asyncio.to_thread(factory.slack_manager_first_start, target, task.id, cleared)
+    except Exception:
+        # The launch has bound; the next Repair finds the stale marker on a bound watcher.
+        _logger.warning("Could not clear Slack manager %s's start marker", task.id, exc_info=True)

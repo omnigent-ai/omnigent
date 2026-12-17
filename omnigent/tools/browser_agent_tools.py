@@ -17,6 +17,11 @@ The header is only sent from a desktop app that has the tools: "on" with
 the switch on, "trusted" with it off. Sessions created anywhere else get
 the standard click and type schemas, so an agent is never promised input
 the app it runs in can't perform.
+
+When the session's host Chrome drives the agent's browser tools instead (see
+``omnigent/runner/chrome_browser_agent.py``), the runner performs them, so the
+schemas show exactly what it performs: every tool it has, with trusted click
+and type, unless the switch is off, which still hides the advanced ones.
 """
 
 from __future__ import annotations
@@ -36,6 +41,8 @@ BROWSER_AGENT_TOOLS_LABEL = "omnigent.browser_agent_tools"
 # Per-turn runner message keys the server derives from the label.
 BROWSER_AGENT_TOOLS_TURN_KEY = "browser_agent_tools"
 BROWSER_TRUSTED_INPUT_TURN_KEY = "browser_trusted_input"
+# The server's live answer to whether agents' browser tools drive the host's Chrome.
+HOST_CHROME_AGENT_TOOLS_TURN_KEY = "chrome_browser_agent_tools"
 
 # "on": every browser tool, with trusted click and type; "trusted": the standard
 # five with trusted click and type; "standard": the standard five as they were.
@@ -136,6 +143,24 @@ def browser_agent_tools_turn_flag(labels: Mapping[str, str] | None) -> dict[str,
     }
 
 
+def host_chrome_turn_flag() -> dict[str, bool]:
+    """
+    The server's live host-Chrome answer, to spread into its per-turn runner message.
+
+    :returns: ``{"chrome_browser_agent_tools": <on>}``, or ``{}`` outside a server.
+    """
+    from omnigent.server.feature_flags import host_chrome_agent_tools_stamp
+
+    stamp = host_chrome_agent_tools_stamp()
+    return {} if stamp is None else {HOST_CHROME_AGENT_TOOLS_TURN_KEY: stamp}
+
+
+def _is_browser_tool(name: object) -> bool:
+    from omnigent.tools.builtins.browser import BROWSER_TOOL_NAMES
+
+    return name in BROWSER_TOOL_NAMES or name in ADVANCED_BROWSER_TOOL_NAMES
+
+
 def _schema_function(schema: Mapping[str, Any]) -> Mapping[str, Any]:
     """The name-bearing dict of a nested (OpenAI) or flat (relay) schema."""
     function = schema.get("function")
@@ -171,8 +196,16 @@ def _standard_schema(schema: dict[str, Any], name: str) -> dict[str, Any]:
     return replaced
 
 
+def _host_chrome_mode(mode: BrowserAgentToolsMode) -> BrowserAgentToolsMode:
+    """The mode while the host's Chrome performs the tools: the switch off stays off."""
+    return "trusted" if mode == "trusted" else "on"
+
+
 def filter_browser_agent_tool_schemas(
-    schemas: list[dict[str, Any]], *, mode: BrowserAgentToolsMode
+    schemas: list[dict[str, Any]],
+    *,
+    mode: BrowserAgentToolsMode,
+    host_chrome_tools: frozenset[str] | None = None,
 ) -> list[dict[str, Any]]:
     """
     Fit a tool-schema list's browser tools to a session's mode.
@@ -187,8 +220,18 @@ def filter_browser_agent_tool_schemas(
 
     :param schemas: Tool schemas, e.g. a session's builtin surface.
     :param mode: The session's mode, from ``browser_agent_tools_mode``.
+    :param host_chrome_tools: The browser tools the host's Chrome performs, when
+        it drives this session's agent; the others are dropped.
     :returns: ``schemas`` itself when ``"on"``, otherwise a filtered copy.
     """
+    if host_chrome_tools is not None:
+        mode = _host_chrome_mode(mode)
+        schemas = [
+            schema
+            for schema in schemas
+            if not _is_browser_tool(_schema_function(schema).get("name"))
+            or _schema_function(schema).get("name") in host_chrome_tools
+        ]
     if mode == "on":
         return schemas
     kept: list[dict[str, Any]] = []
@@ -207,7 +250,10 @@ def filter_browser_agent_tool_schemas(
 
 
 def filter_turn_browser_tools(
-    schemas: list[dict[str, Any]], msg_body: Mapping[str, Any]
+    schemas: list[dict[str, Any]],
+    msg_body: Mapping[str, Any],
+    *,
+    host_chrome_tools: frozenset[str] | None = None,
 ) -> list[dict[str, Any]]:
     """
     Filter a request-driven turn's spec tools by the server's per-turn flags.
@@ -217,6 +263,7 @@ def filter_turn_browser_tools(
 
     :param schemas: The turn's spec tool schemas.
     :param msg_body: The runner message for the turn.
+    :param host_chrome_tools: See ``filter_browser_agent_tool_schemas``.
     :returns: The schemas the model may see this turn.
     """
     mode: BrowserAgentToolsMode = (
@@ -226,7 +273,9 @@ def filter_turn_browser_tools(
         if msg_body.get(BROWSER_TRUSTED_INPUT_TURN_KEY) is True
         else "standard"
     )
-    return filter_browser_agent_tool_schemas(schemas, mode=mode)
+    return filter_browser_agent_tool_schemas(
+        schemas, mode=mode, host_chrome_tools=host_chrome_tools
+    )
 
 
 async def filter_native_relay_browser_tools(
@@ -235,6 +284,7 @@ async def filter_native_relay_browser_tools(
     session_id: str,
     server_client: httpx.AsyncClient | None,
     session_labels: Mapping[str, str] | None = None,
+    host_chrome_tools: frozenset[str] | None = None,
 ) -> list[dict[str, Any]]:
     """
     Filter a native harness's session-scoped relay surface by the label.
@@ -245,6 +295,7 @@ async def filter_native_relay_browser_tools(
         when the caller doesn't have them. ``None`` with no labels counts
         as off.
     :param session_labels: The session's labels, when already known.
+    :param host_chrome_tools: See ``filter_browser_agent_tool_schemas``.
     :returns: The relay schemas the native harness may advertise.
     """
     labels = session_labels
@@ -254,4 +305,6 @@ async def filter_native_relay_browser_tools(
         labels = await _session_labels_for_runner_spawn(
             server_client=server_client, session_id=session_id
         )
-    return filter_browser_agent_tool_schemas(schemas, mode=browser_agent_tools_mode(labels))
+    return filter_browser_agent_tool_schemas(
+        schemas, mode=browser_agent_tools_mode(labels), host_chrome_tools=host_chrome_tools
+    )

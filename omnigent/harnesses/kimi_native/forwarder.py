@@ -1525,8 +1525,8 @@ async def forward_kimi_wire_to_session(
     # Id of the last terminal edge POSTed, persisted so a restart or wire
     # replay never double-fires the same edge at the server.
     last_edge_id = state.last_edge_id if state is not None else None
-    # Terminal status of an edge the server permanently rejected (poison-drop):
-    # the fallback close posts THIS status so a failed turn isn't closed idle.
+    # Retain an undelivered terminal edge for fallback closes, including after
+    # poison drop. Keep the persisted field names compatible with older state.
     dropped_edge_status = state.dropped_edge_status if state is not None else None
     dropped_edge_output = state.dropped_edge_output if state is not None else ""
     # Per-turn discriminator for fallback edge ids (see _ForwardState).
@@ -1611,8 +1611,8 @@ async def forward_kimi_wire_to_session(
             """Post the terminal edge for a turn that will write no more wire rows."""
             nonlocal turn_open, last_assistant_text, tools_in_flight, last_edge_id, post_backoff
             nonlocal dropped_edge_status, dropped_edge_output, edge_failing_since, last_edge_alert
-            # A wire edge the server permanently rejected already told us how
-            # this turn ended; the fallback must not soften a failure to idle.
+            # An undelivered wire edge already told us how this turn ended;
+            # the fallback must not soften a failure to idle.
             status = dropped_edge_status or status
             # Turn+line anchored id: a restart retrying this fallback dedupes
             # against the already-posted edge (turn_seq and last_line persist
@@ -1890,6 +1890,12 @@ async def forward_kimi_wire_to_session(
                         usage_sync.note_turn_boundary()
                         _advance_past(item)
                         continue
+                    if item.kind in ("turn_end", "turn_failed"):
+                        # Fallbacks must retain the known outcome during retries,
+                        # even before the edge reaches the poison-drop limit.
+                        dropped_edge_status = "idle" if item.kind == "turn_end" else "failed"
+                        dropped_edge_output = item.text
+                        _persist()
                     try:
                         if item.kind == "usage":
                             # Accumulate only; delivery happens in the per-poll
@@ -1977,13 +1983,6 @@ async def forward_kimi_wire_to_session(
                                     exc,
                                 )
                                 if item.kind in ("turn_end", "turn_failed"):
-                                    # The turn's true terminal status is known;
-                                    # hand it to the fallback close instead of
-                                    # letting quiescence report idle.
-                                    dropped_edge_status = (
-                                        "idle" if item.kind == "turn_end" else "failed"
-                                    )
-                                    dropped_edge_output = item.text
                                     tools_in_flight = 0
                                     usage_sync.note_turn_boundary()
                                 poison_id, poison_attempts = None, 0

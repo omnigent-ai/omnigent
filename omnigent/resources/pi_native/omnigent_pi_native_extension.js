@@ -30,21 +30,14 @@ const _PARK_ATTEMPT_TIMEOUT_MS = 240_000;
 const _PARK_TOTAL_BUDGET_MS = 86_400_000;
 // Budget for retrying genuinely transient transport errors (connect
 // refused / reset / 5xx) before failing CLOSED. Distinct from the long park
-// budget: a server that is actually down should resolve quickly (fail
-// closed) rather than hang, so the transient-error budget is short.
-const _TRANSIENT_RETRY_BUDGET_MS = 30_000;
+// budget. Generated configs carry the shared native policy outage budget;
+// the default also covers configs written by older launchers.
+const _TRANSIENT_RETRY_BUDGET_MS = 180_000;
 const _TRANSIENT_RETRY_INITIAL_BACKOFF_MS = 1_000;
 const _TRANSIENT_RETRY_MAX_BACKOFF_MS = 10_000;
-// A genuine connect error (refused / reset) throws fast — well under the
-// per-attempt park timeout. A legitimate long-poll abort only throws once
-// our own _PARK_ATTEMPT_TIMEOUT_MS timer fires (the server held the
-// connection open the whole time). We use the attempt's elapsed wall-time
-// to disambiguate the two even when controller.signal.aborted has already
-// flipped true (the abort-timer race): only an attempt that
-// survived to ~the per-attempt timeout is treated as a re-attachable park;
-// anything that failed materially sooner is a genuine transport error and
-// is charged against the transient budget (→ eventually fail CLOSED).
-const _PARK_REATTACH_MIN_ELAPSED_MS = _PARK_ATTEMPT_TIMEOUT_MS - 5_000;
+// A poll held for at least ten seconds is healthy. A proxy cut resets the
+// outage budget and reattaches immediately; fast failures back off instead.
+const _PARK_REATTACH_MIN_ELAPSED_MS = 10_000;
 // Cap on consecutive raw POLICY_ACTION_ASK rounds that never collapse to a
 // hard verdict. A writable session's ASK is resolved server-side (the gate
 // parks and returns ALLOW/DENY); a *raw* ASK that keeps coming back means the
@@ -200,7 +193,9 @@ async function postParkedJson(config, relayPath, serverPath, payload, {
     ? { "content-type": "application/json", authorization: `Bearer ${relay.token}` }
     : { "content-type": "application/json", ...freshAuthHeaders(config.authHeaders) };
 
-  let transientDeadline = Date.now() + _TRANSIENT_RETRY_BUDGET_MS;
+  const transientBudgetMs = config.policyRetryBudgetMs ?? _TRANSIENT_RETRY_BUDGET_MS;
+  // Healthy waiting does not spend the continuous-outage budget.
+  let transientDeadline = null;
   let transientBackoff = _TRANSIENT_RETRY_INITIAL_BACKOFF_MS;
   let emptyResponses = 0;
 
@@ -234,20 +229,27 @@ async function postParkedJson(config, relayPath, serverPath, payload, {
     } catch (_err) {
       if ((callerSignal && callerSignal.aborted) || Date.now() >= parkDeadline) return null;
       if (timer) clearTimeout(timer);
-      const aborted = !!(controller && controller.signal.aborted);
       const elapsed = Date.now() - attemptStart;
-      const reattachFloor = Math.min(
-        _PARK_REATTACH_MIN_ELAPSED_MS,
-        Math.max(attemptMs - 5_000, attemptMs * 0.8),
-      );
-      const isLongPollReattach = aborted && elapsed >= reattachFloor;
+      const code = _err?.cause?.code;
+      const neverConnected = [
+        "UND_ERR_CONNECT_TIMEOUT", "ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN",
+        "ETIMEDOUT", "ENETUNREACH", "EHOSTUNREACH",
+      ].includes(code);
+      const establishedSever = [
+        "UND_ERR_SOCKET", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT",
+      ].includes(code);
+      const isLongPollReattach = !neverConnected
+        && elapsed >= _PARK_REATTACH_MIN_ELAPSED_MS
+        && (controller?.signal.aborted || establishedSever);
       if (isLongPollReattach) {
         if (Date.now() >= parkDeadline) return null;
-        transientDeadline = Date.now() + _TRANSIENT_RETRY_BUDGET_MS;
+        transientDeadline = null;
         transientBackoff = _TRANSIENT_RETRY_INITIAL_BACKOFF_MS;
         continue;
       }
-      if (Date.now() + transientBackoff >= transientDeadline) return null;
+      if (transientDeadline === null) transientDeadline = attemptStart + transientBudgetMs;
+      const retryAt = Date.now() + transientBackoff;
+      if (retryAt >= transientDeadline || retryAt >= parkDeadline) return null;
       await sleep(transientBackoff, signal);
       transientBackoff = Math.min(
         transientBackoff * 2,
@@ -263,7 +265,10 @@ async function postParkedJson(config, relayPath, serverPath, payload, {
     if (!resp.ok) {
       if (resp.status === 404 || resp.status === 405) return _UNSUPPORTED_ENDPOINT;
       if (resp.status >= 500) {
-        if (Date.now() + transientBackoff >= transientDeadline) return null;
+        // An HTTP error alone does not prove the server held the request.
+        if (transientDeadline === null) transientDeadline = attemptStart + transientBudgetMs;
+        const retryAt = Date.now() + transientBackoff;
+        if (retryAt >= transientDeadline || retryAt >= parkDeadline) return null;
         await sleep(transientBackoff, signal);
         transientBackoff = Math.min(
           transientBackoff * 2,
@@ -277,7 +282,7 @@ async function postParkedJson(config, relayPath, serverPath, payload, {
     if (!text && retryEmpty) {
       // Bound empty proxy responses; explicit server cancellation never re-parks.
       if (++emptyResponses >= 3 || Date.now() >= parkDeadline) return null;
-      transientDeadline = Date.now() + _TRANSIENT_RETRY_BUDGET_MS;
+      transientDeadline = null;
       transientBackoff = _TRANSIENT_RETRY_INITIAL_BACKOFF_MS;
       // A server that answers immediately (consumed tombstone, a proxy that
       // ends the long poll) would otherwise spin here with no delay.
@@ -380,7 +385,8 @@ async function evalNativePolicyHttp(config, toolName, args) {
     if (json.result === "POLICY_ACTION_DENY") {
       return { block: true, reason: json.reason || "blocked by Omnigent policy" };
     }
-    if (json.result !== "POLICY_ACTION_ASK") return { block: false, reason: "" };
+    if (json.result === "POLICY_ACTION_ALLOW") return { block: false, reason: "" };
+    if (json.result !== "POLICY_ACTION_ASK") return failClosedVerdict();
     if (round + 1 < _MAX_RAW_ASK_ROUNDS) await sleep(_TRANSIENT_RETRY_INITIAL_BACKOFF_MS);
   }
   return failClosedVerdict();
@@ -1674,6 +1680,13 @@ function startInboxPoller(
 module.exports = function (pi) {
   process.env.OMNIGENT_PI_NATIVE_PID = String(process.pid);
   const config = readConfig();
+  const appendInstructionsPath = process.env.OMNIGENT_PI_NATIVE_APPEND_INSTRUCTIONS;
+  if (appendInstructionsPath) {
+    const instructions = fs.readFileSync(appendInstructionsPath, "utf8");
+    pi.on("before_agent_start", (event) => ({
+      systemPrompt: `${event.systemPrompt}\n\n${instructions}`,
+    }));
+  }
   const history = createHistoryQueue(config);
   pi.on("session_shutdown", () => history.close());
   pi.on("session_compact", async (_event, ctx) => {

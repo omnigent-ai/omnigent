@@ -13,6 +13,7 @@ The orchestration here handles composition.
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from typing import Any
 
@@ -21,6 +22,7 @@ from omnigent.policies.base import Policy
 from omnigent.policies.function import FunctionPolicy
 from omnigent.policies.schema import AUTOMATIC_RUNTIME_STATE_KEYS, is_reserved_state_key
 from omnigent.policies.types import INITIAL_USAGE, EvaluationContext, PolicyResult
+from omnigent.session_level_cap import reject_level_cap_labels
 from omnigent.spec.types import (
     DEFAULT_ASK_TIMEOUT,
     LabelDef,
@@ -30,6 +32,10 @@ from omnigent.spec.types import (
     StateUpdateAction,
 )
 from omnigent.stores.conversation_store import ConversationStore, DailyCostState
+
+#: Runs an evaluation's store writes, passed as one synchronous callable, e.g. on a
+#: worker thread under a per-session lock.
+WriteRunner = Callable[[Callable[[], None]], Awaitable[None]]
 
 # Number of recent conversation items the engine fetches from
 # the conversation store and threads onto :class:`EvaluationContext`
@@ -235,6 +241,7 @@ class PolicyEngine:
         ctx: EvaluationContext,
         *,
         read_only: bool = False,
+        run_writes: WriteRunner | None = None,
     ) -> PolicyResult:
         """
         Evaluate the composed policy decision, recording a span.
@@ -251,6 +258,9 @@ class PolicyEngine:
             (phase + content + resolved tool_name).
         :param read_only: When ``True``, skip persistent side effects;
             see :meth:`_evaluate_composed`.
+        :param run_writes: Runs the evaluation's label and session-state
+            writes, e.g. on a worker thread so the caller's event loop does
+            not wait on the store. ``None`` runs them inline.
         :returns: The composed :class:`PolicyResult`.
         """
         from omnigent.runtime import telemetry
@@ -272,7 +282,7 @@ class PolicyEngine:
                 span=evaluate_span,
                 key="policy.content",
             )
-            result = await self._evaluate_composed(ctx, read_only=read_only)
+            result = await self._evaluate_composed(ctx, read_only=read_only, run_writes=run_writes)
             evaluate_span.set_attribute(
                 "policy.decision",
                 getattr(result.action, "name", str(result.action)),
@@ -294,6 +304,7 @@ class PolicyEngine:
         ctx: EvaluationContext,
         *,
         read_only: bool = False,
+        run_writes: WriteRunner | None = None,
     ) -> PolicyResult:
         """
         Evaluate the composed policy decision for one phase.
@@ -333,6 +344,8 @@ class PolicyEngine:
             ``POST /sessions/{id}/policies/evaluate`` route for
             callers with read-only access, e.g. ``LEVEL_READ``
             collaborators.
+        :param run_writes: Runs the persistent writes; ``None`` runs
+            them inline. See :meth:`evaluate`.
         :returns: The composed :class:`PolicyResult`. Single-
             policy results are always wrapped into a composed
             result here — callers receive ALLOW / ASK / DENY
@@ -375,13 +388,14 @@ class PolicyEngine:
             if result.state_updates:
                 accumulated_state.extend(result.state_updates)
             if result.action == PolicyAction.DENY:
-                return self._compose_deny(
+                return await self._compose_deny(
                     policy.spec.name,
                     result.reason,
                     accumulated,
                     accumulated_state,
                     deciding_policy_workspace_id=getattr(policy.spec, "workspace_id", None),
                     read_only=read_only,
+                    run_writes=run_writes,
                 )
             if result.data is not None:
                 composed_data = result.data
@@ -411,9 +425,13 @@ class PolicyEngine:
                 deciding_policy_workspace_id=first_ask_workspace_id,
                 data=composed_data,
             )
-        if not read_only:
-            self.apply_label_writes(accumulated)
-            self.apply_state_updates(accumulated_state)
+        if not read_only and (accumulated or accumulated_state):
+
+            def write() -> None:
+                self.apply_label_writes(accumulated)
+                self.apply_state_updates(accumulated_state)
+
+            await _run_write(write, run_writes)
         return PolicyResult(
             action=PolicyAction.ALLOW,
             reason=None,
@@ -422,7 +440,7 @@ class PolicyEngine:
             data=composed_data,
         )
 
-    def _compose_deny(
+    async def _compose_deny(
         self,
         deciding_policy: str,
         reason: str | None,
@@ -431,6 +449,7 @@ class PolicyEngine:
         *,
         deciding_policy_workspace_id: int | None = None,
         read_only: bool = False,
+        run_writes: WriteRunner | None = None,
     ) -> PolicyResult:
         """
         Build the DENY short-circuit result.
@@ -456,6 +475,8 @@ class PolicyEngine:
             effects (label writes and state updates). The
             returned result still carries ``set_labels`` so the
             caller can see what *would* have been written.
+        :param run_writes: Runs the persistent writes; ``None`` runs
+            them inline. See :meth:`evaluate`.
         :returns: Composed DENY :class:`PolicyResult`.
         """
         accumulated_state = [
@@ -463,9 +484,13 @@ class PolicyEngine:
             for op in accumulated_state
             if not is_reserved_state_key(op.key) or op.key in AUTOMATIC_RUNTIME_STATE_KEYS
         ]
-        if not read_only:
-            self.apply_state_updates(accumulated_state)
-            self.apply_label_writes(accumulated)
+        if not read_only and (accumulated or accumulated_state):
+
+            def write() -> None:
+                self.apply_state_updates(accumulated_state)
+                self.apply_label_writes(accumulated)
+
+            await _run_write(write, run_writes)
         return PolicyResult(
             action=PolicyAction.DENY,
             reason=reason,
@@ -517,7 +542,8 @@ class PolicyEngine:
         - The key has a declared ``LabelDef.values`` list and
           the new value is not in it.
 
-        Keys with no ``LabelDef`` are set freely (omnigent
+        The server-owned session cap is always refused. Other
+        keys with no ``LabelDef`` are set freely (omnigent
         parity — "unschema'd labels set freely"). The engine
         applies the filtered dict in a single UPSERT through
         the store so either every surviving write lands or
@@ -528,6 +554,7 @@ class PolicyEngine:
             cache on this engine and the persistent row in
             ``conversation_labels`` in one UPSERT transaction.
         """
+        reject_level_cap_labels(set_labels)
         if not set_labels:
             return
         filtered = self._filter_schema_valid(set_labels)
@@ -1062,6 +1089,19 @@ def _apply_one(state: dict[str, Any], op: StateUpdate) -> None:
                     f"APPEND on key {op.key!r}: expected list, got {type(existing).__name__}",
                 )
             existing.append(op.value)
+
+
+async def _run_write(write: Callable[[], None], run_writes: WriteRunner | None) -> None:
+    """
+    Run an evaluation's persistent writes inline, or through the caller's runner.
+
+    :param write: The evaluation's label and session-state writes, in order.
+    :param run_writes: The caller's runner, or ``None`` to run ``write`` inline.
+    """
+    if run_writes is None:
+        write()
+    else:
+        await run_writes(write)
 
 
 async def _dispatch_policy(

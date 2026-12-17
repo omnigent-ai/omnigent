@@ -1,4 +1,4 @@
-// Check Again for a comment change GitHub didn't confirm: read the comment through the session's
+// Check again for a comment change GitHub didn't confirm: read the comment through the session's
 // host again, and settle the change from what GitHub has now. Shared by the card that shows the
 // comment and by the panel's list of changes whose comment isn't shown.
 
@@ -66,7 +66,7 @@ function settle(
   updateCommentEdit(key, () => outcome.entry);
 }
 
-/** Whether Check Again can read the held change's comment now. */
+/** Whether Check again can read the held change's comment now. */
 export function commentCheckReady(entry: CommentEditEntry): boolean {
   return entry.unknown !== null;
 }

@@ -1,6 +1,6 @@
-// Quote Reply's text: a comment quoted into a reply draft, after whatever is already written.
+// Quote reply's text: a comment quoted into a reply draft, after whatever is already written.
 
-/** Where Quote Reply puts its text: the box it opens, or why it can't right now. */
+/** Where Quote reply puts its text: the box it opens, or why it can't right now. */
 export interface CommentQuoteDestination {
   /** Set while the box can't take a quote, e.g. while its reply posts. */
   blockedReason?: string;

@@ -13,6 +13,7 @@ import { Link } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+import { ComposerFloatingTray } from "./ComposerFloatingTray";
 import { MobileMenuGlassSurface } from "./MobileMenuGlassSurface";
 
 /**
@@ -36,11 +37,27 @@ export const BUILTIN_SLASH_COMMANDS: Record<string, string> = {
   "/mcp": "Show MCP servers enabled for this session",
   "/permissions": "Change the approval mode for this session",
   "/goal": "View or set the goal for this session",
+  "/loop": "Repeat a prompt: /loop <interval> <prompt> | /loop stop",
   "/new": "Start a blank session in the same project",
   "/btw": "Ask a side question — answered in a dismissable overlay, not saved to the conversation",
   "/side":
     "Start a side chat: an ephemeral fork opened as its own sub-agent chat, kept out of this conversation",
   "/help": "Show available slash commands",
+};
+
+// Built-ins the composer answers in the browser (a readout, picker or dialog), so typing one
+// needn't wake an asleep sandbox. `false` marks those that reach the runner once given
+// arguments (`/model <name>`, `/effort <level>`, `/goal <text>`).
+const BROWSER_ONLY_SLASH_COMMANDS: Record<string, boolean> = {
+  "/help": true,
+  "/context": true,
+  "/mcp": true,
+  "/new": true,
+  "/rewind": true,
+  "/permissions": true,
+  "/goal": false,
+  "/model": false,
+  "/effort": false,
 };
 
 const DEFAULT_BUILTIN_NAMES = new Set(Object.keys(BUILTIN_SLASH_COMMANDS));
@@ -79,6 +96,28 @@ export function matchSlashCommandInvocation(
   }
   if (command === null) return null;
   return { command, args: trimmed.slice(command.length).trim() };
+}
+
+/**
+ * True when `text` invokes, or is still typing the name of, a browser-only built-in that
+ * `builtins` offers. `commands` holds every invocable name, so a multi-word skill that starts
+ * with a built-in's name still counts as the skill.
+ */
+export function slashCommandStaysInBrowser(
+  text: string,
+  commands: Iterable<string>,
+  builtins: Record<string, string>,
+): boolean {
+  const trimmed = text.trim();
+  // Sending lowercases the first word before matching a built-in, so `/Context` stays here too.
+  const lowered = trimmed.replace(/^\S+/, (name) => name.toLowerCase());
+  const offered = Object.keys(builtins).filter((name) => name in BROWSER_ONLY_SLASH_COMMANDS);
+  // A partly typed name ("/conte") may still become one; a later edit decides.
+  if (!/\s/.test(lowered) && offered.some((name) => name.startsWith(lowered))) return true;
+  const match =
+    matchSlashCommandInvocation(trimmed, commands) ?? matchSlashCommandInvocation(lowered, offered);
+  if (match === null || !offered.includes(match.command)) return false;
+  return BROWSER_ONLY_SLASH_COMMANDS[match.command] || match.args === "";
 }
 
 /**
@@ -816,16 +855,14 @@ export function SlashCommandMenu({
   // detail card — each row is self-describing.
   return (
     <TooltipProvider>
-      <div
+      <ComposerFloatingTray
         data-testid="slash-command-menu"
-        className={cn(
-          "menu-surface mobile-menu-glass absolute right-0 left-0 z-30 w-full rounded-[16px] border border-border bg-popover p-2 shadow-menu",
+        className={
           placement === "above"
             ? "bottom-full mb-2 overflow-hidden"
-            : "top-11 flex max-h-[calc(100%-2.75rem)] flex-col overflow-hidden",
-        )}
+            : "top-11 flex max-h-[calc(100%-2.75rem)] flex-col overflow-hidden"
+        }
       >
-        <MobileMenuGlassSurface />
         {/* The list is the only scroller, also when the menu is capped below the prompt. */}
         <div ref={listRef} className="max-h-[22rem] min-h-0 overflow-y-auto">
           {builtinRows.length > 0 && sectionHeader("Commands")}
@@ -890,7 +927,7 @@ export function SlashCommandMenu({
             />
           ))}
         </div>
-      </div>
+      </ComposerFloatingTray>
     </TooltipProvider>
   );
 }

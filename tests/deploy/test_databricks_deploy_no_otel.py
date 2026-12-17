@@ -10,9 +10,8 @@ targets UC tables that do not exist.
 three OTel variables. Two things must hold, and both are asserted here from the
 bundle file itself rather than from a live workspace:
 
-1. the default ``prod`` target's **resolved** app spec is exactly what `main`
-   hardcoded before the variables were introduced — no silent telemetry change
-   for existing deploys;
+1. the default ``prod`` target's **resolved** app spec preserves the existing
+   command, core environment, and telemetry destinations;
 2. ``prod-no-otel`` really turns the tracer off: no ``opentelemetry-instrument``
    entrypoint, no ``OTEL_TRACES_SAMPLER``, and an empty export list.
 
@@ -52,6 +51,7 @@ _PROD_COMMAND_BEFORE = ["opentelemetry-instrument", "python", "app.py"]
 _PROD_ENV_BEFORE = [
     {"name": "AP_LAKEBASE_ENDPOINT", "value_from": "postgres"},
     {"name": "AP_ARTIFACT_VOLUME_PATH", "value_from": "artifact_volume"},
+    {"name": "OTEL_PYTHON_LOG_AUTO_INSTRUMENTATION", "value": "false"},
     {"name": "OTEL_TRACES_SAMPLER", "value": "always_on"},
     {"name": "OMNIGENT_FEATURES", "value": "${var.features}"},
 ]
@@ -143,7 +143,12 @@ def _resolved_app_spec(bundle: dict[str, Any], target: str) -> dict[str, Any]:
         pytest.param(
             "prod-no-otel",
             ["python", "app.py"],
-            [entry for entry in _PROD_ENV_BEFORE if entry["name"] != "OTEL_TRACES_SAMPLER"],
+            [
+                entry
+                for entry in _PROD_ENV_BEFORE
+                if entry["name"]
+                not in {"OTEL_TRACES_SAMPLER", "OTEL_PYTHON_LOG_AUTO_INSTRUMENTATION"}
+            ],
             [],
             id="prod-no-otel-drops-instrumentation-sampler-and-export",
         ),

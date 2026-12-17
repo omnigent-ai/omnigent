@@ -403,7 +403,7 @@ def stored_token_status(server_url: str) -> str:
 
 
 @contextlib.contextmanager
-def _token_file_lock() -> Iterator[None]:
+def _token_file_lock(timeout: float | None = None) -> Iterator[None]:
     """Exclusive advisory lock over token-file read-modify-write cycles.
 
     Serializes concurrent refreshes on one machine (host + CLI sharing
@@ -412,10 +412,13 @@ def _token_file_lock() -> Iterator[None]:
     ``fcntl`` (Windows): the refresh still works, only the local
     serialization is lost.
 
+    :param timeout: Optional maximum wait for the lock, in seconds.
+    :raises TimeoutError: If the supplied wait expires.
     :raises OSError: If the lock file cannot be created or opened — the
         caller degrades to "cannot refresh" (a state directory we cannot
         write is one we could not persist the result to either).
     """
+    deadline = time.monotonic() + max(0.0, timeout) if timeout is not None else None
     lock_path = _token_file_path().with_suffix(".lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -424,14 +427,27 @@ def _token_file_lock() -> Iterator[None]:
         yield
         return
     with open(lock_path, "w") as lock_file:
-        fcntl.flock(lock_file, fcntl.LOCK_EX)
+        if deadline is None:
+            fcntl.flock(lock_file, fcntl.LOCK_EX)
+        else:
+            while True:
+                try:
+                    fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("token refresh lock deadline exhausted") from None
+                    time.sleep(min(0.05, remaining))
         try:
             yield
         finally:
             fcntl.flock(lock_file, fcntl.LOCK_UN)
 
 
-def refresh_stored_token(server_url: str, *, timeout: float = 10.0) -> str | None:
+def refresh_stored_token(
+    server_url: str, *, timeout: float = 10.0, lock_timeout: float | None = None
+) -> str | None:
     """Renew the stored access token from its login-issued refresh grant.
 
     POSTs ``grant_type=refresh_token`` to the server's ``/oauth/token``,
@@ -447,8 +463,12 @@ def refresh_stored_token(server_url: str, *, timeout: float = 10.0) -> str | Non
 
     :param server_url: The server URL, e.g. ``"http://localhost:6767"``.
     :param timeout: HTTP timeout in seconds.
+    :param lock_timeout: Optional lock wait in seconds. The HTTP timeout is also
+        clipped to the allowance left after acquiring the lock. By default,
+        lock acquisition keeps its existing unbounded wait.
     :returns: A valid access token, or ``None``.
     """
+    deadline = time.monotonic() + max(0.0, lock_timeout) if lock_timeout is not None else None
     normalized = _normalize_server_url(server_url)
     # Cheap pre-check BEFORE touching the lock file: with no refresh
     # material there is nothing to do, and creating a lock file would
@@ -458,7 +478,15 @@ def refresh_stored_token(server_url: str, *, timeout: float = 10.0) -> str | Non
     if pre is None or not isinstance(pre.get("refresh_token"), str) or not pre["refresh_token"]:
         return None
     try:
-        with _token_file_lock():
+        lock_timeout = max(0.0, deadline - time.monotonic()) if deadline is not None else None
+        lock = (
+            _token_file_lock() if lock_timeout is None else _token_file_lock(timeout=lock_timeout)
+        )
+        with lock:
+            if deadline is not None:
+                timeout = min(timeout, deadline - time.monotonic())
+                if timeout <= 0:
+                    return None
             return _refresh_locked(server_url, normalized, timeout)
     except OSError as exc:
         # Cannot lock/persist (read-only or full state dir) — a refresh we
@@ -941,8 +969,10 @@ def open_sdk_client(
 
     Session requests go through :class:`~omnigent.session_host.SessionRoutingTransport`,
     so each reaches its session's host and recovers once from a ``wrong_replica``
-    refusal. Every request carries :func:`databricks_request_headers`, so a client
-    without *auth* still sends the default routing key and any configured selectors.
+    refusal. A rate-limited request is waited out and re-sent for up to a minute
+    (:class:`~omnigent.sdk_rate_limit.RateLimitRetryTransport`). Every request carries
+    :func:`databricks_request_headers`, so a client without *auth* still sends the
+    default routing key and any configured selectors.
 
     :param server_url: The server base URL, e.g.
         ``"https://workspace.example.com/api/2.0/omnigent"``.
@@ -957,6 +987,7 @@ def open_sdk_client(
     from omnigent_client import OmnigentClient
     from omnigent_client._http import is_loopback_url
 
+    from omnigent.sdk_rate_limit import RateLimitRetryTransport
     from omnigent.session_host import SessionRoutingTransport
 
     pinned = httpx.Headers(headers or {})
@@ -964,7 +995,12 @@ def open_sdk_client(
     routing = SessionRoutingTransport(
         transport=transport, trust_env=not is_loopback_url(server_url)
     )
-    return OmnigentClient(base_url=server_url, headers=dict(pinned), auth=auth, transport=routing)
+    return OmnigentClient(
+        base_url=server_url,
+        headers=dict(pinned),
+        auth=auth,
+        transport=RateLimitRetryTransport(routing),
+    )
 
 
 def clear_token(server_url: str) -> None:

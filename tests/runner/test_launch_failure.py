@@ -36,8 +36,15 @@ _CLIENT_UPDATE_OUTPUT = (
     'desktop app, then try again."}'
 )
 
+# A gateway-served OpenAI model's cybersecurity safeguard, as Claude Code relays it.
+_CYBER_SAFEGUARD_REFUSAL_OUTPUT = (
+    "This content was flagged for possible cybersecurity risk. If this seems wrong, try "
+    "rephrasing your request. If you’re doing authorized security work that requires more "
+    "cyber permissive safeguards, apply for Daybreak access via "
+    "https://platform.openai.com/settings/organization/status-and-access before retrying."
+)
 # Claude Code's turn error when the model's safeguards refuse a request: two 2.1.283
-# wordings, then the wording older releases print.
+# wordings, the wording older releases print, then the cyber safeguard in each prefix form.
 _CONTENT_POLICY_REFUSAL_OUTPUTS = (
     "API Error: Sonnet 4 can't help with this. Start a new session to continue.\n\n"
     "Send feedback with /feedback or learn more: https://www.anthropic.com/legal/aup\n\n"
@@ -47,6 +54,9 @@ _CONTENT_POLICY_REFUSAL_OUTPUTS = (
     "conversations. Claude Code can't respond to this message with Claude Opus 4.7.",
     "Claude Code is unable to respond to this request, which appears to violate our Usage "
     "Policy. Please double press esc to edit your last message or start a new session.",
+    _CYBER_SAFEGUARD_REFUSAL_OUTPUT,
+    f"API Error: {_CYBER_SAFEGUARD_REFUSAL_OUTPUT}",
+    f"API Error: 400 {_CYBER_SAFEGUARD_REFUSAL_OUTPUT}",
 )
 # Codex's turn error when a custom model provider's token command fails its refresh.
 _PROVIDER_AUTH_OUTPUT = (
@@ -305,6 +315,35 @@ def test_classifies_native_429_and_rate_limit_errors(code: str, message: str) ->
     assert classify_native_turn_error(code, message) == "rate_limit_exceeded"
 
 
+def test_classifies_disabled_model_endpoint() -> None:
+    message = (
+        "Please run /login · API Error: 403 Endpoint example-model has a rate limit set to 0."
+    )
+    assert classify_native_turn_error("native_turn_error", message) == "model_endpoint_disabled"
+    assert turn_error_display_message("model_endpoint_disabled", message) == (
+        "The selected model endpoint is disabled because its configured rate limit is 0."
+    )
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Please run /login · API Error: 401 Endpoint example-model has a rate limit set to 0.",
+        "Please run /login · API Error: 403 Endpoint example-model has a rate limit set to 0.1",
+        "API Error: 403 Permission denied",
+        (
+            "Quoted: Please run /login · API Error: 403 Endpoint example-model "
+            "has a rate limit set to 0."
+        ),
+        "API Error: 403 Endpoint example-model has a rate limit set to 0.1",
+        "API Error: 403 rate limit set to 0",
+        "Please run /login · API Error: 403 Endpoint example-model has a rate limit set to 01",
+    ],
+)
+def test_does_not_classify_unrelated_disabled_endpoint_text(message: str) -> None:
+    assert classify_native_turn_error("native_turn_error", message) == "native_turn_error"
+
+
 @pytest.mark.parametrize(
     "message",
     [
@@ -435,6 +474,10 @@ def test_sized_request_size_rejection_keeps_its_text() -> None:
         "Budget X has reached its limit of $0.",
         # Claude Code's retry row, cut to an 80-column pane before the key phrase.
         'API Error: 403 Budget "example-budget" (00000000-0000-…',
+        # The same row in a narrow pane, cut to Claude Code's 10-column minimum.
+        "API Error: 403 Budge…",
+        "API Error: 403 Budget…",
+        "API Error: 403 Budget …",
         # Disabled per-user rate limit (rate limit is set to 0).
         (
             'unexpected status 403 Forbidden: {"error_code":"PERMISSION_DENIED",'
@@ -1054,6 +1097,7 @@ def test_compaction_model_failure_code_survives_its_budget_text() -> None:
         ("connection_error", "connection"),
         ("context_length_exceeded", "context window"),
         ("rate_limit_exceeded", "You can retry this turn"),
+        ("model_endpoint_disabled", "configured rate limit is 0"),
         ("transient_upstream_error", "temporary error"),
         ("client_update_required", "too old for the selected model"),
         ("content_policy_refusal", "safeguards refused this message"),

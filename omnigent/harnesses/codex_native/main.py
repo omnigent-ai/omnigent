@@ -73,6 +73,7 @@ from omnigent.harnesses.codex_native.bridge import (
     write_bridge_state,
 )
 from omnigent.harnesses.codex_native.forwarder import (
+    _TURN_DIFF_CALL_ID_PREFIX,
     _replay_dead_letters_before_resume,
     codex_rollout_last_turn_model,
     supervise_forwarder,
@@ -89,6 +90,7 @@ from omnigent.inner._subprocess_lifecycle import (
     await_cleanup_task,
     terminate_direct_subprocess,
 )
+from omnigent.native._native_resume_backup import keep_original_resume_transcript
 from omnigent.native._native_resume_hint import echo_native_resume_hint
 from omnigent.native.native_coding_agents import native_shell_terminal_spec
 from omnigent.native.native_terminal import (
@@ -410,6 +412,9 @@ class PreparedCodexTerminal:
         observes the TUI-created ``thread/started`` event; resumed sessions
         retain the preload subscription until forwarder teardown.
     :param reattached: ``True`` when an existing terminal was reused.
+    :param remote_host_id: The host serving the session when it isn't this
+        machine, e.g. a remote sandbox. Its runner's tmux is on that host, so
+        the CLI attaches over the terminal WebSocket. ``None`` for this machine.
     """
 
     session_id: str
@@ -422,6 +427,7 @@ class PreparedCodexTerminal:
     app_server: CodexNativeAppServer | None
     event_client: CodexAppServerClient | None
     reattached: bool
+    remote_host_id: str | None = None
 
 
 def _require_codex_app_server_url(prepared: PreparedCodexTerminal) -> str:
@@ -946,6 +952,9 @@ async def _prepare_codex_terminal_via_daemon(
     :returns: Prepared terminal details for attaching.
     :raises click.ClickException: If setup fails.
     """
+    from omnigent.cli_auth import databricks_request_headers
+    from omnigent.session_host import get_session_host, set_session_host
+
     persist_args = list(codex_args)
     timeout = httpx.Timeout(30.0, read=120.0)
     async with open_daemon_client(base_url, headers, host_id, timeout=timeout) as client:
@@ -976,8 +985,21 @@ async def _prepare_codex_terminal_via_daemon(
                 raise click.ClickException(
                     f"Conversation {session_id!r} is not a codex-native session."
                 )
+            session_host = payload.get("host_id") if isinstance(payload, dict) else None
+            remote_host_id = (
+                session_host
+                if isinstance(session_host, str) and session_host and session_host != host_id
+                else None
+            )
+            if remote_host_id:
+                # Only the replica holding the session host's tunnels serves its terminal.
+                client.headers.update(
+                    databricks_request_headers(str(client.base_url), host_id=remote_host_id)
+                )
             existing_terminal = await _find_running_codex_terminal(client, session_id)
             if existing_terminal is not None:
+                if remote_host_id:
+                    set_session_host(session_id, remote_host_id)
                 external_session_id = payload.get("external_session_id")
                 thread_id = external_session_id if isinstance(external_session_id, str) else None
                 if persist_args or model is not None:
@@ -999,6 +1021,12 @@ async def _prepare_codex_terminal_via_daemon(
                     app_server=None,
                     event_client=None,
                     reattached=True,
+                    remote_host_id=remote_host_id,
+                )
+            if remote_host_id:
+                # The runner launch below picks its own host.
+                client.headers.update(
+                    databricks_request_headers(str(client.base_url), host_id=host_id)
                 )
             patch: _JsonObject = {}
             if persist_args:
@@ -1046,6 +1074,7 @@ async def _prepare_codex_terminal_via_daemon(
         )
         record_startup_event("terminal_available", session_id=session_id)
         _update_startup_progress(startup_progress, "Codex terminal ready.")
+    runner_host = get_session_host(session_id)
     return PreparedCodexTerminal(
         session_id=session_id,
         terminal_id=terminal.terminal_id,
@@ -1057,6 +1086,7 @@ async def _prepare_codex_terminal_via_daemon(
         app_server=None,
         event_client=None,
         reattached=reattached,
+        remote_host_id=runner_host if runner_host and runner_host != host_id else None,
     )
 
 
@@ -1537,16 +1567,17 @@ async def _attach_terminal_resource(
     :param recover: Optional reconnect recovery callback.
     :returns: None after the attach exits.
     """
-    direct_tmux_error = _direct_tmux_unavailable_reason(prepared)
-    if direct_tmux_error is None:
-        if prepared.tmux_socket is None or prepared.tmux_target is None:
-            raise click.ClickException("Codex tmux attach metadata was incomplete.")
-        await _attach_direct_tmux(prepared.tmux_socket, prepared.tmux_target)
-        return
-    if prepared.app_server_url is None:
-        raise click.ClickException(
-            f"Runner-owned Codex terminal requires direct tmux attach, but {direct_tmux_error}"
-        )
+    if prepared.remote_host_id is None:
+        direct_tmux_error = _direct_tmux_unavailable_reason(prepared)
+        if direct_tmux_error is None:
+            if prepared.tmux_socket is None or prepared.tmux_target is None:
+                raise click.ClickException("Codex tmux attach metadata was incomplete.")
+            await _attach_direct_tmux(prepared.tmux_socket, prepared.tmux_target)
+            return
+        if prepared.app_server_url is None:
+            raise click.ClickException(
+                f"Runner-owned Codex terminal requires direct tmux attach, but {direct_tmux_error}"
+            )
     await _attach_with_reconnect(
         attach=attach_local_terminal,
         attach_url=_attach_url(base_url, prepared.session_id, prepared.terminal_id),
@@ -1949,7 +1980,10 @@ async def _ensure_local_codex_resume_rollout(
     same snapshot. If server history is temporarily unavailable, a valid local
     rollout remains a best-effort fallback. A successful server fetch wins even
     when its committed history is empty or shorter than the local file;
-    local-only records are intentionally discarded.
+    local-only records are intentionally discarded. The rebuilt rollout ends
+    with an estimate of its context usage, so Codex compacts a thread that no
+    longer fits before sending its first turn. The first local rollout it
+    replaces is kept beside it as ``<rollout>.jsonl.omnigent-backup``.
 
     :param client: HTTP client pointed at the Omnigent server.
     :param session_id: Omnigent conversation id, e.g. ``"conv_abc123"``.
@@ -2022,6 +2056,8 @@ async def _ensure_local_codex_resume_rollout(
         cli_version=cli_version or "0.0.0",
         terminal_launch_args=terminal_launch_args,
     )
+    if len(records) > 1:
+        records.append(_codex_token_count_record(records))
     target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     tmp: Path | None = None
     try:
@@ -2037,6 +2073,7 @@ async def _ensure_local_codex_resume_rollout(
             for record in records:
                 handle.write(json.dumps(record, separators=(",", ":")) + "\n")
         assert tmp is not None
+        keep_original_resume_transcript(target)
         os.replace(tmp, target)
     except OSError as exc:
         raise click.ClickException(
@@ -2245,7 +2282,8 @@ def _codex_rollout_records_from_session_items(
     ``model_provider`` breaks ``thread/resume`` config load once the
     thread-store backfill indexes the rollout, and without ``event_msg``
     records codex reconstructs zero visible turns — the resume "succeeds"
-    but the thread opens empty.
+    but the thread opens empty. End-of-turn ``turn_diff`` summaries are
+    transcript-only, so they are not replayed into the model context.
 
     :param items: Flat Omnigent item dicts in chronological order, e.g.
         ``{"type": "message", "role": "user", "content": [...]}``.
@@ -2283,6 +2321,7 @@ def _codex_rollout_records_from_session_items(
     seen_turn_ids: set[str] = set()
     open_function_calls: dict[str, _JsonObject] = {}
     emitted_call_ids: set[str] = set()
+    items = [item for item in items if not _is_codex_turn_diff_item(item)]
     interrupted_response_ids = _interrupted_response_ids_from_session_items(items)
     remaining_function_outputs = _codex_function_output_counts(
         items,
@@ -2326,7 +2365,9 @@ def _codex_rollout_records_from_session_items(
                         ):
                             message = {
                                 **message,
-                                "arguments": _codex_replayed_arguments(message["arguments"]),
+                                "arguments": _codex_replayed_arguments(
+                                    message.get("name"), message["arguments"]
+                                ),
                             }
                         elif (
                             message.get("type")
@@ -2533,6 +2574,12 @@ def _codex_items_with_outputs_in_call_order(
             flush_run()
     flush_run()
     return ordered
+
+
+def _is_codex_turn_diff_item(item: _JsonObject) -> bool:
+    """Return whether *item* is half of the forwarder's end-of-turn diff summary."""
+    call_id = item.get("call_id")
+    return isinstance(call_id, str) and call_id.startswith(_TURN_DIFF_CALL_ID_PREFIX)
 
 
 def _codex_function_output_counts(
@@ -2818,8 +2865,10 @@ def _codex_message_payload_from_session_item(item: _JsonObject) -> _JsonObject |
 _MAX_REPLAYED_ARGUMENTS_CHARS = 900_000
 
 
-def _codex_replayed_arguments(arguments: str) -> str:
-    """Replace oversized tool arguments with a bounded replay marker."""
+def _codex_replayed_arguments(name: object, arguments: str) -> str:
+    """Return a mirrored call's arguments as Codex replays them, bounded in size."""
+    if name == "apply_patch":
+        arguments = _codex_file_change_arguments_without_deleted_contents(arguments)
     if len(arguments) <= _MAX_REPLAYED_ARGUMENTS_CHARS:
         return arguments
     _logger.warning(
@@ -2828,6 +2877,120 @@ def _codex_replayed_arguments(arguments: str) -> str:
     return json.dumps(
         {"omitted": f"{len(arguments)} characters of arguments, too large to replay"}
     )
+
+
+def _codex_file_change_arguments_without_deleted_contents(arguments: str) -> str:
+    """Blank deleted files' diffs in a mirrored edit; the model's patch named only the path."""
+    try:
+        parsed = json.loads(arguments)
+    except json.JSONDecodeError:
+        return arguments
+    changes = parsed.get("changes") if isinstance(parsed, dict) else None
+    if not isinstance(changes, list):
+        return arguments
+    blanked = False
+    for change in changes:
+        kind = change.get("kind") if isinstance(change, dict) else None
+        if isinstance(kind, dict) and kind.get("type") == "delete" and change.get("diff"):
+            change["diff"] = ""
+            blanked = True
+    return json.dumps(parsed, ensure_ascii=False) if blanked else arguments
+
+
+# Codex truncates each replayed tool output to about this many characters by
+# default; arguments and messages are replayed in full.
+_CODEX_REPLAYED_OUTPUT_CHARS = 12_000
+# Below Codex's own four-byte estimate, so a rebuilt thread near the window
+# compacts before its first turn instead of being rejected.
+_CODEX_REPLAYED_BYTES_PER_TOKEN = 3
+
+
+def _codex_token_usage(
+    *, input_tokens: int = 0, cached_input_tokens: int = 0, output_tokens: int = 0
+) -> _JsonObject:
+    """Return a Codex ``TokenUsage`` object, e.g. for a ``token_count`` event."""
+    return {
+        "input_tokens": input_tokens,
+        "cached_input_tokens": cached_input_tokens,
+        "output_tokens": output_tokens,
+        "reasoning_output_tokens": 0,
+        "total_tokens": input_tokens + output_tokens,
+    }
+
+
+def _codex_rollout_context_tokens(records: Sequence[_JsonObject]) -> int:
+    """
+    Estimate the model context a rebuilt rollout replays, in tokens.
+
+    :param records: Rollout records, e.g. ``[session_meta, turn_context, response_item]``.
+    :returns: Estimated tokens of replayed history; ``0`` when none is replayed.
+    """
+    replayed_bytes = 0
+    for record in records:
+        payload = record.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        if record.get("type") == "compacted":
+            replayed = payload.get("replacement_history")
+            if not isinstance(replayed, list):
+                continue
+            # Codex replays a compaction's history in place of everything before it.
+            replayed_bytes = 0
+        elif record.get("type") != "response_item":
+            continue
+        elif payload.get("type") == "function_call_output" and isinstance(
+            payload.get("output"), str
+        ):
+            replayed = [{**payload, "output": payload["output"][:_CODEX_REPLAYED_OUTPUT_CHARS]}]
+        else:
+            replayed = [payload]
+        replayed_bytes += sum(
+            len(json.dumps(entry, ensure_ascii=False).encode("utf-8")) for entry in replayed
+        )
+    return -(-replayed_bytes // _CODEX_REPLAYED_BYTES_PER_TOKEN)
+
+
+def _is_codex_token_count_record(record: _JsonObject) -> bool:
+    """Return whether *record* is a rollout ``token_count`` event."""
+    payload = record.get("payload")
+    return (
+        record.get("type") == "event_msg"
+        and isinstance(payload, dict)
+        and payload.get("type") == "token_count"
+    )
+
+
+def _codex_token_count_record(
+    records: Sequence[_JsonObject],
+    *,
+    total_token_usage: _JsonObject | None = None,
+) -> _JsonObject:
+    """
+    Build the ``token_count`` event Codex restores a rebuilt thread's usage from.
+
+    Codex compacts before a turn only when this last usage reaches its
+    auto-compact limit; without it, a rebuilt thread is sent whole.
+
+    :param records: Rebuilt rollout records, starting with ``session_meta``.
+    :param total_token_usage: Cumulative totals to restore, e.g. a side chat's
+        server baseline from :func:`_codex_token_usage`. ``None`` keeps zero
+        totals, as a rollout without this event would.
+    :returns: An ``event_msg`` record to append after *records*.
+    """
+    context_tokens = _codex_rollout_context_tokens(records)
+    return {
+        "timestamp": records[-1]["timestamp"],
+        "type": "event_msg",
+        "payload": {
+            "type": "token_count",
+            "info": {
+                "total_token_usage": total_token_usage or _codex_token_usage(),
+                "last_token_usage": _codex_token_usage(input_tokens=context_tokens),
+                "model_context_window": None,
+            },
+            "rate_limits": None,
+        },
+    }
 
 
 def _codex_function_call_payload_from_session_item(
@@ -2865,7 +3028,7 @@ def _codex_function_call_payload_from_session_item(
     payload: _JsonObject = {
         "type": "function_call",
         "name": name,
-        "arguments": _codex_replayed_arguments(arguments),
+        "arguments": _codex_replayed_arguments(name, arguments),
         "call_id": call_id,
     }
     # The Responses API rejects a replayed namespaced call without it.
@@ -3336,8 +3499,7 @@ def _resolve_session_id_for_resume(
         return session_id
     if not resume_picker:
         return None
-    from omnigent_client import OmnigentClient
-
+    from omnigent.cli_auth import open_sdk_client
     from omnigent.repl._resume_picker import pick_conversation_by_wrapper_label_from_sdk
 
     async def _drive() -> str | None:
@@ -3346,10 +3508,7 @@ def _resolve_session_id_for_resume(
 
         :returns: Selected Omnigent session id, or ``None``.
         """
-        async with OmnigentClient(
-            base_url=base_url,
-            headers=headers if headers else None,
-        ) as client:
+        async with open_sdk_client(base_url, headers=headers if headers else None) as client:
             return await pick_conversation_by_wrapper_label_from_sdk(
                 client,
                 wrapper_value=_WRAPPER_LABEL_VALUE,

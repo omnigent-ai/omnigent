@@ -292,6 +292,26 @@ def test_process_alive_false_for_bogus_pid() -> None:
     assert _proc.process_alive(-1) is False
 
 
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [
+        (psutil.STATUS_RUNNING, True),
+        (psutil.STATUS_SLEEPING, True),
+        (psutil.STATUS_STOPPED, True),
+        (psutil.STATUS_ZOMBIE, False),
+        (psutil.STATUS_DEAD, False),
+    ],
+)
+def test_process_alive_checks_exit_status(
+    monkeypatch: pytest.MonkeyPatch, status: str, expected: bool
+) -> None:
+    process = Mock()
+    process.status.return_value = status
+    monkeypatch.setattr(_proc.psutil, "Process", lambda pid: process)
+
+    assert _proc.process_alive(1234) is expected
+
+
 @pytest.mark.parametrize("status", [psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD])
 def test_process_alive_false_for_exited_process(
     monkeypatch: pytest.MonkeyPatch, status: str
@@ -1026,3 +1046,50 @@ def test_malloc_tuning_env_honors_overrides(monkeypatch: pytest.MonkeyPatch) -> 
         "MALLOC_ARENA_MAX": "1",
         "MALLOC_TRIM_THRESHOLD_": "65536",
     }
+
+
+@pytest.mark.skipif(not _platform.IS_LINUX, reason="reads Linux procfs clock ticks")
+def test_linux_process_age_ms_uses_the_boot_relative_clock(tmp_path: Path) -> None:
+    """Age is uptime minus the process start time, both boot-relative."""
+    (tmp_path / "self").mkdir()
+    (tmp_path / "uptime").write_text("1000.50 4000.00\n")
+    ticks_per_s = os.sysconf("SC_CLK_TCK")
+    start_ticks = int(998.25 * ticks_per_s)
+    # A command name with spaces and ")" must not shift the fields.
+    fields = ["S", *["0"] * 18, str(start_ticks), "0"]
+    (tmp_path / "self" / "stat").write_text(f"123 (python (x) y) {' '.join(fields)}\n")
+
+    assert _proc.linux_process_age_ms(str(tmp_path)) == 2250
+
+
+def test_linux_process_age_ms_is_none_without_procfs(tmp_path: Path) -> None:
+    assert _proc.linux_process_age_ms(str(tmp_path / "missing")) is None
+
+
+def test_process_age_ms_falls_back_to_psutil_off_linux(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without procfs, the age is wall time since psutil's creation time."""
+
+    class _Process:
+        def create_time(self) -> float:
+            return 1_000.0
+
+    monkeypatch.setattr(_proc, "linux_process_age_ms", lambda: None)
+    monkeypatch.setattr("psutil.Process", _Process)
+    monkeypatch.setattr(_proc.time, "time", lambda: 1_002.5)
+
+    assert _proc.process_age_ms() == 2_500
+
+
+def test_process_age_ms_is_none_when_the_process_is_unreadable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A psutil failure leaves the age unknown instead of failing the connect row."""
+
+    class _Process:
+        def create_time(self) -> float:
+            raise psutil.AccessDenied()
+
+    monkeypatch.setattr(_proc, "linux_process_age_ms", lambda: None)
+    monkeypatch.setattr("psutil.Process", _Process)
+
+    assert _proc.process_age_ms() is None

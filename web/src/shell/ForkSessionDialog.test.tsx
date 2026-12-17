@@ -24,6 +24,7 @@ import {
   recentlyCreatedSessions,
   type ConversationsInfiniteData,
 } from "@/lib/sessionListCache";
+import { takeListedForkSources } from "@/lib/forkSources";
 import type { Conversation } from "@/hooks/useConversations";
 import {
   useAvailableAgents,
@@ -71,7 +72,11 @@ vi.mock("@/hooks/useAvailableAgents", () => ({
   prefetchAvailableAgentDetails: vi.fn(),
 }));
 vi.mock("@/hooks/useAgents", () => ({ useSessionAgent: vi.fn() }));
-vi.mock("@/hooks/useSession", () => ({ useSession: vi.fn() }));
+vi.mock("@/hooks/useSession", async (importOriginal) => ({
+  sessionQueryOptions: (await importOriginal<{ sessionQueryOptions: unknown }>())
+    .sessionQueryOptions,
+  useSession: vi.fn(),
+}));
 vi.mock("@/hooks/useHosts", () => ({ useHosts: vi.fn(), useHostModelOptions: vi.fn() }));
 vi.mock("@/hooks/useDirectorySessions", () => ({ useDirectorySessions: vi.fn() }));
 vi.mock("@/hooks/RunnerHealthProvider", () => ({ useRunnerHealthRegistration: vi.fn() }));
@@ -522,6 +527,10 @@ describe("ForkSessionDialog", () => {
       agent_id: "ag_source",
     });
     expect(recentlyCreatedSessions.has("conv_fork")).toBe(true);
+    // A Custom-ordered sidebar uses this to list the fork below its source.
+    expect(takeListedForkSources((id) => id === "conv_fork")).toEqual(
+      new Map([["conv_fork", "conv_src"]]),
+    );
   });
 
   it("spins the submit button while the fork is in flight", async () => {

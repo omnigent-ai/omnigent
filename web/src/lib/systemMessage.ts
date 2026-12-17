@@ -57,6 +57,7 @@ export type SystemMessageKind =
   | "session_resumed"
   | "subagent_wake"
   | "interrupted"
+  | "reminder"
   | "generic";
 
 export interface ParsedSystemMessage {
@@ -65,6 +66,10 @@ export interface ParsedSystemMessage {
   label: string;
   /** Everything after the header line. Empty for headers without a body. */
   body: string;
+  /** Reminder fire time, epoch seconds in UTC. Set only for kind "reminder". */
+  reminderAt?: number;
+  /** The reminder's optional title. Set only for kind "reminder". */
+  reminderTitle?: string;
 }
 
 const HEADER_RE = /^\[System: (.+)\]$/;
@@ -77,8 +82,15 @@ const INTERRUPT_RE = /^\[Request interrupted by user(?: for tool use)?\]$/;
 const TASK_RE = /^task (\S+) \((tool|sub_agent|client_tool)\) (completed|failed|cancelled)$/;
 const TIMER_RE = /^timer (\S+) fired$/;
 const TERMINAL_RE = /^terminal (\S+) is idle$/;
+// Reminders (omnigent/runner/tool_dispatch.py's sys_reminder_set) fire as
+// role=user with their own header, not a `[System: ...]` one: the titled
+// header carries the reminder's optional title, the legacy one matches what
+// earlier servers sent. The fire time is whole-minute UTC, so it parses as a
+// UTC date-time without a timezone guess.
+const REMINDER_RE = /^\[Reminder set for (\d{4}-\d{2}-\d{2} \d{2}:\d{2}) UTC\]$/;
+const TITLED_REMINDER_RE = /^\[Reminder: (.+) — set for (\d{4}-\d{2}-\d{2} \d{2}:\d{2}) UTC\]$/;
 const SUBAGENT_WAKE_RE =
-  /^sub-agent .+ finished \((completed|failed|cancelled)\) — \d+ results? waiting in inbox\. Call sys_read_inbox to collect\.$/;
+  /^sub-agent .+ finished \((completed|failed|cancelled)\) — (?:\d+ )?results? waiting in inbox\. Call sys_read_inbox to collect\.$/;
 
 // Claude Code's background-task wake, re-labelled by the client from the raw
 // `<task-notification>` block the CLI injects (see `claudeTaskNotificationMarker`).
@@ -103,6 +115,9 @@ export function parseSystemMessage(text: string): ParsedSystemMessage | null {
   if (INTERRUPT_RE.test(firstLine)) {
     return { kind: "interrupted", label: "Interrupted", body: "" };
   }
+
+  const reminder = parseReminderHeader(text);
+  if (reminder) return reminder;
 
   const headerMatch = HEADER_RE.exec(firstLine);
   if (!headerMatch) return null;
@@ -177,6 +192,45 @@ export function parseSystemMessage(text: string): ParsedSystemMessage | null {
   // Known prefix, unknown pattern — still treat as a system marker so new
   // producers get the muted styling without an web change.
   return { kind: "generic", label: inner, body };
+}
+
+/** Whole-minute UTC stamp in a reminder header, as epoch seconds. */
+function reminderEpochSeconds(utcStamp: string): number {
+  return Date.parse(`${utcStamp.replace(" ", "T")}:00Z`) / 1000;
+}
+
+/**
+ * Parse a fired reminder's header, which (unlike the `[System: ...]` markers
+ * above) carries no runtime metadata on the message to gate on — the header
+ * text is the only provenance, so a user typing it exactly re-classifies too.
+ * Both the titled header ``[Reminder: <title> — set for <time> UTC]`` and the
+ * legacy untitled one parse; the title never holds ``]`` or a newline, which
+ * ``reminder_title`` on the server strips.
+ */
+export function parseReminderHeader(text: string): ParsedSystemMessage | null {
+  const newlineIdx = text.indexOf("\n");
+  const firstLine = newlineIdx === -1 ? text : text.slice(0, newlineIdx);
+  const body = newlineIdx === -1 ? "" : text.slice(newlineIdx + 1);
+  const titledMatch = TITLED_REMINDER_RE.exec(firstLine);
+  if (titledMatch) {
+    return {
+      kind: "reminder",
+      label: "Reminder",
+      body,
+      reminderAt: reminderEpochSeconds(titledMatch[2] ?? ""),
+      reminderTitle: titledMatch[1],
+    };
+  }
+  const match = REMINDER_RE.exec(firstLine);
+  if (match) {
+    return {
+      kind: "reminder",
+      label: "Reminder",
+      body,
+      reminderAt: reminderEpochSeconds(match[1] ?? ""),
+    };
+  }
+  return null;
 }
 
 // Matches ChatPage's inline "[Attached: …]" marker stripper; the header check
@@ -288,7 +342,7 @@ const AUTOMATION_CONTEXT_OPEN = "<omnigent-automation-context>\n";
 
 // The opening of a note that starts with its run time, as unattended_run_note sends it.
 const AUTOMATION_CONTEXT_OPENING =
-  /\n\n<omnigent-automation-context>\n(?:Run time: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z \(Unix time \d+\)\.\n)?$/;
+  /\n\n<omnigent-automation-context>\n(?:(?:Run time|Scheduled occurrence time): \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z \(Unix time \d+\)\.\n)?$/;
 
 /** Hide only a canonical suffix; arbitrary text inside matching tags stays visible. */
 export function stripAutomationContext(text: string): string {
