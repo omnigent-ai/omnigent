@@ -2837,6 +2837,29 @@ def _agy_trust_prompt_shown(pane: str) -> bool:
     return not any(marker in row for row in footer for marker in footer_markers)
 
 
+def _note_if_agy_trust_prompt(
+    bridge_dir: Path, socket_path: str, tmux_target: str, pane: str
+) -> str | None:
+    """
+    Note agy's trust menu when *pane* shows it, so the user's answer can be recorded.
+
+    :param bridge_dir: Native Antigravity bridge directory.
+    :param socket_path: tmux server socket path.
+    :param tmux_target: tmux pane target.
+    :param pane: Pane text just captured.
+    :returns: The folder the menu asks about (``"this workspace"`` when tmux cannot
+        say), or ``None`` when the menu is not shown.
+    """
+    if not _agy_trust_prompt_shown(pane):
+        return None
+    identity = _pane_identity(socket_path, tmux_target)
+    if identity is None:
+        return "this workspace"
+    pane_pid, workspace = identity
+    _note_agy_trust_prompt(bridge_dir, workspace=workspace, pane_pid=pane_pid)
+    return workspace
+
+
 def _raise_if_agy_trust_prompt(
     bridge_dir: Path, socket_path: str, tmux_target: str, pane: str
 ) -> None:
@@ -2853,13 +2876,9 @@ def _raise_if_agy_trust_prompt(
     :returns: None.
     :raises RuntimeError: When agy is waiting on its workspace-trust menu.
     """
-    if not _agy_trust_prompt_shown(pane):
+    workspace = _note_if_agy_trust_prompt(bridge_dir, socket_path, tmux_target, pane)
+    if workspace is None:
         return
-    identity = _pane_identity(socket_path, tmux_target)
-    workspace = "this workspace"
-    if identity is not None:
-        pane_pid, workspace = identity
-        _note_agy_trust_prompt(bridge_dir, workspace=workspace, pane_pid=pane_pid)
     raise RuntimeError(
         f"agy is asking whether to trust {workspace}; open this session's Terminal view "
         "and choose 'Yes, I trust this folder', then resend your message"
@@ -3624,9 +3643,32 @@ def interrupt_turn_via_tui(
 def native_input_ready(session_id: str, instance: TerminalInstance) -> bool:
     """Provider ``input_ready_probe``: agy's composer is mounted (idle or mid-turn).
 
+    Like the message-delivery readiness check, it notes agy's trust menu and records
+    an answer the user gives in the attached terminal once the composer appears.
+
     :param session_id: Omnigent conversation id (unused; the pane is enough).
     :param instance: The live terminal; the watcher already captured its pane.
     """
     del session_id
     pane = instance.last_pane_text() or ""
-    return _agy_composer_ready(pane)
+    bridge_dir = _bridge_dir_from_agy_args(instance.args)
+    socket_path = str(instance.socket_path)
+    if bridge_dir is not None and _note_if_agy_trust_prompt(
+        bridge_dir, socket_path, instance.tmux_target, pane
+    ):
+        return False
+    if not _agy_composer_ready(pane):
+        return False
+    if bridge_dir is not None:
+        _record_observed_agy_trust_decision(bridge_dir, socket_path, instance.tmux_target)
+    return True
+
+
+def _bridge_dir_from_agy_args(args: list[str]) -> Path | None:
+    """Return the bridge directory named by an agy launch's leading ``--gemini_dir``."""
+    for arg in args:
+        if arg.startswith("--gemini_dir="):
+            gemini_dir = Path(arg.partition("=")[2])
+            bridge_dir = gemini_dir.parent.parent
+            return bridge_dir if agy_gemini_dir(bridge_dir) == gemini_dir else None
+    return None

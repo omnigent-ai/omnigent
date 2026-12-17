@@ -47,6 +47,7 @@ from omnigent.harnesses.antigravity_native.bridge import (
     write_mcp_config,
     write_tmux_target,
 )
+from omnigent.inner.terminal import TerminalInstance
 from omnigent.process_logging import data_dir
 from tests._helpers.native_bridge import write_dead_owner_marker
 
@@ -3568,16 +3569,39 @@ def _answer_agy_trust_menu(bridge_dir: Path, agy_pane: _FakeAgyPane, workspace: 
     _check_agy_ready(bridge_dir, agy_pane)
 
 
+@pytest.mark.parametrize("seen_by", ["message_delivery", "terminal_watcher"])
 def test_trust_answered_at_agy_menu_carries_to_later_sessions(
-    agy_trust_root: Path, tmp_path: Path, agy_pane: _FakeAgyPane
+    agy_trust_root: Path, tmp_path: Path, agy_pane: _FakeAgyPane, seen_by: str
 ) -> None:
-    """The user's answer at a menu the bridge saw is recorded and outlives its session."""
+    """
+    The user's answer at a menu the bridge saw is recorded and outlives its session.
+
+    The terminal watcher sees the menu when the user answers in the attached TUI
+    with no message waiting on agy.
+    """
     repo = tmp_path / "repo"
     repo.mkdir()
     session = prepare_bridge_dir("bridge_session")
     seed_isolated_agy_home(session)
 
-    _answer_agy_trust_menu(session, agy_pane, repo)
+    if seen_by == "message_delivery":
+        _answer_agy_trust_menu(session, agy_pane, repo)
+    else:
+        write_tmux_target(session, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+        agy_pane.workspace = str(repo)
+        terminal = TerminalInstance(
+            name="agy",
+            session_key="s1",
+            socket_path=Path(_AGY_SOCKET),
+            private_dir=tmp_path / "terminal",
+            command="agy",
+            args=[f"--gemini_dir={agy_gemini_dir(session)}"],
+        )
+        terminal._remember_pane_snapshot(_AGY_TRUST_MENU_PANE)
+        assert _mod.native_input_ready("conv", terminal) is False
+        _record_agy_trust(session, repo)
+        terminal._remember_pane_snapshot(_AGY_IDLE_COMPOSER_PANE)
+        assert _mod.native_input_ready("conv", terminal) is True
     assert not (session / "trust_pending.json").exists()
     shutil.rmtree(session)
     later = prepare_bridge_dir("bridge_later")
