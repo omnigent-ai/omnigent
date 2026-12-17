@@ -8951,10 +8951,25 @@ def create_runner_app(
                 else None
             )
             if _side_question is not None:
-                _side_chat.request_side_chat(
-                    await _codex_native_bridge_dir_for_session(conversation_id),
-                    _side_question,
-                )
+                try:
+                    _side_chat.request_side_chat(
+                        await _codex_native_bridge_dir_for_session(conversation_id),
+                        _side_question,
+                    )
+                except OSError as exc:
+                    _logger.warning(
+                        "Codex /side request could not be saved: conv=%s",
+                        conversation_id,
+                        exc_info=True,
+                        extra={"session_id": conversation_id},
+                    )
+                    return JSONResponse(
+                        status_code=503,
+                        content={
+                            "error": "codex_side_chat_unavailable",
+                            "detail": _side_chat.side_chat_request_failure_detail(exc),
+                        },
+                    )
                 _logger.info(
                     "Codex /side recorded without starting a turn: conv=%s",
                     conversation_id,

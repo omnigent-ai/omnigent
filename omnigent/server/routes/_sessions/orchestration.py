@@ -8580,9 +8580,12 @@ async def _forward_native_terminal_message(
             resp.text,
             extra={"session_id": session_id},
         )
+        runner_detail = _runner_json_detail(resp)
         raise HTTPException(
             status_code=502,
-            detail=f"{display_name} terminal message delivery failed ({resp.status_code})",
+            detail=f"{display_name} terminal message delivery failed: {runner_detail}"
+            if runner_detail
+            else f"{display_name} terminal message delivery failed ({resp.status_code})",
         )
     failure = _extract_claude_native_runner_failure(resp)
     if failure is not None:
@@ -10067,6 +10070,30 @@ async def _forward_codex_side_chat_turn(
     return _SessionEventDispatchResult(item_id=None, pending_id=None)
 
 
+# Runner error details are short; larger bodies are not parsed on the event loop.
+_RUNNER_ERROR_DETAIL_MAX_BYTES = 16 * 1024
+
+
+def _runner_json_detail(resp: httpx.Response) -> str | None:
+    """
+    Return the ``detail`` message of a runner's JSON error body.
+
+    :param resp: Non-2xx response from the runner, already read.
+    :returns: The detail, or ``None`` for a non-JSON body, one without a detail,
+        or one larger than ``_RUNNER_ERROR_DETAIL_MAX_BYTES``.
+    """
+    if len(resp.content) > _RUNNER_ERROR_DETAIL_MAX_BYTES:
+        return None
+    try:
+        payload = resp.json()
+    except ValueError:
+        return None
+    detail = payload.get("detail") if isinstance(payload, dict) else None
+    if not isinstance(detail, str):
+        return None
+    return detail.strip() or None
+
+
 def _codex_side_chat_runner_error(resp: httpx.Response) -> OmnigentError:
     """
     Translate a parent runner's refusal of a side-chat turn into a structured error.
@@ -10074,13 +10101,7 @@ def _codex_side_chat_runner_error(resp: httpx.Response) -> OmnigentError:
     :param resp: Non-2xx response from the parent runner's ``/events``.
     :returns: An :class:`OmnigentError` carrying the runner's detail message.
     """
-    detail: str | None = None
-    try:
-        payload = resp.json()
-        if isinstance(payload, dict) and isinstance(payload.get("detail"), str):
-            detail = payload["detail"]
-    except ValueError:
-        pass
+    detail = _runner_json_detail(resp)
     if resp.status_code == 404:
         code = ErrorCode.NOT_FOUND
     elif resp.status_code == 409:

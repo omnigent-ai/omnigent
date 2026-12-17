@@ -904,26 +904,56 @@ async def test_claude_native_assistant_message_rejected_not_forwarded(
 
 
 @pytest.mark.asyncio
-async def test_claude_native_message_surfaces_runner_sse_failure(
+@pytest.mark.parametrize(
+    ("status", "body", "content_type", "detail"),
+    [
+        (
+            200,
+            "event: response.failed\n"
+            'data: {"type":"response.failed","error":{"message":"tmux target missing"}}\n\n',
+            "text/event-stream",
+            "Claude terminal message delivery failed: tmux target missing",
+        ),
+        (
+            503,
+            json.dumps({"error": "codex_side_chat_unavailable", "detail": "Host disk is full."}),
+            "application/json",
+            "Claude terminal message delivery failed: Host disk is full.",
+        ),
+        (
+            503,
+            json.dumps({"error": "codex_side_chat_unavailable", "detail": "x" * 20_000}),
+            "application/json",
+            "Claude terminal message delivery failed (503)",
+        ),
+        (
+            500,
+            "Internal Server Error",
+            "text/plain",
+            "Claude terminal message delivery failed (500)",
+        ),
+    ],
+    ids=["sse-failure", "json-detail", "oversized-json", "plain-text"],
+)
+async def test_claude_native_message_surfaces_runner_failure(
     client: httpx.AsyncClient,
+    status: int,
+    body: str,
+    content_type: str,
+    detail: str,
 ) -> None:
     """
-    Runner SSE ``response.failed`` means terminal injection failed.
+    A runner's reason for not delivering a terminal message reaches the user.
 
-    This fails if the Omnigent route treats the runner's streaming HTTP 200
-    as success while the harness reports that ``tmux send-keys`` did
-    not deliver the message.
+    An SSE ``response.failed`` behind a streaming HTTP 200 still means
+    ``tmux send-keys`` did not deliver the message.
     """
-    sse = (
-        "event: response.failed\n"
-        'data: {"type":"response.failed","error":{"message":"tmux target missing"}}\n\n'
-    )
     fake_runner = _FakeRunnerClient(
         text_responses={
             "/v1/sessions/64a784c3aa907d1774f44313546947c6/events": (
-                200,
-                sse,
-                {"content-type": "text/event-stream"},
+                status,
+                body,
+                {"content-type": content_type},
             )
         }
     )
@@ -942,9 +972,7 @@ async def test_claude_native_message_surfaces_runner_sse_failure(
     )
 
     assert resp.status_code == 502, resp.text
-    assert resp.json()["detail"] == (
-        "Claude terminal message delivery failed: tmux target missing"
-    )
+    assert resp.json()["detail"] == detail
     assert fake_runner.calls == [
         ("POST", "/v1/sessions/64a784c3aa907d1774f44313546947c6/resources/terminals"),
         ("POST", "/v1/sessions/64a784c3aa907d1774f44313546947c6/events"),

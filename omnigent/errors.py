@@ -868,6 +868,15 @@ def is_permission_denied_rpc_error(exc: BaseException) -> bool:
 _DISK_FULL_ERRNOS = frozenset({errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)})
 
 
+def is_disk_full_error(exc: BaseException) -> bool:
+    """Whether *exc* reports a full disk or an exhausted disk quota.
+
+    :param exc: The exception to inspect.
+    :returns: ``True`` for an :class:`OSError` with ``ENOSPC`` or ``EDQUOT``.
+    """
+    return isinstance(exc, OSError) and exc.errno in _DISK_FULL_ERRNOS
+
+
 def classify_exception(exc: BaseException) -> tuple[ErrorCategory, ErrorImpact]:
     """Best-effort (category, impact) for any logged exception.
 
@@ -894,7 +903,7 @@ def classify_exception(exc: BaseException) -> tuple[ErrorCategory, ErrorImpact]:
     """
     if isinstance(exc, OmnigentError):
         return exc.category, exc.impact
-    if isinstance(exc, OSError) and exc.errno in _DISK_FULL_ERRNOS:
+    if is_disk_full_error(exc):
         return ErrorCategory.HOST, ErrorImpact.BLOCKING
     # ConnectionError/TimeoutError are OSError subclasses: this also catches an
     # internal asyncio timeout on a slow server-side call (really ours) as

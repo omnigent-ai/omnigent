@@ -10,6 +10,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 
 _JsonObject = dict[str, Any]
@@ -36,21 +37,12 @@ def test_side_chat_text_from_content_joins_text_blocks() -> None:
     assert _side_chat_text_from_content([]) == ""
 
 
-class _FakeResp:
-    def __init__(self, status_code: int = 202, payload: _JsonObject | None = None) -> None:
-        self.status_code = status_code
-        self._payload = payload or {}
-
-    def json(self) -> _JsonObject:
-        return self._payload
-
-
 class _FakeRunnerClient:
-    def __init__(self, resp: _FakeResp | None = None) -> None:
+    def __init__(self, resp: httpx.Response | None = None) -> None:
         self.posts: list[tuple[str, _JsonObject]] = []
-        self._resp = resp or _FakeResp()
+        self._resp = resp or httpx.Response(202, json={})
 
-    async def post(self, url: str, *, json: _JsonObject) -> _FakeResp:
+    async def post(self, url: str, *, json: _JsonObject) -> httpx.Response:
         self.posts.append((url, json))
         return self._resp
 
@@ -140,7 +132,7 @@ async def test_forward_side_chat_turn_translates_runner_errors(
         labels={_CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY: "thread_side"},
     )
     body = SimpleNamespace(data={"content": [{"type": "input_text", "text": "hi"}]})
-    client = _FakeRunnerClient(_FakeResp(status, payload))
+    client = _FakeRunnerClient(httpx.Response(status, json=payload))
 
     with pytest.raises(OmnigentError) as excinfo:
         await orch._forward_codex_side_chat_turn(conv, body, client)
