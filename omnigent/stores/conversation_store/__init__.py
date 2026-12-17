@@ -84,6 +84,7 @@ SPAWN_TREE_READ_CAP = 2000
 if TYPE_CHECKING:
     from omnigent.db.account_authority import AccountAuthority
     from omnigent.session_import.errors import LocalImportError
+    from omnigent.stores.host_store import Host
 
 # Label set on a fork of a session that had a working directory, or a
 # runner-bound native session whose working-directory metadata was lost.
@@ -2610,6 +2611,27 @@ class ConversationStore(ABC):
             with ``conversation_id`` exists.
         """
         ...
+
+    def has_runner_dependents(self, session_id: str) -> bool:
+        """Side chats and children can use the runner without a host binding."""
+        return bool(
+            self.list_side_chat_ids(session_id, limit=1)
+            or self.list_child_conversation_ids_page(session_id, limit=1)
+        )
+
+    def handoff_archived_host(
+        self,
+        previous: Conversation,
+        successor: Conversation,
+        host: "Host",
+        *,
+        reuse: bool,
+        to_stored: Callable[[str], str | None] | None = None,
+        locally_busy: Callable[[Conversation], bool] | None = None,
+    ) -> bool:
+        """Move an exclusive host to the successor or detach it after another host bound."""
+        del previous, successor, host, reuse, to_stored, locally_busy
+        return False
 
     @abstractmethod
     def clear_host_binding(
