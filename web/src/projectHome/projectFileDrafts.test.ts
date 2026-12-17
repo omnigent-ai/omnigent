@@ -178,6 +178,33 @@ describe("project file drafts during read refusal", () => {
     },
   );
 
+  it("keeps an acknowledgement scoped to its file and project for identical bodies", async () => {
+    const project = "scoped-project";
+    const body = "Same comment";
+    const scope = [project, "file", owner] as const;
+    updateProjectFileDraft(project, "file", { body }, owner);
+    const storageKey = window.sessionStorage.key(0)!;
+    const sibling = updateProjectFileDraft(project, "sibling", { body }, owner);
+    const other = updateProjectFileDraft("other-project", "file", { body }, owner);
+
+    vi.resetModules();
+    const cold = await import("./projectFileDrafts");
+    const refusal = refuseRead(storageKey);
+    const submitted = cold.updateProjectFileDraft(project, "file", { body }, owner);
+    expect(cold.acknowledgeProjectFileDraft(...scope, submitted.revision, body)).toBe(true);
+    refusal.mockRestore();
+
+    vi.resetModules();
+    const refreshed = await import("./projectFileDrafts");
+    expect(window.sessionStorage.length).toBe(4);
+    const beforeRecovery = { ...window.sessionStorage };
+    expect(refreshed.readProjectFileDraft(project, "sibling", owner)).toEqual(sibling);
+    expect(refreshed.readProjectFileDraft("other-project", "file", owner)).toEqual(other);
+    expect({ ...window.sessionStorage }).toEqual(beforeRecovery);
+    expect(refreshed.readProjectFileDraft(...scope)).toBeNull();
+    expect(window.sessionStorage.length).toBe(2);
+  });
+
   it("merges only changed edits and their acknowledgements from a cold cache", () => {
     const project = "cold-project";
     const key = JSON.stringify([owner, project, "file"]);
