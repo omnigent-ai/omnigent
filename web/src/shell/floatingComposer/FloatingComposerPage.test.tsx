@@ -1,3 +1,4 @@
+import { focusManager } from "@tanstack/react-query";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { useEffect, useState } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -148,8 +149,8 @@ describe("FloatingComposerPage", () => {
     try {
       const page = render(<FloatingComposerPage />);
       expect(landing.shown).toBe(0);
-      const shown = vi.mocked(bridge.onShown).mock.calls.at(-1)![0];
-      act(() => shown());
+      // The shell's word reaches every subscriber, as the preload's ipc listeners do.
+      for (const [shown] of vi.mocked(bridge.onShown).mock.calls) act(() => shown());
       expect(landing.shown).toBe(1);
       // With the shell saying so, a window focus alone doesn't move the keyboard.
       act(() => window.dispatchEvent(new Event("focus")));
@@ -193,6 +194,34 @@ describe("FloatingComposerPage", () => {
     } finally {
       Object.assign(bridge, { onShown });
       visibility.mockRestore();
+    }
+  });
+
+  it("holds back polling in a panel built hidden until the shell shows it", () => {
+    try {
+      const page = render(<FloatingComposerPage />);
+      // Built ahead and never shown: interval refetches skip their ticks.
+      expect(focusManager.isFocused()).toBe(false);
+      for (const [listener] of vi.mocked(bridge.onShown).mock.calls) act(() => listener());
+      // Shown: polling follows the document's visibility again, as in any tab.
+      expect(focusManager.isFocused()).toBe(true);
+      page.unmount();
+    } finally {
+      focusManager.setFocused(undefined);
+    }
+  });
+
+  it("lets polling resume when an older shell's panel takes the focus", () => {
+    const onShown = bridge.onShown;
+    try {
+      Reflect.deleteProperty(bridge, "onShown");
+      render(<FloatingComposerPage />);
+      expect(focusManager.isFocused()).toBe(false);
+      act(() => window.dispatchEvent(new Event("focus")));
+      expect(focusManager.isFocused()).toBe(true);
+    } finally {
+      Object.assign(bridge, { onShown });
+      focusManager.setFocused(undefined);
     }
   });
 

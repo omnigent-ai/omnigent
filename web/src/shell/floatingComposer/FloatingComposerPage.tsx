@@ -1,5 +1,6 @@
 // The floating New Agent panel: the new-chat screen alone, in the desktop shell's
 // panel window. Escape and the X hide it, keeping what was typed.
+import { focusManager } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -45,6 +46,28 @@ function sayReady() {
   if (document.visibilityState === "hidden") send();
   // A frame callback runs before that frame paints; the next one runs after it has.
   else requestAnimationFrame(() => requestAnimationFrame(send));
+}
+
+/**
+ * Holds back interval refetches until the panel is first shown. The shell builds the panel hidden
+ * ahead of the first open, and a hidden window it never showed still reports itself visible, so
+ * without this every poll ran for a panel nobody opened. Queries still fetch once as they mount,
+ * so the first open shows loaded data; from then on polling follows the document's visibility,
+ * as in any tab.
+ */
+function pausePollingUntilShown() {
+  focusManager.setFocused(false);
+  let stopShown: (() => void) | undefined;
+  const release = () => {
+    stopShown?.();
+    window.removeEventListener("focus", release);
+    focusManager.setFocused(undefined);
+  };
+  stopShown = floatingComposerBridge()?.onShown?.(release);
+  // An older shell never says it showed the panel, and a word sent while this page loaded is
+  // lost; the window taking the focus stands in.
+  window.addEventListener("focus", release);
+  return release;
 }
 
 export function FloatingComposerPage() {
@@ -103,6 +126,8 @@ export function FloatingComposerPage() {
     window.addEventListener("focus", onWindowFocus);
     return () => window.removeEventListener("focus", onWindowFocus);
   }, []);
+
+  useEffect(pausePollingUntilShown, []);
 
   // Escape hides the panel, after any open picker or menu has taken its own Escape.
   useEffect(() => {
