@@ -14471,7 +14471,10 @@ async def _create_session_from_existing_agent(
                     expand_env=agent.operator_authored,
                 )
             ).spec
-        except Exception:  # noqa: BLE001 - Optional spec reads retain the harness fallback.
+        except OmnigentError:
+            # A missing config inside a bundle is also a FileNotFoundError.
+            raise
+        except (KeyError, OSError):
             _logger.warning("create: agent %r failed to load", agent.name, exc_info=True)
     selection_spec = root_spec
     if root_spec is not None and body.sub_agent_name:

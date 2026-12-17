@@ -681,6 +681,7 @@ async def test_a_session_started_as_an_identity_takes_its_overrides_label_and_bi
 async def test_role_setup_and_boot_select_the_same_harness(
     client_for: Any,
     db_uri: str,
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     name: str,
     spec: str,
@@ -724,11 +725,7 @@ async def test_role_setup_and_boot_select_the_same_harness(
         body["harness_override"] = override
     if spec == "load-error":
         body = {"agent_id": agent_id}
-
-        def fail_load(*args: Any, **kwargs: Any):
-            raise RuntimeError("agent cache unavailable")
-
-        monkeypatch.setattr(client._transport.app.state.factory.agent_cache, "load", fail_load)
+        LocalArtifactStore(str(tmp_path / "artifacts")).delete(f"{agent_id}/bundle")
     with patch.object(
         orchestration,
         "_reject_ungatewayed_model_routing",
