@@ -702,6 +702,31 @@ def test_cap_drops_retained_correlation_first_without_counting_it(
     assert pending_inputs.resolve_matching_text("conv_a", "retained").matched is None
 
 
+@pytest.mark.parametrize("native_interrupt", [False, True])
+def test_interrupt_cancels_a_retained_message_so_a_resend_keeps_its_receipt(
+    monkeypatch: pytest.MonkeyPatch, native_interrupt: bool
+) -> None:
+    now = [1000.0]
+    monkeypatch.setattr(pending_inputs, "_now", lambda: now[0])
+    original = pending_inputs.record("conv_a", [_text_block("continue")], stable_id="a" * 32)
+    pending_inputs.mark_lifecycle("conv_a", "a" * 32, stage="native_turn_completed")
+    now[0] += pending_inputs._TTL_S + 1
+    if native_interrupt:
+        assert pending_inputs.mark_handed_off_interrupted("conv_a") == [original]
+    else:
+        # The Stop route reads the queue before forwarding, then marks what it read.
+        queued = pending_inputs.pending_ids("conv_a")
+        assert queued == [original]
+        pending_inputs.mark_interrupted("conv_a", queued)
+    resend = pending_inputs.record("conv_a", [_text_block("continue")])
+    distinct = pending_inputs.record("conv_a", [_text_block("something else")])
+    first = pending_inputs.resolve_matching_text("conv_a", "continue")
+    assert first.matched is not None and first.matched.pending_id == resend
+    second = pending_inputs.resolve_matching_text("conv_a", "something else")
+    assert second.matched is not None and second.matched.pending_id == distinct
+    assert second.skipped == []
+
+
 @pytest.mark.parametrize("hold", [False, True])
 def test_rollback_of_a_retained_message_does_not_reactivate_it(
     monkeypatch: pytest.MonkeyPatch, hold: bool

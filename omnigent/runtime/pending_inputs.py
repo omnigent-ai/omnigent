@@ -411,6 +411,16 @@ def _lease_expired(entry: _Entry, now: float) -> bool:
     return now - entry.created_at > _TTL_S
 
 
+def _matchable_entries(entries: dict[str, _Entry], now: float) -> list[tuple[str, _Entry]]:
+    """Entries a text mirror may still settle: active ones and accepted text past its lease."""
+    return [
+        (pending_id, entry)
+        for pending_id, entry in entries.items()
+        if not entry.retired
+        and (not _lease_expired(entry, now) or _awaits_native_mirror(entry, now))
+    ]
+
+
 def _active_entries(entries: dict[str, _Entry], now: float) -> Iterable[tuple[str, _Entry]]:
     """Exclude correlation-only records from every active-pending reader."""
     return (
@@ -933,9 +943,10 @@ def pending_ids(conversation_id: str) -> list[str]:
     with _lock:
         now = _now()
         _evict_stale_locked(conversation_id, now)
+        # A retained message can still be settled by a mirror, so a Stop must cancel it too.
         return [
             pending_id
-            for pending_id, entry in _active_entries(_pending.get(conversation_id, {}), now)
+            for pending_id, entry in _matchable_entries(_pending.get(conversation_id, {}), now)
             if not entry.held
         ]
 
@@ -979,7 +990,7 @@ def mark_handed_off_interrupted(conversation_id: str) -> list[str]:
         now = _now()
         _evict_stale_locked(conversation_id, now)
         marked: list[str] = []
-        for pending_id, entry in _active_entries(_pending.get(conversation_id, {}), now):
+        for pending_id, entry in _matchable_entries(_pending.get(conversation_id, {}), now):
             if not entry.held and entry.last_delivery_stage in _HANDED_OFF_STAGES:
                 entry.interrupted = True
                 marked.append(pending_id)
@@ -1126,16 +1137,7 @@ def resolve_matching_text(
         entries = _pending.get(conversation_id)
         if entries is None:
             return MatchedDrain(matched=None, skipped=[])
-        candidates = (
-            list(entries.items())
-            if shell_command
-            else [
-                (pid, entry)
-                for pid, entry in entries.items()
-                if not entry.retired
-                and (not _lease_expired(entry, now) or _awaits_native_mirror(entry, now))
-            ]
-        )
+        candidates = list(entries.items()) if shell_command else _matchable_entries(entries, now)
         if shell_command and any(
             not entry.retired and _shell_command_text(entry.content) == exact_needle
             for _pid, entry in candidates
