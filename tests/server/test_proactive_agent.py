@@ -47,6 +47,7 @@ from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissi
 from omnigent.stores.proactive_agent_settings_store import ProactiveAgentSettingsStore
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from omnigent.tools.builtins.spaces import SPACE_TOOL_NAMES
+from tests.budgets import budget
 from tests.server.helpers import FakeSandboxLauncher
 
 _BUNDLE = Path(proactive_agent.__file__).parent.parent / "resources" / "proactive" / "bundle"
@@ -524,10 +525,12 @@ async def test_slow_provisioning_does_not_hold_the_create(
 ) -> None:
     store: Any = client.app.state.scheduled_task_store  # type: ignore[attr-defined]
     release = threading.Event()
+    lookup_entered = threading.Event()
     real_get = store.get
 
     def slow_get(task_id: str) -> Any:
-        release.wait(timeout=10)
+        lookup_entered.set()
+        release.wait(timeout=budget(30))
         return real_get(task_id)
 
     monkeypatch.setattr(proactive_agent, "_PROVISION_TIMEOUT_S", 0.05)
@@ -536,18 +539,20 @@ async def test_slow_provisioning_does_not_hold_the_create(
     try:
         # Bounded well below the blocked lookup, so a create that waited on it fails here.
         resp = await asyncio.wait_for(
-            client.post("/v1/sessions", json={"agent_id": "f" * 32}), timeout=3
+            client.post("/v1/sessions", json={"agent_id": "f" * 32}), timeout=budget(10)
         )
         assert not release.is_set()
+    except TimeoutError:
+        pytest.fail("Session create did not return while provisioning was blocked")
     finally:
         release.set()
 
     # The create's own response is returned while provisioning still runs.
     assert resp.status_code == 404
-    for _ in range(100):
-        if real_get(proactive_task_id(None)) is not None:
-            break
-        await asyncio.sleep(0.02)
+    async with asyncio.timeout(budget(10)):
+        while real_get(proactive_task_id(None)) is None:
+            await asyncio.sleep(0.02)
+    assert lookup_entered.is_set()
     assert real_get(proactive_task_id(None)) is not None
 
 
