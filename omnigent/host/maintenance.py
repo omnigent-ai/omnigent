@@ -142,12 +142,19 @@ class HostMaintenanceJanitor:
 
             return await _run_sync_stage(reap_orphaned_native_bridge_dirs)
 
+        async def _sweep_snapshot_stores() -> object:
+            from omnigent.host.workspace_git import snapshots
+
+            return await _run_sync_stage(snapshots.sweep)
+
         return cls(
             stages=(
                 ("harness_process_orphans", _reap_harness_processes),
                 ("codex_process_registry", _reconcile_codex_processes),
                 ("terminal_orphans", _reap_terminals),
                 ("native_bridge_orphans", _reap_native_bridge_dirs),
+                # Stores left by hosts that died, swept by live hosts too, not just at startup.
+                ("working_copy_snapshot_stores", _sweep_snapshot_stores),
             ),
             lock_path=data_dir().resolve() / "locks" / "host-maintenance.lock",
             stage_skip_reasons={"native_bridge_orphans": {"runner_superseded"}},

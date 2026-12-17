@@ -13,9 +13,8 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -24,7 +23,6 @@ import pytest
 from cachetools import TTLCache
 
 import omnigent.models.model_catalog as model_catalog
-from omnigent.models.codex_model_vocabulary import codex_spawn_model
 from omnigent.models.model_catalog import (
     ModelEntry,
     ModelListing,
@@ -38,7 +36,7 @@ from omnigent.models.model_catalog import (
     resolve_model_provider,
     spec_harness,
 )
-from omnigent.models.model_fallbacks import _SMART_ROUTING_FALLBACKS, CODEX_DEFAULT_MODEL
+from omnigent.models.model_fallbacks import _SMART_ROUTING_FALLBACKS
 from omnigent.models.model_metadata import (
     ModelCapability,
     ModelCostTier,
@@ -1410,6 +1408,624 @@ def test_cli_config_listing_is_static_and_unverified(
     assert "cannot run here" not in listing.note
 
 
+_CLI_LOGIN_CLAUDE_IDS = ["claude-sonnet-5-5", "claude-opus-5-5"]
+_CLI_LOGIN_CODEX_IDS = ["gpt-6.1-sol", "gpt-6-astra"]
+_CODEX_SUBSCRIPTION_CONFIG = (
+    "providers:\n  codex:\n    kind: subscription\n    cli: codex\n    default: openai\n"
+)
+_CLI_SUBSCRIPTION_CONFIG = (
+    "providers:\n  claude:\n    kind: subscription\n    cli: claude\n    default: anthropic\n"
+    + _CODEX_SUBSCRIPTION_CONFIG.removeprefix("providers:\n")
+)
+_OPENAI_PIN = 'model_provider="openai"'
+
+
+def _isolate_native_probe_store(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Point native launch fingerprints and the probe store at hermetic inputs.
+
+    :param monkeypatch: Pytest monkeypatch fixture.
+    :param tmp_path: Per-test temp dir.
+    """
+    from omnigent.harnesses.codex_native import app_server
+    from omnigent.models import model_catalog_store
+
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    monkeypatch.delenv("OMNIGENT_INFERENCE_CONFIG", raising=False)
+    for name in (
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "OMNIGENT_CLAUDE_CODE_OAUTH_TOKEN",
+        "ANTHROPIC_AUTH_TOKEN",
+        "OMNIGENT_ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+        "CLAUDE_CODE_USE_FOUNDRY",
+        "HARNESS_CODEX_MODEL_PROVIDER",
+        "HARNESS_CODEX_GATEWAY",
+        "HARNESS_CODEX_GATEWAY_BASE_URL",
+        "HARNESS_CODEX_GATEWAY_HOST",
+        "HARNESS_CODEX_DATABRICKS_PROFILE",
+        "HARNESS_CODEX_GATEWAY_AUTH_COMMAND",
+        "HARNESS_CODEX_SIGNER_PROVIDER",
+        "OMNIGENT_CLAUDE_PATH",
+        "OMNIGENT_CLAUDE_LAUNCHER",
+        "OMNIGENT_CODEX_PATH",
+        "HARNESS_CODEX_PATH",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    cli_bin = _fake_cli_dir(tmp_path / "bin", "probed")
+    monkeypatch.setenv("PATH", f"{cli_bin}{os.pathsep}{os.environ.get('PATH', '')}")
+    (tmp_path / "claude-config").mkdir()
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-config"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(tmp_path / "missing-databrickscfg"))
+    monkeypatch.setattr("omnigent.onboarding.ambient.CLAUDE_CODE_MANAGED_SETTINGS_PATHS", ())
+    monkeypatch.setattr("omnigent.onboarding.ambient.codex_config_detection", lambda: None)
+    source = tmp_path / "codex-source"
+    source.mkdir()
+    monkeypatch.setattr(app_server, "_codex_home_config_source_from_env", lambda: source)
+    monkeypatch.setattr(app_server, "_find_codex_cli", lambda: str(cli_bin / "codex"))
+    monkeypatch.setattr(app_server, "_codex_login_usable", lambda: True)
+    monkeypatch.setattr(model_catalog_store, "_data_dir", lambda: tmp_path / "data")
+
+
+def _fake_cli_dir(path: Path, build: str) -> Path:
+    """Write executable ``claude`` and ``codex`` stand-ins whose identity is *build*.
+
+    :param path: Directory to create, e.g. ``tmp_path / "bin"``.
+    :param build: Text that makes these binaries distinct from another set.
+    :returns: *path*.
+    """
+    path.mkdir(parents=True)
+    for name in ("claude", "codex"):
+        binary = path / name
+        binary.write_text(f"#!/bin/sh\n# {name} {build}\n")
+        binary.chmod(0o755)
+    return path
+
+
+def _codex_fingerprint(*overrides: str) -> str:
+    """Fingerprint a native Codex launch shape with *overrides*.
+
+    :param overrides: ``-c`` config overrides, e.g. ``'model_provider="openai"'``.
+    :returns: The catalog fingerprint.
+    """
+    from omnigent.harnesses.codex_native import app_server
+
+    launch = app_server.NativeCodexLaunch(
+        config_overrides=list(overrides), model=None, profile=None
+    )
+    return app_server.codex_catalog_fingerprint(launch)
+
+
+def _seed_cli_login_catalogs(*, codex_pinned: bool) -> None:
+    """Write Claude and Codex CLI-login probe catalogs, plus a decoy Codex catalog.
+
+    :param codex_pinned: Whether the Codex launch pins the built-in provider.
+    """
+    from omnigent.harnesses.claude_native.main import (
+        claude_catalog_fingerprint,
+        resolve_native_claude_config,
+    )
+    from omnigent.models import model_catalog_store
+
+    claude_config = resolve_native_claude_config(spec=None, refresh_models=False)
+    catalogs = {
+        ("claude-native", claude_catalog_fingerprint(claude_config)): [
+            {"id": "sonnet", "model": "claude-sonnet-5-5", "isDefault": True},
+            {"id": "opus", "model": "claude-opus-5-5"},
+        ],
+        ("codex-native", _codex_fingerprint(*([_OPENAI_PIN] if codex_pinned else []))): [
+            {"id": "gpt-6.1-sol", "isDefault": True},
+            {"id": "gpt-6-astra"},
+        ],
+        # The other launch shape's catalog: a read under the wrong pin lists it.
+        ("codex-native", _codex_fingerprint(*([] if codex_pinned else [_OPENAI_PIN]))): [
+            {"id": "gpt-decoy"},
+        ],
+    }
+    for (harness, fingerprint), rows in catalogs.items():
+        model_catalog_store.write_catalog(harness, fingerprint, rows)
+
+
+def _cli_login_parent() -> AgentSpec:
+    """Build a polly-shaped claude-sdk brain with SDK and native workers.
+
+    :returns: The parent :class:`AgentSpec`.
+    """
+    return AgentSpec(
+        spec_version=1,
+        name="orchestrator",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "claude-sdk"}),
+        sub_agents=[
+            AgentSpec(
+                spec_version=1,
+                name="claude_code",
+                executor=ExecutorSpec(type="omnigent", config={"harness": "claude-native"}),
+            ),
+            AgentSpec(
+                spec_version=1,
+                name="codex",
+                executor=ExecutorSpec(type="omnigent", config={"harness": "codex"}),
+            ),
+            AgentSpec(
+                spec_version=1,
+                name="codex_native",
+                executor=ExecutorSpec(type="omnigent", config={"harness": "codex-native"}),
+            ),
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    ("provider_config", "provider_kind", "codex_pinned"),
+    [
+        pytest.param(_CLI_SUBSCRIPTION_CONFIG, "subscription", True, id="configured-subscription"),
+        pytest.param("{}", "none", False, id="env-only-login"),
+        pytest.param(
+            "dismissed_detections:\n  - codex-custom\n",
+            "none",
+            True,
+            id="dismissed-config-provider",
+        ),
+    ],
+)
+def test_cli_login_rows_replay_native_probe_catalogs(
+    provider_config: str,
+    provider_kind: str,
+    codex_pinned: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Subscription and unconfigured CLI-login workers list the probed models.
+
+    A subscription, or a dismissed config.toml provider, pins the built-in Codex
+    provider, so the Codex row reads the pinned catalog and never the decoy.
+    """
+    from omnigent.harnesses.claude_native import main as claude_native
+    from omnigent.harnesses.codex_native import app_server
+    from omnigent.runtime.workflow import _build_codex_spawn_env
+
+    _isolate_config(monkeypatch, tmp_path, provider_config)
+    _isolate_native_probe_store(monkeypatch, tmp_path)
+    subscribed = provider_kind == "subscription"
+    if not subscribed:
+        # A brokered sandbox: the Claude login arrives as a token env credential.
+        monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "test-token")
+    if "dismissed_detections" in provider_config:
+        detection = DetectedProvider(
+            name="codex-custom", kind="cli-config", family="openai", source="config.toml"
+        )
+        monkeypatch.setattr(
+            "omnigent.onboarding.ambient.codex_config_detection", lambda: detection
+        )
+    spawn_pin = _build_codex_spawn_env(_worker_spec("codex")).get("HARNESS_CODEX_MODEL_PROVIDER")
+    assert spawn_pin == ("openai" if codex_pinned else None)
+    _seed_cli_login_catalogs(codex_pinned=codex_pinned)
+    if subscribed:
+        from omnigent.models import model_catalog_store
+
+        model_catalog_store.write_catalog(
+            "claude-native",
+            claude_native.claude_catalog_fingerprint(None),
+            [{"id": "claude-opus-api-key-only"}],
+        )
+
+    def _no_launch_resolution(**_kwargs: object) -> None:
+        raise AssertionError("listing must not resolve (or discover) native launches")
+
+    monkeypatch.setattr(claude_native, "resolve_native_claude_config", _no_launch_resolution)
+    monkeypatch.setattr(app_server, "resolve_native_codex_launch", _no_launch_resolution)
+
+    catalog = catalog_for_spec(_cli_login_parent())
+
+    expected = {"self": _CLI_LOGIN_CLAUDE_IDS, "codex": _CLI_LOGIN_CODEX_IDS}
+    for name, model_ids in expected.items():
+        row = catalog[name]
+        assert row["source"] == "cli"
+        assert row["verified"] is True
+        assert [model["id"] for model in row["models"]] == model_ids
+        assert "cannot run here" not in str(row["note"])
+    # Native launches add routes (brokers, adopted config providers) this readout cannot see.
+    for name in ("claude_code", "codex_native"):
+        assert catalog[name]["source"] == ("static" if subscribed else "none")
+        assert catalog[name]["models"] == []
+    # The listing reads the catalog; provider resolution (and dispatch) is unchanged.
+    for harness in ("claude-sdk", "codex"):
+        assert resolve_model_provider(_worker_spec(harness), harness).kind == provider_kind
+
+
+def test_cli_login_store_miss_keeps_existing_rows(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Without a cached probe, unconfigured workers stay unrunnable and logins stay empty."""
+    _isolate_config(monkeypatch, tmp_path, "{}")
+    _isolate_native_probe_store(monkeypatch, tmp_path)
+
+    # A token login gets the unconfigured Claude row as far as the store read.
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "test-token")
+    unconfigured = catalog_for_spec(_cli_login_parent())
+    for name in ("self", "claude_code", "codex"):
+        assert unconfigured[name]["source"] == "none"
+        assert unconfigured[name]["models"] == []
+        assert "no model provider configured" in str(unconfigured[name]["note"])
+
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN")
+    _isolate_config(monkeypatch, tmp_path, _CLI_SUBSCRIPTION_CONFIG)
+    subscribed = catalog_for_spec(_cli_login_parent())
+    for name in ("self", "claude_code", "codex"):
+        assert (subscribed[name]["source"], subscribed[name]["models"]) == ("static", [])
+        assert "probing the harness" in str(subscribed[name]["note"])
+
+
+@pytest.mark.parametrize("harness", ["openai-agents-sdk", "antigravity"])
+def test_codex_login_catalog_is_not_replayed_for_other_harnesses(
+    harness: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Only workers that launch the Codex CLI may list its login's models."""
+    _isolate_config(monkeypatch, tmp_path, _CODEX_SUBSCRIPTION_CONFIG)
+    _isolate_native_probe_store(monkeypatch, tmp_path)
+    _seed_cli_login_catalogs(codex_pinned=True)
+
+    row = catalog_for_spec(_worker_spec(harness))["self"]
+
+    assert row["source"] != "cli"
+    assert row["models"] == []
+
+
+_GATEWAY_PROVIDER_CONFIG = (
+    "  gw:\n    kind: gateway\n    openai:\n"
+    "      base_url: https://gw.example/v1\n"
+    "      api_key_ref: env:OMNIGENT_TEST_GW_KEY\n"
+    "      wire_api: responses\n"
+    "      models:\n        default: gpt-gw\n"
+)
+
+
+_ENV_KEY_CODEX_TOML = (
+    'model_provider = "custom"\n\n[model_providers.custom]\n'
+    'base_url = "https://custom.example/v1"\nenv_key = "CUSTOM_CODEX_TOKEN"\n'
+)
+
+
+@pytest.mark.parametrize(
+    ("provider_config", "config_toml", "passthrough", "listed"),
+    [
+        pytest.param(_CODEX_SUBSCRIPTION_CONFIG, None, False, False, id="logged-out-sub"),
+        pytest.param("{}", None, False, False, id="logged-out-env-only"),
+        pytest.param("{}", 'model_provider = "ollama"\n', False, True, id="self-auth-toml"),
+        pytest.param("{}", _ENV_KEY_CODEX_TOML, False, False, id="env-key-filtered"),
+        pytest.param("{}", _ENV_KEY_CODEX_TOML, True, True, id="env-key-passed-through"),
+    ],
+)
+def test_codex_login_catalog_requires_a_usable_child_launch(
+    provider_config: str,
+    config_toml: str | None,
+    passthrough: bool,
+    listed: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Codex lists models while logged out, so only an authenticated child lists them.
+
+    Auth is judged in the child env: a host-only env_key credential is stripped
+    unless passed through.
+    """
+    from omnigent.harnesses.codex_native import app_server
+    from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
+    from omnigent.models import model_catalog_store
+
+    _isolate_config(monkeypatch, tmp_path, provider_config)
+    _isolate_native_probe_store(monkeypatch, tmp_path)
+    monkeypatch.setattr(app_server, "_codex_login_usable", lambda: False)
+    monkeypatch.setenv("CUSTOM_CODEX_TOKEN", "token")
+    if config_toml is None:
+        _seed_cli_login_catalogs(codex_pinned=provider_config != "{}")
+    else:
+        (tmp_path / "codex-source" / "config.toml").write_text(config_toml)
+        # Seed where the native probe writes for this config.toml launch.
+        launch = app_server.resolve_native_codex_launch(model=None)
+        model_catalog_store.write_catalog(
+            "codex-native",
+            app_server.codex_catalog_fingerprint(launch),
+            [{"id": model_id} for model_id in _CLI_LOGIN_CODEX_IDS],
+        )
+    spec = AgentSpec(
+        spec_version=1,
+        name="worker",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "codex"}),
+        os_env=OSEnvSpec(
+            sandbox=OSEnvSandboxSpec(
+                type="none", env_passthrough=["CUSTOM_CODEX_TOKEN"] if passthrough else []
+            )
+        ),
+    )
+
+    row = catalog_for_spec(spec)["self"]
+
+    assert [model["id"] for model in row["models"]] == (_CLI_LOGIN_CODEX_IDS if listed else [])
+
+
+@pytest.mark.parametrize(
+    ("provider_config", "inherited", "listed"),
+    [
+        pytest.param(
+            _CODEX_SUBSCRIPTION_CONFIG,
+            {"HARNESS_CODEX_MODEL_PROVIDER": "custom"},
+            True,
+            id="subscription-replaces-inherited-provider",
+        ),
+        pytest.param(
+            "{}", {"HARNESS_CODEX_MODEL_PROVIDER": "custom"}, False, id="inherited-provider"
+        ),
+        pytest.param("{}", {"HARNESS_CODEX_GATEWAY": "0"}, True, id="gateway-off"),
+        pytest.param("{}", {"HARNESS_CODEX_GATEWAY": "1"}, False, id="gateway-on"),
+        # Gateway settings apply only in gateway mode, so alone they leave the route alone.
+        pytest.param(
+            "{}",
+            {"HARNESS_CODEX_GATEWAY_AUTH_COMMAND": "print-token"},
+            True,
+            id="auth-command-off",
+        ),
+        pytest.param(
+            _CODEX_SUBSCRIPTION_CONFIG,
+            {"HARNESS_CODEX_GATEWAY_AUTH_COMMAND": "print-token"},
+            True,
+            id="subscription-auth-command-off",
+        ),
+        pytest.param("{}", {"HARNESS_CODEX_SIGNER_PROVIDER": "ucode"}, False, id="signer"),
+    ],
+)
+def test_codex_login_catalog_follows_the_child_launch_env(
+    provider_config: str,
+    inherited: dict[str, str],
+    listed: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The child's spawn env over the runner env decides its route, as the codex wrap reads it."""
+    _isolate_config(monkeypatch, tmp_path, provider_config)
+    _isolate_native_probe_store(monkeypatch, tmp_path)
+    for name, value in inherited.items():
+        monkeypatch.setenv(name, value)
+    _seed_cli_login_catalogs(codex_pinned=provider_config != "{}")
+
+    row = catalog_for_spec(_worker_spec("codex"))["self"]
+
+    assert [model["id"] for model in row["models"]] == (_CLI_LOGIN_CODEX_IDS if listed else [])
+
+
+@pytest.mark.parametrize(
+    ("harness", "harness_config", "env", "listed"),
+    [
+        pytest.param("claude-sdk", {}, {}, True, id="claude-same-cli"),
+        pytest.param(
+            "claude-sdk",
+            {"claude-native": {"args": ["--settings", "gw.json"]}},
+            {},
+            False,
+            id="claude-probe-args",
+        ),
+        pytest.param(
+            "claude-sdk",
+            {"claude-native": {"command": "OTHER/claude"}},
+            {},
+            False,
+            id="claude-probe-command",
+        ),
+        pytest.param(
+            "claude-sdk", {}, {"OMNIGENT_CLAUDE_LAUNCHER": "wrapper"}, False, id="claude-launcher"
+        ),
+        pytest.param(
+            "codex", {"codex": {"command": "OTHER/codex"}}, {}, False, id="codex-sdk-command"
+        ),
+        pytest.param(
+            "codex",
+            {"codex-native": {"command": "OTHER/codex"}},
+            {},
+            True,
+            id="codex-native-command",
+        ),
+        pytest.param(
+            "codex", {}, {"HARNESS_CODEX_PATH": "OTHER/codex"}, False, id="codex-legacy-path"
+        ),
+    ],
+)
+def test_sdk_workers_read_only_the_catalog_of_the_cli_they_launch(
+    harness: str,
+    harness_config: dict[str, dict[str, object]],
+    env: dict[str, str],
+    listed: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The host probes one CLI; a child that launches another must not list its catalog."""
+    other = _fake_cli_dir(tmp_path / "other-bin", "unprobed")
+    config = json.dumps(harness_config).replace("OTHER", str(other))
+    _isolate_config(monkeypatch, tmp_path, f"{_CLI_SUBSCRIPTION_CONFIG}harness: {config}\n")
+    _isolate_native_probe_store(monkeypatch, tmp_path)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value.replace("OTHER", str(other)))
+    _seed_cli_login_catalogs(codex_pinned=True)
+
+    row = catalog_for_spec(_worker_spec(harness))["self"]
+
+    expected = _CLI_LOGIN_CLAUDE_IDS if harness == "claude-sdk" else _CLI_LOGIN_CODEX_IDS
+    assert [model["id"] for model in row["models"]] == (expected if listed else [])
+
+
+def test_unconfigured_claude_sdk_without_a_token_login_lists_nothing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A stored login would resolve as a subscription, so none here means no login.
+
+    The token check comes first, so the listing never pays for launch resolution.
+    """
+    from omnigent.runtime import workflow
+
+    _isolate_config(monkeypatch, tmp_path, "{}")
+    _isolate_native_probe_store(monkeypatch, tmp_path)
+    _seed_cli_login_catalogs(codex_pinned=False)
+    launch_resolutions: list[object] = []
+    resolve = workflow._resolve_provider_for_build
+
+    def _counting_resolve(*args: object, **kwargs: object) -> object:
+        if kwargs.get("for_launch"):
+            launch_resolutions.append(args)
+        return resolve(*args, **kwargs)
+
+    monkeypatch.setattr(workflow, "_resolve_provider_for_build", _counting_resolve)
+
+    row = catalog_for_spec(_worker_spec("claude-sdk"))["self"]
+
+    assert (row["source"], row["models"]) == ("none", [])
+    assert launch_resolutions == []
+
+
+@pytest.mark.parametrize(
+    ("settings", "managed", "env"),
+    [
+        ({"env": {"ANTHROPIC_BASE_URL": "https://gateway.example/anthropic"}}, {}, {}),
+        ({"apiKeyHelper": "echo test-token"}, {}, {}),
+        ({"env": {"CLAUDE_CODE_USE_BEDROCK": "1"}}, {}, {}),
+        ({}, {"env": {"CLAUDE_CODE_USE_BEDROCK": "1"}}, {}),
+        ({}, {}, {"CLAUDE_CODE_USE_VERTEX": "1"}),
+        ({}, {}, {"ANTHROPIC_BASE_URL": "https://gateway.example/anthropic"}),
+        (
+            {},
+            {
+                "env": {"ANTHROPIC_BASE_URL": "https://gateway.example/anthropic"},
+                "apiKeyHelper": "echo test-token",
+            },
+            {},
+        ),
+    ],
+    ids=[
+        "user-gateway",
+        "api-key-helper",
+        "user-bedrock",
+        "managed-bedrock",
+        "env-vertex",
+        "env-gateway",
+        "managed-gateway",
+    ],
+)
+def test_claude_transport_overrides_skip_login_catalog(
+    settings: dict[str, object],
+    managed: dict[str, object],
+    env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A catalog probed under a transport override is never replayed for the login.
+
+    The override's model ids are not the login's, and the catalog key records the
+    override, so removing it later misses instead of replaying that catalog.
+    """
+    _isolate_config(monkeypatch, tmp_path, _CLI_SUBSCRIPTION_CONFIG)
+    _isolate_native_probe_store(monkeypatch, tmp_path)
+    user_settings = tmp_path / "claude-config" / "settings.json"
+    managed_settings = tmp_path / "managed-settings.json"
+    monkeypatch.setattr(
+        "omnigent.onboarding.ambient.CLAUDE_CODE_MANAGED_SETTINGS_PATHS", (managed_settings,)
+    )
+    user_settings.write_text(json.dumps(settings))
+    managed_settings.write_text(json.dumps(managed))
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    _seed_cli_login_catalogs(codex_pinned=True)
+
+    assert resolve_model_provider(_worker_spec("claude-sdk"), "claude-sdk").kind == "subscription"
+    assert catalog_for_spec(_worker_spec("claude-sdk"))["self"]["models"] == []
+
+    user_settings.write_text("{}")
+    managed_settings.write_text("{}")
+    for name in env:
+        monkeypatch.delenv(name)
+
+    assert catalog_for_spec(_worker_spec("claude-sdk"))["self"]["models"] == []
+    _seed_cli_login_catalogs(codex_pinned=True)
+    assert catalog_for_spec(_worker_spec("claude-sdk"))["self"]["models"]
+
+
+def test_managed_api_key_helper_alone_keeps_the_login_catalog(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A managed helper with no base URL targets Anthropic for the probe and the child alike."""
+    _isolate_config(monkeypatch, tmp_path, _CLI_SUBSCRIPTION_CONFIG)
+    _isolate_native_probe_store(monkeypatch, tmp_path)
+    managed_settings = tmp_path / "managed-settings.json"
+    managed_settings.write_text(json.dumps({"apiKeyHelper": "echo test-token"}))
+    monkeypatch.setattr(
+        "omnigent.onboarding.ambient.CLAUDE_CODE_MANAGED_SETTINGS_PATHS", (managed_settings,)
+    )
+    _seed_cli_login_catalogs(codex_pinned=True)
+
+    row = catalog_for_spec(_worker_spec("claude-sdk"))["self"]
+
+    assert [model["id"] for model in row["models"]] == _CLI_LOGIN_CLAUDE_IDS
+
+
+def test_native_only_binding_does_not_feed_the_sdk_worker(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A gateway bound only to native Codex never supplies the SDK worker's catalog."""
+    from omnigent.harnesses.codex_native import app_server
+    from omnigent.models import model_catalog_store
+
+    monkeypatch.setenv("OMNIGENT_TEST_GW_KEY", "sk-test")
+    _isolate_config(
+        monkeypatch,
+        tmp_path,
+        _CODEX_SUBSCRIPTION_CONFIG
+        + _GATEWAY_PROVIDER_CONFIG
+        + "inference:\n  harnesses:\n    codex-native:\n      provider: gw\n",
+    )
+    _isolate_native_probe_store(monkeypatch, tmp_path)
+    bound = app_server.resolve_native_codex_launch(model=None, spec=_worker_spec("codex-native"))
+    model_catalog_store.write_catalog(
+        "codex-native", app_server.codex_catalog_fingerprint(bound), [{"id": "gpt-wrong-route"}]
+    )
+    _seed_cli_login_catalogs(codex_pinned=True)
+
+    sdk = _worker_spec("codex")
+    assert resolve_model_provider(sdk, "codex").kind == "subscription"
+    row = catalog_for_spec(sdk)["self"]
+    assert [model["id"] for model in row["models"]] == _CLI_LOGIN_CODEX_IDS
+
+
+def test_unconfigured_rows_require_a_cli_login_launch(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A "none" readout that launches another provider, or fails, keeps its row.
+
+    The listing stops before building that provider's launch env, which can
+    adjust the spec's sandbox and resolve a live model.
+    """
+    from omnigent.runtime import workflow
+
+    monkeypatch.setenv("OMNIGENT_TEST_GW_KEY", "sk-test")
+    # A configured but non-default provider is picked only at launch.
+    _isolate_config(monkeypatch, tmp_path, "providers:\n" + _GATEWAY_PROVIDER_CONFIG)
+    _isolate_native_probe_store(monkeypatch, tmp_path)
+    _seed_cli_login_catalogs(codex_pinned=False)
+    launch_envs: list[object] = []
+    monkeypatch.setattr(
+        workflow,
+        "_apply_codex_provider_env",
+        lambda env, spec, provider: launch_envs.append(provider),
+    )
+    codex = _worker_spec("codex")
+    assert resolve_model_provider(codex, "codex").kind == "none"
+    assert catalog_for_spec(codex)["self"]["models"] == []
+    assert launch_envs == []
+
+    _isolate_config(monkeypatch, tmp_path, "{}")
+    missing = _worker_spec("codex", auth=ProviderAuth(name="missing"))
+    row = catalog_for_spec(missing)["self"]
+    assert (row["source"], row["models"]) == ("none", [])
+    assert "provider resolution failed" in str(row["note"])
+
+
 @pytest.mark.parametrize("table_key", sorted(_SMART_ROUTING_FALLBACKS))
 def test_static_model_fallbacks_document_ownership(table_key: str) -> None:
     """Every remaining static model table explains who owns it and why.
@@ -1424,20 +2040,6 @@ def test_static_model_fallbacks_document_ownership(table_key: str) -> None:
     assert fallback.owner
     assert fallback.provenance
     assert fallback.discovery_gap
-
-
-def test_codex_default_model_names_a_concrete_variant() -> None:
-    """The codex launch default is codex's own spelling of a tiered model.
-
-    The bundled OpenAI catalog's newest row is ``gpt-5.6``, which codex
-    rejects as a family name, and codex's backend 400s the hyphenated
-    Databricks serving spelling — the default must be a dotted concrete
-    variant codex serves.
-    """
-    assert not CODEX_DEFAULT_MODEL.startswith("databricks-")
-    assert codex_spawn_model(CODEX_DEFAULT_MODEL) == CODEX_DEFAULT_MODEL
-    # A bare family alias has no tier segment after the dotted version.
-    assert re.fullmatch(r"gpt-\d+\.\d+", CODEX_DEFAULT_MODEL) is None
 
 
 def test_cursor_listing_uses_live_cli_base_models(
@@ -2174,6 +2776,44 @@ def test_keychain_credential_ref_degrades_not_crashes(
     assert listing.note, "degraded keychain row must carry an explanatory note"
 
 
+def test_model_services_advertise_gemini_native() -> None:
+    """Keep native API capabilities for dual-wire and native-only services."""
+    payload = {
+        "model_services": [
+            {"name": "system.ai.gemini-native", "supported_api_types": ["gemini/v1beta"]},
+            {
+                "name": "system.ai.gemini-dual",
+                "supported_api_types": ["gemini", "mlflow/v1/chat/completions"],
+            },
+            {
+                "name": "system.ai.gemini-chat",
+                "supported_api_types": ["mlflow/v1/chat/completions"],
+            },
+            {"name": "system.ai.other", "supported_api_types": ["gemini/v1beta"]},
+        ]
+    }
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json=payload))
+    entries = model_catalog.fetch_databricks_model_service_entries(
+        "https://example.test", "token", transport=transport, include_gemini_native=True
+    )
+    by_id = {entry.id: entry.metadata.wire_apis for entry in entries}
+    assert by_id["system.ai.gemini-native"] == {ModelWireAPI.GEMINI_GENERATE_CONTENT}
+    assert by_id["system.ai.gemini-dual"] == {
+        ModelWireAPI.GEMINI_GENERATE_CONTENT,
+        ModelWireAPI.OPENAI_CHAT,
+    }
+    assert by_id["system.ai.gemini-chat"] == {ModelWireAPI.OPENAI_CHAT}
+    assert "system.ai.other" not in by_id
+    old_entries = model_catalog.fetch_databricks_model_service_entries(
+        "https://example.test", "token", transport=transport
+    )
+    assert {entry.id for entry in old_entries} == {
+        "system.ai.gemini-dual",
+        "system.ai.gemini-chat",
+    }
+    assert all(entry.metadata.wire_apis == {ModelWireAPI.OPENAI_CHAT} for entry in old_entries)
+
+
 def test_model_services_listing_is_scoped_and_paginated() -> None:
     """The UC model-services listing is scoped to ``system.ai`` and follows pages.
 
@@ -2666,3 +3306,232 @@ def test_acp_provider_resolution_failure_does_not_become_empty_catalog(
     unbound = _worker_spec("acp:custom")
     assert model_catalog.acp_curated_models(unbound) == ()
     model_catalog.validate_acp_model(unbound, "another-model")
+
+
+_OLLAMA_PROVIDER = ResolvedModelProvider(
+    kind="local", family="openai", base_url="http://ollama.example.test:11434/v1", api_key="local"
+)
+
+
+@pytest.fixture
+def ollama_probe(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[float]]:
+    """Enable the Ollama probe with fresh caches and a controllable clock."""
+    monkeypatch.delenv("OMNIGENT_DISABLE_CATALOG_LOOKUP", raising=False)
+    clock = [1_000.0]
+    monkeypatch.setattr(model_catalog, "_ollama_now", lambda: clock[0])
+    model_catalog._ollama_metadata_cache.clear()
+    model_catalog._ollama_probe_failed_at.clear()
+    yield clock
+    model_catalog._ollama_metadata_cache.clear()
+    model_catalog._ollama_probe_failed_at.clear()
+
+
+def _ollama_transport(
+    handler: Callable[[httpx.Request], httpx.Response], requests: list[httpx.Request]
+) -> httpx.MockTransport:
+    def _record(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return handler(request)
+
+    return httpx.MockTransport(_record)
+
+
+def _show_response(request: httpx.Request) -> httpx.Response:
+    model = json.loads(request.content)["model"]
+    if model == "missing:1b":
+        return httpx.Response(404, json={"error": f"model '{model}' not found"})
+    return httpx.Response(
+        200,
+        json={
+            "capabilities": ["completion", "thinking"],
+            "thinking": {"values": [False, "low", "medium"], "default": "medium"},
+        },
+    )
+
+
+def test_ollama_probe_describes_each_model_from_api_show(ollama_probe: list[float]) -> None:
+    requests: list[httpx.Request] = []
+
+    found = model_catalog.fetch_ollama_model_metadata(
+        _OLLAMA_PROVIDER,
+        ["thinker:8b", "missing:1b", "thinker:8b"],
+        transport=_ollama_transport(_show_response, requests),
+    )
+
+    assert set(found) == {"thinker:8b"}
+    assert found["thinker:8b"].supports(ModelCapability.REASONING) is True
+    assert [str(request.url) for request in requests] == [
+        "http://ollama.example.test:11434/api/show",
+        "http://ollama.example.test:11434/api/show",
+    ]
+    assert requests[0].method == "POST"
+    assert requests[0].headers["Authorization"] == "Bearer local"
+    # A missing model is not a reason to stop asking this endpoint.
+    assert model_catalog._ollama_probe_failed_at == {}
+
+
+def test_ollama_probe_reuses_cached_answers(ollama_probe: list[float]) -> None:
+    requests: list[httpx.Request] = []
+    transport = _ollama_transport(_show_response, requests)
+
+    model_catalog.fetch_ollama_model_metadata(
+        _OLLAMA_PROVIDER, ["thinker:8b"], transport=transport
+    )
+    again = model_catalog.fetch_ollama_model_metadata(
+        _OLLAMA_PROVIDER, ["thinker:8b"], transport=transport
+    )
+
+    assert "thinker:8b" in again
+    assert len(requests) == 1
+
+
+def _refuse_connection(request: httpx.Request) -> httpx.Response:
+    raise httpx.ConnectError("connection refused", request=request)
+
+
+def _time_out(request: httpx.Request) -> httpx.Response:
+    raise httpx.ReadTimeout("no response", request=request)
+
+
+@pytest.mark.parametrize(
+    "handler",
+    [
+        pytest.param(
+            lambda _request: httpx.Response(404, text="404 page not found"), id="no-route"
+        ),
+        pytest.param(lambda _request: httpx.Response(405, text="Method Not Allowed"), id="method"),
+        pytest.param(lambda _request: httpx.Response(200, text="<html>hi</html>"), id="html-200"),
+        pytest.param(
+            lambda _request: httpx.Response(200, json={"object": "list"}), id="not-ollama"
+        ),
+        pytest.param(_refuse_connection, id="unreachable"),
+        pytest.param(_time_out, id="timeout"),
+    ],
+)
+def test_non_ollama_or_unreachable_endpoint_backs_off_and_returns_nothing(
+    ollama_probe: list[float], handler: Callable[[httpx.Request], httpx.Response]
+) -> None:
+    requests: list[httpx.Request] = []
+    transport = _ollama_transport(handler, requests)
+
+    first = model_catalog.fetch_ollama_model_metadata(
+        _OLLAMA_PROVIDER, ["a:1b", "b:1b"], transport=transport
+    )
+    during_backoff = model_catalog.fetch_ollama_model_metadata(
+        _OLLAMA_PROVIDER, ["a:1b"], transport=transport
+    )
+    ollama_probe[0] += model_catalog._OLLAMA_PROBE_BACKOFF_S
+    model_catalog.fetch_ollama_model_metadata(_OLLAMA_PROVIDER, ["a:1b"], transport=transport)
+
+    assert first == {} and during_backoff == {}
+    # One request before backing off, none during it, one after it expires.
+    assert len(requests) == 2
+
+
+def test_ollama_probe_gives_each_request_only_the_remaining_budget(
+    ollama_probe: list[float],
+) -> None:
+    requests: list[httpx.Request] = []
+
+    def _slow_show(request: httpx.Request) -> httpx.Response:
+        ollama_probe[0] += 1.0
+        return _show_response(request)
+
+    found = model_catalog.fetch_ollama_model_metadata(
+        _OLLAMA_PROVIDER,
+        ["a:1b", "b:1b", "c:1b"],
+        transport=_ollama_transport(_slow_show, requests),
+    )
+
+    assert set(found) == {"a:1b", "b:1b"}
+    read_timeouts = [request.extensions["timeout"]["read"] for request in requests]
+    assert read_timeouts == pytest.approx([model_catalog._OLLAMA_SHOW_BUDGET_S, 0.5])
+
+
+def test_malformed_base_url_never_breaks_the_caller(ollama_probe: list[float]) -> None:
+    provider = ResolvedModelProvider(kind="local", family="openai", base_url="http://[::1/v1")
+
+    found = model_catalog.fetch_ollama_model_metadata(
+        provider, ["a:1b"], transport=_ollama_transport(_show_response, [])
+    )
+
+    assert found == {}
+
+
+def test_ollama_probe_respects_the_lookup_kill_switch(
+    ollama_probe: list[float], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OMNIGENT_DISABLE_CATALOG_LOOKUP", "1")
+    requests: list[httpx.Request] = []
+
+    found = model_catalog.fetch_ollama_model_metadata(
+        _OLLAMA_PROVIDER, ["a:1b"], transport=_ollama_transport(_show_response, requests)
+    )
+
+    assert found == {} and requests == []
+
+
+def test_cached_answers_survive_another_models_failed_probe(ollama_probe: list[float]) -> None:
+    def _first_ok_then_timeout(request: httpx.Request) -> httpx.Response:
+        if json.loads(request.content)["model"] == "cached:8b":
+            return _show_response(request)
+        return _time_out(request)
+
+    requests: list[httpx.Request] = []
+    transport = _ollama_transport(_first_ok_then_timeout, requests)
+    model_catalog.fetch_ollama_model_metadata(_OLLAMA_PROVIDER, ["cached:8b"], transport=transport)
+    model_catalog.fetch_ollama_model_metadata(_OLLAMA_PROVIDER, ["slow:8b"], transport=transport)
+
+    during_backoff = model_catalog.fetch_ollama_model_metadata(
+        _OLLAMA_PROVIDER, ["cached:8b", "slow:8b"], transport=transport
+    )
+
+    assert set(during_backoff) == {"cached:8b"}
+    # The backed-off endpoint is not asked again.
+    assert len(requests) == 2
+
+
+def test_each_credential_gets_its_own_cached_answer(ollama_probe: list[float]) -> None:
+    requests: list[httpx.Request] = []
+    transport = _ollama_transport(_show_response, requests)
+    other_key = ResolvedModelProvider(
+        kind="local", family="openai", base_url=_OLLAMA_PROVIDER.base_url, api_key="other"
+    )
+
+    model_catalog.fetch_ollama_model_metadata(_OLLAMA_PROVIDER, ["a:1b"], transport=transport)
+    model_catalog.fetch_ollama_model_metadata(other_key, ["a:1b"], transport=transport)
+
+    assert [request.headers["Authorization"] for request in requests] == [
+        "Bearer local",
+        "Bearer other",
+    ]
+
+
+def test_auth_command_is_never_run_for_the_probe(ollama_probe: list[float]) -> None:
+    requests: list[httpx.Request] = []
+    provider = ResolvedModelProvider(
+        kind="local",
+        family="openai",
+        base_url=_OLLAMA_PROVIDER.base_url,
+        auth_command="exit 1",
+    )
+
+    found = model_catalog.fetch_ollama_model_metadata(
+        provider, ["a:1b"], transport=_ollama_transport(_show_response, requests)
+    )
+
+    assert "a:1b" in found
+    assert "Authorization" not in requests[0].headers
+
+
+@pytest.mark.parametrize(
+    ("base_url", "expected"),
+    [
+        ("http://localhost:11434/v1", "http://localhost:11434"),
+        ("http://localhost:11434/v1/", "http://localhost:11434"),
+        ("http://localhost:11434", "http://localhost:11434"),
+        ("http://gpu-box.example.test/ollama/v1", "http://gpu-box.example.test/ollama"),
+    ],
+)
+def test_ollama_api_root_strips_only_the_openai_suffix(base_url: str, expected: str) -> None:
+    assert model_catalog._ollama_api_root(base_url) == expected

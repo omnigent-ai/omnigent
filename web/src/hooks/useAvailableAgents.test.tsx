@@ -1,5 +1,5 @@
 import { testAgent } from "@/test/agentFixtures";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, useQueryClient } from "@tanstack/react-query";
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -11,7 +11,13 @@ import { SidebarDataProvider } from "./useSidebarData";
 import { useAgents } from "./useAgents";
 import { refreshScopeWindow } from "@/lib/sidebarData";
 import type { Conversation } from "./useConversations";
-import { useAvailableAgents, prefetchAvailableAgentDetails } from "./useAvailableAgents";
+import {
+  fetchUserAgents,
+  useAgentCatalog,
+  useAvailableAgents,
+  prefetchAvailableAgentDetails,
+} from "./useAvailableAgents";
+import { useCuratedOutHarnesses } from "./useCuratedOutHarnesses";
 
 // The template catalog and sidebar Mine cache load through authenticatedFetch.
 // URL-keyed stubs exercise the real fetch and mapping path.
@@ -27,7 +33,8 @@ function mockResponse(body: unknown, init?: { ok?: boolean; status?: number }): 
 const fetchMock = vi.fn();
 
 const BUILTINS_URL = "/v1/agents";
-const MINE_URL = "/v1/sessions?order=desc&sort_by=updated_at&limit=30&visibility=mine";
+const MINE_URL =
+  "/v1/sessions?order=desc&sort_by=updated_at&limit=30&visibility=mine&expand_families=true";
 const HARNESSES_URL = "/v1/harnesses";
 
 /**
@@ -47,9 +54,10 @@ function routeFetch(routes: Record<string, Response>) {
 
 function wrapper({ children }: { children: ReactNode }) {
   // retry off so the no-network/error case resolves on the first
-  // attempt instead of stalling the test on TanStack's backoff.
+  // attempt instead of stalling the test on TanStack's backoff. Queries
+  // that set their own retry policy still retry, so make that immediate.
   const client = new QueryClient({
-    defaultOptions: { queries: { retry: false } },
+    defaultOptions: { queries: { retry: false, retryDelay: 0 } },
   });
   return (
     <QueryClientProvider client={client}>
@@ -126,6 +134,24 @@ describe("useAvailableAgents", () => {
     expect(urls.some((url) => url.includes("kind=session"))).toBe(false);
   });
 
+  it("keeps a failing Mine list out of a disabled agent reader", async () => {
+    routeFetch({ [MINE_URL]: sessionResponse({ detail: "boom" }, { ok: false, status: 503 }) });
+
+    const { result } = renderHook(
+      () => ({ landing: useAgents(), session: useAgents({ enabled: false }) }),
+      { wrapper },
+    );
+    await waitFor(() => expect(result.current.landing.error).not.toBeNull());
+
+    // An open session's composer reads the disabled list; Mine's outage must not lock it.
+    expect(result.current.session).toEqual({
+      data: undefined,
+      error: null,
+      isError: false,
+      refetch: expect.any(Function),
+    });
+  });
+
   it("limits discovery to 30 Mine sessions and updates when that cache refreshes", async () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const mineKey = ["conversations", "", false, null, "mine"];
@@ -154,10 +180,11 @@ describe("useAvailableAgents", () => {
     client.setQueryData(mineKey, cache(rows));
     routeFetch({
       [BUILTINS_URL]: mockResponse({ data: [], has_more: false }),
-      "/v1/sessions?order=desc&sort_by=updated_at&limit=30&visibility=shared": mockResponse({
-        data: [{ ...rows[0], id: "shared", agent_id: "ag_shared", permission_level: 1 }],
-        has_more: false,
-      }),
+      "/v1/sessions?order=desc&sort_by=updated_at&limit=30&visibility=shared&expand_families=true":
+        mockResponse({
+          data: [{ ...rows[0], id: "shared", agent_id: "ag_shared", permission_level: 1 }],
+          has_more: false,
+        }),
     });
     const { result } = renderHook(
       () => ({
@@ -1395,6 +1422,41 @@ describe("useAvailableAgents slow discovery scan", () => {
     const catalogCalls = fetchMock.mock.calls.filter((c) => c[0] === BUILTINS_URL);
     expect(catalogCalls).toHaveLength(1);
   });
+
+  it("drops a suppressed built-in that session history would otherwise resurface", async () => {
+    // A deployment trimmed polly via OMNIGENT_SEEDED_AGENTS after the row was
+    // seeded, so a user's older sessions still bind it. The catalog omits the
+    // row and names it as suppressed; the discovery pass must not promote it
+    // back into the picker as a "custom" agent.
+    routeFetch({
+      [BUILTINS_URL]: mockResponse({
+        object: "list",
+        data: [{ id: "ag_native", name: "claude-native-ui", harness: "claude-native" }],
+        has_more: false,
+        suppressed_agent_names: ["polly"],
+      }),
+      [MINE_URL]: sessionResponse({
+        object: "list",
+        data: [
+          { id: "ag_polly", name: "polly" },
+          { id: "ag_polly_fork", name: "polly (fork conv_3)" },
+          { id: "ag_doc", name: "doc-writer" },
+        ],
+        has_more: false,
+      }),
+    });
+    // A project default pinning the trimmed row must not bring it back either.
+    const { result } = renderHook(
+      () => ({ ...useAvailableAgents({ pinnedAgentIds: ["ag_polly"] }) }),
+      { wrapper },
+    );
+    await waitFor(() => {
+      expect(result.current.isSuccess).toBe(true);
+      expect(result.current.isPlaceholderData).toBe(false);
+    });
+    const names = (result.current.data ?? []).map((a) => a.name);
+    expect(names).toEqual(["claude-native-ui", "doc-writer"]);
+  });
 });
 
 describe("useAvailableAgents user agents (scope=user)", () => {
@@ -1636,5 +1698,803 @@ describe("useAvailableAgents user agents (scope=user)", () => {
 
     expect(result.current.data?.map((a) => a.id)).toEqual(["ag_polly", "ag_orion"]);
     expect(fetchMock.mock.calls.some(([url]) => url === USER_AGENTS_URL)).toBe(true);
+  });
+});
+
+describe("useAgentCatalog", () => {
+  it("lists the caller's agents and flags ACP harnesses without a sidebar provider", async () => {
+    routeFetch({
+      [BUILTINS_URL]: mockResponse({
+        data: [
+          { id: "ag_jcode", name: "jcode", harness: "jcode", builtin: true },
+          { id: "ag_polly", name: "polly", harness: "claude-sdk", builtin: true },
+        ],
+        has_more: false,
+      }),
+      "/v1/agents?scope=user&limit=50": mockResponse({
+        data: [{ id: "ag_helper", name: "my-helper", harness: "claude-sdk", builtin: false }],
+        has_more: false,
+      }),
+      [HARNESSES_URL]: mockResponse({
+        data: [
+          { id: "jcode", label: "Jcode", capabilities: { integration_mode: "acp-subprocess" } },
+        ],
+      }),
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { result } = renderHook(() => useAgentCatalog(), {
+      wrapper: ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={client}>
+          <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, agent_install: true }}>
+            {children}
+          </CapabilitiesProvider>
+        </QueryClientProvider>
+      ),
+    });
+
+    await waitFor(() => {
+      expect(result.current.data?.find((a) => a.name === "my-helper")?.mine).toBe(true);
+      expect(result.current.data?.find((a) => a.name === "jcode")?.acpHarness).toBe(true);
+    });
+  });
+
+  it("reports a failed catalog and loads it on retry", async () => {
+    const harnesses = mockResponse({ data: [] });
+    routeFetch({
+      [BUILTINS_URL]: mockResponse({ detail: "down" }, { ok: false, status: 503 }),
+      [HARNESSES_URL]: harnesses,
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { result } = renderHook(() => useAgentCatalog(), {
+      wrapper: ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={client}>
+          <CapabilitiesProvider info={FALLBACK_SERVER_INFO}>{children}</CapabilitiesProvider>
+        </QueryClientProvider>
+      ),
+    });
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    expect(result.current.data).toBeUndefined();
+
+    routeFetch({
+      [BUILTINS_URL]: mockResponse({
+        data: [{ id: "ag_polly", name: "polly", harness: "claude-sdk", builtin: true }],
+        has_more: false,
+      }),
+      [HARNESSES_URL]: harnesses,
+    });
+    act(() => result.current.retry());
+    await waitFor(() => expect(result.current.data?.map((a) => a.name)).toEqual(["polly"]));
+    expect(result.current.isError).toBe(false);
+  });
+});
+
+const OWN_AGENTS_URL = "/v1/agents?scope=user&limit=50";
+
+/**
+ * Routes for reads of the caller's own agents: each page in turn, as
+ * `[distinct names, has_more]`, chained by its last id.
+ */
+function ownAgentPages(pages: readonly (readonly [number, boolean])[]): Record<string, Response> {
+  const routes: Record<string, Response> = {};
+  let next = 0;
+  let url = OWN_AGENTS_URL;
+  for (const [count, hasMore] of pages) {
+    const data = Array.from({ length: count }, () => {
+      next += 1;
+      return { id: `ag_own_${next}`, name: `own-agent-${next}`, harness: "claude-sdk" };
+    });
+    routes[url] = mockResponse({ data, has_more: hasMore, last_id: data.at(-1)?.id });
+    url = `${OWN_AGENTS_URL}&after=ag_own_${next}`;
+  }
+  return routes;
+}
+
+describe("fetchUserAgents", () => {
+  it.each([
+    ["49 names, then the end", [[49, false]], false],
+    ["exactly 50 names, then the end", [[50, false]], false],
+    ["the 50-name cap", [[50, true]], true],
+    [
+      "names skipped on the last page",
+      [
+        [49, true],
+        [2, false],
+      ],
+      true,
+    ],
+    [
+      "5 pages the server trimmed to copies",
+      [
+        [1, true],
+        [1, true],
+        [1, true],
+        [1, true],
+        [1, true],
+      ],
+      true,
+    ],
+  ] as const)("reports whether it read every own agent: %s", async (_, pages, truncated) => {
+    routeFetch(ownAgentPages(pages));
+
+    const list = await fetchUserAgents();
+
+    expect(list.truncated).toBe(truncated);
+    expect(list.agents.length).toBe(
+      Math.min(
+        50,
+        pages.reduce((sum, [count]) => sum + count, 0),
+      ),
+    );
+  });
+
+  it.each([
+    ["is missing", [{ last_id: undefined }]],
+    ["repeats", [{ last_id: "ag_own_1" }, { last_id: "ag_own_1" }]],
+  ])("reports a read cut short when a continuation cursor %s", async (_, cursors) => {
+    // The read stops on a cursor it can't follow, before the list says it ended.
+    const routes: Record<string, Response> = {};
+    let url = OWN_AGENTS_URL;
+    cursors.forEach(({ last_id }, index) => {
+      const row = {
+        id: `ag_own_${index + 1}`,
+        name: `own-agent-${index + 1}`,
+        harness: "claude-sdk",
+      };
+      routes[url] = mockResponse({ data: [row], has_more: true, last_id });
+      url = `${OWN_AGENTS_URL}&after=${last_id}`;
+    });
+    routeFetch(routes);
+
+    expect((await fetchUserAgents()).truncated).toBe(true);
+  });
+});
+
+describe("useCuratedOutHarnesses", () => {
+  const USER_AGENTS_URL = "/v1/agents?scope=user&limit=50";
+  const USER_AGENTS_KEY = ["available-agents-user"];
+  const CATALOG_KEY = ["available-agents-catalog"];
+  // The deployment hides Codex's built-in; a user's own Codex agent still needs it.
+  const HIDES_CODEX = mockResponse({
+    data: [{ id: "ag_claude", name: "claude-native-ui", harness: "claude-native", builtin: true }],
+    has_more: false,
+    suppressed_agent_names: ["codex-native-ui"],
+  });
+  const OWN_CODEX_AGENT = mockResponse({
+    data: [{ id: "ag_mine", name: "my-codex", harness: "codex-native", builtin: false }],
+    has_more: false,
+  });
+
+  /** The providers Settings renders a hook under: queries, capabilities and the sidebar. */
+  function settingsProviders(client: QueryClient, agentInstall: boolean) {
+    return function SettingsProviders({ children }: { children: ReactNode }) {
+      return (
+        <QueryClientProvider client={client}>
+          <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, agent_install: agentInstall }}>
+            <SidebarDataProvider config={{ ...sidebarConfig, sharedAvailable: false }}>
+              {children}
+            </SidebarDataProvider>
+          </CapabilitiesProvider>
+        </QueryClientProvider>
+      );
+    };
+  }
+
+  function renderCuration(agentInstall: boolean) {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const view = renderHook(() => useCuratedOutHarnesses(), {
+      wrapper: settingsProviders(client, agentInstall),
+    });
+    return { client, result: view.result };
+  }
+
+  it("hides nothing until the user's own agents load, then keeps the harness they use", async () => {
+    let answerUserAgents: (response: Response) => void = () => {};
+    fetchMock.mockImplementation((url: string) => {
+      if (url === BUILTINS_URL) return Promise.resolve(HIDES_CODEX);
+      if (url === HARNESSES_URL) return Promise.resolve(mockResponse({ data: [] }));
+      if (url === MINE_URL || url.includes("pinned=true")) return Promise.resolve(EMPTY_MINE);
+      if (url === USER_AGENTS_URL)
+        return new Promise<Response>((resolve) => {
+          answerUserAgents = resolve;
+        });
+      return Promise.reject(new Error(`unrouted fetch in test: ${url}`));
+    });
+    const { client, result } = renderCuration(true);
+
+    await waitFor(() => expect(client.getQueryState(CATALOG_KEY)?.status).toBe("success"));
+    expect([...result.current]).toEqual([]);
+    act(() => answerUserAgents(OWN_CODEX_AGENT));
+    await waitFor(() => expect(client.getQueryState(USER_AGENTS_KEY)?.status).toBe("success"));
+    expect([...result.current]).toEqual([]);
+  });
+
+  // Each read returns these pages in turn, as `[agent names, has_more]`; the
+  // traversal itself is covered by the fetchUserAgents cases above.
+  it.each([
+    ["every own agent read", [[49, false]], ["codex-native"]],
+    ["the read stopped at its cap", [[50, true]], []],
+  ] as const)("hides a suppressed harness only once %s", async (_, pages, expected) => {
+    routeFetch({
+      [BUILTINS_URL]: HIDES_CODEX,
+      [HARNESSES_URL]: mockResponse({ data: [] }),
+      [MINE_URL]: EMPTY_MINE,
+      ...ownAgentPages(pages),
+    });
+    const { client, result } = renderCuration(true);
+
+    await waitFor(() => expect(client.getQueryState(USER_AGENTS_KEY)?.status).toBe("success"));
+    await waitFor(() => expect([...result.current]).toEqual(expected));
+  });
+
+  it.each([
+    ["on Codex", mockResponse({ id: "ag_one_off", name: "my-codex", harness: "codex-native" }), []],
+    [
+      "on Claude",
+      mockResponse({ id: "ag_one_off", name: "my-claude", harness: "claude-native" }),
+      ["codex-native"],
+    ],
+    [
+      "whose harness the server reports unknown",
+      mockResponse({ id: "ag_one_off", name: "my-codex", harness: null }),
+      [],
+    ],
+    [
+      "whose harness can't be read",
+      mockResponse({ detail: "down" }, { ok: false, status: 503 }),
+      [],
+    ],
+  ])(
+    "keeps a suppressed harness required by a selectable session-discovered custom agent %s",
+    async (_, sessionAgent, expected) => {
+      // A one-off upload: in a recent session only, neither built-in nor one of the user's own.
+      routeFetch({
+        [BUILTINS_URL]: HIDES_CODEX,
+        [HARNESSES_URL]: mockResponse({ data: [] }),
+        [USER_AGENTS_URL]: mockResponse({ data: [], has_more: false }),
+        [MINE_URL]: sessionResponse({ data: [{ id: "ag_one_off", name: "my-one-off" }] }),
+        "/v1/sessions/session_0/agent": sessionAgent,
+      });
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const { result } = renderHook(
+        () => ({ curated: useCuratedOutHarnesses(), picker: useAvailableAgents() }),
+        { wrapper: settingsProviders(client, true) },
+      );
+
+      // New Chat still offers the agent.
+      await waitFor(() =>
+        expect(result.current.picker.data?.some((agent) => agent.id === "ag_one_off")).toBe(true),
+      );
+      await waitFor(() =>
+        expect(["success", "error"]).toContain(
+          client.getQueryState(["session-agent-harness", "ag_one_off"])?.status,
+        ),
+      );
+      await waitFor(() => expect([...result.current.curated]).toEqual(expected));
+    },
+  );
+
+  it.each(["session-only agents", "own agents", "a catalog template"] as const)(
+    "keeps the harness of a pinned older agent from %s",
+    async (source) => {
+      const older = {
+        id: "ag_pinned",
+        name: "my-agent",
+        harness: "codex-native",
+        builtin: false,
+        created_at: 100,
+      };
+      const newer = { ...older, id: "ag_newer", harness: "claude-native", created_at: 200 };
+      routeFetch({
+        [BUILTINS_URL]: mockResponse({
+          data: source === "a catalog template" ? [older] : [],
+          has_more: false,
+          suppressed_agent_names: ["codex-native-ui"],
+        }),
+        [HARNESSES_URL]: mockResponse({ data: [] }),
+        [USER_AGENTS_URL]: mockResponse({
+          data:
+            source === "session-only agents"
+              ? []
+              : source === "own agents"
+                ? [newer, older]
+                : [newer],
+          has_more: false,
+        }),
+        [MINE_URL]: sessionResponse({
+          data: source === "session-only agents" ? [newer, older] : [],
+          has_more: false,
+        }),
+        "/v1/sessions/session_0/agent": mockResponse(newer),
+        "/v1/sessions/session_1/agent": mockResponse(older),
+      });
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const { result } = renderHook(
+        () => ({
+          curated: useCuratedOutHarnesses(),
+          picker: useAvailableAgents({ pinnedAgentIds: [older.id] }),
+          catalog: useAgentCatalog(true, { sessionAgents: true }),
+        }),
+        { wrapper: settingsProviders(client, true) },
+      );
+
+      await waitFor(() => {
+        expect(result.current.catalog.complete).toBe(true);
+        expect(result.current.picker.isPlaceholderData).toBe(false);
+        expect(result.current.picker.data?.map((agent) => agent.id)).toContain(older.id);
+      });
+      expect([...result.current.curated]).toEqual([]);
+    },
+  );
+
+  it.each([
+    [null, "claude-native", "error", [], ["codex-native"]],
+    ["claude-native", "codex-native", "success", ["codex-native"], []],
+  ] as const)(
+    "refreshes a session agent's harness from %s to %s when Settings reopens",
+    async (initialHarness, nextHarness, initialStatus, before, after) => {
+      const routes = {
+        [BUILTINS_URL]: HIDES_CODEX,
+        [HARNESSES_URL]: mockResponse({ data: [] }),
+        [USER_AGENTS_URL]: mockResponse({ data: [], has_more: false }),
+        [MINE_URL]: sessionResponse({ data: [{ id: "ag_one_off", name: "my-one-off" }] }),
+        "/v1/sessions/session_0/agent": mockResponse({
+          id: "ag_one_off",
+          name: "my-one-off",
+          harness: initialHarness,
+        }),
+      };
+      routeFetch(routes);
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const queryKey = ["session-agent-harness", "ag_one_off"];
+      const { result, rerender } = renderHook(({ enabled }) => useCuratedOutHarnesses(enabled), {
+        initialProps: { enabled: true },
+        wrapper: settingsProviders(client, true),
+      });
+      await waitFor(() => expect(client.getQueryState(queryKey)?.status).toBe(initialStatus));
+      expect([...result.current]).toEqual(before);
+      rerender({ enabled: false });
+
+      routeFetch({
+        ...routes,
+        "/v1/sessions/session_0/agent": mockResponse({
+          id: "ag_one_off",
+          name: "my-one-off",
+          harness: nextHarness,
+        }),
+      });
+      rerender({ enabled: true });
+      await waitFor(() => {
+        expect(client.getQueryData(queryKey)).toBe(nextHarness);
+        expect([...result.current]).toEqual(after);
+      });
+    },
+  );
+
+  it.each([
+    ["nothing", []],
+    ["only non-native built-ins", ["polly"]],
+  ])(
+    "looks up no session agent's harness when the deployment hides %s",
+    async (_, suppressedNames) => {
+      routeFetch({
+        [BUILTINS_URL]: mockResponse({
+          data: [],
+          has_more: false,
+          suppressed_agent_names: suppressedNames,
+        }),
+        [HARNESSES_URL]: mockResponse({ data: [] }),
+        [USER_AGENTS_URL]: mockResponse({ data: [], has_more: false }),
+        [MINE_URL]: sessionResponse({ data: [{ id: "ag_one_off", name: "my-one-off" }] }),
+      });
+      const { client, result } = renderCuration(true);
+
+      await waitFor(() => expect(client.getQueryState(USER_AGENTS_KEY)?.status).toBe("success"));
+      await waitFor(() => expect(client.getQueryState(CATALOG_KEY)?.status).toBe("success"));
+      expect([...result.current]).toEqual([]);
+      expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith("/agent"))).toBe(false);
+    },
+  );
+
+  it("hides nothing while the user's own agents fail to load", async () => {
+    routeFetch({
+      [BUILTINS_URL]: HIDES_CODEX,
+      [HARNESSES_URL]: mockResponse({ data: [] }),
+      [MINE_URL]: EMPTY_MINE,
+      [USER_AGENTS_URL]: mockResponse({ detail: "down" }, { ok: false, status: 503 }),
+    });
+    const { client, result } = renderCuration(true);
+
+    await waitFor(() => expect(client.getQueryState(USER_AGENTS_KEY)?.status).toBe("error"));
+    expect([...result.current]).toEqual([]);
+  });
+
+  it.each([
+    ["the catalog", BUILTINS_URL, CATALOG_KEY],
+    ["the user's own agents", USER_AGENTS_URL, USER_AGENTS_KEY],
+  ])("stops hiding a harness when a refetch of %s fails", async (_, failingUrl, queryKey) => {
+    const routes = {
+      [BUILTINS_URL]: HIDES_CODEX,
+      [USER_AGENTS_URL]: mockResponse({ data: [], has_more: false }),
+      [HARNESSES_URL]: mockResponse({ data: [] }),
+      [MINE_URL]: EMPTY_MINE,
+    };
+    routeFetch(routes);
+    const { client, result } = renderCuration(true);
+    await waitFor(() => expect([...result.current]).toEqual(["codex-native"]));
+
+    routeFetch({
+      ...routes,
+      [failingUrl]: mockResponse({ detail: "down" }, { ok: false, status: 503 }),
+    });
+    await act(() => client.refetchQueries({ queryKey }));
+    await waitFor(() => expect([...result.current]).toEqual([]));
+  });
+});
+
+describe("useAvailableAgents without waiting for the session list", () => {
+  const USER_AGENTS_URL = "/v1/agents?scope=user&limit=50";
+  const AGENT_URL = "/v1/agents/ag_upload";
+  const catalog = () =>
+    mockResponse({
+      data: [{ id: "ag_polly", name: "polly", harness: "claude-sdk", builtin: true }],
+      has_more: false,
+    });
+
+  function wrapperWithInfo(info: { agent_install?: boolean; agent_detail?: boolean }) {
+    return function InfoWrapper({ children }: { children: ReactNode }) {
+      return wrapper({
+        children: (
+          <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, ...info }}>
+            {children}
+          </CapabilitiesProvider>
+        ),
+      });
+    };
+  }
+
+  /** Route everything but the session list, which the test controls. */
+  function routeWithSessionList(
+    sessionList: () => Promise<Response>,
+    extra: Record<string, Response> = {},
+  ) {
+    fetchMock.mockImplementation((url: string) => {
+      if (url === MINE_URL) return sessionList();
+      const route =
+        {
+          [BUILTINS_URL]: catalog(),
+          [USER_AGENTS_URL]: mockResponse({
+            data: [{ id: "ag_mine", name: "my-agent", harness: "claude-sdk", builtin: false }],
+            has_more: false,
+          }),
+          ...extra,
+        }[url] ?? (url.includes("pinned=true") ? EMPTY_MINE : undefined);
+      return route ? Promise.resolve(route) : Promise.reject(new Error(`unrouted fetch: ${url}`));
+    });
+  }
+
+  it("lists the caller's own agents while the session list hangs", async () => {
+    routeWithSessionList(() => new Promise<Response>(() => {}));
+    const { result } = renderHook(() => ({ ...useAvailableAgents() }), {
+      wrapper: wrapperWithInfo({ agent_install: true }),
+    });
+
+    await waitFor(() =>
+      expect(result.current.data?.map((a) => a.id)).toEqual(["ag_polly", "ag_mine"]),
+    );
+    expect(result.current.isPlaceholderData).toBe(true);
+  });
+
+  it("looks an owned agent missing from the loaded list up by id while the session list hangs", async () => {
+    routeWithSessionList(() => new Promise<Response>(() => {}), {
+      [AGENT_URL]: mockResponse({
+        id: "ag_upload",
+        name: "one-off",
+        harness: "claude-sdk",
+        user_owned: true,
+      }),
+    });
+    const { result } = renderHook(
+      () => ({ ...useAvailableAgents({ pinnedAgentIds: ["ag_upload"] }) }),
+      { wrapper: wrapperWithInfo({ agent_install: true, agent_detail: true }) },
+    );
+
+    await waitFor(() => expect(result.current.pinnedAgentsResolved).toBe(true));
+    expect(result.current.data?.map((a) => a.id)).toContain("ag_upload");
+  });
+
+  it("keeps the looked-up agent when a failing session list settles", async () => {
+    routeWithSessionList(() => Promise.resolve(mockResponse({}, { ok: false, status: 500 })), {
+      [AGENT_URL]: mockResponse({ id: "ag_upload", name: "one-off", harness: "claude-sdk" }),
+    });
+    const { result } = renderHook(
+      () => ({ ...useAvailableAgents({ pinnedAgentIds: ["ag_upload"] }) }),
+      { wrapper: wrapperWithInfo({ agent_install: true, agent_detail: true }) },
+    );
+
+    await waitFor(() => {
+      expect(result.current.isSuccess).toBe(true);
+      expect(result.current.isPlaceholderData).toBe(false);
+    });
+    expect(result.current.data?.map((a) => a.id)).toContain("ag_upload");
+    expect(result.current.pinnedAgentsResolved).toBe(true);
+  });
+
+  it("does not call a stored agent resolved when the server cannot look it up", async () => {
+    routeWithSessionList(() => new Promise<Response>(() => {}));
+    const { result } = renderHook(
+      () => ({ ...useAvailableAgents({ pinnedAgentIds: ["ag_upload"] }) }),
+      { wrapper: wrapperWithInfo({ agent_install: true }) },
+    );
+
+    await waitFor(() =>
+      expect(fetchMock.mock.calls.some((call) => call[0] === USER_AGENTS_URL)).toBe(true),
+    );
+    await waitFor(() => expect(result.current.data).toBeDefined());
+    expect(fetchMock.mock.calls.some((call) => call[0] === AGENT_URL)).toBe(false);
+    expect(result.current.isPlaceholderData).toBe(true);
+    expect(result.current.pinnedAgentsResolved).toBe(false);
+  });
+
+  it("keeps a stored agent unresolved when the detail route does not return it", async () => {
+    // The route omits legacy and other owners' agents that a session can still run.
+    routeWithSessionList(() => new Promise<Response>(() => {}), {
+      [AGENT_URL]: mockResponse({}, { ok: false, status: 404 }),
+    });
+    const { result } = renderHook(
+      () => ({ ...useAvailableAgents({ pinnedAgentIds: ["ag_upload"] }) }),
+      { wrapper: wrapperWithInfo({ agent_install: true, agent_detail: true }) },
+    );
+
+    await waitFor(() =>
+      expect(fetchMock.mock.calls.some((call) => call[0] === AGENT_URL)).toBe(true),
+    );
+    await waitFor(() => expect(result.current.pinnedLookupPending).toBe(false));
+    expect(result.current.isPlaceholderData).toBe(true);
+    expect(result.current.pinnedAgentsResolved).toBe(false);
+    expect(result.current.data?.map((a) => a.id)).not.toContain("ag_upload");
+  });
+
+  it("keeps a stored agent that was found when another stored agent's lookup fails", async () => {
+    routeWithSessionList(() => new Promise<Response>(() => {}), {
+      [AGENT_URL]: mockResponse({ id: "ag_upload", name: "one-off", harness: "claude-sdk" }),
+      "/v1/agents/ag_other": mockResponse({}, { ok: false, status: 500 }),
+    });
+    const { result } = renderHook(
+      () => ({ ...useAvailableAgents({ pinnedAgentIds: ["ag_upload", "ag_other"] }) }),
+      { wrapper: wrapperWithInfo({ agent_install: true, agent_detail: true }) },
+    );
+
+    await waitFor(() => expect(result.current.data?.map((a) => a.id)).toContain("ag_upload"));
+    expect(fetchMock.mock.calls.some((call) => call[0] === "/v1/agents/ag_other")).toBe(true);
+    expect(result.current.isPlaceholderData).toBe(true);
+    expect(result.current.pinnedAgentsResolved).toBe(false);
+  });
+
+  it("keeps the detail record when a session lists the same agent with less metadata", async () => {
+    routeWithSessionList(
+      () =>
+        Promise.resolve(
+          sessionResponse({
+            object: "list",
+            data: [{ id: "ag_upload", name: "one-off", created_at: 5 }],
+            has_more: false,
+          }),
+        ),
+      {
+        [AGENT_URL]: mockResponse({
+          id: "ag_upload",
+          name: "one-off",
+          description: "from the detail route",
+          harness: "claude-native",
+          user_owned: true,
+        }),
+      },
+    );
+    const { result } = renderHook(
+      () => ({ ...useAvailableAgents({ pinnedAgentIds: ["ag_upload"] }) }),
+      { wrapper: wrapperWithInfo({ agent_install: true, agent_detail: true }) },
+    );
+
+    await waitFor(() => {
+      expect(result.current.isSuccess).toBe(true);
+      expect(result.current.isPlaceholderData).toBe(false);
+    });
+    expect(result.current.data?.find((a) => a.id === "ag_upload")).toMatchObject({
+      harness: "claude-native",
+      description: "from the detail route",
+      mine: true,
+    });
+  });
+
+  it("shows a stored agent whose lookup recovers after the list was cached without it", async () => {
+    let lookupWorks = false;
+    fetchMock.mockImplementation((url: string) => {
+      if (url === MINE_URL) return Promise.resolve(EMPTY_MINE);
+      if (url === AGENT_URL)
+        return Promise.resolve(
+          lookupWorks
+            ? mockResponse({ id: "ag_upload", name: "one-off", harness: "claude-sdk" })
+            : mockResponse({}, { ok: false, status: 500 }),
+        );
+      if (url === BUILTINS_URL) return Promise.resolve(catalog());
+      if (url === USER_AGENTS_URL)
+        return Promise.resolve(mockResponse({ data: [], has_more: false }));
+      return Promise.reject(new Error(`unrouted fetch: ${url}`));
+    });
+    const { result } = renderHook(
+      () => ({
+        ...useAvailableAgents({ pinnedAgentIds: ["ag_upload"] }),
+        client: useQueryClient(),
+      }),
+      { wrapper: wrapperWithInfo({ agent_install: true, agent_detail: true }) },
+    );
+
+    await waitFor(() => {
+      expect(result.current.isSuccess).toBe(true);
+      expect(result.current.isPlaceholderData).toBe(false);
+    });
+    expect(result.current.data?.map((a) => a.id)).not.toContain("ag_upload");
+
+    lookupWorks = true;
+    await act(async () => {
+      await result.current.client.invalidateQueries({ queryKey: ["available-agent-by-id"] });
+    });
+    await waitFor(() => expect(result.current.data?.map((a) => a.id)).toContain("ag_upload"));
+    expect(result.current.pinnedAgentsResolved).toBe(true);
+  });
+
+  it("does not wait on a pending lookup once the session list holds the stored agent", async () => {
+    fetchMock.mockImplementation((url: string) => {
+      if (url === MINE_URL)
+        return Promise.resolve(
+          sessionResponse({
+            object: "list",
+            data: [{ id: "ag_upload", name: "one-off", created_at: 5 }],
+            has_more: false,
+          }),
+        );
+      if (url === AGENT_URL) return new Promise<Response>(() => {});
+      if (url === BUILTINS_URL) return Promise.resolve(catalog());
+      if (url === USER_AGENTS_URL)
+        return Promise.resolve(mockResponse({ data: [], has_more: false }));
+      return Promise.reject(new Error(`unrouted fetch: ${url}`));
+    });
+    const { result } = renderHook(
+      () => ({ ...useAvailableAgents({ pinnedAgentIds: ["ag_upload"] }) }),
+      { wrapper: wrapperWithInfo({ agent_install: true, agent_detail: true }) },
+    );
+
+    await waitFor(() => {
+      expect(result.current.isSuccess).toBe(true);
+      expect(result.current.isPlaceholderData).toBe(false);
+    });
+    expect(result.current.data?.map((a) => a.id)).toContain("ag_upload");
+    expect(result.current.pinnedLookupPending).toBe(false);
+    expect(result.current.pinnedAgentStatus).toEqual({ ag_upload: "found" });
+  });
+
+  it("calls a stored agent absent only once the list and its lookup both lack it", async () => {
+    let releaseList!: (r: Response) => void;
+    const list = new Promise<Response>((resolve) => {
+      releaseList = resolve;
+    });
+    routeWithSessionList(() => list, {
+      [AGENT_URL]: mockResponse({}, { ok: false, status: 404 }),
+    });
+    const { result } = renderHook(
+      () => ({ ...useAvailableAgents({ pinnedAgentIds: ["ag_upload"] }) }),
+      { wrapper: wrapperWithInfo({ agent_install: true, agent_detail: true }) },
+    );
+
+    // The route misses it, but a session may still list it.
+    await waitFor(() => expect(result.current.pinnedLookupPending).toBe(false));
+    expect(result.current.pinnedAgentStatus).toEqual({ ag_upload: "pending" });
+
+    releaseList(EMPTY_MINE);
+    await waitFor(() => expect(result.current.pinnedAgentStatus).toEqual({ ag_upload: "absent" }));
+  });
+
+  it("keeps an owned agent found by id whose name a packaged agent hides", async () => {
+    routeWithSessionList(() => new Promise<Response>(() => {}), {
+      [BUILTINS_URL]: mockResponse({
+        data: [{ id: "ag_polly", name: "polly", harness: "claude-sdk", builtin: true }],
+        has_more: false,
+        suppressed_agent_names: ["one-off"],
+      }),
+      [USER_AGENTS_URL]: mockResponse({ data: [], has_more: false }),
+      [AGENT_URL]: mockResponse({
+        id: "ag_upload",
+        name: "one-off",
+        harness: "claude-sdk",
+        user_owned: true,
+      }),
+    });
+    const { result } = renderHook(
+      () => ({ ...useAvailableAgents({ pinnedAgentIds: ["ag_upload"] }) }),
+      { wrapper: wrapperWithInfo({ agent_install: true, agent_detail: true }) },
+    );
+
+    await waitFor(() => expect(result.current.data?.map((a) => a.id)).toContain("ag_upload"));
+    expect(result.current.pinnedAgentStatus).toEqual({ ag_upload: "found" });
+  });
+
+  it("keeps the caller's ownership of an agent found only by id", async () => {
+    routeWithSessionList(() => new Promise<Response>(() => {}), {
+      [AGENT_URL]: mockResponse({
+        id: "ag_upload",
+        name: "one-off",
+        harness: "claude-native",
+        user_owned: true,
+      }),
+    });
+    const { result } = renderHook(
+      () => ({ ...useAvailableAgents({ pinnedAgentIds: ["ag_upload"] }) }),
+      { wrapper: wrapperWithInfo({ agent_install: true, agent_detail: true }) },
+    );
+
+    await waitFor(() => expect(result.current.pinnedAgentsResolved).toBe(true));
+    expect(result.current.data?.find((a) => a.id === "ag_upload")?.mine).toBe(true);
+  });
+
+  it("keeps a configured template that a newer same-named own agent supersedes", async () => {
+    routeWithSessionList(() => new Promise<Response>(() => {}), {
+      [BUILTINS_URL]: mockResponse({
+        data: [
+          {
+            id: "ag_template",
+            name: "shared-name",
+            harness: "claude-sdk",
+            builtin: false,
+            created_at: 100,
+          },
+        ],
+        has_more: false,
+      }),
+      [USER_AGENTS_URL]: mockResponse({
+        data: [
+          {
+            id: "ag_newer",
+            name: "shared-name",
+            harness: "claude-sdk",
+            builtin: false,
+            created_at: 200,
+          },
+        ],
+        has_more: false,
+      }),
+    });
+    const { result } = renderHook(
+      () => ({ ...useAvailableAgents({ pinnedAgentIds: ["ag_template"] }) }),
+      { wrapper: wrapperWithInfo({ agent_install: true, agent_detail: true }) },
+    );
+
+    await waitFor(() => expect(result.current.pinnedAgentsResolved).toBe(true));
+    expect(result.current.isPlaceholderData).toBe(true);
+    expect(result.current.data?.map((a) => a.id)).toContain("ag_template");
+  });
+
+  it.each([
+    ["an HTTP 500", () => Promise.resolve(mockResponse({}, { ok: false, status: 500 }))],
+    ["a rejected request", () => Promise.reject(new Error("network down"))],
+  ])("does not call a stored agent resolved after %s", async (_name, lookup) => {
+    fetchMock.mockImplementation((url: string) => {
+      if (url === MINE_URL) return new Promise<Response>(() => {});
+      if (url === AGENT_URL) return lookup();
+      if (url === BUILTINS_URL) return Promise.resolve(catalog());
+      if (url === USER_AGENTS_URL)
+        return Promise.resolve(mockResponse({ data: [], has_more: false }));
+      return Promise.reject(new Error(`unrouted fetch: ${url}`));
+    });
+    const { result } = renderHook(
+      () => ({ ...useAvailableAgents({ pinnedAgentIds: ["ag_upload"] }) }),
+      { wrapper: wrapperWithInfo({ agent_install: true, agent_detail: true }) },
+    );
+
+    await waitFor(() =>
+      expect(fetchMock.mock.calls.some((call) => call[0] === AGENT_URL)).toBe(true),
+    );
+    await waitFor(() => expect(result.current.pinnedLookupPending).toBe(false));
+    expect(result.current.isPlaceholderData).toBe(true);
+    expect(result.current.pinnedAgentsResolved).toBe(false);
   });
 });

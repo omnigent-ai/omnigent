@@ -10,6 +10,7 @@ designs/NATIVE_RUNNER_SERVER_LAUNCH.md.
 from __future__ import annotations
 
 import json
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -48,18 +49,27 @@ async def test_native_wrappers_share_daemon_terminal_helpers() -> None:
     )
 
 
-async def test_launch_or_reuse_daemon_runner_reuses_online_runner() -> None:
+async def test_launch_or_reuse_daemon_runner_reuses_online_runner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """
     An already-bound, still-online runner is reused — no new launch.
 
     Resuming into a live session must not spawn a second runner. If the
     helper POSTed to ``/runners`` here it would 400 ("already bound") or
-    spawn a duplicate; reuse keeps the existing one.
+    spawn a duplicate; reuse keeps the existing one, along with the
+    environment it was launched with.
     """
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("OMNIGENT_SESSION_ENV_PASSTHROUGH", "ARCATERM_CAPABILITY")
+    monkeypatch.setenv("ARCATERM_CAPABILITY", "capability-for-pane-2")
     posted: list[str] = []
+
+    requests: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         """Route the reuse-path requests."""
+        requests.append(request)
         path = request.url.path
         if request.method == "GET" and path == "/v1/sessions/conv_a":
             return httpx.Response(200, json={"runner_id": "runner_live"})
@@ -80,6 +90,14 @@ async def test_launch_or_reuse_daemon_runner_reuses_online_runner() -> None:
     assert runner_id == "runner_live"
     # No launch POST fired — proves the online runner was reused, not respawned.
     assert posted == []
+    assert not (tmp_path / "session-env").exists()
+
+    launch_ids = {r.headers["X-Omnigent-Launch-Id"] for r in requests}
+    assert len(launch_ids) == 1
+    assert len(next(iter(launch_ids))) == 32
+    assert all(r.headers["X-Omnigent-Caller-Host-Id"] == "host_1" for r in requests)
+    assert all(r.headers["X-Omnigent-Launch-Mode"] == "ensure_existing" for r in requests)
+    assert "X-Omnigent-Launch-Id" not in client.headers
 
 
 async def test_launch_or_reuse_daemon_runner_launches_when_unbound() -> None:
@@ -112,7 +130,32 @@ async def test_launch_or_reuse_daemon_runner_launches_when_unbound() -> None:
     assert launched["body"] == {"session_id": "conv_a", "workspace": "/work"}
 
 
-async def test_launch_or_reuse_daemon_runner_clears_stale_binding() -> None:
+async def test_launch_or_reuse_daemon_runner_rejects_reserved_forwarded_names_before_launching(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A forwarded-name list that could replace runner wiring fails before any request."""
+    monkeypatch.setenv("OMNIGENT_SESSION_ENV_PASSTHROUGH", "ARCATERM_CAPABILITY,RUNNER_SERVER_URL")
+    requests: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(f"{request.method} {request.url.path}")
+        return httpx.Response(200, json={"runner_id": "runner_new"})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="https://e.com"
+    ) as client:
+        with pytest.raises(click.ClickException, match="RUNNER_SERVER_URL"):
+            await daemon_launch.launch_or_reuse_daemon_runner(
+                client, host_id="host_1", session_id="conv_a", workspace="/work"
+            )
+
+    assert requests == []
+
+
+@pytest.mark.parametrize("retry_launch", [False, True])
+async def test_launch_or_reuse_daemon_runner_clears_stale_binding(
+    retry_launch: bool,
+) -> None:
     """
     A bound-but-offline runner is cleared before launching a fresh one.
 
@@ -120,10 +163,15 @@ async def test_launch_or_reuse_daemon_runner_clears_stale_binding() -> None:
     NULL``; without clearing the dead binding first it would 400. The
     clear must therefore precede the launch.
     """
+    from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
+
     events: list[tuple[str, object]] = []
+
+    requests: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         """Route the stale-binding-path requests, recording order."""
+        requests.append(request)
         path = request.url.path
         if request.method == "GET" and path == "/v1/sessions/conv_a":
             return httpx.Response(200, json={"runner_id": "runner_dead"})
@@ -134,21 +182,35 @@ async def test_launch_or_reuse_daemon_runner_clears_stale_binding() -> None:
             return httpx.Response(200, json={})
         if request.method == "POST" and path == "/v1/hosts/host_1/runners":
             events.append(("launch", None))
+            if retry_launch and events.count(("launch", None)) == 1:
+                return httpx.Response(409, json={"detail": "host is offline"})
             return httpx.Response(200, json={"runner_id": "runner_fresh"})
         return httpx.Response(404, json={})
 
     async with httpx.AsyncClient(
-        transport=httpx.MockTransport(handler), base_url="https://e.com"
+        transport=httpx.MockTransport(handler),
+        base_url="https://e.com",
+        headers={OMNIGENT_SLICE_KEY_HEADER: "host:host_1", "X-Databricks-Org-Id": "123"},
     ) as client:
         runner_id = await daemon_launch.launch_or_reuse_daemon_runner(
             client, host_id="host_1", session_id="conv_a", workspace="/w"
         )
 
     assert runner_id == "runner_fresh"
+    assert events.count(("launch", None)) == (2 if retry_launch else 1)
+    assert all(r.headers[OMNIGENT_SLICE_KEY_HEADER] == "host:host_1" for r in requests)
+    assert all(r.headers["X-Databricks-Org-Id"] == "123" for r in requests)
     # The stale binding was cleared (runner_id="") strictly before the
     # launch — the ordering the atomic NULL-bind requires.
     assert ("patch", {"runner_id": ""}) in events
     assert events.index(("patch", {"runner_id": ""})) < events.index(("launch", None))
+
+    launch_ids = {r.headers["X-Omnigent-Launch-Id"] for r in requests}
+    assert len(launch_ids) == 1
+    assert len(next(iter(launch_ids))) == 32
+    assert all(r.headers["X-Omnigent-Caller-Host-Id"] == "host_1" for r in requests)
+    assert all(r.headers["X-Omnigent-Launch-Mode"] == "ensure_existing" for r in requests)
+    assert "X-Omnigent-Launch-Id" not in client.headers
 
 
 async def test_launch_or_reuse_daemon_runner_fresh_skips_session_get() -> None:
@@ -161,8 +223,11 @@ async def test_launch_or_reuse_daemon_runner_fresh_skips_session_get() -> None:
     """
     gets: list[str] = []
 
+    requests: list[httpx.Request] = []
+
     def handler(request: httpx.Request) -> httpx.Response:
         """Record any GET to sessions and serve the launch endpoint."""
+        requests.append(request)
         if request.method == "GET" and "/sessions/" in request.url.path:
             gets.append(request.url.path)
             return httpx.Response(200, json={})
@@ -180,6 +245,13 @@ async def test_launch_or_reuse_daemon_runner_fresh_skips_session_get() -> None:
     assert runner_id == "runner_new"
     # No GET to /v1/sessions — the binding check was skipped.
     assert gets == []
+
+    launch_ids = {r.headers["X-Omnigent-Launch-Id"] for r in requests}
+    assert len(launch_ids) == 1
+    assert len(next(iter(launch_ids))) == 32
+    assert all(r.headers["X-Omnigent-Caller-Host-Id"] == "host_1" for r in requests)
+    assert all(r.headers["X-Omnigent-Launch-Mode"] == "fresh" for r in requests)
+    assert "X-Omnigent-Launch-Id" not in client.headers
 
 
 async def test_create_claude_session_persists_terminal_launch_args() -> None:
@@ -348,6 +420,20 @@ def test_run_with_remote_server_routes_through_daemon(
         ensured=ensured,
     )
 
+    caller_thread = threading.get_ident()
+    header_reads: list[int] = []
+
+    def remote_headers(*, server_url: str, host_id: str) -> dict[str, str]:
+        assert server_url == "https://example.com" and host_id == "host_1"
+        if header_reads:
+            assert threading.get_ident() != caller_thread, "reconnect auth blocked the event loop"
+        header_reads.append(1)
+        return {
+            "Authorization": f"Bearer token-{len(header_reads)}",
+            **({"old-selector": "remove-me"} if len(header_reads) == 1 else {}),
+        }
+
+    monkeypatch.setattr("omnigent.chat._remote_headers", remote_headers)
     messages: list[dict[str, Any]] = []
 
     def handle_message(request: httpx.Request) -> httpx.Response:
@@ -365,8 +451,12 @@ def test_run_with_remote_server_routes_through_daemon(
 
     async def attach_with_recovery(**kwargs: Any) -> claude_native._AttachOutcome:
         assert len(messages) == (0 if prompt is None else 1)
+        headers = kwargs["headers"]
         await kwargs["recover"]()
+        assert kwargs["headers"] is headers
+        assert headers == {"Authorization": "Bearer token-2"}
         await kwargs["recover"]()
+        assert headers == {"Authorization": "Bearer token-3"}
         assert len(messages) == (0 if prompt is None else 1)
         return claude_native._AttachOutcome.EXITED
 
@@ -390,6 +480,7 @@ def test_run_with_remote_server_routes_through_daemon(
     assert captured["claude_args"] == ("--dangerously-skip-permissions",)
     assert captured["session_id"] == session_id
     assert "prompt" not in captured
+    assert len(header_reads) == 3
     assert messages == (
         [
             {

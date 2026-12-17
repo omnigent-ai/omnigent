@@ -44,8 +44,11 @@ import {
   type SearchDecorationState,
 } from "./TipTapSearchExtension";
 import { createMarkdownDocumentExtensions } from "./markdownDocumentExtensions";
+import { MarkdownClipboard } from "./TipTapMarkdownClipboard";
 import { isUserEditUpdate } from "./codeBlockLanguageEdit";
 import { applyExternalMarkdown } from "./TipTapEditorHelpers";
+import { rememberSourceBlocks } from "./markdownSourceBlocks";
+import { savedMarkdown } from "./markdownSave";
 import {
   installMarkdownParserPatch,
   installMarkdownSerializerPatch,
@@ -90,6 +93,9 @@ interface MarkdownRichTextViewerProps {
   searchInputRef?: React.RefObject<HTMLInputElement | null>;
 }
 
+/** Above this length the editor's offscreen blocks skip layout; short documents keep full layout. */
+const MARKDOWN_LARGE_DOC_CHARS = 64 * 1024;
+
 export function MarkdownRichTextViewer({
   content,
   conversationId,
@@ -130,6 +136,7 @@ export function MarkdownRichTextViewer({
   } = useMarkdownEditorSync({
     content,
     path,
+    conversationId,
     isSettled,
     onDirtyChange,
     setContentRef,
@@ -270,6 +277,7 @@ function MarkdownRichTextViewerInner({
 
   // Baseline used to detect actual edits vs TipTap normalisation.
   const baselineRef = useRef<string | null>(null);
+  const endsWithNewlineRef = useRef(content.endsWith("\n"));
   // Immutable snapshots share unchanged subtrees, so dirty checks need no
   // Markdown serialization and undo can still restore a clean document.
   const baselineDocRef = useRef<Node | null>(null);
@@ -304,7 +312,7 @@ function MarkdownRichTextViewerInner({
     const ed = editorRef.current;
     if (!ed) return "";
     savingDocRef.current = ed.state.doc;
-    const markdown = ed.getMarkdown();
+    const markdown = savedMarkdown(ed, endsWithNewlineRef.current);
     // Document attributes can change without changing the saved Markdown.
     // The shared save hook skips the write (and markSaved) in that case.
     if (markdown === baselineRef.current) baselineDocRef.current = savingDocRef.current;
@@ -345,6 +353,7 @@ function MarkdownRichTextViewerInner({
       ...createMarkdownDocumentExtensions(conversationId, path),
       createCommentDecorationExtension(commentStateRef),
       createSearchDecorationExtension(searchStateRef),
+      MarkdownClipboard,
     ],
     // commentStateRef is stable and a path change remounts this component
     // (editorKey), so the closed-over conversationId/path can't go stale;
@@ -373,7 +382,7 @@ function MarkdownRichTextViewerInner({
       // language change is a user edit even though it arrives blurred (the
       // picker holds focus), so isUserEditUpdate also honours its flag.
       if (baselineDocRef.current === null || !isUserEditUpdate(ed.isFocused, transaction)) {
-        baselineRef.current = ed.getMarkdown();
+        baselineRef.current = savedMarkdown(ed, endsWithNewlineRef.current);
         baselineDocRef.current = ed.state.doc;
         setDirty(false);
         return;
@@ -383,8 +392,9 @@ function MarkdownRichTextViewerInner({
       setDirty(!ed.state.doc.eq(baselineDocRef.current));
     },
     onCreate: ({ editor: ed }) => {
+      rememberSourceBlocks(ed, content);
       // Capture baseline after the initial content has been parsed.
-      baselineRef.current = ed.getMarkdown();
+      baselineRef.current = savedMarkdown(ed, endsWithNewlineRef.current);
       baselineDocRef.current = ed.state.doc;
     },
   });
@@ -423,7 +433,9 @@ function MarkdownRichTextViewerInner({
       if (editor.isDestroyed) return;
       const savedScroll = scrollContainerRef.current?.scrollTop ?? 0;
       applyExternalMarkdown(editor, newContent);
-      baselineRef.current = editor.getMarkdown();
+      rememberSourceBlocks(editor, newContent);
+      endsWithNewlineRef.current = newContent.endsWith("\n");
+      baselineRef.current = savedMarkdown(editor, endsWithNewlineRef.current);
       baselineDocRef.current = editor.state.doc;
       // Programmatic replace establishes a fresh baseline — no user edits relative to it.
       hasUserEditedRef.current = false;
@@ -532,7 +544,9 @@ function MarkdownRichTextViewerInner({
         )}
         <EditorContent
           editor={editor}
-          className="outline-none max-w-none text-ui text-foreground [&_*::selection]:bg-blue-300/40 [&_*::selection]:text-foreground [&::selection]:bg-blue-300/40 [&::selection]:text-foreground tiptap-md-content"
+          className={`outline-none max-w-none text-ui text-foreground tiptap-md-content${
+            content.length > MARKDOWN_LARGE_DOC_CHARS ? " tiptap-md-large" : ""
+          }`}
         />
       </div>
       {canEdit && editor && (

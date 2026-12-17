@@ -16,6 +16,7 @@ Codex exit-screen telemetry.
 | --- | --- | --- |
 | Codex native | App-server stderr pipe; bounded terminal output on startup exit | Stderr continuously throughout the app-server lifetime; terminal evidence before startup cleanup |
 | Claude native | An Omnigent-owned Claude `--debug-file` | Continuously while the transcript forwarder runs, plus a bounded final drain on shutdown or launch failure |
+| OpenCode native | `opencode serve` stderr, with `--print-logs` added | Continuously throughout the server lifetime; the last lines are quoted in startup errors |
 
 The flag is shared across harnesses and lifecycle phases. Codex captures the
 app-server's stderr, including startup and runtime diagnostics. A separate
@@ -63,7 +64,7 @@ while its stderr contains only the listener banner. Omnigent selects warnings
 plus targeted HTTP, engine-client, MCP, and tool-timing diagnostics:
 
 ```text
-warn,codex_core::client=info,codex_core::tools::parallel=debug,codex_core::mcp=info,codex_http_client=debug,codex_client::default_client=debug,codex_mcp_client=info,codex_code_mode::timing=debug
+warn,codex_core::client=info,codex_core::tools::parallel=debug,codex_core::mcp=info,codex_http_client=debug,codex_client::default_client=debug,codex_rmcp_client::stdio_server_launcher=info,codex_code_mode::timing=debug
 ```
 
 An explicit subprocess `RUST_LOG` takes precedence, then a runner/CLI environment
@@ -78,6 +79,17 @@ boundary: warnings and request context can still contain sensitive data, and
 redaction remains pattern-based. Module names and available detail depend on the
 installed Codex version. User-selected filters can increase volume or suppress
 otherwise useful diagnostics.
+
+The filter also forwards stderr from every stdio MCP server the session runs,
+including servers a user configures. Some servers print tokens or URLs there,
+so enable capture only where its logs are kept private, such as CI.
+
+For host- and runner-launched Codex sessions, enabled capture also writes
+timestamped, payload-free MCP bridge phases to
+`<data-dir>/logs/mcp-bridge/bridge-<pid>-<timestamp>.log` and stderr, starting before
+the shared bridge imports; the first relay connection is recorded when a tool
+call makes it, since initialization and tool listing read local files.
+Standalone `omnigent codex` sessions do not produce this bridge startup trace.
 
 The HTTP targets cover both older `codex_client::default_client` and newer
 `codex_http_client` implementations; they do not enable transport-level body
@@ -147,6 +159,18 @@ the launched `command`, the probed `codex_cli_version`, whether the launch is a
 are merged. Values are redacted before logging: `NAME=value` environment
 assignments and every `-c` override outside the permission and model keys are
 masked, and URLs lose their userinfo and query string.
+
+With a configured `harness.codex-native.command`, a resume probes
+`<command> <args> --version` instead of the app-server's binary. The wrapper
+can pass `--version` through to Codex so it prints `codex-cli X.Y.Z`. When the
+version cannot be identified, the runner retains the previous app-server-based
+decision. An unprobeable wrapper can still differ from that binary; this legacy
+ambiguity remains unresolved.
+
+On Codex 0.154+, a wrapper can forward permission settings after `codex --`.
+Omnigent applies those settings when it loads the saved thread and omits them
+from the terminal's remote resume command. Arguments through `codex --` and
+wrapper arguments without this marker pass through verbatim.
 
 The TUI's private tmux server keeps its pane after the process exits
 (`keep_alive_after_exit`), so once the terminal has started, its exit is
@@ -487,6 +511,19 @@ quota. The next enabled launch in the same bridge directory removes the prior
 owned file and its rotated predecessor. Other user debug files are never read
 or deleted.
 
+## OpenCode continuous diagnostics
+
+`opencode serve` writes its logs to its own file,
+`<bridge_dir>/xdg-data/opencode/log/opencode.log`, and leaves stderr empty.
+Enabled capture adds `--print-logs` to the server's arguments so those log lines
+reach stderr; a user-supplied `--print-logs` is kept as is. Omnigent drains the
+pipe and exports the redacted lines through the same batched INFO path as Codex,
+as `harness_diagnostic_output` events with `harness=opencode-native` and
+`source_kind=opencode_serve_stderr`. If the server exits or never becomes ready,
+the startup error quotes a redacted excerpt of its last lines.
+
+When disabled, the server's stderr goes to `/dev/null` and Omnigent reads
+nothing. OpenCode's own log file is written either way; Omnigent never reads it.
 ## Codex bridge availability
 
 When an input cannot be delivered because bridge state is unavailable, the
@@ -507,6 +544,21 @@ input correlation IDs when available. It contains no file paths, state bytes,
 startup-error text, or user input. Error wording, wait budgets, and undelivered
 input handling are unchanged.
 
+## Harness IPC directory recovery
+
+The process manager recreates its private temporary root and per-instance
+directory before spawning a harness, including when replacing a live harness
+whose socket pathname disappeared. It restores the current process's
+namespace-qualified `AP_PID` owner claim so orphan cleanup recognizes the
+directory as live. Recreated directories use mode `0700`; bound sockets use
+`0600`. This recovery also runs with diagnostic capture disabled.
+
+A missing socket parent otherwise causes uvicorn's `create_unix_server` to
+raise `FileNotFoundError`, followed by an exited-during-spawn error in the
+runner. Continued deletion during startup, permission errors and filesystem
+failures can still prevent binding; retain the harness traceback to distinguish
+these cases.
+
 ## Verification
 
 ```sh
@@ -519,6 +571,7 @@ uv run --no-sync pytest -q tests/e2e/test_codex_continuous_diagnostics_e2e.py
 uv run --no-sync pytest -q tests/e2e/test_codex_native_runtime_diagnostics_e2e.py
 uv run --no-sync pytest -q tests/e2e_ui/chat/test_codex_early_tui_startup_error.py
 uv run --no-sync pytest -q tests/harnesses/claude_native/test_claude_native_diagnostics.py tests/harnesses/claude_native/test_claude_native_diagnostics_integration.py
+uv run --no-sync pytest -q tests/test_opencode_native_app_server.py -k stderr
 ```
 
 These tests inject a startup timeout and an ended event stream, inspect the

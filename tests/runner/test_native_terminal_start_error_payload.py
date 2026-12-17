@@ -22,6 +22,7 @@ import pytest
 from omnigent.db.db_models import LABEL_VALUE_MAX_LEN
 from omnigent.debug_logging import record_to_row
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.harnesses.codex_native.app_server import CodexModelProviderMissingError
 from omnigent.harnesses.codex_native.launch_args import CodexTransportArgsError
 from omnigent.inference_config import ModelNotAllowedError, inference_config_scope
 from omnigent.inner.terminal import TerminalInstance, TmuxUnavailableError
@@ -116,6 +117,7 @@ def test_other_causes_keep_generic_startup_failure_code(cause: Exception) -> Non
         ),
         (TmuxUnavailableError("tmux is not installed or not on PATH."), "config"),
         (CodexTransportArgsError("app-server"), "config"),
+        (CodexModelProviderMissingError("Databricks", Path("/codex/config.toml")), "config"),
         (_MODEL_OUTSIDE_ALLOWLIST, "config"),
     ],
 )
@@ -294,6 +296,7 @@ def test_outdated_pi_cli_surfaces_its_actionable_message() -> None:
             "Claude",
         ),
         (CodexTransportArgsError("app-server"), "Codex"),
+        (CodexModelProviderMissingError("Databricks", Path("/codex/config.toml")), "Codex"),
         (_MODEL_OUTSIDE_ALLOWLIST, "Codex"),
     ],
 )
@@ -311,6 +314,30 @@ def test_host_setup_error_surfaces_its_remedy(
     response = _native_terminal_start_error_response(exc, runtime_name, session_id="conv_1")
     assert response.status_code == 412
     assert json.loads(response.body)["error"]["code"] == ErrorCode.HARNESS_NOT_CONFIGURED
+    assert not any(record.exc_info for record in caplog.records)
+
+
+def test_rate_limited_start_says_so_with_a_429(caplog: pytest.LogCaptureFixture) -> None:
+    """A launch-config read rate limited past its wait names the limit, not the log."""
+    from omnigent.errors import RateLimitedError
+
+    exc = RateLimitedError(
+        "Could not fetch Codex launch config for 'conv_1': rate limited by the server.",
+        retry_after_s=3.0,
+    )
+
+    response = _native_terminal_start_error_response(exc, "Codex", session_id="conv_1")
+
+    assert response.status_code == 429
+    error = json.loads(response.body)["error"]
+    assert error["code"] == ErrorCode.RATE_LIMITED
+    assert error["message"].startswith(
+        "Native Codex terminal couldn't start: rate limited by the server. Try again in a minute."
+    )
+    assert "runner log" not in error["message"]
+    assert _ERROR_ID_RE.search(error["message"]) is not None
+    # The limit's own wait goes to the server, which sends it as Retry-After.
+    assert error["retry_after_s"] == 3.0
     assert not any(record.exc_info for record in caplog.records)
 
 
