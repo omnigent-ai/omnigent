@@ -1482,6 +1482,8 @@ def register_core_routes(
             session_id,
             launch,
             conversation_store=conversation_store,
+            host_store=host_store_for_managed,
+            sandbox_config=sandbox_config,
             tracker=managed_launches,
             startup=getattr(request.app.state, "startup_inputs", None),
             held_runner_id=held_runner_id,

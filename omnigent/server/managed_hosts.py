@@ -686,11 +686,8 @@ class ManagedLaunch:
     # The scheduled-task run that began this launch, if one did. The tracker keeps one
     # entry per session, so that run tells its own launch from a later one by this.
     scheduled_run_id: str | None = None
-    # The host this launch started, as (host_id, workspace), once it runs with its
-    # armed token: from then on it can connect to any replica, so a shutdown that
-    # cancels the launch binds the session to it instead of failing the launch.
-    # Cleared when the launch starts tearing that host down.
-    handoff_host: tuple[str, str] | None = None
+    # Keep the exact sandbox generation for handoff or rollback during shutdown.
+    handoff_host: ManagedHostLaunch | None = None
     started_sandbox_id: str | None = None
 
 
@@ -5024,10 +5021,16 @@ async def _register_and_start_host(
                     f"managed host {host_id!r} changed while its sandbox was starting"
                 )
             record = updated
+        managed = ManagedHostLaunch(
+            host_id=host_id,
+            workspace=workspace,
+            sandbox_id=record.sandbox_id,
+            sandbox_provider=launcher.provider,
+        )
         # The host now runs with an armed token any replica can verify, so a shutdown
         # may hand this launch to it. Only a fresh host: a relaunch keeps its binding.
         if launch_state is not None and expected_host is None:
-            launch_state.handoff_host = (host_id, workspace)
+            launch_state.handoff_host = managed
         await _wait_for_host_online(host_store, host_id)
         startup_timer.log_online(host_id)
     except Exception as exc:
@@ -5119,12 +5122,7 @@ async def _register_and_start_host(
             status_code=502,
             detail=f"managed sandbox host startup failed: {message}",
         ) from exc
-    return ManagedHostLaunch(
-        host_id=host_id,
-        workspace=workspace,
-        sandbox_id=record.sandbox_id,
-        sandbox_provider=launcher.provider,
-    )
+    return managed
 
 
 async def _wait_for_host_online(

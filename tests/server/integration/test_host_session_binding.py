@@ -5263,14 +5263,16 @@ async def test_shutdown_cancelling_the_bind_write_keeps_the_session_startable(
         future.cancel()
 
 
+@pytest.mark.parametrize("restart", [False, True], ids=["handoff", "archive-before-bind"])
 async def test_shutdown_hands_a_launch_to_the_host_it_started(
     managed_session_env: ManagedSessionEnv,
     monkeypatch: pytest.MonkeyPatch,
     db_uri: str,
     tmp_path: Path,
+    restart: bool,
 ) -> None:
     """
-    A launch shutdown cancels after its host started binds the session to that host.
+    Shutdown hands off the started host unless a role restart withdrew its launch.
 
     The host runs with an armed token, so it can still connect once this replica
     is gone, and the replica it reaches starts the session's runner. Failing the
@@ -5282,7 +5284,8 @@ async def test_shutdown_hands_a_launch_to_the_host_it_started(
     monkeypatch.setattr("omnigent.server.managed_hosts.MANAGED_HOST_ONLINE_TIMEOUT_S", 10)
     started: list[HostStartInvocation] = []
     # The host starts but doesn't reach this replica before it shuts down.
-    install_fake_modal_launcher(monkeypatch, FakeSandboxLauncher(on_host_start=started.append))
+    fake = FakeSandboxLauncher(on_host_start=started.append)
+    install_fake_modal_launcher(monkeypatch, fake)
     agent = await create_test_agent(env.client, name="managed-shutdown-handoff-agent")
     resp = await env.client.post(
         "/v1/sessions", json={"agent_id": agent["id"], "host_type": "managed"}
@@ -5293,11 +5296,53 @@ async def test_shutdown_hands_a_launch_to_the_host_it_started(
     assert launch is not None
     await poll_until_async(lambda: launch.handoff_host is not None)
 
+    if restart:
+        from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
+        from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+        from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+        project = SqlAlchemyProjectStore(db_uri).create(uuid.uuid4().hex, "Board", None)
+        identities = SqlAlchemyProjectIdentityStore(db_uri)
+        role = identities.create_identity(project.id, actor_user_id=None, name="Builder")
+        labels = {PROJECT_IDENTITY_LABEL_KEY: role.id}
+        replica = SqlAlchemyConversationStore(db_uri)
+        replica.set_conversation_project(session_id, project.id)
+        replica.set_labels(session_id, labels)
+        assert identities.set_active_session(project.id, role.id, session_id, expected=None)
+        source = replica.get_conversation(session_id)
+        assert source is not None and source.host_id is None
+        successor_id = uuid.uuid4().hex
+        bind = env.conv_store.set_host_id
+
+        def bind_after_restart(*args, **kwargs):
+            # The other replica commits after shutdown's read but before its bind.
+            assert replica.archive_conversation_if_runner(
+                session_id,
+                expected_runner=source,
+                expected_identity=(project.id, role.id),
+                withdraw_startup=True,
+            )
+            replica.create_conversation(
+                conversation_id=successor_id, project_id=project.id, labels=labels
+            )
+            assert identities.set_active_session(
+                project.id, role.id, successor_id, expected=session_id
+            )
+            return bind(*args, **kwargs)
+
+        monkeypatch.setattr(env.conv_store, "set_host_id", bind_after_restart)
+
     await asyncio.wait_for(cancel_managed_launch_tasks(), timeout=budget(5.0))
 
     [invocation] = started
     conv = env.conv_store.get_conversation(session_id)
     assert conv is not None
+    if restart:
+        assert identities.get_identity(project.id, role.id).active_session_id == successor_id
+        assert conv.archived and conv.labels[STARTUP_LABEL] == STARTUP_WITHDRAWN
+        assert (conv.host_id, conv.runner_id) == (None, None)
+        assert fake.terminated == ["sb-fake-1"]
+        return
     assert (conv.host_id, conv.runner_id) == (invocation.host_id, None)
     assert conv.labels.get(STARTUP_LABEL) == "pending"
 

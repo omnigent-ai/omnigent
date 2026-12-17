@@ -378,6 +378,8 @@ from omnigent.stores.conversation_store import (
     FORK_SOURCE_LABEL_KEY,
     MUTED_LABEL_KEY,
     PINNED_LABEL_KEY,
+    PROJECT_IDENTITY_LABEL_KEY,
+    ROLE_LAUNCH_WITHDRAWN_LABEL_KEY,
     RUN_INTERRUPTED_AT_LABEL_KEY,
     ConversationNotFoundError,
     NameAlreadyExistsError,
@@ -7823,11 +7825,104 @@ async def _launch_runner_on_host_locked(
         return _HostLaunchAttempt(runner_id=new_runner_id, acknowledged=True)
 
 
+class _ManagedLaunchSuperseded(Exception):
+    """The session was rebound or its launch withdrawn during provisioning."""
+
+
+def _role_launch_withdrawn(conv: Conversation) -> bool:
+    """A role restart withdrew this launch under the binding lock."""
+    return (
+        conv.archived
+        and PROJECT_IDENTITY_LABEL_KEY in conv.labels
+        and conv.labels.get(ROLE_LAUNCH_WITHDRAWN_LABEL_KEY) == "1"
+    )
+
+
+def _persist_managed_binding(
+    session_id: str,
+    managed: ManagedHostLaunch,
+    conversation_store: ConversationStore,
+    *,
+    sandbox_profiles: Any,
+    sandbox_profile: dict[str, Any] | None = None,
+    relaunch_host: Host | None = None,
+    held_runner_id: str | None = None,
+) -> Conversation:
+    """Bind and check withdrawal on the resulting row, including during shutdown."""
+    snapshot = sandbox_profile or (
+        sandbox_profiles.get_session_snapshot(session_id) if sandbox_profiles is not None else None
+    )
+    if snapshot is None and held_runner_id is not None:
+        try:
+            conv = conversation_store.set_host_id(
+                session_id,
+                managed.host_id,
+                managed.workspace,
+                expected_runner_id=held_runner_id,
+            )
+        except ValueError as exc:
+            raise _ManagedLaunchSuperseded from exc
+    elif snapshot is None:
+        conv = conversation_store.set_host_id(session_id, managed.host_id, managed.workspace)
+    else:
+        try:
+            conversation_store.bind_profiled_host(
+                session_id,
+                managed.host_id,
+                managed.workspace,
+                snapshot,
+                expected_runner_id=held_runner_id,
+            )
+        except ValueError as exc:
+            if held_runner_id is None:
+                raise
+            raise _ManagedLaunchSuperseded from exc
+        conv = conversation_store.get_conversation(session_id)
+        if conv is None:
+            raise ConversationNotFoundError(f"conversation {session_id!r} does not exist")
+    if relaunch_host is None and held_runner_id is None and _role_launch_withdrawn(conv):
+        raise _ManagedLaunchSuperseded
+    return _drop_claude_launch_args_from_another_host(conversation_store, conv)
+
+
+async def _rollback_fresh_managed_host(
+    session_id: str,
+    managed: ManagedHostLaunch,
+    conversation_store: ConversationStore,
+    host_store: HostStore,
+    sandbox_config: ManagedSandboxDeployment,
+    *,
+    clear_profile: bool,
+) -> None:
+    """Release this launch's binding and sandbox without touching a newer generation."""
+    from omnigent.server.managed_hosts import terminate_managed_host
+
+    with contextlib.suppress(ConversationNotFoundError):
+        await asyncio.to_thread(
+            conversation_store.clear_host_binding,
+            session_id,
+            expected_host_id=managed.host_id,
+            expected_sandbox_id=managed.sandbox_id,
+            clear_profile=clear_profile,
+        )
+    host = await asyncio.to_thread(host_store.get_host, managed.host_id)
+    if host is not None and (
+        managed.sandbox_id is None
+        or (
+            host.sandbox_id == managed.sandbox_id
+            and host.sandbox_provider == managed.sandbox_provider
+        )
+    ):
+        await terminate_managed_host(host, host_store, sandbox_config, keep_if_bound=True)
+
+
 def _start_managed_launch_task(
     session_id: str,
     launch: Coroutine[Any, Any, None],
     *,
     conversation_store: ConversationStore,
+    host_store: HostStore,
+    sandbox_config: ManagedSandboxDeployment,
     tracker: ManagedLaunchTracker,
     startup: ManagedStartupInputs | None,
     held_runner_id: str | None = None,
@@ -7844,6 +7939,8 @@ def _start_managed_launch_task(
     :param launch: The :func:`_run_managed_launch` coroutine (or a wrapper
         that awaits it).
     :param conversation_store: Store holding the session row.
+    :param host_store: Host registrations for a withdrawn shutdown handoff.
+    :param sandbox_config: Deployment used to release a withdrawn sandbox.
     :param tracker: The app's launch tracker; a settled failure is read here.
     :param startup: The server's saved-input service, or ``None`` when the
         server has none.
@@ -7957,7 +8054,7 @@ def _start_managed_launch_task(
 
     async def hand_off_to_sandbox_host(conv: Conversation) -> bool:
         """
-        Bind the session to the host its launch started; return whether it did.
+        Return whether shutdown handed off or withdrew the started host.
 
         That host can still connect once this server is gone, and the replica it
         connects to starts the runner of a bound session whose startup is pending,
@@ -7969,26 +8066,37 @@ def _start_managed_launch_task(
             return False
         if entry is None or entry.handoff_host is None or entry.error is not None:
             return False
-        if held_runner_id is not None or conv.archived:
+        if held_runner_id is not None:
             return False
-        host_id, workspace = entry.handoff_host
-
-        def bind() -> None:
-            snapshot = (
-                sandbox_profiles.get_session_snapshot(session_id)
-                if sandbox_profiles is not None
-                else None
-            )
-            if snapshot is None:
-                bound = conversation_store.set_host_id(session_id, host_id, workspace)
-            else:
-                conversation_store.bind_profiled_host(session_id, host_id, workspace, snapshot)
-                bound = conversation_store.get_conversation(session_id)
-            if bound is not None:
-                _drop_claude_launch_args_from_another_host(conversation_store, bound)
-
+        managed = entry.handoff_host
+        host_id = managed.host_id
         try:
-            await asyncio.to_thread(bind)
+            if conv.archived:
+                if not _role_launch_withdrawn(conv):
+                    return False
+                raise _ManagedLaunchSuperseded
+            await asyncio.to_thread(
+                _persist_managed_binding,
+                session_id,
+                managed,
+                conversation_store,
+                sandbox_profiles=sandbox_profiles,
+            )
+        except _ManagedLaunchSuperseded:
+            if not entry.superseded:
+                await _rollback_fresh_managed_host(
+                    session_id,
+                    managed,
+                    conversation_store,
+                    host_store,
+                    sandbox_config,
+                    clear_profile=sandbox_profiles is not None,
+                )
+                entry.superseded = True
+                tracker.finish(session_id)
+            if startup is not None:
+                await startup.release_held_inputs(session_id, superseded_note, move_claim=None)
+            return True
         except Exception:  # noqa: BLE001 — failing the launch is still the fallback.
             _logger.warning(
                 "Shutdown could not hand session %s's managed launch to host %s",
@@ -8074,8 +8182,8 @@ async def cancel_managed_launch_tasks(drain_s: float = 0.0) -> None:
     starts the runner and delivers them, so only the bind is waited for.
     A launch still unbound after *drain_s* is cancelled: one whose host has
     already started binds the session to that host, and any other records
-    itself failed. Cancellation stops the TASK only — an already-provisioned
-    sandbox is reaped by the provider lifetime cap.
+    itself failed. A role restart that withdrew the launch releases its sandbox
+    instead of handing it off.
 
     :param drain_s: Longest wait for unbound launches, in seconds — the
         deployment's :attr:`ManagedSandboxDeployment.shutdown_drain_s`.
@@ -12694,7 +12802,6 @@ def _reject_server_reserved_label_seed(
         AUTO_COMPACT_WINDOW_LABEL_KEY,
         FACTORY_STARTED_BY_LABEL_KEY,
         FACTORY_STOPPED_BY_LABEL_KEY,
-        PROJECT_IDENTITY_LABEL_KEY,
         PROJECT_IDENTITY_PENDING_LABEL_KEY,
         ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     )

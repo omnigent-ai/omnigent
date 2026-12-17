@@ -325,7 +325,6 @@ from omnigent.server.routes._sessions.helpers import (
     _delete_stored_session_bundle_after_failure,
     _derive_terminal_launch_args_from_spec,
     _devin_subagent_labels_from_body,
-    _drop_claude_launch_args_from_another_host,
     _emit_server_routing_decision,
     _error_item_from_sse,
     _extract_claude_native_runner_failure,
@@ -358,6 +357,7 @@ from omnigent.server.routes._sessions.helpers import (
     _load_agent_spec_for_session,
     _load_model_options,
     _load_model_options_from_host,
+    _ManagedLaunchSuperseded,
     _mcp_error_response,
     _mcp_input_required_response,
     _mcp_ok_response,
@@ -378,6 +378,7 @@ from omnigent.server.routes._sessions.helpers import (
     _parse_external_conversation_item,
     _pending_elicitation_snapshot_for_session,
     _permission_level_from_grants,
+    _persist_managed_binding,
     _persist_native_policy_notice,
     _persist_session_for_uploaded_agent,
     _persist_session_status_error_labels,
@@ -413,6 +414,7 @@ from omnigent.server.routes._sessions.helpers import (
     _resolve_llm_model,
     _resolve_subagent_spec,
     _resource_event_item_from_sse,
+    _rollback_fresh_managed_host,
     _routing_decision_item_from_sse,
     _runner_supports_side_chat_settings,
     _RunnerForwardResult,
@@ -513,7 +515,6 @@ from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
-    ROLE_LAUNCH_WITHDRAWN_LABEL_KEY,
     RUNNER_LIVENESS_TTL_S,
     SCHEDULED_TASK_LAUNCH_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
@@ -6070,10 +6071,6 @@ async def _run_managed_launch(
         )
 
 
-class _ManagedLaunchSuperseded(Exception):
-    """The session was rebound or its launch withdrawn during provisioning."""
-
-
 _LAUNCH_SUPERSEDED_REASON = "sandbox launch was superseded during provisioning"
 
 
@@ -6204,76 +6201,18 @@ async def _bind_and_launch_managed_runner(
         session. :func:`_start_managed_launch_task` releases the claim when the
         launch fails.
     """
-    from omnigent.server.managed_hosts import terminate_managed_host
-
-    def persist_binding() -> Conversation:
-        snapshot = sandbox_profile or (
-            sandbox_profiles.get_session_snapshot(session_id)
-            if sandbox_profiles is not None
-            else None
+    bind = asyncio.create_task(
+        asyncio.to_thread(
+            _persist_managed_binding,
+            session_id,
+            managed,
+            conversation_store,
+            sandbox_profiles=sandbox_profiles,
+            sandbox_profile=sandbox_profile,
+            relaunch_host=relaunch_host,
+            held_runner_id=held_runner_id,
         )
-        if snapshot is None and held_runner_id is not None:
-            try:
-                conv = conversation_store.set_host_id(
-                    session_id,
-                    managed.host_id,
-                    managed.workspace,
-                    expected_runner_id=held_runner_id,
-                )
-            except ValueError as exc:
-                raise _ManagedLaunchSuperseded from exc
-        elif snapshot is None:
-            conv = conversation_store.set_host_id(session_id, managed.host_id, managed.workspace)
-        else:
-            try:
-                conversation_store.bind_profiled_host(
-                    session_id,
-                    managed.host_id,
-                    managed.workspace,
-                    snapshot,
-                    expected_runner_id=held_runner_id,
-                )
-            except ValueError as exc:
-                if held_runner_id is None:
-                    raise
-                raise _ManagedLaunchSuperseded from exc
-            conv = conversation_store.get_conversation(session_id)
-            if conv is None:
-                raise ConversationNotFoundError(f"conversation {session_id!r} does not exist")
-        # A role restart withdraws the launch under the binding lock. Roll back
-        # its fresh host before starting a runner, even on another replica.
-        if (
-            relaunch_host is None
-            and held_runner_id is None
-            and conv.archived
-            and PROJECT_IDENTITY_LABEL_KEY in conv.labels
-            and conv.labels.get(ROLE_LAUNCH_WITHDRAWN_LABEL_KEY) == "1"
-        ):
-            raise _ManagedLaunchSuperseded
-        return _drop_claude_launch_args_from_another_host(conversation_store, conv)
-
-    bind = asyncio.create_task(asyncio.to_thread(persist_binding))
-
-    async def rollback_fresh_host() -> None:
-        if relaunch_host is not None:
-            return
-        with contextlib.suppress(ConversationNotFoundError):
-            await asyncio.to_thread(
-                conversation_store.clear_host_binding,
-                session_id,
-                expected_host_id=managed.host_id,
-                expected_sandbox_id=managed.sandbox_id,
-                clear_profile=sandbox_profiles is not None,
-            )
-        host = await asyncio.to_thread(host_store.get_host, managed.host_id)
-        if host is not None and (
-            managed.sandbox_id is None
-            or (
-                host.sandbox_id == managed.sandbox_id
-                and host.sandbox_provider == managed.sandbox_provider
-            )
-        ):
-            await terminate_managed_host(host, host_store, sandbox_config, keep_if_bound=True)
+    )
 
     reason: str | None = None
     superseded = False
@@ -6396,7 +6335,15 @@ async def _bind_and_launch_managed_runner(
                         launch.bound.set()
                     return
                 try:
-                    await rollback_fresh_host()
+                    if relaunch_host is None:
+                        await _rollback_fresh_managed_host(
+                            session_id,
+                            managed,
+                            conversation_store,
+                            host_store,
+                            sandbox_config,
+                            clear_profile=sandbox_profiles is not None,
+                        )
                 finally:
                     if superseded:
                         # A superseded launch must not fail the session.
