@@ -291,3 +291,30 @@ async def test_session_sidebar_list_costs_one_checkout_across_batches(
     assert {row["agent_name"] for row in rows.values()} == {"hello_world"}
     _assert_one_checkout(meter, f"GET {request} in one-row batches")
     assert len(hops) == 1, f"GET {request} hopped to a worker thread for each of {hops}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caller", [OWNER, ADMIN], ids=["owner", "admin"])
+async def test_session_pull_requests_read_costs_one_checkout(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caller: dict[str, str],
+) -> None:
+    from omnigent.stores.session_pull_request_store import SessionPullRequestStore
+
+    session_id = await _create_session(auth_client)
+    SqlAlchemyPermissionStore(db_uri).ensure_user(ADMIN["X-Forwarded-Email"], is_admin=True)
+    SessionPullRequestStore(db_uri).apply_report(session_id, [], complete=True)
+    request = f"/v1/sessions/{session_id}/pull-requests"
+    with (
+        meter_engine(get_or_create_engine(db_uri), monkeypatch) as meter,
+        thread_hops(monkeypatch) as hops,
+    ):
+        response = await auth_client.get(request, headers=caller)
+
+    assert response.status_code == 200, response.text
+    assert response.json()["synced"] is True
+    assert response.json()["data"] == []
+    _assert_one_checkout(meter, f"GET {request}")
+    assert len(hops) == 1, hops
