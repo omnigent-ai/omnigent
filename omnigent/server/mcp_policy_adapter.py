@@ -197,7 +197,12 @@ class McpPolicyAdapter:
             owner = await asyncio.to_thread(
                 session_owner_id, self.conversation_store, self.permission_store, conv
             )
-            if not await asyncio.to_thread(factory.session_active, conv, owner):
+            access = getattr(request.state, "lead_message_access", None)
+            if access is None or access.own.id != conv.project_id:
+                active = await asyncio.to_thread(factory.session_active, conv, owner)
+            else:
+                active = factory.enabled_for(access.own.user_id)
+            if not active:
                 raise HTTPException(403, "Factory isn't on for this session")
             request.state.factory_credential_owner = owner
             from omnigent.errors import OmnigentError
@@ -275,6 +280,7 @@ class McpPolicyAdapter:
                 "ticket_comment",
                 "ticket_link_session",
                 "ticket_unlink_session",
+                "project_lead_message",
                 "project_ticket_file",
                 "identity_create",
                 "identity_update",

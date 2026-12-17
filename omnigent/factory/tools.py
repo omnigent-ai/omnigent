@@ -37,7 +37,7 @@ from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import file_comments, file_folders, files, identities, tickets
 from omnigent.factory.access import FactoryCaller, agent_caller, not_found
-from omnigent.factory.board_reads import BoardRead, read_board
+from omnigent.factory.board_reads import BoardRead, is_open, read_board
 from omnigent.factory.file_routes import LinkCreate, LinkEdit
 from omnigent.factory.helper_limit import MAX_CONCURRENT_HELPERS_SETTING, max_concurrent_helpers
 from omnigent.factory.identity_routes import IdentityCreate, IdentityEdit
@@ -49,7 +49,7 @@ from omnigent.factory.identity_store import (
     api_identity_id,
     identity_key,
 )
-from omnigent.factory.intake import FileTicket, file_ticket
+from omnigent.factory.intake import FileTicket, LeadMessage, file_ticket, message_lead
 from omnigent.factory.notifications import tool_turn
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.router_source import require_router_source
@@ -595,6 +595,14 @@ async def _file_comments(call: _Call, arguments: BaseModel) -> _ToolText:
 
 TOOLS: tuple[_Tool, ...] = (
     _Tool(
+        "project_lead_message",
+        "As the live Lead, send a one-way message to another project's live Lead. "
+        "The target must list your project in board_readers. The person you act for needs "
+        "Editor on both projects. Shares the 10 per hour per pair limit with project_ticket_file.",
+        LeadMessage,
+        None,
+    ),
+    _Tool(
         "project_ticket_file",
         "As the active Lead, file a request on another Factory board for the turn's person. "
         "Needs Editor on both projects. Only title and description may be set. "
@@ -883,6 +891,8 @@ class FactoryTools:
         ]
 
     def tools(self) -> list[dict[str, Any]]:
+        if not is_open(self._factory):
+            return [tool for tool in self._schemas if tool["name"] != "project_lead_message"]
         return self._schemas
 
     async def preflight_interrupt(
@@ -947,11 +957,15 @@ class FactoryTools:
             return _error(exc.message)
         assert parsed is not None
         try:
-            if isinstance(parsed, (BoardRead, FileTicket)):
+            if isinstance(parsed, (BoardRead, FileTicket, LeadMessage)):
                 from omnigent.factory.beta.store import BetaCapError, BetaRateLimitError
 
                 try:
-                    if isinstance(parsed, FileTicket):
+                    if isinstance(parsed, LeadMessage):
+                        payload = await message_lead(
+                            self._factory, conversation, actor, parsed, request
+                        )
+                    elif isinstance(parsed, FileTicket):
                         payload = await to_thread_joined(
                             file_ticket,
                             self._factory,
@@ -983,6 +997,8 @@ class FactoryTools:
                     "Ticket filing outcome is unknown; the ticket may already exist. "
                     "Check the target board before submitting another request."
                 )
+            if isinstance(parsed, LeadMessage):
+                return _error("Delivery is uncertain. Do not resend automatically.")
             return _error(f"{name} failed; try again")
         return _result(payload)
 

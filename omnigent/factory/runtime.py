@@ -658,6 +658,18 @@ class FactoryRuntime:
             and self.settings.lead_exists(project.id)
         )
 
+    def active_lead(self, project: Project) -> ProjectIdentity:
+        """Use the loaded Lead as the active-project witness for the beta gate too."""
+        from omnigent.factory.access import not_found
+
+        if not self.enabled_for(project.user_id) or not factory_enabled(project.config):
+            raise not_found()
+        lead = self.identities.get_identity(project.id, LEAD_IDENTITY_UUID)
+        self._note_gate(project.id, project, turned_on=lead is not None)
+        if lead is None:
+            raise not_found()
+        return lead
+
     def session_active(self, conversation: Conversation, owner_id: str | None) -> bool:
         """Whether the session's project has Factory enabled for its project owner.
 
@@ -791,11 +803,13 @@ class FactoryRuntime:
         params = body.get("params")
         if not isinstance(params, dict) or params.get("name") not in (
             "project_board_read",
+            "project_lead_message",
             "project_ticket_file",
         ):
             return None
         require_open(self)
-        if gate_only:
+        messaging = params["name"] == "project_lead_message"
+        if gate_only or (messaging and conversation is None):
             return None  # Target checks wait until the caller's runner binding is verified.
         arguments = params.get("arguments")
         target = arguments.get("project_id") if isinstance(arguments, dict) else None
@@ -807,6 +821,22 @@ class FactoryRuntime:
                     if exc.code in (ErrorCode.NOT_FOUND, ErrorCode.FORBIDDEN):
                         return "Project not found"
                     raise
+            return None
+        if messaging:
+            from omnigent.factory.intake import preflight_message
+
+            try:
+                request.state.lead_message_access = await asyncio.to_thread(
+                    preflight_message,
+                    self,
+                    conversation,
+                    actor,
+                    target if isinstance(target, str) else "",
+                )
+            except OmnigentError as exc:
+                if exc.code in (ErrorCode.NOT_FOUND, ErrorCode.FORBIDDEN):
+                    return exc.message
+                raise
             return None
         await asyncio.to_thread(core_project, self, conversation.project_id)
         try:
@@ -1618,7 +1648,12 @@ class FactoryRuntime:
         self._access_provider.revoke(project, user_id, actor=actor)
 
     def project_level(
-        self, project: Project, user_id: str | None, *, session: Session | None = None
+        self,
+        project: Project,
+        user_id: str | None,
+        *,
+        session: Session | None = None,
+        lead: ProjectIdentity | None = None,
     ) -> int | None:
         """*user_id*'s level on *project*: MANAGE for its owner, else what its shares give.
 
@@ -1630,6 +1665,16 @@ class FactoryRuntime:
             return LEVEL_MANAGE
         if not self._sharing_on_for(user_id):
             return None
+        if lead is not None and session is None:
+            if (
+                lead.project_id != project.id
+                or lead.id != LEAD_IDENTITY_UUID
+                or not self.enabled_for(project.user_id)
+                or not factory_enabled(project.config)
+            ):
+                return None
+            # The Lead already proves opt-in. Stored grants still apply live sharing caps.
+            return self.project_cleanup_level(project, user_id)
         reader = getattr(self._access_provider, "level_in_transaction", None)
         level = (
             reader(project, user_id, session=session)
