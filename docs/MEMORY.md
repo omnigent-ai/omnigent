@@ -67,6 +67,11 @@ memory on, Claude Code launches with `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`, so the
 agent keeps one set of memories. Its existing notes stay on disk, unused in those
 sessions. A value already set in the runner's environment is kept.
 
+Codex has its own machine-local memory too, off unless the user enabled it. In a
+session with Omnigent memory on, Codex launches with `features.memories=false`,
+so it neither loads its notes nor writes new ones. Its existing notes stay on
+disk as well.
+
 ## Whose memory it is
 
 Memory belongs to the signed-in user. The server derives the owner from the
@@ -87,7 +92,7 @@ backend.
 | Backend | Selected by | Notes |
 | --- | --- | --- |
 | SQLAlchemy | Default | Stores memory in the server database (`--database-uri`). Lists in path order. No search, so agents don't get `memory_search` |
-| Hindsight | `--memory-backend hindsight`, or `memory.backend: hindsight` in the config file (the only way for `omnigent server --background`, which rejects the flag) | Needs `pip install 'omnigent[hindsight]'` with `hindsight-client` 0.5.0 or later. One Hindsight bank per user and one document per path; lists most recently updated first; search uses Hindsight's recall |
+| Hindsight | `--memory-backend hindsight`, or `memory.backend: hindsight` in the config file (used by `omnigent server --background`, Docker, and Databricks Apps) | Needs `pip install 'omnigent[hindsight]'` (or `--build-arg OMNIGENT_EXTRAS=hindsight` for the Docker server image) with `hindsight-client` 0.5.0 or later. One Hindsight bank per user and one document per path; lists most recently updated first; search uses Hindsight's recall |
 
 Hindsight is configured in the server config file. The API key is a secret
 reference resolved on the server, never written into agent specs:

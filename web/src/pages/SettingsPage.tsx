@@ -41,9 +41,10 @@ import {
   useMemo,
   useRef,
   useState,
-  useSyncExternalStore,
 } from "react";
+import { pullRequestOpenDestinationSetting } from "@/shell/settingsCommands";
 import { useViewerId } from "@/hooks/useViewerId";
+import { useDebouncedValue } from "@/hooks/useDebouncedValue";
 import { useProactiveAgentSettings } from "@/hooks/useProactiveAgentSettings";
 import {
   ArchiveRestoreIcon,
@@ -62,13 +63,10 @@ import {
   FoldVerticalIcon,
   MessagesSquareIcon,
   MinusIcon,
-  MonitorIcon,
-  MoonIcon,
   PanelRightCloseIcon,
   PanelRightIcon,
   PinIcon,
   PlusIcon,
-  SunIcon,
   SquareCheckIcon,
   SquareIcon,
   TerminalIcon,
@@ -77,10 +75,12 @@ import {
   UserCogIcon,
   XIcon,
   ClockIcon,
+  SearchIcon,
 } from "lucide-react";
 import { useTheme } from "next-themes";
 import { PageScroll } from "@/components/PageScroll";
 import { SettingsGroup } from "@/components/SettingsGroup";
+import { SettingsNotificationsSection } from "./settings/SettingsNotificationsSection";
 import { SettingsLabel } from "@/components/SettingsLabel";
 import { ProactiveAgentSettingControl } from "@/components/ProactiveAgentSettingControl";
 import { LOCAL_CLI_ENTRY } from "@/pages/settings/search/catalog/cli";
@@ -113,9 +113,16 @@ import {
   ADMIN_VIEW_ENTRY,
   ALWAYS_STEER_ENTRY,
   BACKGROUND_SESSION_TITLES_ENTRY,
+  HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_ENTRY,
+  OPEN_IN_DESKTOP_APP_ENTRY,
   OPEN_LINKS_IN_APP_ENTRY,
+  PULL_REQUEST_OPEN_DESTINATION_ENTRY,
+  PULL_REQUEST_REFRESH_ENTRY,
+  DEFAULT_BROWSER_ENTRY,
   OPEN_SUBAGENTS_IN_PANEL_ENTRY,
+  PROACTIVE_AGENT_ENTRY,
   PROJECT_KANBAN_BOARD_ENTRY,
+  PROJECT_KANBAN_NESTED_CARDS_ENTRY,
   SUBMIT_WITH_MOD_ENTER_ENTRY,
   TERMINAL_CLIPBOARD_ENTRY,
 } from "@/pages/settings/search/catalog/general";
@@ -134,6 +141,7 @@ import {
   DEFAULT_WORKSPACE_TAB_ENTRY,
   PROJECT_FOLDER_PAGINATION_ENTRY,
   SESSION_ROW_QUICK_ACTIONS_ENTRY,
+  NESTED_AGENTS_PLACEMENT_ENTRY,
   UI_FONT_FAMILY_ENTRY,
   UI_FONT_SIZE_ENTRY,
   WORKSPACE_PANEL_DEFAULT_ENTRY,
@@ -163,6 +171,8 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { BrowserAgentToolsSettingsGroup } from "@/components/BrowserPane/agentTools/BrowserAgentToolsSettingsGroup";
+import { TrustedRemoteHostsSettingsGroup } from "@/components/BrowserPane/agentTools/TrustedRemoteHostsSettingsGroup";
+import { ManagedMemorySettingsGroup } from "@/pages/settings/ManagedMemorySettingsGroup";
 import {
   Select,
   SelectContent,
@@ -181,7 +191,6 @@ import {
   DialogTrigger,
 } from "@/components/ui/dialog";
 import { ALT_KEY, MOD_KEY } from "@/components/KeyboardShortcut";
-import { KeyboardShortcutsList } from "@/components/KeyboardShortcutsDialog";
 import { changePassword, signOutOfBrowserSession } from "@/lib/accountsApi";
 import {
   beginGithubConnect,
@@ -197,10 +206,11 @@ import {
 } from "@/lib/databricksIntegration";
 import {
   getCurrentIsAdmin,
-  getCurrentAdminEligibility,
+  getCurrentUserId,
   resolveIdentity,
   subscribeIdentity,
 } from "@/lib/identity";
+import { useAdminViewSwitchShown } from "@/hooks/useAdminViewSwitchShown";
 import { isAdminViewEnabled, setAdminViewEnabled } from "@/lib/adminView";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled } from "@/lib/capabilities";
@@ -217,7 +227,7 @@ import {
 } from "@/hooks/useConversations";
 import { conversationDisplayLabel } from "@/shell/sidebarNav";
 import { absoluteTime } from "@/lib/relativeTime";
-import { useNavigate } from "@/lib/routing";
+import { useLocation, useNavigate } from "@/lib/routing";
 import { useSettingsRoute } from "@/shell/settingsNav";
 import { ImportSessionsPanel } from "@/shell/ImportSessionsPanel";
 import { isThemeMode, normalizeThemeMode, type ThemeMode } from "@/components/theme/themeMode";
@@ -260,7 +270,6 @@ import {
   writeCodeBlockWordWrap,
 } from "@/lib/codeWrapPreferences";
 import {
-  readTerminalThemeMode,
   TERMINAL_THEME_DEFAULT,
   writeTerminalThemeMode,
   type TerminalThemeMode,
@@ -316,6 +325,13 @@ import {
   writeSessionRowQuickActions,
 } from "@/lib/sessionRowQuickActionsPreferences";
 import {
+  DEFAULT_NESTED_AGENTS_PLACEMENT,
+  NESTED_AGENTS_PLACEMENT_STORAGE_KEY,
+  useNestedAgentsPlacement,
+  writeNestedAgentsPlacement,
+  type NestedAgentsPlacement,
+} from "@/lib/nestedAgentsPlacementPreferences";
+import {
   DEFAULT_WORKSPACE_TAB,
   defaultWorkspaceTabs,
   PINNED_WORKSPACE_TABS_STORAGE_KEY,
@@ -326,14 +342,26 @@ import {
   type DefaultWorkspaceTab,
 } from "@/lib/workspaceTabPreferences";
 import { readDefaultBaseBranch, writeDefaultBaseBranch } from "@/lib/baseBranchPreferences";
-import { readAlwaysSteer, writeAlwaysSteer } from "@/lib/alwaysSteerPreferences";
+import { useAlwaysSteer, writeAlwaysSteer } from "@/lib/alwaysSteerPreferences";
+import {
+  THEME_MODE_OPTIONS,
+  TERMINAL_THEME_OPTIONS,
+  themeModeLabel,
+} from "@/components/theme/themeModeOptions";
+import { useTerminalThemeMode } from "@/components/theme/useTerminalIsDark";
 import {
   readOpenSubagentsInPanel,
   writeOpenSubagentsInPanel,
 } from "@/lib/subagentPanelPreferences";
 import {
+  useHoldNotificationsForBackgroundWork,
+  writeHoldNotificationsForBackgroundWork,
+} from "@/lib/backgroundWorkNotifications";
+import {
   useProjectKanbanBoardPreference,
+  useProjectKanbanNestedCardsPreference,
   writeProjectKanbanBoard,
+  writeProjectKanbanNestedCards,
 } from "@/lib/projectKanbanPreferences";
 import {
   readSubmitWithModEnter,
@@ -359,14 +387,16 @@ import {
   notifyHiddenPickerAgentsChanged,
 } from "@/lib/pickerEntryVisibility";
 import {
-  applyThemePalette,
   DEFAULT_PALETTE,
   isThemeSelection,
   PALETTES,
-  readThemePalette,
   type ThemeSelection,
-  writeThemePalette,
 } from "@/lib/themePalette";
+import {
+  commitThemePalette,
+  reloadThemePalette,
+  useThemePaletteSelection,
+} from "@/store/themePalette";
 import {
   applyCustomTheme,
   createCustomThemeFromPalette,
@@ -377,7 +407,7 @@ import {
   writeCustomTheme,
 } from "@/lib/customTheme";
 import { useHostTheme } from "@/lib/embedded";
-import { getOmnigentThemeSettingsUrl, isDatabricksWorkspace } from "@/lib/host";
+import { getOmnigentThemeSettingsUrl } from "@/lib/host";
 import {
   applyImportedSettings,
   collectSettings,
@@ -391,11 +421,32 @@ import {
   resetCliPath,
   supportsBrowser,
   supportsGlobalShortcut,
+  supportsWidenWindowForRightSidebar,
   type UpdateConfig,
   type UpdateMode,
   updateBridge,
 } from "@/lib/nativeBridge";
-import { readOpenLinksInApp, writeOpenLinksInApp } from "@/lib/linkOpenPreferences";
+import { firstLine } from "@/lib/toolValue";
+import {
+  desktopAppHandoffSupported,
+  readOpenInDesktopApp,
+  writeOpenInDesktopApp,
+} from "@/lib/desktopAppHandoff";
+import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
+import {
+  readDefaultBrowser,
+  readOpenLinksInApp,
+  writeDefaultBrowser,
+  writeOpenLinksInApp,
+  type DefaultBrowser,
+} from "@/lib/linkOpenPreferences";
+import { usePullRequestOpenDestinationState } from "@/lib/pullRequestOpenDestination";
+import {
+  isPullRequestRefreshChoice,
+  PULL_REQUEST_REFRESH_CHOICES,
+  PULL_REQUEST_REFRESH_LABELS,
+  pullRequestRefreshPreference,
+} from "@/lib/pullRequestRefreshPreference";
 import { PROACTIVE_AGENT_DISPLAY_NAME } from "@/lib/proactiveInbox";
 import { cn } from "@/lib/utils";
 import {
@@ -403,9 +454,12 @@ import {
   writeBackgroundSessionTitlesEnabled,
 } from "@/lib/backgroundSessionTitlesPreferences";
 import { SettingsHarnessesSection } from "./settings/SettingsHarnessesSection";
+import { ChromeBrowserSettingsGroup } from "./settings/ChromeBrowserSettingsGroup";
 import { SettingsCustomAgentsSection } from "./settings/SettingsCustomAgentsSection";
+import { SearchableShortcutsList } from "./settings/SearchableShortcutsList";
 import { PickerVisibilitySetting } from "./settings/PickerVisibilitySetting";
 import { GlobalShortcutControl } from "./settings/GlobalShortcutControl";
+import { WidenWindowForRightSidebarControl } from "./settings/WidenWindowForRightSidebarControl";
 
 // Admin-only management surfaces, rendered as the Members / Policies settings
 // sub-categories. Visible to admins in all modes (accounts, OIDC, single-user).
@@ -480,6 +534,7 @@ export function SettingsPage() {
     >
       {section === "appearance" && <AppearanceSection />}
       {section === "general" && <GeneralSection />}
+      {section === "notifications" && isElectronShell() && <SettingsNotificationsSection />}
       {section === "harnesses" && <SettingsHarnessesSection />}
       {section === "custom-agents" && <SettingsCustomAgentsSection />}
       {section === "git" && <GitSection />}
@@ -501,6 +556,11 @@ export function SettingsPage() {
       )}
       {section === "shortcuts" && <ShortcutsSection />}
       {section === "import" && <ImportSection />}
+      {section === "managed-memory" && info !== "loading" && info.memory === true && (
+        <Section title="Manage memory">
+          <ManagedMemorySettingsGroup />
+        </Section>
+      )}
       {section === "account" && hasAuthSession && <AccountSection />}
       {section === "archived" && <ArchivedSection />}
       {section === "cli" && isElectronShell() && <LocalCliSection />}
@@ -529,18 +589,6 @@ function Section({
     </section>
   );
 }
-
-const themeCards: { mode: ThemeMode; label: string; icon: typeof SunIcon }[] = [
-  { mode: "system", label: "System", icon: MonitorIcon },
-  { mode: "light", label: "Light", icon: SunIcon },
-  { mode: "dark", label: "Dark", icon: MoonIcon },
-];
-
-const terminalThemeCards: { mode: TerminalThemeMode; label: string; icon: typeof SunIcon }[] = [
-  { mode: "auto", label: "Match app", icon: MonitorIcon },
-  { mode: "light", label: "Light", icon: SunIcon },
-  { mode: "dark", label: "Dark", icon: MoonIcon },
-];
 
 const transcriptViewCards: {
   value: TranscriptViewDefault;
@@ -662,11 +710,11 @@ function ModeControl() {
           value={mode}
           onSelect={(next) => setTheme(next)}
           componentId="settings.appearance.theme_mode"
-          items={themeCards.map((card) => ({
-            value: card.mode,
-            testId: `theme-${card.mode}`,
-            label: card.mode === "system" && followsHost ? "Use Databricks setting" : card.label,
-            icon: card.icon,
+          items={THEME_MODE_OPTIONS.map((option) => ({
+            value: option.mode,
+            testId: `theme-${option.mode}`,
+            label: themeModeLabel(option.mode, followsHost),
+            icon: option.icon,
           }))}
         />
       </SettingsOwner>
@@ -676,11 +724,7 @@ function ModeControl() {
 
 /** Terminal light/dark/match-app theme — its own section. */
 function TerminalThemeControl() {
-  const [mode, setMode] = useState(() => readTerminalThemeMode());
-  const choose = useCallback((next: TerminalThemeMode) => {
-    setMode(next);
-    writeTerminalThemeMode(next);
-  }, []);
+  const mode = useTerminalThemeMode();
   return (
     <SettingsItem entry={TERMINAL_THEME_ENTRY} className="flex items-center justify-between gap-4">
       <SettingsEntryLabel entry={TERMINAL_THEME_ENTRY} className="flex-1" />
@@ -688,13 +732,13 @@ function TerminalThemeControl() {
         <IconSegmentedControl<TerminalThemeMode>
           labelledBy={settingsLabelId(TERMINAL_THEME_ENTRY)}
           value={mode}
-          onSelect={choose}
+          onSelect={writeTerminalThemeMode}
           componentId="settings.appearance.terminal_theme"
-          items={terminalThemeCards.map((card) => ({
-            value: card.mode,
-            testId: `terminal-theme-${card.mode}`,
-            label: card.label,
-            icon: card.icon,
+          items={TERMINAL_THEME_OPTIONS.map((option) => ({
+            value: option.mode,
+            testId: `terminal-theme-${option.mode}`,
+            label: option.label,
+            icon: option.icon,
           }))}
         />
       </SettingsOwner>
@@ -901,15 +945,14 @@ function ColorThemeControl() {
   // Render each chip in the currently-resolved mode so it matches the app now
   // (honoring the embed's forced theme, not just next-themes' resolvedTheme).
   const isDark = useResolvedThemeMode() === "dark";
-  const [selection, setSelection] = useState<ThemeSelection>(() => readThemePalette());
+  // Shared with the theme picker, so a palette chosen there shows here.
+  const selection = useThemePaletteSelection();
   const [customTheme, setCustomTheme] = useState<CustomTheme>(() => readCustomTheme());
 
   const choose = useCallback(
     (next: ThemeSelection) => {
       if (next === "custom") applyCustomTheme(customTheme);
-      setSelection(next);
-      writeThemePalette(next);
-      applyThemePalette(next);
+      commitThemePalette(next);
     },
     [customTheme],
   );
@@ -935,9 +978,7 @@ function ColorThemeControl() {
       setCustomTheme(next);
       writeCustomTheme(next);
       applyCustomTheme(next);
-      setSelection("custom");
-      writeThemePalette("custom");
-      applyThemePalette("custom");
+      commitThemePalette("custom");
     },
     [customTheme, selection],
   );
@@ -1235,6 +1276,55 @@ function SessionRowQuickActionsControl() {
   );
 }
 
+const nestedAgentsPlacementChoices: { value: NestedAgentsPlacement; label: string }[] = [
+  { value: "sidebar", label: "In the sidebar" },
+  { value: "title", label: "In the session title" },
+];
+
+/** Where to switch between a session and its nested agents: the sidebar, or a title menu. */
+function NestedAgentsPlacementControl() {
+  const placement = useNestedAgentsPlacement();
+  const current = nestedAgentsPlacementChoices.find((choice) => choice.value === placement);
+  return (
+    <SettingsItem
+      entry={NESTED_AGENTS_PLACEMENT_ENTRY}
+      className="flex items-center justify-between gap-4"
+    >
+      <SettingsEntryLabel entry={NESTED_AGENTS_PLACEMENT_ENTRY} className="flex-1" />
+      <SettingsOwner entry={NESTED_AGENTS_PLACEMENT_ENTRY}>
+        <Select
+          value={placement}
+          onValueChange={(next) => {
+            const choice = nestedAgentsPlacementChoices.find((option) => option.value === next);
+            if (choice) writeNestedAgentsPlacement(choice.value);
+          }}
+          componentId="settings.appearance.nested_agents_placement"
+          valueHasNoPii
+        >
+          <SelectTrigger
+            {...settingsControlProps(NESTED_AGENTS_PLACEMENT_ENTRY)}
+            data-testid="nested-agents-placement-select"
+            className="w-full sm:w-56"
+          >
+            <SelectValue>{current?.label}</SelectValue>
+          </SelectTrigger>
+          <SelectContent {...settingsOverlayProps(NESTED_AGENTS_PLACEMENT_ENTRY)}>
+            {nestedAgentsPlacementChoices.map((choice) => (
+              <SelectItem
+                key={choice.value}
+                value={choice.value}
+                data-testid={`nested-agents-placement-${choice.value}`}
+              >
+                {choice.label}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </SettingsOwner>
+    </SettingsItem>
+  );
+}
+
 function AppearanceSection() {
   const { setTheme } = useTheme();
   const [resetKey, setResetKey] = useState(0);
@@ -1249,8 +1339,7 @@ function AppearanceSection() {
 
     writeTerminalThemeMode(TERMINAL_THEME_DEFAULT);
 
-    writeThemePalette(DEFAULT_PALETTE);
-    applyThemePalette(DEFAULT_PALETTE);
+    commitThemePalette(DEFAULT_PALETTE);
     writeCustomTheme(DEFAULT_CUSTOM_THEME);
     applyCustomTheme(DEFAULT_CUSTOM_THEME);
 
@@ -1267,6 +1356,7 @@ function AppearanceSection() {
     writeProjectFolderCollapse(DEFAULT_PROJECT_FOLDER_COLLAPSE);
     writeProjectFolderPageSize(PROJECT_FOLDER_PAGE_SIZE);
     writeSessionRowQuickActions(DEFAULT_SESSION_ROW_QUICK_ACTIONS);
+    writeNestedAgentsPlacement(DEFAULT_NESTED_AGENTS_PLACEMENT);
 
     applyUiFontFamily(UI_FONT_FAMILY_DEFAULT);
 
@@ -1300,6 +1390,7 @@ function AppearanceSection() {
           PROJECT_FOLDER_COLLAPSE_STORAGE_KEY,
           PROJECT_FOLDER_PAGE_SIZE_STORAGE_KEY,
           SESSION_ROW_QUICK_ACTIONS_STORAGE_KEY,
+          NESTED_AGENTS_PLACEMENT_STORAGE_KEY,
           HIDDEN_PICKER_AGENTS_STORAGE_KEY,
         ]) {
           window.localStorage.removeItem(key);
@@ -1339,7 +1430,7 @@ function AppearanceSection() {
       if (themeMode && isThemeMode(themeMode)) setTheme(themeMode);
       applyStoredUiFontSize();
       applyUiFontFamily(readUiFontFamily());
-      applyThemePalette(readThemePalette());
+      reloadThemePalette();
       applyCustomTheme(readCustomTheme());
 
       setIsImportDialogOpen(false);
@@ -1390,6 +1481,9 @@ function AppearanceSection() {
             <SessionRowQuickActionsControl />
             <div className="mt-4 border-t border-border pt-4">
               <ProjectFolderPaginationControl />
+            </div>
+            <div className="mt-4 border-t border-border pt-4">
+              <NestedAgentsPlacementControl />
             </div>
           </SettingsGroup>
 
@@ -1929,18 +2023,14 @@ function DatabricksIntegrationControl() {
  * Dispatch for messages sent while the agent is working (on by default).
  */
 function AlwaysSteerControl() {
-  const [value, setValue] = useState(() => readAlwaysSteer());
-  const toggle = useCallback((next: boolean) => {
-    setValue(next);
-    writeAlwaysSteer(next);
-  }, []);
+  const value = useAlwaysSteer();
   return (
     <SettingsItem entry={ALWAYS_STEER_ENTRY} className="flex items-start justify-between gap-6">
       <SettingsEntryLabel entry={ALWAYS_STEER_ENTRY} className="flex-1" />
       <Switch
         {...settingsControlProps(ALWAYS_STEER_ENTRY)}
         checked={value}
-        onCheckedChange={toggle}
+        onCheckedChange={writeAlwaysSteer}
         data-testid="always-steer-toggle"
         className="mt-0.5 shrink-0"
         componentId="settings.general.always_steer"
@@ -2004,6 +2094,30 @@ function ProjectKanbanBoardControl() {
   );
 }
 
+/** Off by default: a family shares one card, in its most urgent member's lane. */
+function ProjectKanbanNestedCardsControl() {
+  const enabled = useProjectKanbanNestedCardsPreference();
+  // Only boards show cards, so the switch waits until boards are on.
+  const boardsOn = useProjectKanbanBoardPreference();
+  return (
+    <SettingsItem
+      entry={PROJECT_KANBAN_NESTED_CARDS_ENTRY}
+      className="flex items-start justify-between gap-6"
+    >
+      <SettingsEntryLabel entry={PROJECT_KANBAN_NESTED_CARDS_ENTRY} className="flex-1" />
+      <Switch
+        {...settingsControlProps(PROJECT_KANBAN_NESTED_CARDS_ENTRY)}
+        checked={enabled}
+        onCheckedChange={writeProjectKanbanNestedCards}
+        disabled={!boardsOn}
+        data-testid="project-kanban-nested-cards-toggle"
+        className="mt-0.5 shrink-0"
+        componentId="settings.general.project_kanban_nested_cards"
+      />
+    </SettingsItem>
+  );
+}
+
 /**
  * Where a plain click on a web link in chat content opens — desktop shells
  * with the embedded browser only. Off keeps the current behavior (the
@@ -2030,6 +2144,159 @@ function OpenLinksInAppControl() {
         data-testid="open-links-in-app-toggle"
         className="mt-0.5 shrink-0"
         componentId="settings.general.open_links_in_app"
+      />
+    </SettingsItem>
+  );
+}
+
+/** How often the open pull request refreshes on this device, with the read budget on. */
+function PullRequestRefreshControl() {
+  const choice = pullRequestRefreshPreference.use();
+  return (
+    <SettingsItem
+      entry={PULL_REQUEST_REFRESH_ENTRY}
+      className="flex items-center justify-between gap-4"
+    >
+      <SettingsEntryLabel entry={PULL_REQUEST_REFRESH_ENTRY} className="flex-1" />
+      <SettingsOwner entry={PULL_REQUEST_REFRESH_ENTRY}>
+        <Select
+          value={choice}
+          onValueChange={(next) => {
+            if (isPullRequestRefreshChoice(next)) pullRequestRefreshPreference.write(next);
+          }}
+          componentId="settings.general.pull_request_refresh"
+          valueHasNoPii
+        >
+          <SelectTrigger
+            {...settingsControlProps(PULL_REQUEST_REFRESH_ENTRY)}
+            data-testid="pull-request-refresh-select"
+            className="w-full sm:w-56"
+          >
+            <SelectValue>{PULL_REQUEST_REFRESH_LABELS[choice]}</SelectValue>
+          </SelectTrigger>
+          <SelectContent {...settingsOverlayProps(PULL_REQUEST_REFRESH_ENTRY)}>
+            {PULL_REQUEST_REFRESH_CHOICES.map((value) => (
+              <SelectItem key={value} value={value} data-testid={`pull-request-refresh-${value}`}>
+                {PULL_REQUEST_REFRESH_LABELS[value]}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </SettingsOwner>
+    </SettingsItem>
+  );
+}
+
+/** Where a click on a chat's pull request link opens it; the same setting as ⌘K's row. */
+function PullRequestOpenDestinationControl() {
+  const setting = pullRequestOpenDestinationSetting(usePullRequestOpenDestinationState());
+  const current = setting.choices.find((choice) => choice.value === setting.current);
+  return (
+    <SettingsItem
+      entry={PULL_REQUEST_OPEN_DESTINATION_ENTRY}
+      className="flex items-center justify-between gap-4"
+    >
+      <SettingsEntryLabel entry={PULL_REQUEST_OPEN_DESTINATION_ENTRY} className="flex-1" />
+      <SettingsOwner entry={PULL_REQUEST_OPEN_DESTINATION_ENTRY}>
+        <Select
+          value={setting.current}
+          onValueChange={(next) => void setting.choose(next)}
+          componentId="settings.general.pull_request_open_destination"
+          valueHasNoPii
+        >
+          <SelectTrigger
+            {...settingsControlProps(PULL_REQUEST_OPEN_DESTINATION_ENTRY)}
+            data-testid="pull-request-open-destination-select"
+            className="w-full sm:w-56"
+          >
+            <SelectValue>{current?.label}</SelectValue>
+          </SelectTrigger>
+          <SelectContent {...settingsOverlayProps(PULL_REQUEST_OPEN_DESTINATION_ENTRY)}>
+            {setting.choices.map((choice) => (
+              <SelectItem
+                key={choice.value}
+                value={choice.value}
+                data-testid={`pull-request-open-destination-${choice.value}`}
+              >
+                {choice.label}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </SettingsOwner>
+    </SettingsItem>
+  );
+}
+
+/**
+ * Where omnigent opens a page for the user, with the Chrome browser on: chat links and the
+ * workspace's new browser tab. A plain browser has no in-app browser, so it offers two choices,
+ * and a choice this build can't use shows as the one it falls back to.
+ */
+function DefaultBrowserControl({ inAppBrowser }: { inAppBrowser: boolean }) {
+  const [choice, setChoice] = useState<DefaultBrowser>(() => {
+    const stored = readDefaultBrowser();
+    return stored === "in-app" && !inAppBrowser ? "system" : stored;
+  });
+  const update = (value: string) => {
+    if (value !== "system" && value !== "in-app" && value !== "chrome") return;
+    setChoice(value);
+    writeDefaultBrowser(value);
+  };
+
+  return (
+    <SettingsItem
+      entry={DEFAULT_BROWSER_ENTRY}
+      className="flex flex-wrap items-start justify-between gap-x-6 gap-y-3"
+    >
+      <SettingsEntryLabel entry={DEFAULT_BROWSER_ENTRY} className="min-w-0 flex-1" />
+      <Select
+        value={choice}
+        onValueChange={update}
+        componentId="settings.general.default_browser"
+        valueHasNoPii
+      >
+        <SelectTrigger
+          {...settingsControlProps(DEFAULT_BROWSER_ENTRY)}
+          data-testid="default-browser-select"
+          className="w-48 shrink-0"
+        >
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent {...settingsOverlayProps(DEFAULT_BROWSER_ENTRY)}>
+          <SelectItem value="system">System browser</SelectItem>
+          {inAppBrowser && <SelectItem value="in-app">In-app browser</SelectItem>}
+          <SelectItem value="chrome">Chrome browser</SelectItem>
+        </SelectContent>
+      </Select>
+    </SettingsItem>
+  );
+}
+
+/**
+ * Whether a conversation link opened in this browser moves to the running
+ * desktop app. Ordinary browsers only; off until the user accepts the page's offer.
+ */
+function OpenInDesktopAppControl() {
+  const [enabled, setEnabled] = useState(readOpenInDesktopApp);
+  const toggle = useCallback((next: boolean) => {
+    setEnabled(next);
+    writeOpenInDesktopApp(next);
+  }, []);
+
+  return (
+    <SettingsItem
+      entry={OPEN_IN_DESKTOP_APP_ENTRY}
+      className="flex items-start justify-between gap-6"
+    >
+      <SettingsEntryLabel entry={OPEN_IN_DESKTOP_APP_ENTRY} className="flex-1" />
+      <Switch
+        {...settingsControlProps(OPEN_IN_DESKTOP_APP_ENTRY)}
+        checked={enabled}
+        onCheckedChange={toggle}
+        data-testid="open-in-desktop-app-toggle"
+        className="mt-0.5 shrink-0"
+        componentId="settings.general.open_in_desktop_app"
       />
     </SettingsItem>
   );
@@ -2083,6 +2350,33 @@ function OpenSubagentsInPanelControl() {
         data-testid="open-subagents-in-panel-toggle"
         className="mt-0.5 shrink-0"
         componentId="settings.general.open_subagents_in_panel"
+      />
+    </SettingsItem>
+  );
+}
+
+function HoldNotificationsForBackgroundWorkControl() {
+  const enabled = useHoldNotificationsForBackgroundWork();
+
+  const toggle = useCallback((next: boolean) => {
+    if (!writeHoldNotificationsForBackgroundWork(next)) {
+      toast.error("Couldn't save this setting. Check that your browser allows site storage.");
+    }
+  }, []);
+
+  return (
+    <SettingsItem
+      entry={HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_ENTRY}
+      className="flex items-start justify-between gap-6"
+    >
+      <SettingsEntryLabel entry={HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_ENTRY} className="flex-1" />
+      <Switch
+        {...settingsControlProps(HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_ENTRY)}
+        checked={enabled}
+        onCheckedChange={toggle}
+        data-testid="hold-notifications-for-background-work-toggle"
+        className="mt-0.5 shrink-0"
+        componentId="settings.general.hold_notifications_for_background_work"
       />
     </SettingsItem>
   );
@@ -2158,17 +2452,7 @@ function TerminalClipboardControl() {
 }
 
 function AdminViewControl() {
-  const eligible = useSyncExternalStore(subscribeIdentity, getCurrentAdminEligibility, () => false);
-  const info = useServerInfo();
-  // Failed discovery has no capability flag; keep an existing off cookie recoverable.
-  if (
-    !eligible ||
-    info === "loading" ||
-    isBootFallbackInfo(info) ||
-    info.admin_view === false ||
-    (isAdminViewEnabled() && (!info.admin_view || info.single_user || isDatabricksWorkspace()))
-  )
-    return null;
+  if (!useAdminViewSwitchShown()) return null;
   return (
     <SettingsGroup title="Administration">
       <SettingsItem entry={ADMIN_VIEW_ENTRY} className="flex items-center justify-between gap-4">
@@ -2197,7 +2481,7 @@ function ProactiveAgentGroup() {
   if (!available) return null;
   return (
     <SettingsGroup title={PROACTIVE_AGENT_DISPLAY_NAME} testId="settings-group-proactive-agent">
-      <ProactiveAgentSettingControl scope="me" />
+      <ProactiveAgentSettingControl scope="me" entry={PROACTIVE_AGENT_ENTRY} />
     </SettingsGroup>
   );
 }
@@ -2205,6 +2489,11 @@ function ProactiveAgentGroup() {
 function GeneralSection() {
   const info = useServerInfo();
   const titleInstructions = info !== "loading" && info.session_title_instructions === true;
+  const chromeBrowserOffered = isFeatureEnabled(info, "chrome_browser");
+  const globalShortcut = supportsGlobalShortcut();
+  const widenWindowForRightSidebar = supportsWidenWindowForRightSidebar();
+  const pullRequestsV2 = usePullRequestsV2();
+  const githubReadBudget = isFeatureEnabled(info, "github_read_budget");
   return (
     <Section title="General" description="Configure general Omnigent behavior.">
       <div className="flex flex-col gap-6">
@@ -2217,6 +2506,9 @@ function GeneralSection() {
         {isFeatureEnabled(info, "project_kanban") && (
           <SettingsGroup title="Projects" testId="settings-group-projects">
             <ProjectKanbanBoardControl />
+            <div className="mt-4 border-t border-border pt-4">
+              <ProjectKanbanNestedCardsControl />
+            </div>
           </SettingsGroup>
         )}
         <SettingsGroup title="Sessions" testId="settings-group-sessions">
@@ -2230,19 +2522,50 @@ function GeneralSection() {
             <OpenSubagentsInPanelControl />
           </div>
         </SettingsGroup>
+        <SettingsGroup title="Notifications" testId="settings-group-notifications">
+          <HoldNotificationsForBackgroundWorkControl />
+        </SettingsGroup>
         <SettingsGroup title="Terminal" testId="settings-group-terminal">
           <TerminalClipboardControl />
         </SettingsGroup>
         <ProactiveAgentGroup />
-        {supportsBrowser() && (
+        {(chromeBrowserOffered || supportsBrowser() || pullRequestsV2) && (
           <SettingsGroup title="Links" testId="settings-group-links">
-            <OpenLinksInAppControl />
+            {chromeBrowserOffered ? (
+              <DefaultBrowserControl inAppBrowser={supportsBrowser()} />
+            ) : (
+              supportsBrowser() && <OpenLinksInAppControl />
+            )}
+            {pullRequestsV2 && <PullRequestOpenDestinationControl />}
+          </SettingsGroup>
+        )}
+        {githubReadBudget && (
+          <SettingsGroup title="Pull requests" testId="settings-group-pull-requests">
+            <PullRequestRefreshControl />
+          </SettingsGroup>
+        )}
+        {chromeBrowserOffered && <ChromeBrowserSettingsGroup />}
+        {desktopAppHandoffSupported() && (
+          <SettingsGroup title="Conversation links" testId="settings-group-conversation-links">
+            <OpenInDesktopAppControl />
           </SettingsGroup>
         )}
         <BrowserAgentToolsSettingsGroup />
-        {supportsGlobalShortcut() && (
+        <TrustedRemoteHostsSettingsGroup />
+        {(globalShortcut || widenWindowForRightSidebar) && (
           <SettingsGroup title="Desktop app" testId="settings-group-desktop-app">
-            <GlobalShortcutControl />
+            {globalShortcut && <GlobalShortcutControl />}
+            {globalShortcut && isFeatureEnabled(info, "floating_composer") && (
+              // Empty, and hidden, unless the shell can change the panel's shortcut by id.
+              <div className="mt-4 border-t border-border pt-4 empty:hidden">
+                <GlobalShortcutControl shortcutId="floatingComposer" />
+              </div>
+            )}
+            {widenWindowForRightSidebar && (
+              <div className={cn(globalShortcut && "mt-4 border-t border-border pt-4")}>
+                <WidenWindowForRightSidebarControl />
+              </div>
+            )}
           </SettingsGroup>
         )}
         <AdminViewControl />
@@ -2667,7 +2990,7 @@ function StepperButton({
         onClick();
       }}
       className={cn(
-        "flex w-9 items-center justify-center text-muted-foreground transition-colors",
+        "flex w-9 cursor-pointer items-center justify-center text-muted-foreground transition-colors",
         "hover:bg-muted hover:text-foreground dark:hover:bg-muted/50",
         "disabled:pointer-events-none disabled:opacity-40",
       )}
@@ -2680,7 +3003,7 @@ function StepperButton({
 function ShortcutsSection() {
   return (
     <Section title="Keyboard shortcuts" description="Speed up common actions with the keyboard.">
-      <KeyboardShortcutsList variant="settings" />
+      <SearchableShortcutsList />
     </Section>
   );
 }
@@ -2797,6 +3120,26 @@ function LocalCliSection() {
   );
 }
 
+// Electron prefixes errors thrown by shell IPC handlers, and older shells pass
+// electron-updater's whole HTTP error (response page and headers) through.
+const IPC_ERROR_PREFIX = /^Error invoking remote method '[^']*': (?:Error: )?/;
+const OLDER_SHELL_HTTP_STATUS = /^(?:HttpError: )?([45]\d\d)\b/;
+const MAX_UPDATE_ERROR_LENGTH = 300;
+
+function updateErrorText(message: string): string {
+  const line = firstLine(message.replace(IPC_ERROR_PREFIX, ""));
+  const httpStatus = OLDER_SHELL_HTTP_STATUS.exec(line);
+  if (httpStatus) {
+    const statusCode = Number(httpStatus[1]);
+    const retryHint = statusCode === 429 || statusCode >= 500 ? " Try again later." : "";
+    return `The update server returned HTTP ${statusCode}.${retryHint}`;
+  }
+  if (!line) return "No details were reported.";
+  return line.length > MAX_UPDATE_ERROR_LENGTH
+    ? `${line.slice(0, MAX_UPDATE_ERROR_LENGTH - 1)}…`
+    : line;
+}
+
 function UpdatesSection() {
   const bridge = updateBridge();
   const [config, setConfig] = useState<UpdateConfig | null | "loading">("loading");
@@ -2821,9 +3164,9 @@ function UpdatesSection() {
       });
     const unsubscribe = bridge.onStatus((status) => {
       if (status.state === "error-security") {
-        setLastCheckError(status.lastError ?? "Security verification failed.");
+        setLastCheckError(updateErrorText(status.lastError ?? "Security verification failed."));
       } else if (status.state === "idle" && status.lastError) {
-        setLastCheckError(status.lastError);
+        setLastCheckError(updateErrorText(status.lastError));
       } else if (
         status.state === "checking" ||
         status.state === "available" ||
@@ -2859,7 +3202,7 @@ function UpdatesSection() {
     try {
       await bridge.check();
     } catch (err) {
-      setLastCheckError(err instanceof Error ? err.message : String(err));
+      setLastCheckError(updateErrorText(err instanceof Error ? err.message : String(err)));
     } finally {
       setChecking(false);
     }
@@ -2999,10 +3342,17 @@ function AccountSection() {
 
   useEffect(() => {
     if (capabilitiesLoading) return;
-    void (async () => {
-      const userId = await resolveIdentity();
+    let active = true;
+    const update = (userId: string | null) => {
+      if (!active) return;
       setMe(userId === null ? null : { id: userId, is_admin: getCurrentIsAdmin() });
-    })();
+    };
+    const unsubscribe = subscribeIdentity(() => update(getCurrentUserId()));
+    void resolveIdentity().then(update);
+    return () => {
+      active = false;
+      unsubscribe();
+    };
   }, [capabilitiesLoading]);
 
   const onSignOut = useCallback(() => signOutOfBrowserSession(accountsEnabled), [accountsEnabled]);
@@ -3256,9 +3606,63 @@ function ImportSection() {
   );
 }
 
+/** Wait after the last keystroke before searching archived sessions. */
+const ARCHIVED_SEARCH_DEBOUNCE_MS = 300;
+
+/** The Archived list's empty state for the active search and project filter. */
+function archivedEmptyMessage(searchQuery: string, project: string | undefined): string {
+  if (searchQuery) {
+    return project
+      ? `No archived sessions in this project match “${searchQuery}”.`
+      : `No archived sessions match “${searchQuery}”.`;
+  }
+  return project ? "No archived sessions in this project." : "No archived sessions.";
+}
+
+/** The Archived list's message when the loaded page holds no archived rows but more pages exist. */
+function archivedPageEmptyMessage(searchQuery: string, project: string | undefined): string {
+  if (searchQuery) return "No matching archived sessions on this page.";
+  return project
+    ? "No archived sessions in this project on this page."
+    : "No archived sessions on this page.";
+}
+
+/** What went wrong loading the Archived list, given what it still shows. */
+function archivedLoadErrorMessage(
+  searchQuery: string,
+  hasRows: boolean,
+  loadingMore: boolean,
+): string {
+  if (loadingMore) return "Couldn't load more archived sessions.";
+  if (hasRows) {
+    return searchQuery ? "Couldn't refresh this search." : "Couldn't refresh archived sessions.";
+  }
+  return searchQuery ? "Couldn't search archived sessions." : "Couldn't load archived sessions.";
+}
+
+/** `checkpoint()` returns a check that holds while the user stays put and this stays mounted. */
+function useLocationCheckpoint(): () => () => boolean {
+  const { key } = useLocation();
+  const currentKey = useRef<string | null>(key);
+  useEffect(() => {
+    currentKey.current = key;
+    return () => {
+      currentKey.current = null;
+    };
+  }, [key]);
+  return useCallback(() => {
+    const keyAtCheckpoint = currentKey.current;
+    return () => keyAtCheckpoint !== null && currentKey.current === keyAtCheckpoint;
+  }, []);
+}
+
 function ArchivedSection() {
   // `undefined` = all projects; a name scopes the list to that project.
   const [project, setProject] = useState<string | undefined>(undefined);
+  // Matches titles and message text server-side, as the sidebar and ⌘K search do.
+  const [searchInput, setSearchInput] = useState("");
+  const searchQuery = useDebouncedValue(searchInput.trim(), ARCHIVED_SEARCH_DEBOUNCE_MS);
+  const locationCheckpoint = useLocationCheckpoint();
   const [retentionDays, setRetentionDays] = useState<number | null>(() => readRetentionDays());
   const [deleteExpiredOpen, setDeleteExpiredOpen] = useState(false);
   const bulkDelete = useBulkDeleteConversations();
@@ -3291,7 +3695,7 @@ function ArchivedSection() {
   // The unfiltered view can request only archives across all accessible sessions.
   // Keep includeArchived for older servers that ignore visibility.
   const listQuery = useConversations(
-    "",
+    searchQuery,
     true,
     undefined,
     project,
@@ -3376,12 +3780,65 @@ function ArchivedSection() {
     });
   }, [archived]);
 
+  // A failed search must not read as "no matches", nor stale rows as current ones.
+  const loadError = listQuery.isError && (
+    <div className="mb-3 flex items-center gap-3">
+      <p className="text-ui text-muted-foreground">
+        {archivedLoadErrorMessage(searchQuery, archived.length > 0, listQuery.isFetchNextPageError)}
+      </p>
+      <Button
+        {...settingsControlProps(ARCHIVED_SESSIONS_ENTRY, "retry")}
+        type="button"
+        variant="outline"
+        size="sm"
+        data-testid="archived-retry"
+        onClick={() =>
+          void (listQuery.isFetchNextPageError ? listQuery.fetchNextPage() : listQuery.refetch())
+        }
+      >
+        Retry
+      </Button>
+    </div>
+  );
+
+  /** What shows in place of the list, if anything; an error wins over "no matches". */
+  function archivedListStatus(): ReactNode {
+    if (listQuery.isLoading) {
+      return (
+        <p className="text-ui text-muted-foreground">{searchQuery ? "Searching…" : "Loading…"}</p>
+      );
+    }
+    if (listQuery.isError && archived.length === 0) return loadError;
+    // Definitive empty only when there are no archived rows and no further pages to fetch.
+    if (archived.length === 0 && !listQuery.hasNextPage) {
+      return (
+        <p className="text-ui text-muted-foreground">
+          {archivedEmptyMessage(searchQuery, project)}
+        </p>
+      );
+    }
+    return null;
+  }
+  const listStatus = archivedListStatus();
+
   return (
     <SettingsItem entry={ARCHIVED_SESSIONS_ENTRY}>
       <Section
         title={ARCHIVED_SESSIONS_ENTRY.label}
         description={ARCHIVED_SESSIONS_ENTRY.description}
       >
+        <div className="mb-3 flex h-8 max-w-md items-center gap-2 rounded-lg border border-border px-2.5">
+          <SearchIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
+          <input
+            {...settingsControlProps(ARCHIVED_SESSIONS_ENTRY, "search")}
+            type="search"
+            data-testid="archived-search"
+            placeholder="Search archived sessions…"
+            value={searchInput}
+            onChange={(e) => setSearchInput(e.target.value)}
+            className="min-w-0 flex-1 bg-transparent text-ui outline-none placeholder:text-muted-foreground/50"
+          />
+        </div>
         <div className="mb-4 flex flex-wrap items-center gap-x-6 gap-y-2">
           <div className="flex items-center gap-2">
             <label htmlFor="archived-retention" className="text-ui text-muted-foreground">
@@ -3549,16 +4006,9 @@ function ArchivedSection() {
           </div>
         )}
 
-        {listQuery.isLoading ? (
-          <p className="text-ui text-muted-foreground">Loading…</p>
-        ) : archived.length === 0 && !listQuery.hasNextPage ? (
-          // Definitive empty only when there are no archived rows AND no further
-          // pages to fetch.
-          <p className="text-ui text-muted-foreground">
-            {project ? "No archived sessions in this project." : "No archived sessions."}
-          </p>
-        ) : (
+        {listStatus ?? (
           <>
+            {loadError}
             {archived.length > 0 && (
               <div className="flex flex-col gap-4">
                 {groupedArchived.map((group) => (
@@ -3576,6 +4026,7 @@ function ArchivedSection() {
                             selectionMode={selectionMode}
                             isSelected={selectedIds.has(conv.id)}
                             onToggleSelected={toggleSelected}
+                            locationCheckpoint={locationCheckpoint}
                           />
                         ))}
                       </ul>
@@ -3590,9 +4041,7 @@ function ArchivedSection() {
               // onto later pages, so a page with none isn't the end. Offer to page
               // forward instead of dead-ending on the definitive empty state.
               <p className="text-ui text-muted-foreground">
-                {project
-                  ? "No archived sessions in this project on this page."
-                  : "No archived sessions on this page."}
+                {archivedPageEmptyMessage(searchQuery, project)}
               </p>
             )}
             {/* Keep the pager visible whenever more pages exist, independent of the
@@ -3808,12 +4257,15 @@ function ArchivedRow({
   selectionMode,
   isSelected,
   onToggleSelected,
+  locationCheckpoint,
 }: {
   conversation: Conversation;
   cutoff: number | null;
   selectionMode: boolean;
   isSelected: boolean;
   onToggleSelected: (id: string) => void;
+  /** From the Archived list, which stays mounted after this row leaves it. */
+  locationCheckpoint: () => () => boolean;
 }) {
   const isExpired = cutoff !== null && archivedAtSeconds(conversation) < cutoff;
   const navigate = useNavigate();
@@ -3882,12 +4334,18 @@ function ArchivedRow({
             className="gap-1.5 dark:bg-secondary dark:hover:bg-secondary/80"
             data-testid="unarchive-conversation"
             disabled={busy}
-            onClick={() =>
-              archive.mutate(
-                { id: conversation.id, archived: false },
-                { onSuccess: () => navigate(`/c/${conversation.id}`) },
-              )
-            }
+            onClick={() => {
+              // The row leaves the list before the request settles, so react-query would skip
+              // mutate's callbacks. Open the session only if the user is still on Archived.
+              const stillOnArchived = locationCheckpoint();
+              void archive.mutateAsync({ id: conversation.id, archived: false }).then(
+                () => {
+                  if (stillOnArchived()) navigate(`/c/${conversation.id}`);
+                },
+                // useArchiveConversation already reports the failure.
+                () => undefined,
+              );
+            }}
           >
             <ArchiveRestoreIcon className="size-3.5" />
             Unarchive

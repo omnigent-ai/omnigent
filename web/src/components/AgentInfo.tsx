@@ -2,7 +2,7 @@ import { McpRegistryPicker } from "@/components/McpRegistry";
 // Agent info surface: the MCP-server and policy badges, and the
 // header info-icon popover that displays them.
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CheckIcon,
   CopyIcon,
@@ -1208,11 +1208,23 @@ function McpServersSection({
 // Session policies section (user-editable only)
 // ---------------------------------------------------------------------------
 
-function SessionPoliciesSection({ sessionId }: { sessionId: string }) {
+function SessionPoliciesSection({
+  sessionId,
+  onAddOpenChange,
+}: {
+  sessionId: string;
+  onAddOpenChange?: (open: boolean) => void;
+}) {
   const { data: sessionPolicies = [] } = usePolicies(sessionId);
   const { data: registry = [] } = usePolicyRegistry();
   const deletePolicy = useDeletePolicy(sessionId);
   const [addOpen, setAddOpen] = useState(false);
+
+  // Tell the enclosing popover a dialog is open so clicks in it don't dismiss the popover.
+  function setAddOpenWithCallback(open: boolean) {
+    setAddOpen(open);
+    onAddOpenChange?.(open);
+  }
 
   const userPolicies = sessionPolicies.filter((p) => p.source === "session");
   const registryByHandler = new Map(registry.map((r) => [r.handler, r]));
@@ -1223,7 +1235,7 @@ function SessionPoliciesSection({ sessionId }: { sessionId: string }) {
         <SectionLabel>Policies</SectionLabel>
         <button
           type="button"
-          onClick={() => setAddOpen(true)}
+          onClick={() => setAddOpenWithCallback(true)}
           className="rounded p-0.5 hover:bg-muted"
           title="Add policy"
         >
@@ -1283,7 +1295,7 @@ function SessionPoliciesSection({ sessionId }: { sessionId: string }) {
         sessionId={sessionId}
         registry={registry}
         open={addOpen}
-        onOpenChange={setAddOpen}
+        onOpenChange={setAddOpenWithCallback}
       />
     </div>
   );
@@ -1487,7 +1499,9 @@ export function AgentInfoContent({
         dirty={mcpDirty}
         onDirtyChange={onMcpDirtyChange}
       />
-      {sessionId && <SessionPoliciesSection sessionId={sessionId} />}
+      {sessionId && (
+        <SessionPoliciesSection sessionId={sessionId} onAddOpenChange={onSubdialogOpenChange} />
+      )}
       {versionFooter && (
         <div className="py-3">
           <span
@@ -1535,7 +1549,11 @@ export const HOVER_CLICK_GRACE_MS = 30;
  * which opens {@link AgentInfoContent} in a dialog. Self-hides when the agent has
  * neither tools nor policies.
  */
-export function AgentInfoButton({ agent, sessionId, permissionLevel }: AgentInfoProps) {
+export const AgentInfoButton = memo(function AgentInfoButton({
+  agent,
+  sessionId,
+  permissionLevel,
+}: AgentInfoProps) {
   const [open, setOpen] = useState(false);
   const [mcpDirty, setMcpDirty] = useState(false);
   const sessionStatus = useChatStore((s) => s.sessionStatus);
@@ -1693,4 +1711,4 @@ export function AgentInfoButton({ agent, sessionId, permissionLevel }: AgentInfo
       </PopoverContent>
     </Popover>
   );
-}
+});

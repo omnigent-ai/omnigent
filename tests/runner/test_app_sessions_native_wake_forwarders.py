@@ -20,6 +20,7 @@ from omnigent.runner import app as runner_app_mod
 from omnigent.runner import subagent_work
 from omnigent.runner.resource_registry import SessionResourceRegistry
 from omnigent.spec.types import AgentSpec, ExecutorSpec
+from omnigent.util import http_retry
 from tests.runner.helpers import NullServerClient
 
 
@@ -32,11 +33,13 @@ class _WakePost:
         ``"/v1/sessions/0349c7f62dcaa06b868e9c088c39f062/events"``.
     :param notice: The injected notice text pulled out of the request body.
     :param created_by: Optional attribution actor sent with the wake notice.
+    :param stable_id: The trigger identity sent with the wake notice.
     """
 
     url: str
     notice: str
     created_by: str | None = None
+    stable_id: str | None = None
 
 
 class _QueuedResponseServerClient:
@@ -80,6 +83,7 @@ class _QueuedResponseServerClient:
                 url=url,
                 notice=notice,
                 created_by=created_by if isinstance(created_by, str) else None,
+                stable_id=json["data"].get("stable_id"),
             )
         )
         assert self._responses, (
@@ -150,6 +154,82 @@ async def test_wake_post_retries_transient_503_then_succeeds(
     assert len(_no_wake_backoff) == 1, (
         f"Expected one backoff before the single retry, got {_no_wake_backoff}."
     )
+
+
+def _rate_limited_wake(parent_id: str) -> httpx.Response:
+    """A wake POST's 429 with ``Retry-After: 2``, as a rate limiter sends it."""
+    request = httpx.Request("POST", f"http://test/v1/sessions/{parent_id}/events")
+    return httpx.Response(
+        429,
+        request=request,
+        headers={"Retry-After": "2"},
+        json={"error": {"code": "rate_limited"}},
+    )
+
+
+@pytest.fixture
+def _rate_limit_clock(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """Run the shared rate-limit wait on a fake clock with the lowest jitter; return its sleeps."""
+    now = [0.0]
+    sleeps: list[float] = []
+
+    async def _sleep(delay: float) -> None:
+        sleeps.append(delay)
+        now[0] += delay
+
+    monkeypatch.setattr(http_retry.random, "random", lambda: 0.0)
+    monkeypatch.setattr(http_retry, "_clock", lambda: now[0])
+    monkeypatch.setattr(http_retry, "_sleep", _sleep)
+    return sleeps
+
+
+async def test_wake_post_waits_out_a_rate_limit_with_the_same_stable_id(
+    _no_wake_backoff: list[float],
+    _rate_limit_clock: list[float],
+) -> None:
+    """A 429 on the wake is sent again after Retry-After, as the same trigger, until it lands."""
+    parent_id = "9b1f2c64d0e84a5cb7c1e3f5a6d8b2c4"
+    client = _QueuedResponseServerClient(
+        [
+            _rate_limited_wake(parent_id),
+            _rate_limited_wake(parent_id),
+            _wake_response(200, parent_id),
+        ]
+    )
+
+    delivered = await subagent_work._deliver_subagent_wake_post(
+        client,  # type: ignore[arg-type]
+        parent_id,
+        "[System: worker completed]",
+        stable_id="trigger-1",
+    )
+
+    assert delivered is True
+    assert [call.stable_id for call in client.calls] == ["trigger-1"] * 3
+    # Each re-send waited the 2 s hint; the 3-attempt 5xx retry wasn't spent on it.
+    assert _rate_limit_clock == [2.0, 2.0]
+    assert _no_wake_backoff == []
+
+
+async def test_wake_post_rate_limited_past_its_budget_fails_without_more_retries(
+    _no_wake_backoff: list[float],
+    _rate_limit_clock: list[float],
+) -> None:
+    """A limit that outlasts the wake's budget fails once, rather than starting the wait over."""
+    parent_id = "4e7d9a0b1c2f43e5a6b7c8d9e0f1a2b3"
+    client = _QueuedResponseServerClient([_rate_limited_wake(parent_id) for _ in range(12)])
+
+    delivered = await subagent_work._deliver_subagent_wake_post(
+        client,  # type: ignore[arg-type]
+        parent_id,
+        "[System: worker completed]",
+    )
+
+    assert delivered is False
+    assert sum(_rate_limit_clock) == pytest.approx(subagent_work._WAKE_POST_RATE_LIMIT_BUDGET_S)
+    assert len(client.calls) == len(_rate_limit_clock) + 1
+    assert len({call.stable_id for call in client.calls}) == 1
+    assert _no_wake_backoff == []
 
 
 async def test_wake_post_carries_dispatch_actor() -> None:
@@ -836,6 +916,7 @@ async def test_auto_create_claude_terminal_recreate_cancels_prior_forwarder(
             spec: Any,
             resource_role: str | None = None,
             parent_os_env: Any = None,
+            prepare_terminal: Any = None,
         ) -> SessionResourceView:
             """Return a terminal resource view without launching tmux."""
             del terminal_name, session_key, spec, resource_role
@@ -905,6 +986,8 @@ async def test_auto_create_claude_terminal_recreate_cancels_prior_forwarder(
         "different_thread",
         "launch_error",
         "launch_cancelled",
+        "rotated",
+        "rotated_exited",
     ],
 )
 @pytest.mark.asyncio
@@ -918,6 +1001,9 @@ async def test_auto_create_codex_terminal_recovers_without_restarting_healthy_se
 
     session_id = "a3f4361a350851cfb9eb3db2bf2b0380"
     thread_id = "019e96aa-0be2-7343-8d3b-6f914d60936b"
+    # A forwarder rotation onto a fresh thread's session keeps the backend keyed by session_id.
+    rotated_session_id = "5c0e2f8b9d7a4e61b3f2a1c0d9e8f7a6"
+    rotated_thread_id = "019e96aa-0be2-7343-8d3b-6f914d6093a1"
     monkeypatch.setattr(codex_native_bridge, "_BRIDGE_ROOT", tmp_path / "codex-bridge")
     monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(tmp_path / "workspace"))
     monkeypatch.setenv("RUNNER_SERVER_URL", "http://ap.example")
@@ -936,7 +1022,10 @@ async def test_auto_create_codex_terminal_recovers_without_restarting_healthy_se
             :returns: HTTP 200 response carrying launch config or items.
             """
             del kwargs
-            if url == f"/v1/sessions/{session_id}/items":
+            if url in {
+                f"/v1/sessions/{session_id}/items",
+                f"/v1/sessions/{rotated_session_id}/items",
+            }:
                 return httpx.Response(
                     200,
                     json={
@@ -950,6 +1039,17 @@ async def test_auto_create_codex_terminal_recovers_without_restarting_healthy_se
                             }
                         ],
                         "has_more": False,
+                    },
+                    request=httpx.Request("GET", url),
+                )
+            if url == f"/v1/sessions/{rotated_session_id}":
+                return httpx.Response(
+                    200,
+                    json={
+                        "external_session_id": rotated_thread_id,
+                        "labels": {
+                            codex_native_bridge.CODEX_NATIVE_BRIDGE_ID_LABEL_KEY: session_id
+                        },
                     },
                     request=httpx.Request("GET", url),
                 )
@@ -1111,27 +1211,30 @@ async def test_auto_create_codex_terminal_recovers_without_restarting_healthy_se
         bridge_dir = codex_native_bridge.bridge_dir_for_bridge_id(session_id)
         bridge_state = codex_native_bridge.read_bridge_state(bridge_dir)
         assert bridge_state is not None
-        if recovery_state == "exited":
+        rotated = recovery_state in {"rotated", "rotated_exited"}
+        recovered_session_id = rotated_session_id if rotated else session_id
+        if recovery_state in {"exited", "rotated_exited"}:
             original_server.proc.returncode = 1
         elif recovery_state == "forwarder_done":
             original_forwarder.cancel()
             await asyncio.gather(original_forwarder, return_exceptions=True)
         elif recovery_state == "missing_bridge":
             codex_native_bridge.clear_bridge_state(bridge_dir)
-        elif recovery_state == "different_thread":
+        if recovery_state == "different_thread" or rotated:
             codex_native_bridge.write_bridge_state(
                 bridge_dir,
                 codex_native_bridge.CodexNativeBridgeState(
-                    session_id=session_id,
+                    session_id=rotated_session_id if rotated else session_id,
                     socket_path=bridge_state.socket_path,
-                    thread_id="another-thread",
+                    thread_id=rotated_thread_id if rotated else "another-thread",
                     codex_home=bridge_state.codex_home,
                     cwd=bridge_state.cwd,
                 ),
             )
+        recovered_bridge_state = codex_native_bridge.read_bridge_state(bridge_dir)
 
         recovery = runner_app_mod._auto_create_codex_terminal(
-            session_id,
+            recovered_session_id,
             _FakeResourceRegistry(),  # type: ignore[arg-type]
             lambda _sid, _evt: None,
             agent_spec=agent_spec,
@@ -1147,7 +1250,7 @@ async def test_auto_create_codex_terminal_recovers_without_restarting_healthy_se
             await recovery
         await asyncio.sleep(0)
 
-        reused = recovery_state in {"live", "launch_error", "launch_cancelled"}
+        reused = recovery_state in {"live", "launch_error", "launch_cancelled", "rotated"}
         assert len(app_servers) == (1 if reused else 2)
         assert len(runs) == (1 if reused else 2)
         assert runs[0].cancelled is not reused
@@ -1155,26 +1258,32 @@ async def test_auto_create_codex_terminal_recovers_without_restarting_healthy_se
             assert runner_app_mod._AUTO_CODEX_APP_SERVERS[session_id] is original_server
             assert runner_app_mod._AUTO_FORWARDER_TASKS[session_id] is original_forwarder
             assert not original_server.closed
-            assert codex_native_bridge.read_bridge_state(bridge_dir) == bridge_state
+            assert codex_native_bridge.read_bridge_state(bridge_dir) == recovered_bridge_state
         else:
-            assert runner_app_mod._AUTO_CODEX_APP_SERVERS[session_id] is app_servers[1]
+            assert runner_app_mod._AUTO_CODEX_APP_SERVERS[recovered_session_id] is app_servers[1]
             assert runs[1].cancelled is False
+        recovered_thread_id = rotated_thread_id if rotated else thread_id
         assert len(launched_specs) == 2
-        for spec in launched_specs:
+        for spec, launched_thread_id in zip(
+            launched_specs, [thread_id, recovered_thread_id], strict=True
+        ):
             assert spec.keep_alive_after_exit is True
-            assert thread_id in spec.args
+            assert launched_thread_id in spec.args
             assert "check_for_update_on_startup=false" in spec.args
             assert spec.env["CODEX_HOME"] == str(original_server.codex_home)
         live_runs = [run for run in runs if not run.cancelled]
         # Exactly one live forwarder mirrors the thread for the session.
         assert len(live_runs) == 1
-        registered = runner_app_mod._AUTO_FORWARDER_TASKS.get(session_id)
+        registered = runner_app_mod._AUTO_FORWARDER_TASKS.get(
+            session_id if reused else recovered_session_id
+        )
         assert registered is live_runs[0].task
         # Still running: a done survivor would leave the session unmirrored.
         assert not registered.done()
     finally:
-        runner_app_mod._AUTO_FORWARDER_TASKS.pop(session_id, None)
-        runner_app_mod._AUTO_CODEX_APP_SERVERS.pop(session_id, None)
+        for registered_session_id in (session_id, rotated_session_id):
+            runner_app_mod._AUTO_FORWARDER_TASKS.pop(registered_session_id, None)
+            runner_app_mod._AUTO_CODEX_APP_SERVERS.pop(registered_session_id, None)
         await _drain_forwarder_runs(runs)
 
 

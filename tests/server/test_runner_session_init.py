@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, Mock
@@ -16,18 +18,28 @@ from omnigent.entities import Conversation, MessageData, NewConversationItem
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.inner.native_attachments import CAP_FILESYSTEM_ATTACHMENTS
 from omnigent.runner.session_init_protocol import (
+    LaunchWindowState,
     build_runner_session_init_payload,
     parse_runner_session_init_envelope,
 )
 from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
 from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
 from omnigent.runner.transports.ws_tunnel.transport import WSTunnelTransport
+from omnigent.runtime import _globals
+from omnigent.runtime.caps import RuntimeCaps
+from omnigent.server.routing_backend import RoutingBackends
 from omnigent.server.runner_session_init import RunnerSessionInitializer
+from omnigent.server.session_instructions import (
+    register_session_instructions_provider,
+    session_init_launch,
+)
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store import (
+    AUTO_COMPACT_WINDOW_LABEL_KEY,
     FORK_CARRY_HISTORY_LABEL_KEY,
     FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
     FORK_SOURCE_LABEL_KEY,
+    PROJECT_IDENTITY_LABEL_KEY,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
@@ -54,7 +66,9 @@ class _Client:
         self.calls.append(kwargs["json"])
         self.entered.set()
         await self.release.wait()
-        return httpx.Response(self.status_code, json=self.response_json)
+        return httpx.Response(
+            self.status_code, json=self.response_json, request=httpx.Request("POST", _path)
+        )
 
 
 def _conversation() -> Conversation:
@@ -78,6 +92,10 @@ async def test_initializer_shares_result_for_one_tunnel_generation(
         "omnigent.server.runner_session_init._read_build_info", lambda: (123.0, "a" * 40)
     )
     caplog.set_level(logging.INFO, logger="omnigent.server.runner_session_init")
+    # A routing server, so the envelope's routing answer is the one under test.
+    monkeypatch.setattr(
+        _globals, "_caps", RuntimeCaps(routing_backends=RoutingBackends(local=Mock()))
+    )
     registry = _Registry()
     client = _Client()
     initializer = RunnerSessionInitializer(  # type: ignore[arg-type]
@@ -103,6 +121,7 @@ async def test_initializer_shares_result_for_one_tunnel_generation(
     assert initializer.is_initialized(conversation, client)  # type: ignore[arg-type]
     assert len(client.calls) == 1
     assert client.calls[0]["session_init"]["snapshot"]["workspace"] == "/tmp/workspace"
+    assert client.calls[0]["session_init"]["smart_routing_available"] is True
 
     cached = await initializer.initialize(conversation, client, timeout=10)  # type: ignore[arg-type]
     assert cached is first_response
@@ -293,6 +312,47 @@ def test_reconnect_init_envelope_carries_fork_history_directives(db_uri: str) ->
     metadata = _claude_launch_metadata_from_envelope(envelope)
     assert metadata.fork_carry_history is True
     assert metadata.fork_source_external_id == "src-claude-sid"
+
+
+def test_init_envelope_carries_the_sessions_own_cost(db_uri: str) -> None:
+    """The runner restores a cold-resumed Claude's running cost from the envelope.
+
+    Drives the real store so the value is the one ``session_usage`` persists.
+    """
+    agent_store = SqlAlchemyAgentStore(db_uri)
+    conversation_store = SqlAlchemyConversationStore(db_uri)
+    agent = agent_store.create(generate_agent_id(), "claude-native-ui", "bundle/loc")
+    session = conversation_store.create_conversation(agent_id=agent.id, workspace="/tmp/ws")
+    conversation_store.set_session_usage(session.id, {"total_cost_usd": 1.25})
+    stored = conversation_store.get_conversation(session.id)
+    assert stored is not None
+
+    envelope = parse_runner_session_init_envelope(
+        build_runner_session_init_payload(stored, server_version="0.6.0.dev0")
+    )
+
+    assert envelope is not None
+    assert envelope.snapshot.own_cost_usd == 1.25
+    from omnigent.runner.app import _claude_launch_metadata_from_envelope
+
+    assert _claude_launch_metadata_from_envelope(envelope).resume_cost_usd == 1.25
+
+
+@pytest.mark.parametrize(
+    "session_usage",
+    [{}, {"total_cost_usd": 0}, {"total_cost_usd": 10**400}],
+    ids=["absent", "zero", "overflow"],
+)
+def test_init_envelope_omits_a_cost_it_cannot_restore(session_usage: dict[str, Any]) -> None:
+    """Only a positive cost that fits a float is restored into Claude."""
+    envelope = parse_runner_session_init_envelope(
+        build_runner_session_init_payload(
+            replace(_conversation(), session_usage=session_usage), server_version="0.6.0.dev0"
+        )
+    )
+
+    assert envelope is not None
+    assert envelope.snapshot.own_cost_usd is None
 
 
 @pytest.mark.asyncio
@@ -621,7 +681,7 @@ class _Agents:
         self.ids = set(ids)
 
     def get(self, agent_id: str) -> object | None:
-        return object() if agent_id in self.ids else None
+        return SimpleNamespace(bundle_location="bundle/loc") if agent_id in self.ids else None
 
 
 @pytest.mark.asyncio
@@ -659,6 +719,36 @@ async def test_initializer_skips_a_session_whose_agent_was_removed(
 
 
 @pytest.mark.asyncio
+async def test_init_carries_the_revision_the_sessions_turns_are_stamped_with() -> None:
+    """The runner compares the first turn's revision with this one, so they must match;
+    without an agent store the field is left out, as an older server leaves it out."""
+    from omnigent.mcp_selection import MCP_SELECTION_PREFIX, mcp_selection_revision
+    from omnigent.runner.session_init_protocol import (
+        SESSION_INIT_PAYLOAD_KEY,
+        parse_runner_session_init_envelope,
+    )
+
+    client = _Client()
+    client.release.set()
+    conversation = replace(_conversation(), labels={MCP_SELECTION_PREFIX + "tracker": "1"})
+    stamped = RunnerSessionInitializer(  # type: ignore[arg-type]
+        _Registry(), server_version="test", agent_store=_Agents(conversation.agent_id)
+    )
+    await stamped.initialize(conversation, client, timeout=1)  # type: ignore[arg-type]
+    unstamped = RunnerSessionInitializer(_Registry(), server_version="test")  # type: ignore[arg-type]
+    await unstamped.initialize(conversation, client, timeout=1)  # type: ignore[arg-type]
+
+    with_revision, without_revision = client.calls
+    assert with_revision[SESSION_INIT_PAYLOAD_KEY]["agent_revision"] == mcp_selection_revision(
+        "bundle/loc", conversation.labels
+    )
+    assert "agent_revision" not in without_revision[SESSION_INIT_PAYLOAD_KEY]
+    # A runner that predates the field ignores it like any other unknown key.
+    with_revision[SESSION_INIT_PAYLOAD_KEY]["field_from_a_newer_server"] = "ignored"
+    assert parse_runner_session_init_envelope(with_revision) is not None
+
+
+@pytest.mark.asyncio
 async def test_callers_arriving_during_the_agent_check_share_one_init() -> None:
     """The agent lookup yields, so a caller arriving meanwhile joins the first
     caller's initialization instead of sending the runner another."""
@@ -676,15 +766,60 @@ async def test_callers_arriving_during_the_agent_check_share_one_init() -> None:
 
 
 @pytest.mark.asyncio
+async def test_callers_arriving_during_the_window_lookup_share_one_init() -> None:
+    """A suspended launch-window read must not let a second caller send its own init."""
+    client = _Client()
+    client.release.set()
+    conversation = _conversation()
+    entered = threading.Event()
+    release = threading.Event()
+
+    class SuspendedWindow:
+        def current_instructions(self, _: Conversation) -> str | None:
+            entered.set()
+            release.wait(5)
+            launch = session_init_launch()
+            if launch is not None:
+                launch.state = LaunchWindowState.RESOLVED
+                launch.auto_compact_window = 250_000
+            return None
+
+    unregister = register_session_instructions_provider(SuspendedWindow())
+    try:
+        initializer = RunnerSessionInitializer(  # type: ignore[arg-type]
+            _Registry(), server_version="test", agent_store=_Agents(conversation.agent_id)
+        )
+        first = asyncio.create_task(initializer.initialize(conversation, client, timeout=1))  # type: ignore[arg-type]
+        await asyncio.to_thread(entered.wait, 5)
+        second = asyncio.create_task(initializer.initialize(conversation, client, timeout=1))  # type: ignore[arg-type]
+        await asyncio.sleep(0)
+        release.set()
+        responses = await asyncio.gather(first, second)
+    finally:
+        unregister()
+    assert [response.status_code for response in responses] == [201, 201]
+    assert len(client.calls) == 1
+    labels = client.calls[0]["session_init"]["snapshot"]["labels"]
+    assert labels[AUTO_COMPACT_WINDOW_LABEL_KEY] == "250000"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("invalidate", ["runner", "session"])
 @pytest.mark.parametrize("cancel_caller", [False, True])
+@pytest.mark.parametrize("attempt", ["initialized", "recorded"])
 async def test_retired_initialization_preserves_each_callers_cancellation(
-    invalidate: str, cancel_caller: bool
+    invalidate: str, cancel_caller: bool, attempt: str
 ) -> None:
     registry, client = _Registry(), _Client()
     initializer = RunnerSessionInitializer(registry, server_version="test")  # type: ignore[arg-type]
     conv = _conversation()
-    first = asyncio.create_task(initializer.initialize(conv, client, timeout=10))  # type: ignore[arg-type]
+    if attempt == "initialized":
+        first_attempt = initializer.initialize(conv, client, timeout=10)  # type: ignore[arg-type]
+    else:
+        # A create's own notify, recorded as the tunnel's attempt.
+        send = client.post("/v1/sessions", json={"session_id": conv.id})
+        first_attempt = initializer.record(conv, client, send)  # type: ignore[arg-type]
+    first = asyncio.create_task(first_attempt)
     await client.entered.wait()
     second = asyncio.create_task(initializer.initialize(conv, client, timeout=10))  # type: ignore[arg-type]
     await asyncio.sleep(0)
@@ -868,3 +1003,26 @@ async def test_init_rejection_level_by_status(status: int, level: str) -> None:
     assert rejected["level"] == level
     assert rejected["attributes"]["response_body"] == "nope"
     assert "finished" not in rejected["message"]
+
+
+def test_a_stale_window_label_never_reaches_the_runner(db_uri: str) -> None:
+    """A fork of a role session, or any stored window label on a plain session, launches
+    with no window: only an identity session's window reaches the runner's snapshot.
+    """
+    agent_store = SqlAlchemyAgentStore(db_uri)
+    conversation_store = SqlAlchemyConversationStore(db_uri)
+    agent = agent_store.create(generate_agent_id(), "claude-native-ui", "bundle/loc")
+    role = conversation_store.create_conversation(agent_id=agent.id, workspace="/tmp/ws")
+    conversation_store.set_labels(
+        role.id, {PROJECT_IDENTITY_LABEL_KEY: "role-id", AUTO_COMPACT_WINDOW_LABEL_KEY: "90000"}
+    )
+    plain = conversation_store.create_conversation(agent_id=agent.id, workspace="/tmp/ws")
+    conversation_store.set_labels(plain.id, {AUTO_COMPACT_WINDOW_LABEL_KEY: "90000"})
+    fork = conversation_store.fork_conversation(role.id)
+
+    for conversation_id in (fork.id, plain.id):
+        conversation = conversation_store.get_conversation(conversation_id)
+        payload = build_runner_session_init_payload(conversation, server_version="0.6.0.dev0")
+        envelope = parse_runner_session_init_envelope(payload)
+        assert envelope is not None
+        assert AUTO_COMPACT_WINDOW_LABEL_KEY not in envelope.snapshot.labels, conversation_id

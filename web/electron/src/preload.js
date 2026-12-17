@@ -44,6 +44,11 @@ if (process.platform === "darwin") {
   });
 }
 
+/** A shortcut id for the shell to check; anything else names the default "show". */
+function shortcutId(id) {
+  return typeof id === "string" ? id : undefined;
+}
+
 // Collapse the update states the in-page UpdateBanner renders on
 // (available / downloading / downloaded / error-security) to `idle` so the server page can
 // never show a banner — that UI is shell-owned (the corner overlay). Kept here
@@ -65,6 +70,46 @@ function bannerSafe(status) {
 // Native integrations for the SPA: a dock/taskbar badge and OS notifications.
 // Numbers/strings only so the values survive contextBridge's structured-clone
 // boundary.
+// Annotate and Draw (designTools.js): open and stop a tool's overlay on a view, and its page
+// operations and captures. A test run can leave them out, to stand in for an older shell.
+const designTools =
+  process.env?.OMNIGENT_DESKTOP_LEGACY_DESIGN_MODE === "1"
+    ? {}
+    : {
+        browserDesignTools: (args) => ipcRenderer.invoke("omnigent:browser-design-tools", args),
+        /** Main ended a view's opening (its page went): `{ viewId, type: "ended", session, reason }`. */
+        onBrowserDesignToolsEvent: (callback) => {
+          const listener = (_event, payload) => callback(payload);
+          ipcRenderer.on("browser-design-tools-event", listener);
+          return () => ipcRenderer.removeListener("browser-design-tools-event", listener);
+        },
+      };
+
+/**
+ * The floating panel's launch-note subscriptions in a main window. The shell hears the first
+ * subscriber come and the last one go; each subscription's unsubscribe runs once.
+ */
+function launchNoteSubscriber() {
+  const subscriptions = new Set();
+  return (callback) => {
+    if (typeof callback !== "function") return () => {};
+    const subscription = {};
+    const listener = (_event, noteEvent) => callback(noteEvent);
+    ipcRenderer.on("omnigent:floating-composer:launch-note", listener);
+    subscriptions.add(subscription);
+    if (subscriptions.size === 1) {
+      ipcRenderer.send("omnigent:floating-composer:launch-notes", true);
+    }
+    return () => {
+      if (!subscriptions.delete(subscription)) return;
+      ipcRenderer.removeListener("omnigent:floating-composer:launch-note", listener);
+      if (subscriptions.size === 0) {
+        ipcRenderer.send("omnigent:floating-composer:launch-notes", false);
+      }
+    };
+  };
+}
+
 contextBridge.exposeInMainWorld("omnigentDesktop", {
   kind: "electron",
   /** Paint the dock/taskbar badge; 0 clears it. Fire-and-forget. */
@@ -81,6 +126,18 @@ contextBridge.exposeInMainWorld("omnigentDesktop", {
       body: params?.body,
       navigatePath: params?.navigatePath,
     }),
+  getNotificationMode: () => ipcRenderer.invoke("omnigent:get-notification-mode"),
+  getNotificationSettings: () => ipcRenderer.invoke("omnigent:get-notification-settings"),
+  setNotificationSettings: (settings) =>
+    ipcRenderer.invoke("omnigent:set-notification-settings", settings),
+  previewNotificationSound: (name) =>
+    ipcRenderer.invoke("omnigent:preview-notification-sound", name),
+  openNotificationSettings: () => ipcRenderer.invoke("omnigent:open-notification-settings"),
+  onNotificationModeChanged: (callback) => {
+    const listener = (_event, mode) => callback(mode === "always" ? "always" : "when-away");
+    ipcRenderer.on("omnigent:notification-mode-changed", listener);
+    return () => ipcRenderer.removeListener("omnigent:notification-mode-changed", listener);
+  },
   /**
    * Subscribe to OS-notification clicks. The main process sends the in-app
    * path the clicked notification carried, which we forward to the SPA so it
@@ -152,17 +209,51 @@ contextBridge.exposeInMainWorld("omnigentDesktop", {
    * Report which menu commands this page can act on right now, plus the open
    * session's pin/archive state, so the native menu can enable and label them.
    * Fire-and-forget.
-   * @param {{commands: string[], sessionPinned: boolean, sessionArchived: boolean}} state
+   * @param {{commands: string[], sessionPinned: boolean, sessionArchived: boolean, pickListFocused?: boolean}} state
    */
   setDesktopCommandState: (state) => {
     ipcRenderer.send("omnigent:set-desktop-command-state", {
       commands: Array.isArray(state?.commands) ? state.commands.map(String) : [],
       sessionPinned: state?.sessionPinned === true,
       sessionArchived: state?.sessionArchived === true,
+      pickListFocused: state?.pickListFocused === true,
     });
   },
+  /**
+   * Report the conversation this page is showing, once it has loaded for the
+   * signed-in user; null when it shows none. Fire-and-forget.
+   * @param {string | null} conversationId
+   */
+  reportConversationShown: (conversationId) => {
+    ipcRenderer.send(
+      "omnigent:conversation-shown",
+      typeof conversationId === "string" ? conversationId : null,
+    );
+  },
+  /**
+   * The menu commands this shell routes to the page, so it can leave their chords to the menu.
+   * Kept equal to DESKTOP_COMMANDS in desktopCommands.js, which a sandboxed preload can't load.
+   */
+  desktopCommands: Object.freeze([
+    "close",
+    "new-terminal",
+    "new-browser-tab",
+    "archive-session",
+    "toggle-pin-session",
+    "fork-session",
+    "go-back",
+    "go-forward",
+    "reload",
+    "focus-address-bar",
+    "reopen-closed-tab",
+    "previous-tab",
+    "next-tab",
+    "quit",
+  ]),
   /** Close this window once the page has confirmed. Resolves whether it closed. */
   closeWindow: () => ipcRenderer.invoke("omnigent:close-window"),
+  /** Open a session in its own window on this server. Resolves whether it opened. */
+  openSessionWindow: (sessionId) => ipcRenderer.invoke("omnigent:open-session-window", sessionId),
   /** Quit once the page's prompt has confirmed; `dontAskAgain` turns that prompt off. */
   confirmQuit: (options) =>
     ipcRenderer.invoke("omnigent:confirm-quit", { dontAskAgain: options?.dontAskAgain === true }),
@@ -173,27 +264,47 @@ contextBridge.exposeInMainWorld("omnigentDesktop", {
         startSystemDictation: () => ipcRenderer.invoke("omnigent:start-system-dictation"),
       }
     : {}),
-  /** The "Show Omnigent from anywhere" shortcut (off by default). */
-  getGlobalShortcut: () => ipcRenderer.invoke("omnigent:get-global-shortcut"),
+  /**
+   * A system-wide shortcut by id: "show" (Show Omnigent from anywhere, off by default, and
+   * the default id) or "floatingComposer" (the New Agent panel, macOS).
+   */
+  getGlobalShortcut: (id) => ipcRenderer.invoke("omnigent:get-global-shortcut", shortcutId(id)),
   /**
    * Saves `{ enabled, accelerator }`, or turns the shortcut off for `{ enabled: false }`,
    * keeping the saved chord. Resolves `{ ok, setting?, error? }`; `ok: false` means the
    * saved setting is unchanged.
    */
-  setGlobalShortcut: ({ enabled, accelerator } = {}) =>
+  setGlobalShortcut: ({ enabled, accelerator } = {}, id) =>
     ipcRenderer.invoke(
       "omnigent:set-global-shortcut",
       enabled !== true && accelerator === undefined
         ? { enabled: false }
         : { enabled: enabled === true, accelerator: String(accelerator ?? "") },
+      shortcutId(id),
     ),
   /**
    * Takes the next chord in the shell, before the page's shortcuts and the menu see it.
    * Resolves its accelerator, or null when Escape or the cancel call ends recording.
    */
-  recordGlobalShortcut: () => ipcRenderer.invoke("omnigent:record-global-shortcut"),
+  recordGlobalShortcut: (id) =>
+    ipcRenderer.invoke("omnigent:record-global-shortcut", shortcutId(id)),
   cancelGlobalShortcutRecording: () =>
     ipcRenderer.invoke("omnigent:cancel-global-shortcut-recording"),
+  /** The opt-in "widen window for the right sidebar" setting and the page's sidebar reports. */
+  rightSidebarWindow: {
+    /** Resolves whether the setting is on. */
+    getWidensWindow: () => ipcRenderer.invoke("omnigent:get-right-sidebar-widens-window"),
+    /** Resolves false when the shell couldn't save it. */
+    setWidensWindow: (enabled) =>
+      ipcRenderer.invoke("omnigent:set-right-sidebar-widens-window", enabled === true),
+    /** The user opened the right sidebar, `width` CSS px wide. Fire-and-forget. */
+    opened: (width) =>
+      ipcRenderer.send("omnigent:right-sidebar-visibility", { open: true, width: Number(width) }),
+    /** The user closed the right sidebar. Fire-and-forget. */
+    closed: () => ipcRenderer.send("omnigent:right-sidebar-visibility", { open: false }),
+    /** Forget the previous session's growth without resizing the window. */
+    reset: () => ipcRenderer.send("omnigent:right-sidebar-visibility", { reset: true }),
+  },
   /** The runner picked during onboarding for this server ("local" |
    *  "remote"), returned once, else null. */
   takeOnboardingRunner: () => ipcRenderer.invoke("omnigent:take-onboarding-runner"),
@@ -224,6 +335,25 @@ contextBridge.exposeInMainWorld("omnigentDesktop", {
   getPathForFile: (file) =>
     ipcRenderer.invoke("omnigent:dropped-file-path", webUtils.getPathForFile(file)),
   /**
+   * The own paths of Files dropped on a terminal whose session runs on this machine, in drop
+   * order, or a refusal code. Only real Files are passed; main checks the host and the items.
+   */
+  terminalLocalPaths: ({ requestId, sessionHostId, files } = {}) => {
+    const items = Array.isArray(files) ? files : [];
+    if (items.length === 0 || !items.every((item) => item instanceof File)) {
+      return Promise.resolve({ ok: false, refused: "invalid_request" });
+    }
+    return ipcRenderer.invoke("omnigent:terminal-local-paths", {
+      requestId,
+      sessionHostId,
+      paths: items.map((item) => webUtils.getPathForFile(item)),
+    });
+  },
+  /** Stop a terminalLocalPaths request this page started. */
+  cancelTerminalLocalPaths: (requestId) => {
+    ipcRenderer.send("omnigent:terminal-local-paths-cancel", requestId);
+  },
+  /**
    * This machine's identity — `{ cliInstalled, hostId }` — read from local
    * config with no subprocess, so it's instant. Lets the SPA recognize "this
    * machine" in the server's host list.
@@ -235,6 +365,14 @@ contextBridge.exposeInMainWorld("omnigentDesktop", {
    * @param {"start" | "stop" | "restart"} action
    */
   controlHost: (action) => ipcRenderer.invoke("omnigent:host-control", action),
+  /** Remote hosts trusted for localhost previews, as `{ server_url, host_id }` entries. */
+  getTrustedRemoteHosts: () => ipcRenderer.invoke("omnigent:get-trusted-remote-hosts"),
+  /** Trust one remote host for localhost previews; resolves `{ ok, hosts?, error? }`. */
+  addTrustedRemoteHost: (serverUrl, hostId) =>
+    ipcRenderer.invoke("omnigent:add-trusted-remote-host", serverUrl, hostId),
+  /** Remove one trusted remote host; resolves `{ ok, hosts?, error? }`. */
+  removeTrustedRemoteHost: (serverUrl, hostId) =>
+    ipcRenderer.invoke("omnigent:remove-trusted-remote-host", serverUrl, hostId),
   /**
    * Desktop feature gates the server can't know about: currently
    * `{ databricksInternalFeatures }` from macOS Managed Preferences, scoped
@@ -252,13 +390,42 @@ contextBridge.exposeInMainWorld("omnigentDesktop", {
     announceSupport: (version) => ipcRenderer.send("omnigent:floating-composer:announce", version),
     /** From the panel: hide it, keeping its draft. */
     dismiss: () => ipcRenderer.send("omnigent:floating-composer:dismiss"),
+    /** From the panel: its composer rendered, so the shell can show it without a loading state. */
+    ready: () => ipcRenderer.send("omnigent:floating-composer:ready"),
     /**
-     * From the panel: open `/c/<id>` or a page it links to in a main window of its server,
-     * then hide. Resolves `{ ok: true }` or
+     * To the panel: it came on screen or took the keyboard again, so its prompt should too.
+     * Returns an unsubscribe function.
+     */
+    onShown: (callback) => {
+      if (typeof callback !== "function") return () => {};
+      const listener = () => callback();
+      ipcRenderer.on("omnigent:floating-composer:shown", listener);
+      return () => ipcRenderer.removeListener("omnigent:floating-composer:shown", listener);
+    },
+    /**
+     * From the panel: open `/c/<id>` or a page it links to in a main window of its server, then
+     * hide. The second argument is retired and always null; a launch's `note` is shown in the
+     * window while the panel posts the message. Resolves `{ ok: true }`, or
      * `{ ok: false, error: "not-composer" | "bad-path" | "window-loading" }`.
      */
-    openInMainWindow: (path) =>
-      ipcRenderer.invoke("omnigent:floating-composer:open-in-main-window", path),
+    openInMainWindow: (path, _message, note) =>
+      ipcRenderer.invoke(
+        "omnigent:floating-composer:open-in-main-window",
+        path,
+        null,
+        note ?? null,
+      ),
+    /**
+     * From a main window: subscribes to the launch notes main sends it, each before the route it
+     * opens, and to their withdrawals. Returns an unsubscribe function.
+     */
+    onLaunchNote: launchNoteSubscriber(),
+    /** From the panel: its message was posted, so the server's copy takes the note's place. */
+    settleLaunchNote: (sessionId, stableId) =>
+      ipcRenderer.send("omnigent:floating-composer:launch-note-settle", { sessionId, stableId }),
+    /** From the panel: the launch gave up on its message, so its note leaves the window. */
+    withdrawLaunchNote: (sessionId, stableId) =>
+      ipcRenderer.send("omnigent:floating-composer:launch-note-withdraw", { sessionId, stableId }),
     /** From the panel: its native file picker opened or closed. */
     filePicker: (state) =>
       ipcRenderer.send(
@@ -481,6 +648,23 @@ contextBridge.exposeInMainWorld("omnigentDesktop", {
   browserSetRecentSessionSwitchSupported: (supported) =>
     ipcRenderer.invoke("omnigent:browser-set-recent-session-switch-supported", { supported }),
   /**
+   * The app chords (physical modifiers plus `code` or `key`) a focused embedded
+   * page should hand to this renderer; an empty list hands over none.
+   * @param {{ key?: string, code?: string, metaKey: boolean, ctrlKey: boolean, altKey: boolean, shiftKey: boolean }[]} chords
+   */
+  browserSetForwardedChords: (chords) =>
+    ipcRenderer.invoke("omnigent:browser-set-forwarded-chords", { chords }),
+  /**
+   * A forwarded app chord from a focused embedded page, as keydown fields.
+   * @param {(payload: Record<string, unknown>) => void} callback
+   * @returns {() => void}
+   */
+  onBrowserForwardedInput: (callback) => {
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on("browser-forwarded-input", listener);
+    return () => ipcRenderer.removeListener("browser-forwarded-input", listener);
+  },
+  /**
    * Subscribe to page links Cmd/Ctrl- or middle-clicked in an embedded browser
    * view (`{conversationId, url}`, where conversationId is the clicked view's id).
    * @param {(payload: { conversationId: string, url: string }) => void} callback
@@ -563,22 +747,23 @@ contextBridge.exposeInMainWorld("omnigentDesktop", {
   openBrowserDevTools: (conversationId) =>
     ipcRenderer.invoke("omnigent:open-browser-devtools", { conversationId }),
   /**
-   * Inspect the user's local Google Chrome profiles for cookies in the site
-   * tree the conversation's view is currently on. Metadata only (profile name +
-   * per-scope counts): no Keychain access and no cookie values. macOS only.
+   * Inspect the user's local Google Chrome profiles for cookies: in the site
+   * tree the conversation's view is currently on (`profiles`), and across every
+   * website (`allSitesProfiles`). Metadata only (profile name + counts): no
+   * Keychain access and no cookie values. macOS only.
    * @param {string} conversationId
-   * @returns {Promise<{ ok: boolean, host?: string, scopes?: string[], profiles?: Array<{ id: string, name: string, cookieCount: number, scopes?: Array<{ host: string, cookieCount: number }> }>, error?: string }>}
+   * @returns {Promise<{ ok: boolean, host?: string, scopes?: string[], profiles?: Array<{ id: string, name: string, cookieCount: number, scopes?: Array<{ host: string, cookieCount: number }> }>, allSitesProfiles?: Array<{ id: string, name: string, cookieCount: number }>, error?: string }>}
    */
   browserChromeCookiePreview: (conversationId) =>
     ipcRenderer.invoke("omnigent:browser-chrome-cookie-preview", { conversationId }),
   /**
-   * Copy ONLY that site's cookies out of one Chrome profile into the
-   * conversation's own (in-memory) session. Decrypts via the Keychain, so the
-   * first import shows a system approval prompt. `expectedHost` must still match
-   * the view's site.
+   * Copy one Chrome profile's cookies into the conversation's own (in-memory)
+   * session. Decrypts via the Keychain, so the first import shows a system
+   * approval prompt.
    * @param {string} conversationId
-   * `scope` is the site tree to copy (the page's host or a parent domain); main
-   * rejects anything that isn't an ancestor of the page.
+   * `scope` is `"*"` for every website, or the site tree to copy (the page's
+   * host or a parent domain); main rejects a site that isn't an ancestor of the
+   * page, and `expectedHost` must then still match the view's site.
    * @param {{ profileId: string, expectedHost: string, scope?: string }} args
    * @returns {Promise<{ ok: boolean, imported?: number, skipped?: number, failed?: number, error?: string }>}
    */
@@ -611,6 +796,8 @@ contextBridge.exposeInMainWorld("omnigentDesktop", {
     ipcRenderer.on("browser-nav-state", listener);
     return () => ipcRenderer.removeListener("browser-nav-state", listener);
   },
+
+  ...designTools,
 
   // ── Design mode (point-and-prompt) ─────────────────────────────────────
   // Toggle the in-page picker + popup. On Send, the SPA gets the submit via

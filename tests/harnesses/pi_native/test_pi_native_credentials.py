@@ -23,6 +23,7 @@ from omnigent.harnesses.pi_native import credentials as creds
 from omnigent.inner._proc import process_alive
 from omnigent.onboarding.providers import ModelInfo
 from tests._helpers.pi_native import seed_pi_own_login_catalog
+from tests._helpers.providers import isolate_provider_resolution
 
 
 @pytest.fixture(autouse=True)
@@ -302,6 +303,37 @@ def test_inline_databricks_gateway_keeps_configured_model_when_listing_fails(
     assert provider.api == "openai-responses"
     assert provider.base_url == "https://wkspc.cloud.databricks.com/ai-gateway/codex/v1"
     assert provider.model == "system.ai.gpt-5"
+    assert not provider.additional_providers
+
+
+def test_inline_mlflow_gemini_keeps_chat_route_when_discovery_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Inline gateways keep their configured wire when discovery is unavailable."""
+    monkeypatch.setattr(creds, "_fetch_pi_model_lists", lambda *_: ([], [], [], []))
+    monkeypatch.setattr(creds, "_is_databricks_ai_gateway_url", lambda _: True)
+    base_url = "https://workspace.example.test/ai-gateway/mlflow/v1"
+    config = {
+        "providers": {
+            "gateway": {
+                "kind": "gateway",
+                "default": "pi",
+                "openai": {
+                    "base_url": base_url,
+                    "api_key": "synthetic-key",
+                    "wire_api": "chat",
+                    "models": {"default": "system.ai.gemini-example"},
+                },
+            }
+        }
+    }
+
+    provider = creds.resolve_pi_native_provider(config_loader=lambda: config)
+
+    assert provider is not None
+    assert provider.api == "openai-completions"
+    assert provider.base_url == base_url
+    assert provider.model == "system.ai.gemini-example"
     assert not provider.additional_providers
 
 
@@ -2600,6 +2632,108 @@ def test_local_kind_override_passes_through_verbatim() -> None:
     assert provider.model == "databricks-gpt-5-4"
 
 
+def _local_ollama_config(kind: str = "local") -> dict[str, object]:
+    return {
+        "providers": {
+            "ollama": {
+                "kind": kind,
+                "default": True,
+                "openai": {
+                    "base_url": "http://ollama.example.test:11434/v1",
+                    "api_key": "local",
+                    "models": {"default": "thinker:27b", "toggle": "switcher:31b"},
+                },
+            }
+        }
+    }
+
+
+def test_local_provider_marks_models_its_endpoint_says_reason(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A local endpoint's model details reach Pi for the launch model and its tiers."""
+    isolate_provider_resolution(monkeypatch, tmp_path)
+    from omnigent.models.model_metadata import (
+        ModelCapability,
+        ModelMetadata,
+        ModelReasoningMetadata,
+        ModelReasoningMode,
+    )
+
+    reasoning = frozenset({ModelCapability.REASONING})
+    asked: list[tuple[str | None, list[str]]] = []
+
+    def _fake_probe(provider, model_ids, **_kwargs):
+        asked.append((provider.base_url, list(model_ids)))
+        return {
+            "thinker:27b": ModelMetadata(
+                supported_capabilities=reasoning,
+                reasoning=ModelReasoningMetadata(efforts=frozenset({"none", "low", "medium"})),
+            ),
+            "switcher:31b": ModelMetadata(
+                supported_capabilities=reasoning,
+                reasoning=ModelReasoningMetadata(
+                    modes=frozenset({ModelReasoningMode.TOGGLE}), efforts=frozenset({"none"})
+                ),
+            ),
+        }
+
+    monkeypatch.setattr(creds.model_catalog, "fetch_ollama_model_metadata", _fake_probe)
+
+    provider = creds.resolve_pi_native_provider(config_loader=_local_ollama_config)
+
+    assert provider is not None
+    assert asked == [("http://ollama.example.test:11434/v1", ["thinker:27b", "switcher:31b"])]
+    models = {
+        model["id"]: model
+        for model in provider.to_models_config()["providers"]["omnigent"]["models"]
+    }
+    assert models["thinker:27b"]["reasoning"] is True
+    assert models["thinker:27b"]["thinkingLevelMap"] == {
+        "off": "none",
+        "minimal": None,
+        "high": None,
+    }
+    assert models["switcher:31b"]["thinkingLevelMap"] == {
+        "off": "none",
+        "minimal": None,
+        "low": None,
+        "high": None,
+    }
+
+
+def test_local_provider_keeps_catalog_metadata_when_endpoint_says_nothing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    isolate_provider_resolution(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        creds.model_catalog, "fetch_ollama_model_metadata", lambda *_args, **_kwargs: {}
+    )
+
+    provider = creds.resolve_pi_native_provider(config_loader=_local_ollama_config)
+
+    assert provider is not None
+    for model in provider.to_models_config()["providers"]["omnigent"]["models"]:
+        assert "reasoning" not in model
+        assert "thinkingLevelMap" not in model
+
+
+@pytest.mark.parametrize("kind", ["key", "gateway"])
+def test_non_local_providers_are_never_probed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, kind: str
+) -> None:
+    isolate_provider_resolution(monkeypatch, tmp_path)
+
+    def _unexpected_probe(*_args, **_kwargs):
+        raise AssertionError("only local providers are probed")
+
+    monkeypatch.setattr(creds.model_catalog, "fetch_ollama_model_metadata", _unexpected_probe)
+
+    provider = creds.resolve_pi_native_provider(config_loader=lambda: _local_ollama_config(kind))
+
+    assert provider is not None
+
+
 def test_databricks_profile_registers_gpt_provider(monkeypatch: pytest.MonkeyPatch) -> None:
     """A Databricks profile exposes cataloged GPT models on their declared protocols."""
     from omnigent.inner import databricks_executor
@@ -3108,8 +3242,9 @@ def _databricks_provider_without_catalog(
         ("system.ai.glm-5-2", "omnigent-openai", "openai-responses"),
         ("databricks-kimi-k3", "omnigent-completions", "openai-completions"),
         ("databricks-gpt-5-5", "omnigent-openai", "openai-responses"),
-        ("system.ai.gemini-3-5-flash", "omnigent-mlflow", "openai-completions"),
+        ("system.ai.gemini-3-5-flash", "omnigent-mlflow", "google-generative-ai"),
         ("databricks-gemini-3-5-flash", "omnigent-completions", "openai-completions"),
+        ("system.ai.llama-4-maverick", "omnigent-mlflow", "openai-completions"),
         ("databricks-llama-4-maverick", "omnigent-completions", "openai-completions"),
         ("databricks-deepseek-v3", "omnigent-completions", "openai-completions"),
     ],
@@ -3128,8 +3263,26 @@ def test_uncataloged_non_claude_model_routed_by_family(
     provider = _databricks_provider_without_catalog(monkeypatch, model)
 
     cfg = provider.to_models_config()
-    assert [m["id"] for m in cfg["providers"][expected_provider]["models"]] == [model]
-    assert cfg["providers"][expected_provider]["api"] == expected_api
+    serving = cfg["providers"][expected_provider]
+    assert [m["id"] for m in serving["models"]] == [model]
+    if expected_api == "google-generative-ai":
+        assert creds.databricks_pi_surface_for_model(model) is creds.DatabricksPiSurface.GEMINI
+        assert serving["api"] == "openai-completions"
+        assert serving["baseUrl"] == "https://wkspc.example.com/ai-gateway/mlflow/v1"
+        assert serving["authHeader"] is True
+        assert serving["apiKey"] == provider.api_key
+        assert serving["models"][0]["api"] == expected_api
+        assert (
+            serving["models"][0]["baseUrl"] == "https://wkspc.example.com/ai-gateway/gemini/v1beta"
+        )
+        assert json.dumps(serving).count(model) == 1
+    else:
+        assert serving["api"] == expected_api
+        if model.startswith("system.ai.llama-"):
+            assert creds.databricks_pi_surface_for_model(model) is creds.DatabricksPiSurface.MLFLOW
+        if model.startswith("databricks-gemini-"):
+            surface = creds.databricks_pi_surface_for_model(model)
+            assert surface is creds.DatabricksPiSurface.COMPLETIONS
     # The Claude-only primary must not also offer it.
     assert cfg["providers"]["omnigent"]["models"] == []
     assert provider.unroutable_model_warning() is None
@@ -3388,6 +3541,7 @@ def test_databricks_builders_carry_reachable_surfaces(monkeypatch: pytest.Monkey
         creds.DatabricksPiSurface.RESPONSES: "https://wkspc.example.com/ai-gateway/codex/v1",
         creds.DatabricksPiSurface.COMPLETIONS: "https://wkspc.example.com/serving-endpoints",
         creds.DatabricksPiSurface.MLFLOW: "https://wkspc.example.com/ai-gateway/mlflow/v1",
+        creds.DatabricksPiSurface.GEMINI: "https://wkspc.example.com/ai-gateway/gemini/v1beta",
     }
 
 
@@ -4609,3 +4763,41 @@ def test_global_agent_root_uses_launch_environment_and_workspace(
     if not expected.is_absolute():
         expected = tmp_path / expected
     assert creds.global_pi_agent_dir(env=env, workspace=tmp_path) == expected
+
+
+def test_uncataloged_gpt_without_none_effort_maps_levels(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The family fallback entry carries the same level map as a cataloged one."""
+    provider = _databricks_provider_without_catalog(monkeypatch, "databricks-gpt-6-2-astra")
+
+    cfg = provider.to_models_config()
+
+    [entry] = [
+        model
+        for payload in cfg["providers"].values()
+        for model in payload["models"]
+        if model["id"] == "databricks-gpt-6-2-astra"
+    ]
+    assert entry["reasoning"] is True
+    assert entry["thinkingLevelMap"] == {
+        "off": None,
+        "minimal": None,
+        "xhigh": "xhigh",
+        "max": "max",
+    }
+
+
+def test_selected_gpt_without_none_effort_on_openai_primary_maps_levels() -> None:
+    """An unlisted model appended to a non-gateway primary still gets the level map."""
+    provider = creds.PiProviderConfig(
+        provider_id="omnigent",
+        base_url="https://llm.example.com/v1",
+        api="openai-responses",
+        model="gpt-6-2-astra",
+        api_key="sk-test",
+        auth_header=False,
+    )
+
+    [entry] = provider.to_models_config()["providers"]["omnigent"]["models"]
+
+    assert entry["reasoning"] is True
+    assert entry["thinkingLevelMap"]["off"] is None
