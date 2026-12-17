@@ -6029,7 +6029,22 @@ async def test_restart_stopped_role_sandbox(
         loser_done = asyncio.Event()
         monkeypatch.setattr(app.state.role_sessions, "create", race)
         monkeypatch.setattr(routes_core, "_run_managed_launch", launch_loser_first)
+    factory_progress = []
+    if state == "stop_when_archived":
+        loop = asyncio.get_running_loop()
+        loop_thread = threading.get_ident()
+
+        def build_launcher():
+            if threading.get_ident() != loop_thread:
+                ready = threading.Event()
+                loop.call_soon_threadsafe(ready.set)
+                factory_progress.append(ready.wait(timeout=budget(5)))
+            return launcher
+
+        app.state.sandbox_config.default.launcher_factory = build_launcher
     new = await start()
+    if state == "stop_when_archived":
+        assert factory_progress and all(factory_progress)
     assert new.id != old.id
     if state == "concurrent":
         assert len(launcher.provisioned_names) == 2

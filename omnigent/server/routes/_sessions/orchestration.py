@@ -192,6 +192,7 @@ from omnigent.server.launch_resolver import (
     _derive_terminal_launch_args_from_spec,
     resolve_launch_harness,
 )
+from omnigent.server.launcher_executor import run_launcher_call
 from omnigent.server.managed_hosts import (
     MANAGED_REPO_LABEL_KEY,
     REQUESTED_HOST_ID_LABEL_KEY,
@@ -6171,7 +6172,8 @@ async def _run_managed_launch(
             if (
                 candidate is not None
                 and not locally_busy(candidate[0])
-                and archive_stop_policy(candidate[1], sandbox_config) is None
+                and await run_launcher_call(archive_stop_policy, candidate[1], sandbox_config)
+                is None
             ):
                 previous, host = candidate
                 handoff = partial(
