@@ -40,6 +40,7 @@ from omnigent.server.auth import (
     RESERVED_USER_LOCAL,
     AuthProvider,
     canonical_grantee_id,
+    effective_admin,
 )
 from omnigent.server.feature_flags import Feature
 from omnigent.server.managed_hosts import is_repo_workspace
@@ -128,7 +129,32 @@ def owns_scheduled_task(
     )
 
 
-ScheduledTaskViewerRole = Literal["owner", "viewer"]
+# ``admin``: an admin on another user's automation; see admin_manages_scheduled_task.
+ScheduledTaskViewerRole = Literal["owner", "viewer", "admin"]
+
+
+def admin_manages_scheduled_task(
+    request: HTTPConnection,
+    task: ScheduledTask,
+    caller_id: str | None,
+    permission_store: PermissionStore | None,
+) -> bool:
+    """Whether the caller is an admin who may read, pause, resume and delete *task*.
+
+    Covers another user's live automation, for a person's request with the admin
+    view on; an agent tool never acts as an admin. Editing, Run now, cloning and
+    sharing stay owner-only: a run uses its owner's identity and connections.
+    Blocking: call off the loop.
+    """
+    return (
+        caller_id is not None
+        and permission_store is not None
+        and task.state != "deleted"
+        and task.kind == "automation"
+        and not owns_scheduled_task(task, caller_id)
+        and not request_from_agent(request)
+        and effective_admin(permission_store.is_admin(caller_id))
+    )
 
 
 def scheduled_task_viewer_role(
