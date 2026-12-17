@@ -1807,6 +1807,20 @@ def create_runner_app(
         )
         return entry if provenance[1] == selected else None
 
+    def _selected_session_spec_entry(
+        session_id: str, harness: str | None = None
+    ) -> _SpecEntry | None:
+        """The gated cached spec, unless it was selected for another sub-agent name.
+
+        A parent cached before the child's name was known (e.g. during a
+        metadata outage) must not serve that child. In-memory lookups only.
+        """
+        entry = _gated_session_spec_entry(session_id, harness)
+        name = _session_sub_agent_names.get(session_id)
+        if entry is not None and name and not _cached_entry_selected_for(session_id, entry, name):
+            return None
+        return entry
+
     # session_id → effective revision of the bundle and MCP selections
     _session_agent_revisions: dict[str, str] = {}
     _session_snapshot_cache: dict[str, _SessionSnapshot] = {}  # session_id → snapshot
@@ -3194,6 +3208,10 @@ def create_runner_app(
                 session_id, sub_agent_name, snapshot.status_code
             )
         error = _sub_agent_unresolved_error(session_id, sub_agent_name, parent_entry)
+        # A parent cached for this session before the refusal must not serve it.
+        _session_spec_cache.pop(session_id, None)
+        _session_spec_start_harness.pop(session_id, None)
+        _session_spec_sub_agent.pop(session_id, None)
         if _session_cache_generation_is_current(session_id, generation):
             _session_sub_agent_refusals[session_id] = _SubAgentRefusal(
                 sub_agent_name=sub_agent_name,
@@ -7077,7 +7095,8 @@ def create_runner_app(
                     detail = _client_safe_error_detail(exc, context="turn setup")
                     error = {"message": f"turn setup failed: {detail}"}
                     if isinstance(exc, _SubAgentMetadataUnavailableError):
-                        # Retryable: the session may be a mirror whose labels were unreadable.
+                        # The turn fails, but with internal_error so callers can tell an
+                        # unreadable-metadata failure (worth retrying) from a refusal.
                         error["code"] = exc.code
                 if not handed_off[0]:
                     identity = _input_identity(msg_body)
@@ -7709,7 +7728,7 @@ def create_runner_app(
                     ),
                     sub_agent_name=_sub_agent_name,
                     cwd=await _session_runtime_cwd(conv_id),
-                    effective_spec_entry=_gated_session_spec_entry(conv_id, harness_name),
+                    effective_spec_entry=_selected_session_spec_entry(conv_id, harness_name),
                     on_unresolved_sub_agent=functools.partial(
                         _reject_unresolved_sub_agent, generation=spec_cache_generation
                     ),
@@ -10082,7 +10101,7 @@ def create_runner_app(
             _session_workspace_cache[session_id] = snapshot.workspace
 
     async def _resolve_session_spec_entry(session_id: str) -> _SpecEntry | None:
-        if (cached_entry := _gated_session_spec_entry(session_id)) is not None:
+        if (cached_entry := _selected_session_spec_entry(session_id)) is not None:
             return cached_entry
         if spec_resolver is None:
             _session_spec_cache[session_id] = None
@@ -10092,7 +10111,7 @@ def create_runner_app(
         lock = _session_spec_locks.setdefault(session_id, asyncio.Lock())
         generation = _session_cache_generation(session_id)
         async with lock:
-            if (cached_entry := _gated_session_spec_entry(session_id)) is not None:
+            if (cached_entry := _selected_session_spec_entry(session_id)) is not None:
                 return cached_entry
             snapshot = await _session_snapshot(session_id)
             if not snapshot.ok:

@@ -285,8 +285,9 @@ class _ScriptedMirrorSnapshotServer(NullServerClient):
     """Session GETs for a Claude Code mirror whose metadata is not ready at first.
 
     :param first: ``"outage"`` answers the first GET with HTTP 503;
-        ``"malformed"`` with an unparseable HTTP 200 body; ``"unlabelled"``
-        answers it before the mirror labels are stamped.
+        ``"malformed"`` with an unparseable HTTP 200 body; ``"no-agent-id"``
+        with a 200 that names no agent; ``"unlabelled"`` answers it before
+        the mirror labels are stamped.
     """
 
     def __init__(self, first: str) -> None:
@@ -303,6 +304,10 @@ class _ScriptedMirrorSnapshotServer(NullServerClient):
             return _OutageResp()
         if self._first == "malformed" and not ready:
             return _MalformedResp()
+        if self._first == "no-agent-id" and not ready:
+            return _SubAgentSnapshotServer._Resp(
+                {"sub_agent_name": "general-purpose", "created_at": 0, "labels": {}}
+            )
         return _SubAgentSnapshotServer._Resp(
             {
                 "agent_id": PARENT_AGENT_ID,
@@ -341,7 +346,7 @@ class _OutageResp:
         raise RuntimeError("HTTP 503")
 
 
-@pytest.mark.parametrize("first", ["outage", "malformed", "unlabelled"])
+@pytest.mark.parametrize("first", ["outage", "malformed", "no-agent-id", "unlabelled"])
 @pytest.mark.asyncio
 async def test_mirror_is_not_refused_when_its_metadata_lags(first: str) -> None:
     """A native transcript mirror is never refused for metadata it could not read yet.
@@ -360,7 +365,7 @@ async def test_mirror_is_not_refused_when_its_metadata_lags(first: str) -> None:
         server_client=server,  # type: ignore[arg-type]
     )
     async with _runner_client(app) as client:
-        if first in ("outage", "malformed"):
+        if first in ("outage", "malformed", "no-agent-id"):
             body = {
                 "session_id": MIRROR_SESSION_ID,
                 "agent_id": PARENT_AGENT_ID,
@@ -556,6 +561,8 @@ async def test_parent_cached_before_the_child_name_is_known_is_refused() -> None
     async with _runner_client(app) as client:
         first = await client.post(f"/v1/sessions/{CHILD_SESSION_ID}/events", json=turn_body)
         assert first.status_code == 202, first.text
+        # Intended: without readable metadata the runner can't know this is a
+        # sub-agent session, so the first turn runs as a top-level session.
         assert (await settled_status())["status"] == "idle"
         spawned = len(pm.get_client_calls)
 

@@ -16,6 +16,7 @@ from omnigent.runner import create_runner_app
 from omnigent.runner._entry import _AgentSpecCache, _session_spec_resolver, _SessionSpecWorkdirs
 from omnigent.runner.session_init_protocol import build_runner_session_init_payload
 from omnigent.spec.types import AgentSpec, ExecutorSpec
+from omnigent.terminals import TerminalRegistry
 from tests._helpers.session import bundle_files
 from tests.runner.conftest import (
     _FakeProcessManager,
@@ -328,3 +329,153 @@ async def test_redeclaring_the_child_lets_session_init_recover() -> None:
         recovered = await client.post("/v1/sessions", json=_init_body("rev-2"))
         assert recovered.status_code == 201, recovered.text
     assert resolver_calls == 2
+
+
+DECLARED_NAME = "worker"
+PARENT_WITH_CHILD_BUNDLE = bundle_files(
+    {
+        "config.yaml": (
+            b"spec_version: 1\nname: polly\nexecutor:\n  config:\n    harness: claude-sdk\n"
+            b"tools:\n  agents:\n    - worker\n"
+        ),
+        "agents/worker/config.yaml": (
+            b"spec_version: 1\nname: worker\nexecutor:\n  config:\n    harness: hermes\n"
+        ),
+    }
+)
+
+
+@pytest.mark.parametrize(
+    ("sub_agent_name", "labels"),
+    [(DECLARED_NAME, {}), ("general-purpose", MIRROR_LABELS)],
+    ids=["resolved-child", "mirror"],
+)
+@pytest.mark.asyncio
+async def test_healthy_sub_agent_reuses_its_cached_spec(
+    tmp_path: Path, sub_agent_name: str, labels: dict[str, str]
+) -> None:
+    """A resolved child and a mirror download their bundle once, however often they are read.
+
+    Guards the cached-spec check against a miss on healthy sessions, which
+    would download and extract the bundle on every resource read.
+
+    :param sub_agent_name: The session's sub-agent name.
+    :param labels: The session's labels.
+    """
+    downloads = 0
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal downloads
+        path = request.url.path
+        if path == f"/v1/sessions/{SESSION_ID}":
+            return httpx.Response(
+                200,
+                json={
+                    "agent_id": PARENT_AGENT_ID,
+                    "sub_agent_name": sub_agent_name,
+                    "created_at": 0,
+                    "workspace": None,
+                    "labels": labels,
+                },
+            )
+        if path == f"/v1/sessions/{SESSION_ID}/agent/contents":
+            downloads += 1
+            return httpx.Response(200, content=PARENT_WITH_CHILD_BUNDLE)
+        return httpx.Response(200, json={})
+
+    workdirs = _SessionSpecWorkdirs()
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="http://server.test"
+    ) as server:
+        app = create_runner_app(
+            process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),  # type: ignore[arg-type]
+            spec_resolver=_session_spec_resolver(
+                server, _AgentSpecCache(tmp_path / "bundle-cache"), workdirs
+            ),
+            spec_workdir_cleanup=workdirs.release,
+            spec_workdir_discard=workdirs.discard,
+            server_client=server,
+        )
+        async with _runner_client(app) as client:
+            for _ in range(3):
+                read = await client.get(f"/v1/sessions/{SESSION_ID}/resources")
+                assert read.status_code == 200, read.text
+    assert downloads == 1
+
+
+@pytest.mark.asyncio
+async def test_parent_cached_during_an_outage_never_serves_the_refused_child(
+    tmp_path: Path,
+) -> None:
+    """Once a child is refused, a parent cached before its name was known serves nothing.
+
+    A metadata outage hides ``sub_agent_name``, so the first turn caches the
+    parent. After recovery the next turn refuses the child. Terminal ensure
+    and resource reads must then refuse too, rather than reuse the parent,
+    and do so without downloading the bundle again.
+    """
+    requests: Counter[str] = Counter()
+    metadata_up = False
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == f"/v1/sessions/{SESSION_ID}":
+            requests["session"] += 1
+            if not metadata_up:
+                return httpx.Response(503)
+            return httpx.Response(
+                200,
+                json={
+                    "agent_id": PARENT_AGENT_ID,
+                    "sub_agent_name": STALE_NAME,
+                    "parent_session_id": "conv_parent",
+                    "created_at": 0,
+                    "workspace": None,
+                    "labels": {},
+                },
+            )
+        if path == f"/v1/sessions/{SESSION_ID}/agent/contents":
+            requests["contents"] += 1
+            return httpx.Response(200, content=PARENT_BUNDLE)
+        return httpx.Response(200, json={})
+
+    pm = _FakeProcessManager(
+        _ScriptedHarnessClient(
+            [
+                _sse({"type": "response.created", "response": {"id": "r1"}}),
+                _sse({"type": "response.completed", "response": {"id": "r1"}}),
+            ]
+        )
+    )
+    workdirs = _SessionSpecWorkdirs()
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="http://server.test"
+    ) as server:
+        app = create_runner_app(
+            process_manager=pm,  # type: ignore[arg-type]
+            spec_resolver=_session_spec_resolver(
+                server, _AgentSpecCache(tmp_path / "bundle-cache"), workdirs
+            ),
+            spec_workdir_cleanup=workdirs.release,
+            spec_workdir_discard=workdirs.discard,
+            server_client=server,
+            terminal_registry=TerminalRegistry(),
+        )
+        async with _runner_client(app) as client:
+            # The outage hides the child's name, so this turn runs as the parent.
+            assert await _turn_outcome(app, client, pm, "rev-1") == "claude-sdk"
+            metadata_up = True
+            assert await _turn_outcome(app, client, pm, "rev-1") == "failed:sub_agent_unresolved"
+            spawned = len(pm.get_client_calls)
+
+            before = requests.copy()
+            ensure = await client.post(
+                f"/v1/sessions/{SESSION_ID}/resources/terminals",
+                json={"terminal": "hermes", "session_key": "main", "ensure_native_terminal": True},
+            )
+            assert ensure.status_code == 410, ensure.text
+            assert ensure.json()["error"]["code"] == "sub_agent_unresolved"
+            read = await client.get(f"/v1/sessions/{SESSION_ID}/resources")
+            assert read.status_code == 410, read.text
+            assert requests["contents"] == before["contents"], "the bundle was fetched again"
+    assert len(pm.get_client_calls) == spawned, "a refused child started a harness"
