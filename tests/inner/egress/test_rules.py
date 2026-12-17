@@ -448,6 +448,10 @@ def test_http_path_matching_rejects_dot_segments_but_allows_inline_dots() -> Non
         "/repos/myorg/..%2F..%2Fadmin",
         "/repos/myorg/..%5Cadmin",
         "/repos/myorg/./repo",
+        "/repos/myorg/..;/admin",
+        "/repos/myorg/..;v=1/admin",
+        "/repos/myorg/%2e%2e;/admin",
+        "/repos/myorg/..%3b/admin",
     ):
         assert check_request(rules, "GET", "api.example.com", traversal) is False, traversal
 

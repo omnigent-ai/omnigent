@@ -98,6 +98,7 @@ def h2_client_exchange(
     request_body: bytes = b"",
     request_trailers: list[tuple[str, str]] | None = None,
     on_data: Callable[[bytes], None] | None = None,
+    reset_code_out: list[int] | None = None,
 ) -> tuple[dict[str, str], bytes, dict[str, str]]:
     """Open an HTTP/2 CONNECT MITM tunnel and exchange one request/response stream."""
     sock = socket.create_connection(("127.0.0.1", proxy_port), timeout=10)
@@ -178,11 +179,14 @@ def h2_client_exchange(
                         resp_trailers = dict(event.headers)
                     elif isinstance(event, h2.events.WindowUpdated):
                         _pump_outbound()
+                    elif isinstance(event, h2.events.StreamReset):
+                        if reset_code_out is not None:
+                            reset_code_out.append(int(event.error_code))
+                        done = True
                     elif isinstance(
                         event,
                         (
                             h2.events.StreamEnded,
-                            h2.events.StreamReset,
                             h2.events.ConnectionTerminated,
                         ),
                     ):
@@ -271,6 +275,141 @@ def h2_client_multi_stream_exchange(
                 (headers_by_sid[sid], bytes(bodies_by_sid[sid]), trailers_by_sid[sid])
                 for sid in stream_order
             ]
+        finally:
+            tls.close()
+    finally:
+        sock.close()
+
+
+def h2_client_reset_and_continue(
+    proxy_port: int,
+    connect_target: str,
+    server_hostname: str,
+    ca_bundle_path: Path,
+    first_headers: list[tuple[str, str]],
+    second_headers: list[tuple[str, str]],
+    *,
+    wait_before_reset: Callable[[], None],
+) -> tuple[dict[str, str], bytes]:
+    """Open stream 1, cancel it via RST_STREAM after *wait_before_reset*, then run stream 3."""
+    sock = socket.create_connection(("127.0.0.1", proxy_port), timeout=10)
+    try:
+        sock.sendall(
+            f"CONNECT {connect_target} HTTP/1.1\r\nHost: {connect_target}\r\n\r\n".encode()
+        )
+        head = b""
+        while b"\r\n\r\n" not in head:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            head += chunk
+        assert head.startswith(b"HTTP/1.1 200"), f"CONNECT rejected: {head!r}"
+
+        ctx = ssl.create_default_context(cafile=str(ca_bundle_path))
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.set_alpn_protocols(["h2"])
+        tls = ctx.wrap_socket(sock, server_hostname=server_hostname)
+        try:
+            conn = h2.connection.H2Connection(
+                config=h2.config.H2Configuration(client_side=True, header_encoding="utf-8")
+            )
+            conn.initiate_connection()
+            sid1 = conn.get_next_available_stream_id()
+            conn.send_headers(sid1, first_headers, end_stream=True)
+            tls.sendall(conn.data_to_send())
+
+            wait_before_reset()
+            conn.reset_stream(sid1, error_code=h2.errors.ErrorCodes.CANCEL)
+            sid2 = conn.get_next_available_stream_id()
+            conn.send_headers(sid2, second_headers, end_stream=True)
+            tls.sendall(conn.data_to_send())
+
+            resp_headers: dict[str, str] = {}
+            resp_body = bytearray()
+            done = False
+            while not done:
+                data = tls.recv(65536)
+                if not data:
+                    break
+                for event in conn.receive_data(data):
+                    if isinstance(event, h2.events.ResponseReceived) and event.stream_id == sid2:
+                        resp_headers = dict(event.headers)
+                    elif isinstance(event, h2.events.DataReceived):
+                        if event.stream_id == sid2:
+                            resp_body.extend(event.data)
+                        if event.flow_controlled_length > 0:
+                            conn.acknowledge_received_data(
+                                event.flow_controlled_length, event.stream_id
+                            )
+                    elif (
+                        isinstance(event, h2.events.StreamEnded) and event.stream_id == sid2
+                    ) or isinstance(event, h2.events.ConnectionTerminated):
+                        done = True
+                out = conn.data_to_send()
+                if out:
+                    tls.sendall(out)
+            return resp_headers, bytes(resp_body)
+        finally:
+            tls.close()
+    finally:
+        sock.close()
+
+
+def h2_client_reset_buffered_upload(
+    proxy_port: int,
+    connect_target: str,
+    server_hostname: str,
+    ca_bundle_path: Path,
+    request_headers: list[tuple[str, str]],
+    payload: bytes,
+) -> int:
+    """Send *payload*, cancel via RST_STREAM, and return the final connection send window."""
+    sock = socket.create_connection(("127.0.0.1", proxy_port), timeout=10)
+    try:
+        sock.sendall(
+            f"CONNECT {connect_target} HTTP/1.1\r\nHost: {connect_target}\r\n\r\n".encode()
+        )
+        head = b""
+        while b"\r\n\r\n" not in head:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            head += chunk
+        assert head.startswith(b"HTTP/1.1 200"), f"CONNECT rejected: {head!r}"
+
+        ctx = ssl.create_default_context(cafile=str(ca_bundle_path))
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.set_alpn_protocols(["h2"])
+        tls = ctx.wrap_socket(sock, server_hostname=server_hostname)
+        try:
+            tls.settimeout(2.0)
+            conn = h2.connection.H2Connection(
+                config=h2.config.H2Configuration(client_side=True, header_encoding="utf-8")
+            )
+            conn.initiate_connection()
+            sid = conn.get_next_available_stream_id()
+            conn.send_headers(sid, request_headers, end_stream=False)
+            pos = 0
+            while pos < len(payload):
+                chunk_len = min(len(payload) - pos, conn.max_outbound_frame_size)
+                conn.send_data(sid, payload[pos : pos + chunk_len], end_stream=False)
+                pos += chunk_len
+            conn.reset_stream(sid, error_code=h2.errors.ErrorCodes.CANCEL)
+            tls.sendall(conn.data_to_send())
+
+            # Drain server SETTINGS + WINDOW_UPDATE frames until connection window recovers.
+            while conn.outbound_flow_control_window < 65535:
+                try:
+                    data = tls.recv(65536)
+                except TimeoutError:
+                    break
+                if not data:
+                    break
+                conn.receive_data(data)
+                out = conn.data_to_send()
+                if out:
+                    tls.sendall(out)
+            return int(conn.outbound_flow_control_window)
         finally:
             tls.close()
     finally:

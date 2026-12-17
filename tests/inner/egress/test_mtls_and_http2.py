@@ -53,6 +53,8 @@ from tests._helpers.egress_ca import prepare_isolated_egress_ca
 from tests._helpers.egress_h2 import (
     h2_client_exchange,
     h2_client_multi_stream_exchange,
+    h2_client_reset_and_continue,
+    h2_client_reset_buffered_upload,
     resolve_to_ips,
     unused_tcp_port,
 )
@@ -199,11 +201,32 @@ def test_parser_rejects_invalid_mtls_entries(bad_entry: dict[str, object]) -> No
         "168.63.129.16/32",
         "::/0",
         "::ffff:10.0.0.0/104",
+        "64:ff9b::/96",
+        "64:ff9b::/64",
+        "64:ff9b::7f00:1/128",
+        "64:ff9b::a9fe:a9fe/128",
+        "64:ff9b::a83f:8110/128",
     ],
 )
 def test_parse_allowed_cidrs_rejects_overlap_and_mapped_ranges(blocked_cidr: str) -> None:
     with pytest.raises(OmnigentError, match="blocked or unrestricted"):
         parse_allowed_cidrs([blocked_cidr], label="test")
+
+
+def test_nat64_addresses_are_blocked_and_not_public() -> None:
+    import ipaddress
+
+    from omnigent.inner.tcp_egress_policy import is_blocked_tcp_address, is_public_tcp_address
+
+    for addr_str in (
+        "64:ff9b::a9fe:a9fe",
+        "64:ff9b::7f00:1",
+        "64:ff9b::a00:1",
+        "64:ff9b:1::a9fe:a9fe",
+    ):
+        addr = ipaddress.ip_address(addr_str)
+        assert is_blocked_tcp_address(addr) is True
+        assert is_public_tcp_address(addr) is False
 
 
 def test_parser_mtls_allowed_cidrs_wires_shared_validator() -> None:
@@ -680,6 +703,25 @@ def test_h2_authority_binding_and_grpc_error_formatting() -> None:
         connect_port=444,
     )
     assert mixed_ct.is_grpc is False
+
+    # Spaces or non-token chars in :method or spaces in :path must be rejected so
+    # HTTP/1.1 fallback cannot splice extra tokens into the upstream request line.
+    for bad_method, bad_path in (
+        (b"GET /admin HTTP/1.1 X", b"/allowed"),
+        (b"GET/POST", b"/allowed"),
+        (b"GET", b"/allowed HTTP/1.1"),
+    ):
+        with pytest.raises(H2RequestRejected):
+            validate_h2_request_headers(
+                [
+                    (b":method", bad_method),
+                    (b":scheme", b"https"),
+                    (b":authority", b"cache.internal.example.com:444"),
+                    (b":path", bad_path),
+                ],
+                connect_host="cache.internal.example.com",
+                connect_port=444,
+            )
 
     with pytest.raises(ValueError, match="forbidden delimiter"):
         parse_h2_authority("user@cache.internal.example.com:444")
@@ -1580,22 +1622,26 @@ async def test_proxy_h2_upstream_dial_errors_and_goaway_and_reset(
     proxy_goaway_port = await proxy_goaway.start_tcp()
     monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", resolve_to_ips(["127.0.0.1"]))
     try:
+        reset_codes: list[int] = []
         hdrs_rst, _, _ = await asyncio.to_thread(
-            h2_client_exchange,
-            proxy_goaway_port,
-            f"{host}:{goaway_port}",
-            host,
-            proxy_bundle,
-            [
-                (":method", "POST"),
-                (":scheme", "https"),
-                (":authority", f"{host}:{goaway_port}"),
-                (":path", "/pkg.Svc/Reset"),
-                ("content-type", "application/grpc"),
-            ],
+            lambda: h2_client_exchange(
+                proxy_goaway_port,
+                f"{host}:{goaway_port}",
+                host,
+                proxy_bundle,
+                [
+                    (":method", "POST"),
+                    (":scheme", "https"),
+                    (":authority", f"{host}:{goaway_port}"),
+                    (":path", "/pkg.Svc/Reset"),
+                    ("content-type", "application/grpc"),
+                ],
+                reset_code_out=reset_codes,
+            )
         )
         assert hdrs_rst == {}
         assert reset_seen.is_set()
+        assert reset_codes == [int(h2.errors.ErrorCodes.CANCEL)]
 
         # Graceful GOAWAY(NO_ERROR) must let the accepted stream complete its response.
         hdrs_ga, body_ga, trailers_ga = await asyncio.to_thread(
@@ -1833,6 +1879,219 @@ async def test_proxy_h2_client_falls_back_to_http1_only_upstream_and_pins_fallba
         await proxy.stop()
         upstream.close()
         await upstream.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_proxy_h2_fallback_limits_cancellation_truncation_and_window_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify HTTP/1.1 fallback body cap (413), RST_STREAM cancellation during upstream
+    head wait, truncated chunked response reset, and client connection send-window
+    recovery when a buffered HTTP/2 upload is cancelled.
+    """
+    import threading
+
+    from omnigent.inner.egress import http2 as egress_http2
+
+    proxy_ca_cert, proxy_ca_key = ensure_ca(cache_dir=tmp_path / "proxy-ca")
+    proxy_bundle = ensure_ca_bundle(proxy_ca_cert, cache_dir=tmp_path / "proxy-ca")
+
+    up_ca, up_ca_key, up_ca_path = generate_mtls_ca(tmp_path / "edge-ca", "edge-ca")
+    host = "edge.internal.example.com"
+    srv_cert, srv_key = issue_mtls_leaf(
+        tmp_path / "edge-ca",
+        up_ca,
+        up_ca_key,
+        common_name=host,
+        dns_names=(host,),
+        client_auth=False,
+    )
+
+    # Part A: HTTP/1.1 upstream for 413 cap, RST_STREAM head-wait cancel, and truncation.
+    seen_paths: list[str] = []
+    slow_head_started = threading.Event()
+    slow_head_closed = asyncio.Event()
+
+    async def _edge_h1_upstream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        try:
+            raw_head = await reader.readuntil(b"\r\n\r\n")
+            req_path = raw_head.decode("latin-1").splitlines()[0].split(" ", 2)[1]
+            seen_paths.append(req_path)
+            if req_path == "/slow-head":
+                slow_head_started.set()
+                # Wait for the proxy to close the upstream socket after client RST_STREAM.
+                try:
+                    await asyncio.wait_for(reader.read(1), timeout=5)
+                finally:
+                    slow_head_closed.set()
+                return
+            if req_path == "/truncated-chunk":
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                    b"5\r\nhello\r\n"
+                )
+                await writer.drain()
+                return
+            body = b"EDGE_OK"
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Length: "
+                + str(len(body)).encode("ascii")
+                + b"\r\nConnection: close\r\n\r\n"
+                + body
+            )
+            await writer.drain()
+        finally:
+            writer.close()
+
+    h1_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    h1_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    h1_ctx.load_cert_chain(certfile=str(srv_cert), keyfile=str(srv_key))
+    h1_ctx.set_alpn_protocols(["http/1.1"])
+    h1_srv = await asyncio.start_server(_edge_h1_upstream, "127.0.0.1", 0, ssl=h1_ctx)
+    h1_port = h1_srv.sockets[0].getsockname()[1]
+
+    monkeypatch.setattr(egress_http2, "_MAX_HTTP1_FALLBACK_BODY_BYTES", 1024)
+    proxy_h1 = EgressProxy(
+        parse_rules([f"* {host}:{h1_port}/**"]),
+        proxy_ca_cert,
+        proxy_ca_key,
+        upstream_ca_bundle=up_ca_path,
+        block_private_destinations=False,
+    )
+    proxy_h1_port = await proxy_h1.start_tcp()
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", resolve_to_ips(["127.0.0.1"]))
+
+    try:
+        # 1. Oversized POST body rejected with 413 without forwarding request upstream.
+        hdrs_413, _, _ = await asyncio.to_thread(
+            h2_client_exchange,
+            proxy_h1_port,
+            f"{host}:{h1_port}",
+            host,
+            proxy_bundle,
+            [
+                (":method", "POST"),
+                (":scheme", "https"),
+                (":authority", f"{host}:{h1_port}"),
+                (":path", "/too-big"),
+            ],
+            b"z" * 2048,
+        )
+        assert hdrs_413[":status"] == "413"
+        assert "/too-big" not in seen_paths
+
+        # 2. Client RST_STREAM while upstream withholds response headers closes upstream promptly.
+        hdrs_ok, body_ok = await asyncio.to_thread(
+            lambda: h2_client_reset_and_continue(
+                proxy_h1_port,
+                f"{host}:{h1_port}",
+                host,
+                proxy_bundle,
+                [
+                    (":method", "GET"),
+                    (":scheme", "https"),
+                    (":authority", f"{host}:{h1_port}"),
+                    (":path", "/slow-head"),
+                ],
+                [
+                    (":method", "GET"),
+                    (":scheme", "https"),
+                    (":authority", f"{host}:{h1_port}"),
+                    (":path", "/fast-ok"),
+                ],
+                wait_before_reset=lambda: slow_head_started.wait(timeout=5),
+            )
+        )
+        await asyncio.wait_for(slow_head_closed.wait(), timeout=5)
+        assert hdrs_ok[":status"] == "200"
+        assert body_ok == b"EDGE_OK"
+
+        # 3. Truncated chunked response resets stream with INTERNAL_ERROR instead of clean EOF.
+        trunc_resets: list[int] = []
+        hdrs_t, body_t, _ = await asyncio.to_thread(
+            lambda: h2_client_exchange(
+                proxy_h1_port,
+                f"{host}:{h1_port}",
+                host,
+                proxy_bundle,
+                [
+                    (":method", "GET"),
+                    (":scheme", "https"),
+                    (":authority", f"{host}:{h1_port}"),
+                    (":path", "/truncated-chunk"),
+                ],
+                reset_code_out=trunc_resets,
+            )
+        )
+        assert hdrs_t[":status"] == "200"
+        assert body_t == b"hello"
+        assert trunc_resets == [int(h2.errors.ErrorCodes.INTERNAL_ERROR)]
+    finally:
+        await proxy_h1.stop()
+        h1_srv.close()
+        await h1_srv.wait_closed()
+
+    # Part B: HTTP/2 upstream with zero stream window; cancelling buffered upload restores window.
+    async def _zero_window_h2_upstream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        import h2.settings
+
+        srv = h2.connection.H2Connection(
+            config=h2.config.H2Configuration(client_side=False, header_encoding="utf-8")
+        )
+        srv.initiate_connection()
+        srv.update_settings({h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: 0})
+        writer.write(srv.data_to_send())
+        await writer.drain()
+        try:
+            while data := await reader.read(65536):
+                srv.receive_data(data)
+                out = srv.data_to_send()
+                if out:
+                    writer.write(out)
+                    await writer.drain()
+        finally:
+            writer.close()
+
+    h2_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    h2_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    h2_ctx.load_cert_chain(certfile=str(srv_cert), keyfile=str(srv_key))
+    h2_ctx.set_alpn_protocols(["h2"])
+    h2_srv = await asyncio.start_server(_zero_window_h2_upstream, "127.0.0.1", 0, ssl=h2_ctx)
+    h2_port = h2_srv.sockets[0].getsockname()[1]
+
+    proxy_h2 = EgressProxy(
+        parse_rules([{"grpc": f"{host}:{h2_port}", "methods": ["pkg.Svc/*"]}]),
+        proxy_ca_cert,
+        proxy_ca_key,
+        upstream_ca_bundle=up_ca_path,
+        block_private_destinations=False,
+    )
+    proxy_h2_port = await proxy_h2.start_tcp()
+    try:
+        final_window = await asyncio.to_thread(
+            h2_client_reset_buffered_upload,
+            proxy_h2_port,
+            f"{host}:{h2_port}",
+            host,
+            proxy_bundle,
+            [
+                (":method", "POST"),
+                (":scheme", "https"),
+                (":authority", f"{host}:{h2_port}"),
+                (":path", "/pkg.Svc/Upload"),
+                ("content-type", "application/grpc"),
+            ],
+            b"u" * (32 * 1024),
+        )
+        assert final_window == 65535
+    finally:
+        await proxy_h2.stop()
+        h2_srv.close()
+        await h2_srv.wait_closed()
 
 
 # ------------------------------------------------------------------

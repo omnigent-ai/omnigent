@@ -51,9 +51,7 @@ dependencies = [
     # bytes; pin below 15 until upstream fixes the regression (see issue #1514).
     "websockets>=10.4,<15",
     "httpx>=0.27,<1",
-    # HTTP/2 frame state machine for L7 egress proxy inspection and gRPC MITM
-    # (omnigent/inner/egress/http2.py). Already pinned in uv.lock via optional
-    # extras; declared directly now that core egress imports it.
+    # HTTP/2 framing for egress L7 inspection (omnigent/inner/egress/http2.py).
     "h2>=4.0,<5",
     "ftfy>=6.0",
     # Portable zombie-aware PID liveness checks for the host daemon

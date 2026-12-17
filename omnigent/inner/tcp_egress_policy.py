@@ -22,6 +22,10 @@ _DNS_LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\Z")
 _BLOCKED_ZERO_NETWORK = ipaddress.ip_network("0.0.0.0/8")
 _BLOCKED_CONTROL = ipaddress.ip_network("100.100.100.200/32")
 _BLOCKED_IPV4_MAPPED = ipaddress.ip_network("::ffff:0:0/96")
+_BLOCKED_NAT64 = (
+    ipaddress.ip_network("64:ff9b::/96"),
+    ipaddress.ip_network("64:ff9b:1::/48"),
+)
 _BLOCKED_IPV6_METADATA = (
     ipaddress.ip_network("fd00:ec2::/32"),
     ipaddress.ip_network("fd20:ce::254/128"),
@@ -33,6 +37,7 @@ _BLOCKED_OVERLAP_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, 
     ipaddress.ip_network("169.254.0.0/16"),
     ipaddress.ip_network("fe80::/10"),
     _BLOCKED_IPV4_MAPPED,
+    *_BLOCKED_NAT64,
     *_CLOUD_TRAP_NETWORKS,
     _BLOCKED_CONTROL,
     *_BLOCKED_IPV6_METADATA,
@@ -47,7 +52,7 @@ def parse_allowed_cidrs(raw_cidrs: object, *, label: str) -> tuple[str, ...]:
     :returns: Canonical CIDR strings in input order.
     :raises OmnigentError: If any entry is malformed or overlaps a blocked
         network (loopback, link-local, multicast, unspecified, reserved,
-        ``0.0.0.0/8``, IPv4-mapped IPv6, or cloud IMDS/trap addresses).
+        ``0.0.0.0/8``, IPv4-mapped IPv6, NAT64, or cloud IMDS/trap addresses).
     """
     if raw_cidrs is None:
         return ()
@@ -99,16 +104,22 @@ def is_blocked_tcp_address(
         or (isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None)
         or any(
             address in network
-            for network in (*_CLOUD_TRAP_NETWORKS, _BLOCKED_CONTROL, *_BLOCKED_IPV6_METADATA)
+            for network in (
+                *_BLOCKED_NAT64,
+                *_CLOUD_TRAP_NETWORKS,
+                _BLOCKED_CONTROL,
+                *_BLOCKED_IPV6_METADATA,
+            )
         )
     )
 
 
 def is_public_tcp_address(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    """Site-local IPv6 needs an explicit grant despite ipaddress.is_global."""
-    return address.is_global and not (
-        isinstance(address, ipaddress.IPv6Address) and address.is_site_local
-    )
+    """Site-local and NAT64 IPv6 need an explicit grant despite ipaddress.is_global."""
+    if isinstance(address, ipaddress.IPv6Address):
+        if address.is_site_local or any(address in net for net in _BLOCKED_NAT64):
+            return False
+    return address.is_global
 
 
 def parse_tcp_egress(

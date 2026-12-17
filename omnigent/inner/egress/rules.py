@@ -227,7 +227,7 @@ class EgressRule:
         decoded = unquote(path_only).replace("\\", "/")
         for candidate in (path_only, decoded):
             for segment in candidate.split("/"):
-                if segment in (".", ".."):
+                if segment.split(";", 1)[0] in (".", ".."):
                     return False
         return _glob_match(self.path_pattern, path)
 
