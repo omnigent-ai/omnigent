@@ -45,6 +45,14 @@ def _seed_file(base_url: str, session_id: str, path: str) -> None:
     response.raise_for_status()
 
 
+def _delete_seeded(base_url: str, session_id: str, path: str) -> None:
+    """Remove a file written by :func:`_seed_file`, then its folder."""
+    filesystem = f"{base_url}/v1/sessions/{session_id}/resources/environments/default/filesystem"
+    # The server does not forward ``recursive``, so the folder is emptied first.
+    for entry in (path, path.rsplit("/", 1)[0]):
+        httpx.delete(f"{filesystem}/{entry}", timeout=10.0).raise_for_status()
+
+
 def test_files_rail_header_uses_path_and_actions_without_redundant_title(
     page: Page,
     seeded_session: tuple[str, str],
@@ -148,7 +156,7 @@ def test_files_panel_double_click_opens_a_folder_as_the_working_folder(
     _seed_file(base_url, session_id, f"{folder.name}/inside.txt")
     # The workspace is a real checkout shared with every other test in the
     # shard, so this fixture directory must not outlive the test.
-    request.addfinalizer(lambda: shutil.rmtree(folder, ignore_errors=True))
+    request.addfinalizer(lambda: _delete_seeded(base_url, session_id, f"{folder.name}/inside.txt"))
 
     page.goto(f"{base_url}/c/{session_id}")
     open_right_rail(page)
@@ -194,6 +202,9 @@ def test_files_panel_parent_button_explains_why_it_is_unavailable_at_the_workspa
     """
     base_url, session_id = seeded_session
     _seed_file(base_url, session_id, "parent-button-demo/inside.txt")
+    request.addfinalizer(
+        lambda: _delete_seeded(base_url, session_id, "parent-button-demo/inside.txt")
+    )
     env = httpx.get(
         f"{base_url}/v1/sessions/{session_id}/resources/environments/default", timeout=10.0
     )
