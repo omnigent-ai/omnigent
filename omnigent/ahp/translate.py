@@ -14,6 +14,7 @@ in :mod:`omnigent.ahp.connection` assigns sequence numbers and sends them.
 from __future__ import annotations
 
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import PurePosixPath, PureWindowsPath
@@ -222,6 +223,41 @@ def user_message(text: str, kind: str = "user") -> dict[str, Any]:
     return {"text": text, "origin": {"kind": kind}}
 
 
+def consumed_item(event: dict[str, Any]) -> dict[str, Any] | None:
+    """The user message a ``session.input.consumed`` event carries, as an item dict.
+
+    Omnigent announces each user message (from any client, and its own
+    ``[System: ...]`` notes) this way when it is written to history.
+
+    :param event: The stream event, e.g. ``{"type": "session.input.consumed",
+        "data": {"item_id": "msg_1", "type": "message", "data": {"role": "user",
+        "content": [...]}}}``.
+    :returns: ``{"id": "msg_1", "type": "message", "role": "user", ...}``, or
+        ``None`` for anything that is not a visible user message.
+    """
+    payload = event.get("data")
+    if not isinstance(payload, dict):
+        return None
+    data = payload.get("data")
+    if not isinstance(data, dict) or data.get("is_meta"):
+        return None
+    item = {**data, "id": payload.get("item_id"), "type": payload.get("type")}
+    return item if user_text(item) is not None else None
+
+
+def system_note(text: str) -> str | None:
+    """The display text of an Omnigent ``[System: ...]`` note.
+
+    :param text: A user-role item's text, e.g. ``"[System: model changed to haiku]"``.
+    :returns: ``"Model changed to haiku"``, ``""`` for an empty note, or
+        ``None`` when *text* is not a note.
+    """
+    if not (text.startswith(_SYSTEM_NOTE_PREFIX) and text.endswith("]")):
+        return None
+    note = text[len(_SYSTEM_NOTE_PREFIX) : -1].strip()
+    return note[:1].upper() + note[1:]
+
+
 def message_from_user_item(text: str) -> dict[str, Any]:
     """Build the ``Message`` for a user-role item.
 
@@ -233,9 +269,8 @@ def message_from_user_item(text: str) -> dict[str, Any]:
     :param text: The item's text.
     :returns: The message dict.
     """
-    if text.startswith(_SYSTEM_NOTE_PREFIX) and text.endswith("]"):
-        note = text[len(_SYSTEM_NOTE_PREFIX) : -1].strip()
-        note = note[:1].upper() + note[1:]
+    note = system_note(text)
+    if note is not None:
         message = user_message(note or text, "systemNotification")
         if note:
             message["_meta"] = {SYSTEM_LABEL_META_KEY: note}
@@ -536,6 +571,8 @@ class ChatTranslator:
         self._part_counter = 0
         #: A turn the client started; its user message must not start another.
         self._client_turn_pending = False
+        #: User message ids already handled, so one announced twice shows once.
+        self._seen_user_items: set[str] = set()
         self._errored = False
         #: Activity text last sent to the client, e.g. ``"Running sys_os_shell"``.
         self._activity: str | None = None
@@ -558,6 +595,13 @@ class ChatTranslator:
     def pending_elicitations(self) -> set[str]:
         """Ids of approval prompts shown and not yet answered."""
         return set(self._turn.elicitations) if self._turn is not None else set()
+
+    def mark_shown(self, item_ids: Iterable[str]) -> None:
+        """Record user messages the client already has, e.g. from the snapshot.
+
+        :param item_ids: Their item ids, e.g. ``["msg_1"]``.
+        """
+        self._seen_user_items.update(item_ids)
 
     def client_started_turn(self, turn_id: str) -> None:
         """Record a turn the client started with ``chat/turnStarted``.
@@ -703,6 +747,9 @@ class ChatTranslator:
         if event_type == "response.output_item.done":
             item = event.get("item")
             return self._on_item(item) if isinstance(item, dict) else []
+        if event_type == "session.input.consumed":
+            item = consumed_item(event)
+            return self._on_item(item) if item is not None else []
         if event_type == "response.output_text.delta":
             message_id = event.get("message_id")
             return self._on_text_delta(
@@ -737,8 +784,26 @@ class ChatTranslator:
     def _on_item(self, item: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
         text = user_text(item)
         if text is not None:
-            if self._turn is not None and item.get("id") == self._turn.turn_id:
+            item_id = item.get("id")
+            if self._turn is not None and item_id == self._turn.turn_id:
                 return []
+            if isinstance(item_id, str):
+                if item_id in self._seen_user_items:
+                    return []
+                self._seen_user_items.add(item_id)
+            note = system_note(text)
+            if note and self._turn is not None:
+                # A note written while a turn runs, e.g. the model change
+                # applied for the message just sent, belongs to that turn.
+                return [
+                    self._chat(
+                        {
+                            "type": "chat/responsePart",
+                            "turnId": self._turn.turn_id,
+                            "part": {"kind": "systemNotification", "content": note},
+                        }
+                    )
+                ]
             if self._client_turn_pending:
                 self._client_turn_pending = False
                 return []

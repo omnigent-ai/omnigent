@@ -55,6 +55,7 @@ from omnigent.ahp.translate import (
     iso_timestamp,
     session_summary,
     status_flags,
+    user_text,
     working_directories,
 )
 
@@ -680,6 +681,11 @@ class AhpConnection:
             pending_elicitations=list(row.get("pending_elicitations") or []),
         )
         view.translator = ChatTranslator(view.uri, view.chat, seed)
+        # Messages already in the snapshot may also be in the events that
+        # arrived while it loaded.
+        view.translator.mark_shown(
+            str(item["id"]) for item in items if item.get("id") and user_text(item) is not None
+        )
         # Seeds the client's model picker with the session's current model.
         state["draft"] = {
             "text": "",
@@ -988,8 +994,14 @@ class AhpConnection:
         await self._emit(view.uri, action, origin=origin)
         await self._sync_status(view)
 
-    async def _apply_model(self, view: _SessionView, message: dict[str, Any]) -> None:
-        """Switch the session to the model the client picked for this message, if it changed."""
+    async def _apply_model(
+        self, view: _SessionView, message: dict[str, Any], *, silent: bool = False
+    ) -> None:
+        """Switch the session to the model the client picked for this message, if it changed.
+
+        :param silent: Skip the ``[System: model changed ...]`` note, for the
+            first message of a session the client just created.
+        """
         selection = message.get("model")
         requested = selection.get("id") if isinstance(selection, dict) else None
         if not isinstance(requested, str) or not requested or view.session_id is None:
@@ -997,7 +1009,7 @@ class AhpConnection:
         if requested == _current_model(view.row):
             return
         override = None if requested == DEFAULT_MODEL_ID else requested
-        await self._require_backend().set_model(view.session_id, override)
+        await self._require_backend().set_model(view.session_id, override, silent=silent)
         view.row = {**view.row, "model_override": override}
 
     async def _client_turn(
@@ -1022,6 +1034,7 @@ class AhpConnection:
     async def _send_text(
         self, view: _SessionView, text: str, turn_id: str, message: dict[str, Any] | None = None
     ) -> None:
+        creating = view.session_id is None
         if not await self._ensure_created(view) or view.session_id is None:
             await self._emit(
                 view.chat,
@@ -1047,7 +1060,7 @@ class AhpConnection:
                 view.translator.client_started_turn(turn_id)
         try:
             if message is not None:
-                await self._apply_model(view, message)
+                await self._apply_model(view, message, silent=creating)
             await self._require_backend().send_message(view.session_id, text)
         except Exception as error:
             _logger.info("AHP message send failed", exc_info=True)

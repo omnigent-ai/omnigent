@@ -129,8 +129,11 @@ class SessionBackend(Protocol):
         """List the models *harness* can run on the user's host; empty when unknown."""
         ...
 
-    async def set_model(self, session_id: str, model: str | None) -> None:
-        """Set the session's model override; ``None`` goes back to the agent default."""
+    async def set_model(self, session_id: str, model: str | None, *, silent: bool = False) -> None:
+        """Set the session's model override; ``None`` goes back to the agent default.
+
+        :param silent: Don't add a ``[System: model changed ...]`` note.
+        """
         ...
 
     async def set_archived(self, session_id: str, archived: bool) -> None:
@@ -321,9 +324,11 @@ class ClientSessionBackend:
         self._models[harness] = options
         return options
 
-    async def set_model(self, session_id: str, model: str | None) -> None:
+    async def set_model(self, session_id: str, model: str | None, *, silent: bool = False) -> None:
         """Set or clear the session's model override."""
-        await self._client.sessions.set_model_override(session_id, model_override=model)
+        await self._client.sessions.set_model_override(
+            session_id, model_override=model, silent=silent
+        )
 
     async def set_archived(self, session_id: str, archived: bool) -> None:
         """Archive or unarchive the session (owner only)."""

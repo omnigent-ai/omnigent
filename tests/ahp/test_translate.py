@@ -394,6 +394,58 @@ def test_system_notes_are_not_shown_as_user_messages() -> None:
     assert turns[1]["message"] == {"text": "hi", "origin": {"kind": "user"}}
 
 
+def _consumed(item_id: str, text: str, *, is_meta: bool = False) -> dict[str, Any]:
+    data: dict[str, Any] = {"role": "user", "content": [{"type": "input_text", "text": text}]}
+    if is_meta:
+        data["is_meta"] = True
+    return {
+        "type": "session.input.consumed",
+        "data": {"item_id": item_id, "type": "message", "data": data},
+    }
+
+
+def test_a_system_note_during_a_turn_joins_that_turn() -> None:
+    translator = ChatTranslator(SESSION, CHAT, None)
+    translator.client_started_turn("turn_1")
+
+    note = translator.on_event(_consumed("msg_n1", "[System: model changed to haiku]"))
+    echo = translator.on_event(_consumed("msg_u1", "hi"))
+    again = translator.on_event(_consumed("msg_u1", "hi"))
+    hidden = translator.on_event(_consumed("msg_h1", "skill text", is_meta=True))
+
+    assert note == [
+        (
+            CHAT,
+            {
+                "type": "chat/responsePart",
+                "turnId": "turn_1",
+                "part": {"kind": "systemNotification", "content": "Model changed to haiku"},
+            },
+        )
+    ]
+    # The user's own message is still recognized as the client's turn.
+    assert echo == []
+    assert again == []
+    assert hidden == []
+
+
+def test_messages_already_shown_are_not_repeated() -> None:
+    translator = ChatTranslator(SESSION, CHAT, None)
+    translator.mark_shown(["msg_old"])
+
+    assert translator.on_event(_consumed("msg_old", "from the snapshot")) == []
+
+
+def test_a_message_from_another_client_starts_a_turn() -> None:
+    translator = ChatTranslator(SESSION, CHAT, None)
+
+    actions = translator.on_event(_consumed("msg_w1", "sent from the web"))
+
+    assert _types(actions) == [(CHAT, "chat/turnStarted")]
+    assert actions[0][1]["turnId"] == "msg_w1"
+    assert actions[0][1]["message"] == {"text": "sent from the web", "origin": {"kind": "user"}}
+
+
 def test_an_empty_system_note_keeps_its_text() -> None:
     turns, _, _ = build_turns([_user("msg_n1", "[System: ]")], active=False)
 

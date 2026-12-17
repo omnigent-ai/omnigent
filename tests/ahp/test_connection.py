@@ -252,7 +252,7 @@ async def test_create_session_keeps_the_client_uri(
         {
             "type": "chat/turnStarted",
             "turnId": "turn_1",
-            "message": {"text": "hello", "origin": {"kind": "user"}},
+            "message": {"text": "hello", "origin": {"kind": "user"}, "model": {"id": "opus"}},
         },
     )
     added = await client.wait_for(lambda frame: frame.get("method") == "root/sessionAdded")
@@ -266,6 +266,10 @@ async def test_create_session_keeps_the_client_uri(
 
     assert created["result"] is None
     assert backend.created == [("ag_coder", {"ahp_session_uri": uri}, "/Users/dev/My Project")]
+    # The picked model is applied before the first message, without a
+    # "model changed" note in a brand new session.
+    assert backend.model_changes == [("conv_new0", "opus")]
+    assert backend.silent_model_changes == [True]
     assert added["params"]["summary"]["resource"] == uri
     # VS Code groups sessions by this folder; without it they show under "Unknown".
     folder = ["file:///Users/dev/My%20Project"]
@@ -426,6 +430,7 @@ async def test_model_picker_switches_the_session_model(
     assert chat["result"]["snapshot"]["state"]["draft"]["model"] == {"id": "default"}
     # Switched once; the second message on the same model changes nothing.
     assert backend.model_changes == [("conv_1", "opus")]
+    assert backend.silent_model_changes == [False]
 
 
 async def test_archive_and_read_state_reach_the_session(

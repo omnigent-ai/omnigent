@@ -28,14 +28,17 @@ close.
   message. Older turns load page by page as the client scrolls.
 - **Live updates** for each chat the client has open (at most 25 per
   connection): streamed text and reasoning, tool calls and their results,
-  approval prompts, status and title changes.
+  approval prompts, status and title changes, and messages sent from other
+  clients such as the web UI. Omnigent's `[System: ...]` notes show as system
+  notices, e.g. "Model changed to haiku".
 - **Actions**: send a message, queue one while a turn runs, stop a turn, and
   approve or deny an approval prompt. Creating a session picks the user's first
   launchable host. Deleting a session from the client is refused.
 - **Status and usage**: what a running session is doing ("Running a tool",
   "Waiting for approval", "Thinking") and each turn's token usage.
 - **Model picker**: the agent's default plus the models its harness can run on
-  the user's host. Picking one sets the session's model override.
+  the user's host. Picking one sets the session's model override; the model
+  picked for a new session's first message is applied without a note.
 - **Archive and read state**: archiving in VS Code archives the session;
   marking it read or unread updates the same read state the web UI shows.
 - **New sessions** are created in Omnigent when the first message is sent, so

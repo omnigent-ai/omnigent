@@ -43,6 +43,7 @@ class FakeBackend:
         self.denied: set[str] = set()
         self.models = {"claude-native": [ModelOption(model_id="opus", name="Opus")]}
         self.model_changes: list[tuple[str, str | None]] = []
+        self.silent_model_changes: list[bool] = []
         self.archived: list[tuple[str, bool]] = []
         self.read: list[tuple[str, bool]] = []
         self.create_error: Exception | None = None
@@ -109,8 +110,9 @@ class FakeBackend:
     async def model_options(self, harness: str) -> list[ModelOption]:
         return list(self.models.get(harness, []))
 
-    async def set_model(self, session_id: str, model: str | None) -> None:
+    async def set_model(self, session_id: str, model: str | None, *, silent: bool = False) -> None:
         self.model_changes.append((session_id, model))
+        self.silent_model_changes.append(silent)
         self.sessions[session_id]["model_override"] = model
 
     async def set_archived(self, session_id: str, archived: bool) -> None:
