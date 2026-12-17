@@ -41,6 +41,7 @@ from pathlib import Path
 from typing import IO
 
 import httpx
+import psutil
 from packaging.version import InvalidVersion, Version
 
 from omnigent.git_providers.github import gh_config_dir
@@ -67,6 +68,7 @@ from omnigent.harnesses.opencode_native.client import (
     OpenCodeClient,
     opencode_version_check_skipped,
 )
+from omnigent.harnesses.opencode_native.provider import build_opencode_config_gate_content
 from omnigent.inner.agent_env import forwarded_session_env_names
 from omnigent.process_logging import harness_stderr_capture_enabled
 
@@ -220,6 +222,98 @@ def resolve_opencode_version(opencode_path: str) -> str:
     return version
 
 
+def _descendant_pids(pid: int) -> list[int]:
+    """Return ``pid`` and its descendants, walking each parent's own children list.
+
+    psutil's recursive ``children()`` scans every process on the host, and the readiness
+    poll repeats that every attempt. ``/proc/<pid>/task/<tid>/children`` lists just one
+    parent's children. Without ``/proc`` (non-Linux), psutil is the fallback.
+    """
+    if not os.path.isdir("/proc"):
+        return _psutil_descendant_pids(pid)
+    pids = [pid]
+    index = 0
+    while index < len(pids):
+        parent = pids[index]
+        index += 1
+        try:
+            tids = os.listdir(f"/proc/{parent}/task")
+        except OSError:
+            continue  # The process exited, so it has no children to walk.
+        for tid in tids:
+            children_path = Path(f"/proc/{parent}/task/{tid}/children")
+            try:
+                pids.extend(int(token) for token in children_path.read_text().split())
+            except FileNotFoundError:
+                if Path(f"/proc/{parent}/task/{tid}").is_dir():
+                    # A kernel without CONFIG_PROC_CHILDREN has no children files, so
+                    # they can't say "none".
+                    return _psutil_descendant_pids(pid)
+            except (OSError, ValueError):
+                continue  # The thread exited.
+    return pids
+
+
+def _psutil_descendant_pids(pid: int) -> list[int]:
+    try:
+        return [pid, *(c.pid for c in psutil.Process(pid).children(recursive=True))]
+    except (psutil.Error, OSError) as exc:
+        _warn_uninspectable(pid, None, exc)
+        return []
+
+
+_UNINSPECTABLE_WARNED: set[int] = set()
+
+
+def _warn_uninspectable(pid: int, port: int | None, exc: BaseException) -> None:
+    """Log once per server pid that its process tree couldn't be inspected, so a readiness
+    timeout that follows isn't silent."""
+    if pid in _UNINSPECTABLE_WARNED:
+        return
+    _UNINSPECTABLE_WARNED.add(pid)
+    _logger.warning(
+        "Can't inspect the opencode serve process tree (pid=%s, port=%s) to confirm it owns its "
+        "listener; readiness waits until it can: %r",
+        pid,
+        port,
+        exc,
+    )
+
+
+def _process_tree_listens_on(pid: int, *, hostname: str, port: int) -> bool:
+    """Whether ``pid`` or a descendant holds a TCP LISTEN socket on ``hostname:port``.
+
+    Fails closed: a process tree that cannot be inspected counts as not listening.
+    ``AttributeError`` covers psutil 5.9, which has ``connections`` rather than
+    ``net_connections``.
+    """
+    processes = []
+    for tree_pid in _descendant_pids(pid):
+        try:
+            processes.append(psutil.Process(tree_pid))
+        except (psutil.Error, OSError):
+            continue
+    for process in processes:
+        try:
+            connections = process.net_connections(kind="tcp")
+        except (psutil.Error, OSError, AttributeError):
+            try:
+                connections = process.connections(kind="tcp")
+            except (psutil.Error, OSError, AttributeError) as exc:
+                _warn_uninspectable(pid, port, exc)
+                continue
+        for connection in connections:
+            address = connection.laddr
+            if (
+                connection.status == psutil.CONN_LISTEN
+                and address
+                and address.port == port
+                and getattr(address, "ip", None) == hostname
+            ):
+                return True
+    return False
+
+
 def allocate_loopback_port() -> int:
     """
     Allocate an ephemeral loopback TCP port.
@@ -331,6 +425,10 @@ def filtered_server_env(
     with contextlib.suppress(RuntimeError):
         env["GH_CONFIG_DIR"] = gh_config_dir()
     env.update(extra_env or {})
+    # Pin the session gate after project config while preserving other caller settings.
+    env["OPENCODE_CONFIG_CONTENT"] = build_opencode_config_gate_content(
+        env.get("OPENCODE_CONFIG_CONTENT")
+    )
     env["XDG_DATA_HOME"] = str(xdg_data_home_for_bridge_dir(bridge_dir))
     env["XDG_CONFIG_HOME"] = str(xdg_config_home_for_bridge_dir(bridge_dir))
     env[OPENCODE_DB_ENV_VAR] = str(opencode_db_path_for_bridge_dir(bridge_dir))
@@ -600,12 +698,22 @@ class OpenCodeNativeServer:
             with contextlib.suppress(Exception):
                 await asyncio.to_thread(exporter.close)
 
+    def _owns_listener(self) -> bool:
+        """Whether the spawned server, or a process it started, holds the listening socket."""
+        if self.process is None or self.port is None:
+            return False
+        return _process_tree_listens_on(self.process.pid, hostname=self.hostname, port=self.port)
+
     async def _wait_until_ready(self, *, attempts: int = 60, delay: float = 0.5) -> None:
         """
         Poll ``GET /api/info`` until the server reports ready.
 
         The server answers 503 while booting and 200 once its routes are live;
         the ready body's ``version`` is recorded on :attr:`version`.
+
+        The port is released before the child binds it, so another local user can
+        bind it first. No request, and so no password, is sent until the spawned
+        process tree holds the listening socket.
 
         :param attempts: Maximum readiness polls.
         :param delay: Seconds between polls.
@@ -628,6 +736,11 @@ class OpenCodeNativeServer:
                         f"opencode serve exited early with code {self.process.returncode}"
                         f"{self._stderr_excerpt()}"
                     )
+                # psutil walks the process tree synchronously; keep it off the shared event loop.
+                if not await asyncio.to_thread(self._owns_listener):
+                    last_error = f"port {self.port} is not held by opencode serve"
+                    await asyncio.sleep(delay)
+                    continue
                 try:
                     response = await client.get("/api/info")
                 except httpx.HTTPError as exc:

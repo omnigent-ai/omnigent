@@ -1,4 +1,4 @@
-// A list row's Review…, Request Review… and Edit Labels…: each is offered where the control it
+// A list row's Review…, Request review… and Edit labels…: each is offered where the control it
 // opens would be, the Review menu's offer and the Reviewers and Labels sections' edit rules,
 // and selects the PR, asking the view the row opens it in to open that control. Each needs the
 // session's host to serve its picker's read and its change.
@@ -190,16 +190,16 @@ describe("a row's Review…", () => {
   });
 });
 
-describe("a row's Request Review… and Edit Labels…", () => {
+describe("a row's Request review… and Edit labels…", () => {
   it("open the Summary's pickers in the view the row opens, before the row's copies", () => {
     const { onSelect, actions, action, commands } = rowFor("OPEN");
     const ids = actions.map((candidate) => candidate.id);
     expect(ids.indexOf("edit-labels")).toBeLessThan(ids.indexOf("copy-link"));
     expect(commands.find((command) => command.id === `request-review:${PR}`)?.label).toBe(
-      "Request Review on #7 Build…",
+      "Request review on #7 Build…",
     );
     expect(commands.find((command) => command.id === `edit-labels:${PR}`)?.label).toBe(
-      "Edit Labels on #7 Build…",
+      "Edit labels on #7 Build…",
     );
     action("request-review")!.run();
     expect(onSelect).toHaveBeenCalledWith(PR, "here");
@@ -270,7 +270,7 @@ describe("a row's lifecycle handoffs", () => {
   it("hands a GitHub PR's changes this Mac can't make to GitHub, in the menu and ⌘K", () => {
     expect(handoffs({ url: GITHUB_PR })).toEqual({
       menu: ["Convert to draft on GitHub", "Enable auto-merge on GitHub"],
-      palette: ["Convert #7 Build to Draft on GitHub", "Enable Auto-merge for #7 Build on GitHub"],
+      palette: ["Convert #7 Build to draft on GitHub", "Enable auto-merge for #7 Build on GitHub"],
     });
   });
 
@@ -324,7 +324,7 @@ describe("a row's Approve", () => {
     await waitFor(() => expect(host.toastError).toHaveBeenCalledTimes(1));
     const [message, options] = host.toastError.mock.calls[0]!;
     expect(message).toBe("Couldn’t approve #7 Build: Reviews are locked.");
-    expect(options.action.label).toBe("Open Review");
+    expect(options.action.label).toBe("Open review");
   });
 
   it("sends nothing after an unconfirmed approval, from the row or ⌘K, and opens the Review menu", async () => {

@@ -18,6 +18,11 @@ import {
 } from "./sessionMute";
 import { act, renderHook } from "@testing-library/react";
 import { PROJECT_LABEL_KEY } from "./sessionListCache";
+import {
+  HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_STORAGE_KEY,
+  writeHoldNotificationsForBackgroundWork,
+} from "./backgroundWorkNotifications";
+import { markConversationUnread, resetReadStateForTests } from "@/hooks/useUnseenConversations";
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -144,6 +149,23 @@ describe("session mute store", () => {
     expect(showsUnreadFor(row(true), true)).toBe(false);
     expect(canFlagUnread(row(false))).toBe(true);
     expect(canFlagUnread(row(true))).toBe(false);
+  });
+
+  it("hides automatic unread state while held for background work, but not a flag the viewer set", () => {
+    const busy = { id: "session", status: "idle", background_work_running: true };
+    try {
+      expect(showsUnreadFor(busy, true)).toBe(true);
+      writeHoldNotificationsForBackgroundWork(true);
+      expect(showsUnreadFor(busy, true)).toBe(false);
+      expect(showsUnreadFor({ ...busy, background_work_running: false }, true)).toBe(true);
+      // A failure is never held.
+      expect(showsUnreadFor({ ...busy, status: "failed" }, true)).toBe(true);
+      markConversationUnread("session", 100);
+      expect(showsUnreadFor(busy, true)).toBe(true);
+    } finally {
+      localStorage.removeItem(HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_STORAGE_KEY);
+      resetReadStateForTests();
+    }
   });
 });
 

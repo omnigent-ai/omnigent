@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from "vitest";
 
 import {
@@ -231,7 +232,6 @@ describe("removalPlace", () => {
   it("keeps the label short and names every session in its detail", () => {
     expect(removalPlace([removal({ session: null, alsoIn: [AUTH, DOCS, TESTS] })])).toEqual({
       text: "this session and its agents",
-      title: "This Session and Its Agents",
       detail: "Unlinks them from this session, auth-fix, docs and tests.",
     });
   });
@@ -239,7 +239,6 @@ describe("removalPlace", () => {
   it("names every session it leaves linked", () => {
     expect(removalPlace([removal({ session: null, alsoIn: [AUTH, DOCS] }, false)])).toEqual({
       text: "this session",
-      title: "This Session",
       detail: "Still linked by auth-fix and docs, which you don’t own.",
     });
   });

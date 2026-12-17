@@ -437,6 +437,9 @@ struct OmnigentWebView: UIViewRepresentable {
     /// Bare-root → mount bounces since the last app page loaded; see
     /// `workspaceRootBounceTarget` for why they're capped.
     private var rootBounces = 0
+    private var rootBouncePending = false
+    private var rootHandledForCurrentDocument = false
+    private var deferredRootObservation = false
     private static let maxRootBounces = 1
     private var urlObservation: NSKeyValueObservation?
     /// Legacy ticket sign-in for OIDC servers without native sign-in in their manifest.
@@ -509,24 +512,45 @@ struct OmnigentWebView: UIViewRepresentable {
       urlObservation = webView.observe(\.url) { [weak self] _, _ in
         Task { @MainActor in
           guard let self, let webView = self.webView else { return }
-          if let session = self.workspaceSession, let url = webView.url {
-            if session.isSignOutURL(url) {
-              self.requestSignOut()
-              return
-            }
-            if session.navigationURL(for: url) == nil {
-              if session.isAuthenticationURL(url) {
-                self.requestWorkspaceRecovery()
-              } else {
-                self.showWorkspaceFailure(DatabricksSessionError.workspaceChanged)
-              }
-              return
-            }
-            self.lastWorkspacePageURL = session.navigationURL(for: url)
-          }
-          if let url = webView.url { self.rememberOidcPage(url) }
-          self.bounceIfWorkspaceRoot(webView)
+          self.workspaceURLDidChange(in: webView)
         }
+      }
+    }
+
+    // Also called by the URL observer for same-document history changes.
+    func workspaceURLDidChange(in webView: WKWebView) {
+      guard isCurrent(webView) else { return }
+      if let session = workspaceSession, let url = webView.url {
+        if session.isSignOutURL(url) {
+          requestSignOut()
+          return
+        }
+        if session.navigationURL(for: url) == nil {
+          if session.isAuthenticationURL(url) {
+            requestWorkspaceRecovery()
+          } else {
+            showWorkspaceFailure(DatabricksSessionError.workspaceChanged)
+          }
+          return
+        }
+        if WorkspaceURLExpander.workspaceUIURL(forBareRoot: url) == nil {
+          lastWorkspacePageURL = session.navigationURL(for: url)
+        }
+      }
+      if let url = webView.url { rememberOidcPage(url) }
+      guard let url = webView.url, url.omnigentOrigin == pinnedOrigin,
+        WorkspaceURLExpander.workspaceUIURL(forBareRoot: url) != nil
+      else {
+        rootHandledForCurrentDocument = false
+        deferredRootObservation = false
+        return
+      }
+      // didCommit also observes full loads; don't spend the budget twice.
+      guard !rootHandledForCurrentDocument else { return }
+      if webView.isLoading {
+        deferredRootObservation = true
+      } else {
+        bounceIfWorkspaceRoot(webView)
       }
     }
 
@@ -580,25 +604,40 @@ struct OmnigentWebView: UIViewRepresentable {
       bounce(webView, to: target)
     }
 
-    /// The mount URL to bounce to when `url` is a bare Databricks workspace root, or
-    /// nil when there's nothing to do.
-    ///
-    /// Budgeted, and spent by the caller that acts on it: a workspace that answers
-    /// the mount with a redirect back to the root (e.g. it isn't enabled there)
-    /// would otherwise loop forever. One bounce per app page load, so a failed
-    /// bounce leaves the user on the root and `didFinish` re-arms the budget as soon
-    /// as an app page loads.
+    /// One bounce is allowed until a non-root page finishes. A second landing
+    /// uses the separately bounded workspace recovery instead of showing the root.
     private func workspaceRootBounceTarget(for url: URL) -> URL? {
-      guard let target = WorkspaceURLExpander.workspaceUIURL(forBareRoot: url) else { return nil }
-      guard rootBounces < Self.maxRootBounces else { return nil }
-      rootBounces += 1
-      return target
+      let action = WorkspaceURLExpander.rootAction(
+        for: url, pinnedOrigin: pinnedOrigin, bounceSpent: rootBounces >= Self.maxRootBounces)
+      guard action != .none else { return nil }
+      rootHandledForCurrentDocument = true
+      guard !rootBouncePending else { return nil }
+      switch action {
+      case .none:
+        return nil
+      case .bounce(let target):
+        rootBounces += 1
+        rootBouncePending = true
+        return target
+      case .recover:
+        if workspaceSession != nil {
+          requestWorkspaceRecovery()
+        } else {
+          parent.model.cancelServerSwitcherWatchdog()
+          parent.model.serverSwitcherHidden = false
+        }
+        return nil
+      }
     }
 
     /// Posted, never loaded inline: a load issued while WebKit is committing a
     /// navigation can be dropped.
     private func bounce(_ webView: WKWebView, to target: URL) {
-      DispatchQueue.main.async { webView.load(URLRequest(url: target)) }
+      DispatchQueue.main.async { [weak self, weak webView] in
+        guard let self, let webView, self.isCurrent(webView) else { return }
+        webView.load(URLRequest(url: target))
+        self.rootBouncePending = false
+      }
     }
 
     // A left-edge swipe drives the web app's sidebar as an interactive drawer.
@@ -660,6 +699,9 @@ struct OmnigentWebView: UIViewRepresentable {
       effectiveOrigin = nil
       workspaceSession = nil
       rootBounces = 0
+      rootBouncePending = false
+      rootHandledForCurrentDocument = false
+      deferredRootObservation = false
       publishModelChanges { [weak self] model in
         model.currentURL = self?.workspaceSession?.pageURL ?? url
         model.isAuthenticating = self?.webStore != nil && self?.workspaceSession == nil
@@ -756,7 +798,8 @@ struct OmnigentWebView: UIViewRepresentable {
 
     private func requestWorkspaceRecovery() {
       guard let session = workspaceSession else { return }
-      let pageURL = lastWorkspacePageURL ?? session.pageURL
+      let lastPage = lastWorkspacePageURL ?? session.pageURL
+      let pageURL = WorkspaceURLExpander.workspaceUIURL(forBareRoot: lastPage) ?? lastPage
       guard let recover = parent.recoverWorkspace else {
         showWorkspaceFailure(DatabricksSessionError.recoveryExhausted)
         return
@@ -1418,11 +1461,15 @@ struct OmnigentWebView: UIViewRepresentable {
       webView.scrollView.isScrollEnabled = true
       guard webStore == nil || workspaceSession != nil else { return }
       if let url = webView.url, !acceptWorkspaceNavigation(url, in: webView) { return }
+      deferredRootObservation = false
+      rootHandledForCurrentDocument = false
       if let session = workspaceSession, let url = webView.url,
         session.navigationURL(for: url) != nil
       {
         effectiveOrigin = url.omnigentOrigin
-        lastWorkspacePageURL = session.navigationURL(for: url)
+        if WorkspaceURLExpander.workspaceUIURL(forBareRoot: url) == nil {
+          lastWorkspacePageURL = session.navigationURL(for: url)
+        }
       }
       if let url = webView.url { rememberOidcPage(url) }
       parent.model.hidesPage = false
@@ -1438,6 +1485,10 @@ struct OmnigentWebView: UIViewRepresentable {
       guard isCurrent(webView), webStore == nil || workspaceSession != nil else { return }
       parent.model.isLoading = false
       parent.model.currentURL = webView.url ?? parent.model.currentURL
+      if deferredRootObservation {
+        deferredRootObservation = false
+        bounceIfWorkspaceRoot(webView)
+      }
       // A page other than the bare root finished loading, so the last bounce (if
       // any) got us somewhere: re-arm the budget for the next landing on the root.
       // Deliberately loose — an auth page also re-arms, which at worst costs one
@@ -1526,7 +1577,9 @@ struct OmnigentWebView: UIViewRepresentable {
           bounce(webView, to: destination)
           return
         }
-        lastWorkspacePageURL = destination
+        if WorkspaceURLExpander.workspaceUIURL(forBareRoot: destination) == nil {
+          lastWorkspacePageURL = destination
+        }
         // Native bootstrap already established this workspace's allowed page origins.
         decisionHandler(.allow)
         return

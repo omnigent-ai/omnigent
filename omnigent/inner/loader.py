@@ -10,6 +10,8 @@ from typing import Any, TypeAlias, cast
 
 import yaml
 
+from omnigent.util import yaml_load
+
 from .datamodel import (
     AgentDef,
     ExecutorSpec,
@@ -25,6 +27,7 @@ from .policies import (
     Policy,
     PromptPolicy,
 )
+from .sandbox import has_unresolved_symlink
 from .tools import (
     AgentTool,
     CancellableFunctionTool,
@@ -109,7 +112,7 @@ def load_agent_def(
     if isinstance(path_or_dict, (str, Path)):
         path = Path(path_or_dict)
         with open(path) as f:
-            data = yaml.load(f, Loader=_OmnigentYamlLoader)
+            data = yaml_load.load(f, _OmnigentYamlLoader)
         instructions_root: Path | None = path.parent
     else:
         data = path_or_dict
@@ -204,7 +207,11 @@ def _read_contained_file(root: Path, value: str) -> str | None:
     candidate = root / value
     try:
         resolved = candidate.resolve()
-        if resolved.is_relative_to(root.resolve()) and resolved.is_file():
+        if (
+            resolved.is_relative_to(root.resolve())
+            and not has_unresolved_symlink(str(resolved))
+            and resolved.is_file()
+        ):
             return resolved.read_text()
     except OSError:
         # Path too long or invalid characters — fall through to inline text.
@@ -281,7 +288,7 @@ def _parse_agent_def(
     if "cancellable" in data:
         agent.cancellable = bool(data["cancellable"])
     agent.runtime = data.get("runtime", False)
-    agent.timers = data.get("timers", False)
+    agent.timers = data.get("timers", True)
     agent.spawn = data.get("spawn", False)
     agent.agent_session_sharing = data.get("agent_session_sharing", "none")
     agent.os_env = _parse_os_env_spec(data.get("os_env"))
@@ -615,7 +622,14 @@ def _parse_policy(name: str, data: YamlData | str | bool | None, *, expand_env: 
         factory: DynamicCallable | None = None
         if has_factory_params and callable_obj is not None:
             factory = callable_obj
-            factory_result = callable_obj(**factory_params)
+            try:
+                factory_result = callable_obj(**factory_params)
+            except (TypeError, ValueError) as exc:
+                if type(exc) not in (TypeError, ValueError):
+                    # Subclasses may not accept a single message; keep them untouched.
+                    raise
+                # Preserve exception types while identifying the policy.
+                raise type(exc)(f"guardrails policy {name!r} is invalid: {exc}") from exc
             if not callable(factory_result):
                 raise ValueError(
                     f"Policy factory '{callable_path}' returned non-callable: "
@@ -821,6 +835,8 @@ def _parse_terminal_env_spec(data: YamlData | str | bool | None) -> TerminalEnvS
 
 
 def _parse_os_env_sandbox_spec(data: YamlData | str | bool | None) -> OSEnvSandboxSpec:
+    from .datamodel import parse_docker_build
+
     if isinstance(data, str):
         from .sandbox import _resolve_sandbox_type
 
@@ -917,6 +933,7 @@ def _parse_os_env_sandbox_spec(data: YamlData | str | bool | None) -> OSEnvSandb
     mask_paths_raw = data.get("mask_paths")
     return OSEnvSandboxSpec(
         type=sandbox_type,
+        docker_build=parse_docker_build(data.get("docker_build", False)),
         read_paths=data.get("read_paths"),
         write_paths=parsed_write_paths,
         write_files=(

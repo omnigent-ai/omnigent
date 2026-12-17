@@ -17,9 +17,29 @@ import {
   skillDisplayNames,
   skillMenuDescription,
   SlashCommandMenu,
+  slashCommandStaysInBrowser,
 } from "./SlashCommandMenu";
 
 afterEach(cleanup);
+
+describe("exact command match ranking", () => {
+  const skills = { "/team-1on1s": "Plan 1:1s", "/team": "Orchestrate a team" };
+
+  it("puts an exact name ahead of longer names that start with it", () => {
+    expect(rankedSlashCommandNames(skills, "team", new Set())).toEqual(["/team", "/team-1on1s"]);
+    expect(rankedSlashCommandNames(skills, "TEAM", new Set())).toEqual(["/team", "/team-1on1s"]);
+  });
+
+  it("keeps the exact name first within its group, and built-ins above skills", () => {
+    const commands = { "/teams-sync": "", "/team-1on1s": "", "/team": "", "/teammate": "" };
+    expect(rankedSlashCommandNames(commands, "team", new Set(["/teammate"]))).toEqual([
+      "/teammate",
+      "/team",
+      "/teams-sync",
+      "/team-1on1s",
+    ]);
+  });
+});
 
 describe("builtin command matching", () => {
   it("matches /new by its command name rather than a display alias", () => {
@@ -54,6 +74,24 @@ describe("matchSlashCommandInvocation", () => {
     expect(matchSlashCommandInvocation("/reviewer 123", commands)).toBeNull();
     expect(matchSlashCommandInvocation("/Simplified Technical", commands)).toBeNull();
     expect(matchSlashCommandInvocation("/Review-pr 123", commands)).toBeNull();
+  });
+});
+
+describe("slashCommandStaysInBrowser", () => {
+  const builtins = { "/context": "", "/model": "", "/compact": "", "/help": "" };
+  const commands = [...Object.keys(builtins), "/help desk", "/rewind"];
+  const staysInBrowser = (text: string) => slashCommandStaysInBrowser(text, commands, builtins);
+
+  it("keeps a browser-only built-in, or its partly typed name, in the browser", () => {
+    for (const text of ["/conte", "/context", "/Context", "/HELP", "/model", "/model "]) {
+      expect(staysInBrowser(text)).toBe(true);
+    }
+  });
+
+  it("sends a model switch, harness command, skill, or unknown command to the runner", () => {
+    for (const text of ["/model gpt-5", "/compact", "/help desk tickets", "/rewind", "/foo"]) {
+      expect(staysInBrowser(text)).toBe(false);
+    }
   });
 });
 

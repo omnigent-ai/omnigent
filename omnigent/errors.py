@@ -14,7 +14,7 @@ from __future__ import annotations
 import errno
 import functools
 import inspect
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from enum import Enum
 from typing import Any, Literal, LiteralString, ParamSpec, TypeVar, cast
 
@@ -184,6 +184,9 @@ class ErrorCode:
     :cvar HOST_OFFLINE: A native message found its session's user-run
         host offline, and the client said it keeps the message and sends it
         once the host reconnects (HTTP 503). Nothing was recorded.
+    :cvar SANDBOX_STARTING: A message waited out the server's launch wait while
+        its session's managed sandbox was still launching, and the client said it
+        keeps the message and resends it (HTTP 503). Nothing was recorded.
     :cvar WRONG_REPLICA: The session's bound runner exists but its
         tunnel is not registered on the replica that served this request
         (HTTP 400). When replicas are sharded by host, a request keyed for
@@ -241,6 +244,10 @@ class ErrorCode:
         indistinguishable from a completed enumeration, so the caller
         silently loses the remaining rows. The caller's remedy is to
         restart the enumeration without the cursor.
+    :cvar RATE_LIMITED: The server rate limited work done for this request
+        for longer than the work could wait, e.g. the runner's read of a
+        native terminal's launch config (HTTP 429). Retrying once the limit
+        lifts succeeds.
     """
 
     UNAUTHORIZED = "unauthorized"
@@ -249,10 +256,15 @@ class ErrorCode:
     INVALID_INPUT = "invalid_input"
     ALREADY_EXISTS = "already_exists"
     CONFLICT = "conflict"
+    FACTORY_ROLE_AGENT_REQUIRED = "factory_role_agent_required"
+    FACTORY_ROUTER_UNAVAILABLE = "factory_router_unavailable"
     INTERNAL_ERROR = "internal_error"
+    STORAGE_UNAVAILABLE = "storage_unavailable"
+    STORED_CONTENT_UNREADABLE = "stored_content_unreadable"
     HARNESS_PROTOCOL_VIOLATION = "harness_protocol_violation"
     RUNNER_UNAVAILABLE = "runner_unavailable"
     HOST_OFFLINE = "host_offline"
+    SANDBOX_STARTING = "sandbox_starting"
     WRONG_REPLICA = "wrong_replica"
     RUNNER_CAPABILITY_MISMATCH = "runner_capability_mismatch"
     # Keep the string equal to frames.HARNESS_NOT_CONFIGURED_ERROR_CODE —
@@ -265,6 +277,7 @@ class ErrorCode:
     UPSTREAM_CANCELLED = "upstream_cancelled"
     UPSTREAM_PERMISSION_DENIED = "upstream_permission_denied"
     STALE_CURSOR = "stale_cursor"
+    RATE_LIMITED = "rate_limited"
 
 
 # Client-facing text for ``SESSION_AGENT_MISSING``: the session's agent was
@@ -287,7 +300,11 @@ _CODE_TO_HTTP_STATUS: dict[str, int] = {
     ErrorCode.INVALID_INPUT: 400,
     ErrorCode.ALREADY_EXISTS: 409,
     ErrorCode.CONFLICT: 409,
+    ErrorCode.FACTORY_ROLE_AGENT_REQUIRED: 400,
+    ErrorCode.FACTORY_ROUTER_UNAVAILABLE: 409,
     ErrorCode.INTERNAL_ERROR: 500,
+    ErrorCode.STORAGE_UNAVAILABLE: 503,
+    ErrorCode.STORED_CONTENT_UNREADABLE: 500,
     # Harness protocol violations are server-side bugs in the
     # harness implementation — surface as 500 (no client action
     # can fix them; investigation needed in the harness wrap).
@@ -295,6 +312,8 @@ _CODE_TO_HTTP_STATUS: dict[str, int] = {
     ErrorCode.RUNNER_UNAVAILABLE: 503,
     # 503 like RUNNER_UNAVAILABLE: the send succeeds once the host is back.
     ErrorCode.HOST_OFFLINE: 503,
+    # 503 like HOST_OFFLINE: the resend succeeds once the sandbox is up.
+    ErrorCode.SANDBOX_STARTING: 503,
     # 400, not 503: the request reached a replica that can't serve it, but the
     # request is valid — the fix is to re-address it (reissue without the key),
     # not to wait and retry. A 4xx also keeps this expected routing event out of
@@ -325,6 +344,8 @@ _CODE_TO_HTTP_STATUS: dict[str, int] = {
     # succeed — the fix is to restart the enumeration without the cursor. The
     # distinct code is what a paging client keys that restart off.
     ErrorCode.STALE_CURSOR: 400,
+    # 429, so the caller's rate-limit handling waits and retries.
+    ErrorCode.RATE_LIMITED: 429,
 }
 
 
@@ -341,8 +362,12 @@ _CODE_TO_CATEGORY: dict[str, ErrorCategory] = {
     ErrorCode.INVALID_INPUT: ErrorCategory.USER,
     ErrorCode.ALREADY_EXISTS: ErrorCategory.USER,
     ErrorCode.CONFLICT: ErrorCategory.USER,
+    ErrorCode.FACTORY_ROLE_AGENT_REQUIRED: ErrorCategory.USER,
+    ErrorCode.FACTORY_ROUTER_UNAVAILABLE: ErrorCategory.USER,
     # Our fault, raised where the site knows it is ours.
     ErrorCode.INTERNAL_ERROR: ErrorCategory.SERVER,
+    ErrorCode.STORAGE_UNAVAILABLE: ErrorCategory.SERVER,
+    ErrorCode.STORED_CONTENT_UNREADABLE: ErrorCategory.SERVER,
     ErrorCode.HARNESS_PROTOCOL_VIOLATION: ErrorCategory.SERVER,
     # WRONG_REPLICA is a routing/sharding artifact we own. It is expected and
     # self-healing, so it must not page: keep alert severity a separate axis.
@@ -352,6 +377,8 @@ _CODE_TO_CATEGORY: dict[str, ErrorCategory] = {
     ErrorCode.RUNNER_UNAVAILABLE: ErrorCategory.CONFIG,
     # The human's own machine is asleep or disconnected.
     ErrorCode.HOST_OFFLINE: ErrorCategory.USER,
+    # A provider launch condition, like RUNNER_UNAVAILABLE, not the user's machine.
+    ErrorCode.SANDBOX_STARTING: ErrorCategory.CONFIG,
     ErrorCode.RUNNER_CAPABILITY_MISMATCH: ErrorCategory.CONFIG,
     ErrorCode.HARNESS_NOT_CONFIGURED: ErrorCategory.CONFIG,
     ErrorCode.REFRESH_UNSUPPORTED: ErrorCategory.CONFIG,
@@ -369,6 +396,8 @@ _CODE_TO_CATEGORY: dict[str, ErrorCategory] = {
     # A stale reference: the cursor row was deleted (often by the same user
     # in another client) between two page fetches.
     ErrorCode.STALE_CURSOR: ErrorCategory.USER,
+    # The caller's traffic went over its limit; the limit is working as designed.
+    ErrorCode.RATE_LIMITED: ErrorCategory.USER,
 }
 
 
@@ -392,6 +421,8 @@ _CODE_TO_IMPACT: dict[str, ErrorImpact] = {
     # Nothing proceeds until the caller authenticates.
     ErrorCode.UNAUTHORIZED: ErrorImpact.BLOCKING,
     ErrorCode.INTERNAL_ERROR: ErrorImpact.BLOCKING,
+    ErrorCode.STORAGE_UNAVAILABLE: ErrorImpact.TRANSIENT,
+    ErrorCode.STORED_CONTENT_UNREADABLE: ErrorImpact.BLOCKING,
     ErrorCode.HARNESS_PROTOCOL_VIOLATION: ErrorImpact.BLOCKING,
     # Launch-time hard stops: the task cannot start until the host/deploy changes.
     ErrorCode.RUNNER_CAPABILITY_MISMATCH: ErrorImpact.BLOCKING,
@@ -399,12 +430,14 @@ _CODE_TO_IMPACT: dict[str, ErrorImpact] = {
     ErrorCode.WORKSPACE_MISSING: ErrorImpact.BLOCKING,
     ErrorCode.SESSION_AGENT_MISSING: ErrorImpact.BLOCKING,
     # Self-healing: a session state that resumes on reconnect, a routing
-    # artifact the client re-addresses, and an upstream cancellation a retry
-    # outlives. No progress is lost.
+    # artifact the client re-addresses, and an upstream cancellation or a rate
+    # limit a retry outlives. No progress is lost.
     ErrorCode.RUNNER_UNAVAILABLE: ErrorImpact.TRANSIENT,
     ErrorCode.HOST_OFFLINE: ErrorImpact.TRANSIENT,
+    ErrorCode.SANDBOX_STARTING: ErrorImpact.TRANSIENT,
     ErrorCode.WRONG_REPLICA: ErrorImpact.TRANSIENT,
     ErrorCode.UPSTREAM_CANCELLED: ErrorImpact.TRANSIENT,
+    ErrorCode.RATE_LIMITED: ErrorImpact.TRANSIENT,
     # A single rejected request; the session stays healthy and usable.
     ErrorCode.FORBIDDEN: ErrorImpact.BENIGN,
     ErrorCode.UPSTREAM_PERMISSION_DENIED: ErrorImpact.BENIGN,
@@ -412,6 +445,8 @@ _CODE_TO_IMPACT: dict[str, ErrorImpact] = {
     ErrorCode.INVALID_INPUT: ErrorImpact.BENIGN,
     ErrorCode.ALREADY_EXISTS: ErrorImpact.BENIGN,
     ErrorCode.CONFLICT: ErrorImpact.BENIGN,
+    ErrorCode.FACTORY_ROLE_AGENT_REQUIRED: ErrorImpact.BENIGN,
+    ErrorCode.FACTORY_ROUTER_UNAVAILABLE: ErrorImpact.BENIGN,
     ErrorCode.REFRESH_UNSUPPORTED: ErrorImpact.BENIGN,
     ErrorCode.LOGIN_UNSUPPORTED: ErrorImpact.BENIGN,
     ErrorCode.STALE_CURSOR: ErrorImpact.BENIGN,
@@ -441,9 +476,12 @@ _CODE_TO_PHASE: dict[str, ErrorPhase] = {
     ErrorCode.INVALID_INPUT: ErrorPhase.REQUEST,
     ErrorCode.ALREADY_EXISTS: ErrorPhase.REQUEST,
     ErrorCode.CONFLICT: ErrorPhase.REQUEST,
+    ErrorCode.FACTORY_ROLE_AGENT_REQUIRED: ErrorPhase.REQUEST,
+    ErrorCode.FACTORY_ROUTER_UNAVAILABLE: ErrorPhase.REQUEST,
     ErrorCode.WRONG_REPLICA: ErrorPhase.ROUTING,
     ErrorCode.RUNNER_UNAVAILABLE: ErrorPhase.RUNNER_LAUNCH,
     ErrorCode.HOST_OFFLINE: ErrorPhase.RUNNER_LAUNCH,
+    ErrorCode.SANDBOX_STARTING: ErrorPhase.RUNNER_LAUNCH,
     ErrorCode.RUNNER_CAPABILITY_MISMATCH: ErrorPhase.RUNNER_LAUNCH,
     ErrorCode.HARNESS_NOT_CONFIGURED: ErrorPhase.HARNESS_SETUP,
     ErrorCode.REFRESH_UNSUPPORTED: ErrorPhase.HARNESS_SETUP,
@@ -452,11 +490,15 @@ _CODE_TO_PHASE: dict[str, ErrorPhase] = {
     ErrorCode.SESSION_AGENT_MISSING: ErrorPhase.HARNESS_SETUP,
     ErrorCode.HARNESS_PROTOCOL_VIOLATION: ErrorPhase.TURN,
     ErrorCode.INTERNAL_ERROR: ErrorPhase.UNKNOWN,
+    ErrorCode.STORAGE_UNAVAILABLE: ErrorPhase.REQUEST,
+    ErrorCode.STORED_CONTENT_UNREADABLE: ErrorPhase.REQUEST,
     # Context-driven: a backing call can be cancelled or denied while serving
     # any stage.
     ErrorCode.UPSTREAM_CANCELLED: ErrorPhase.UNKNOWN,
     ErrorCode.UPSTREAM_PERMISSION_DENIED: ErrorPhase.UNKNOWN,
     ErrorCode.STALE_CURSOR: ErrorPhase.REQUEST,
+    # Context-driven: work at any stage can be rate limited.
+    ErrorCode.RATE_LIMITED: ErrorPhase.UNKNOWN,
 }
 
 
@@ -486,6 +528,8 @@ class OmnigentError(Exception):
         category: ErrorCategory | None = None,
         impact: ErrorImpact | None = None,
         phase: ErrorPhase | None = None,
+        details: dict[str, Any] | None = None,
+        fields: Mapping[str, object] | None = None,
     ) -> None:
         """
         Create a new application error.
@@ -504,10 +548,20 @@ class OmnigentError(Exception):
         :param phase: Lifecycle-phase override. Defaults to the mapping for
             ``code`` (see :func:`phase_for_code`); pass it where the raise site
             knows the stage better than the code does.
+        :param details: Optional structured data a client can act on, sent as
+            ``error.details``; omitted from the response when unset. For one
+            feature's payload, such as whom to ask about a linked channel.
+        :param fields: Extra machine-readable fields added to the response's
+            ``error`` object next to ``code``/``message``, e.g.
+            ``{"retryable": True}``. For what any client decides on, as it does
+            on ``code``, such as ``retryable`` or ``import_code``. They never
+            override ``code`` or ``message``.
         """
         super().__init__(message)
         self.code = code
         self.message = message
+        self.details = details
+        self.fields: dict[str, object] = dict(fields or {})
         self._category_override = category
         self._impact_override = impact
         self._phase_override = phase
@@ -643,11 +697,34 @@ class WrongReplicaError(OmnigentError):
     :param host_id: The host whose tunnel serves the request, e.g.
         ``"a1b2c3d4..."``. Stored in the bare-hex form the host dials with,
         since ingress routes on the literal key.
+    :param replay_safe: Whether this refusal is certified to precede every write.
     """
 
-    def __init__(self, message: str, *, host_id: str) -> None:
+    def __init__(self, message: str, *, host_id: str, replay_safe: bool = False) -> None:
         super().__init__(message, code=ErrorCode.WRONG_REPLICA)
         self.host_id = normalize_uuid(host_id)
+        self.replay_safe = replay_safe
+
+
+class RateLimitedError(OmnigentError):
+    """Work for a request was rate limited for longer than it could wait (HTTP 429).
+
+    :param message: What was limited, e.g. ``"Native Codex terminal couldn't start:
+        rate limited by the server."``.
+    :param retry_after_s: Seconds the limit's own ``Retry-After`` asked for, e.g.
+        ``1.0``; ``None`` when it gave none. The HTTP error handler passes it on.
+    :param phase: Lifecycle-phase override, as for :class:`OmnigentError`.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        retry_after_s: float | None = None,
+        phase: ErrorPhase | None = None,
+    ) -> None:
+        super().__init__(message, code=ErrorCode.RATE_LIMITED, phase=phase)
+        self.retry_after_s = retry_after_s
 
 
 # Full-enumeration attempts before a persistently stale cursor propagates.

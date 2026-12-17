@@ -6,7 +6,7 @@
 import type { MouseEvent } from "react";
 import { showToast } from "@/components/ui/toast";
 import { AGENT_BROWSER_TAB_ID, browserViewId } from "./browserTabs";
-import { readOpenLinksInApp } from "./linkOpenPreferences";
+import { effectiveDefaultBrowser, openLinkInChromeBrowser } from "./chromeBrowserLinks";
 import { isNativeShell, supportsBrowser, type BrowserHostOptions } from "./nativeBridge";
 import { fetchSessionHostId } from "./fetchSessionHostId";
 import { previewHostOptions, withPreviewHostRetry } from "./previewHostOptions";
@@ -172,12 +172,30 @@ export function openLinkWithOutcome(
 }
 
 /**
- * Open an http(s) `href` in a matching or new in-app browser tab when the user
- * opted in. Returns true when routed (the caller cancels the default click).
+ * Open an http(s) `href` in the default browser the user chose, when that is in the app: the
+ * session's Chrome browser tab, else an in-app browser tab. Returns true when routed (the caller
+ * cancels the default click); false leaves it to the system browser.
  */
 export function maybeOpenLinkInApp(conversationId: string | undefined, href: string): boolean {
-  if (!readOpenLinksInApp()) return false;
+  const choice = effectiveDefaultBrowser();
+  if (choice === "system") return false;
+  if (choice === "chrome") {
+    const url = parseHttpUrl(href);
+    if (url && openLinkInChromeBrowser(conversationId, url.href)) return true;
+  }
   return openLinkInSidebar(conversationId, href);
+}
+
+/**
+ * Open `url` where the Chrome browser tab couldn't: an in-app browser tab, else the desktop
+ * shell's system browser. False in a plain browser, where the page must offer a link instead,
+ * since the click that asked for it has passed and a pop-up would be blocked.
+ */
+export function openLinkOutsideChromeBrowser(conversationId: string, url: string): boolean {
+  if (openLinkInSidebar(conversationId, url)) return true;
+  if (!isNativeShell()) return false;
+  window.open(url, "_blank", "noopener,noreferrer");
+  return true;
 }
 
 /** Whether {@link openLinkInSidebar} can open `href` here: an http(s) link in a session's chat, on the desktop. */
@@ -187,7 +205,7 @@ export function canOpenLinkInSidebar(conversationId: string | undefined, href: s
 
 /**
  * Open an http(s) `href` in a matching or new in-app browser tab in the session's sidebar,
- * whatever the link-opening preference, as a link menu's Open in Sidebar asks. False when it can't.
+ * whatever the link-opening preference, as a link menu's Open in sidebar asks. False when it can't.
  */
 export function openLinkInSidebar(conversationId: string | undefined, href: string): boolean {
   const url = parseHttpUrl(href);
@@ -209,10 +227,11 @@ export function openLinkInSidebar(conversationId: string | undefined, href: stri
  * Modified clicks keep their native semantics outside the in-app browser.
  * In a native shell the default path is the
  * shell's window-open policy (external browser / system handlers) — except
- * when the user opted in to the in-app browser: plain and Cmd/Ctrl clicks open
- * matching or new in-app tabs, while Shift-click opens externally. The web
- * popup fallback never runs natively: the shell's policy reports `null` from
- * window.open regardless, so it would navigate twice.
+ * when the default browser is in the app: plain and Cmd/Ctrl clicks open the
+ * Chrome browser tab or matching or new in-app tabs, while Shift-click opens
+ * externally. In a plain browser the Chrome browser default works the same way.
+ * The web popup fallback never runs natively: the shell's policy reports `null`
+ * from window.open regardless, so it would navigate twice.
  */
 export function followLinkWithPopupFallback(
   // React's or the DOM's: a menu row passes the native click, so the menu still sees it unhandled.
@@ -227,6 +246,10 @@ export function followLinkWithPopupFallback(
   if (event.shiftKey || event.altKey) return;
   if (isNativeShell()) {
     if (maybeOpenLinkInApp(conversationId, href)) event.preventDefault();
+    return;
+  }
+  if (maybeOpenLinkInApp(conversationId, href)) {
+    event.preventDefault();
     return;
   }
   if (event.metaKey || event.ctrlKey) return;

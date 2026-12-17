@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import functools
 import logging
 import math
 import os
@@ -21,10 +22,11 @@ from typing import TYPE_CHECKING, Any
 import httpx
 from fastapi.responses import JSONResponse
 
-from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
+from omnigent._wrapper_labels import ANTIGRAVITY_NATIVE_SUBAGENT_WRAPPER_VALUE, WRAPPER_LABEL_KEY
 from omnigent.debug_logging import runner_primary_session_id
 from omnigent.inner.executor import NativeTurnAcceptance
 from omnigent.native.native_coding_agents import native_coding_agent_for_harness
+from omnigent.runner.bounded_queue import INBOX_CAP, bounded_put
 from omnigent.runner.launch_failure import RUNNER_PROCESS_CRASH
 from omnigent.runner.policy_proxy import _ASK_GATE_DELIVERY_TIMEOUT
 from omnigent.util.json_types import JsonObject as _JsonObject
@@ -103,6 +105,11 @@ _WAKE_POST_RETRY_MAX_DELAY_S = 4.0
 # 4xx statuses that are transient and worth retrying (mirrors the forwarder's
 # classification): everything else in 4xx is a permanent client-side rejection.
 _WAKE_POST_TRANSIENT_4XX = frozenset({408, 409, 425, 429})
+
+# A wake is an automated caller, so it waits out a 429 for up to two minutes (contract
+# v1.1 gives automated callers 60-120 s): Retry-After as a floor, a jittered backoff,
+# and the same stable_id on every send, so a short limit never strands the parent.
+_WAKE_POST_RATE_LIMIT_BUDGET_S = 120.0
 
 
 @dataclasses.dataclass
@@ -710,6 +717,19 @@ def is_codex_native_subagent_wrapper(wrapper_label: str | None) -> bool:
     return agent is not None and wrapper_label == agent.subagent_wrapper_label
 
 
+def subagent_needs_inbox_wake(entry: _SubagentWorkEntry) -> bool:
+    """
+    Decide whether the runner should wake the parent for an inbox result.
+
+    :param entry: Child dispatch whose terminal result is in the parent inbox.
+    :returns: Whether the parent needs a separate Omnigent wake.
+    """
+    if entry.wrapper_label == ANTIGRAVITY_NATIVE_SUBAGENT_WRAPPER_VALUE:
+        # agy resumes its own parent when a native child cascade completes.
+        return entry.status != "completed"
+    return not is_codex_native_subagent_wrapper(entry.wrapper_label)
+
+
 def latest_wake_eligible_subagent_work(
     entries: list[_SubagentWorkEntry],
 ) -> _SubagentWorkEntry | None:
@@ -717,17 +737,13 @@ def latest_wake_eligible_subagent_work(
     The most recently completed entry that still owes the parent an inbox wake.
 
     Stranded-wake recovery nudges an idle parent to drain its inbox, so it must
-    skip codex-native sub-agents: a suppressed thread completing after an
-    independent child would otherwise shadow the child's stranded wake, which
-    the ownership guard then drops.
+    skip results handled by the native parent. A later native completion
+    must not shadow an independent child whose inbox wake is still owed.
 
     :param entries: Candidate work entries for one parent.
-    :returns: The latest wake-eligible entry, or ``None`` when every entry is a
-        codex-native sub-agent.
+    :returns: The latest wake-eligible entry, or ``None`` when none needs a wake.
     """
-    eligible = [
-        entry for entry in entries if not is_codex_native_subagent_wrapper(entry.wrapper_label)
-    ]
+    eligible = [entry for entry in entries if subagent_needs_inbox_wake(entry)]
     if not eligible:
         return None
     return max(
@@ -1107,6 +1123,35 @@ def _deliver_corrected_completion(
     return _deliver_subagent_completion(entry)
 
 
+def release_evicted_subagent_completion(item: _JsonObject) -> None:
+    """
+    Unregister a sub-agent completion that a full inbox pushed out unread.
+
+    Mirrors what draining it does, so the dispatch's output is not retained
+    after its inbox item is gone. A provisional launch failure is kept so the
+    child's real terminal edge can still replace it.
+
+    :param item: The evicted inbox payload.
+    :returns: None.
+    """
+    if item.get("type") != "sub_agent":
+        return
+    child_session_id = item.get("conversation_id")
+    work_id = item.get("work_id")
+    if not isinstance(child_session_id, str) or not isinstance(work_id, str):
+        return
+    entry = _subagent_work_by_child.get(child_session_id)
+    if entry is None or entry.work_id != work_id or entry.launch_timed_out:
+        return
+    # A correction clears ``delivered`` and re-queues its replacement; releasing
+    # then would detach that replacement. Only the delivery that queued the item
+    # may release it.
+    if not entry.delivered or item.get("status") != entry.status:
+        return
+    # The parent never read this item, so record no drained tombstone; a later report delivers.
+    unregister_subagent_work(child_session_id, work_id=work_id, remember_drained_delivery=False)
+
+
 def _deliver_subagent_completion(entry: _SubagentWorkEntry) -> _SubagentDeliveryAck:
     """
     Push a terminal sub-agent payload into the parent session inbox.
@@ -1156,7 +1201,14 @@ def _deliver_subagent_completion(entry: _SubagentWorkEntry) -> _SubagentDelivery
     }
     if entry.corrected_status is not None:
         item["corrected_status"] = entry.corrected_status
-    inbox.put_nowait(item)
+    bounded_put(
+        inbox,
+        item,
+        cap=INBOX_CAP,
+        what="sub-agent inbox",
+        session_id=entry.parent_session_id,
+        on_evict=release_evicted_subagent_completion,
+    )
     entry.delivered = True
     return _SubagentDeliveryAck(
         entry=entry,
@@ -1311,6 +1363,7 @@ async def _deliver_subagent_wake_post(
     notice: str,
     *,
     created_by: str | None = None,
+    stable_id: str | None = None,
 ) -> bool:
     """
     POST a sub-agent wake notice with a bounded retry on transient failure.
@@ -1322,44 +1375,68 @@ async def _deliver_subagent_wake_post(
     retries transient failures up to :data:`_WAKE_POST_MAX_ATTEMPTS` with
     exponential backoff, because the wake is the sole delivery signal for
     the last child of a fan-out. Permanent 4xx rejections stop immediately.
+    A 429 is waited out first, for up to :data:`_WAKE_POST_RATE_LIMIT_BUDGET_S`,
+    and one that outlasts that wait fails without further retries.
 
     :param server_client: Omnigent HTTP client for the runner subprocess.
     :param parent_id: Parent session to wake, e.g. ``"conv_parent123"``.
     :param notice: The ``[System: ...]`` notice text to inject.
     :param created_by: Human actor that dispatched the completed child
         turn, if known.
+    :param stable_id: The trigger's identity, reused across redelivery calls. If omitted,
+        one identity is allocated for this call's retry loop.
     :returns: ``True`` if a 2xx was confirmed, ``False`` if every attempt
         failed (transport error, timeout, or non-2xx response).
     """
+    from omnigent.util.http_retry import wait_out_rate_limits
+
+    stable_id = stable_id or uuid.uuid4().hex
     attribution_created_by = created_by
     for attempt in range(1, _WAKE_POST_MAX_ATTEMPTS + 1):
         try:
-            resp = await server_client.post(
-                f"/v1/sessions/{parent_id}/events",
-                json={
-                    "type": "message",
-                    "data": {
-                        "role": "user",
-                        "content": [{"type": "input_text", "text": notice}],
+            # A 429 comes before the server parks the POST at an ASK gate, so
+            # re-sending the same stable_id can't raise a second approval card.
+            resp = await wait_out_rate_limits(
+                functools.partial(
+                    server_client.post,
+                    f"/v1/sessions/{parent_id}/events",
+                    json={
+                        "type": "message",
+                        "data": {
+                            "role": "user",
+                            "stable_id": stable_id,
+                            "content": [{"type": "input_text", "text": notice}],
+                        },
+                        **(
+                            {"created_by": attribution_created_by}
+                            if attribution_created_by is not None
+                            else {}
+                        ),
                     },
-                    **(
-                        {"created_by": attribution_created_by}
-                        if attribution_created_by is not None
-                        else {}
-                    ),
-                },
-                # The server gates this injected wake at the parent's REQUEST
-                # phase, which can PARK on a human ASK (e.g. session_cost_budget)
-                # for up to the deciding policy's ``ask_timeout`` (default one
-                # day). A 30s read budget severed that park after 30s → the
-                # TimeoutError below retried → each retry re-posted the notice
-                # and parked ANOTHER gate → duplicate approval cards, and the
-                # gate never cleanly blocked. Hold the read budget at one day so
-                # this POST waits for the real verdict (one held connection, one
-                # card); fast connect so an unreachable parent runner still
-                # fails out into the bounded retry below.
-                timeout=_ASK_GATE_DELIVERY_TIMEOUT,
+                    # The server gates this injected wake at the parent's REQUEST
+                    # phase, which can PARK on a human ASK (e.g. session_cost_budget)
+                    # for up to the deciding policy's ``ask_timeout`` (default one
+                    # day). A 30s read budget severed that park after 30s → the
+                    # TimeoutError below retried → each retry re-posted the notice
+                    # and parked ANOTHER gate → duplicate approval cards, and the
+                    # gate never cleanly blocked. Hold the read budget at one day so
+                    # this POST waits for the real verdict (one held connection, one
+                    # card); fast connect so an unreachable parent runner still
+                    # fails out into the bounded retry below.
+                    timeout=_ASK_GATE_DELIVERY_TIMEOUT,
+                ),
+                budget_s=_WAKE_POST_RATE_LIMIT_BUDGET_S,
             )
+            if resp.status_code == 429:
+                # Still rate limited after the whole wait: the bounded retries
+                # below are for 5xx and transport failures, not to stack on it.
+                _logger.debug(
+                    "Sub-agent wake POST for parent=%s still rate limited after %.0fs",
+                    parent_id,
+                    _WAKE_POST_RATE_LIMIT_BUDGET_S,
+                    extra={"session_id": runner_primary_session_id()},
+                )
+                return False
             # Treat a non-2xx RESPONSE (e.g. a genuine 503 JSONResponse) as a
             # failure — httpx does not raise on status by itself.
             resp.raise_for_status()
@@ -1453,7 +1530,9 @@ def _subagent_delivery_not_confirmed_response(
     )
 
 
-def _format_subagent_wake_notice(*, agent: str, title: str, status: str, pending: int) -> str:
+def _format_subagent_wake_notice(
+    *, agent: str, title: str, status: str, pending: int | None
+) -> str:
     """
     Build the framework notice that wakes a parent after a child finishes.
 
@@ -1461,20 +1540,21 @@ def _format_subagent_wake_notice(*, agent: str, title: str, status: str, pending
     :param title: Child instance title supplied at dispatch, e.g. ``"auth"``.
     :param status: Terminal child status, e.g. ``"completed"``, ``"failed"``,
         or ``"cancelled"``.
-    :param pending: Number of undrained items in the parent inbox, e.g. ``3``.
+    :param pending: Undrained result count, or ``None`` for retry-stable notice text.
     :returns: A ``[System: ...]`` notice string, e.g. ``"[System: sub-agent
         researcher/auth finished (completed) — 1 result waiting in inbox. Call
         sys_read_inbox to collect.]"``.
     """
     noun = "result" if pending == 1 else "results"
+    waiting = noun if pending is None else f"{pending} {noun}"
     return (
         f"[System: sub-agent {agent}/{title} finished ({status}) — "
-        f"{pending} {noun} waiting in inbox. Call sys_read_inbox to collect.]"
+        f"{waiting} waiting in inbox. Call sys_read_inbox to collect.]"
     )
 
 
 def _format_async_result_wake_notice(
-    *, handle_id: str, tool_name: str, status: str, pending: int
+    *, handle_id: str, tool_name: str, status: str, pending: int | None
 ) -> str:
     """
     Build the framework notice that wakes a session after a background task finishes.
@@ -1482,15 +1562,16 @@ def _format_async_result_wake_notice(
     :param handle_id: The ``sys_call_async`` handle, e.g. ``"handle_0123456789ab"``.
     :param tool_name: The dispatched tool, e.g. ``"sys_os_shell"``.
     :param status: Terminal task status, e.g. ``"completed"`` or ``"failed"``.
-    :param pending: Number of undrained items in the session inbox, e.g. ``1``.
+    :param pending: Undrained result count, or ``None`` for retry-stable notice text.
     :returns: A ``[System: ...]`` notice string, e.g. ``"[System: background task
         handle_0123456789ab (sys_os_shell) finished (completed) — 1 result waiting
         in inbox. Call sys_read_inbox to collect.]"``.
     """
     noun = "result" if pending == 1 else "results"
+    waiting = noun if pending is None else f"{pending} {noun}"
     return (
         f"[System: background task {handle_id} ({tool_name}) finished ({status}) — "
-        f"{pending} {noun} waiting in inbox. Call sys_read_inbox to collect.]"
+        f"{waiting} waiting in inbox. Call sys_read_inbox to collect.]"
     )
 
 
