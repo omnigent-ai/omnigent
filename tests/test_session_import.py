@@ -6,7 +6,8 @@ import contextlib
 import json
 import os
 import sqlite3
-from collections.abc import AsyncIterator
+import tracemalloc
+from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -3009,6 +3010,52 @@ def test_codex_discovery_includes_configured_and_private_homes(
     assert _codex_item_texts(scoped_duplicate) == ["private older"]
 
 
+@pytest.mark.parametrize("home_count", [1, 32])
+@pytest.mark.parametrize("with_thread_store", [False, True])
+def test_codex_thread_location_scans_rollout_candidates_at_most_once(
+    tmp_path: Path, home_count: int, with_thread_store: bool
+) -> None:
+    """Private homes must not each rescan every other home's rollout candidates."""
+
+    class CountedRollouts(list[local_import._CodexRolloutFile]):
+        visited = 0
+
+        def __iter__(self) -> Iterator[local_import._CodexRolloutFile]:
+            for rollout in super().__iter__():
+                self.visited += 1
+                yield rollout
+
+    homes = tuple(tmp_path / f"home-{index}" for index in range(home_count))
+    session_id = "019f7777-0001-7000-8000-000000000000"
+    newest = None
+    for index, home in enumerate(homes):
+        thread_id = (
+            session_id if index in (0, len(homes) - 1) else f"019f7777-0001-7000-8000-{index:012d}"
+        )
+        newest = _write_codex_rollout(home, thread_id, first_message=f"question {index}")
+        os.utime(newest, (index + 1, index + 1))
+    if with_thread_store:
+        _write_codex_threads_db(
+            homes[-1],
+            session_id,
+            title="Newest thread",
+            first_user_message=f"question {home_count - 1}",
+            rollout_path=newest,
+        )
+    rollouts = CountedRollouts(local_import._codex_rollout_candidates(homes))
+
+    selected = local_import._codex_thread_location(homes, session_id, rollouts)
+
+    assert selected is not None
+    assert selected[:2] == (newest, homes[-1])
+    if with_thread_store:
+        assert selected[2] is not None
+        assert selected[2]["title"] == "Newest thread"
+    else:
+        assert selected[2] is None
+    assert rollouts.visited == (0 if home_count == 1 and with_thread_store else len(rollouts))
+
+
 @pytest.mark.parametrize("named_rollout", [True, False], ids=["named-rollout", "store-only"])
 def test_load_codex_session_reads_a_private_fork_whose_base_is_in_another_home(
     tmp_path: Path,
@@ -3934,3 +3981,44 @@ def test_pi_import_retains_compaction_for_resume(
             row["message"] for row in rebuilt if row.get("message", {}).get("role") == "toolResult"
         )
         assert result["toolName"] == "read"
+
+
+def test_load_codex_session_does_not_hold_ignored_records(tmp_path: Path) -> None:
+    """Records the import ignores are read past, so peak memory does not grow with them."""
+    session_id = "019e96aa-0be2-7343-8d3b-6f914d60936b"
+    rollout = tmp_path / "sessions" / "2026" / "07" / "15" / f"rollout-x-{session_id}.jsonl"
+    rollout.parent.mkdir(parents=True)
+    ignored = json.dumps(
+        {"type": "event_msg", "payload": {"type": "token_count", "info": "x" * 2000}}
+    )
+    with rollout.open("w", encoding="utf-8") as handle:
+        handle.write(
+            json.dumps({"type": "session_meta", "payload": {"id": session_id, "cwd": "/repo"}})
+            + "\n"
+        )
+        handle.write(
+            json.dumps(
+                {
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "prompt"}],
+                    },
+                }
+            )
+            + "\n"
+        )
+        # About 8 MiB of records the import ignores.
+        handle.writelines(ignored + "\n" for _ in range(4000))
+
+    tracemalloc.start()
+    try:
+        imported = load_codex_session(session_id, codex_home=tmp_path)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert imported.title == "prompt"
+    # Holding every raw line would peak near the file size, which is several MiB here.
+    assert peak < 2 * 1024 * 1024

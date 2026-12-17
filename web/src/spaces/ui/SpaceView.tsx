@@ -380,6 +380,7 @@ export function SpaceView({
           ) : (
             <SpaceBuildingState
               spaceId={space.id}
+              active={ticketsActive !== false}
               canPublish={space.permissions.publish}
               besideSession={sessionId !== undefined}
               onOpenSession={fullScreen ? onOpenSession : undefined}

@@ -19,6 +19,7 @@ import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
 import {
   TicketCardActivity,
   TicketCardAgents,
+  TicketCardStall,
   TicketCardStatusLine,
   useCardStatus,
 } from "./FactoryTicketCardStatus";
@@ -296,6 +297,7 @@ export function TicketCard({
         // The attention badge already names the question's audience on every pointer type.
         waitChip={chipAsk ? "shown" : undefined}
       />
+      <TicketCardStall ticketId={ticket.id} status={ticket.card_status} />
       <span className="flex min-w-0 items-center justify-between gap-2 text-xs text-muted-foreground">
         <span className="flex min-w-0 items-center gap-2">
           <span className="shrink-0 whitespace-nowrap">

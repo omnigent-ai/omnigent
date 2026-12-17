@@ -183,6 +183,16 @@ checker's supported patterns needs a `custom-lint: disable=session-list-visibili
 -- <reason>` comment on its request line (or `disable-next` on the preceding
 line), after verifying that its query builder sends visibility.
 
+The `server-call-retry` custom rule checks the runner, host, CLI and native harness
+code for calls to the server's `/v1` routes that don't go through the shared
+transient-error retry: `omnigent/util/http_retry.py` (e.g. `wait_out_rate_limits`),
+`omnigent/sdk_rate_limit.py` (`RateLimitRetryTransport`) or, for sync CLI code,
+`omnigent/server_rejection.py` (`send_waiting_out_rate_limits`). Existing calls are
+grandfathered per file in `dev/lint/server_call_retry_baseline.json`; lower a file's
+count when you migrate its calls. A call that must fail fast, such as a liveness
+probe, needs a `custom-lint: disable=server-call-retry -- <reason>` comment on its
+first line.
+
 When touching `web/`:
 
 ```bash
