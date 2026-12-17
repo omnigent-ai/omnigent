@@ -75,17 +75,21 @@ class MemoryEntryResponse(BaseModel):
     updated_at: int
 
 
+class SelectableMemoryEntry(MemoryEntryResponse):
+    entry_id: str | None = None
+
+
 class MemoryEntryList(BaseModel):
     """Response of ``GET /v1/memory/entries``."""
 
-    entries: list[MemoryEntryResponse]
+    entries: list[SelectableMemoryEntry]
     next_page_token: str | None = None
 
 
 class MemoryHitResponse(BaseModel):
     """One ranked search result."""
 
-    entry: MemoryEntryResponse
+    entry: SelectableMemoryEntry
     score: float
 
 
@@ -109,18 +113,32 @@ class MemoryBatchDeleteRequest(BaseModel):
     )
 
 
+class MemoryBatchDeleteByIdRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    entry_ids: list[Annotated[str, Field(min_length=1, max_length=255)]] = Field(
+        min_length=1, max_length=MAX_PAGE_SIZE
+    )
+
+
 class MemoryBatchDeleteResult(BaseModel):
     path: str
     status: Literal["deleted", "missing", "failed"]
 
 
+class MemoryBatchDeleteByIdResult(BaseModel):
+    entry_id: str
+    status: Literal["deleted", "missing", "failed"]
+
+
 class MemoryBatchDeleteResponse(BaseModel):
-    results: list[MemoryBatchDeleteResult]
+    results: list[MemoryBatchDeleteResult | MemoryBatchDeleteByIdResult]
 
 
-def _entry_response(entry: MemoryEntry) -> MemoryEntryResponse:
+def _entry_response(entry: MemoryEntry) -> SelectableMemoryEntry:
     """Drop the actor: it is always the caller."""
-    return MemoryEntryResponse(
+    return SelectableMemoryEntry(
+        entry_id=entry.entry_id,
         path=entry.path,
         content=entry.content,
         description=entry.description,
@@ -248,7 +266,7 @@ def create_memory_router(
 
     @router.post("/memory/entries:batchDelete", response_model=MemoryBatchDeleteResponse)
     async def batch_delete_entries(
-        request: Request, body: MemoryBatchDeleteRequest
+        request: Request, body: MemoryBatchDeleteRequest | MemoryBatchDeleteByIdRequest
     ) -> MemoryBatchDeleteResponse:
         if (request.headers.get(ORCHESTRATION_SOURCE_HEADER) or "").strip():
             raise OmnigentError(
@@ -256,6 +274,16 @@ def create_memory_router(
                 code=ErrorCode.FORBIDDEN,
             )
         actor = await resolve_actor(request)
+        if isinstance(body, MemoryBatchDeleteByIdRequest):
+            results = await asyncio.to_thread(
+                memory_store.delete_many_by_id, actor, body.entry_ids
+            )
+            return MemoryBatchDeleteResponse(
+                results=[
+                    MemoryBatchDeleteByIdResult(entry_id=entry_id, status=status)
+                    for entry_id, status in results
+                ]
+            )
         results = await asyncio.to_thread(memory_store.delete_many, actor, body.paths)
         return MemoryBatchDeleteResponse(
             results=[MemoryBatchDeleteResult(path=path, status=status) for path, status in results]

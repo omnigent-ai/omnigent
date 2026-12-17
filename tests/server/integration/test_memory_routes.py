@@ -26,6 +26,7 @@ from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import HostStore
+from omnigent.stores.memory_store import MemoryActor, MemoryEntry, MemoryPage
 from omnigent.stores.memory_store.hindsight_store import HindsightMemoryStore
 from omnigent.stores.memory_store.sqlalchemy_store import SqlAlchemyMemoryStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
@@ -217,6 +218,38 @@ async def test_batch_delete_reports_each_outcome_and_bounds_input(auth_client: h
             "/v1/memory/entries:batchDelete", json={"paths": paths}, headers=ALICE
         )
         assert response.status_code == 422
+
+
+async def test_batch_delete_by_id_uses_listed_identity_and_authenticated_actor(
+    auth_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+):
+    url = "/v1/memory/entries:batchDelete"
+    for body in (
+        {"entry_ids": []},
+        {"entry_ids": [""]},
+        {"entry_ids": ["one"] * 101},
+        {"entry_ids": ["one"], "paths": ["/a"]},
+        {"entry_ids": ["one"], "actor_id": "bob"},
+    ):
+        assert (await auth_client.post(url, json=body, headers=ALICE)).status_code == 422
+
+    # Simulate a store with stable IDs; the default SQL store only supports paths.
+    def list_entries(self, actor, *args):
+        return MemoryPage([MemoryEntry(actor, "/a", "", None, 1, 1, entry_id="one")])
+
+    def delete_by_id(self, actor, ids):
+        return [
+            (key, "deleted" if actor == MemoryActor("user", "alice") else "missing") for key in ids
+        ]
+
+    monkeypatch.setattr(SqlAlchemyMemoryStore, "list", list_entries)
+    monkeypatch.setattr(SqlAlchemyMemoryStore, "delete_many_by_id", delete_by_id)
+    listed = await auth_client.get("/v1/memory/entries", headers=ALICE)
+    entry_id = listed.json()["entries"][0]["entry_id"]
+    assert entry_id == "one"
+    for headers, status in ((BOB, "missing"), (ALICE, "deleted")):
+        result = await auth_client.post(url, json={"entry_ids": [entry_id]}, headers=headers)
+        assert result.json() == {"results": [{"entry_id": "one", "status": status}]}
 
 
 async def test_the_actor_cannot_be_supplied_by_the_request(auth_client: httpx.AsyncClient):

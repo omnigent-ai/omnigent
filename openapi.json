@@ -5850,6 +5850,50 @@
         "title": "McpToolsResponse",
         "type": "object"
       },
+      "MemoryBatchDeleteByIdRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "entry_ids": {
+            "items": {
+              "maxLength": 255,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 100,
+            "minItems": 1,
+            "title": "Entry Ids",
+            "type": "array"
+          }
+        },
+        "required": [
+          "entry_ids"
+        ],
+        "title": "MemoryBatchDeleteByIdRequest",
+        "type": "object"
+      },
+      "MemoryBatchDeleteByIdResult": {
+        "properties": {
+          "entry_id": {
+            "title": "Entry Id",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "deleted",
+              "missing",
+              "failed"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "entry_id",
+          "status"
+        ],
+        "title": "MemoryBatchDeleteByIdResult",
+        "type": "object"
+      },
       "MemoryBatchDeleteRequest": {
         "additionalProperties": false,
         "properties": {
@@ -5874,7 +5918,14 @@
         "properties": {
           "results": {
             "items": {
-              "$ref": "#/components/schemas/MemoryBatchDeleteResult"
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/MemoryBatchDeleteResult"
+                },
+                {
+                  "$ref": "#/components/schemas/MemoryBatchDeleteByIdResult"
+                }
+              ]
             },
             "title": "Results",
             "type": "array"
@@ -5928,7 +5979,7 @@
         "properties": {
           "entries": {
             "items": {
-              "$ref": "#/components/schemas/MemoryEntryResponse"
+              "$ref": "#/components/schemas/SelectableMemoryEntry"
             },
             "title": "Entries",
             "type": "array"
@@ -5998,7 +6049,7 @@
         "description": "One ranked search result.",
         "properties": {
           "entry": {
-            "$ref": "#/components/schemas/MemoryEntryResponse"
+            "$ref": "#/components/schemas/SelectableMemoryEntry"
           },
           "score": {
             "format": "double",
@@ -8732,6 +8783,59 @@
           "in_progress"
         ],
         "title": "ScheduledTaskRunStatsDay",
+        "type": "object"
+      },
+      "SelectableMemoryEntry": {
+        "properties": {
+          "content": {
+            "title": "Content",
+            "type": "string"
+          },
+          "created_at": {
+            "format": "int64",
+            "title": "Created At",
+            "type": "integer"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
+          "entry_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Entry Id"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "int64",
+            "title": "Updated At",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "path",
+          "content",
+          "description",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "SelectableMemoryEntry",
         "type": "object"
       },
       "SendCommentsRequest": {
@@ -21900,7 +22004,15 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/MemoryBatchDeleteRequest"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/MemoryBatchDeleteRequest"
+                  },
+                  {
+                    "$ref": "#/components/schemas/MemoryBatchDeleteByIdRequest"
+                  }
+                ],
+                "title": "Body"
               }
             }
           },

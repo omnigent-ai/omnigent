@@ -30,6 +30,7 @@ import {
 } from "@/pages/settings/search/settingsOwnership";
 
 interface MemoryEntry {
+  entry_id?: string | null;
   path: string;
   description: string | null;
   content: string;
@@ -80,7 +81,7 @@ function MemorySettings({ server, viewer, searchAvailable }: MemorySettingsProps
   const [pageIndex, setPageIndex] = useState(0);
   const [prefixInput, setPrefixInput] = useState("");
   const [prefix, setPrefix] = useState("");
-  const [selected, setSelected] = useState<Set<string>>(() => new Set());
+  const [selected, setSelected] = useState<Map<string, string | null>>(() => new Map());
   const [viewed, setViewed] = useState<string | null>(null);
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -175,14 +176,15 @@ function MemorySettings({ server, viewer, searchAvailable }: MemorySettingsProps
       ),
   });
   const entries = page.data?.entries ?? [];
-  const allOnPage = entries.length > 0 && entries.every((entry) => selected.has(entry.path));
+  const isSelected = (entry: MemoryEntry) => selected.get(entry.path) === (entry.entry_id ?? null);
+  const allOnPage = entries.length > 0 && entries.every(isSelected);
 
   function selectPage() {
     setSelected((previous) => {
-      const next = new Set(previous);
+      const next = new Map(previous);
       for (const entry of entries) {
         if (allOnPage) next.delete(entry.path);
-        else next.add(entry.path);
+        else next.set(entry.path, entry.entry_id ?? null);
       }
       return next;
     });
@@ -192,18 +194,26 @@ function MemorySettings({ server, viewer, searchAvailable }: MemorySettingsProps
     if (busy) return;
     setBusy(true);
     setMessage(null);
-    const paths = [...selected];
+    const paths = [...selected.keys()];
+    const batches: { paths: string[]; byId: boolean }[] = [];
+    for (const byId of [true, false]) {
+      const group = paths.filter((path) => (selected.get(path) !== null) === byId);
+      for (let offset = 0; offset < group.length; offset += 100) {
+        batches.push({ paths: group.slice(offset, offset + 100), byId });
+      }
+    }
     const failed: string[] = [];
     let succeeded = 0;
-    for (let offset = 0; offset < paths.length && active.current; offset += 100) {
-      const chunk = paths.slice(offset, offset + 100);
+    for (const { paths: chunk, byId } of batches) {
+      if (!active.current) return;
+      const ids = chunk.map((path) => selected.get(path));
       try {
         // oxlint-disable-next-line no-await-in-loop -- each batch is bounded.
         const response = await authenticatedFetch("/v1/memory/entries:batchDelete", {
           method: "POST",
           retryRateLimited: false,
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ paths: chunk }),
+          body: JSON.stringify(byId ? { entry_ids: ids } : { paths: chunk }),
         });
         let missingRoute = false;
         if (response.status === 404 || response.status === 405) {
@@ -222,7 +232,8 @@ function MemorySettings({ server, viewer, searchAvailable }: MemorySettingsProps
               error.error.message === "Not found") ||
             (response.status === 405 && error?.detail === "Method Not Allowed");
         }
-        if (missingRoute) {
+        // A replacement may now occupy the selected entry's path.
+        if (missingRoute && !byId) {
           let cursor = 0;
           const worker = async () => {
             while (active.current && cursor < chunk.length) {
@@ -241,21 +252,25 @@ function MemorySettings({ server, viewer, searchAvailable }: MemorySettingsProps
         } else {
           // oxlint-disable-next-line no-await-in-loop -- finish this chunk before the next.
           const body = await readResponse<{
-            results: { path: string; status: "deleted" | "missing" | "failed" }[];
+            results: {
+              path?: string;
+              entry_id?: string;
+              status: "deleted" | "missing" | "failed";
+            }[];
           }>(response);
           if (
             !Array.isArray(body.results) ||
             body.results.length !== chunk.length ||
             body.results.some(
               (result, index) =>
-                result.path !== chunk[index] ||
+                (byId ? result.entry_id !== ids[index] : result.path !== chunk[index]) ||
                 !["deleted", "missing", "failed"].includes(result.status),
             )
           ) {
             throw new Error("Invalid batch delete response");
           }
-          for (const result of body.results) {
-            if (result.status === "failed") failed.push(result.path);
+          for (const [index, result] of body.results.entries()) {
+            if (result.status === "failed") failed.push(chunk[index]);
             else succeeded++;
           }
         }
@@ -264,7 +279,7 @@ function MemorySettings({ server, viewer, searchAvailable }: MemorySettingsProps
       }
     }
     if (!active.current) return;
-    setSelected(new Set(failed));
+    setSelected(new Map(failed.map((path) => [path, selected.get(path)!])));
     setViewed(null);
     setTokens([null]);
     setPageIndex(0);
@@ -440,12 +455,12 @@ function MemorySettings({ server, viewer, searchAvailable }: MemorySettingsProps
                   <Checkbox
                     data-settings-row-action="select"
                     aria-label={`Select ${entry.path}`}
-                    checked={selected.has(entry.path)}
+                    checked={isSelected(entry)}
                     disabled={busy}
                     onCheckedChange={(checked) =>
                       setSelected((previous) => {
-                        const next = new Set(previous);
-                        if (checked === true) next.add(entry.path);
+                        const next = new Map(previous);
+                        if (checked === true) next.set(entry.path, entry.entry_id ?? null);
                         else next.delete(entry.path);
                         return next;
                       })

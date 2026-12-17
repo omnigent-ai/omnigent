@@ -323,6 +323,36 @@ it("views and retries deleting selected search matches", async () => {
   expect(await screen.findByText("1 removed or already absent.")).toBeVisible();
 });
 
+it("retains the selected IDs across a missing batch route and a path replacement", async () => {
+  const batches: unknown[] = [];
+  let singleDeletes = 0;
+  vi.mocked(authenticatedFetch).mockImplementation(async (input, init) => {
+    const url = new URL(String(input), "https://example.test");
+    if (url.pathname === "/v1/settings/managed-memory") return Response.json({ enabled: true });
+    if (init?.method === "DELETE") singleDeletes++;
+    if (url.pathname.endsWith("/entries:batchDelete")) {
+      batches.push(JSON.parse(String(init?.body)));
+      if (batches.length === 1) return Response.json({ detail: "Not Found" }, { status: 404 });
+      return Response.json({ results: [{ entry_id: "old", status: "missing" }] });
+    }
+    return Response.json({ entries: [{ path: "/a", entry_id: batches.length ? "new" : "old" }] });
+  });
+  mount(true);
+  await screen.findByText("/a");
+  fireEvent.click(screen.getByRole("checkbox", { name: "Select all on this page" }));
+  const remove = () => {
+    fireEvent.click(screen.getByRole("button", { name: "Delete selected memories" }));
+    fireEvent.click(screen.getByRole("button", { name: "Delete memories" }));
+  };
+  remove();
+  await screen.findByText(/1 could not be deleted/);
+  expect(screen.getByRole("checkbox", { name: "Select /a" })).not.toBeChecked();
+  remove();
+  await screen.findByText("1 removed or already absent.");
+  expect(batches).toEqual([{ entry_ids: ["old"] }, { entry_ids: ["old"] }]);
+  expect(singleDeletes).toBe(0);
+});
+
 it("hides the toggle on older servers but keeps memory management", async () => {
   let finishPreference!: (response: Response) => void;
   vi.mocked(authenticatedFetch).mockImplementation(async (input) => {
