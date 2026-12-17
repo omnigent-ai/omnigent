@@ -355,6 +355,24 @@ def test_resolve_matching_text_skips_older_unmatched_entries() -> None:
     assert pending_inputs.snapshot_for("conv_a") == []
 
 
+def test_resolve_matching_text_normalizes_each_queued_entry_once() -> None:
+    """Echoes normalize only their own text; a queued entry's form is computed once."""
+    normalized: list[str] = []
+
+    def normalizer(text: str) -> str:
+        normalized.append(text)
+        return text
+
+    for text in ("one", "two", "three"):
+        pending_inputs.record("conv_a", [_text_block(text)])
+    for text in ("one", "two", "three", "four"):
+        pending_inputs.resolve_matching_text(
+            "conv_a", text, hold=True, report_ambiguity=True, text_normalizer=normalizer
+        )
+
+    assert sorted(normalized) == sorted(["one", "two", "three"] * 2 + ["four"])
+
+
 def test_resolve_matching_text_leaves_entries_when_no_text_matches() -> None:
     """A direct Kiro TUI prompt must not consume unrelated web pending entries."""
     first = pending_inputs.record("conv_a", [_text_block("web input")])

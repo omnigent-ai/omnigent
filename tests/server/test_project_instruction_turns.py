@@ -76,6 +76,7 @@ def dispatched_token(session_id: str, pending_id: str | None) -> str | None:
         updated_at=0,
         root_conversation_id=session_id,
         agent_id="a" * 32,
+        runner_id="runner",
         labels={"omnigent.wrapper": "codex-native-ui"},
     )
     message = SessionEventInput(type="message", data={"role": "user", "content": []})
@@ -231,6 +232,8 @@ async def test_echo_strips_only_its_inputs_block(
     target = pending_inputs.record(session_id, person)
     if duplicate == "queued":
         twin = pending_inputs.record(session_id, person)
+    # A runner without the capability is never sent the token.
+    assert (dispatched_token(session_id, target) is not None) == capable
     token = pending_inputs.notice_token_for(session_id, target) if own_token else "e" * 32
     text = echoed
     if own_token is not None:

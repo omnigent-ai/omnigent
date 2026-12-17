@@ -356,6 +356,10 @@ class _Entry:
     notice_token: str | None = field(default_factory=lambda: secrets.token_hex(16))
     retired: bool = False
     delivery_held_at: float | None = None
+    # Comparable text per normalizer, so an echo doesn't renormalize every queued entry.
+    comparable_texts: dict[Callable[[str], str] | None, str] = field(
+        default_factory=dict, repr=False, compare=False
+    )
 
 
 # Per-conversation mapping conversation_id → {pending_id: entry}. The
@@ -1099,6 +1103,20 @@ def resolve_matching_text(
     def comparable_text(value: str) -> str:
         return _collapse_whitespace(text_normalizer(value) if text_normalizer else value)
 
+    def entry_text(entry: _Entry) -> str:
+        if (cached := entry.comparable_texts.get(text_normalizer)) is None:
+            cached = comparable_text(_content_text(entry.content))
+            entry.comparable_texts[text_normalizer] = cached
+        return cached
+
+    marker_needles: dict[int, str] = {}
+
+    def marker_needle(attachments: int) -> str:
+        if (needle := marker_needles.get(attachments)) is None:
+            needle = comparable_text(_strip_generated_markers(text, attachments))
+            marker_needles[attachments] = needle
+        return needle
+
     exact_needle = comparable_text(text)
     if not exact_needle:
         return MatchedDrain(matched=None, skipped=[])
@@ -1121,9 +1139,7 @@ def resolve_matching_text(
             candidates = [(pid, entry) for pid, entry in candidates if not entry.retired]
         ordered = [(pid, entry) for pid, entry in candidates if not entry.held]
         texts = [
-            _shell_command_text(entry.content)
-            if shell_command
-            else comparable_text(_content_text(entry.content))
+            _shell_command_text(entry.content) if shell_command else entry_text(entry)
             for _pid, entry in ordered
         ]
         # Two passes. An exact (whitespace-collapsed) match first, so two
@@ -1142,7 +1158,7 @@ def resolve_matching_text(
                 attachments = 0 if shell_command else _attachment_count(entry.content)
                 if attachments == 0 or not texts[index]:
                     continue
-                if comparable_text(_strip_generated_markers(text, attachments)) == texts[index]:
+                if marker_needle(attachments) == texts[index]:
                     marker_matches.append(index)
             match_index = _prefer_live(marker_matches, interrupted)
         if match_index is None:
@@ -1150,12 +1166,10 @@ def resolve_matching_text(
         if report_ambiguity:
             matches = 0
             for _pid, entry in candidates:
-                plain = comparable_text(_content_text(entry.content))
+                plain = entry_text(entry)
                 attachments = _attachment_count(entry.content)
                 if plain == exact_needle or (
-                    attachments
-                    and plain
-                    and comparable_text(_strip_generated_markers(text, attachments)) == plain
+                    attachments and plain and marker_needle(attachments) == plain
                 ):
                     matches += 1
             if matches > 1:

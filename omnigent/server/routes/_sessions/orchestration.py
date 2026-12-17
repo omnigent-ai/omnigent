@@ -8720,10 +8720,16 @@ def _build_native_terminal_message_event(
 
     # So the session's runner hears host Chrome turned on: an off answer isn't re-read.
     event.update(host_chrome_turn_flag())
-    # Only an input queued here has an echo token this server can strip from its echo.
+    # Only an input queued here has an echo token this server can strip from its echo,
+    # and only a runner advertising the notice capability leads a turn with it.
     pending_id = (input_delivery or {}).get("pending_id")
-    if isinstance(pending_id, str) and (
-        token := pending_inputs.notice_token_for(conv.id, pending_id)
+    router = get_server_runner_router()
+    if (
+        isinstance(pending_id, str)
+        and conv.runner_id
+        and router is not None
+        and router.runner_has_capability(conv.runner_id, CAP_PROJECT_INSTRUCTION_NOTICE)
+        and (token := pending_inputs.notice_token_for(conv.id, pending_id))
     ):
         event[PROJECT_INSTRUCTION_NOTICE_TURN_KEY] = token
     # The web's stable id for this message rides along so the runner can name
