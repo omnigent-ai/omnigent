@@ -96,6 +96,7 @@ from omnigent.db.utils import (
     make_named_managed_session_maker,
     run_write_transaction,
 )
+from omnigent.factory.background import OwnsProject
 from omnigent.factory.beta.kinds import (
     COUNTER_KIND_CODE,
     DOC_KINDS,
@@ -742,6 +743,7 @@ class SqlAlchemyBetaFactoryStore:
         self._gate = gate
         self._clock = clock
         self._limits = _PodLimits(clock)
+        self.project_sweep_cursor: list[Any] | None = None
 
     def close(self) -> None:
         """Leave the shared database engine open for other stores."""
@@ -2480,7 +2482,7 @@ class SqlAlchemyBetaFactoryStore:
         return self._write("purge_events", write)
 
     def deleted_projects(
-        self, after: list[Any] | None = None
+        self, after: list[Any] | None = None, *, owns_project: OwnsProject | None = None
     ) -> tuple[list[tuple[int, str]], list[Any] | None]:
         """A page of ``(workspace, project)`` pairs whose beta rows outlive their project.
 
@@ -2489,6 +2491,7 @@ class SqlAlchemyBetaFactoryStore:
         ``projects`` by primary key. Reserved scopes are never reported. Not gated.
 
         :param after: The cursor the previous page returned.
+        :param owns_project: Filter only the existence checks, keeping the raw page cursor.
         :returns: The missing projects, and the next cursor, ``None`` once both tables
             are walked.
         """
@@ -2524,16 +2527,23 @@ class SqlAlchemyBetaFactoryStore:
                     continue
                 cursor = (row.workspace_id, row.project_id)
                 page.append(cursor)
-            for workspace in sorted({workspace for workspace, _ in page}):
-                ids = [
-                    project
-                    for owner, project in page
-                    if owner == workspace and not is_reserved_scope(project)
-                ]
+            candidates: defaultdict[int, list[str]] = defaultdict(list)
+            for workspace, project in page:
+                if is_reserved_scope(project):
+                    continue
+                if owns_project is not None:
+                    try:
+                        if owns_project(project) is not True:
+                            continue
+                    except Exception:
+                        _logger.exception("Could not check sweep ownership for %s", project)
+                        continue
+                candidates[workspace].append(project)
+            for workspace, ids in sorted(candidates.items()):
                 existing = select(SqlProject.id).where(
                     SqlProject.workspace_id == workspace, SqlProject.id.in_(ids)
                 )
-                found = set(session.execute(existing).scalars()) if ids else set()
+                found = set(session.execute(existing).scalars())
                 missing += [(workspace, project) for project in ids if project not in found]
         if table_index >= len(tables):
             return missing, None

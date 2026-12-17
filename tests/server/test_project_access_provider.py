@@ -202,6 +202,9 @@ def _build_app(
     *,
     project_store: SqlAlchemyProjectStore | None = None,
     plane: str | None = None,
+    scheduled_task_store: Any = None,
+    scheduled_task_dispatch: Any = None,
+    without_project_store: bool = False,
 ) -> FastAPI:
     artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
     return create_app(
@@ -210,8 +213,12 @@ def _build_app(
         conversation_store=SqlAlchemyConversationStore(db_uri),
         artifact_store=artifacts,
         agent_cache=AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "cache"),
-        project_store=project_store or SqlAlchemyProjectStore(db_uri),
+        project_store=None
+        if without_project_store
+        else project_store or SqlAlchemyProjectStore(db_uri),
         permission_store=SqlAlchemyPermissionStore(db_uri),
+        scheduled_task_store=scheduled_task_store,
+        scheduled_task_dispatch=scheduled_task_dispatch,
         auth_provider=UnifiedAuthProvider(source="header"),
         feature_flags=(
             features

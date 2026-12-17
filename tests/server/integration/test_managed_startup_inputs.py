@@ -1635,20 +1635,23 @@ async def test_saved_input_waits_while_clear_moves_the_session(
     def turns() -> list[dict[str, Any]]:
         return [event for event in forwarded if event.get("type") == "message"]
 
-    refused, passes = [0], [0]
-    waits_out_move, recover = startup._waits_out_session_move, startup._recover_session
+    refused, idle_scans = [0], [0]
+    waits_out_move = startup._waits_out_session_move
+    list_work = env.conv_store.list_host_startup_work_page
 
     async def count_refusals(*args: Any) -> bool:
         waited = await waits_out_move(*args)
         refused[0] += waited
         return waited
 
-    async def count_passes(*args: Any, **kwargs: Any) -> bool:
-        passes[0] += 1
-        return await recover(*args, **kwargs)
+    def count_idle_scans(*args: Any, **kwargs: Any) -> tuple[list[str], str | None]:
+        page = list_work(*args, **kwargs)
+        if page == ([], None):
+            idle_scans[0] += 1
+        return page
 
     monkeypatch.setattr(startup, "_waits_out_session_move", count_refusals)
-    monkeypatch.setattr(startup, "_recover_session", count_passes)
+    monkeypatch.setattr(env.conv_store, "list_host_startup_work_page", count_idle_scans)
     moving = orchestration._mark_session_moving(session_id)
     moving.__enter__()
     startup.host_changed(env.app, host_id)
@@ -1667,10 +1670,11 @@ async def test_saved_input_waits_while_clear_moves_the_session(
             lambda: len(turns()) == 1 and not env.conv_store.list_pending_inputs(session_id),
             timeout_s=10,
         )
-        # A full pass after the delivery finished does not deliver it again.
-        delivered_at = passes[0]
+        # Settled sessions are filtered out of recovery; an empty host scan
+        # must not deliver the input again.
+        delivered_at = idle_scans[0]
         wake_startup_worker(host_id)
-        await poll_until_async(lambda: passes[0] > delivered_at, timeout_s=10)
+        await poll_until_async(lambda: idle_scans[0] > delivered_at, timeout_s=10)
         assert len(turns()) == 1
     finally:
         if orchestration._session_is_moving(session_id):

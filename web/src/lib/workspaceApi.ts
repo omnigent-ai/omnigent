@@ -1198,6 +1198,16 @@ export interface RouteAnswers {
   failures: unknown[];
 }
 /**
+ * Whether no route answered because the session's host isn't connected, e.g. a stopped
+ * sandbox, as the last route tried says. A refusal, such as a confined session's, isn't.
+ */
+export function hostOffline({ serving, failures }: RouteAnswers): boolean {
+  const failure = failures.at(-1);
+  return (
+    serving.length === 0 && failure instanceof ConnectError && failure.code === Code.Unavailable
+  );
+}
+/**
  * Ask each of the session's routes what its host serves, sharing the cached capability
  * checks that calls make.
  */

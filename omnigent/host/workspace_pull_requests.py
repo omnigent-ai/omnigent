@@ -11,6 +11,7 @@ writes only for a call the server sent.
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, TypeVar
 
@@ -20,7 +21,13 @@ from connectrpc.errors import ConnectError
 from omnigent.api.workspace.v1alpha1 import workspace_pb2 as pb
 from omnigent.host.frames import PullRequestVouch
 from omnigent.host.workspace_pull_request_input import PullRequestRefused
-from omnigent.runner import github_lookup, github_search, pr_actions, pr_resource
+from omnigent.runner import (
+    github_etag_reads,
+    github_lookup,
+    github_search,
+    pr_actions,
+    pr_resource,
+)
 from omnigent.runner.github_images import ImageRefused, PullRequestImage
 from omnigent.runner.pull_request_errors import (
     InvalidPullRequestInput,
@@ -41,12 +48,15 @@ class PullRequestCall:
         review read, which it does only for the session's owner.
     :param github_read_budget: The server's ``github_read_budget`` flag, or ``None`` from an
         older server, which counts as on.
+    :param github_etag_reads: The server's ``github_etag_reads`` flag, or ``None`` from an
+        older server, which counts as off.
     """
 
     session_id: str
     vouch: PullRequestVouch | None = None
     account_rights: bool = False
     github_read_budget: bool | None = None
+    github_etag_reads: bool | None = None
 
 
 # One pull request method: the reader, the call and the request, to the REST payload.
@@ -371,6 +381,33 @@ PULL_REQUEST_STREAM_OPS: dict[str, PullRequestStreamOp] = {
         image_url=request.image_url,
     ),
 }
+# The methods that only read GitHub. Every other one, including any added later, may change
+# a pull request, so it drops the info reads kept for github_etag_reads when it ends.
+_READ_ONLY_METHODS: frozenset[str] = frozenset(
+    {
+        "GetPullRequest",
+        "ListPullRequestFiles",
+        "GetPullRequestDiff",
+        "ListPullRequestCommits",
+        "GetCommitDiff",
+        "ComparePullRequestRange",
+        "ListReviewThreads",
+        "ListReviewThreadComments",
+        "ListLabels",
+        "ListReviewerCandidates",
+        "GetMergeOptions",
+        "GetPendingReview",
+        "GetMergeQueue",
+        "GetPullRequestStack",
+        "GetPullRequestNativeStack",
+        "SearchReviewers",
+        "SearchCompletions",
+        "LookupPullRequest",
+        "GetPullRequestListStats",
+        "ListBranchPullRequests",
+        "ReadPullRequestImage",
+    }
+)
 # Every pull request method this host serves, unary or streamed.
 PULL_REQUEST_METHODS: frozenset[str] = frozenset(PULL_REQUEST_OPS) | frozenset(
     PULL_REQUEST_STREAM_OPS
@@ -388,7 +425,7 @@ def run_pull_request_op(
     :raises PullRequestRefused: FAILED_PRECONDITION for a PR the session doesn't link, or
         another refusal with its code and reason; UNKNOWN for a change GitHub never confirmed.
     """
-    return _under_vouch(call, lambda: PULL_REQUEST_OPS[name](reader, call, request))
+    return _under_vouch(call, name, lambda: PULL_REQUEST_OPS[name](reader, call, request))
 
 
 def run_pull_request_stream_op(
@@ -399,14 +436,15 @@ def run_pull_request_stream_op(
     :raises PullRequestRefused: As :func:`run_pull_request_op`; UNAVAILABLE for an image
         GitHub didn't send, which a client may retry.
     """
-    return _under_vouch(call, lambda: PULL_REQUEST_STREAM_OPS[name](reader, call, request))
+    return _under_vouch(call, name, lambda: PULL_REQUEST_STREAM_OPS[name](reader, call, request))
 
 
-def _under_vouch(call: PullRequestCall, operation: Callable[[], _Result]) -> _Result:
+def _under_vouch(call: PullRequestCall, name: str, operation: Callable[[], _Result]) -> _Result:
     vouch = call.vouch or PullRequestVouch()
     with (
         pr_resource.server_tracking(vouch.server_tracked is True, vouch.default_pr_url),
-        pr_resource.github_read_budget_scope(call.github_read_budget),
+        pr_resource.github_read_budget_scope(call.github_read_budget, call.github_etag_reads),
+        nullcontext() if name in _READ_ONLY_METHODS else github_etag_reads.forgetting_after(),
     ):
         try:
             return operation()

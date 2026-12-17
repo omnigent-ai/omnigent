@@ -24,6 +24,7 @@ from omnigent.entities import (
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.beta import slack_link
 from omnigent.factory.slack_trigger import factory_target
+from omnigent.server.startup_inputs import StartupInputContext, session_inputs
 from tests.server.scheduled.test_fire import FakeStartupInputs, _drain_managed_launches
 from tests.server.test_factory_beta_slack_link import (  # noqa: F401 - the make fixture
     CHANNEL,
@@ -203,21 +204,34 @@ async def _recover(app: Any, task_id: str, fake: Any) -> None:
 
 
 async def _deliver(app: Any, task_id: str, fake: Any, monkeypatch: Any) -> tuple[Any, str]:
-    """The replacement's first start; returns it and the one first prompt it delivered."""
+    """The replacement's first start and prompt acceptance; returns it and the prompt."""
     from omnigent.server.routes import sessions
 
-    startup = FakeStartupInputs()
+    startup = session_inputs(app)
+    assert startup is not None
     monkeypatch.setattr(sessions, "_run_managed_launch", _Launches(app, fake))
     replacement = app.state.scheduled_task_store.get(task_id)
     await _fire_on_sandbox(app, replacement, fake=fake, startup=startup)
     replacement = app.state.scheduled_task_store.get(task_id)
-    prompts = [
-        item["event"].data["content"][0]["text"]
-        for item in startup.enqueued
-        if item["session_id"] == replacement.session_id
-    ]
-    assert len(prompts) == 1, startup.enqueued
-    return replacement, prompts[0]
+    conversations = app.state.factory.conversation_store
+    [saved] = conversations.list_pending_inputs(replacement.session_id)
+    target = factory_target(replacement.prompt)
+    assert target is not None
+    project, binding_id = target
+    assert _binding_payload(app, project, binding_id)["manager_initializing"] == task_id
+
+    async def accept(
+        context: StartupInputContext, session_id: str, _event: Any
+    ) -> dict[str, bool]:
+        assert await context.claim(conversations, session_id)
+        return {"queued": True}
+
+    with monkeypatch.context() as delivery_patch:
+        delivery_patch.setattr(startup, "dispatch", accept)
+        await startup._deliver(app, replacement.session_id, saved)
+    assert conversations.list_pending_inputs(replacement.session_id) == []
+    assert isinstance(saved.data, MessageData)
+    return replacement, saved.data.content[0]["text"]
 
 
 async def _manager_turn_forwards(
@@ -335,6 +349,7 @@ def _crash_once(monkeypatch: Any, owner: Any, name: str, error: Exception) -> No
         "paused_by_old_replica",
         "bound_never_replied",
         "replacement_gone",
+        "hour_old_check",
     ],
 )
 async def test_after_a_crash_a_later_repair_restores_one_watcher_from_the_saved_record(
@@ -361,7 +376,66 @@ async def test_after_a_crash_a_later_repair_restores_one_watcher_from_the_saved_
     assert earlier.status_code == 202, earlier.text
     assert len(_lead_inputs(app, project)) == 1
     first = None
-    if crash == "no_watcher":
+    if crash == "hour_old_check":
+        from omnigent.server.scheduled.schedule import manual_trigger_key, occurrence_host_id
+        from omnigent.stores.scheduled_task_store.sqlalchemy_store import _RUNNING_RUN_READ_LIMIT
+
+        # A full page of hour-old runs remains inside the lookup's freshness window.
+        in_flight_runs = [
+            tasks.create_run(
+                uuid.uuid4().hex,
+                watcher.id,
+                "running",
+                int(time.time()) - 3600,
+                fired_at=int(time.time()) - 3600,
+                conversation_id=watcher.session_id,
+            )
+            for _ in range(_RUNNING_RUN_READ_LIMIT)
+        ]
+        conversations = app.state.factory.conversation_store
+        conversations.set_session_live_status(watcher.session_id, "running")
+        settled_runs: list[Any] = []
+
+        async def interrupt_old_check(
+            _request: Any, session_id: str, *, route_only: bool = False
+        ) -> None:
+            if route_only:
+                return
+            assert session_id == watcher.session_id
+            settled_runs.extend(tasks.get_run(run.id) for run in in_flight_runs)
+            conversations.set_session_live_status(session_id, "idle")
+
+        monkeypatch.setattr(app.state, "session_interrupt", interrupt_old_check, raising=False)
+        now = int(time.time())
+        trigger_key = manual_trigger_key()
+        requested = tasks.request_manual_run(
+            watcher,
+            now=now,
+            trigger_key=trigger_key,
+            host_id=occurrence_host_id(watcher, trigger_key),
+        )
+        assert requested is not None
+        claimed = tasks.claim_pending_run(requested, now=now, lease_seconds=120)
+        assert claimed is not None
+        _, continued_start = claimed
+        assert continued_start.conversation_id is None
+        assert _binding_payload(app, project, binding["id"])["manager_initializing"] == watcher.id
+        refused = await _repair(client, project, binding)
+        assert refused.status_code == 409 and "still running" in refused.text, refused.text
+        assert settled_runs == []
+        assert conversations.get_conversation(watcher.session_id).live_status == "running"
+        assert tasks.get(watcher.id).state == "active"
+        assert tasks.get_run(continued_start.id).status == "starting"
+        assert (
+            tasks.transition_starting_run(
+                continued_start,
+                now=time.time,
+                status="succeeded",
+                conversation_id=watcher.session_id,
+            )
+            is not None
+        )
+    elif crash == "no_watcher":
         # A link saved by a server that could not start a sandbox manager has no watcher.
         app.state.factory.beta.update_claim_metadata(
             project,
@@ -433,11 +507,14 @@ async def test_after_a_crash_a_later_repair_restores_one_watcher_from_the_saved_
         tasks.delete(first.id)
     await _restart(app)
     if crash in ("mid_start", "after_attach"):
-        # Only a start really in flight answers "already starting".
+        # An unaccepted first prompt with a start still in flight answers "already starting".
         held = await _repair(client, project, binding)
         assert held.status_code == 409 and "already starting" in held.text
         await _recover(app, first.id, fake)
     repaired = await _repair(client, project, binding)
+    if crash == "hour_old_check":
+        assert len(settled_runs) == len(in_flight_runs)
+        assert all(run.status == "running" and run.error is None for run in settled_runs)
     assert repaired.status_code == 200, repaired.text
     residual = repaired.json()["manager_residual"]
     [current] = _watchers(app, project, binding["id"], owner)
@@ -458,7 +535,7 @@ async def test_after_a_crash_a_later_repair_restores_one_watcher_from_the_saved_
         _assert_full_record(prompt, residual, facts, resent=crash == "bound_never_replied")
     if crash in ("bound_never_replied", "replacement_gone"):
         assert "may be forwarded again" in residual
-    # Bound: the marker is cleared, so later polls carry no record.
+    # First prompt accepted: the marker is cleared, so later polls carry no record.
     assert _binding_payload(app, project, binding["id"]).get("manager_initializing") is None
     # A later mention: the restored watcher's own turn forwards it, and the Lead receives it.
     try:
@@ -504,7 +581,8 @@ async def test_after_a_crash_a_later_repair_restores_one_watcher_from_the_saved_
         ("bad_date", 409, "Unlink, then link the channel again"),
         ("future_date", 409, "Unlink, then link the channel again"),
         ("deep_nesting", 409, "Unlink, then link the channel again"),
-        ("young_check", 409, "still running"),
+        # The bound watcher's first prompt is unaccepted; the startup guard wins.
+        ("young_check", 409, "already starting"),
         ("unnamed_poll", 409, "still running"),
         ("not_stopped", 409, "hasn't stopped"),
         ("other_replica", 400, "wrong_replica"),
@@ -577,6 +655,8 @@ async def test_an_unreadable_record_keeps_the_old_watcher_and_deletes_nothing(
     refused = await _repair(client, project, binding)
     assert refused.status_code == status, refused.text
     assert says in refused.text
+    if damage in ("young_check", "not_stopped"):
+        assert _binding_payload(app, project, binding["id"])["manager_initializing"] == watcher.id
     assert tasks.get(watcher.id).state == "active"
     assert _binding_payload(app, project, binding["id"])["manager_task_id"] == watcher.id
     assert _binding_payload(app, project, binding["id"]).get("slack_recovery") is None

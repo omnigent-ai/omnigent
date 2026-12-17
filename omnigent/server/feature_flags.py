@@ -19,9 +19,13 @@ _logger = logging.getLogger(__name__)
 
 FEATURES_ENV_VAR = "OMNIGENT_FEATURES"
 _REMOVED_HARNESS_INSTALL_ENV_VAR = "OMNIGENT_HARNESS_INSTALL_ENABLED"
-# Features made unconditional; leftover names or ``-name`` kill switches are ignored.
-# ``gadgets`` was renamed to ``spaces``; the old name never enables anything.
-_RETIRED_FEATURES = frozenset({"custom_agents_settings_ui", "gadgets"})
+# Retired features; leftover names or ``-name`` kill switches are ignored with a warning.
+# ``gadgets`` was renamed to ``spaces``; the old name never enables anything. Panes always have
+# sharp corners, so ``floating_panes`` no longer does anything. ``sidebar_saved_views`` was
+# removed with its never-wired sidebar code.
+_RETIRED_FEATURES = frozenset(
+    {"custom_agents_settings_ui", "floating_panes", "gadgets", "sidebar_saved_views"}
+)
 
 
 class Feature(StrEnum):
@@ -55,11 +59,13 @@ class Feature(StrEnum):
     AUTOMATION_DEFERRED_STARTS = "automation_deferred_starts"
     AUTOMATION_OVERLAP_MODE = "automation_overlap_mode"
     AUTOMATION_OVERLAP_QUEUE = "automation_overlap_queue"
+    AUTOMATION_POLICIES = "automation_policies"
     AUTOMATION_RUN_HISTORY_CHART = "automation_run_history_chart"
     SESSION_TIMERS = "session_timers"
     SESSION_LOOPS = "session_loops"
     SPLITTABLE_TERMINAL_VIEW_UI = "splittable_terminal_view_ui"
     SIDEBAR_WINDOWED_ROWS = "sidebar_windowed_rows"
+    SIDEBAR_OWNER_FILTER_ALL_DEFAULT = "sidebar_owner_filter_all_default"
     CHAT_COMPOSER_CODEMIRROR = "chat_composer_codemirror"
     WORKFLOWS = "workflows"
     SESSION_OVERVIEW = "session_overview"
@@ -75,10 +81,8 @@ class Feature(StrEnum):
     QUICK_PICK_PALETTE = "quick_pick_palette"
     FLOATING_COMPOSER = "floating_composer"
     WORKSPACE_SIDEBAR_V2 = "workspace_sidebar_v2"
-    SIDEBAR_SAVED_VIEWS = "sidebar_saved_views"
     CHROME_BROWSER = "chrome_browser"
     CHROME_BROWSER_AGENT_TOOLS = "chrome_browser_agent_tools"
-    FLOATING_PANES = "floating_panes"
     SPACES = "spaces"
     SPACE_SHARING = "space_sharing"
     SHARED_SESSION_UPDATES_SOCKET = "shared_session_updates_socket"
@@ -95,9 +99,13 @@ class Feature(StrEnum):
     WORKING_COPY_SNAPSHOT = "working_copy_snapshot"
     COMPARISON_PATCH_DIFFS = "comparison_patch_diffs"
     GITHUB_READ_BUDGET = "github_read_budget"
+    GITHUB_ETAG_READS = "github_etag_reads"
     HOST_SAVED_INPUT_SCAN = "host_saved_input_scan"
     SERVING_CAPACITY = "serving_capacity"
     SAVED_MESSAGE_DELIVERY = "saved_message_delivery"
+    TRANSIENT_ERROR_RETRIES = "transient_error_retries"
+    SCHEDULED_RUN_SANDBOX_CLEANUP = "scheduled_run_sandbox_cleanup"
+    INBOX_SUBAGENT_READ_ONLY = "inbox_subagent_read_only"
 
 
 class FeatureIntent(StrEnum):
@@ -306,6 +314,22 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         frontend_visible=False,
     ),
     FeatureDefinition(
+        feature=Feature.AUTOMATION_POLICIES,
+        description=(
+            "Save policies on automations, which every session a run starts is given "
+            "before its prompt is sent. Servers that have it are safe in any on/off mix: "
+            "off, they do no policy reads or writes at run start or launch, an automation "
+            "that has policies "
+            "fails its runs, and its sessions cannot launch others, until it is back on "
+            "or the policies are removed. A process from before it starts those sessions "
+            "without the policies, so turn it on once a rolling upgrade has replaced "
+            "every older process"
+        ),
+        owner="server",
+        review_by_release="0.33.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
         feature=Feature.AUTOMATION_RUN_HISTORY_CHART,
         description=(
             "Chart of an automation's runs per day by outcome, with its success rate, "
@@ -453,6 +477,12 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.24.0",
     ),
     FeatureDefinition(
+        feature=Feature.SIDEBAR_OWNER_FILTER_ALL_DEFAULT,
+        description="Default the sidebar owner filter to All when no choice is saved",
+        owner="web",
+        review_by_release="0.33.0",
+    ),
+    FeatureDefinition(
         feature=Feature.CHAT_COMPOSER_CODEMIRROR,
         description="Write chat messages in a CodeMirror editor instead of the plain text box",
         owner="web",
@@ -569,12 +599,6 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.26.0",
     ),
     FeatureDefinition(
-        feature=Feature.SIDEBAR_SAVED_VIEWS,
-        description="Filter the sidebar's sessions by their pull request, and save views",
-        owner="web",
-        review_by_release="0.28.0",
-    ),
-    FeatureDefinition(
         feature=Feature.CHROME_BROWSER,
         description="Show a Chrome running on the session's host live in the workspace",
         owner="server",
@@ -588,12 +612,6 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="server",
         review_by_release="0.30.0",
-    ),
-    FeatureDefinition(
-        feature=Feature.FLOATING_PANES,
-        description="Float the session's panes as rounded cards on the sidebar's color",
-        owner="web",
-        review_by_release="0.27.0",
     ),
     FeatureDefinition(
         feature=Feature.REDUCED_UI_POLLING,
@@ -688,6 +706,27 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         frontend_visible=False,
     ),
     FeatureDefinition(
+        feature=Feature.SCHEDULED_RUN_SANDBOX_CLEANUP,
+        description=(
+            "Before a new-session managed scheduled run provisions its sandbox, tear down the "
+            "sandboxes of the task's earlier idle runs, within a bounded per-fire budget"
+        ),
+        owner="server",
+        review_by_release="0.28.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.TRANSIENT_ERROR_RETRIES,
+        description=(
+            "In the CLI's and host's SDK client, also ride out 502, 503, 504, a reset or a read "
+            "timeout on reads and idempotent writes, within the 429 retry budget"
+        ),
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
         feature=Feature.COMPARISON_PATCH_DIFFS,
         description=(
             "Show the Changes review's diffs from the host's patch of the comparison, "
@@ -706,6 +745,25 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="server",
         review_by_release="0.33.0",
         default_enabled=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.GITHUB_ETAG_READS,
+        description=(
+            "Before reading a pull request with GraphQL, ask GitHub's REST API with ETags "
+            "whether it changed, and reuse the last read while it hasn't"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.INBOX_SUBAGENT_READ_ONLY,
+        description=(
+            "Read each mirrored sub-agent's session in the Inbox, so its approvals can't be "
+            "answered there while the sub-agent is read-only"
+        ),
+        owner="web",
+        review_by_release="0.33.0",
     ),
 )
 
@@ -812,6 +870,21 @@ def github_read_budget_stamp() -> bool | None:
     except Exception:  # the default is the safe side: it only removes reads
         _logger.warning("Couldn't read github_read_budget; stamping on", exc_info=True)
         return True
+
+
+def github_etag_reads_stamp() -> bool | None:
+    """
+    Whether ``github_etag_reads`` is on right now, stamped beside ``github_read_budget``.
+    ``None`` outside a server; a failing provider stamps off, the flag's default.
+    """
+    current = _serving_feature_flags
+    if current is None:
+        return None
+    try:
+        return current().enabled(Feature.GITHUB_ETAG_READS)
+    except Exception:  # off is the safe side: it adds no calls
+        _logger.warning("Couldn't read github_etag_reads; stamping off", exc_info=True)
+        return False
 
 
 def deployment_gate_enabled(gate: DeploymentGate, name: str) -> bool:

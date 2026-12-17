@@ -98,11 +98,19 @@ class PlacementChoices:
         self.host_store = getattr(request.app.state, "host_store", None)
         self.hosts: dict[str, Host | None] = {}
         self.agents: dict[str, Agent | None] = {}
-        self.project_agent = (
-            self._agent(project.config["agent_id"])
-            if project.config.get("agent_id")
-            else default_project_agent(request, factory)
-        )
+        host_id = self.effective(identity.session_overrides).get("host_id")
+        host = self.get_host(host_id) if host_id and host_id != SANDBOX_HOST_CHOICE else None
+        if project.config.get("agent_id"):
+            self.project_agent = self._agent(project.config["agent_id"])
+        else:
+            self.project_agent, _ = default_project_agent(
+                request,
+                factory,
+                host_id,
+                configured_harnesses=(
+                    host.configured_harnesses if host is not None and self._owned(host) else None
+                ),
+            )
         if self.project_agent is not None:
             self.agents[self.project_agent.id] = self.project_agent
         self.agent_next_after: str | None = None
