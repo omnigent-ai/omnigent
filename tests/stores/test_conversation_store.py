@@ -6028,6 +6028,36 @@ def test_find_conversation_by_external_session_id_matches_column_without_labels(
     assert conversation_store.find_conversation_by_external_session_id("sid-absent") is None
 
 
+def test_existing_external_session_ids_probes_each_id_for_at_most_one_row(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """A remembered id set is checked one id at a time, each probe reading at most one row.
+
+    External ids are not unique, so a single IN lookup could read every copy of a
+    duplicated id.
+    """
+    for session_id in ("dup", "dup", "other"):
+        conv = conversation_store.create_conversation()
+        conversation_store.set_external_session_id(conv.id, session_id)
+
+    queries: list[str] = []
+
+    def capture(_conn, _cursor, statement, _parameters, _context, _executemany):
+        if statement.lstrip().upper().startswith("SELECT"):
+            queries.append(statement.lower())
+
+    event.listen(conversation_store._engine, "before_cursor_execute", capture)
+    try:
+        present = conversation_store.existing_external_session_ids(["dup", "gone", "other"])
+    finally:
+        event.remove(conversation_store._engine, "before_cursor_execute", capture)
+
+    assert present == {"dup", "other"}
+    assert len(queries) == 3
+    assert all("limit" in query for query in queries)
+    assert conversation_store.existing_external_session_ids([]) == set()
+
+
 def test_find_conversation_by_external_session_id_returns_earliest(
     conversation_store: SqlAlchemyConversationStore,
     monkeypatch: pytest.MonkeyPatch,

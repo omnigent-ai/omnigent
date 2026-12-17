@@ -28,6 +28,8 @@ class ImportErrorCode:
     HOST_UNREACHABLE = "host_unreachable"
     HOST_DISCONNECTED = "host_disconnected"
     HOST_UNRESPONSIVE = "host_unresponsive"
+    # The server's stream time limit ended the import; the sessions saved so far stay saved.
+    TIME_LIMIT_REACHED = "time_limit_reached"
     SESSION_UNREADABLE = "session_unreadable"
     # Not a failure: the session holds no history (e.g. the harness was opened and
     # closed without a prompt), so the import reports it as skipped.
@@ -60,6 +62,7 @@ _RETRYABLE: Mapping[str, bool] = {
     ImportErrorCode.HOST_UNREACHABLE: True,
     ImportErrorCode.HOST_DISCONNECTED: True,
     ImportErrorCode.HOST_UNRESPONSIVE: True,
+    ImportErrorCode.TIME_LIMIT_REACHED: True,
     ImportErrorCode.SESSION_UNREADABLE: False,
     ImportErrorCode.SESSION_EMPTY: False,
     ImportErrorCode.SESSION_SAVE_TIMEOUT: True,

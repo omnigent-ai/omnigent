@@ -11,10 +11,11 @@ import secrets
 import shlex
 import threading
 import time
-from collections.abc import AsyncIterator, Iterator, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, cast, get_args
 
+from cachetools import TTLCache
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -25,18 +26,30 @@ from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.debug_logging import add_audit_attrs, debug_event
 from omnigent.entities import CompactionData, Conversation, NewConversationItem, parse_item_data
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
-from omnigent.host.frames import HostImportLocalByIdFrame, HostImportLocalFrame, encode_host_frame
+from omnigent.host.frames import (
+    CAP_IMPORT_SKIP_KNOWN,
+    MAX_IMPORT_SKIP_IDS,
+    HostImportLocalByIdFrame,
+    HostImportLocalCancelFrame,
+    HostImportLocalFrame,
+    encode_host_frame,
+)
 from omnigent.inner._subprocess_lifecycle import await_joined
 from omnigent.native.native_coding_agents import native_coding_agent_for_harness
 from omnigent.server.agent_session_scope import agent_scope_enabled, require_session_scope
 from omnigent.server.auth import LEVEL_OWNER, AuthProvider
+from omnigent.server.feature_flags import (
+    import_concurrent_saves_enabled,
+    import_progress_enabled,
+    import_skip_known_enabled,
+)
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.known_errors import known_exception_error
 from omnigent.server.routes._auth_helpers import require_access, require_user
 from omnigent.server.routes._content_type import require_json_content_type
 from omnigent.server.routes._host_launch import host_absent_error, resolve_host_owner
 from omnigent.server.routes._session_create_validation import resolve_project_session_create
-from omnigent.server.routes.host_tunnel import PING_INTERVAL_S
+from omnigent.server.routes.host_tunnel import PING_INTERVAL_S, LazyImportSessionPayload
 from omnigent.server.schemas import SessionCreateRequest
 from omnigent.session_import import (
     IMPORT_EXTERNAL_SESSION_ID_LABEL_KEY,
@@ -378,6 +391,145 @@ _HOST_IMPORT_TIMEOUT_S: float = 60.0
 # than this many ping intervals is dead but not yet reaped (the ping loop only
 # declares it dead at 3x); importing through it would just wait out a timeout.
 _HOST_STALE_PING_MULTIPLE = 1.5
+# Whole-stream budget for one host import. None imposes no deadline; a deployment whose
+# proxies cut long responses sets one, so the import ends with an explicit "run it again"
+# rather than a response cut mid-body.
+_LOCAL_IMPORT_STREAM_DEADLINE_S: float | None = None
+# How long saves still in flight may run past the stream deadline before they are cancelled
+# (and rolled back), leaving room for the closing events.
+_LOCAL_IMPORT_DRAIN_GRACE_S = 15.0
+# Saves one host import runs at once; 1 is serial. A deployment raises it through create_app's
+# ``import_save_concurrency`` (a value or a per-request callable), which takes effect only
+# while the import_concurrent_saves gate is on.
+LOCAL_IMPORT_CONCURRENCY = 1
+_LOCAL_IMPORT_MAX_CONCURRENCY = 32
+# Estimated memory of one save: its decoded items, their validated models and their JSON at
+# once. Serialized bytes alone miss the per-item part, so a batch of large sessions could
+# exhaust a replica.
+_IMPORT_SAVE_COST_PER_BYTE = 2
+_IMPORT_SAVE_COST_PER_ITEM = 1700
+# Saves in flight, except the most expensive one, stay within this estimated cost, so a
+# concurrent import peaks little above a serial one and two large sessions never save at once.
+_LOCAL_IMPORT_IN_FLIGHT_EXTRA_COST = 64 * 1024 * 1024
+# Strong refs to save tasks and stream closes that outlive their request (a cancelled client,
+# a deadline overrun) until they finish rolling back; asyncio keeps only weak refs to tasks.
+# custom-lint: disable-next=workspace-scoped-cache -- holds task objects, no tenant keys
+_ABANDONED_IMPORT_TASKS: set[asyncio.Task[Any]] = set()
+# What a stream pull returns once the host stream has ended.
+_STREAM_END: Any = object()
+
+
+def _keep_until_done(task: asyncio.Task[Any]) -> None:
+    """Hold a strong ref to a task nobody awaits until it finishes."""
+    _ABANDONED_IMPORT_TASKS.add(task)
+    task.add_done_callback(_ABANDONED_IMPORT_TASKS.discard)
+
+
+def _session_item_bytes(raw_items: object) -> int:
+    """Approximate serialized size of one streamed session's items.
+
+    Runs in a thread: a near-cap session is tens of MiB, and encoding item by item lets
+    the event loop take the GIL back between items.
+    """
+    if not isinstance(raw_items, list) or len(raw_items) > MAX_IMPORT_ITEMS:
+        return 0
+    size = 0
+    for raw in raw_items:
+        try:
+            size += len(json.dumps(raw, ensure_ascii=False, separators=(",", ":"), default=str))
+        except (TypeError, ValueError):
+            continue
+    return size
+
+
+def _session_save_cost(raw_items: object) -> int:
+    """Estimated in-memory cost of saving one streamed session's items.
+
+    Anything the save rejects up front (not a list, over the item cap) costs nothing.
+    """
+    if not isinstance(raw_items, list) or len(raw_items) > MAX_IMPORT_ITEMS:
+        return 0
+    serialized = _session_item_bytes(raw_items)
+    return _IMPORT_SAVE_COST_PER_BYTE * serialized + _IMPORT_SAVE_COST_PER_ITEM * len(raw_items)
+
+
+def _admits_save(in_flight_costs: Iterable[int], cost: int | None) -> bool:
+    """Whether a save of estimated ``cost`` may start beside ``in_flight_costs``.
+
+    ``None`` is a session still undecoded (a chunked one, so large): it counts as the most
+    expensive. See :data:`_LOCAL_IMPORT_IN_FLIGHT_EXTRA_COST`.
+    """
+    costs = list(in_flight_costs)
+    if not costs:
+        return True
+    if cost is None:
+        return sum(costs) <= _LOCAL_IMPORT_IN_FLIGHT_EXTRA_COST
+    costs.append(cost)
+    return sum(costs) - max(costs) <= _LOCAL_IMPORT_IN_FLIGHT_EXTRA_COST
+
+
+@dataclass(frozen=True)
+class ImportProgress:
+    """Sessions processed so far in a host import, for a progress readout.
+
+    ``total`` is ``None`` until the host knows how many sessions it will send.
+    """
+
+    done: int
+    total: int | None
+    # How many of ``done`` the host skipped unread because the server already has them.
+    skipped: int = 0
+
+
+# Process-local record of the external ids an interrupted batch already stored, per (user,
+# host), so its re-run can have the host skip them. Best effort: a restart or another replica
+# re-reads the batch, and the server dedupes it.
+_CONTINUE_SKIP_TTL_S = 15 * 60
+_CONTINUE_SKIP_MAX_ENTRIES = 1024
+_CONTINUE_SKIP_IDS: WorkspaceScopedCache[tuple[str | None, str], tuple[str, ...]] = (
+    WorkspaceScopedCache(
+        lambda: TTLCache(maxsize=_CONTINUE_SKIP_MAX_ENTRIES, ttl=_CONTINUE_SKIP_TTL_S)
+    )
+)
+
+
+def _continue_skip_ids(user_id: str | None, host_id: str) -> list[str]:
+    """Ids the last interrupted batch import from this host already has."""
+    return list(_CONTINUE_SKIP_IDS.get((user_id, host_id), ()))
+
+
+def _remember_continue_skip_ids(user_id: str | None, host_id: str, ids: Iterable[str]) -> None:
+    """Remember the newest ids an interrupted batch import has, for its re-run."""
+    newest = list(dict.fromkeys(reversed(list(ids))))[:MAX_IMPORT_SKIP_IDS]
+    if newest:
+        _CONTINUE_SKIP_IDS[(user_id, host_id)] = tuple(newest)
+
+
+async def _still_imported_ids(conversation_store: ConversationStore, ids: list[str]) -> list[str]:
+    """The remembered ids the store still records; a deleted session must be read again."""
+    if not ids:
+        return []
+    try:
+        present = await asyncio.to_thread(conversation_store.existing_external_session_ids, ids)
+    except NotImplementedError:
+        return []
+    return [sid for sid in ids if sid in present]
+
+
+def _host_skips_known(host_conn: object) -> bool:
+    """Whether the host can skip sessions the server already has, unread."""
+    capabilities = getattr(getattr(host_conn, "hello", None), "capabilities", None) or ()
+    return CAP_IMPORT_SKIP_KNOWN in capabilities
+
+
+def _skips_known_imports(host_conn: object) -> bool:
+    """Whether a re-run skips the sessions the server already has.
+
+    Needs the host's capability and the live import_skip_known gate. The import route asks
+    this before any store probe, so a host that cannot use the answer, or a deployment that
+    has not turned the gate on, costs no database reads.
+    """
+    return _host_skips_known(host_conn) and import_skip_known_enabled()
 
 
 def _host_command() -> str:
@@ -487,21 +639,24 @@ async def _stream_local_sessions_from_host(
     session_id: str | None = None,
     stats: dict[str, Any] | None = None,
     ping_interval_s: float | None = None,
-) -> AsyncIterator[dict[str, Any]]:
+    skip_external_session_ids: Sequence[str] = (),
+) -> AsyncGenerator[Mapping[str, Any] | ImportProgress, None]:
     """Yield requested local sessions one at a time as they stream in.
 
     Sends a recent or exact import frame and drains the per-request queue the
     tunnel fills: each ``host.import_local_session`` frame yields one session
     dict (``{total, external_session_id, workspace, items, title, source,
-    archived}``); the terminal ``host.import_local_done`` ends the stream. The
-    caller persists each session as it arrives, so a large batch never buffers
-    in one frame.
+    archived}``), each progress frame an :class:`ImportProgress`; the terminal
+    ``host.import_local_done`` ends the stream. The caller persists each session
+    as it arrives, so a large batch never buffers in one frame.
 
     :param ping_interval_s: The tunnel's ping cadence. When given, a tunnel that
         has been silent for :data:`_HOST_STALE_PING_MULTIPLE` intervals fails
         fast with ``host_unreachable`` instead of being waited on.
+    :param skip_external_session_ids: Sessions the server already has, sent to a
+        host that advertises :data:`CAP_IMPORT_SKIP_KNOWN` with a batch request.
     :raises LocalImportError: If the host is unreachable, disconnects, stops
-        responding, or reports a read failure.
+        responding, reports a read failure, or the stream deadline passes.
     """
     if ping_interval_s is not None:
         # Monotonic, as the registry's own liveness checks: a wall-clock jump is not silence.
@@ -515,12 +670,16 @@ async def _stream_local_sessions_from_host(
                     fields={"silent_seconds": int(silent_for)},
                 )
     request_id = secrets.token_hex(8)
+    # The one place every import request reaches its host: the host's heartbeats and
+    # progress frames run only while this live gate asks for them.
+    progress = import_progress_enabled()
     request_frame = (
         HostImportLocalByIdFrame(
             request_id=request_id,
             source=source,
             session_id=session_id,
             allow_session_chunks=True,
+            progress=progress,
         )
         if session_id is not None
         else HostImportLocalFrame(
@@ -528,11 +687,23 @@ async def _stream_local_sessions_from_host(
             source=source,
             limit=limit,
             allow_session_chunks=True,
+            progress=progress,
+            skip_external_session_ids=(
+                list(skip_external_session_ids) if _host_skips_known(host_conn) else []
+            ),
         )
     )
     frame = encode_host_frame(request_frame)
-    queue: asyncio.Queue[tuple[str, dict[str, Any]]] = asyncio.Queue()
+    queue: asyncio.Queue[tuple[str, Mapping[str, Any]]] = asyncio.Queue()
     host_conn.pending_import_local[request_id] = queue
+    if progress:
+        host_conn.pending_import_progress.add(request_id)
+    deadline = (
+        None
+        if _LOCAL_IMPORT_STREAM_DEADLINE_S is None
+        else time.monotonic() + _LOCAL_IMPORT_STREAM_DEADLINE_S
+    )
+    finished = False
     try:
         try:
             host_registry.send_text(host_conn, frame)
@@ -542,9 +713,20 @@ async def _stream_local_sessions_from_host(
                 import_code=ImportErrorCode.HOST_DISCONNECTED,
             ) from exc
         while True:
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and remaining <= 0:
+                raise _time_limit_error()
+            # Decide which bound fired here, not by re-reading the clock: a coarse
+            # event-loop clock (uvloop) can fire a hair early, reading as a silent host.
+            deadline_bound = remaining is not None and remaining <= _HOST_IMPORT_TIMEOUT_S
             try:
-                kind, data = await asyncio.wait_for(queue.get(), timeout=_HOST_IMPORT_TIMEOUT_S)
+                kind, data = await asyncio.wait_for(
+                    queue.get(),
+                    timeout=remaining if deadline_bound else _HOST_IMPORT_TIMEOUT_S,
+                )
             except TimeoutError as exc:
+                if deadline_bound:
+                    raise _time_limit_error() from exc
                 raise LocalImportError(
                     f"host '{host_conn.host_id}' stalled mid-import "
                     f"(no session within {_HOST_IMPORT_TIMEOUT_S:.0f}s)",
@@ -560,10 +742,22 @@ async def _stream_local_sessions_from_host(
                     code=ErrorCode.INTERNAL_ERROR,
                 )
             if kind == "progress":
+                # A chunk slice ({}) only proves the host is alive; a heartbeat also carries
+                # the host's count.
+                done = data.get("done")
+                if isinstance(done, int):
+                    total = data.get("total")
+                    skipped = data.get("skipped")
+                    yield ImportProgress(
+                        done=done,
+                        total=total if isinstance(total, int) else None,
+                        skipped=skipped if isinstance(skipped, int) else 0,
+                    )
                 continue
             if kind == "session":
                 yield data
             else:  # "done"
+                finished = True
                 if data.get("status") != "ok":
                     host_error = data.get("error")
                     # Re-running reads the same files, so it isn't retryable. The host's
@@ -593,6 +787,7 @@ async def _stream_local_sessions_from_host(
                 # explain each failure.
                 if stats is not None:
                     stats["host_failed"] = int(data.get("failed") or 0)
+                    stats["host_skipped"] = int(data.get("skipped") or 0)
                     raw_failures = data.get("failures")
                     stats["host_failures"] = (
                         [entry for entry in raw_failures if isinstance(entry, dict)]
@@ -602,6 +797,26 @@ async def _stream_local_sessions_from_host(
                 return
     finally:
         host_conn.pending_import_local.pop(request_id, None)
+        if progress:
+            host_conn.pending_import_progress.discard(request_id)
+        if not finished:
+            # Stop the host reading transcripts nobody will persist (deadline, client gone,
+            # or an error here). A host that predates the frame drops it.
+            with contextlib.suppress(Exception):
+                host_registry.send_text(
+                    host_conn,
+                    encode_host_frame(HostImportLocalCancelFrame(request_id=request_id)),
+                )
+
+
+def _time_limit_error() -> LocalImportError:
+    """The stream deadline passed; the caller restates it with the batch's progress."""
+    return LocalImportError(
+        "local import reached its time limit",
+        import_code=ImportErrorCode.TIME_LIMIT_REACHED,
+        code=ErrorCode.INTERNAL_ERROR,
+        http_status=503,
+    )
 
 
 def _interrupted_import_error(
@@ -611,6 +826,8 @@ def _interrupted_import_error(
     processed: int,
     imported: int,
     total: int | None,
+    already_imported: int = 0,
+    host_skips_known: bool = True,
 ) -> LocalImportError:
     """Restate a host-liveness failure with the machine's name and the batch's progress.
 
@@ -643,6 +860,23 @@ def _interrupted_import_error(
             f"{label} isn't responding{quiet}. Check that the machine is awake and "
             f"online and `{command}` is running, then try again."
         )
+    elif code == ImportErrorCode.TIME_LIMIT_REACHED:
+        # Sessions already there count: the re-run continues from all of them.
+        have = imported + already_imported
+        count = f"{have}{of_total}" if total is not None else f"{have} session(s)"
+        if host_skips_known:
+            message = (
+                f"Imported {count} before the time limit — run it again to continue; "
+                "already imported sessions are skipped."
+            )
+        else:
+            # This host re-reads every session on a re-run, so the same slow reads can hit
+            # the limit again at the same point.
+            message = (
+                f"Imported {count} before the time limit. Import fewer sessions at a time, "
+                "or update Omnigent on that machine so a re-run skips the ones already "
+                "imported."
+            )
     else:
         return exc
     fields = {
@@ -1194,6 +1428,28 @@ def create_imports_router(
         interval_fn = getattr(request.app.state, "host_ping_interval_s", None)
         return float(interval_fn()) if interval_fn is not None else PING_INTERVAL_S
 
+    def _local_import_concurrency(request: Request) -> int:
+        """Saves one local import may run at once, as the deployment configured them.
+
+        Read per request, inside its request context, so a deployment can tune it per
+        workspace; any failure of that read falls back to the default. Off while the
+        import_concurrent_saves gate is off, whatever is configured.
+        """
+        if not import_concurrent_saves_enabled():
+            return LOCAL_IMPORT_CONCURRENCY
+        concurrency_fn = getattr(request.app.state, "import_save_concurrency", None)
+        if concurrency_fn is None:
+            return LOCAL_IMPORT_CONCURRENCY
+        try:
+            raw = concurrency_fn() if callable(concurrency_fn) else concurrency_fn
+            if not isinstance(raw, int | float | str):
+                raise TypeError(f"expected a number, got {type(raw).__name__}")
+            value = int(raw)
+        except Exception:  # a broken override must not fail the import
+            _logger.warning("import_save_concurrency failed; using the default", exc_info=True)
+            return LOCAL_IMPORT_CONCURRENCY
+        return min(max(value, 1), _LOCAL_IMPORT_MAX_CONCURRENCY)
+
     async def _import_local_core(
         body: LocalImportRequest,
         user_id: str | None,
@@ -1206,19 +1462,26 @@ def create_imports_router(
         *,
         host: object | None = None,
         ping_interval_s: float | None = None,
-    ) -> AsyncIterator[ImportedSessionRef]:
-        """Import the host's requested sessions, one at a time.
+        concurrency: int = 1,
+    ) -> AsyncIterator[ImportedSessionRef | ImportProgress]:
+        """Import the host's requested sessions, up to ``concurrency`` saves at once.
 
-        Yields one ref per newly imported session and tracks the running tally in
-        ``counts`` (``imported`` / ``already_imported`` / ``failed``); each failed
-        session appends an :class:`ImportFailureRef` (with a reason and code) to
-        ``failures``, so ``len(failures) == counts["failed"]``. Persists each
-        session as its frame arrives, so a large batch never buffers. Raises if
-        the host read drops mid-stream, after the sessions read so far are already
-        committed (retry is idempotent, and re-import of a success comes back as
-        already-imported, never a duplicate); a :class:`LocalImportError` raised
-        for the host's liveness carries a message naming the machine and how far
-        the batch got.
+        Keeps reading the host's stream while earlier sessions save, bounded by
+        ``concurrency`` saves and their estimated memory (:func:`_admits_save`); refs
+        come out as saves finish, so their order may differ from the host's. Yields one
+        ref per newly imported session, and an :class:`ImportProgress` after each
+        processed session and each host heartbeat. Tracks the running tally in
+        ``counts`` (``imported`` / ``already_imported`` / ``failed`` / ``skipped``):
+        each failed session appends an :class:`ImportFailureRef` (with a reason and
+        code) to ``failures``, so ``len(failures) == counts["failed"]``, and each
+        session with no history to ``skipped_sessions``.
+
+        Persists each session as its frame arrives, so a large batch never buffers.
+        Raises if the host read drops mid-stream, after the saves already started have
+        finished (retry is idempotent, and re-import of a success comes back as
+        already-imported, never a duplicate). A :class:`LocalImportError` for the
+        host's liveness or the time limit carries a message naming the machine and how
+        far the batch got.
         """
         assert host_registry is not None  # guaranteed by _resolve_import_target
         # Each session carries its own source (an "all" import mixes harnesses),
@@ -1274,38 +1537,34 @@ def create_imports_router(
                 + counts["skipped"]
             )
 
-        # Set by the stream to the sessions the host couldn't read (no frame
-        # arrives for them): a count (every host) plus per-session reasons (newer
-        # hosts). Folded into ``failed`` after the loop.
-        stats: dict[str, Any] = {}
+        # The host's own running count of sessions it skipped unread (the server already
+        # has them), from its heartbeats and done frame. Those are already imported.
+        host_skipped = 0
+        # The host's count of sessions it has finished, from its heartbeats.
+        host_done = 0
         total: int | None = None
 
-        async def _sessions() -> AsyncIterator[dict[str, Any]]:
-            try:
-                async for session in _stream_local_sessions_from_host(
-                    host_registry=host_registry,
-                    host_conn=host_conn,
-                    source=body.source,
-                    limit=body.limit,
-                    session_id=body.session_id,
-                    stats=stats,
-                    ping_interval_s=ping_interval_s,
-                ):
-                    yield session
-            except LocalImportError as exc:
-                raise _interrupted_import_error(
-                    exc,
-                    host=host,
-                    processed=_processed(),
-                    imported=counts["imported"],
-                    total=total,
-                ) from exc
+        def _note_skipped(reported: int) -> None:
+            nonlocal host_skipped
+            if reported > host_skipped:
+                counts["already_imported"] += reported - host_skipped
+                host_skipped = reported
 
-        async for session in _sessions():
-            # A failed chunked session's placeholder carries ``total: 0``.
-            if isinstance(session.get("total"), int) and session["total"] > 0:
-                total = session["total"]
-                counts["total"] = total
+        # The one place remembered ids are probed: only for a re-run whose host can skip
+        # them, while the import_skip_known gate is on. Keyed by the registry's canonical
+        # id, whatever spelling the client used.
+        skip_ids = (
+            await _still_imported_ids(
+                conversation_store, _continue_skip_ids(user_id, host_conn.host_id)
+            )
+            if body.session_id is None and _skips_known_imports(host_conn)
+            else []
+        )
+        # External ids this run confirmed are in the store (imported or already there),
+        # remembered if the run stops early.
+        confirmed: list[str] = []
+
+        async def _import_one(session: Mapping[str, Any]) -> ImportedSessionRef | None:
             external_session_id = session.get("external_session_id")
             raw_items = session.get("items")
             session_source = session.get("source")
@@ -1331,13 +1590,13 @@ def create_imports_router(
                     if too_large
                     else ImportErrorCode.SESSION_UNREADABLE,
                 )
-                continue
+                return None
             # The guard above rejected None and anything outside valid_sources
-            # (get_args(ImportSource), which excludes "all"), so this is a
-            # concrete harness — narrow off the request's ImportSource | "all".
+            # (get_args(ImportSource), which excludes "all"), so this is a concrete
+            # harness — narrow off the request's ImportSource | "all".
             source = cast(ImportSource, source)
-            # Held through the save and any cleanup, so a retry of this session in
-            # this server waits for both.
+            # Held through the save and any cleanup, so a retry of this session in this
+            # server waits for both.
             async with _hold_import_source(source, external_session_id):
                 try:
                     existing = await asyncio.to_thread(
@@ -1346,20 +1605,24 @@ def create_imports_router(
                     )
                     if existing is not None:
                         counts["already_imported"] += 1
-                        continue
+                        confirmed.append(external_session_id)
+                        return None
                     # Only the transcript's conversion: a storage failure deriving from
-                    # ValueError must still reach the store's classifier below.
+                    # ValueError must still reach the store's classifier below. Off the
+                    # event loop, as a near-cap session is 100,000 validations.
                     try:
-                        items = [
-                            ImportItemInput.model_validate(raw).to_item() for raw in raw_items
-                        ]
+                        items = await asyncio.to_thread(
+                            lambda: [
+                                ImportItemInput.model_validate(raw).to_item() for raw in raw_items
+                            ]
+                        )
                     except ValueError:
                         _fail(
                             external_session_id,
                             source,
                             "This session's data could not be imported.",
                         )
-                        continue
+                        return None
                     workspace = session.get("workspace")
                     native_title = session.get("title")
                     session_id, title = await _persist_import(
@@ -1384,7 +1647,8 @@ def create_imports_router(
                         or exc.import_code == ImportErrorCode.ALREADY_IMPORTED
                     ):
                         counts["already_imported"] += 1
-                        continue
+                        confirmed.append(external_session_id)
+                        return None
                     if isinstance(exc, LocalImportError):
                         code = exc.import_code
                     elif exc.code == ErrorCode.INVALID_INPUT:
@@ -1392,7 +1656,7 @@ def create_imports_router(
                     else:
                         code = ImportErrorCode.INTERNAL
                     _fail(external_session_id, source, exc.message, code)
-                    continue
+                    return None
                 except HTTPException:
                     # Host authorization can change during a batch. Retain the
                     # per-session failure handling instead of aborting the batch.
@@ -1402,7 +1666,7 @@ def create_imports_router(
                         "This session's host is no longer available to you.",
                         ImportErrorCode.INVALID_REQUEST,
                     )
-                    continue
+                    return None
                 except Exception as exc:  # noqa: BLE001 - one session's failure must not end the batch
                     # Storage errors (gRPC, DB driver, encryption) are not
                     # OmnigentErrors. One that escapes ends the stream mid-body,
@@ -1416,12 +1680,188 @@ def create_imports_router(
                         failure.import_code,
                         error_id if isinstance(error_id, str) else None,
                     )
-                    continue
+                    return None
             counts["imported"] += 1
-            yield ImportedSessionRef(session_id=session_id, title=title)
-        # Fold in sessions the host enumerated but couldn't read. Newer hosts send
-        # a per-session reason; older hosts send only a count, so synthesize a
-        # generic reason for each so ``failed`` still equals ``len(failures)``.
+            confirmed.append(external_session_id)
+            return ImportedSessionRef(session_id=session_id, title=title)
+
+        # Set by the stream to the sessions the host couldn't read (no frame arrives for
+        # them): a count (every host) plus per-session reasons (newer hosts). Folded into
+        # ``failed`` after the loop.
+        stats: dict[str, Any] = {}
+        stream = _stream_local_sessions_from_host(
+            host_registry=host_registry,
+            host_conn=host_conn,
+            source=body.source,
+            limit=body.limit,
+            session_id=body.session_id,
+            stats=stats,
+            ping_interval_s=ping_interval_s,
+            skip_external_session_ids=skip_ids,
+        )
+
+        async def _pull() -> Any:
+            try:
+                return await stream.__anext__()
+            except StopAsyncIteration:
+                return _STREAM_END
+
+        def _close_stream() -> None:
+            # Closing a stream parked at a yield runs its cleanup, which tells the host to stop.
+            _keep_until_done(asyncio.get_running_loop().create_task(stream.aclose()))
+
+        max_saves = max(1, concurrency)
+        loop = asyncio.get_running_loop()
+        # Each save task and the estimated memory of the session it holds.
+        in_flight: dict[asyncio.Task[ImportedSessionRef | None], int] = {}
+
+        def _may_start_save(cost: int | None) -> bool:
+            """Whether the waiting session may start a save now.
+
+            A save starts beside others only while the live import_concurrent_saves gate is
+            on, read at each such admission, so turning it off admits nothing new beside the
+            saves already running.
+            """
+            if not in_flight:
+                return True
+            return (
+                max_saves > 1
+                and import_concurrent_saves_enabled()
+                and _admits_save(in_flight.values(), cost)
+            )
+
+        next_frame: asyncio.Task[Any] | None = None
+        # A session read but not yet admitted, and its cost (None: undecoded).
+        waiting_session: Any = None
+        waiting_cost: int | None = None
+        # Reading more frames; ``stream_open`` stays set until the stream itself has
+        # finished (ended or raised), which a deadline cut doesn't do.
+        streaming = True
+        stream_open = True
+        stream_error: Exception | None = None
+        # The stream stops at its own deadline; saves already running get a grace period
+        # past it, then are cancelled (and rolled back).
+        drain_by = (
+            None
+            if _LOCAL_IMPORT_STREAM_DEADLINE_S is None
+            else time.monotonic() + _LOCAL_IMPORT_STREAM_DEADLINE_S + _LOCAL_IMPORT_DRAIN_GRACE_S
+        )
+        try:
+            while streaming or in_flight or waiting_session is not None:
+                if waiting_session is not None and _may_start_save(waiting_cost):
+                    session, waiting_session = waiting_session, None
+                    if isinstance(session, LazyImportSessionPayload):
+                        session = await asyncio.to_thread(session.take)
+                        if max_saves > 1:
+                            waiting_cost = await asyncio.to_thread(
+                                _session_save_cost, session.get("items")
+                            )
+                    # Copies this context (request, workspace, audit) like to_thread.
+                    save = loop.create_task(_import_one(session))
+                    in_flight[save] = waiting_cost or 0
+                if (
+                    streaming
+                    and next_frame is None
+                    and waiting_session is None
+                    and len(in_flight) < max_saves
+                ):
+                    next_frame = loop.create_task(_pull())
+                waiting: set[asyncio.Task[Any]] = set(in_flight)
+                if next_frame is not None:
+                    waiting.add(next_frame)
+                done, _pending = await asyncio.wait(
+                    waiting,
+                    timeout=None if drain_by is None else max(0.0, drain_by - time.monotonic()),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if not done:
+                    # Saves still running this late would end past the proxy timeout. Undo
+                    # them (none is reported or remembered); the re-run imports them.
+                    for task in in_flight:
+                        task.cancel()
+                        _keep_until_done(task)
+                    in_flight.clear()
+                    # A host failure that ended the stream first is still the reason the
+                    # import stopped.
+                    if stream_error is None:
+                        stream_error = _time_limit_error()
+                    streaming = False
+                    break
+                for task in [t for t in done if t is not next_frame]:
+                    in_flight.pop(task)
+                    ref = task.result()
+                    if ref is not None:
+                        yield ref
+                    yield ImportProgress(done=max(_processed(), host_done), total=total)
+                if next_frame is None or next_frame not in done:
+                    continue
+                pulled = next_frame
+                next_frame = None
+                try:
+                    session = pulled.result()
+                except Exception as exc:  # noqa: BLE001 - raised once the saves in flight finish
+                    streaming = stream_open = False
+                    stream_error = exc
+                    continue
+                if session is _STREAM_END:
+                    streaming = stream_open = False
+                    continue
+                if isinstance(session, ImportProgress):
+                    _note_skipped(session.skipped)
+                    host_done = max(host_done, session.done)
+                    total = session.total if session.total is not None else total
+                    if total is not None:
+                        counts["total"] = total
+                    yield ImportProgress(done=max(_processed(), host_done), total=total)
+                    continue
+                # A failed chunked session's placeholder carries ``total: 0``.
+                if isinstance(session.get("total"), int) and session["total"] > 0:
+                    total = session["total"]
+                    counts["total"] = total
+                waiting_session = session
+                waiting_cost = (
+                    None
+                    if isinstance(session, LazyImportSessionPayload) or max_saves == 1
+                    else await asyncio.to_thread(_session_save_cost, session.get("items"))
+                )
+        finally:
+            # An early exit leaves saves here; each cancelled save rolls back through
+            # _persist_import's shielded path. Nothing is awaited, since this also runs
+            # under GeneratorExit.
+            for task in in_flight:
+                task.cancel()
+                _keep_until_done(task)
+            if next_frame is not None and not next_frame.done():
+                # A pull cancelled mid-read runs the stream's cleanup itself; one cancelled
+                # before it started is closed once it settles.
+                next_frame.cancel()
+                next_frame.add_done_callback(lambda _task: _close_stream())
+            else:
+                if next_frame is not None and not next_frame.cancelled():
+                    next_frame.exception()  # consumed: an early exit dropped this frame
+                if stream_open:
+                    _close_stream()
+        if stream_error is not None:
+            if not isinstance(stream_error, LocalImportError):
+                raise stream_error
+            if body.session_id is None:
+                _remember_continue_skip_ids(user_id, host_conn.host_id, [*skip_ids, *confirmed])
+            raise _interrupted_import_error(
+                stream_error,
+                host=host,
+                processed=_processed(),
+                imported=counts["imported"],
+                already_imported=counts["already_imported"],
+                total=total,
+                host_skips_known=_skips_known_imports(host_conn),
+            ) from stream_error
+        _note_skipped(int(stats.get("host_skipped", 0)))
+        if body.session_id is None:
+            # Ran to the end: nothing left to continue.
+            _CONTINUE_SKIP_IDS.pop((user_id, host_conn.host_id), None)
+        # Fold in sessions the host enumerated but couldn't read. Newer hosts send a
+        # per-session reason; older hosts send only a count, so synthesize a generic
+        # reason for each so ``failed`` still equals ``len(failures)``.
         host_failures = stats.get("host_failures") or []
         if host_failures:
             for entry in host_failures:
@@ -1512,7 +1952,9 @@ def create_imports_router(
                 host=host,
                 ping_interval_s=_ping_interval_s(request),
             ):
-                sessions.append(ref)
+                # Progress is for the stream only; this response carries the final tally.
+                if isinstance(ref, ImportedSessionRef):
+                    sessions.append(ref)
         except OmnigentError as exc:
             report = _record_local_import_failure(exc)
             _finish(report)
@@ -1553,14 +1995,18 @@ def create_imports_router(
 
         Same import as the buffered ``POST /v1/imports/local``, but responds with
         NDJSON: one ``{"event": "session", ...}`` line per newly imported session
-        as its frame lands, so the caller lists sessions as they arrive rather
-        than waiting out the whole batch. Each session that could not be imported
-        emits one ``{"event": "failed", "external_session_id", "source",
-        "reason", "code", "retryable"}`` line (after the successes), and a
+        as its save finishes (several may save at once, so not in the host's
+        order), so the caller lists sessions as they arrive rather than waiting out
+        the whole batch. While ``import_progress`` is on, ``{"event": "progress",
+        "done", "total"}`` lines report how far the host has got. Each session that
+        could not be imported emits one ``{"event": "failed", "external_session_id",
+        "source", "reason", "code", "retryable"}`` line (after the successes), and a
         terminal ``{"event": "done", ...}`` carries the tally plus the full
         ``failures`` list. A mid-stream failure emits ``{"event": "error",
         "error_id", "message", "code", "retryable"}`` before ``done`` (the
-        sessions read so far are already committed and a retry is idempotent).
+        sessions read so far are already committed and a retry is idempotent). A
+        stream that reaches its time limit ends this way with ``code``
+        ``time_limit_reached``, and ``done`` carries ``"complete": false``.
         Request validation still fails ahead of the stream with the usual HTTP
         error.
         """
@@ -1577,6 +2023,7 @@ def create_imports_router(
                 )
             user_id, host_conn, host = _resolve_import_target(request, body)
         ping_interval_s = _ping_interval_s(request)
+        concurrency = _local_import_concurrency(request)
 
         async def _events() -> AsyncIterator[bytes]:
             counts: dict[str, int] = {}
@@ -1584,8 +2031,9 @@ def create_imports_router(
             skipped_sessions: list[ImportFailureRef] = []
             error: _ImportFailureReport | None = None
             started_at = time.monotonic()
+            last_progress: tuple[int, int | None] | None = None
             try:
-                async for ref in _import_local_core(
+                async for event in _import_local_core(
                     body,
                     user_id,
                     host_conn,
@@ -1596,9 +2044,23 @@ def create_imports_router(
                     project_id,
                     host=host,
                     ping_interval_s=ping_interval_s,
+                    concurrency=concurrency,
                 ):
+                    if isinstance(event, ImportProgress):
+                        # Heartbeats and per-session updates often repeat a count. The gate is
+                        # read as each one arrives, so turning progress off ends the lines.
+                        if (
+                            not import_progress_enabled()
+                            or (event.done, event.total) == last_progress
+                        ):
+                            continue
+                        last_progress = (event.done, event.total)
+                        yield _import_event_line(
+                            {"event": "progress", "done": event.done, "total": event.total}
+                        )
+                        continue
                     yield _import_event_line(
-                        {"event": "session", "session_id": ref.session_id, "title": ref.title}
+                        {"event": "session", "session_id": event.session_id, "title": event.title}
                     )
             except Exception as exc:  # noqa: BLE001 - the stream must always end with done
                 # The 200 + partial body is already sent, so report the failure inline;

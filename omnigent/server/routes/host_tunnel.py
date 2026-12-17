@@ -23,7 +23,7 @@ import dataclasses
 import logging
 import threading
 import time
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine, Iterator, Mapping
 from time import monotonic
 from typing import TYPE_CHECKING, Any, cast
 
@@ -68,6 +68,8 @@ from omnigent.host.frames import (
     HostHelloFrame,
     HostImportedLocalSession,
     HostImportLocalDoneFrame,
+    HostImportLocalProgressFrame,
+    HostImportLocalProgressStopFrame,
     HostImportLocalSessionChunkFrame,
     HostImportLocalSessionFrame,
     HostInstallHarnessResultFrame,
@@ -93,6 +95,7 @@ from omnigent.host.frames import (
     HostWorkspaceReplyFrame,
     ImportLocalSessionChunkAssembler,
     decode_host_frame,
+    decode_imported_local_session_json,
     encode_host_frame,
 )
 from omnigent.host.identity import MANAGED_HOST_TOKEN_HEADER
@@ -104,7 +107,11 @@ from omnigent.runner.transports.ws_tunnel.frames import (
     encode_frame,
 )
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
-from omnigent.server.feature_flags import HarnessInstallGate, harness_install_enabled
+from omnigent.server.feature_flags import (
+    HarnessInstallGate,
+    harness_install_enabled,
+    import_progress_enabled,
+)
 from omnigent.server.host_registry import (
     HostConnection,
     HostRegistry,
@@ -933,6 +940,82 @@ def _import_session_queue_payload(total: int, session: HostImportedLocalSession)
     }
 
 
+class LazyImportSessionPayload(Mapping[str, Any]):
+    """A reassembled chunked session's queue payload, decoded on first read.
+
+    The host sends a batch faster than the server saves it, so the queue holds
+    every session read so far. Chunked ones are the large ones, and decoded they
+    take several times their JSON in memory, so they wait as text until the import
+    loop takes one to save it (:meth:`take`). One that fails to decode reads as the
+    ``{"total": ...}`` placeholder the import loop counts as one failed session, as an
+    eagerly decoded one did. ``total`` is read without decoding.
+    """
+
+    __slots__ = ("_decoded", "_host_id", "_text", "_total")
+
+    def __init__(self, total: int, text: str, host_id: str) -> None:
+        self._total = total
+        self._text: str | None = text
+        self._host_id = host_id
+        self._decoded: dict[str, Any] | None = None
+
+    def _payload(self) -> dict[str, Any]:
+        if self._decoded is None:
+            text, self._text = self._text, None
+            try:
+                session = decode_imported_local_session_json(text or "")
+            except ValueError as exc:
+                _logger.warning(
+                    "Host %s sent an unusable chunked import session: %s",
+                    self._host_id,
+                    exc,
+                )
+                self._decoded = {"total": self._total}
+            else:
+                self._decoded = _import_session_queue_payload(self._total, session)
+        return self._decoded
+
+    def take(self) -> dict[str, Any]:
+        """Decode and hand the payload over, keeping no reference to it.
+
+        Whatever still holds this object (a queue entry, a frame local) then pins
+        nothing while the save runs. Call once.
+        """
+        payload = self._payload()
+        self._decoded = {"total": self._total}
+        return payload
+
+    def __getitem__(self, key: str) -> Any:
+        if key == "total":
+            return self._total
+        return self._payload()[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._payload())
+
+    def __len__(self) -> int:
+        return len(self._payload())
+
+
+def _stop_import_progress_if_gated_off(
+    host_registry: HostRegistry, conn: HostConnection, request_id: str
+) -> None:
+    """Stop a host's progress frames for an import once ``import_progress`` is off.
+
+    Called as each progress frame arrives, so the stop does not wait for the import's
+    saves to free a slot. Only an import that asked for progress is checked, and the
+    stop is sent once.
+    """
+    if request_id not in conn.pending_import_progress or import_progress_enabled():
+        return
+    conn.pending_import_progress.discard(request_id)
+    with contextlib.suppress(ConnectionError):
+        host_registry.send_text(
+            conn,
+            encode_host_frame(HostImportLocalProgressStopFrame(request_id=request_id)),
+        )
+
+
 async def _recover_sessions(
     callback: Callable[[HostConnection, list[str]], Coroutine[Any, Any, None]],
     connection: HostConnection,
@@ -1489,7 +1572,7 @@ async def _receive_loop(
                 if request_id != frame.request_id
             )
             try:
-                session = assembler.add(
+                session_json = assembler.add_text(
                     frame,
                     budget=IMPORT_SESSION_MAX_CONNECTION_REASSEMBLED_CHARS - buffered_elsewhere,
                 )
@@ -1504,9 +1587,22 @@ async def _receive_loop(
                 # (and the rest of the batch) alive.
                 queue.put_nowait(("session", {"total": frame.total}))
                 continue
-            if session is None:
+            if session_json is None:
                 continue
-            queue.put_nowait(("session", _import_session_queue_payload(frame.total, session)))
+            queue.put_nowait(
+                ("session", LazyImportSessionPayload(frame.total, session_json, host_id))
+            )
+            continue
+        if isinstance(frame, HostImportLocalProgressFrame):
+            queue = conn.pending_import_local.get(frame.request_id)
+            if queue is not None:
+                queue.put_nowait(
+                    (
+                        "progress",
+                        {"done": frame.done, "total": frame.total, "skipped": frame.skipped},
+                    )
+                )
+            _stop_import_progress_if_gated_off(host_registry, conn, frame.request_id)
             continue
         if isinstance(frame, HostImportLocalDoneFrame):
             queue = conn.pending_import_local.get(frame.request_id)
@@ -1524,6 +1620,7 @@ async def _receive_loop(
                             "error": frame.error,
                             "failed": frame.failed,
                             "failures": frame.failures,
+                            "skipped": frame.skipped,
                             "import_code": frame.import_code,
                         },
                     )
