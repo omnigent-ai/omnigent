@@ -2949,7 +2949,14 @@ def _draft_left_composer(
     return False
 
 
-def _type_first_submit_key(bridge_dir: Path, socket_path: str, tmux_target: str, key: str) -> None:
+def _type_first_submit_key(
+    bridge_dir: Path,
+    socket_path: str,
+    tmux_target: str,
+    key: str,
+    *,
+    stop: threading.Event | None,
+) -> None:
     """
     Type the first submit key; a failure before tmux types it leaves the message unsent.
 
@@ -2957,11 +2964,15 @@ def _type_first_submit_key(bridge_dir: Path, socket_path: str, tmux_target: str,
     :param socket_path: tmux server socket path.
     :param tmux_target: tmux pane target.
     :param key: The submit key, ``"Enter"`` or :data:`_AGY_STEER_KEY`.
+    :param stop: Set when the turn is interrupted, or ``None``.
     :raises AgyMessageNotSentError: When the trust-menu note cannot be dropped first.
+    :raises AgyDeliveryStoppedError: When *stop* is set before the key is typed.
     :raises RuntimeError: When tmux fails to type the key.
     """
     with _before_submit():
         _drop_agy_trust_note(bridge_dir)
+        # Checked last, so a stop during any blocking probe before this key still counts.
+        _raise_if_stopped(stop)
     _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, key)
 
 
@@ -3051,10 +3062,9 @@ def _submit_and_verify(
                 "agy never showed the pasted message in its input box, so it was not sent; "
                 "check the Terminal, clear agy's input box, then resend"
             )
-        _raise_if_stopped(stop)
     # Mid-turn steer: send the draft into the running turn with Alt+M (see the docstring).
     if running:
-        _type_first_submit_key(bridge_dir, socket_path, tmux_target, _AGY_STEER_KEY)
+        _type_first_submit_key(bridge_dir, socket_path, tmux_target, _AGY_STEER_KEY, stop=stop)
         if not draft_seen or _draft_left_composer(
             socket_path,
             tmux_target,
@@ -3110,7 +3120,7 @@ def _submit_and_verify(
                 return  # agy took the earlier Enter just after the last look
             _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, "Enter")
         else:
-            _type_first_submit_key(bridge_dir, socket_path, tmux_target, "Enter")
+            _type_first_submit_key(bridge_dir, socket_path, tmux_target, "Enter", stop=stop)
         seen_after_enter = None
         deadline = time.monotonic() + _SUBMIT_VERIFY_TIMEOUT_S
         while time.monotonic() < deadline:
