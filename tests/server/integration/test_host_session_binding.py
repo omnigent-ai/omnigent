@@ -64,6 +64,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import HostStore
 from tests._helpers.polling import poll_until_async
+from tests._helpers.statements import recorded_statements
 from tests.budgets import budget
 from tests.server.helpers import (
     FakeSandboxLauncher,
@@ -2219,7 +2220,7 @@ async def test_move_cancelled_during_its_detach_restores_the_whole_binding(
     detaching, release = threading.Event(), threading.Event()
     clear_host_binding = env.conv_store.clear_host_binding
 
-    def slow_detach(conversation_id: str, **kwargs: Any) -> Conversation:
+    def slow_detach(conversation_id: str, **kwargs: Any) -> Conversation | None:
         if kwargs.get("keep_runner"):
             detaching.set()
             release.wait(timeout=10)
@@ -2274,7 +2275,7 @@ async def test_keyed_move_failing_at_detach_leaves_no_requested_host_id(
     session_id = await _session_released_from_laptop(env, agent_name="keyed-move-detach-agent")
     clear_host_binding = env.conv_store.clear_host_binding
 
-    def failing_detach(conversation_id: str, **kwargs: Any) -> Conversation:
+    def failing_detach(conversation_id: str, **kwargs: Any) -> Conversation | None:
         if kwargs.get("keep_runner"):
             raise RuntimeError("detach failed")
         return clear_host_binding(conversation_id, **kwargs)
@@ -2786,7 +2787,7 @@ async def test_message_on_another_replica_before_the_move_detaches_waits_for_the
             assert resp.status_code == 202, resp.text
             return resp.json()
 
-    def message_then_detach(conversation_id: str, **kwargs: Any) -> Conversation:
+    def message_then_detach(conversation_id: str, **kwargs: Any) -> Conversation | None:
         if kwargs.get("keep_runner"):
             current = env.conv_store.get_conversation(conversation_id)
             assert current is not None and current.host_id == _LAPTOP_HOST_ID
@@ -2829,7 +2830,7 @@ async def test_message_sent_as_the_move_detaches_waits_for_the_sandbox(
     clear_host_binding = env.conv_store.clear_host_binding
     responses: list[dict[str, Any]] = []
 
-    def detach_then_message(conversation_id: str, **kwargs: Any) -> Conversation:
+    def detach_then_message(conversation_id: str, **kwargs: Any) -> Conversation | None:
         conv = clear_host_binding(conversation_id, **kwargs)
         if kwargs.get("keep_runner"):
             responses.append(
@@ -2939,7 +2940,7 @@ async def test_sandbox_move_failing_right_after_its_claim_releases_it(
             raise RuntimeError("store unavailable")
         return set_labels(conversation_id, labels)
 
-    def clear(conversation_id: str, **kwargs: object) -> Conversation:
+    def clear(conversation_id: str, **kwargs: object) -> Conversation | None:
         if failing_step == "host clear":
             raise RuntimeError("store unavailable")
         cleared = clear_host_binding(conversation_id, **kwargs)
@@ -4961,7 +4962,9 @@ async def test_managed_launch_fails_and_tears_down_when_harness_not_configured(
         tracker=tracker,
         conversation_store=SimpleNamespace(
             set_host_id=lambda _sid, _host_id, _workspace: conv,
-            clear_host_binding=lambda _sid, **_kwargs: conv,
+            clear_host_binding=lambda _sid, *, return_conversation=True, **_kwargs: (
+                conv if return_conversation else None
+            ),
         ),
         host_store=_HostStore(),  # type: ignore[arg-type]
         host_registry=_HostRegistry(),  # type: ignore[arg-type]
@@ -5037,7 +5040,9 @@ async def test_managed_relaunch_failure_leaves_the_host_identity_alone(
         tracker=tracker,
         conversation_store=SimpleNamespace(
             set_host_id=lambda _sid, _host_id, _workspace: conv,
-            clear_host_binding=lambda _sid, **_kwargs: conv,
+            clear_host_binding=lambda _sid, *, return_conversation=True, **_kwargs: (
+                conv if return_conversation else None
+            ),
             get_profile_host_binding=lambda _sid: conv,
         ),
         host_store=_HostStore(),  # type: ignore[arg-type]
@@ -5330,6 +5335,17 @@ async def test_shutdown_hands_a_launch_to_the_host_it_started(
             )
             return bind(*args, **kwargs)
 
+        clear_host_binding = env.conv_store.clear_host_binding
+        rollback_sql: list[str] = []
+
+        def record_clear(conversation_id: str, **kwargs: Any) -> Conversation | None:
+            assert conversation_id == session_id
+            with recorded_statements(db_uri, own_work_only=True) as statements:
+                result = clear_host_binding(conversation_id, **kwargs)
+            rollback_sql.extend(statements)
+            return result
+
+        monkeypatch.setattr(env.conv_store, "clear_host_binding", record_clear)
         monkeypatch.setattr(env.conv_store, "set_host_id", bind_after_restart)
 
     await asyncio.wait_for(cancel_managed_launch_tasks(), timeout=budget(5.0))
@@ -5342,6 +5358,11 @@ async def test_shutdown_hands_a_launch_to_the_host_it_started(
         assert conv.archived and conv.labels[STARTUP_LABEL] == STARTUP_WITHDRAWN
         assert (conv.host_id, conv.runner_id) == (None, None)
         assert fake.terminated == ["sb-fake-1"]
+        # Only the bounded profile guard may read labels before the binding is cleared.
+        assert rollback_sql
+        for sql in rollback_sql:
+            if "conversation_labels" in sql:
+                assert "conversation_labels.key IN" in sql.replace('"', "").replace("`", ""), sql
         return
     assert (conv.host_id, conv.runner_id) == (invocation.host_id, None)
     assert conv.labels.get(STARTUP_LABEL) == "pending"

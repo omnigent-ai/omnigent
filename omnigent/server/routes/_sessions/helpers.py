@@ -7904,6 +7904,7 @@ async def _rollback_fresh_managed_host(
             expected_host_id=managed.host_id,
             expected_sandbox_id=managed.sandbox_id,
             clear_profile=clear_profile,
+            return_conversation=False,
         )
     host = await asyncio.to_thread(host_store.get_host, managed.host_id)
     if host is not None and (

@@ -414,8 +414,11 @@ class FakeConversationStore:
         if action == "begin":
             self.swap_label(conversation_id, SCHEDULED_TASK_RUN_LABEL_KEY, run_id)
 
-    def clear_host_binding(self, conversation_id: str, **kwargs: Any) -> None:
+    def clear_host_binding(
+        self, conversation_id: str, *, return_conversation: bool = True, **kwargs: Any
+    ) -> _FakeConversation | None:
         self.updated.append({"id": conversation_id, "clear_host_binding": kwargs})
+        return _FakeConversation(id=conversation_id, agent_id="") if return_conversation else None
 
     def fork_conversation(self, source_conversation_id: str, **kwargs: Any) -> _FakeConversation:
         self._seq += 1
