@@ -4706,8 +4706,10 @@ def test_runner_host_lookup_is_bounded(
 
 
 @pytest.mark.parametrize("bounded", [False, True])
-@pytest.mark.parametrize("row_count", [10_000, 10_001])
-def test_runner_host_lookup_fails_closed_at_safety_budget(conversation_store, row_count, bounded):
+@pytest.mark.parametrize("row_count", [10_000, 10_001, 10_500])
+def test_runner_host_lookup_fails_closed_at_safety_budget(
+    conversation_store, row_count, bounded, monkeypatch
+):
     from sqlalchemy import func, insert, select
 
     from omnigent.db.db_models import SqlConversationMetadata, current_workspace_id
@@ -4726,7 +4728,8 @@ def test_runner_host_lookup_fails_closed_at_safety_budget(conversation_store, ro
                 for index in range(row_count)
             ],
         )
-    if row_count == 10_000:
+    within_budget = row_count <= 10_000
+    if within_budget:
         assert conversation_store.get_runner_host_ids("runner-target") == [host_id]
     else:
         with pytest.raises(ValueError, match="safety limit"):
@@ -4738,10 +4741,20 @@ def test_runner_host_lookup_fails_closed_at_safety_budget(conversation_store, ro
         if statement.lstrip().upper().startswith("UPDATE omnigent_conversation_metadata".upper()):
             writes.append(cursor.rowcount)
 
+    preflight_ids = 0
+    read_chunk = conversation_store._runner_binding_id_chunk
+
+    def counted_chunk(*args, **kwargs):
+        nonlocal preflight_ids
+        ids = read_chunk(*args, **kwargs)
+        preflight_ids += len(ids)
+        return ids
+
+    monkeypatch.setattr(conversation_store, "_runner_binding_id_chunk", counted_chunk)
     conversation_store.bounded_runner_liveness_writes_enabled = lambda: bounded
     event.listen(conversation_store._engine, "after_cursor_execute", capture)
     try:
-        if row_count == 10_000:
+        if within_budget:
             conversation_store.touch_profile_runner_liveness("runner-target", now=123)
         else:
             with pytest.raises(ValueError, match="safety limit"):
@@ -4750,7 +4763,9 @@ def test_runner_host_lookup_fails_closed_at_safety_budget(conversation_store, ro
         event.remove(conversation_store._engine, "after_cursor_execute", capture)
     # Bounded admission writes at most one 500-row id chunk per transaction.
     expected_writes = [500] * 20 if bounded else [10_000]
-    assert writes == (expected_writes if row_count == 10_000 else [])
+    assert writes == (expected_writes if within_budget else [])
+    # The budget check reads at most limit + 1 ids, however many bindings the runner has.
+    assert preflight_ids == (min(row_count, 10_001) if bounded else 0)
     with conversation_store._session("check_bounded_admission_liveness") as session:
         stamped = session.scalar(
             select(func.count())
@@ -4761,7 +4776,7 @@ def test_runner_host_lookup_fails_closed_at_safety_budget(conversation_store, ro
                 SqlConversationMetadata.runner_last_seen == 123,
             )
         )
-    assert stamped == (10_000 if row_count == 10_000 else 0)
+    assert stamped == (10_000 if within_budget else 0)
 
 
 def test_runner_host_lookup_retains_snapshot_during_rotation(conversation_store):

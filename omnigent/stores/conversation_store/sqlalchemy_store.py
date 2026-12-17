@@ -75,6 +75,7 @@ from omnigent.db.enum_codecs import (
     encode_policy_scope,
     encode_session_live_status,
 )
+from omnigent.db.keyset import keyset_after
 from omnigent.db.query_context import query_name_scope
 from omnigent.db.utils import (
     SchemaPolicy,
@@ -7328,7 +7329,10 @@ class SqlAlchemyConversationStore(ConversationStore):
 
     @staticmethod
     def _runner_binding_id_chunk(
-        session: Session, runner_id: str, after_id: str | None
+        session: Session,
+        runner_id: str,
+        after_id: str | None,
+        limit: int = _RUNNER_LIVENESS_CHUNK_SIZE,
     ) -> list[str]:
         """Read the next keyset chunk of a runner's binding ids from the runner index."""
         stmt = (
@@ -7345,12 +7349,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
         )
         if after_id is not None:
-            stmt = stmt.where(SqlConversationMetadata.id > after_id)
-        return list(
-            session.scalars(
-                stmt.order_by(SqlConversationMetadata.id).limit(_RUNNER_LIVENESS_CHUNK_SIZE)
-            )
-        )
+            dialect = session.bind.dialect.name if session.bind is not None else ""
+            stmt = stmt.where(keyset_after(dialect, (SqlConversationMetadata.id,), (after_id,)))
+        return list(session.scalars(stmt.order_by(SqlConversationMetadata.id).limit(limit)))
 
     @staticmethod
     def _runner_binding_update(runner_id: str, ids: Sequence[str] | None = None) -> Update:
@@ -7908,18 +7909,24 @@ class SqlAlchemyConversationStore(ConversationStore):
         """
         # Check the whole safety budget before stamping, so an overflowing runner stamps nothing.
         chunks: list[list[str]] = []
+        bindings = 0
         with self._session("count_profile_runner_bindings") as session:
             after_id: str | None = None
             while True:
-                ids = self._runner_binding_id_chunk(session, runner_id, after_id)
+                # Read at most limit + 1 ids in total: enough to detect overflow, no more.
+                page_size = min(
+                    _RUNNER_LIVENESS_CHUNK_SIZE, _RUNNER_HOST_LOOKUP_LIMIT + 1 - bindings
+                )
+                ids = self._runner_binding_id_chunk(session, runner_id, after_id, page_size)
                 if not ids:
                     break
                 chunks.append(ids)
-                if sum(map(len, chunks)) > _RUNNER_HOST_LOOKUP_LIMIT:
+                bindings += len(ids)
+                if bindings > _RUNNER_HOST_LOOKUP_LIMIT:
                     raise ValueError(
                         "Runner host lookup exceeds the safety limit; launch a new runner"
                     )
-                if len(ids) < _RUNNER_LIVENESS_CHUNK_SIZE:
+                if len(ids) < page_size:
                     break
                 after_id = ids[-1]
 
