@@ -15101,6 +15101,7 @@ _LISTED_MODEL = httpx.Response(200, json={"available": True, "models": ["gpt-5.4
             "gpt-5.4-retired", False, httpx.Response(200, text="not json"), True, id="malformed"
         ),
         pytest.param("gpt-5.4-retired", False, httpx.ReadTimeout("no answer"), True, id="timeout"),
+        pytest.param("gpt-5.4-retired", False, None, True, id="no-answer"),
     ],
 )
 async def test_codex_child_create_rejects_a_model_its_runner_launch_does_not_list(
@@ -15109,10 +15110,13 @@ async def test_codex_child_create_rejects_a_model_its_runner_launch_does_not_lis
     db_uri: str,
     requested: str,
     upload: bool,
-    availability: httpx.Response | httpx.TimeoutException,
+    availability: httpx.Response | httpx.TimeoutException | None,
     created: bool,
 ) -> None:
     """A child whose requested model the runner's live Codex list lacks is not created."""
+    from omnigent.server.routes import _session_harness_readiness as readiness_module
+
+    monkeypatch.setattr(readiness_module, "_CODEX_MODEL_AVAILABILITY_TIMEOUT_S", 0.2)
     executor = {"config": {"harness": "codex-native"}}
     agent = await create_test_agent(client, executor=executor)
     parent_id = agent["_session_id"]
@@ -15121,9 +15125,12 @@ async def test_codex_child_create_rejects_a_model_its_runner_launch_does_not_lis
     checks: list[dict[str, Any]] = []
     inits: list[str] = []
 
-    def runner(request: httpx.Request) -> httpx.Response:
+    async def runner(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/codex-model-availability"):
             checks.append({"path": request.url.path, **json.loads(request.content)})
+            if availability is None:
+                # Like the host tunnel, MockTransport does not enforce HTTPX timeouts.
+                await asyncio.Event().wait()
             if isinstance(availability, httpx.TimeoutException):
                 raise availability
             return availability

@@ -149,16 +149,20 @@ async def require_codex_child_model_available(
     if runner_client is None:
         return
     try:
-        response = await runner_client.post(
-            f"/v1/sessions/{conversation.id}/codex-model-availability",
-            json={
-                "model": model,
-                "terminal_launch_args": conversation.terminal_launch_args or [],
-            },
+        # Tunnel transports ignore HTTPX timeouts; bound headers and body consumption.
+        response = await asyncio.wait_for(
+            runner_client.post(
+                f"/v1/sessions/{conversation.id}/codex-model-availability",
+                json={
+                    "model": model,
+                    "terminal_launch_args": conversation.terminal_launch_args or [],
+                },
+                timeout=_CODEX_MODEL_AVAILABILITY_TIMEOUT_S,
+            ),
             timeout=_CODEX_MODEL_AVAILABILITY_TIMEOUT_S,
         )
         result = response.json() if response.status_code == 200 else None
-    except (httpx.HTTPError, ConnectionError, ValueError):
+    except (httpx.HTTPError, ConnectionError, ValueError, TimeoutError):
         _logger.warning(
             "Codex model availability check failed for session %s",
             conversation.id,
