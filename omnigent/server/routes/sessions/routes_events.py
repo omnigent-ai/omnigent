@@ -1415,12 +1415,19 @@ def register_events_routes(
                 source = await asyncio.to_thread(
                     conversation_store.get_conversation, request.factory_source_session_id
                 )
-                if source is None or source.project_id != project.id:
+                if source is None:
                     raise _session_not_found()
+                source_project = project
+                if source.project_id != project.id:
+                    from omnigent.factory.intake import queued_lead_source
+
+                    source_project = await asyncio.to_thread(
+                        queued_lead_source, factory, source, project, session_id, user_id
+                    )
                 caller = await asyncio.to_thread(
                     agent_caller,
                     factory,
-                    project,
+                    source_project,
                     request.factory_source_session_id,
                     user_id,
                     require_current_role=True,
@@ -1438,7 +1445,9 @@ def register_events_routes(
                     )
                 if cap is not None:
                     request.factory_level_cap = min(cap, request.factory_level_cap or cap)
-                authority_id = caller.principal_id
+                # A linked Lead message uses the asker's own access to the receiving project.
+                if source_project.id == project.id:
+                    authority_id = caller.principal_id
         conv = None
         if external_transcript:
             conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)

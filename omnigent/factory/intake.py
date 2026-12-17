@@ -128,6 +128,25 @@ def reserve_admission(
     return request_id
 
 
+def queued_lead_source(
+    factory: FactoryRuntime,
+    source: Conversation,
+    target: Project,
+    session_id: str,
+    person: str | None,
+) -> Project:
+    """Only a linked Lead pair may replay a saved input across projects."""
+    own = board_reads.core_project(factory, source.project_id)
+    board_reads.require_reader(own, target)
+    for project, expected in ((own, source.id), (target, session_id)):
+        lead = factory.identities.get_identity(project.id, LEAD_IDENTITY_UUID)
+        if lead is None or lead.active_session_id != expected:
+            raise not_found()
+        if (factory.project_level(project, person) or 0) < LEVEL_EDIT:
+            raise not_found()
+    return own
+
+
 async def message_lead(
     factory: FactoryRuntime,
     source: Conversation,
@@ -142,7 +161,7 @@ async def message_lead(
     if request is None:
         raise OmnigentError("Session delivery is unavailable", code=ErrorCode.STORAGE_UNAVAILABLE)
 
-    def admit() -> tuple[Project, Conversation, int | None, SessionEventInput]:
+    def admit() -> tuple[Conversation, str | None, int | None, SessionEventInput]:
         own, target, _ = board_reads.authorize_lead(
             factory, source, actor, arguments.project_id, reading=False
         )
@@ -170,10 +189,10 @@ async def message_lead(
                 code=ErrorCode.FACTORY_ROUTER_UNAVAILABLE,
             )
         cap = None
-        if own.user_id != target.user_id:
+        if own.user_id != target.user_id or person != target.user_id:
             if not factory_turn_cap.enabled(request.app, target.user_id):
                 raise OmnigentError(
-                    "Cross-owner messages require forwarded turn caps. File a ticket instead.",
+                    "These messages require forwarded turn caps. File a ticket instead.",
                     code=ErrorCode.FORBIDDEN,
                 )
             cap = LEVEL_EDIT
@@ -197,11 +216,13 @@ async def message_lead(
                 "content": [{"type": "input_text", "text": f"Sender: {sender}\n{body}"}],
             },
         )
-        return target, session, cap, event
+        return session, person, cap, event
 
-    target, session, cap, event = await to_thread_joined(admit)
-    await enqueue_lead_message(request, session, event, owner=target.user_id, cap=cap)
-    return {"object": "project.lead_message", "project_id": target.id, "queued": True}
+    session, person, cap, event = await to_thread_joined(admit)
+    await enqueue_lead_message(
+        request, session, event, source_session_id=source.id, person=person, cap=cap
+    )
+    return {"object": "project.lead_message", "project_id": session.project_id, "queued": True}
 
 
 def file_ticket(

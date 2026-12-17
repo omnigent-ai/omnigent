@@ -67,18 +67,19 @@ async def enqueue_lead_message(
     session: Conversation,
     event: SessionEventInput,
     *,
-    owner: str | None,
+    source_session_id: str,
+    person: str | None,
     cap: int | None,
 ) -> None:
     """Queue on the session plane serving Factory MCP, even while the runner reconnects."""
     inputs = session_inputs(request.app)
     if inputs is None:
         raise OmnigentError("Session delivery is unavailable", code=ErrorCode.STORAGE_UNAVAILABLE)
-    # Replay needs the receiving session's authority. The sender is in the text and audit.
     await inputs.enqueue(
         session.id,
         event,
-        user_id=owner,
+        user_id=person,
+        factory_source_session_id=source_session_id,
         headers=request.headers,
         first=False,
         factory_level_cap=cap,
