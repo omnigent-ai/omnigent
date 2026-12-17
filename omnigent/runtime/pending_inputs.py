@@ -110,6 +110,7 @@ from __future__ import annotations
 import copy
 import logging
 import re
+import secrets
 import threading
 import time
 import uuid
@@ -258,7 +259,7 @@ class DrainedInput:
     reason_code: str | None = None
     native_turn_id: str | None = None
     lifecycle_response_id: str | None = None
-    notice_digest: str | None = None
+    notice_token: str | None = None
     uncertain: bool = False
     created_at: float | None = None
     recorded_at: float | None = None
@@ -351,8 +352,8 @@ class _Entry:
     reason_code: str | None = None
     native_turn_id: str | None = None
     lifecycle_response_id: str | None = None
-    # Digest of the project-instructions block the runner led this input with.
-    notice_digest: str | None = None
+    # Named by a project-instructions block the runner leads this input with; never logged.
+    notice_token: str | None = field(default_factory=lambda: secrets.token_hex(16))
     retired: bool = False
     delivery_held_at: float | None = None
 
@@ -591,6 +592,21 @@ def delivery_attributes(entry: DrainedInput | _Entry) -> dict[str, object]:
     return attrs
 
 
+def notice_token_for(conversation_id: str, pending_id: str) -> str | None:
+    """The echo token a project-instructions block for this queued input names."""
+    with _lock:
+        entry = _pending.get(conversation_id, {}).get(pending_id)
+        return entry.notice_token if entry is not None else None
+
+
+def has_notice_token(conversation_id: str, token: str) -> bool:
+    """Whether *token* is a live queued input's echo token."""
+    with _lock:
+        return any(
+            entry.notice_token == token for entry in _pending.get(conversation_id, {}).values()
+        )
+
+
 def delivery_attributes_for(conversation_id: str, pending_id: str) -> dict[str, object]:
     """Read one pending input's diagnostics without draining or changing its TTL."""
     with _lock:
@@ -634,7 +650,6 @@ def mark_lifecycle(
     reason_code: str | None = None,
     native_turn_id: str | None = None,
     lifecycle_response_id: str | None = None,
-    notice_digest: str | None = None,
 ) -> str | None:
     """Attach one identity-linked runner lifecycle edge to a queued input."""
     if stage not in _DELIVERY_STAGES:
@@ -671,8 +686,6 @@ def mark_lifecycle(
             entry.native_turn_id = native_turn_id
         if lifecycle_response_id is not None:
             entry.lifecycle_response_id = lifecycle_response_id
-        if notice_digest is not None and re.fullmatch(r"[0-9a-f]{64}", notice_digest):
-            entry.notice_digest = notice_digest
         return entry.pending_id
 
 
@@ -990,7 +1003,7 @@ def restore(conversation_id: str, drained: DrainedInput) -> None:
         reason_code=drained.reason_code,
         native_turn_id=drained.native_turn_id,
         lifecycle_response_id=drained.lifecycle_response_id,
-        notice_digest=drained.notice_digest,
+        notice_token=drained.notice_token,
         created_at=(
             drained.created_at
             if _shell_command_text(drained.content) and drained.created_at is not None
@@ -1038,6 +1051,7 @@ def resolve_matching_text(
     claude_commands: bool = False,
     report_ambiguity: bool = False,
     text_normalizer: Callable[[str], str] | None = None,
+    notice_token: str | None = None,
 ) -> MatchedDrain:
     """
     Drain through the first pending entry whose text matches ``text``.
@@ -1068,6 +1082,7 @@ def resolve_matching_text(
         without changing normal queue consumption. This is checked under the queue lock.
     :param text_normalizer: A transport's text transformation, applied to both the
         mirror and each entry before the whitespace and attachment-marker comparisons.
+    :param notice_token: Consider only the input whose echo token this is.
     :param hold: Keep the matched and skipped entries in place, marked held,
         instead of removing them; the caller settles each with
         :func:`release` or :func:`restore`. Entries already held are skipped.
@@ -1094,6 +1109,10 @@ def resolve_matching_text(
         if entries is None:
             return MatchedDrain(matched=None, skipped=[])
         candidates = list(entries.items() if shell_command else _active_entries(entries, now))
+        if notice_token is not None:
+            candidates = [
+                (pid, entry) for pid, entry in candidates if entry.notice_token == notice_token
+            ]
         if shell_command and any(
             not entry.retired and _shell_command_text(entry.content) == exact_needle
             for _pid, entry in candidates
@@ -1303,7 +1322,7 @@ def _drained_input(entry: _Entry) -> DrainedInput:
         reason_code=entry.reason_code,
         native_turn_id=entry.native_turn_id,
         lifecycle_response_id=entry.lifecycle_response_id,
-        notice_digest=entry.notice_digest,
+        notice_token=entry.notice_token,
         created_at=entry.created_at,
         recorded_at=entry.recorded_at,
         delivery_held_at=entry.delivery_held_at,

@@ -157,7 +157,6 @@ from omnigent.runtime.policies.builder import (
 from omnigent.runtime.policies.engine import PolicyEngine
 from omnigent.runtime.project_instructions_notice import (
     CAP_PROJECT_INSTRUCTION_NOTICE,
-    PROJECT_INSTRUCTION_NOTICE_DIGEST_KEY,
     PROJECT_INSTRUCTION_NOTICE_TURN_KEY,
     normalize_person_text,
     strip_instructions_update_content,
@@ -4012,14 +4011,19 @@ async def _persist_external_conversation_item_unlocked(
             hold=True,
             claude_commands=claude_commands,
             text_normalizer=text_normalizer,
-            **({"report_ambiguity": True} if on_input_receipt is not None else {}),
+            report_ambiguity=on_input_receipt is not None,
         )
         drained = matched.matched
         match_method = matched.match_method
         unmatched_notice = False
         if drained is None and notice_runner:
-            stripped, digest = strip_instructions_update_content(item.data.content)
-            if digest is not None:
+            stripped, token = strip_instructions_update_content(item.data.content)
+            # Only a queued input's own token marks the runner's block; a person's stays.
+            if token is not None and pending_inputs.has_notice_token(session_id, token):
+                # Kept out of the transcript even unsettled, since the block names the nonce.
+                item = item.model_copy(
+                    update={"data": item.data.model_copy(update={"content": stripped})}
+                )
                 matched = pending_inputs.resolve_matching_text(
                     session_id,
                     _message_text(stripped) or "",
@@ -4027,18 +4031,14 @@ async def _persist_external_conversation_item_unlocked(
                     claude_commands=claude_commands,
                     report_ambiguity=True,
                     text_normalizer=text_normalizer,
+                    notice_token=token,
                 )
                 drained = matched.matched
-                # Strip only the exact block the runner reported adding to this input.
-                if (
-                    drained is not None
-                    and drained.notice_digest == digest
-                    and matched.match_method in {"normalized_text", "attachment_normalized_text"}
-                ):
+                if drained is not None and matched.match_method in {
+                    "normalized_text",
+                    "attachment_normalized_text",
+                }:
                     match_method = matched.match_method
-                    item = item.model_copy(
-                        update={"data": item.data.model_copy(update={"content": stripped})}
-                    )
                 else:
                     _restore_drained_inputs(
                         session_id, [*matched.skipped, *matched.uncertain], drained
@@ -4582,7 +4582,6 @@ def _record_native_input_lifecycle(session_id: str, event: Mapping[str, Any]) ->
     raw_response = event.get("response")
     response_id = raw_response.get("id") if isinstance(raw_response, dict) else None
     native_turn_id = event.get("native_turn_id")
-    digest = event.get(PROJECT_INSTRUCTION_NOTICE_DIGEST_KEY)
     cause_class: pending_inputs.NativeInputCauseClass | None = None
     if event_type == "response.failed" and _failed_event_undelivered(event):
         stage = "rejected_before_handoff"
@@ -4601,7 +4600,6 @@ def _record_native_input_lifecycle(session_id: str, event: Mapping[str, Any]) ->
         reason_code=_native_input_reason_code(event),
         native_turn_id=native_turn_id if isinstance(native_turn_id, str) else None,
         lifecycle_response_id=response_id if isinstance(response_id, str) else None,
-        notice_digest=digest if isinstance(digest, str) else None,
     )
 
 
@@ -8722,8 +8720,12 @@ def _build_native_terminal_message_event(
 
     # So the session's runner hears host Chrome turned on: an off answer isn't re-read.
     event.update(host_chrome_turn_flag())
-    # This server strips a leading notice block from the turn's echo (see the match below).
-    event[PROJECT_INSTRUCTION_NOTICE_TURN_KEY] = True
+    # Only an input queued here has an echo token this server can strip from its echo.
+    pending_id = (input_delivery or {}).get("pending_id")
+    if isinstance(pending_id, str) and (
+        token := pending_inputs.notice_token_for(conv.id, pending_id)
+    ):
+        event[PROJECT_INSTRUCTION_NOTICE_TURN_KEY] = token
     # The web's stable id for this message rides along so the runner can name
     # it on a turn that fails before the harness receives it; the relay then
     # settles exactly that queued entry (see _settle_undelivered_native_input).

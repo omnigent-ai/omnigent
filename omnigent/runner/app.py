@@ -256,11 +256,9 @@ from omnigent.runner.subagent_work import (
 from omnigent.runtime import routing_stamp, set_remote_routing_available
 from omnigent.runtime.harnesses.process_manager import HarnessProcessManager, NoLiveHarnessError
 from omnigent.runtime.project_instructions_notice import (
-    PROJECT_INSTRUCTION_NOTICE_DIGEST_KEY,
     PROJECT_INSTRUCTION_NOTICE_TURN_KEY,
     instructions_update_block,
     neutralize_person_text,
-    notice_digest,
     with_instructions_update,
 )
 from omnigent.runtime.prompt import (
@@ -8208,7 +8206,6 @@ def create_runner_app(
             event_body = _wrap_as_message_event(_instr_body)
             instructions_update = None
             given_instructions = None
-            notice_report: _JsonObject = {}
             if is_native_harness(harness_name) and body.get("role", "user") == "user":
                 noted = uses_prompt_channel(conv_id)
                 if noted:
@@ -8219,12 +8216,14 @@ def create_runner_app(
                 hidden = harness_name == "claude-native" and not noted
                 prompt_content = None
                 if instructions_update and not hidden:
-                    # Only a server that strips the block from this turn's echo sets the key.
-                    if noted and body.get(PROJECT_INSTRUCTION_NOTICE_TURN_KEY) is True:
+                    # The server names this input's echo token only when it can strip the block.
+                    token = body.get(PROJECT_INSTRUCTION_NOTICE_TURN_KEY)
+                    if noted and isinstance(token, str) and re.fullmatch(r"[0-9a-f]{32}", token):
                         prompt_content = with_instructions_update(
                             event_body.get("content"),
-                            instructions_update,
-                            session_instructions_nonce(conv_id),
+                            instructions_update_block(
+                                instructions_update, session_instructions_nonce(conv_id), token
+                            ),
                         )
                     if prompt_content is None or prompt_content is event_body.get("content"):
                         # Pending until a text-only turn whose echo the server strips.
@@ -8270,13 +8269,10 @@ def create_runner_app(
                     else:
                         remember_pending_instructions(conv_id, given_instructions)
                 if instructions_update and prompt_content is not None:
+                    # Possibly consumed from here on, so a cancel then a revert still repairs.
+                    mark_delivery_unresolved(conv_id)
+                    remember_pending_instructions(conv_id, given_instructions)
                     event_body["content"] = prompt_content
-                    # So the server strips exactly this block from the input's echo.
-                    notice_report[PROJECT_INSTRUCTION_NOTICE_DIGEST_KEY] = notice_digest(
-                        instructions_update_block(
-                            instructions_update, session_instructions_nonce(conv_id)
-                        )
-                    )
             if not _owns_live_turn():
                 return
             _inject_mcp_schemas(event_body, _mcp_schemas)
@@ -8948,7 +8944,6 @@ def create_runner_app(
                                 )
                             ) and turn_input_identity:
                                 event.update(turn_input_identity)
-                                event.update(notice_report)
                                 if data_index is not None:
                                     frame_lines[data_index] = f"data: {_json.dumps(event)}"
                                     raw_sse_bytes = ("\n".join(frame_lines) + "\n\n").encode()

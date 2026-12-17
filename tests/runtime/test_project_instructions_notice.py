@@ -54,12 +54,13 @@ def test_person_cannot_open_a_notice(tag: str, shape: str) -> None:
     ],
 )
 def test_notice_leads_only_text_only_turns(content: object, leads: bool) -> None:
-    updated = notice.with_instructions_update(content, "New mandate.", NONCE)
+    block = notice.instructions_update_block("New mandate.", NONCE, "b" * 32)
+    updated = notice.with_instructions_update(content, block)
     if not leads:
         assert updated is content
         return
     text = updated if isinstance(updated, str) else updated[0].get("text") or updated[0]["content"]
-    assert text.startswith(notice.instructions_update_block("New mandate.", NONCE))
+    assert text.startswith(block)
     assert notice.strip_instructions_update(text)[0] == "Ship it."
 
 

@@ -64,7 +64,6 @@ def test_codex_native_session_uses_codex_harness_for_web_messages() -> None:
         "model": "codex-native-ui",
         "harness": "codex-native",
         "agent_id": "d5de5cef9504e12d06e729f3071d4f48",
-        "project_instruction_notice": True,
     }
 
 
@@ -105,7 +104,6 @@ def test_kiro_native_session_uses_kiro_harness_for_web_messages() -> None:
         "model": "kiro-native-ui",
         "harness": "kiro-native",
         "agent_id": "d5de5cef9504e12d06e729f3071d4f48",
-        "project_instruction_notice": True,
     }
 
 
@@ -129,7 +127,6 @@ def test_antigravity_native_session_uses_antigravity_harness_for_web_messages() 
         "model": "antigravity-native-ui",
         "harness": "antigravity-native",
         "agent_id": "d5de5cef9504e12d06e729f3071d4f48",
-        "project_instruction_notice": True,
     }
 
 
