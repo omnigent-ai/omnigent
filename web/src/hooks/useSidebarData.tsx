@@ -256,7 +256,7 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
   const comments = useCommentInbox(inboxRows);
   const automationInbox = useAutomationInbox(identityReady);
   const interruptedRuns = useInterruptedRuns(inboxRows);
-  const proactiveInbox = useProactiveInbox(identityReady);
+  const proactiveInbox = useProactiveInbox(identityReady, "badge");
   const inboxCount =
     sumPendingApprovals(inboxRows) +
     comments.items.length +

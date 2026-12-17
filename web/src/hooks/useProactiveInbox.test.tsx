@@ -147,6 +147,53 @@ it("polls every 60 seconds, but not while hidden", async () => {
   }
 });
 
+it("only polls the first page for the badge after the Inbox closes", async () => {
+  vi.useFakeTimers();
+  try {
+    const older = { ...item, id: "older" };
+    const first = { ...page([item], 2), nextCursor: "next" };
+    const list = vi.mocked(listSuggestions);
+    list.mockImplementation(async (after) => (after === null ? first : page([older], 2)));
+    const badge = renderHook(() => useProactiveInbox(true, "badge"), { wrapper });
+    const openInbox = () => renderHook(() => useProactiveInbox(true), { wrapper });
+    const inbox = openInbox();
+    await act(async () => vi.advanceTimersByTimeAsync(0));
+    await act(async () => void (await inbox.result.current.fetchNextPage()));
+    expect(list.mock.calls.map(([after]) => after)).toEqual([null, "next"]);
+
+    list.mockClear();
+    await act(async () => vi.advanceTimersByTimeAsync(60_001));
+    expect(list.mock.calls.map(([after]) => after)).toEqual([null, "next"]);
+    expect(inbox.result.current.items).toEqual([item, older]);
+
+    list.mockClear();
+    const pending = deferred<SuggestionPage>();
+    list.mockReturnValueOnce(pending.promise);
+    fireEvent.focus(window);
+    inbox.unmount();
+    const fresh = { ...page([{ ...item, status: "read" }], 1), nextCursor: "fresh" };
+    await act(async () => {
+      pending.resolve(fresh);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(list.mock.calls.map(([after]) => after)).toEqual([null]);
+    expect(badge.result.current.unreadCount).toBe(1);
+
+    const reopened = openInbox();
+    expect(reopened.result.current.hasNextPage).toBe(true);
+    await act(async () => void (await reopened.result.current.fetchNextPage()));
+    expect(list.mock.calls.map(([after]) => after)).toEqual([null, "fresh"]);
+
+    reopened.unmount();
+    list.mockClear();
+    await act(async () => vi.advanceTimersByTimeAsync(60_001));
+    expect(list.mock.calls.map(([after]) => after)).toEqual([null]);
+    expect(badge.result.current.unreadCount).toBe(2);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it("does not let a poll that lands mid-update restore the old state", async () => {
   const { result } = renderHook(() => useProactiveInbox(true), { wrapper });
   await waitFor(() => expect(result.current.unreadCount).toBe(1));
