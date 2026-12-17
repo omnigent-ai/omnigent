@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 
+from omnigent.runtime.policies.builder import load_session_usage_and_tree
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.routes.usage import (
     _build_usage_report,
@@ -11,9 +14,11 @@ from omnigent.server.routes.usage import (
     _session_cost,
     _session_models,
 )
+from omnigent.stores.conversation_store import SpawnTreeUsage
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
+from tests._helpers.statements import recorded_statements
 
 _DAY = 86_400
 # Agent ids are stored as 16-byte uuids, so tests use a valid 32-char hex id.
@@ -260,3 +265,209 @@ def test_sum_daily_cost_range(db_uri: str) -> None:
     assert store.sum_daily_cost("alice", "0000-00-00") == 7.0  # all-time
     assert store.sum_daily_cost("alice", "2026-08-01") == 0.0  # nothing in range
     assert store.sum_daily_cost("nobody", "0000-00-00") == 0.0
+
+
+class _BatchedTreesStore(SqlAlchemyConversationStore):
+    """Serves the batched tree read the way the hook's contract defines it.
+
+    Each root gets every member its own tree listing lists, in that order, so a
+    report summed from these trees must equal the one read tree by tree.
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.batched_reads: list[list[str]] = []
+
+    def list_spawn_tree_usage_for_roots(self, root_conversation_ids: Any) -> Any:
+        self.batched_reads.append(list(root_conversation_ids))
+        return {
+            root: [
+                SpawnTreeUsage(c.id, c.parent_conversation_id, c.session_usage)
+                for c in self.list_conversations(
+                    limit=1000, kind=None, root_conversation_id=root, include_archived=True
+                ).data
+            ]
+            for root in root_conversation_ids
+        }
+
+
+def _seed_spawn_trees(store: SqlAlchemyConversationStore, sessions: int) -> None:
+    for index in range(sessions):
+        root = store.create_conversation(title=f"session {index}", agent_id=_AGENT_ID)
+        store.set_session_usage(
+            root.id,
+            {"total_cost_usd": index / 4, "by_model": {"model-a": {"total_cost_usd": index / 4}}},
+        )
+        if index % 2:
+            child = store.create_conversation(
+                kind="sub_agent",
+                parent_conversation_id=root.id,
+                agent_id=_AGENT_ID,
+                labels={"harness": "codex-native"},
+            )
+            store.set_session_usage(
+                child.id,
+                {"total_cost_usd": 0.5, "by_model": {"model-b": {"total_cost_usd": 0.5}}},
+            )
+            grandchild = store.create_conversation(
+                kind="sub_agent", parent_conversation_id=child.id, agent_id=_AGENT_ID
+            )
+            store.set_session_usage(grandchild.id, {"total_cost_usd": 0.25})
+            # Archived sub-agents still hold spend, so the report counts them.
+            store.update_conversation(grandchild.id, archived=True)
+        if index == 2:
+            # An archived session is left out of the report, its tree included.
+            store.update_conversation(root.id, archived=True)
+
+
+def _stub_page_resolvers(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "omnigent.server.routes.usage._resolve_session_harness",
+        lambda conv: conv.labels.get("harness", "claude-native"),
+    )
+    monkeypatch.setattr("omnigent.server.routes.usage._resolve_llm_model", lambda _conv: "m")
+
+
+def test_build_usage_report_statements_on_the_sql_store(db_uri: str) -> None:
+    """Without a batched tree read, each listed session costs its own tree listing."""
+    store = SqlAlchemyConversationStore(db_uri)
+    _seed_spawn_trees(store, 6)
+    with recorded_statements(db_uri) as few:
+        few_report = _build_usage_report(store, None)
+    _seed_spawn_trees(store, 6)
+    with recorded_statements(db_uri) as many:
+        many_report = _build_usage_report(store, None)
+
+    assert (len(few_report.sessions), len(many_report.sessions)) == (5, 10)
+    added = {s.id for s in many_report.sessions} - {s.id for s in few_report.sessions}
+    with recorded_statements(db_uri) as one_tree_each:
+        for session_id in added:
+            load_session_usage_and_tree(session_id, store, root_conversation_id=session_id)
+    # The extra sessions cost exactly their own tree loads, as before the batched read.
+    assert len(many) - len(few) == len(one_tree_each)
+    no_batched_read = getattr(store, "list_spawn_tree_usage_for_roots", lambda _roots: None)
+    assert no_batched_read([s.id for s in many_report.sessions]) is None
+
+
+def test_build_usage_report_sums_batched_trees_like_one_tree_at_a_time(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _stub_page_resolvers(monkeypatch)
+    _seed_spawn_trees(SqlAlchemyConversationStore(db_uri), 5)
+    batched_store = _BatchedTreesStore(db_uri)
+    loaded: list[str] = []
+    from omnigent.server.routes import usage as usage_route
+
+    load_one = usage_route.load_session_usage_and_tree
+
+    def counting_load(conversation_id: str, *args: Any, **kwargs: Any) -> Any:
+        loaded.append(conversation_id)
+        return load_one(conversation_id, *args, **kwargs)
+
+    monkeypatch.setattr(usage_route, "load_session_usage_and_tree", counting_load)
+
+    batched = _build_usage_report(batched_store, None)
+    assert loaded == []
+    one_by_one = _build_usage_report(SqlAlchemyConversationStore(db_uri), None)
+
+    assert batched == one_by_one
+    assert len(batched.sessions) == 4
+    assert batched_store.batched_reads == [[s.id for s in batched.sessions]]
+    with_tree = next(s for s in batched.sessions if s.title == "session 3")
+    assert with_tree.cost_usd == 0.75 + 0.5 + 0.25
+    assert with_tree.models == {"model-a": 0.75, "model-b": 0.5}
+
+
+def test_build_usage_report_page_details_keep_one_tree_at_a_time(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The page's harness roll-up needs full tree rows, so it never takes the batched read."""
+    _stub_page_resolvers(monkeypatch)
+    _seed_spawn_trees(SqlAlchemyConversationStore(db_uri), 5)
+    batched_store = _BatchedTreesStore(db_uri)
+
+    report = _build_usage_report(batched_store, None, include_page_details=True)
+
+    assert batched_store.batched_reads == []
+    assert report == _build_usage_report(
+        SqlAlchemyConversationStore(db_uri), None, include_page_details=True
+    )
+    with_tree = next(s for s in report.sessions if s.title == "session 3")
+    assert with_tree.other_harnesses == ["codex-native"]
+
+
+def test_build_usage_report_json_matches_one_tree_at_a_time_byte_for_byte(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The report's JSON, not just its values, matches reading each tree on its own.
+
+    Sums of float costs depend on the order the tree's members are added, and the
+    per-model map keeps the order models first appear in, so a batched read that
+    returned a tree's members in another order would change the bytes the client
+    gets. Every row shares one creation time here, so the store's tiebreaker
+    decides the order, and the costs round differently in different orders.
+    """
+    from omnigent.stores.conversation_store import sqlalchemy_store
+
+    _stub_page_resolvers(monkeypatch)
+    monkeypatch.setattr(sqlalchemy_store, "now_epoch", lambda: 1_800_000_000)
+    store = SqlAlchemyConversationStore(db_uri)
+    for index in range(3):
+        root = store.create_conversation(title=f"tree {index}", agent_id=_AGENT_ID)
+        store.set_session_usage(
+            root.id, {"total_cost_usd": 0.1, "by_model": {"model-root": {"total_cost_usd": 0.1}}}
+        )
+        for child_index, cost in enumerate((0.2, 0.3, 0.7, 0.1, 0.4)):
+            child = store.create_conversation(
+                kind="sub_agent", parent_conversation_id=root.id, agent_id=_AGENT_ID
+            )
+            store.set_session_usage(
+                child.id,
+                {
+                    "total_cost_usd": cost,
+                    "by_model": {f"model-{(child_index + index) % 4}": {"total_cost_usd": cost}},
+                },
+            )
+
+    batched = _build_usage_report(_BatchedTreesStore(db_uri), None)
+    one_by_one = _build_usage_report(store, None)
+
+    assert len(batched.sessions) == 3
+    assert batched.model_dump_json() == one_by_one.model_dump_json()
+
+
+def test_build_usage_report_reads_through_the_project_planes_guarded_store(db_uri: str) -> None:
+    """The project plane mounts the usage route on its read-only conversation store."""
+    from omnigent.planes.guards import CONVERSATION_READS, guard_store
+
+    store = _BatchedTreesStore(db_uri)
+    _seed_spawn_trees(store, 4)
+    guarded = guard_store(store, name="conversation", plane="project", reads=CONVERSATION_READS)
+
+    assert _build_usage_report(guarded, None) == _build_usage_report(store, None)
+    assert len(store.batched_reads) == 2
+
+
+class _PartialTreesStore(_BatchedTreesStore):
+    """Leaves every other root out of the batched read and serves one root without itself."""
+
+    def list_spawn_tree_usage_for_roots(self, root_conversation_ids: Any) -> Any:
+        trees = super().list_spawn_tree_usage_for_roots(root_conversation_ids)
+        served = {root: trees[root] for root in sorted(trees)[::2]}
+        stale = next(iter(served))
+        served[stale] = [member for member in served[stale] if member.id != stale]
+        return served
+
+
+def test_build_usage_report_reads_trees_the_store_leaves_out_one_at_a_time(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _stub_page_resolvers(monkeypatch)
+    _seed_spawn_trees(SqlAlchemyConversationStore(db_uri), 6)
+
+    partial = _build_usage_report(_PartialTreesStore(db_uri), None)
+    one_by_one = _build_usage_report(SqlAlchemyConversationStore(db_uri), None)
+
+    # A left-out root, and a served tree missing its own session, read the tree alone.
+    assert partial == one_by_one
+    assert len(partial.sessions) == 5
