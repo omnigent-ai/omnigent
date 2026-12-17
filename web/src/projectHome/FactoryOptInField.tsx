@@ -1,21 +1,28 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
+import { FactoryIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { useProjectConfig, useProjects } from "@/hooks/useConversations";
 import {
   factoryKeys,
   getFactoryOptInSettings,
+  type FactorySettings,
+  type IdentityPage,
   setFactoryEnabled,
   writeErrorMessage,
 } from "@/lib/factoryApi";
+import { useProjectKanbanEnabled } from "@/lib/projectKanbanPreferences";
+import { useNavigate } from "@/lib/routing";
+import { projectNeedsSetup } from "./FactorySetupProject";
+import { projectLeadLandingPath } from "./projectHomeNavigation";
+import { useStartFactoryLead } from "./useFactoryLead";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import {
   factoryRuntimeConfigIssue,
   type FactoryRuntimeConfigIssue,
 } from "@/lib/factoryRuntimeConfig";
-import { FactoryReviewerStatus, hasReviewWorkflow } from "./FactoryReviewerStatus";
 
 const ENABLE_RUNTIME_GUIDANCE: Record<FactoryRuntimeConfigIssue["code"], string> = {
   host: "Choose and save a host in project settings before turning on Factory.",
@@ -43,7 +50,10 @@ export function FactoryOptInControl({
   return (
     <div className="flex flex-col gap-1 text-sm">
       <div className="flex items-center justify-between gap-3">
-        <span>Factory</span>
+        <span className="flex items-center gap-2 font-medium">
+          <FactoryIcon className="size-4 text-primary" aria-hidden="true" />
+          Factory
+        </span>
         <Switch
           aria-label="Factory"
           checked={checked}
@@ -52,13 +62,9 @@ export function FactoryOptInControl({
         />
       </div>
       <p className="text-muted-foreground">
-        A ticket board and a team of roles whose sessions run as you. Turning it off hides them and
-        keeps their data.{" "}
-        {saveImmediately
-          ? "Changes save immediately, independently of the project settings form."
-          : checked
-            ? "Factory will be turned on after the project is created."
-            : "Factory will stay off after the project is created."}
+        A ticket board where a team of agents collaborate on your tickets.
+        {saveImmediately &&
+          " Changes save immediately, independently of the project settings form."}
       </p>
     </div>
   );
@@ -69,18 +75,23 @@ export function FactoryOptInField({
   projectId,
   onEnabledChange,
   onPendingChange,
+  onOpenLead,
   disabled = false,
 }: {
   projectId: string;
   onEnabledChange?: (enabled: boolean) => void;
+  onOpenLead?: () => boolean;
   onPendingChange?: (pending: boolean) => void;
   disabled?: boolean;
 }) {
   const featureOn = isFeatureEnabled(useServerInfo(), "factory");
   const projects = useProjects({ enabled: featureOn });
-  const own = projects.data?.some((project) => project.id === projectId) === true;
+  const own = projects.data?.find((project) => project.id === projectId);
   return featureOn && own ? (
     <OwnerFactorySwitch
+      key={projectId}
+      projectName={own.name}
+      onOpenLead={onOpenLead}
       projectId={projectId}
       onEnabledChange={onEnabledChange}
       onPendingChange={onPendingChange}
@@ -90,16 +101,23 @@ export function FactoryOptInField({
 }
 
 function OwnerFactorySwitch({
+  projectName,
   projectId,
   onEnabledChange,
   onPendingChange,
+  onOpenLead,
   disabled,
 }: {
   projectId: string;
   onEnabledChange?: (enabled: boolean) => void;
+  onOpenLead?: () => boolean;
   onPendingChange?: (pending: boolean) => void;
   disabled: boolean;
+  projectName: string;
 }) {
+  const navigate = useNavigate();
+  const projectKanban = useProjectKanbanEnabled();
+  const startLead = useStartFactoryLead();
   const queryClient = useQueryClient();
   const projectConfig = useProjectConfig(projectId);
   const [runtimeError, setRuntimeError] = useState<string | null>(null);
@@ -109,10 +127,15 @@ function OwnerFactorySwitch({
     retry: false,
   });
   const toggle = useMutation({
-    mutationFn: (enabled: boolean) => setFactoryEnabled(projectId, enabled),
-    onSuccess: async (confirmed) => {
+    mutationFn: async (enabled: boolean) => {
+      const confirmed = await setFactoryEnabled(projectId, enabled);
+      // Factory stays enabled even when the Lead can't start. The board handles recovery.
+      const start = confirmed.enabled
+        ? startLead.mutateAsync(projectId).catch(() => undefined)
+        : undefined;
       queryClient.setQueryData(factoryKeys.optIn(projectId), confirmed);
       await queryClient.invalidateQueries({ queryKey: ["factory", projectId] });
+      return { confirmed, leadSessionId: await start };
     },
   });
   const enabled = settings.data?.enabled === true;
@@ -144,7 +167,24 @@ function OwnerFactorySwitch({
         return;
       }
     }
-    toggle.mutate(next);
+    // The first enable creates just the Lead. Disabling Factory keeps its config and team.
+    const firstEnable =
+      settings.data === null && projectConfig.data && !("factory" in projectConfig.data);
+    toggle.mutate(next, {
+      onSuccess: ({ confirmed, leadSessionId }) => {
+        const current = queryClient.getQueryState<FactorySettings | null>(
+          factoryKeys.optIn(projectId),
+        );
+        if (!confirmed.enabled || current?.status !== "success" || !current.data?.enabled) return;
+        const roster = queryClient.getQueryData<IdentityPage>(factoryKeys.identities(projectId));
+        const roles =
+          roster?.data ?? (firstEnable ? [{ is_lead: true, retired: null }] : undefined);
+        const path = projectLeadLandingPath(projectName, projectId, leadSessionId, projectKanban);
+        if (!path || !projectNeedsSetup(current.data.mandate, roles) || onOpenLead?.() === false)
+          return;
+        void navigate(path);
+      },
+    });
   };
   return (
     <div className="flex flex-col gap-1 text-sm">
@@ -154,15 +194,6 @@ function OwnerFactorySwitch({
         disabled={disabled || settings.isPending || settings.isError || toggle.isPending}
         onCheckedChange={changeEnabled}
       />
-      {settings.data?.enabled === true && (
-        <FactoryReviewerStatus
-          projectId={projectId}
-          owner
-          repair
-          reviewWorkflow={hasReviewWorkflow(settings.data.review_stage)}
-          label="Reviewer setup"
-        />
-      )}
       {settings.isError && (
         <Button type="button" size="sm" variant="outline" onClick={() => void settings.refetch()}>
           Try again

@@ -37,6 +37,7 @@ import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { showToast } from "@/components/ui/toast";
+import { showActionFailed } from "@/lib/actionFailedToast";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { AutomationPaletteCommands } from "@/components/scheduled/AutomationPaletteCommands";
 import { OVERLAP_MODE_LABELS } from "@/components/scheduled/AutomationOverlapField";
@@ -452,10 +453,13 @@ function TaskDetailContent({
 
   function handlePauseToggle() {
     if (watcher.restricted) return;
-    updateMutation.mutate({
-      id: task!.id,
-      input: { state: paused ? "active" : "paused" },
-    });
+    updateMutation.mutate(
+      { id: task!.id, input: { state: paused ? "active" : "paused" } },
+      {
+        onError: (err) =>
+          showActionFailed(paused ? "resume the automation" : "pause the automation", err),
+      },
+    );
   }
 
   function handleRunNow() {
@@ -515,6 +519,7 @@ function TaskDetailContent({
     // gone from the invalidated list cache).
     deleteMutation.mutate(task!.id, {
       onSuccess: () => navigate("/tasks"),
+      onError: (err) => showActionFailed("delete the automation", err),
     });
   }
 
@@ -614,7 +619,12 @@ function TaskDetailContent({
               </Button>
             ))
           )}
-          <OwnerOnly readOnly={readOnly} label="Edit automation" reason={OWNER_ONLY_REASONS.edit}>
+          <OwnerOnly
+            readOnly={readOnly}
+            watcherRestricted={watcher.restricted}
+            label="Edit automation"
+            reason={OWNER_ONLY_REASONS.edit}
+          >
             <Button
               variant="ghost"
               size="icon-sm"
@@ -628,6 +638,7 @@ function TaskDetailContent({
           </OwnerOnly>
           <OwnerOnly
             readOnly={readOnly}
+            watcherRestricted={watcher.restricted}
             label="Delete automation"
             reason={OWNER_ONLY_REASONS.delete}
           >
@@ -677,6 +688,7 @@ function TaskDetailContent({
         {/* ON = active. handlePauseToggle derives the next state from `paused`. */}
         <OwnerOnly
           readOnly={readOnly}
+          watcherRestricted={watcher.restricted}
           label={paused ? "Resume automation" : "Pause automation"}
           reason={paused ? OWNER_ONLY_REASONS.resume : OWNER_ONLY_REASONS.pause}
         >
@@ -906,21 +918,26 @@ function TaskDetailContent({
   );
 }
 
-/** Shows an owner-only control disabled, with a tooltip saying why, to a viewer. */
+/** Explains owner-only and Slack link restrictions beside a disabled control. */
 function OwnerOnly({
   readOnly,
+  watcherRestricted = false,
   label,
   reason,
   children,
 }: {
   readOnly: boolean;
+  watcherRestricted?: boolean;
   label: string;
   reason: string;
   children: ReactNode;
 }) {
-  if (!readOnly) return children;
   return (
-    <DisabledActionTooltip reason={reason} label={label}>
+    <DisabledActionTooltip
+      reason={watcherRestricted ? FACTORY_WATCHER_SETTINGS_MESSAGE : readOnly ? reason : undefined}
+      label={label}
+      openOnClick={watcherRestricted}
+    >
       {children}
     </DisabledActionTooltip>
   );

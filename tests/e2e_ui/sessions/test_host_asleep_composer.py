@@ -28,9 +28,7 @@ session is patched into the ``host_asleep`` shape via route interception:
 
 The same view also offers **Reconnect host**, which asks the real server to
 wake the host with a ``retry_session`` event instead of sending a message.
-Opening an idle session on such a host presses it automatically after a
-second; a session whose wake is already running (the server reports a launch
-stage) is left to it. The
+Merely opening a session to read messages does not wake the sandbox. The
 wake's progress shows only in the composer's host status dot, which spins until
 the host is online; there is no toast unless the wake fails.
 """
@@ -266,17 +264,17 @@ def test_host_asleep_keeps_composer_open(
     expect(composer).not_to_be_disabled()
 
 
-def test_opening_asleep_session_wakes_sandbox_in_status_dot(
+def test_reconnect_host_wakes_asleep_sandbox_in_status_dot(
     request: pytest.FixtureRequest,
     seeded_session: tuple[str, str],
 ) -> None:
-    """Opening an idle session on an asleep sandbox presses Reconnect host for the user.
+    """Opening an asleep session keeps it asleep; Reconnect host wakes it.
 
-    About a second after the session opens, the same wake Reconnect host sends
-    spins the host dot, then turns it green, with no toast and no message. The
-    wake request reaches the real server, which answers once the runner is
-    connected; the test holds it so the starting state can be observed, then
-    reports the host online before releasing it.
+    Reading the session must not send ``retry_session`` on its own. Clicking
+    Reconnect host sends the wake to the real server, spins the host dot, then
+    turns it green with no toast and no message. The test holds the wake so the
+    starting state can be observed, then reports the host online before
+    releasing it.
 
     :param request: Supplies the recorded ``page`` after server setup.
     :param seeded_session: ``(base_url, session_id)`` for a real server-backed
@@ -292,7 +290,13 @@ def test_opening_asleep_session_wakes_sandbox_in_status_dot(
 
     page.goto(f"{base_url}/c/{session_id}")
 
-    wake = _next_held(page, held, timeout_ms=30_000)
+    _expect_host_status(page, "offline", tooltip="Asleep — wakes on next message")
+    page.wait_for_timeout(1_500)
+    assert not held, "opening an asleep session must not auto-wake the sandbox"
+
+    _open_host_menu(page, "offline")
+    page.get_by_role("menuitem", name="Reconnect host").click()
+    wake = _next_held(page, held)
     assert wake.request.post_data_json == {"type": "retry_session", "data": {}}
 
     _expect_host_status(page, "starting", tooltip="Starting")
@@ -313,7 +317,7 @@ def test_failed_wake_restores_dot_and_reports_error(
     request: pytest.FixtureRequest,
     seeded_session: tuple[str, str],
 ) -> None:
-    """A failed automatic wake stops the spinner, explains why, and Reconnect host retries.
+    """A failed wake stops the spinner, explains why, and Reconnect host retries.
 
     :param request: Supplies the recorded ``page`` after server setup.
     :param seeded_session: ``(base_url, session_id)`` for a real server-backed
@@ -327,7 +331,10 @@ def test_failed_wake_restores_dot_and_reports_error(
 
     page.goto(f"{base_url}/c/{session_id}")
 
-    wake = _next_held(page, held, timeout_ms=30_000)
+    _expect_host_status(page, "offline", tooltip="Asleep — wakes on next message")
+    _open_host_menu(page, "offline")
+    page.get_by_role("menuitem", name="Reconnect host").click()
+    wake = _next_held(page, held)
     _expect_host_status(page, "starting", tooltip="Starting")
 
     wake.fulfill(
@@ -439,3 +446,69 @@ def test_wake_stuck_on_stage_brings_reconnect_host_back(
     expect(page.get_by_role("menuitem", name="Reconnect host")).to_be_visible()
     page.keyboard.press("Escape")
     expect(toasts).to_have_count(0)
+
+
+# Slows typing to a readable pace, only when recording.
+_TYPING_DELAY_MS = 90 if os.environ.get("OMNIGENT_E2E_RECORD_DIR") else 0
+
+
+def test_typing_a_prompt_prewarms_asleep_sandbox(
+    request: pytest.FixtureRequest,
+    seeded_session: tuple[str, str],
+) -> None:
+    """Viewing an old prompt leaves the sandbox asleep; typing past five characters wakes it.
+
+    ↑ recalls an earlier prompt without waking it. Five typed characters leave it
+    asleep; the sixth sends ``retry_session``, so the host dot spins while the
+    user keeps writing. The test holds the wake to observe the starting state,
+    then reports the host online and releases it. The prompt stays unsent.
+
+    :param request: Supplies the recorded ``page`` after server setup.
+    :param seeded_session: ``(base_url, session_id)`` for a real server-backed
+        session; the browser view is patched to the host_asleep shape.
+    :returns: None.
+    """
+    base_url, session_id = seeded_session
+    page: Page = request.getfixturevalue("page")
+    host_online = {"online": False}
+    _force_host_asleep(page, session_id, host_online=host_online)
+    held = _hold_wake_requests(page, session_id)
+    toasts = page.locator("[data-sonner-toast]")
+    old_prompt = "Summarize yesterday's failing test run"
+    page.add_init_script(
+        f"localStorage.setItem({json.dumps(f'omnigent:prompt-history:{session_id}')},"
+        f" {json.dumps(json.dumps([old_prompt]))});"
+    )
+
+    page.goto(f"{base_url}/c/{session_id}")
+
+    composer = page.get_by_label("Message the agent")
+    _expect_host_status(page, "offline", tooltip="Asleep — wakes on next message")
+    composer.click()
+    composer.press("ArrowUp")
+    expect(composer).to_have_value(old_prompt)
+    # A wake would start at once; this waits well past that.
+    page.wait_for_timeout(3_000)
+    assert not held, "viewing an old prompt must not wake the sandbox"
+    _expect_host_status(page, "offline", tooltip="Asleep — wakes on next message")
+
+    composer.press("ControlOrMeta+a")
+    composer.press("Backspace")
+    composer.press_sequentially("Hello", delay=_TYPING_DELAY_MS)
+    page.wait_for_timeout(1_500)
+    assert not held, "a five-character prompt must leave the sandbox asleep"
+    expect(page.get_by_test_id("composer-host-status")).to_have_attribute("data-status", "offline")
+
+    prompt = "Hello, pick up the failing test from yesterday"
+    composer.press_sequentially(prompt.removeprefix("Hello"), delay=_TYPING_DELAY_MS)
+    wake = _next_held(page, held)
+    assert wake.request.post_data_json == {"type": "retry_session", "data": {}}
+    _expect_host_status(page, "starting", tooltip="Starting")
+    expect(composer).to_have_value(prompt)
+
+    host_online["online"] = True
+    wake.continue_()
+    _expect_host_status(page, "online", tooltip="Connected")
+    expect(composer).to_have_value(prompt)
+    expect(toasts).to_have_count(0)
+    assert not held, "one draft wakes the sandbox once"

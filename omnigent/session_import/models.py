@@ -65,9 +65,15 @@ class LocalSessionImport:
     # title) when the transcript carried one; None to fall back to the first
     # user message.
     native_title: str | None = None
+    # Latest items the loader left out because the transcript was over the
+    # import item cap (0 when nothing was trimmed or the count is unknown); see
+    # ``omnigent.session_import.local.cap_import_items``.
+    trimmed_item_count: int = 0
     # Whether the harness had archived the session (Codex ``threads.archived`` or
     # an ``archived_sessions/`` rollout); the import lands archived in Omnigent too.
     archived: bool = False
+    # Whether the loader cut the history to its last compaction to fit the import caps.
+    trimmed: bool = False
 
     @property
     def title(self) -> str | None:

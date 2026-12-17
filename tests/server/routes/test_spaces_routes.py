@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -176,6 +178,128 @@ async def test_a_disabled_server_hides_every_route_before_reading_the_body(
         assert info["features"]["spaces"] is False
         assert info["spaces"] is False
     assert not list((stores.root / "spaces").glob("*"))
+
+
+class _HeldDisposal:
+    """A lock pool that takes a while to close, as a slow database does.
+
+    Closing waits for the event loop to tick three more times, so it ends
+    promptly only when the server closes the store off the loop.
+    """
+
+    def __init__(self) -> None:
+        self.ticks = 0
+        self.loop_ran_while_closing: bool | None = None
+
+    def dispose(self) -> None:
+        wanted = self.ticks + 3
+        deadline = time.monotonic() + 5
+        while self.ticks < wanted and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.loop_ran_while_closing = self.ticks >= wanted
+
+
+async def test_the_server_closes_its_space_store_at_shutdown_off_the_loop(
+    runtime_init: None,
+    stores: SimpleNamespace,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sqlalchemy import create_engine
+
+    import omnigent.db.utils as db_utils
+    from omnigent.stores.space_store.databricks_volume import DatabricksVolumeSpaceStore
+    from tests.stores.fake_databricks_files import FakeDatabricksFiles, FakeWorkspaceClient
+
+    held = _HeldDisposal()
+    engine = create_engine("sqlite://")
+    monkeypatch.setattr(engine, "dispose", held.dispose)
+    monkeypatch.setattr(db_utils, "create_small_pool_engine", lambda *_a, **_k: engine)
+    store = DatabricksVolumeSpaceStore(
+        "dbfs:/Volumes/test/catalog/vol/spaces",
+        db_uri="postgresql+psycopg://user:pass@example.invalid/omnigent",
+        workspace_client=FakeWorkspaceClient(FakeDatabricksFiles()),
+        maintain=False,
+    )
+    app = _app(SimpleNamespace(**{**vars(stores), "spaces": store}), tmp_path)
+
+    async def tick() -> None:
+        while True:
+            held.ticks += 1
+            await asyncio.sleep(0.01)
+
+    ticker = asyncio.create_task(tick())
+    try:
+        async with app.router.lifespan_context(app):
+            # The store opens both resources it owns: the lock engine and the read threads.
+            store._lock_source()
+            assert store.get_many(["a" * 32, "b" * 32]) == {}
+            executor = store._executor
+            assert executor is not None
+    finally:
+        ticker.cancel()
+    assert held.loop_ran_while_closing is True, "the store closed on the event loop"
+    assert executor._shutdown and store._executor is None
+    assert store._engine is None
+
+
+async def test_a_volume_store_does_no_work_while_spaces_is_off(
+    stores: SimpleNamespace, tmp_path: Path
+) -> None:
+    """With the flag off, a request reaches neither the Files API nor the lock
+    coordinator; turned on live, the same app serves through the store, and
+    turned off again it does no further work."""
+    from omnigent.server.feature_flags import resolve_feature_flags as resolve
+    from omnigent.stores.space_store.databricks_volume import DatabricksVolumeSpaceStore
+    from tests.stores.fake_databricks_files import (
+        FakeDatabricksFiles,
+        FakeWorkspaceClient,
+        InProcessLocks,
+    )
+
+    files = FakeDatabricksFiles()
+    locks = InProcessLocks()
+    leases: list[str] = []
+    real_open = locks.open_lease
+
+    def counting_open(query_name: str):  # type: ignore[no-untyped-def]
+        leases.append(query_name)
+        return real_open(query_name)
+
+    locks.open_lease = counting_open  # type: ignore[method-assign]
+    store = DatabricksVolumeSpaceStore(
+        "dbfs:/Volumes/test/catalog/vol/spaces",
+        lock_coordinator=locks,
+        workspace_client=FakeWorkspaceClient(files),
+    )
+    volume_stores = SimpleNamespace(
+        db_uri=stores.db_uri,
+        conversations=stores.conversations,
+        permissions=stores.permissions,
+        spaces=store,
+    )
+    app = _app(volume_stores, tmp_path, features="-spaces")
+    async for client in _client(app):
+
+        async def requests(client: httpx.AsyncClient = client) -> list[int]:
+            created = await client.post("/v1/spaces", json={"name": "Board"}, headers=_as(ALICE))
+            listed = await client.get("/v1/spaces", headers=_as(ALICE))
+            return [created.status_code, listed.status_code]
+
+        files.reset_calls()
+        assert await requests() == [404, 404]
+        assert files.calls == [] and leases == [], "off: no Files API call, no lock session"
+
+        app.state.feature_flags = resolve({"OMNIGENT_FEATURES": "spaces"})
+        assert await requests() == [201, 200]
+        assert files.calls and leases, "on: the store serves the request"
+
+        app.state.feature_flags = resolve({"OMNIGENT_FEATURES": "-spaces"})
+        files.reset_calls()
+        leases.clear()
+        assert await requests() == [404, 404]
+        assert files.calls == [] and leases == [], "off again: no further work"
+        break
 
 
 async def test_rules_of_the_wrong_type_get_the_space_error_shape(
@@ -915,6 +1039,139 @@ async def test_a_create_waiting_too_long_for_the_owner_index_is_busy_and_retryab
     assert busy.json()["error"]["details"] == {"reason": "busy", "retryable": True}
     again = await client.post("/v1/spaces", json={"name": "Second"}, headers=_as(ALICE))
     assert again.status_code == 201
+
+
+async def test_one_request_runs_one_volume_cleanup_step(
+    stores: SimpleNamespace, tmp_path: Path
+) -> None:
+    """A request that opens several sequential record scopes still triggers the
+    volume store's piggybacked cleanup exactly once."""
+    import omnigent.stores.space_store.databricks_volume as volume_module
+    from tests.stores.fake_databricks_files import (
+        FakeDatabricksFiles,
+        FakeWorkspaceClient,
+        InProcessLocks,
+    )
+
+    files = FakeDatabricksFiles()
+    store = volume_module.DatabricksVolumeSpaceStore(
+        "dbfs:/Volumes/test/catalog/vol/spaces",
+        lock_coordinator=InProcessLocks(),
+        workspace_client=FakeWorkspaceClient(files),
+        maintain=True,
+    )
+    volume_stores = SimpleNamespace(
+        db_uri=stores.db_uri,
+        conversations=stores.conversations,
+        permissions=stores.permissions,
+        spaces=store,
+    )
+    async for client in _client(_app(volume_stores, tmp_path)):
+        space = await _published(client, actions=[_ACTION])
+        handle = store.space_files(space["id"])
+        handle.mkdirs("data/old")
+        handle.create_json("data/old/x.json", {"n": 1})
+        handle.delete_tree("data/old")  # one pending note
+
+        base = f"/v1/spaces/{space['id']}"
+        files.reset_calls()
+        # One request whose document create opens several sequential record
+        # scopes (reserve, create, release): the request's single cleanup
+        # step lists the trash once, whatever the scope count.
+        created = await client.post(
+            f"{base}/rpc",
+            json=_rpc(space, "create", value={"title": "Ship"}, operation_id="c1"),
+            headers=_as(ALICE),
+        )
+        assert created.status_code == 200, created.text
+        record_id = created.json()["result"]["id"]
+        trash_lists = [
+            call for call in files.calls if call.startswith("list:") and "/.trash" in call
+        ]
+        assert len(trash_lists) == 1, files.calls
+        # The step's own outcome: the small pending tree and its note are
+        # gone after the one step, and the request's record reads back.
+        notes = [
+            path
+            for path, entry in files.tree().items()
+            if "/.trash/" in path and not entry.is_directory
+        ]
+        assert notes == [], "the pending note drained within the one step"
+        assert not [
+            path for path in files.tree() if f"/spaces/{space['id']}/files/data/old" in path
+        ], "the retired tree drained within the one step"
+        read = await client.post(
+            f"{base}/rpc", json=_rpc(space, "get", id=record_id), headers=_as(ALICE)
+        )
+        assert read.status_code == 200, read.text
+        assert read.json()["result"]["value"]["title"] == "Ship", read.text
+
+        # A second pending note before the next request: the request's
+        # accounting has reset, so it runs its own single step again.
+        handle.mkdirs("data/second")
+        handle.create_json("data/second/y.json", {"n": 2})
+        handle.delete_tree("data/second")
+        files.reset_calls()
+        second = await client.post(
+            f"{base}/rpc",
+            json=_rpc(space, "create", value={"title": "Second"}, operation_id="c2"),
+            headers=_as(ALICE),
+        )
+        assert second.status_code == 200, second.text
+        trash_lists = [
+            call for call in files.calls if call.startswith("list:") and "/.trash" in call
+        ]
+        assert len(trash_lists) == 1, "the second request ran its own step"
+        assert not [
+            path for path in files.tree() if f"/spaces/{space['id']}/files/data/second" in path
+        ], "the second pending tree drained within the second step"
+
+
+async def test_a_volume_store_lock_failure_answers_busy_through_the_route(
+    stores: SimpleNamespace,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A real volume-store coordination failure crosses the request boundary as
+    the structured retryable busy answer, not an unhandled 500."""
+    import omnigent.stores.space_store.databricks_volume as volume_module
+    from tests.stores.fake_databricks_files import (
+        FakeDatabricksFiles,
+        FakeWorkspaceClient,
+        InProcessLocks,
+    )
+
+    # The route's busy translation is the claim; the store's own PostgreSQL
+    # cases cover real advisory-lock exclusion.
+    monkeypatch.setattr(volume_module, "_LOCK_WAIT_S", 0.05)
+    files = FakeDatabricksFiles()
+    store = volume_module.DatabricksVolumeSpaceStore(
+        "dbfs:/Volumes/test/catalog/vol/spaces",
+        lock_coordinator=InProcessLocks(),
+        workspace_client=FakeWorkspaceClient(files),
+    )
+    volume_stores = SimpleNamespace(
+        db_uri=stores.db_uri,
+        conversations=stores.conversations,
+        permissions=stores.permissions,
+        spaces=store,
+    )
+    async for client in _client(_app(volume_stores, tmp_path)):
+        first = await client.post("/v1/spaces", json={"name": "Board"}, headers=_as(ALICE))
+        assert first.status_code == 201
+        # Hold Alice's owner index from this thread: the create's lock
+        # acquisition times out and the store answers Busy at the boundary.
+        owner_dir = store._owner_dir(ALICE, first.json().get("owner_registration"))
+        with store._name_lock(owner_dir, "index", query_name="hold_index", timeout_s=10):
+            busy = await client.post("/v1/spaces", json={"name": "Second"}, headers=_as(ALICE))
+        assert busy.status_code == 503
+        assert busy.headers["retry-after"] == "1"
+        error = busy.json()["error"]
+        assert error["code"] == "UNAVAILABLE"
+        assert error["details"] == {"reason": "busy", "retryable": True}
+        again = await client.post("/v1/spaces", json={"name": "Second"}, headers=_as(ALICE))
+        assert again.status_code == 201
+        break
 
 
 async def test_store_conflicts_carry_their_reason_and_busy_ones_are_retryable() -> None:

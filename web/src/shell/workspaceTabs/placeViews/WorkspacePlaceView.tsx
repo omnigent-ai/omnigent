@@ -4,7 +4,8 @@
 // follows what it shows.
 
 import { SearchIcon } from "lucide-react";
-import { lazy, Suspense, useCallback, useMemo } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef } from "react";
 
 import { Button } from "@/components/ui/button";
 import { CompactShortcutKeys } from "@/components/ui/kbd";
@@ -14,6 +15,7 @@ import { requestFileFinder, useFileFinderAvailable } from "@/store/fileFinder";
 import { useShowIgnoredFiles, writeShowIgnoredFiles } from "@/lib/filesTreeIgnoredPreferences";
 import type { ChangedSort } from "@/lib/changedSort";
 import type { CommentSelectionRequest } from "@/shell/commentSelectionHandoff";
+import { rememberBrowseLocation } from "@/shell/filesPane/browseLocations";
 import { useFilesTreePageCommands } from "@/shell/fileTree/useFilesTreePageCommands";
 import { useFilesTreeShowRequests } from "@/shell/fileTree/treeRoot";
 import { isFilePositionPending } from "@/shell/filePositionState";
@@ -21,6 +23,14 @@ import type { FilePosition } from "@/shell/FileViewerContext";
 import { PullRequestPanel } from "@/shell/PullRequestPanel";
 import { PullRequestPageBody } from "@/pullRequestPage/PullRequestPageBody";
 import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
+import {
+  fetchSessionPullRequests,
+  sessionPullRequestsKey,
+  storesSessionPullRequests,
+} from "@/hooks/useSessionPullRequests";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { isTempConvId } from "@/lib/tempConversationId";
+import { onlyLinkedPullRequest } from "./pullRequestListBeside";
 import { ReviewFilterMemoryScope } from "@/components/diff-review/reviewFilterMemory";
 
 import type { OpenOptions } from "../planOpen";
@@ -96,9 +106,10 @@ export interface WorkspacePlaceViewProps {
   /** Whether app-wide shortcuts and ⌘K rows act here, as the panel's keyboard target. */
   keyboardTarget?: boolean;
   /** Move this tab to `place`: a step in its history, or a correction with `replace`. */
-  onNavigate: (place: WorkspacePlace, options: { replace: boolean }) => void;
-  /** Open a place elsewhere through the tab store's open rules. */
-  onOpen: (link: WorkspaceLink, options: OpenOptions) => void;
+  /** Resolves whether the tab moved there; unsaved edits the reader keeps hold it where it is. */
+  onNavigate: (place: WorkspacePlace, options: { replace: boolean }) => Promise<boolean>;
+  /** Open a place elsewhere through the tab store's open rules; resolves whether it opened. */
+  onOpen: (link: WorkspaceLink, options: OpenOptions) => Promise<boolean>;
   /** Open a file to start a comment on a selection made here, such as in the Changes review. */
   onCommentOnFile?: (request: CommentSelectionRequest) => void;
   files: PlaceViewFileSettings;
@@ -182,10 +193,20 @@ function PlaceView(props: WorkspacePlaceViewProps) {
  * else the classic one. Neither shows while the route is asked, so nothing flashes.
  */
 function PullRequestPlaceView(props: WorkspacePlaceViewProps & { place: PullRequestPlace }) {
-  if (!usePullRequestsV2()) return <ClassicPullRequestPlaceView {...props} />;
+  const pullRequestsV2 = usePullRequestsV2();
+  const holding = useOnlyPullRequestOpens(
+    props.conversationId,
+    props.place,
+    pullRequestsV2,
+    props.active,
+    props.onNavigate,
+  );
   const pending = (
     <div className="flex min-h-0 flex-1" data-testid="workspace-pull-request-place" />
   );
+  // The list waits for the session's PRs, so it never shows before its only PR replaces it.
+  if (holding) return pending;
+  if (!pullRequestsV2) return <ClassicPullRequestPlaceView {...props} />;
   return (
     <Suspense fallback={pending}>
       <RoutedPullRequestPlaceView
@@ -195,6 +216,60 @@ function PullRequestPlaceView(props: WorkspacePlaceViewProps & { place: PullRequ
       />
     </Suspense>
   );
+}
+
+/**
+ * The list a person didn't ask for moves to the session's only pull request, as the classic
+ * panel opens one PR's details: in place, so Back leaves the app as from any first page. It's
+ * decided once a visit, on the list's first answer, so a list on screen never moves away. A tab
+ * in the background decides once it shows, and keeps what it decided while it's hidden.
+ *
+ * @returns Whether the list waits: for that answer, or for the move to its only PR.
+ */
+function useOnlyPullRequestOpens(
+  conversationId: string,
+  place: PullRequestPlace,
+  enabled: boolean,
+  active: boolean,
+  onNavigate: WorkspacePlaceViewProps["onNavigate"],
+): boolean {
+  // A visit to a list nobody asked for; leaving it, not hiding it, forgets what it decided.
+  const listing = enabled && place.kind === "pulls" && place.chosen !== true;
+  // undefined: not decided yet; null: the list; a URL: its only PR.
+  const decided = useRef<string | null | undefined>(undefined);
+  if (!listing) decided.current = undefined;
+  const deciding = listing && active && decided.current === undefined;
+  const sessionId = isTempConvId(conversationId) ? undefined : conversationId;
+  const serverStores = storesSessionPullRequests(useServerInfo());
+  const reads = deciding && !!sessionId && serverStores;
+  // The server's list, branch-inferred PRs included, under the key the list itself reads.
+  const query = useQuery({
+    queryKey: sessionPullRequestsKey(sessionId),
+    queryFn: () => fetchSessionPullRequests(sessionId!),
+    enabled: reads,
+    staleTime: 30_000,
+  });
+  if (deciding) {
+    if (!reads || query.isError) decided.current = null;
+    // A list the server hasn't imported in full may hold more: it stays the list.
+    else if (query.data) {
+      decided.current = query.data.synced
+        ? onlyLinkedPullRequest(query.data.prs.map((pr) => pr.url))
+        : null;
+    }
+  }
+  const only = listing ? decided.current : undefined;
+  const latestNavigate = useRef(onNavigate);
+  latestNavigate.current = onNavigate;
+  useEffect(() => {
+    if (!only) return;
+    latestNavigate.current(
+      { kind: "pull", url: only, view: "summary", list: true, app: true },
+      { replace: true },
+    );
+  }, [only]);
+  // A hidden tab that hasn't decided shows its list until it shows and decides.
+  return listing && (typeof only === "string" || (active && only === undefined));
 }
 
 function FilesPlaceView({
@@ -252,6 +327,14 @@ function FilesPlaceView({
         ? treeFileChosen(path, { newTab: options?.newTab, tabId })
         : fileTabFileChosen(place, path),
     );
+  // The path's / shows every file: the Files tab's list from the working folder, once that tab
+  // shows it, since a reader may keep the unsaved edits it would leave instead.
+  const showAllFiles = async () => {
+    const shown = filesTab
+      ? await onNavigate({ kind: "files" }, { replace: false })
+      : await onOpen({ place: { kind: "files" } }, { opener: "user" });
+    if (shown) rememberBrowseLocation(conversationId, null);
+  };
   return (
     <WorkspaceSidebarLayout
       data-testid="workspace-files-place"
@@ -322,6 +405,7 @@ function FilesPlaceView({
             onNavigate({ kind: "files", path: place.path, comment }, { replace: false })
           }
           onOpenFile={(path) => openPickedFile(path)}
+          onShowAllFiles={showAllFiles}
           // A Files tab closes its file back to the tree; another file tab goes to the Files tab
           // used last.
           onClose={() =>

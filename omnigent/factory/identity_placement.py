@@ -26,15 +26,19 @@ from omnigent.factory.identity_store import (
     retired_identities,
 )
 from omnigent.factory.module import gate
+from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.session_defaults import _validate_model
-from omnigent.factory.session_overlay import SANDBOX_HOST_CHOICE, with_project_defaults
+from omnigent.factory.session_overlay import (
+    SANDBOX_HOST_CHOICE,
+    uses_sandbox_placement,
+    with_project_defaults,
+)
 from omnigent.server.auth import LEVEL_MANAGE
 from omnigent.server.routes._session_create_validation import (
     validate_factory_project_runtime_config,
 )
 from omnigent.stores.host_store import Host, host_is_live
-from omnigent.stores.project_store import FACTORY_CONFIG_KEY
 
 _logger = logging.getLogger(__name__)
 PLACEMENT_KEYS = ("host_id", "workspace", "use_worktree", "base_branch")
@@ -94,11 +98,19 @@ class PlacementChoices:
         self.host_store = getattr(request.app.state, "host_store", None)
         self.hosts: dict[str, Host | None] = {}
         self.agents: dict[str, Agent | None] = {}
-        self.project_agent = (
-            self._agent(project.config["agent_id"])
-            if project.config.get("agent_id")
-            else default_project_agent(request, factory)
-        )
+        host_id = self.effective(identity.session_overrides).get("host_id")
+        host = self.get_host(host_id) if host_id and host_id != SANDBOX_HOST_CHOICE else None
+        if project.config.get("agent_id"):
+            self.project_agent = self._agent(project.config["agent_id"])
+        else:
+            self.project_agent, _ = default_project_agent(
+                request,
+                factory,
+                host_id,
+                configured_harnesses=(
+                    host.configured_harnesses if host is not None and self._owned(host) else None
+                ),
+            )
         if self.project_agent is not None:
             self.agents[self.project_agent.id] = self.project_agent
         self.agent_next_after: str | None = None
@@ -108,7 +120,7 @@ class PlacementChoices:
         ]
         self.agent_choices: list[dict[str, Any]] = []
         self.sources: dict[str, ProjectIdentity] = {}
-        retired = retired_identities(project.config.get(FACTORY_CONFIG_KEY, {}))
+        retired = retired_identities(factory_settings(project.config))
         self._add_agent(
             {"from": "project"},
             "The project's agent",
@@ -246,10 +258,7 @@ class PlacementChoices:
         }
 
     def effective(self, overrides: dict[str, Any]) -> dict[str, Any]:
-        managed = not overrides.get("host_id") and (
-            self.project.config.get("host_type") == "managed"
-            or self.project.config.get("host_id") == SANDBOX_HOST_CHOICE
-        )
+        managed = uses_sandbox_placement(overrides, self.project.config)
         config = with_project_defaults(overrides, self.project.config, managed=managed)
         if overrides.get("host_id"):
             config.pop("host_type", None)
@@ -419,7 +428,7 @@ def create_identity_placement_router(access: FactoryAccess) -> APIRouter:
         def resolve(
             project: Project, identity: ProjectIdentity, identities: Sequence[ProjectIdentity]
         ) -> dict[str, Any]:
-            if identity.id in retired_identities(project.config.get(FACTORY_CONFIG_KEY, {})):
+            if identity.id in retired_identities(factory_settings(project.config)):
                 raise HTTPException(status_code=422, detail="Restore the role first")
             return PlacementChoices(
                 request,

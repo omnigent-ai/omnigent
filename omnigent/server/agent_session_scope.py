@@ -19,7 +19,7 @@ from starlette.requests import HTTPConnection, Request
 from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
-from omnigent.server.auth import LEVEL_READ, AuthProvider
+from omnigent.server.auth import LEVEL_MANAGE, LEVEL_READ, AuthProvider
 from omnigent.server.feature_flags import factory_may_be_enabled
 from omnigent.server.permissions import check_session_access
 from omnigent.server.routes._agent_origin import (
@@ -43,6 +43,8 @@ SESSION_SCOPE_LABEL_KEYS = (
     _TURN_LEVEL_CAP_LABEL,
 )
 SessionOperation = Literal["read", "change", "own"]
+# Where a request keeps its resolved agent origins.
+_SOURCE_SCOPE_KEY = "omnigent.agent_scope_source"
 
 
 @dataclass(frozen=True)
@@ -105,6 +107,18 @@ class AgentSessionScope:
             chain.append(parent)
         return chain
 
+    def filed_project(self, session_id: str, *, loaded: Any = None) -> tuple[bool, str | None]:
+        """Return whether *session_id*'s parents resolve, and the nearest project filing it.
+
+        *loaded* is the session already read with its lineage labels, to skip a reread.
+        """
+        cache: dict[str, Any] = {}
+        session = loaded if loaded is not None else self._get(session_id, cache)
+        lineage = self._lineage(session, cache) if session is not None else None
+        if lineage is None:
+            return False, None
+        return True, next((item.project_id for item in lineage if item.project_id), None)
+
     def _calling_sessions(self, connection: HTTPConnection, cache: dict[str, Any]) -> list[Any]:
         origin = resolve_agent_origin(
             connection,
@@ -122,12 +136,37 @@ class AgentSessionScope:
         ]
 
     def source(
-        self, connection: HTTPConnection, cache: dict[str, Any] | None = None
+        self,
+        connection: HTTPConnection,
+        cache: dict[str, Any] | None = None,
+        *,
+        fresh: bool = False,
+        include_unfiled: bool = False,
     ) -> AgentSource | None:
-        """Return origins; None means a human, Factory off, or verified unfiled origins."""
+        """Return origins; None means a human, Factory off, or verified unfiled origins.
+
+        HTTP handlers reuse origins, including unfiled ones. Stream events request fresh
+        origins, as WebSockets do, since filing can change while a connection is open.
+        Set include_unfiled to retain verified origins that have no project.
+        """
         if not agent_scope_enabled(connection):
             return None
-        cache = {} if cache is None else cache
+        keep = connection.scope.get("type") == "http" and not fresh
+        if keep and _SOURCE_SCOPE_KEY in connection.scope:
+            result = connection.scope[_SOURCE_SCOPE_KEY]
+        else:
+            result = self._source(connection, {} if cache is None else cache)
+            if keep:
+                connection.scope[_SOURCE_SCOPE_KEY] = result
+        if (
+            not include_unfiled
+            and result.sessions
+            and all(project is None for _, project in result.sessions)
+        ):
+            return None
+        return result
+
+    def _source(self, connection: HTTPConnection, cache: dict[str, Any]) -> AgentSource:
         sessions = self._calling_sessions(connection, cache)
         filed: list[tuple[str, str | None]] = []
         for session in sessions:
@@ -137,8 +176,6 @@ class AgentSessionScope:
             filed.append(
                 (session.id, next((item.project_id for item in lineage if item.project_id), None))
             )
-        if filed and all(project is None for _, project in filed):
-            return None
         return AgentSource(tuple(filed))
 
     def _own_target(self, connection: HTTPConnection, target: Any, cache: dict[str, Any]) -> bool:
@@ -172,18 +209,27 @@ class AgentSessionScope:
         if lineage is None:
             return True
         project = next((item.project_id for item in lineage if item.project_id), None)
-        if project is None:
-            return False
         started_by = {item.id for item in lineage} | {
             (item.labels or {}).get(CREATED_BY_SESSION_LABEL_KEY) for item in lineage
         }
+        if project is None:
+            # Filed agents reach an unfiled session only if every filed origin started it.
+            filed_ids = [session_id for session_id, own in source.sessions if own is not None]
+            return bool(filed_ids) and not all(
+                session_id in started_by for session_id in filed_ids
+            )
         return not source.sessions or any(
             own_project is not None and own_project != project and session_id not in started_by
             for session_id, own_project in source.sessions
         )
 
     def require(
-        self, connection: HTTPConnection, session_id: str, operation: SessionOperation = "change"
+        self,
+        connection: HTTPConnection,
+        session_id: str,
+        operation: SessionOperation = "change",
+        *,
+        fresh_source: bool = False,
     ) -> None:
         """Check a path or secondary session reference before any side effect."""
         if not agent_scope_enabled(connection):
@@ -192,7 +238,7 @@ class AgentSessionScope:
         target = self._get(session_id, cache)
         if target is not None and self._own_target(connection, target, cache):
             return
-        source = self.source(connection, cache)
+        source = self.source(connection, cache, fresh=fresh_source)
         if source is None:
             return
         if target is None:
@@ -270,7 +316,9 @@ class AgentSessionScope:
         if restricted and rrule is not None:
             from omnigent.server.scheduled.rrule import is_one_time_rule
 
-            if not is_one_time_rule(rrule):
+            if not is_one_time_rule(rrule) and not (
+                session_id is not None and self._manages_session_project(connection, session_id)
+            ):
                 raise OmnigentError(
                     "Project-scoped agents can only edit one-time automations "
                     "for an existing session; "
@@ -278,6 +326,49 @@ class AgentSessionScope:
                     code=ErrorCode.FORBIDDEN,
                 )
         return restricted
+
+    def _manages_session_project(self, connection: HTTPConnection, session_id: str) -> bool:
+        """Whether the agent's named source session has Manager level in *session_id*'s project."""
+        from omnigent.factory.access import agent_caller
+        from omnigent.server.factory_turn_cap import effective_level_cap
+        from omnigent.server.factory_turn_cap import enabled as forwarded_caps_enabled
+        from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
+
+        factory = getattr(connection.app.state, "factory", None)
+        # A token-only call may speak for several sessions, so only a named source counts.
+        if factory is None or ORCHESTRATION_SOURCE_HEADER not in connection.headers:
+            return False
+        cache: dict[str, Any] = {}
+        target = self._get(session_id, cache)
+        lineage = self._lineage(target, cache) if target is not None else None
+        project_id = next((item.project_id for item in lineage or [] if item.project_id), None)
+        source = self.source(connection, cache)
+        if project_id is None or source is None or source.unresolved or len(source.sessions) != 1:
+            return False
+        source_session_id, source_project = source.sessions[0]
+        project = factory.project(project_id)
+        if source_project != project_id or project is None or not factory.project_active(project):
+            return False
+        session = self._conversations.get_conversation(
+            source_session_id,
+            label_keys=(*SESSION_SCOPE_LABEL_KEYS, FORWARDED_INPUT_CAP_LABEL),
+        )
+        if session is None:
+            return False
+        forwarded = forwarded_caps_enabled(connection.app, project.user_id)
+        level_cap = effective_level_cap(session.labels, forwarded=forwarded)
+        try:
+            caller = agent_caller(
+                factory,
+                project,
+                source_session_id,
+                self._owner(connection),
+                level_cap,
+                conversation=session,
+            )
+        except OmnigentError:
+            return False
+        return caller.level >= LEVEL_MANAGE
 
     def hidden_ids(self, connection: HTTPConnection, conversations: list[Any]) -> set[str]:
         if not agent_scope_enabled(connection):
@@ -466,13 +557,21 @@ async def visible_sessions(
 
 
 async def require_session_scope(
-    connection: Any, session_id: str, operation: SessionOperation = "change"
+    connection: Any,
+    session_id: str,
+    operation: SessionOperation = "change",
+    *,
+    fresh_source: bool = False,
 ) -> None:
     """Apply the same policy to session IDs that are not in a route's path."""
     if agent_scope_enabled(connection):
         connection = _scope_connection(connection)
         await asyncio.to_thread(
-            connection.app.state.agent_session_scope.require, connection, session_id, operation
+            connection.app.state.agent_session_scope.require,
+            connection,
+            session_id,
+            operation,
+            fresh_source=fresh_source,
         )
 
 

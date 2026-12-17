@@ -219,6 +219,47 @@ describe("parseSystemMessage", () => {
     expect(parseSystemMessage("can you handle [Request interrupted by user]?")).toBeNull();
     expect(parseSystemMessage("[Request interrupted by user?]")).toBeNull();
   });
+
+  it("parses a fired reminder with a title", () => {
+    const r = parseSystemMessage(
+      "[Reminder: Check CI on PR #123 — set for 2026-11-12 23:00 UTC]\nCheck whether CI passed.",
+    );
+    expect(r).toEqual({
+      kind: "reminder",
+      label: "Reminder",
+      body: "Check whether CI passed.",
+      reminderAt: Date.parse("2026-11-12T23:00:00Z") / 1000,
+      reminderTitle: "Check CI on PR #123",
+    });
+  });
+
+  it("parses a legacy untitled reminder header", () => {
+    const r = parseSystemMessage(
+      "[Reminder set for 2026-11-12 23:00 UTC]\nCheck whether CI passed.",
+    );
+    expect(r).toEqual({
+      kind: "reminder",
+      label: "Reminder",
+      body: "Check whether CI passed.",
+      reminderAt: Date.parse("2026-11-12T23:00:00Z") / 1000,
+    });
+  });
+
+  it("keeps a reminder whose message spans many lines intact", () => {
+    const r = parseSystemMessage(
+      "[Reminder: Check CI — set for 2026-11-12 23:00 UTC]\nline one\nline two",
+    );
+    expect(r?.body).toBe("line one\nline two");
+  });
+
+  it("does not misclassify a user quoting or varying the reminder header", () => {
+    expect(
+      parseSystemMessage("what does [Reminder set for 2026-11-12 23:00 UTC] mean?"),
+    ).toBeNull();
+    expect(parseSystemMessage("[Reminder set for 2026-11-12 23:00:00 UTC]")).toBeNull();
+    expect(parseSystemMessage("[Reminder: no time here]")).toBeNull();
+    expect(parseSystemMessage("[Reminder set for 2026-11-12 23:00 PST]")).toBeNull();
+  });
 });
 
 describe("isSystemUserContent", () => {
@@ -226,6 +267,14 @@ describe("isSystemUserContent", () => {
 
   it("flags a [System: …] marker as a system (non-turn) message", () => {
     expect(isSystemUserContent(text("[System: timer t1 fired]"))).toBe(true);
+  });
+
+  it("flags a fired reminder as a system (non-turn) message", () => {
+    expect(
+      isSystemUserContent(
+        text("[Reminder: Check CI — set for 2026-11-12 23:00 UTC]\nCheck whether CI passed."),
+      ),
+    ).toBe(true);
   });
 
   it("treats a plain user message as a real turn", () => {

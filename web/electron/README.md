@@ -7,27 +7,28 @@ adds native niceties:
 - **OS-native desktop notifications** (via the main-process `Notification`
   API) when an agent finishes a turn (`running` → `idle`/`failed`), raises a
   new elicitation (asks for input), or a runner disconnects (`online` →
-  `offline`). A notification fires for any such event **except** the one
-  conversation you're actively viewing (window focused _and_ that chat
-  open). Sessions already settled at launch don't fire; only fresh
+  `offline`). By default, a notification fires for any such event **except**
+  the conversation you're actively viewing. On macOS, choose
+  **Settings → Notifications → Always** to notify for that active
+  conversation too. Sessions already settled at launch don't fire; only fresh
   transitions this client observes do. On a turn-end the notification body
   shows the **first few lines of the agent's final message** when they can be
   fetched (one best-effort `GET /items` call), falling back to a generic
   "Agent finished and is ready for your input." On macOS each notification can
-  also **play a sound** — a system sound you pick in the **Notifications** menu
+  also **play a sound** — a system sound you pick in the **Settings → Notifications** page
   (see below). It's **off by default (opt-in)**: a fresh install stays silent
   until you turn it on, so the sound never surprises you.
-- **A foreground attention cue.** macOS (and Windows) suppress the notification
-  _banner_ for the **frontmost** app — and macOS suppresses its **sound** too —
-  so the notification still lands in Notification Center, but no toast pops (and
-  on macOS no sound plays), which reads as "notifications only work when the app
-  is in the background." Because the web layer already only notifies for
-  sessions you are _not_ actively viewing, the shell adds OS-level cues the
-  frontmost app _can_ produce: it **bounces the macOS dock icon** (or flashes
-  the taskbar frame on Windows/Linux), and on macOS it **plays the chosen sound
-  itself** (via `afplay`) instead of the suppressed notification sound. Because
-  the shell plays it, the alert is audible **whether Omnigent is backgrounded or
-  in front** — and the toast's own sound is muted so the cue never doubles.
+  **Compatibility:** These controls require an updated macOS desktop app and
+  web bundle. In developer mode the desktop app may connect to a server that
+  serves an older web bundle; that bundle does not show these controls and keeps
+  its existing focused-conversation suppression. Existing notification
+  preferences are preserved.
+- **Native attention cues.** Electron requests foreground presentation on
+  macOS; whether a banner appears depends on macOS notification settings.
+  The macOS dock icon only bounces while the app is unfocused; the taskbar frame
+  on Windows/Linux only flashes for an unfocused window. When sound is enabled,
+  the shell plays the chosen macOS sound via `afplay` in foreground and background.
+  It explicitly silences the native toast to avoid duplicate audio.
 - **Multiple windows** (**Server → New Window**, `Cmd/Ctrl+N`). Each window is
   an independent view, opening on the current window's URL so you can then
   navigate it to a different conversation and watch two side by side. A
@@ -60,11 +61,13 @@ adds native niceties:
   `Assets.car`/Liquid Glass appearance rather than the development PNG. Our other custom actions
   — **New Window**, **New Window on Different Server…**, and
   **Change Server…** — live in a dedicated **Server** submenu. On macOS a
-  **Notifications** submenu turns the notification sound on/off (**Play
-  Notification Sound**, **off by default** — the user opts in) and picks which
-  macOS system sound to play (**Sound ▸** — Glass, Ping, Hero, …); choosing one
-  previews it, and the choice persists in `settings.json` and applies to the
-  next notification.
+  **Settings → Notifications** page controls when to notify, enables sound
+  (off by default), and selects a macOS system sound. **Preview sound** plays
+  the selection even when sounds are disabled. **Send test notification** requests
+  a native notification; check visually whether macOS displays it.
+  **Open macOS notification settings** opens the system
+  settings for choosing banners or alerts. Preferences persist on this Mac and
+  apply to all its windows.
 - **Browser-style file drag-and-drop** works out of the box: Electron does
   not intercept file drops the way Tauri does by default, so dropping an
   image onto a text field reaches the web app's HTML5 drop handler with no
@@ -669,6 +672,18 @@ must support this feature; older web apps cannot use the grant.
 The remote app's port must already be forwarded to the desktop; Omnigent does
 not establish or verify forwarding. The URL restrictions described above still
 apply.
+
+### SSH file access
+
+The first time a server suggests an SSH destination for a host with no recorded
+one, the native dialog asks before the desktop reads the host's files over SSH.
+**Allow** covers every host and destination that server suggests from then on;
+another server is asked for itself. Allowed servers are saved in
+`ssh_file_access_servers` in the same `settings.json` as above. Remove a server
+from that list to be asked again on its next new destination, with no restart
+(if saving the Allow failed, it lasts until the app quits). Hosts whose
+destination is already recorded keep it; to forget those too, quit the app and
+delete `ssh-hosts.json` in the same folder.
 
 ### Local network permission
 
@@ -1472,13 +1487,27 @@ the listener trusts nothing in the request body:
   default, or a window's current one). Every other origin gets a bare `403`
   with no CORS headers, so an unknown site can never make the app connect
   somewhere or show the unknown-server prompt, and can't read the answer.
-- The body carries only the conversation id, which must be a plain id. A page
-  can therefore only open conversations on its own server.
+- The body carries the conversation id, which must be a plain id, and, when
+  the page's address names a workspace, that page's origin and workspace id. A
+  page can therefore only open conversations on its own server.
+- A Databricks account can serve its workspaces' pages from one shared host,
+  while the app is connected to each workspace on that workspace's own host.
+  Such a page is accepted only when all of these hold: its `Origin` is an
+  `https` Databricks host; that host's `/.well-known/databricks-config` says it
+  is the shared host of an account; a server the app is connected to says, in
+  its own copy of that document, that it is a workspace of the same account;
+  and the page's address names that workspace (`?o=<workspace id>`). The app
+  then opens the conversation on the connected workspace. A page that names no
+  workspace, or one the app isn't connected to, gets `409` and stays in the
+  browser. The documents are public, are fetched without credentials or
+  redirects, and are only ever requested from Databricks hosts.
 - The `Host` header must be `127.0.0.1:<port>`, which rules out DNS rebinding.
 - At most one request per second is accepted, so a page can't keep raising the
   app's window.
 - The response has no body. Nothing about the user, the app or its sessions
-  leaves the listener.
+  leaves the listener. For a page on a shared host the app says only that it
+  knows the server by another host, never which, so the page drops its own
+  `omnigent://` link.
 - Pages inside the app's own embedded browser panes can't reach the listener:
   the shell cancels their requests to these ports, so a page an agent opens
   never steers the main window.
@@ -1505,7 +1534,8 @@ ask, the page can't look for the app either, so it shows its toast and lets the
 user's click bring the prompt up. A server running on this machine isn't subject to that permission. A browser
 that blocks loopback requests from `https` pages keeps today's behaviour.
 
-The listener is in `src/desktopOpenServer.js` (unit-tested without Electron);
+The listener is in `src/desktopOpenServer.js` and the shared-host check in
+`src/databricksFrontDoor.js` (both unit-tested without Electron);
 the page's side is `web/src/lib/desktopAppHandoff.ts`.
 
 ## Implementation notes

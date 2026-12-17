@@ -18,10 +18,12 @@ no file.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import unicodedata
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlsplit, urlunsplit
@@ -44,6 +46,7 @@ from omnigent.factory.ticket_store import (
 )
 from omnigent.factory.tickets import require_level
 from omnigent.runtime.content_resolver import (
+    _ALLOWED_PIL_FORMATS,
     MAX_ATTACHMENT_UPLOAD_BYTES,
     _resolve_content_type,
     attachment_text_type_for_extension,
@@ -130,6 +133,21 @@ def upload_type(filename: str, declared: str | None) -> tuple[str, int]:
     return content_type, min(limit, MAX_ATTACHMENT_UPLOAD_BYTES)
 
 
+def image_content_type(content: bytes) -> str:
+    """Verify an allowed raster image and identify its type from its bytes."""
+    from PIL import Image
+
+    try:
+        with Image.open(BytesIO(content), formats=["PNG", "JPEG", "GIF", "WEBP"]) as image:
+            content_type = next(
+                mime for mime, formats in _ALLOWED_PIL_FORMATS.items() if image.format in formats
+            )
+            image.verify()
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
+        raise _invalid("Attach a valid PNG, JPEG, GIF or WebP image") from exc
+    return content_type
+
+
 def fenced(payload: Any, text: str | None = None) -> str:
     """*payload* as JSON, and *text* after it, inside the fence for file data.
 
@@ -181,12 +199,27 @@ def _fields(stored: StoredFile) -> dict[str, Any]:
     return fields if isinstance(fields, dict) else {}
 
 
+def file_revision(stored: StoredFile) -> str:
+    """An opaque revision for content, name and type, without exposing the blob key."""
+    value = json.dumps([stored.blob_key, stored.filename, stored.content_type])
+    return hashlib.sha256(value.encode()).hexdigest()[:32]
+
+
+class FileRevisionConflict(OmnigentError):
+    """A conditional save whose base revision is no longer current."""
+
+    def __init__(self, revision: str) -> None:
+        super().__init__("The file changed; reload it before saving", code=ErrorCode.CONFLICT)
+        self.revision = revision
+
+
 def file_view(project_id: str, stored: StoredFile) -> dict[str, Any]:
     """A project file as plain data."""
     fields = _fields(stored)
     return {
         "id": stored.id,
         "filename": stored.filename,
+        "revision": file_revision(stored),
         "title": fields.get("title") or stored.filename,
         "description": fields.get("description") or "",
         "kind": fields.get("kind", KINDS[0]),
@@ -235,7 +268,8 @@ def _record_output(
         raise _invalid(str(exc)) from exc
     if event is None:
         raise OmnigentError("Ticket not found", code=ErrorCode.NOT_FOUND)
-    factory.ticket_events_written(event)
+    # Pass the event, so the write's push can deliver it.
+    factory.ticket_events_written(event, (event,))
     return event
 
 
@@ -278,6 +312,46 @@ def save_file(
         folder=folder,
         replace_id=replace_id,
     )
+
+
+def content_file(factory: FactoryRuntime, caller: FactoryCaller, file_id: str) -> StoredFile:
+    """The existing file an Editor may replace, without reading its bytes."""
+    require_level(caller, LEVEL_EDIT)
+    stored = _scoped_file(factory, caller.project.id, file_id)
+    if is_link(stored):
+        raise _invalid("A saved link has no editable content")
+    _require_agent_artifact(caller, stored, "replace")
+    return stored
+
+
+def save_content(
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    existing: StoredFile,
+    content: bytes,
+    if_match: str,
+) -> dict[str, Any]:
+    """Replace only bytes, checking the revision under the lifecycle's row lock."""
+    require_level(caller, LEVEL_EDIT)
+    _, artifacts = _stores(factory)
+
+    def check(stored: StoredFile) -> None:
+        _require_agent_artifact(caller, stored, "replace")
+        revision = file_revision(stored)
+        if if_match != f'"{revision}"' or file_revision(existing) != revision:
+            raise FileRevisionConflict(revision)
+
+    stored = factory.file_lifecycle.replace(
+        caller.project.id,
+        existing.id,
+        filename=existing.filename,
+        content_type=existing.content_type or "application/octet-stream",
+        content=content,
+        changes={},
+        check=check,
+        artifacts=artifacts,
+    )
+    return file_view(caller.project.id, stored)
 
 
 def validated_link_url(value: str) -> str:

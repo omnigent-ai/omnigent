@@ -25,6 +25,8 @@ import {
   ListWorkingCopyChangesResponseSchema,
   ReadBaseFileRequestSchema,
   ReadBaseFileResponseSchema,
+  ReadComparisonPatchRequestSchema,
+  ReadComparisonPatchResponseSchema,
   ResolveWorkingCopyBaseRequestSchema,
   ResolveWorkingCopyBaseResponseSchema,
   GetPullRequestResponseSchema,
@@ -47,6 +49,7 @@ import {
   listWorkingCopyChangesViaWorkspaceApi,
   rankFilesViaWorkspaceApi,
   readBaseFileViaWorkspaceApi,
+  readComparisonPatchViaWorkspaceApi,
   resolveRepositoryContextViaWorkspaceApi,
   resolveWorkingCopyBaseViaWorkspaceApi,
   searchFilesViaWorkspaceApi,
@@ -1912,6 +1915,157 @@ const unaryFromSocket = (body: Uint8Array<ArrayBuffer>): WorkspaceSocketResponse
   status: 200,
   headers: PROTO_HEADERS,
   body,
+});
+
+describe("readComparisonPatchViaWorkspaceApi", () => {
+  const request = {
+    base: "b".repeat(40),
+    head: "h".repeat(40),
+    startAfter: "",
+    ignoreWhitespace: true,
+  };
+  const patchStream = (
+    parts: MessageInitShape<typeof ReadComparisonPatchResponseSchema>[],
+    end: object = {},
+  ) =>
+    new Response(
+      frames(
+        parts.map((part) =>
+          toBinary(
+            ReadComparisonPatchResponseSchema,
+            create(ReadComparisonPatchResponseSchema, part),
+          ),
+        ),
+        end,
+      ),
+      { headers: CONNECT_HEADERS },
+    );
+  const capabilities =
+    (...methods: string[]) =>
+    () =>
+      new Response(capabilitiesBody(...methods), { headers: PROTO_HEADERS });
+
+  it("reads a page's files as text, and leaves a file it can't decode or wasn't sent without one", async () => {
+    enable("workspace_api_server_access");
+    const asked: unknown[] = [];
+    serveMethods({
+      GetCapabilities: capabilities("ReadComparisonPatch", "comparison.repository"),
+      ReadComparisonPatch: (body) => {
+        asked.push(fromBinary(ReadComparisonPatchRequestSchema, envelopePayload(body)));
+        return patchStream([
+          {
+            part: {
+              case: "file",
+              value: { path: "a.ts", patch: new TextEncoder().encode("diff é\n") },
+            },
+          },
+          {
+            part: {
+              case: "file",
+              value: { path: "latin.ts", patch: new Uint8Array([0xe9, 0x0a]) },
+            },
+          },
+          { part: { case: "file", value: { path: "big.ts", tooLarge: true } } },
+          { part: { case: "page", value: { nextStartAfter: "big.ts" } } },
+        ]);
+      },
+    });
+
+    const page = await readComparisonPatchViaWorkspaceApi("s-patch", request, undefined, "sub");
+
+    expect(page).toEqual({
+      files: [
+        { path: "a.ts", patch: "diff é\n" },
+        { path: "latin.ts", patch: null },
+        { path: "big.ts", patch: null },
+      ],
+      nextStartAfter: "big.ts",
+    });
+    expect(asked).toEqual([expect.objectContaining({ ...request, repository: "sub" })]);
+  });
+
+  it("answers null on a host without the method, and for a refused comparison", async () => {
+    enable("workspace_api_server_access");
+    serveMethods({ GetCapabilities: capabilities("ReadBaseFile") });
+    await expect(readComparisonPatchViaWorkspaceApi("s-patch-old", request)).resolves.toBeNull();
+    expect(methodCalls("ReadComparisonPatch")).toHaveLength(0);
+
+    serveMethods({
+      GetCapabilities: capabilities("ReadComparisonPatch"),
+      ReadComparisonPatch: () =>
+        patchStream([], {
+          error: { code: "failed_precondition", message: "That snapshot has been replaced" },
+        }),
+    });
+    await expect(
+      readComparisonPatchViaWorkspaceApi("s-patch-refused", request),
+    ).resolves.toBeNull();
+  });
+
+  const filePart = (path: string) => ({
+    part: { case: "file" as const, value: { path, patch: new TextEncoder().encode("diff\n") } },
+  });
+  const pagePart = (nextStartAfter: string) => ({
+    part: { case: "page" as const, value: { nextStartAfter } },
+  });
+  it.each([
+    ["a cursor that isn't the page's last file", [filePart("b.ts"), pagePart("a.ts")]],
+    ["a cursor with no file on its page", [pagePart("a.ts")]],
+    ["a file after the page's end", [filePart("a.ts"), pagePart(""), filePart("b.ts")]],
+    ["two page ends", [filePart("a.ts"), pagePart("a.ts"), pagePart("")]],
+  ])("refuses a page with %s, which could be read without end", async (name, parts) => {
+    enable("workspace_api_server_access");
+    serveMethods({
+      GetCapabilities: capabilities("ReadComparisonPatch"),
+      ReadComparisonPatch: () => patchStream(parts),
+    });
+
+    await expect(
+      readComparisonPatchViaWorkspaceApi(`s-patch-${name}`, request),
+    ).resolves.toBeNull();
+  });
+
+  it.each([
+    ["a stream that ends without its page", () => patchStream([filePart("a.ts")])],
+    [
+      "a patch past the host's deadline",
+      () => patchStream([], { error: { code: "deadline_exceeded", message: "Git took too long" } }),
+    ],
+    [
+      "a patch the host failed",
+      () => patchStream([], { error: { code: "internal", message: "Git failed" } }),
+    ],
+  ])("gives up %s, and keeps the route for other reads", async (name, readPatch) => {
+    enable("workspace_api_server_access");
+    serveMethods({
+      GetCapabilities: capabilities("ReadComparisonPatch", "ReadBaseFile"),
+      ReadComparisonPatch: readPatch,
+      ReadBaseFile: () =>
+        new Response(
+          frames([
+            toBinary(
+              ReadBaseFileResponseSchema,
+              create(ReadBaseFileResponseSchema, {
+                metadata: { size: 2n, encoding: ContentEncoding.UTF8 },
+                data: new TextEncoder().encode("hi"),
+              }),
+            ),
+          ]),
+          { headers: CONNECT_HEADERS },
+        ),
+    });
+
+    await expect(
+      readComparisonPatchViaWorkspaceApi(`s-patch-${name}`, request),
+    ).resolves.toBeNull();
+    // Only this method is set aside on the route; the session's other reads still use it.
+    const base = await readBaseFileViaWorkspaceApi(`s-patch-${name}`, {
+      commit: "b".repeat(40),
+      path: "a.ts",
+      object: "c".repeat(40),
+    });
+    expect(base?.content).toBe("hi");
+  });
 });
 
 describe("callPullRequestMethod", () => {

@@ -18,7 +18,11 @@ import {
   useActiveFileRevealRequests,
 } from "@/shell/fileTree/revealActiveFile";
 import { showTreeRoot } from "@/shell/fileTree/treeRoot";
-import { rememberBrowseLocation } from "@/shell/filesPane/browseLocations";
+import {
+  rememberBrowseLocation,
+  rememberedBrowseLocation,
+} from "@/shell/filesPane/browseLocations";
+import type * as SessionPullRequestsModule from "@/hooks/useSessionPullRequests";
 import type * as WorkspaceChangedFilesModule from "@/hooks/useWorkspaceChangedFiles";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
 import { registeredPaletteCommands } from "@/test/paletteCommands";
@@ -61,13 +65,10 @@ vi.mock("./FilesPageViewer", () => ({
     );
   },
 }));
-// The session's PR page route; null (classic) unless a test gives one.
-const pageRoute = vi.hoisted(() => ({
-  value: null as { route: "direct" | "server"; key: string } | null | "loading",
-  asked: 0,
-}));
+// Whether the session's PR tabs show the new page; classic unless a test says so.
+const pageRoute = vi.hoisted(() => ({ value: false as boolean | "loading", asked: 0 }));
 vi.mock("@/pullRequestPage/pullRequestPageRoute", () => ({
-  usePullRequestPageRoute: () => {
+  usePullRequestNewPage: () => {
     pageRoute.asked += 1;
     return pageRoute.value;
   },
@@ -75,6 +76,28 @@ vi.mock("@/pullRequestPage/pullRequestPageRoute", () => ({
 // Pull Requests v2: off unless a test turns it on.
 const pullRequestsV2 = vi.hoisted(() => ({ on: false }));
 vi.mock("@/lib/workspaceSurfaces", () => ({ usePullRequestsV2: () => pullRequestsV2.on }));
+// The session's PRs as the server lists them: each read answers `urls`, or waits while unset.
+const sessionPrs = vi.hoisted(() => ({
+  urls: undefined as string[] | undefined,
+  synced: true,
+  reads: 0,
+  answer: null as ((urls: string[]) => void) | null,
+}));
+vi.mock("@/hooks/useSessionPullRequests", async (importOriginal) => ({
+  ...(await importOriginal<typeof SessionPullRequestsModule>()),
+  storesSessionPullRequests: () => true,
+  fetchSessionPullRequests: () => {
+    sessionPrs.reads += 1;
+    const toList = (urls: string[]) => ({
+      prs: urls.map((url) => ({ url })),
+      synced: sessionPrs.synced,
+    });
+    if (sessionPrs.urls) return Promise.resolve(toList(sessionPrs.urls));
+    return new Promise((resolve) => {
+      sessionPrs.answer = (urls) => resolve(toList(urls));
+    });
+  },
+}));
 const newPage = vi.hoisted(() => ({ props: null as Record<string, unknown> | null, loads: 0 }));
 // The factory runs when the page's module is first imported, which `loads` counts.
 vi.mock("./PullRequestPlaceView", () => {
@@ -146,6 +169,8 @@ function renderView(
   const onNavigate = vi.fn();
   const onOpen = vi.fn();
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  // Whether the tab shows, which `rerender` can change.
+  const shown = { active };
   // The settings follow each change, as the sidebar's preferences do.
   function View() {
     const [sort, setSort] = useState<FileSettings["sort"]>(files.sort ?? "recent");
@@ -156,7 +181,7 @@ function renderView(
         tabId="tab_1"
         place={place}
         filesTab={filesTab}
-        active={active}
+        active={shown.active}
         onNavigate={onNavigate}
         onOpen={onOpen}
         onCommentOnFile={onCommentOnFile}
@@ -180,14 +205,19 @@ function renderView(
       />
     );
   }
-  render(
+  const tree = () => (
     <QueryClientProvider client={client}>
       <TooltipProvider>
         <View />
       </TooltipProvider>
-    </QueryClientProvider>,
+    </QueryClientProvider>
   );
-  return { onNavigate, onOpen, fileSettings };
+  const rendered = render(tree());
+  const rerender = (next: { active?: boolean } = {}) => {
+    if (next.active !== undefined) shown.active = next.active;
+    rendered.rerender(tree());
+  };
+  return { onNavigate, onOpen, fileSettings, client, rerender };
 }
 
 const toggleCommands = () =>
@@ -204,9 +234,13 @@ const pressToggleChord = (target: Element | Window = window) =>
 
 beforeEach(() => {
   pageWidth.value = null;
-  pageRoute.value = null;
+  pageRoute.value = false;
   pageRoute.asked = 0;
   pullRequestsV2.on = false;
+  sessionPrs.urls = undefined;
+  sessionPrs.reads = 0;
+  sessionPrs.synced = true;
+  sessionPrs.answer = null;
   newPage.props = null;
   window.localStorage.clear();
   for (const key of Object.keys(captured) as (keyof typeof captured)[]) captured[key] = null;
@@ -326,6 +360,30 @@ describe("Files tab", () => {
     const fileTab = renderView({ kind: "files", path: "b.ts" }, { filesTab: false });
     captured.viewer!.onClose();
     expect(fileTab.onOpen).toHaveBeenCalledWith({ place: { kind: "files" } }, { opener: "user" });
+  });
+
+  it("shows every file from the path's /, rooting the tree back only once the list shows", async () => {
+    rememberBrowseLocation("conv_1", "/work/repo/src");
+    const files = renderView({ kind: "files", path: "src/a.ts" });
+    // The reader keeps their unsaved edits: the file and the tree's folder stay.
+    files.onNavigate.mockResolvedValueOnce(false);
+    await act(() => captured.viewer!.onShowAllFiles!());
+    expect(files.onNavigate).toHaveBeenCalledWith({ kind: "files" }, { replace: false });
+    expect(rememberedBrowseLocation("conv_1")).toBe("/work/repo/src");
+    files.onNavigate.mockResolvedValueOnce(true);
+    await act(() => captured.viewer!.onShowAllFiles!());
+    expect(rememberedBrowseLocation("conv_1")).toBeNull();
+    cleanup();
+    // A file tab opens the Files tab, whose own unsaved edits may keep it on its file.
+    rememberBrowseLocation("conv_1", "/work/repo/src");
+    const fileTab = renderView({ kind: "files", path: "b.ts" }, { filesTab: false });
+    fileTab.onOpen.mockResolvedValueOnce(false);
+    await act(() => captured.viewer!.onShowAllFiles!());
+    expect(fileTab.onOpen).toHaveBeenCalledWith({ place: { kind: "files" } }, { opener: "user" });
+    expect(rememberedBrowseLocation("conv_1")).toBe("/work/repo/src");
+    fileTab.onOpen.mockResolvedValueOnce(true);
+    await act(() => captured.viewer!.onShowAllFiles!());
+    expect(rememberedBrowseLocation("conv_1")).toBeNull();
   });
 
   it("hides and shows the tree from the viewer's toolbar, and remembers it on this device", async () => {
@@ -542,13 +600,15 @@ describe("which pull request page a tab shows", () => {
 
   beforeEach(() => {
     pullRequestsV2.on = true;
+    // No PRs yet, so the list shows as the list.
+    sessionPrs.urls = [];
   });
 
   it.each([
     ["the session's pull requests", { kind: "pulls" } as const],
     ["one pull request", PULL],
   ])("shows the new page for %s where the session's route serves it", async (_label, place) => {
-    pageRoute.value = { route: "server", key: "server:conv_1" };
+    pageRoute.value = true;
     renderView(place);
     expect(await screen.findByTestId("new-pull-request-place")).toBeInTheDocument();
     expect(newPage.props).toMatchObject({ conversationId: "conv_1", place, active: true });
@@ -572,11 +632,8 @@ describe("which pull request page a tab shows", () => {
     "shows the classic page for %s with Pull Requests v2 off, without asking for a route",
     (_label, place, classic) => {
       pullRequestsV2.on = false;
-      for (const route of [
-        { route: "server", key: "server:conv_1" } as const,
-        "loading" as const,
-      ]) {
-        pageRoute.value = route;
+      for (const decided of [true, "loading"] as const) {
+        pageRoute.value = decided;
         renderView(place);
         expect(screen.getByTestId(classic)).toBeInTheDocument();
         expect(screen.queryByTestId("new-pull-request-place")).toBeNull();
@@ -594,6 +651,99 @@ describe("which pull request page a tab shows", () => {
     expect(screen.getByTestId("workspace-pull-request-place")).toBeEmptyDOMElement();
     expect(screen.queryByTestId("pull-request-page")).toBeNull();
     expect(screen.queryByTestId("new-pull-request-place")).toBeNull();
+  });
+});
+
+describe("the Pull Requests app with the session's only pull request", () => {
+  const ONLY = "https://github.com/acme/app/pull/7";
+  // Still the app, so opening the app again finds this tab.
+  const opened = { kind: "pull", url: ONLY, view: "summary", list: true, app: true };
+
+  beforeEach(() => {
+    pullRequestsV2.on = true;
+  });
+
+  it.each([
+    ["the classic panel, without a route", false],
+    ["the new page, where the route serves it", true],
+  ])(
+    "opens its details in place, as the classic panel does, in %s",
+    async (_label, showsNewPage) => {
+      pageRoute.value = showsNewPage;
+      sessionPrs.urls = [ONLY];
+      const { onNavigate } = renderView({ kind: "pulls" });
+      await waitFor(() => expect(onNavigate).toHaveBeenCalledWith(opened, { replace: true }));
+      expect(onNavigate).toHaveBeenCalledTimes(1);
+      // The list never showed before the move.
+      expect(screen.queryByTestId("pull-request-list")).toBeNull();
+    },
+  );
+
+  it("holds the list until the session's PRs answer, then shows it for two", async () => {
+    const { onNavigate } = renderView({ kind: "pulls" });
+    await waitFor(() => expect(sessionPrs.answer).not.toBeNull());
+    expect(screen.queryByTestId("pull-request-list")).toBeNull();
+    act(() => sessionPrs.answer!([ONLY, PR]));
+    expect(await screen.findByTestId("pull-request-list")).toBeInTheDocument();
+    expect(onNavigate).not.toHaveBeenCalled();
+  });
+
+  it("decides once: a list that showed none stays the list when a PR is linked later", async () => {
+    sessionPrs.urls = [];
+    const { onNavigate, rerender, client } = renderView({ kind: "pulls" });
+    expect(await screen.findByTestId("pull-request-list")).toBeInTheDocument();
+    const settle = () =>
+      act(
+        () =>
+          new Promise<void>((resolve) => {
+            setTimeout(resolve, 50);
+          }),
+      );
+    sessionPrs.urls = [ONLY];
+    await act(() => client.invalidateQueries());
+    rerender();
+    await settle();
+    expect(onNavigate).not.toHaveBeenCalled();
+    // Another tab or a folded sidebar, then back: still the same visit, still the list.
+    rerender({ active: false });
+    rerender({ active: true });
+    await settle();
+    expect(onNavigate).not.toHaveBeenCalled();
+    expect(screen.getByTestId("pull-request-list")).toBeInTheDocument();
+  });
+
+  it("decides in a background tab only once it shows", async () => {
+    sessionPrs.urls = [ONLY];
+    const { onNavigate, rerender } = renderView({ kind: "pulls" }, { active: false });
+    expect(screen.getByTestId("pull-request-list")).toBeInTheDocument();
+    expect(sessionPrs.reads).toBe(0);
+    rerender({ active: true });
+    await waitFor(() => expect(onNavigate).toHaveBeenCalledWith(opened, { replace: true }));
+  });
+
+  it("keeps the list while the server's list isn't imported in full", async () => {
+    sessionPrs.urls = [ONLY];
+    sessionPrs.synced = false;
+    const { onNavigate } = renderView({ kind: "pulls" });
+    expect(await screen.findByTestId("pull-request-list")).toBeInTheDocument();
+    expect(onNavigate).not.toHaveBeenCalled();
+  });
+
+  it("keeps a list the person asked for, without reading the session's PRs", () => {
+    sessionPrs.urls = [ONLY];
+    const { onNavigate } = renderView({ kind: "pulls", chosen: true });
+    expect(screen.getByTestId("pull-request-list")).toBeInTheDocument();
+    expect(onNavigate).not.toHaveBeenCalled();
+    expect(sessionPrs.reads).toBe(0);
+  });
+
+  it("keeps the list with Pull Requests v2 off, without reading the session's PRs", () => {
+    pullRequestsV2.on = false;
+    sessionPrs.urls = [ONLY];
+    const { onNavigate } = renderView({ kind: "pulls" });
+    expect(screen.getByTestId("pull-request-list")).toBeInTheDocument();
+    expect(onNavigate).not.toHaveBeenCalled();
+    expect(sessionPrs.reads).toBe(0);
   });
 });
 
@@ -641,7 +791,7 @@ describe("pull request tab", () => {
     const { onNavigate, onOpen } = renderView({ kind: "pull", url: PR, view: "summary" });
     captured.page!.onShowAllPullRequests();
     expect(onOpen).toHaveBeenCalledWith(
-      { place: { kind: "pulls" } },
+      { place: { kind: "pulls", chosen: true } },
       { opener: "user", disposition: "focus" },
     );
     expect(onNavigate).not.toHaveBeenCalled();

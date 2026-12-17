@@ -41,6 +41,7 @@ QUESTION = "question"
 ASK_RESPONDERS_MAX = 20
 #: Most grants read to find who an ask can be routed to.
 ASK_MEMBERS_MAX = 200
+#: Longest stored question, in code points. web/src/lib/ticketUpdateMessage.ts assumes it.
 ASK_QUESTION_MAX_CHARS = 500
 _ASKS_FOR_PRODUCT_OK = re.compile(r"product[\s-]*ok|product\s+(?:approv|sign[\s-]*off)", re.I)
 

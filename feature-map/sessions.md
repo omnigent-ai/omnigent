@@ -77,9 +77,7 @@ the header menu), and each place is a separate entry point.
   removes all choices for this server and reloads. In the old palette, search
   **Enable feature preview: new QuickPick command palette** to opt in.
   An amber header flag shows active overrides and opens the picker.
-  **Workspace sidebar v2** also turns floating panes on or off where the server
-  reports both flags with equal values; unequal server values stand (**Pane
-  corners** still turns the floating off on a device). On touch devices, and for
+  On touch devices, and for
   **Pull Requests v2** without sidebar v2, with Spaces on, or with the server's
   workspace API off, the picker says why the page won't show.
   **Terminal theme colors** (`terminal_theme_colors`) gives terminal panes, split
@@ -130,21 +128,14 @@ the header menu), and each place is a separate entry point.
   `web/src/canvas/useCanvasHeaderPaletteCommands.test.tsx`,
   `web/src/grid/useGridPaletteCommands.test.tsx`).
   On the Inbox, ⌘K lists under **Inbox** the **Inbox filter** setting (the tabs)
-  and, for each card, what the card itself offers: Open, Open to respond, Mark
-  as read, Reply…, which expands the card and focuses its reply field where the
-  viewer can reply, and an automation's Open or Mark failed as read. Under
+  and, for each card, what the card itself offers: Open to respond for an
+  approval or question, Open for a file comment, an automation's Open or Mark
+  failed as read, and an interrupted run's Open or Dismiss. Under
   **Sessions**, Mark all as read clears every loaded unread session, and the
   open session's **Conversation** group adds Resume sandbox while its sandbox
   sleeps or failed to wake (`web/src/pages/InboxPage.test.tsx`,
   `web/src/shell/markAllReadPaletteCommand.test.tsx`,
   `web/src/shell/resumeSandboxCommand.test.tsx`).
-- `palette-pane-corners`: where floating panes can show (`workspace_sidebar_v2` or
-  `floating_panes` on, and not a touch device), the QuickPick palette lists the
-  **Pane corners** setting. **Automatic** follows the server's `floating_panes`
-  policy and names what it gives now; **Floating panes** and **Sharp corners**
-  override it on this device, and a reload keeps the choice. Settings →
-  Appearance offers the same choice (`web/src/shell/settingsCommands.test.ts`,
-  `tests/e2e_ui/sessions/test_floating_panes.py`).
 - `workspace-full-screen`: with the tabs sidebar (`workspace_sidebar_v2`), ⇧⌘F
   (Ctrl+Shift+F off the Mac) and the ⌘K row **Make the workspace full screen** /
   **Exit workspace full screen** toggle the workspace sidebar's full screen. From
@@ -197,7 +188,11 @@ the header menu), and each place is a separate entry point.
   linked sessions. Details render the description as Markdown and show labels,
   the assignee, the open question (one-click answers for the person it waits on,
   a "Waiting on" line for others), each role's session status and related
-  tickets. **Edit title**, **Edit description** and **Add description** enter the
+  tickets. Both question cards render Markdown with clickable links. A bare `#N`
+  or `owner/repo#N` links to the ticket's own linked pull request when it matches
+  unambiguously, ignoring repository case. Azure DevOps PRs match bare numbers
+  only. Unknown numbers and non-matching repositories stay plain text.
+  **Edit title**, **Edit description** and **Add description** enter the
   chosen field; **Save** keeps refused input for retry. Press **Escape** or choose
   **Cancel** to discard inline edits and keep the comment draft. Inline edits
   resume after closing/reopening the ticket,
@@ -209,13 +204,19 @@ the header menu), and each place is a separate entry point.
   Resizing retains mounted drafts and scroll; phones keep the full-width ticket.
   Activity names each entry's role or person, says what changed, tags
   final and work updates, renders comments as Markdown with **Show more** for
-  long ones, and folds runs of agent notes until opened or linked to. The comment
+  long ones, and folds runs of agent notes until opened or linked to. A long
+  question on the ask card folds behind **Show more** and **Show less**, and
+  expands to the whole comment that raised it once that has loaded. Markdown
+  formatting and links work both folded and expanded; following a question link
+  leaves its choices and folding alone. **See the full ask** links to, scrolls
+  to and highlights the comment. The comment
   box suggests the project's roles after "@" (a mention sends the comment to that
   role) and follows the normal composer send-key setting: Enter posts by default,
   Shift+Enter adds a line, and the alternate setting uses Ctrl/Cmd+Enter to post.
   Mobile Enter adds a line. Ctrl/Cmd+Enter in the New ticket description still
-  files the ticket, and the question's **Reply in your own words** goes to the comment box. Unsent
-  comments and new tickets stay as drafts in this browser window for the
+  files the ticket. To focus the comment box, choose **Reply** on a question
+  without suggested replies or **Or reply in your own words** below the suggestions.
+  Unsent comments and new tickets stay as drafts in this browser window for the
   signed-in person, and a ticket's or project's go once
   the viewer is refused it. Viewers can read; Editors and Managers can create,
   edit, label, assign and move tickets, and the server still refuses protected
@@ -250,8 +251,10 @@ the header menu), and each place is a separate entry point.
   Factory off hides the menu. Source automation capabilities gate only source reads;
   the owner can manage Slack links whenever Factory and beta storage are available.
   The board’s **Team** tool, on the rail beside it (`?tool=team`), lists the
-  Lead and the active roles, each opening its session; a role with none says
-  **No session** and opens in the Team dialog, where it starts. On desktop the
+  Lead and the active roles. Selecting any member with an active session opens
+  its chat beside the board; the row remains a normal full-session link for new-tab
+  and modified-click actions. A role with no session says **No session** and opens
+  in the Team dialog, where it starts. On desktop the
   rail and its open tool run the window's full height, beside the project header.
   **Edit team**, in the tool's header beside close, opens the roles and role-session controls,
   starting on the Lead, whose instructions are its **Charter**. Its list runs
@@ -271,6 +274,10 @@ the header menu), and each place is a separate entry point.
   role's **Remove** button to keep an ordered list of up to five reviewers.
   Any selected reviewer can approve changes; tickets entering review go to the
   first listed role. Additional reviewers must be roles created by a person.
+  On a project whose Factory was first turned on since the Lead could, the Lead's
+  own session can also choose them, once, with its `reviewer_set` tool, as
+  `/setup-project` does. Any choice of reviewers, or deleting a reviewing role, ends
+  that, and on older projects the owner chooses them here.
   Removing one preserves the remaining order. With an automatic review stage,
   removing all shows **No reviewer set** because automatic handoffs need an
   explicit role; a project without that stage shows **Project owner only**.
@@ -286,14 +293,16 @@ the header menu), and each place is a separate entry point.
   default. The owner can also enable or disable the board in Project settings
   (`web/src/shell/NewProjectButton.test.tsx`,
   `web/src/projectHome/FactoryTeamDialog.test.tsx`).
-  For every automatic review project, the Board shows a separate **Agent review**
-  status. Before another surface loads role details (for example Team, Project
-  settings or an open ticket), it points to **Reviewer details in Team** without
-  adding a role read to Board opening; once loaded, it shows the configured
-  reviewers or **No reviewer set**. The Team tool shows the same status below its
-  members. When one is missing, Project settings offers
-  **Choose an existing role**; selecting one writes immediately and updates the
-  Board and Team through the existing reviewer setting.
+  For every automatic review project, **Rules → Agent teams → Routing** starts
+  with **Reviewer setup**: the configured reviewers or **No reviewer set**. When
+  one is missing, it offers the owner **Choose an existing role**; selecting one
+  writes immediately through the existing reviewer setting.
+  While a review project has no reviewer, the owner, who sets reviewers,
+  sees a dot on the rail's **Team** tab (on phones, on the header's ⋯ menu and
+  its **Team** item). For that, Board opening reads the project's roles, for the
+  owner only. The Team tool then starts with a **No reviewer set** notice whose
+  **Choose reviewer** opens the Team dialog on **Routing**, at the reviewer picker.
+  Both clear once a reviewer is set (`web/src/projectHome/FactoryTicketBoard.test.tsx`).
   When Factory and beta storage are available, the owner also gets **Slack
   channels · Beta** in Connections to link or unlink a channel immediately.
   Paste a Slack channel link or enter its ID; client links also fill the workspace
@@ -325,6 +334,15 @@ the header menu), and each place is a separate entry point.
   list, grant and revoke Viewer, Editor and Manager access. The smoke journey covers an owner granting
   and revoking Editor access. The server refuses levels its sharing mode
   disallows (`tests/server/routes/test_factory_routes.py`).
+  **Lead chat**, above Files on the board's rail, toggles the Lead's existing
+  in-page chat panel and shows its pressed state, reusing the panel's URL state.
+  It's hidden without an active Lead session.
+  `web/src/projectHome/FactoryProjectToolsRail.test.tsx` covers it.
+  With project pages on, a Lead start that fails or is still pending after one
+  retry falls back to the board with `?lead=open`. The Lead panel opens once the
+  roster shows a session, unless the viewer opens another panel first. A failed
+  start with no session opens Team and shows the reason in a toast
+  (`web/src/projectHome/FactoryTicketBoard.test.tsx`, "Factory team session panel").
   **Files**, on the same rail (`?tool=files`), opens a closable panel beside the
   board, with a loaded-file count, Upload, a New menu (Folder… and Link…) and
   folder navigation. Old `?view=files` links open it in place, keeping their
@@ -338,7 +356,7 @@ the header menu), and each place is a separate entry point.
   preview raster images, PDFs, Markdown and text or download files; Editors
   upload, move, delete and review them. HTML and SVG offer download only.
   Markdown uses hardened Factory prose: remote images are blocked and raw HTML
-  stays text. **Show source** exposes literal Markdown for text selection and
+  stays text. **View mode → Source** exposes literal Markdown for text selection and
   comments. Ticket → Attachments → **Upload file** accepts the server-supported
   image, PDF, text and code extensions. Large files stay download-only instead
   of allocating a browser preview.
@@ -401,10 +419,15 @@ the header menu), and each place is a separate entry point.
   uses it (another session on the host, or a side chat or sub-agent of the
   session, keeps it running); the next message after an unarchive resumes it,
   unless the managed sandbox reaper has terminated it by then.
-- `row-quick-actions`: sidebar rows show hover Pin and Archive buttons beside the
-  "…" menu. Settings → Appearance → Sidebar → Show Pin and Archive buttons on
-  session rows (on by default) turns them off, leaving both actions in the row
-  menu and right-click menu. Pin controls, including the session header menu,
+- `row-quick-actions`: on non-touch desktop clients with a sidebar narrower than
+  320px, hovering a row immediately opens Pin, Archive and the "…" menu in a
+  panel beside it. The same panel expands to session details after the usual
+  delay; skimming preserves whether details are expanded. Keyboard focus keeps
+  the actions inline and opens only the delayed details. Wider sidebars and
+  touch clients keep inline hover actions; mobile and editing show no panel.
+  Settings → Appearance → Sidebar → Show Pin and Archive buttons on session
+  rows (on by default) turns off those two buttons, leaving both actions in the
+  row and right-click menus. Pin controls, including the session header menu,
   are available only for standalone sessions and family representatives.
 - `stop`: Stop session on a hosted parent ends its runner, including side chats
   and sub-agents sharing that runner. Conversation histories are kept.
@@ -420,6 +443,12 @@ the header menu), and each place is a separate entry point.
   desktop panel and mobile drawer. Generic side chats allow selection before or
   after the first message. Native Codex controls appear after child creation and
   require a runner that supports side-chat settings.
+- `side-chat-rename`: a side-chat tab can be renamed in place; a blank name
+  restores its "Side chat N" label, and other tabs keep their numbers. Names are
+  saved in the browser for the signed-in account, apart from the workspace store;
+  other accounts in the same browser don't see them, and they do not follow the
+  chat to other devices. They survive reload and tab creation, including an edit
+  still open when the chat is created. Sub-agent tabs are not renamed.
 - `side-chat-quotes`: Ask in side chat adds selected parent text to the visible,
   writable side chat; Reply on side-chat text quotes it in that chat. Both preserve
   interleaved comments and existing attachments; removing a quote keeps its comments.
@@ -438,6 +467,14 @@ the header menu), and each place is a separate entry point.
   including for the session being viewed. Its dot appears once the turn is
   idle; approval and error indicators can take precedence. A row showing the
   unread dot offers Mark as read instead. Bulk selection also offers these actions.
+  Reading a session or marking it read or unread usually reaches the user's other
+  open clients on their next session-list update, without a reload (best-effort
+  while read state lives in server memory). Opening an explicitly-unread session
+  from Inbox or another page clears its unread state on both clients; reloading
+  that session without navigating away keeps it unread.
+  Unread sessions are not listed in the Inbox and add nothing to its sidebar
+  badge; their approvals and questions still are and do
+  (`tests/e2e_ui/approvals/test_inbox_unread.py`).
   Behind `automations_v2`, an automation's detail page shows the same unread state
   on each run that started a session: a run that succeeds while the page is open
   is marked unread, and opening its session from the run row clears it there and
@@ -446,10 +483,19 @@ the header menu), and each place is a separate entry point.
   work before notifying** holds a finished turn's notification and unread dot
   while the session's background work outlives the turn, then delivers them
   once it ends. Approvals, questions, failures and Mark as unread are not held.
+  The separate macOS desktop delivery mode, sound, preview, test notification,
+  and system-settings controls are mapped under `desktop-notifications` in
+  [Preferences and config defaults](./preferences.md).
 - `project`: **Move session → Projects** in the sidebar (Add to project in the header) puts a session in a
   project folder from the row menu, the header menu, or the header's folder tag.
   Agents file sessions the same way with `sys_session_update` (see
-  [session orchestration](session-orchestration.md)).
+  [session orchestration](session-orchestration.md)). With live Factory availability,
+  canonical Factory role rows show their project as information and hide direct
+  project/nest reassignment in the header, sidebar, drag actions, bulk filing and
+  session palette. Rename, pin and reorder remain available. Factory off restores
+  the normal actions. This is a UI convenience: an ordinary nest representative
+  can still file its whole family, including a hidden role member; API and CLI
+  filing rules are unchanged.
 - `project-create-run-on`: New project's **Run on** picks a connected host or a
   sandbox provider (behind the `project_repository_creation` release feature, on by
   default; append `-project_repository_creation` to keep the folder-only dialog).
@@ -462,7 +508,12 @@ the header menu), and each place is a separate entry point.
   creating the project. If setup cannot be confirmed, it keeps the created project
   for retry, including when the open dialog is reopened from ⌘K. Turning the switch
   off creates the project without a Factory request
-  (`web/src/shell/NewProjectButton.test.tsx`).
+  (`web/src/shell/NewProjectButton.test.tsx`). Both the sidebar and canvas dialogs
+  open a new Factory project's full-page Lead chat. The sidebar only expands
+  other projects (`web/src/shell/Sidebar.newProject.test.tsx`). Turning on Factory
+  in settings opens the chat only if the project still needs setup and there are
+  no unsaved edits. The empty Lead chat offers **Explain how Factories work**
+  and, with beta on, **Help me set up my team**.
 - `project-rename`: the project menu opens a dialog with the name selected;
   typing replaces it without losing characters as the menu closes.
   Double-clicking the folder's name renames it inline instead, like a session
@@ -481,6 +532,17 @@ the header menu), and each place is a separate entry point.
   device); turning off "Collapse project sessions behind "Show more"" lists
   every loaded session and loads more as the sidebar scrolls, with no Show more
   row.
+- `pinned-spaces-fold`: with the `spaces` feature on, the viewer's pinned
+  spaces list under **Spaces** in the sidebar and fold like a project folder.
+  Spaces' icon turns into a chevron on desktop hover (on touch layouts a chevron
+  follows the label); the chevron, or Left and Right with the row focused,
+  folds and unfolds the pins, and a click elsewhere on the row opens the Spaces
+  page. Folded, only the open space stays listed, and Spaces carries the state
+  of the pins it hides, counting a session that several spaces share once. The
+  choice is kept per device. Expanded, the list shows five pins and a Show more
+  row that adds five more and carries the hidden pins' state; the page holding
+  the open space always shows, and each expand starts at five again. The page
+  size is fixed; the project folder setting does not change it.
 - `bulk-actions`: select several rows, then mark as read or unread, archive,
   unarchive, or delete them.
 - `fork`: fork the whole session or from a message; the fork keeps images and
@@ -537,6 +599,16 @@ the header menu), and each place is a separate entry point.
   a hidden system-tagged prompt; Stop, newer input, approvals, and archive win.
   Completed turns stay stopped. Automatic launch retries are bounded and survive
   a server restart. Embedded deployments stay off until their deployment gate allows it.
+- `interrupted-run-inbox`: when a host or runner disconnect stops a top-level
+  session's turn (or automatic recovery fails), the Inbox lists a red **Run
+  interrupted** card, counted in the badge. It stays
+  after the host reconnects, until the agent produces output, a new turn starts,
+  the user stops it, or the viewer dismisses it. **Resume** (editors only) sends the
+  same system-tagged continue prompt host recovery uses; an offline host keeps the
+  card with a retry note. **Dismiss**, Mark all as read and ⌘K hide that one
+  interruption for this browser; a later one shows again
+  (`web/src/pages/InboxPage.test.tsx`,
+  `tests/server/routes/test_disconnect_outcome_recovery.py`).
 - `workspace-recovery`: a missing-workspace error offers **Continue in another
   directory…**. Choose an existing host directory, optionally with a new git
   worktree of it, to fork the conversation into a new session; the original
@@ -651,10 +723,17 @@ the header menu), and each place is a separate entry point.
 - `spaces`: with the server's `spaces` feature on, a session's side panel
   shows the spaces linked to it as tabs, and **New → Space** adds one; with it
   off none of this appears. A tab can fill the screen, leaving only the space
-  and its **Open session** button. Opening a space from inside the app (the
-  Space page, its pin under **Spaces** in the sidebar, an in-app link) fills the
-  screen and leaves the sidebar as it was; loading a space's link fresh fills
-  the screen with the sidebar collapsed. A space action that needs a session
+  and its **Open session** button. Full screen never changes the left sidebar:
+  open or closed, it stays that way when a space fills the screen and when it
+  returns. Two remembered modes, kept in this browser, decide how a space opens.
+  A space opened from the Spaces page, its pin under **Spaces** in the sidebar,
+  or a space link (new tab or in-app) uses the mode last chosen for that space,
+  and fills the screen if none was chosen. A session whose panel shows the space
+  uses the mode last chosen for that space in that session, and opens it docked
+  if none was. Toggling full screen in a session's panel records the choice for
+  that space and that session; the Full screen button of a space beside New
+  session records it for the space. A `?space=` link (a reload or a shared
+  view) shows its full-screen view without recording a choice. A space action that needs a session
   keeps the space full screen: it goes to the linked session, or opens the
   **Create session** menu over a dimmed page, and the session created there is
   linked to the space and gets the action. On a phone, the session header's menu
@@ -732,8 +811,9 @@ the header menu), and each place is a separate entry point.
   lands on the Spaces list) and **Preview**. The
   original's data never comes with it. The link's viewers find the template under New space's
   **Shared with you**; the owner finds their own under **Your templates**. A space that asks to
-  read the viewer's sessions waits for **Allow** / **Don’t allow** first; a space
-  that navigated itself stops with **Reload space**, after which it asks again.
+  read the viewer's sessions waits for **Allow** / **Don’t allow** first. Allow is remembered in this browser
+  for that space: across new versions of a space the viewer owns, and for the current version of anyone else's;
+  **Space details** lists **Ask again** to forget it. A space that navigated itself stops with **Reload space**.
   With that allowed, a space can show which of the viewer's sessions wait for an answer
   (the ones the Inbox lists under Awaiting response). Its **Answer** button opens the
   session's own question or approval card in a popover beside it (a sheet along the bottom
@@ -762,8 +842,11 @@ the header menu), and each place is a separate entry point.
   the server still checks access to the selected project on every request.
   Select a ticket card to open `?ticket=<ticket-id>`, search tickets from the
   board controls row, or choose **New ticket**. The same row holds view navigation
-  and the **All tickets**, **Needs you**, **Needs input** and **Yours** filters;
-  **All tickets** clears the needs and Yours filters.
+  and, beside **Group**, the **Filter tickets** funnel. Its menu filters by
+  up to 100 **Owner** selections (**Yours**, other owners, or **No owner**) and
+  **Ticket action** (**Needs you** or **Needs input**);
+  with nothing checked the board shows every ticket, and **Clear filters** unchecks
+  them all. In the phone layout the menu lists both categories in place.
   In the ungrouped board, Editors can also choose **New ticket** from the empty
   first lane on desktop or a phone; Viewers do not see that lane action.
   When available, select the spend control marked **Beta** to open its seven-day
@@ -800,8 +883,15 @@ the header menu), and each place is a separate entry point.
   page at every screen size through **Open chat** or **Respond**; browser Back
   returns to the selected ticket. A `?ticket=<ticket-id>&chat=<session-id>` URL opens
   the project side pane; Escape or **Close** returns to the ticket. The link button
-  copies the ticket's URL. Editors use **Edit labels** to add, replace or remove labels and
-  pick the role from **Assignee**. The person an open question waits on answers it
+  copies the ticket's URL. Long labels stay on one line, with the full text on hover or
+  focus. Editors use **+** after the labels to open a checklist with separate key
+  and value columns; long values show their full text on hover. Checking or
+  unchecking adds or removes a label. Arrow keys move between rows; Enter or Space
+  toggles them. **+ New label** opens a required **Key** and optional **Value**,
+  with **Add** and **Cancel**. Enter in either field adds the label; an existing
+  key shows a replacement note. Escape cancels the form first, then closes the
+  picker. The 20-label limit and server permissions for protected labels still
+  apply. They pick the role from **Assignee**. The person an open question waits on answers it
   with one of its choice buttons. Related tickets open in the panel, and file paths
   in the description open in the Lead's session when the viewer can read it.
   Under **Pull requests**, each linked PR opens on its code host and shows its
@@ -834,8 +924,39 @@ the header menu), and each place is a separate entry point.
   mandate (not while edits are unsaved) or **Dismiss** it, and others only read
   them. If the proposals fail to load, the alert's **Try again** reads them again
   and lists them. Proposals still listed after an Accept are marked as predating
-  it and can't be accepted (`web/src/projectHome/FactoryMandateDialog.test.tsx`). Lane
-  headers show each stage's color, icon and, on hover, its instructions. Editors
+  it and can't be accepted (`web/src/projectHome/FactoryMandateDialog.test.tsx`).
+  When a session proposes again, the server resolves its earlier waiting proposal as
+  replaced, so only the newest is listed and counted, and the owner has nothing to
+  dismiss. One an older server still lists as replaced is left out too.
+  While proposals wait, the owner and Managers see their count on the menu's
+  **Edit mandate** and on Rules → Mandate's **Edit mandate**, and a dot on ⋯; the
+  count re-reads every minute and clears as each one is accepted or dismissed.
+  When the Lead proposes one, its reply carries a `factory-mandate-proposal` block
+  (`{"id": …}`, format in `web/src/lib/factoryFences.ts`) that its chat draws as a
+  **Mandate proposal** card. The card loads the text by id from the session's own
+  project, shows it rendered with **What changed** (not for a first mandate), and
+  lets the owner and Managers **Accept**, **Edit** then **Save as mandate**, or
+  **Dismiss**; others read it. It reads Waiting for review, Replaced by a newer
+  proposal, Accepted, Accepted with edits (pointing to Edit mandate), Dismissed, or
+  No longer waiting; once resolved, replaced included, it offers no actions and its
+  text folds under **Proposed text**. An edit closed because the proposal was
+  replaced or resolved elsewhere offers **Copy your edits**. Outcomes are kept 30
+  days. An invalid block, or an
+  id unknown to the project, stays a code block, and the `mandate_propose` call
+  stays a tool row
+  (`web/src/components/blocks/MandateProposalCard.test.tsx`). Resolving it in either
+  place updates both, and coming back to the chat re-reads it, at most every 30
+  seconds, so another viewer's outcome or a newer proposal shows.
+  When the Lead finishes setting up the project, its reply can carry a `factory-team`
+  block (`{"title"?, "roles": [{"id", "summary"}]}`, same module) that its chat draws as
+  a team card: a row per role with its current name, avatar, harness badge and the
+  block's one-line summary, which wraps in full. A row opens the role's chat in the
+  project's side panel, and the owner and Managers also get **Edit**, which opens the
+  role in Rules → Agent teams. A retired role or one without a session says so on its
+  name's line. An invalid block, a role not on the session's project's team, an
+  unreadable team or a project without beta stays a code block
+  (`web/src/components/blocks/FactoryTeamCard.test.tsx`).
+  Lane headers show each stage's color, icon and, on hover, its instructions. Editors
   drag a card to another lane to move it (the ticket's Stage picker stays the
   keyboard way). **Collapse** shrinks a lane to a strip, remembered per project;
   lanes that don't fit collapse from the right. Phones show one stage at a time
@@ -864,6 +985,12 @@ the header menu), and each place is a separate entry point.
   floating new-session composer with its toolbar **Close** control or Escape;
   dismissal returns to the board without starting a session. Phones use the
   existing full-screen composer.
+  Personal project boards show one card per session family by default, in its
+  most urgent member's lane with an "N nested" note. Turn on **Cards for nested
+  sessions** in Settings → General → Projects (per device, off by default) to
+  give each nested session its own card in its own lane, naming its family head;
+  open boards regroup at once (`web/src/projectHome/projectKanban.test.ts`,
+  `tests/e2e_ui/sessions/test_project_kanban_nested_cards.py`).
 
 - For an opted-in Factory project with automations on, choose **Automations** in the
   board's tool rail (`?tool=automations`), or on a phone open the project's ⋯ menu and
@@ -912,7 +1039,11 @@ the header menu), and each place is a separate entry point.
   Omnigent desktop app?**; **Open in app** opens it there and makes later links
   move on their own. Turn it on or off under Settings → General → Conversation
   links → **Open conversations in the desktop app**. Links to a file or to
-  Canvas stay in the browser.
+  Canvas stay in the browser. On a Databricks account's shared host, which
+  serves several workspaces, the address's `?o=<workspace id>` picks the
+  workspace: the app opens the conversation there if it is connected to that
+  workspace, and otherwise (or when the address names none) the conversation
+  stays in the browser.
 
 **Pop out a session (desktop layouts):** open a session's header ⋯ menu, or a
 sidebar row's menu or right-click menu, and choose **Open in new window**. A
@@ -987,11 +1118,17 @@ On phones, the progress link opens the Import panel directly; its header arrow
 returns to the Settings menu.
 For a local Pi session, the CLI also accepts
 `omnigent import --harness pi --session <id> --server <url>`.
+For a long Claude Code session, `omnigent import --harness claude --session <id>
+--full-history` keeps the turns before each compaction, and a resume starts from
+the latest summary and the turns it kept. Past the import caps it keeps the last
+compaction onward and says so.
 Open the imported session and choose a host and working directory to resume it,
 then continue from Chat or Terminal.
 
-**Sidebar row:** hover a row and open its menu, or right-click the row. Both
-offer pin, copy link, fork, rename, mark as unread or read, create automation (when
+**Sidebar row:** hover a row and open its menu, or right-click the row. On a
+non-touch desktop with a sidebar narrower than 320px, hover opens actions in an
+adjacent panel. Keyboard users Tab through the inline actions as usual. Both
+menus offer pin, copy link, fork, rename, mark as unread or read, create automation (when
 automations are on), Move session, archive or unarchive,
 and delete. Copy link copies the session's full link and confirms with a "Link
 copied" toast; if the clipboard refuses, an error toast shows the link to copy by
@@ -1007,7 +1144,12 @@ caller, the session is deleted alone and its automation pauses at its next run.
 Nests also offers **Remove from nest**. Drag onto a nest row's center to join;
 drop a nested session into the session list above or below a nest to remove it.
 Other rows retain pin/custom ordering. Removal targets appear over the sidebar
-footer, keeping session rows in place and available as drop targets.
+footer, keeping session rows in place and available as drop targets. While Factory
+is available, canonical role rows offer no project/nest reassignment or nest drop
+target, and selecting a role row disables bulk filing. Their project display has
+no picker; rename and pin/custom ordering still work. Factory off uses the normal
+controls. This does not enforce family-wide restrictions on ordinary representative
+rows or change server/API authority.
 
 **Mute a session:** in the sidebar row menu (three-dot or right-click) or the
 project Kanban card menu, choose Mute. In the sidebar, the title dims;
@@ -1015,7 +1157,7 @@ an idle row shows a muted bell in its trailing status slot, while active status
 indicators and unsent drafts take priority. A muted
 session sends no browser or desktop notifications, shows no unread dot in the
 sidebar, Kanban board, or Canvas, counts toward no app badge, and stays out of
-the Unread status group, the Kanban Unread lane, and the Inbox's Unread list.
+the Unread status group and the Kanban Unread lane.
 It can still be marked read, but not unread: the menus hide Mark as unread,
 bulk Mark as unread skips it, the unread shortcut declines, and its Kanban card
 can't be dragged into Unread. Its approvals
@@ -1050,6 +1192,9 @@ Mark all as read skips a held session, as it skips a running one.
 Sub-agents and async waits already show the session as running, so their parent
 never notifies early. Approvals, questions, failed turns and Mark as unread
 notify or show as before. Turning the setting off releases held notifications.
+This browser-local hold applies before either browser or desktop delivery. It is
+independent of Settings → Notifications in the macOS desktop app, which decides
+whether the focused active conversation notifies and configures its native sound.
 
 **Project folder:** right-click its header or open its three-dot menu, then
 choose Rename project. Start typing as soon as the dialog opens. Or double-click
@@ -1079,7 +1224,9 @@ sidebar has loaded it. To change the count or list every session instead,
 use Settings → Appearance → Sidebar. Opening a session never opens its folder:
 a collapsed folder holding the open, unpinned session lists that session and
 its family under its header until you open another session, so nested agents
-stay reachable; a family you collapsed stays collapsed. Moving a session into a
+stay reachable; a family you collapsed stays collapsed. With desktop nested
+agents in the session title, the collapsed folder holds only the family head,
+highlighted for its open nested agent, with a +N count. Moving a session into a
 project still opens that folder. Folders keep listing your sessions while the
 sidebar retries `/v1/me`. A folder whose fetch fails shows "Couldn't load
 sessions." with Retry below any rows it already lists, instead of "No sessions".
@@ -1110,8 +1257,14 @@ the open session from the bar lands where ⌘K's Archive does
 
 **Session header menu:** open a session and use the menu next to its title for
 pin, fork, export, rename, mark as unread, create automation, add to project,
-archive or unarchive, and delete. Pin is hidden on nested members. Clicking the title also renames, and the title's folder
-tag also moves the session into a project. Sub-agent sessions hide owner-only
+archive or unarchive, and delete. Pin is hidden on nested members. By default,
+clicking the title also renames, and the title's folder tag moves the session
+into a project. Settings → Appearance → Sidebar → Nested agents → In the
+session title replaces a desktop family's title with a tree menu for switching
+members and adding a **New nested agent**. Its row details follow sidebar
+Property visibility. The rename shortcut still works, and phones keep nested
+agents in the sidebar. Unsent nested-agent drafts stay in the sidebar for
+resuming or **Delete draft**, regardless of placement. Sub-agent sessions hide owner-only
 actions. On phones, the sidebar toggle has a circular glass surface; host,
 harness/model, background tasks, and session actions share the top-right glass
 group. Buttons are 44px tall with 20px icons. These surfaces use the shared
@@ -1169,8 +1322,8 @@ session?" (or, for bulk, how many of the selected sessions are running) offers
 Cancel and Archive; Archive continues to the worktree prompt when that applies.
 
 **Row quick actions setting:** Settings → Appearance → Sidebar → Show Pin and
-Archive buttons on session rows. Turning it off removes the hover buttons from
-every sidebar row; the session header never had them. On desktop the row menu's
+Archive buttons on session rows. Turning it off removes those buttons from the
+row and its narrow hover panel; the session header never had them. On desktop the row menu's
 Pin item is shown only while the setting is off (mobile always shows it), and
 only for standalone sessions and family representatives.
 
@@ -1187,11 +1340,15 @@ Projects header holds Grouping, Owner, Ordering, Property visibility and a separ
 Status, Harness, Created or Updated grouping, Projects is hidden and the funnel sits in the same spot on the
 first group's header. The Select sessions button sits beside it and selects
 project, Shared and Sessions rows together; the Sessions header keeps only New
-session. Owner defaults to Me; Others shows shared projects and sessions, and selecting both lists all accessible work. Owned folders keep their own management actions; shared projects are read-only links. Hovering a row opens
+session. Owner defaults to Me, which lists only owned projects; a picked Owner is remembered. While someone else's shared Factory project is open, the Projects list shows it temporarily with its owner's name and a trailing Show shared pill styled like Needs response. Its tooltip and accessible name are Show projects shared with me; clicking it selects and remembers both Me and Others without opening the project. Others shows shared projects and sessions, and selecting both lists all accessible work. Owned folders keep their own management actions; shared projects are read-only links. Hovering a row opens
 its tooltip; the repo and PR rows load from the session's GitHub info only once
 the tooltip opens, and fall back to the PR the server stored for the session
 when the live lookup has none, with its age once that state is over five
-minutes old. With the flag off, the funnel sits on the Sessions header and
+minutes old. Its repo, PR number and branch link to their pages on the code host:
+the branch only as an open PR's head in the source repository its host names (a fork
+PR's fork), and a button beside it copies its name; see
+`sidebar-flyout-link-click` in `pull-request-conversations.md` for the PR link's
+click. With the flag off, the funnel sits on the Sessions header and
 offers Owner and Archived only.
 
 **Offline pull requests:** link PRs to a session, then stop its host. Open the
@@ -1271,20 +1428,22 @@ toast while the dot keeps spinning on the server's stage.
 Reloading during the wake keeps it spinning, with the stage (for example
 "Provisioning sandbox") in the chip's tooltip and in the chat. Reconnect host
 stays in the menu then, in case that stage never finishes.
-Opening such a session presses Reconnect host for the user once the session
-has stayed open for a second in a visible tab, and so does picking Files,
-Changes or Pull Requests in the Workspace rail. This only happens for editors,
-on an idle session whose launch isn't already running, and does exactly what
-pressing Reconnect host does. Each opening checks once, so a session that sleeps again
-while it stays open waits for Reconnect host, a Files, Changes or Pull
-Requests pick, or a message. Reconnect host, opening the session, a Files,
-Changes or Pull Requests pick, the terminal's Resume and a tabs-sidebar shell
-tab's Resume session join one wake per session, including after switching to
-another session and back. The Resume sandbox notices (the Changes view, the
-tabs sidebar's panels and shell tabs, with their Retry, and ⌘K) share a resume
-of their own, so the two groups show their own progress until the server
-reports the launch, which every surface then shows. The Files and Pull Requests
-views say the sandbox is starting while it runs or the server reports its launch.
+Merely opening such a session leaves the sandbox asleep; picking Files,
+Changes, or Pull Requests (in the Workspace rail or the mobile session menu)
+presses Reconnect host for the user. This only happens for editors, on an idle
+session whose launch isn't already running, and does exactly what pressing
+Reconnect host does (a pick made while session liveness is still loading wakes
+once eligibility resolves for that session). Typing a new prompt past five
+characters presses Reconnect host the same way, once per draft, so the sandbox
+warms while the prompt is written; a restored draft, a prompt recalled with ↑,
+or a slash command leaves it asleep until it is edited or sent. Reconnect host, a Files, Changes,
+or Pull Requests pick, the terminal's Resume, and a tabs-sidebar shell tab's
+Resume session join one wake per session, including after switching to another
+session and back. The Resume sandbox notices (the Changes view, the tabs
+sidebar's panels and shell tabs, with their Retry, and ⌘K) share a resume of
+their own, so the two groups show their own progress until the server reports
+the launch, which every surface then shows. The Files and Pull Requests views
+say the sandbox is starting while it runs or the server reports its launch.
 
 **Message recovery:** send the first prompt while a runner is starting, or send
 another message after its runner restarts. Also open a sub-agent's conversation
@@ -1380,6 +1539,11 @@ chat with its tab's close button or its tab menu's Close; the parent and sibling
 chats keep running. Close other tabs and Close all tabs, in the tab menu or the
 rail's panel picker (⌄), stop every side chat they close, while sub-agent tabs
 they close are only hidden.
+Rename a side chat by double-clicking its tab or choosing **Rename** in its tab
+menu in the Workspace rail. In the mobile drawer, double-tap a tab or use the
+selected tab's Rename button. Enter or clicking away saves; Escape cancels. Enter
+and Escape return focus to the tab. Rename is offered once the account is known.
+The tabs sidebar (`workspace_sidebar_v2`) keeps numbered labels.
 On another device, open the same parent: saved side chats appear in the existing
 Workspace tab strip or mobile Side chats drawer. Discovery fetches up to 20 chats
 without changing the active panel or tab. Tabs closed on this device stay closed
@@ -1579,11 +1743,16 @@ feature overrides cannot enable unavailable ticket routes.
   Session → Archive); `web/src/shell/AppShell.test.tsx` covers a session opened
   outside the loaded sidebar pages. Manually: send a message that keeps the agent busy, hover
   its row, click Archive, and expect the dialog; Cancel leaves the row.
-- **`row-quick-actions`:** component coverage in
-  `web/src/shell/Sidebar.archive.test.tsx` and `web/src/pages/SettingsPage.test.tsx`
-  (Reset to defaults); export and import in `web/src/lib/settingsPortability.test.ts`.
-  Manually: turn the switch off and hover a row; only the "…" button appears,
-  and its menu lists Pin and Archive.
+- **`row-quick-actions`:** `web/src/shell/Sidebar.rowActions.test.tsx` covers the
+  narrow panel, keyboard actions, width boundary, skim, menu and dialog holds,
+  and touch/mobile exclusions (an editing row renders the editor as before).
+  `web/src/shell/Sidebar.archive.test.tsx`
+  covers archive flows; `tests/e2e_ui/sessions/test_sidebar_row_layout.py`
+  checks the flush panel edge and expansion. `web/src/pages/SettingsPage.test.tsx`
+  covers Reset to defaults; export and import are in
+  `web/src/lib/settingsPortability.test.ts`. Manually: resize below and above
+  320px, hover a row and move onto its actions. Turn the setting off; only the
+  "…" action remains and its menu lists Pin and Archive.
 - **`archive`, worktree prompt:**
   `tests/server/integration/test_sessions_archive.py::test_archive_stop_removes_worktree_when_requested`
   and
@@ -1645,6 +1814,9 @@ feature overrides cannot enable unavailable ticket routes.
 - **`unread`, sidebar row menu:**
   `tests/e2e_ui/sessions/test_sidebar_mark_unread.py::test_mark_unread_lights_the_dot_and_persists_across_reload`,
   `tests/e2e_ui/sessions/test_sidebar_mark_unread.py::test_unread_dot_survives_reload_from_localStorage_when_server_seed_is_empty`.
+  Cross-client sync:
+  `tests/e2e_ui/sessions/test_sidebar_mark_unread.py::test_reading_on_one_client_clears_the_dot_on_another_open_client`,
+  `tests/e2e_ui/sessions/test_sidebar_mark_unread.py::test_marking_unread_on_one_client_lights_the_dot_on_another_open_client`.
   The header-menu rename test above lists Mark as unread; manually choose it
   and expect the row's dot. The row dropdown's Mark as read action has coverage
   in `web/src/shell/Sidebar.readStateActions.test.tsx`. Right-click read-state
@@ -1862,8 +2034,8 @@ feature overrides cannot enable unavailable ticket routes.
   runner; a child bound to a runner of its own still tears it down.
 - **`stop`, `side-chat-lifecycle`, hosted side chats (own environment):**
   `tests/e2e_ui/sessions/test_stop_side_chats.py::test_stop_session_stops_hosted_side_chats`
-  drives both desktop sidebar menus and the mobile long-press menu with a real
-  host. Side chats share their parent's runner. Closing one leaves its parent
+  drives the desktop row's actions menu and the mobile long-press menu with a
+  real host. Side chats share their parent's runner. Closing one leaves its parent
   and sibling working; stopping the parent stops that shared runner and keeps
   all histories. An unrelated session stays online, and a new side chat
   relaunches its parent before both share the replacement runner.
@@ -1905,6 +2077,28 @@ feature overrides cannot enable unavailable ticket routes.
   covers a parent whose live reported model differs from its saved web selection:
   an untouched child follow-up retains the live model. It also checks that model
   reset aliases fail without changing the saved model or effort.
+- **`side-chat-rename`, desktop rail and mobile drawer:**
+  `web/src/shell/WorkspacePanel.test.tsx` renames through rail double-click, the
+  rail tab menu, the drawer's double-click handler and its Rename button, then
+  checks focus after Enter, Escape and blur, per-account names, and editor
+  cancellation on account changes. Delayed HTTP fork responses cover editors
+  surviving child creation and deduplication onto named or unnamed tabs, including
+  a background pending tab and cancellation after rekey. Untouched editors preserve
+  existing or concurrently updated names on Enter or blur; edited drafts save to
+  the real child. The drawer case dispatches a synthetic `dblclick`; it does not
+  prove real touch delivery, so check a
+  double-tap on a phone. `web/src/hooks/useSideChats.test.tsx` checks blank
+  names, same-mount identity changes, an older client's store rewrite,
+  pending-tab creation (including onto an already-open tab, named or not),
+  another window clearing, closing or renaming tabs, and delayed creation across
+  identity changes or navigation. Storage-failure cases cover both partial-write
+  directions, fully failed writes, later destination closure and successful retry.
+  A changed session-name snapshot, including a sibling rename, discards an unsaved
+  rekey-name fallback; names in another parent session do not affect it. Selection
+  alone does not rewrite the name store. `web/src/lib/sideChatNames.test.ts` checks
+  the stored format. To see it in the
+  app, start two side chats, rename one by double-click and the other from its
+  tab menu, reload, and expect both names.
 - **`side-chat-quotes`, desktop Ask in side chat and Reply:**
   `tests/e2e_ui/chat/test_side_chat_entrypoints.py::test_ask_in_side_chat_opens_a_quoted_side_chat_tab`
   checks pending/live tab reuse, interleaved comments, pasted images, and replies
@@ -1951,17 +2145,26 @@ feature overrides cannot enable unavailable ticket routes.
   and a message that waits for the host, not live SSH or the desktop's consent
   console.
 - **`reconnect`, asleep sandbox:**
-  `tests/e2e_ui/sessions/test_host_asleep_composer.py::test_opening_asleep_session_wakes_sandbox_in_status_dot`
+  `tests/e2e_ui/sessions/test_host_asleep_composer.py::test_reconnect_host_wakes_asleep_sandbox_in_status_dot`
   drives the real SPA and server with the session patched to an asleep Arclet
-  host. It checks that opening the session sends `retry_session` on its own,
-  spins the chip and menu dots with no toast, and turns them green once
-  `/health` reports the host online. Sibling tests cover a failed wake's error
-  toast and Reconnect host retry, a session opened mid-wake, and a wake whose
-  stage outlasts its limit. The open dwell, Files/Changes/Pull Requests picks, and the
-  one-wake-per-session sharing are covered by
+  host. It checks that opening the session leaves the sandbox asleep (does not
+  send `retry_session` on its own), and clicking Reconnect host sends
+  `retry_session`, spins the chip and menu dots with no toast, and turns them
+  green once `/health` reports the host online. Sibling tests cover a failed
+  wake's error toast and Reconnect host retry, a session opened mid-wake, and a
+  wake whose stage outlasts its limit. Recalling an old prompt with ↑ leaves
+  it asleep and typing a prompt past five characters wakes it, in
+  `test_typing_a_prompt_prewarms_asleep_sandbox` of the same file; the
+  threshold, once-per-draft and slash-command rules are in
   `web/src/hooks/useSandboxAutoWake.test.ts` and
-  `web/src/hooks/useSessionReconnect.test.ts`. None
-  of them resume a live sandbox.
+  `web/src/pages/ChatPage.composer.test.tsx`. No passive open wake, Files/Changes/Pull
+  Requests picks (including loading-time deferred picks and mobile menu
+  drawers), and the one-wake-per-session sharing are covered by
+  `web/src/hooks/useSandboxAutoWake.test.ts`,
+  `web/src/hooks/useSessionReconnect.test.ts`,
+  `web/src/shell/WorkspacePanel.test.tsx`, and
+  `web/src/shell/AppShell.test.tsx`. None of them resume a live
+  sandbox.
 - **`host-recovery`, host request, store ordering, and runner initialization:**
   `tests/server/test_host_session_recovery.py`,
   `tests/server/integration/test_host_tunnel_route.py::test_host_requests_recovery_without_blocking_tunnel`,
@@ -2050,8 +2253,9 @@ feature overrides cannot enable unavailable ticket routes.
   in. Another session should be signed out. Log out and refresh the same-session
   tabs; all should be signed out. Chrome cookie import needs a real Keychain and
   Chrome profile, so it is manual: sign into two sites in Chrome, open one in
-  the pane, click the cookie button, confirm the native prompt for all websites,
-  and check both sites are signed in. In another session pick the current site
+  the pane, click the cookie button (in a narrow pane, More tools > Import
+  cookies from Chrome), confirm the native prompt for all websites, and check
+  both sites are signed in. In another session pick the current site
   as Site scope instead, and check the page is signed in while the unrelated
   site is not.
 - **`canvas-workspace` (sidebar entry, project cards, chat, focus, and history):**
@@ -2198,13 +2402,13 @@ its discoverability.
   drafts (Resume building, leave, reload, Discard) and the direct Build
   (`test_space_build_direct.py`: Build starts the session and opens it). `web/src/shell/AppShell.test.tsx`
   ("space full screen contract") renders the real shell: an in-app open keeps the
-  sidebar as it was, a fresh link collapses it. `web/src/spaces/host/spaceSession.test.ts`
+  sidebar as it was, and a fresh link leaves it as it was too. `web/src/spaces/host/spaceSession.test.ts`
   (same name) covers actions staying full screen and the Create session menu;
   `web/src/spaces/ui/SpaceRailTabs.test.tsx` covers the tabs, New → Space and
   full screen, and `web/src/spaces/ui/SpaceOpenSessionButton.test.tsx` the menu.
   By hand: start a local server with `OMNIGENT_FEATURES=spaces`, create a space
   from the Spaces page, open it from the sidebar pin (sidebar stays) and from its
-  copied link in a new tab (sidebar collapses). With
+  copied link in a new tab (sidebar stays as it was; the space opens in the mode last chosen for it). With
   `OMNIGENT_FEATURES=spaces,workspace_sidebar_v2` the same steps show the space as a
   tab of the tabs sidebar (`WorkspaceTabsPanel.spaces.test.tsx`,
   `tests/e2e_ui/spaces/test_space_tabs_sidebar.py`). The templates' own buttons send
@@ -2253,6 +2457,8 @@ its discoverability.
   cannot create siblings. Shared viewers see flat rows.
 - Families are bounded to 100 retained members, including archived members.
   Use the row chevron to **Collapse session family** or **Expand session family**.
+  Desktop title placement removes that chevron across sidebar lists; use the
+  session title menu to switch family members, including in Archived.
 - Nested creation and same-sandbox fork selection are enabled by default.
   Set `OMNIGENT_FEATURES=-sibling_sessions` to disable them and reload the UI.
   Opening a saved **Add nested agent** link while disabled or on an older server

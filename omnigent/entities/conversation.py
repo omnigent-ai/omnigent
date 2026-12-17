@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -359,10 +360,26 @@ class StartupInputOptions(BaseModel):
     automatic: str | None = None
     #: Server-only cap retained with a forwarded input, never copied from client options.
     factory_level_cap: SkipJsonSchema[int | None] = None
+    factory_source_session_id: SkipJsonSchema[str | None] = None
 
 
 # Longest message phase or origin label kept, e.g. Codex ``"partial_answer"``.
 _MAX_MESSAGE_LABEL_LENGTH = 64
+
+# Origin the server stamps on user messages a runner posts (e.g. sub-agent wake
+# notices). Only runner posts may carry it; the events route refuses it otherwise.
+RUNTIME_MESSAGE_ORIGIN = "runtime"
+
+
+def without_runtime_origin(data: Any) -> Any:
+    """Drop the server-only runtime origin from client-supplied item data.
+
+    Paths that replay transcripts (imports, seeded items, transcript mirrors)
+    strip it rather than refusing it, so exported sessions still import.
+    """
+    if isinstance(data, Mapping) and data.get("origin") == RUNTIME_MESSAGE_ORIGIN:
+        return {key: value for key, value in data.items() if key != "origin"}
+    return data
 
 
 def message_label(label: object) -> str | None:
@@ -730,6 +747,13 @@ class NativeToolData(BaseModel):
     """
 
     item: dict[str, Any]
+
+    @field_validator("item")
+    @classmethod
+    def reject_framework_blocks(cls, item: dict[str, Any]) -> dict[str, Any]:
+        """Replayed as-is, so it can't carry the notice blocks only the server writes."""
+        reject_authored_framework_notices(item)
+        return item
 
 
 class ResourceEventData(BaseModel):

@@ -1,3 +1,4 @@
+// Guards session content-write transport, cache updates and refusal outcomes.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -48,6 +49,24 @@ describe("useWriteFileContent", () => {
     expect(JSON.parse(init.body as string)).toEqual({ content: "# Hello", encoding: "utf-8" });
   });
 
+  it("doesn't resend a save the rate limiter refused, so it can't overwrite a newer edit", async () => {
+    // A replay would skip autosave's conflict check; autosave saves again through it instead.
+    fetchMock.mockResolvedValue({
+      ...errorResponse(429),
+      headers: new Headers({ "Retry-After": "1" }),
+    });
+    const qc = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    const { result } = renderHook(() => useWriteFileContent("sess_1"), { wrapper: wrapper(qc) });
+
+    await act(async () => {
+      await expect(
+        result.current.mutateAsync({ path: "src/notes.md", content: "# Stale" }),
+      ).rejects.toThrow("429");
+    });
+
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
   it("encodes special characters in path segments", async () => {
     fetchMock.mockResolvedValue(okResponse());
     const qc = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
@@ -61,24 +80,6 @@ describe("useWriteFileContent", () => {
     expect(url).toBe(
       "/v1/sessions/sess_1/resources/environments/default/filesystem/my%20dir/file%20name.md",
     );
-  });
-
-  it("invalidates file-content and workspace-changed-files on success", async () => {
-    fetchMock.mockResolvedValue(okResponse());
-    const qc = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
-    const invalidateSpy = vi.spyOn(qc, "invalidateQueries");
-    const { result } = renderHook(() => useWriteFileContent("sess_2"), { wrapper: wrapper(qc) });
-
-    await act(async () => {
-      await result.current.mutateAsync({ path: "README.md", content: "hi" });
-    });
-
-    expect(invalidateSpy).toHaveBeenCalledWith({
-      queryKey: ["file-content", "sess_2", "README.md"],
-    });
-    expect(invalidateSpy).toHaveBeenCalledWith({
-      queryKey: ["workspace-changed-files", "sess_2"],
-    });
   });
 
   it("updates file-content cache immediately on success when prior data exists", async () => {

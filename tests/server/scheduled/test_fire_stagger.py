@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Sequence
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -13,9 +14,11 @@ import pytest
 from omnigent.entities.scheduled_task import ScheduledTask
 from omnigent.server.scheduled import dispatch_scheduler
 from omnigent.server.scheduled.dispatch_scheduler import (
+    TRIGGER_POLL_SECONDS,
     PersistentTaskScheduler,
     ScheduledTaskDispatchHooks,
 )
+from omnigent.server.scheduled.fire import build_busy_until
 from omnigent.server.scheduled.schedule import fire_offset_seconds, is_trigger_automation
 from omnigent.stores.scheduled_task_store import sqlalchemy_store
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
@@ -292,3 +295,343 @@ def test_the_hooks_carry_the_window_to_the_scheduler() -> None:
         return _WINDOW_S
 
     assert ScheduledTaskDispatchHooks(fire_stagger=window).fire_stagger is window
+
+
+def test_positional_hooks_keep_their_event_group_setting() -> None:
+    """The trigger poll policy follows the existing fields, so positional callers keep theirs."""
+
+    async def owns(keys: Sequence[str]) -> Collection[str]:
+        return keys
+
+    def enabled() -> bool:
+        return True
+
+    hooks = ScheduledTaskDispatchHooks(None, None, owns, None, enabled, None, None, True)
+
+    assert hooks.delivers_event_groups is True
+    assert hooks.trigger_poll_policy is None
+
+
+class _Clock:
+    def __init__(self, start: float) -> None:
+        self.t = start
+
+    def now(self) -> float:
+        return self.t
+
+
+def _trigger_task(store, **kwargs):
+    return store.create(
+        uuid.uuid4().hex,
+        "Trigger",
+        _TRIGGER_PROMPT,
+        kwargs.pop("rrule", "FREQ=HOURLY"),
+        None,
+        uuid.uuid4().hex,
+        "UTC",
+        session_mode="continue",
+        **kwargs,
+    )
+
+
+def test_trigger_creation_resume_edits_and_recurring_polls_use_live_delay(
+    store, monkeypatch
+) -> None:
+    delay = 300
+    clock = _Clock(_CREATED_AT)
+    monkeypatch.setattr(sqlalchemy_store, "now_epoch", lambda: int(clock.t))
+    scheduler = PersistentTaskScheduler(
+        store,
+        AsyncMock(),
+        AsyncMock(),
+        busy_until=AsyncMock(return_value=None),
+        trigger_poll_policy=lambda: lambda task: delay + fire_offset_seconds(task.id, 61),
+        now=clock.now,
+    )
+    asyncio.run(_poll(scheduler))
+    task = _trigger_task(store)
+    offset = fire_offset_seconds(task.id, 61)
+    assert task.next_run_at == _CREATED_AT + 300 + offset
+    assert (
+        asyncio.run(scheduler._next_occurrence(task, _CREATED_AT + 1000))
+        == _CREATED_AT + 1300 + offset
+    )
+    store.update(task.id, state="paused")
+    clock.t += 10
+    delay = 480
+    resumed = store.update(task.id, state="active")
+    assert resumed.next_run_at == int(clock.t) + 480 + offset
+    ordinary = store.create(
+        uuid.uuid4().hex, "Ordinary", "prompt", "FREQ=HOURLY", None, uuid.uuid4().hex, "UTC"
+    )
+    edited = store.update(ordinary.id, prompt=_TRIGGER_PROMPT, session_mode="continue")
+    assert edited.next_run_at == int(clock.t) + 480 + fire_offset_seconds(ordinary.id, 61)
+    delay = 120
+    assert (
+        asyncio.run(scheduler._next_occurrence(resumed, int(clock.t)))
+        == int(clock.t) + 120 + offset
+    )
+
+
+@pytest.mark.parametrize("delay", [120, 300, 600])
+def test_standard_trigger_template_uses_configured_interval(store, delay) -> None:
+    scheduler = PersistentTaskScheduler(
+        store,
+        AsyncMock(),
+        AsyncMock(),
+        busy_until=AsyncMock(return_value=None),
+        trigger_poll_policy=lambda: lambda task: delay,
+    )
+    asyncio.run(_poll(scheduler))
+    # The web trigger form saves a ten-minute rule; the server picks earlier polls.
+    task = _trigger_task(store, rrule="FREQ=MINUTELY;INTERVAL=10")
+    assert task.next_run_at == _CREATED_AT + delay
+    for elapsed in range(delay, 1800, delay):
+        expected = _CREATED_AT + elapsed + delay
+        assert asyncio.run(scheduler._next_occurrence(task, _CREATED_AT + elapsed)) == expected
+
+
+def test_trigger_polls_respect_schedule_end_and_shorter_user_schedule(store) -> None:
+    scheduler = PersistentTaskScheduler(
+        store,
+        AsyncMock(),
+        AsyncMock(),
+        busy_until=AsyncMock(return_value=None),
+        trigger_poll_policy=lambda: lambda task: 360,
+    )
+    asyncio.run(_poll(scheduler))
+    task = _trigger_task(store, rrule="FREQ=MINUTELY;INTERVAL=5;COUNT=2")
+    assert task.next_run_at == _CREATED_AT + 300
+    assert asyncio.run(scheduler._next_occurrence(task, _CREATED_AT + 300)) == _CREATED_AT + 600
+    assert asyncio.run(scheduler._next_occurrence(task, _CREATED_AT + 600)) is None
+
+
+def test_trigger_delay_does_not_delay_ordinary_tasks_or_manual_runs(store) -> None:
+    scheduler = PersistentTaskScheduler(
+        store,
+        AsyncMock(),
+        AsyncMock(),
+        busy_until=AsyncMock(return_value=None),
+        trigger_poll_policy=lambda: lambda task: 360,
+    )
+    asyncio.run(_poll(scheduler))
+    [ordinary] = _hourly_tasks(store, 1)
+    assert ordinary.next_run_at == _CREATED_AT + 3600
+    trigger = _trigger_task(store)
+    run = store.request_manual_run(
+        trigger, now=_CREATED_AT, trigger_key="manual:test", host_id=None
+    )
+    assert run.scheduled_at == _CREATED_AT
+    assert store.get(trigger.id).next_run_at == _CREATED_AT + 360
+
+
+def test_busy_trigger_uses_live_delay_but_keeps_quiet_period_and_backstop(store) -> None:
+    task = _trigger_task(store, session_id=uuid.uuid4().hex)
+    task = dataclasses.replace(task, last_run_at=_CREATED_AT)
+    activity = SimpleNamespace(
+        live_status="running",
+        runner_id="runner",
+        pending_elicitation_count=0,
+        updated_at=_CREATED_AT,
+    )
+    # Session activity is the external dependency; runs use the real store.
+    conversation_store = SimpleNamespace(
+        get_session_activity=lambda ids: {task.session_id: activity}
+    )
+    check = build_busy_until(
+        SimpleNamespace(
+            app_state=None, conversation_store=conversation_store, scheduled_task_store=store
+        )
+    )
+    assert asyncio.run(check(task, _CREATED_AT + 120, 360)) == _CREATED_AT + 480
+    assert asyncio.run(check(task, _CREATED_AT + 480, 360)) == _CREATED_AT + 600
+    assert asyncio.run(check(task, _CREATED_AT + 600, 360)) is None
+    activity.live_status = "idle"
+    activity.updated_at = _CREATED_AT + 100
+    assert asyncio.run(check(task, _CREATED_AT + 120, 360)) == _CREATED_AT + 220
+    assert asyncio.run(check(task, _CREATED_AT + 220, 360)) is None
+
+
+@pytest.mark.parametrize("with_policy", [False, True], ids=["default", "policy"])
+async def test_the_busy_check_is_given_the_trigger_poll_delay(
+    store: SqlAlchemyScheduledTaskStore, with_policy: bool
+) -> None:
+    clock = FakeClock(_CREATED_AT)
+    # A busy session's poll moves on by the delay the scheduler passes.
+    busy = AsyncMock(side_effect=lambda task, now, recheck_s: now + recheck_s)
+    scheduler = PersistentTaskScheduler(
+        store,
+        AsyncMock(),
+        AsyncMock(),
+        now=clock.now,
+        busy_until=busy,
+        trigger_poll_policy=(lambda: lambda task: 300 + fire_offset_seconds(task.id, 61))
+        if with_policy
+        else None,
+    )
+    await _poll(scheduler)
+    task = _trigger_task(store)
+    delay = 300 + fire_offset_seconds(task.id, 61) if with_policy else TRIGGER_POLL_SECONDS
+    assert task.next_run_at == _CREATED_AT + delay
+
+    clock.advance(delay)
+    await _poll(scheduler)
+
+    assert busy.await_args is not None
+    assert busy.await_args.args[1:] == (task.next_run_at, delay)
+    assert store.list_runs(task.id)[0] == []
+    assert store.get(task.id).next_run_at == task.next_run_at + delay
+
+
+def test_trigger_due_claims_persist_the_jittered_next_check(store) -> None:
+    clock = _Clock(_CREATED_AT)
+    claimed = []
+
+    async def fire(task, lease):
+        claimed.append(task.id)
+        await lease.finish("succeeded")
+
+    async def run():
+        scheduler = PersistentTaskScheduler(
+            store,
+            fire,
+            AsyncMock(),
+            busy_until=AsyncMock(return_value=None),
+            trigger_poll_policy=lambda: lambda task: 300 + fire_offset_seconds(task.id, 61),
+            now=clock.now,
+        )
+        await _poll(scheduler)
+        tasks = [_trigger_task(store) for _ in range(12)]
+        assert len({task.next_run_at for task in tasks}) > 1
+        for elapsed in [299, 330, 360]:
+            clock.t = _CREATED_AT + elapsed
+            await scheduler.poll_once()
+            if scheduler._recovery is not None:
+                await scheduler._recovery
+            await asyncio.gather(*list(scheduler._startups.values()))
+            assert set(claimed) == {task.id for task in tasks if task.next_run_at <= clock.t}
+        for task in tasks:
+            [run] = store.list_runs(task.id)[0]
+            assert run.scheduled_at == task.next_run_at
+            assert store.get(task.id).next_run_at == run.fired_at + 300 + fire_offset_seconds(
+                task.id, 61
+            )
+        await scheduler.stop()
+
+    asyncio.run(run())
+
+
+def test_policy_snapshot_updates_each_scan_and_rolls_back(store) -> None:
+    clock = _Clock(_CREATED_AT)
+    delay = [120]
+    fired = []
+
+    def policy():
+        value = delay[0]
+        return lambda task: value
+
+    async def fire(task, lease):
+        fired.append(task.id)
+        await lease.finish("succeeded")
+
+    async def run():
+        scheduler = PersistentTaskScheduler(
+            store,
+            fire,
+            AsyncMock(),
+            busy_until=AsyncMock(return_value=None),
+            trigger_poll_policy=policy,
+            now=clock.now,
+        )
+        task = _trigger_task(store)
+        assert task.next_run_at == _CREATED_AT + 120
+        delay[0] = 300
+        clock.t += 120
+        await scheduler.poll_once()
+        await asyncio.gather(*list(scheduler._startups.values()))
+        assert fired == [task.id]
+        assert store.get(task.id).next_run_at == int(clock.t) + 300
+        delay[0] = 120
+        clock.t += 300
+        await scheduler.poll_once()
+        await asyncio.gather(*list(scheduler._startups.values()))
+        assert fired == [task.id, task.id]
+        assert store.get(task.id).next_run_at == int(clock.t) + 120
+        if scheduler._recovery is not None:
+            await scheduler._recovery
+        await scheduler.stop()
+
+    asyncio.run(run())
+
+
+def _unreadable_policy() -> Callable[[ScheduledTask], int]:
+    raise RuntimeError("policy unavailable")
+
+
+@pytest.mark.parametrize(
+    "trigger_poll_policy",
+    [None, _unreadable_policy, lambda: TRIGGER_POLL_SECONDS * 3],
+    ids=["no-hook", "raises", "not-callable"],
+)
+async def test_without_a_usable_policy_every_trigger_uses_the_default_delay(
+    store: SqlAlchemyScheduledTaskStore, trigger_poll_policy
+) -> None:
+    # OSS default: an unset, failing or unusable policy keeps the two-minute poll.
+    scheduler = PersistentTaskScheduler(
+        store,
+        AsyncMock(),
+        AsyncMock(),
+        busy_until=AsyncMock(return_value=None),
+        trigger_poll_policy=trigger_poll_policy,
+    )
+    await _poll(scheduler)
+
+    task = _trigger_task(store)
+
+    assert task.next_run_at == _CREATED_AT + TRIGGER_POLL_SECONDS
+    later = _CREATED_AT + 1000
+    assert await scheduler._next_occurrence(task, later) == later + TRIGGER_POLL_SECONDS
+    assert scheduler.trigger_poll_seconds(task) == TRIGGER_POLL_SECONDS
+
+
+def _unreadable_delay(task: ScheduledTask) -> int:
+    raise RuntimeError("delay unavailable")
+
+
+@pytest.mark.parametrize(
+    "delay",
+    [lambda task: 0, lambda task: -60, lambda task: 0.5, lambda task: True, _unreadable_delay],
+    ids=["zero", "negative", "fractional", "bool", "raises"],
+)
+async def test_an_unusable_trigger_delay_falls_back_to_the_default(
+    store: SqlAlchemyScheduledTaskStore, delay
+) -> None:
+    # A delay of zero or less would save each next check as already due, and the
+    # claim would never run it.
+    clock = FakeClock(_CREATED_AT)
+    fired: list[str] = []
+
+    async def fire(snapshot, lease) -> None:
+        fired.append(snapshot.id)
+        await lease.finish("running")
+
+    scheduler = PersistentTaskScheduler(
+        store,
+        fire,
+        AsyncMock(),
+        now=clock.now,
+        busy_until=AsyncMock(return_value=None),
+        trigger_poll_policy=lambda: delay,
+    )
+    await _poll(scheduler)
+    task = _trigger_task(store)
+    assert task.next_run_at == _CREATED_AT + TRIGGER_POLL_SECONDS
+
+    clock.advance(TRIGGER_POLL_SECONDS)
+    await _poll(scheduler)
+
+    assert fired == [task.id]
+    [run] = store.list_runs(task.id)[0]
+    assert (run.scheduled_at, run.status) == (task.next_run_at, "running")
+    assert store.get(task.id).next_run_at == run.fired_at + TRIGGER_POLL_SECONDS
+    await scheduler.stop()
