@@ -58,7 +58,7 @@ from omnigent.server.oidc import (
     generate_code_verifier,
     mint_session_cookie,
 )
-from omnigent.server.oidc_access import OidcAdmissionPolicy, resolve_allowed_domains_path
+from omnigent.server.oidc_access import build_oidc_admission_policy
 from omnigent.server.routes._oauth import NO_STORE_HEADERS, oauth_error
 from omnigent.server.routes.device_auth import (
     _generate_user_code,
@@ -239,12 +239,8 @@ def create_auth_router(
     # Admission policy: domain allowlist (env ∪ runtime-editable file)
     # with admin-list and (when enabled) invite bypasses. One place
     # decides who may sign in — see omnigent/server/oidc_access.py.
-    admission = OidcAdmissionPolicy(
-        env_allowed_domains=config.allowed_domains,
-        domains_file_path=resolve_allowed_domains_path(),
-        admin_list=admin_list,
-        invited_lookup=invite_store,
-        config_allowed_domains=allowed_domains,
+    admission = build_oidc_admission_policy(
+        config, admin_list, invite_store, config_allowed_domains=allowed_domains
     )
 
     # Cookie names and secure flag depend on HTTP vs HTTPS (derived
@@ -1593,9 +1589,27 @@ def _resolve_oidc_auth_time(claims: dict[str, object] | None) -> int | None:
     return None
 
 
-def _resolve_oidc_email(
+def _resolve_oidc_email(claims: dict[str, object], config: OIDCConfig) -> str | None:
+    """Extract the verified email from validated OIDC ``id_token`` claims.
+
+    See :func:`resolve_verified_email`.
+
+    :param claims: Claims from :func:`_validate_id_token`.
+    :param config: The OIDC configuration (email claim and verification opt-out).
+    :returns: The verified email, or ``None``.
+    """
+    return resolve_verified_email(
+        claims,
+        email_claim=config.email_claim,
+        skip_email_verification=config.skip_email_verification,
+    )
+
+
+def resolve_verified_email(
     claims: dict[str, object],
-    config: OIDCConfig,
+    *,
+    email_claim: str,
+    skip_email_verification: bool,
 ) -> str | None:
     """Extract the verified email from validated OIDC ``id_token`` claims.
 
@@ -1609,32 +1623,35 @@ def _resolve_oidc_email(
     allowed domain. This mirrors the GitHub path, which
     requires ``verified`` on the primary email.
 
-    ``config.skip_email_verification`` (from
+    ``skip_email_verification`` (from
     ``OMNIGENT_OIDC_SKIP_EMAIL_VERIFICATION``) waives the gate for
     IdPs that omit the claim for directory-managed users (e.g. Okta
     without custom API Access Management).
 
-    ``config.email_claim`` (from ``OMNIGENT_OIDC_EMAIL_CLAIM``) names
+    ``email_claim`` (from ``OMNIGENT_OIDC_EMAIL_CLAIM``) names
     the claim that carries the email identity, for IdPs that omit
     ``email`` (Microsoft Entra ID commonly issues only
     ``preferred_username``). ``email_verified`` refers to the ``email``
     claim, so a custom claim always needs the verification opt-out too.
 
-    :param claims: Claims from :func:`_validate_id_token`.
-    :param config: The OIDC configuration (email claim and verification opt-out).
+    Web sign-in and VS Code's AHP sign-in both use this rule.
+
+    :param claims: Validated token claims, e.g. from :func:`_validate_id_token`.
+    :param email_claim: The claim holding the email, e.g. ``"preferred_username"``.
+    :param skip_email_verification: ``OMNIGENT_OIDC_SKIP_EMAIL_VERIFICATION``.
     :returns: The user's email when present and marked verified; ``None`` if
         the email claim is absent or not a non-empty string, or
         ``email_verified`` is not truthy (and verification is not skipped via
         config).
     """
-    email = claims.get(config.email_claim)
+    email = claims.get(email_claim)
     if not isinstance(email, str) or not email.strip():
         _logger.warning(
             "Rejecting id_token: %r claim is missing or not a non-empty string "
             "(claims present: %s). "
             "IdPs that use a different claim for the email identity "
             "can set OMNIGENT_OIDC_EMAIL_CLAIM.",
-            config.email_claim,
+            email_claim,
             sorted(claims.keys()),
         )
         return None
@@ -1645,12 +1662,12 @@ def _resolve_oidc_email(
     # carry ``email_verified: true`` for a *different* address than the
     # one being minted. A custom claim therefore always requires the
     # explicit opt-out, regardless of ``email_verified``.
-    if config.email_claim != "email":
-        if config.skip_email_verification:
+    if email_claim != "email":
+        if skip_email_verification:
             _logger.info(
                 "Accepting id_token %s %r; the claim has no verified "
                 "marker (OMNIGENT_OIDC_SKIP_EMAIL_VERIFICATION is set)",
-                config.email_claim,
+                email_claim,
                 email,
             )
             return email
@@ -1658,7 +1675,7 @@ def _resolve_oidc_email(
             "Rejecting id_token: %s %r has no email_verified marker "
             "(email_verified refers to the email claim); set "
             "OMNIGENT_OIDC_SKIP_EMAIL_VERIFICATION to accept it",
-            config.email_claim,
+            email_claim,
             email,
         )
         return None
@@ -1669,7 +1686,7 @@ def _resolve_oidc_email(
     # operator opted out (OMNIGENT_OIDC_SKIP_EMAIL_VERIFICATION) for
     # IdPs like Okta that omit the claim for directory-managed users.
     if not _claim_is_verified_true(claims.get("email_verified")):
-        if config.skip_email_verification:
+        if skip_email_verification:
             _logger.info(
                 "Accepting id_token email %r without email_verified "
                 "(OMNIGENT_OIDC_SKIP_EMAIL_VERIFICATION is set)",

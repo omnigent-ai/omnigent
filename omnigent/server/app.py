@@ -2476,38 +2476,50 @@ def _runner_owner_from_bound_sessions(conversation_store: Any, runner_id: str) -
     return None
 
 
+def _oidc_invite_store(
+    auth_provider: AuthProvider | None,
+    account_store: Any | None,
+    permission_store: PermissionStore | None,
+    schema_kwargs: "SchemaOptions",
+) -> Any | None:
+    """Return the invited-email store an OIDC server's admission policy uses.
+
+    OIDC invites are opt-in (``OMNIGENT_OIDC_ALLOW_INVITES``) and need the
+    token/invited-email store. One is built on the shared DB when invites are
+    on and the caller passed none; OIDC deploys don't otherwise wire one.
+
+    :returns: The store, or ``None`` when there is none to use.
+    """
+    oidc = getattr(auth_provider, "_oidc_config", None)
+    if account_store is not None or oidc is None or not getattr(oidc, "allow_invites", False):
+        return account_store
+    if permission_store is None:
+        return None
+    from omnigent.server.accounts_store import SqlAlchemyAccountStore
+
+    return SqlAlchemyAccountStore(permission_store.storage_location, **schema_kwargs)
+
+
 def _ahp_admission(
     auth_provider: AuthProvider | None,
-    permission_store: PermissionStore | None,
     admin_list: "AdminList",
-    account_store: Any | None,
+    invite_store: Any | None,
     allowed_domains: list[str] | None,
-    schema_kwargs: "SchemaOptions",
 ) -> Callable[[str], bool] | None:
     """Build the web sign-in admission check for AHP's Entra sign-in.
-
-    Mirrors the policy the OIDC auth router applies (domain allowlist, admin
-    list, opt-in invites), so a user refused on the web is refused in VS Code.
 
     :returns: ``OidcAdmissionPolicy.is_admitted``, or ``None`` outside OIDC mode.
     """
     from omnigent.server.auth import UnifiedAuthProvider
+    from omnigent.server.oidc_access import build_oidc_admission_policy
 
     oidc = getattr(auth_provider, "_oidc_config", None)
     if not isinstance(auth_provider, UnifiedAuthProvider) or oidc is None:
         return None
-    from omnigent.server.oidc_access import OidcAdmissionPolicy, resolve_allowed_domains_path
-
-    invites = account_store
-    if invites is None and oidc.allow_invites and permission_store is not None:
-        from omnigent.server.accounts_store import SqlAlchemyAccountStore
-
-        invites = SqlAlchemyAccountStore(permission_store.storage_location, **schema_kwargs)
-    policy = OidcAdmissionPolicy(
-        env_allowed_domains=oidc.allowed_domains,
-        domains_file_path=resolve_allowed_domains_path(),
-        admin_list=admin_list,
-        invited_lookup=invites if oidc.allow_invites else None,
+    policy = build_oidc_admission_policy(
+        oidc,
+        admin_list,
+        invite_store,
         config_allowed_domains=frozenset(allowed_domains or ()) or None,
     )
     return policy.is_admitted
@@ -5583,18 +5595,14 @@ def create_app(
     )
     # Agent Host Protocol for VS Code (omnigent/ahp). The route refuses
     # connections unless the ahp_host feature is on, read per connection.
+    oidc_invite_store = _oidc_invite_store(
+        auth_provider, account_store, permission_store, schema_kwargs
+    )
     app.include_router(
         create_ahp_router(
             auth_provider=auth_provider,
             permission_store=permission_store,
-            admitted=_ahp_admission(
-                auth_provider,
-                permission_store,
-                admin_list,
-                account_store,
-                allowed_domains,
-                schema_kwargs,
-            ),
+            admitted=_ahp_admission(auth_provider, admin_list, oidc_invite_store, allowed_domains),
         ),
         prefix="/v1",
         tags=["ahp"],
@@ -7211,30 +7219,12 @@ def create_app(
         elif isinstance(auth_provider, UnifiedAuthProvider):
             from omnigent.server.routes.auth import create_auth_router
 
-            # OIDC invites are opt-in (OMNIGENT_OIDC_ALLOW_INVITES) and
-            # need the token/invited-email store. Construct one on the
-            # shared DB when enabled and the caller didn't pass one —
-            # OIDC deploys don't otherwise wire an account store.
-            oidc_account_store = account_store
-            _oidc_cfg = getattr(auth_provider, "_oidc_config", None)
-            if (
-                oidc_account_store is None
-                and _oidc_cfg is not None
-                and getattr(_oidc_cfg, "allow_invites", False)
-                and permission_store is not None
-            ):
-                from omnigent.server.accounts_store import SqlAlchemyAccountStore
-
-                oidc_account_store = SqlAlchemyAccountStore(
-                    permission_store.storage_location, **schema_kwargs
-                )
-
             app.include_router(
                 create_auth_router(
                     auth_provider,
                     permission_store,
                     admin_list,
-                    oidc_account_store,
+                    oidc_invite_store,
                     allowed_domains=frozenset(allowed_domains or ()) or None,
                     device_grant_store=device_grant_store,
                 ),

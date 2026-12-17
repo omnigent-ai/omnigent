@@ -58,6 +58,7 @@ import jwt
 from omnigent.ahp.connection import AuthGrant
 from omnigent.ahp.protocol import AhpError, AhpErrorCode
 from omnigent.server.oidc import OIDCConfig
+from omnigent.server.routes.auth import resolve_verified_email
 from omnigent.stores.permission_store import PermissionStore
 
 _logger = logging.getLogger(__name__)
@@ -231,25 +232,14 @@ class EntraAuthenticator:
                 AhpErrorCode.AUTH_REQUIRED,
                 f"Token has no {self._config.user_claim!r} claim",
             )
-        if not self._config.skip_email_verification:
-            # Same rule as web sign-in: ``email_verified`` vouches only for the
-            # ``email`` claim, so any other claim needs the explicit opt-out.
-            verified = self._config.user_claim == "email" and _is_true(
-                claims.get("email_verified")
+        email = resolve_verified_email(
+            claims,
+            email_claim=self._config.user_claim,
+            skip_email_verification=self._config.skip_email_verification,
+        )
+        if email is None:
+            raise AhpError(
+                AhpErrorCode.PERMISSION_DENIED,
+                f"The token's {self._config.user_claim!r} is not a verified email",
             )
-            if not verified:
-                _logger.warning(
-                    "AHP access token rejected: %s is not a verified email "
-                    "(set OMNIGENT_OIDC_SKIP_EMAIL_VERIFICATION to trust it)",
-                    self._config.user_claim,
-                )
-                raise AhpError(
-                    AhpErrorCode.PERMISSION_DENIED,
-                    f"The token's {self._config.user_claim!r} is not a verified email",
-                )
-        return raw.strip().lower()
-
-
-def _is_true(value: object) -> bool:
-    """Whether a claim asserts ``true`` (a boolean, or the string some IdPs send)."""
-    return value is True or (isinstance(value, str) and value.strip().lower() == "true")
+        return email.lower()
