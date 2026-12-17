@@ -3745,6 +3745,47 @@ def _pin_claude_permission_launch_args(
     return [*stripped, "--permission-mode", mode]
 
 
+async def _save_mode_for_native_launch(
+    session_id: str,
+    conv: Conversation,
+    launch_args: list[str],
+    runner_router: RunnerRouter | None,
+    conversation_store: ConversationStore,
+) -> bool:
+    """
+    Save a mode picked before a host-bound native CLI first launches into its launch args.
+
+    Until a runner is up there is no pane to switch, and the host launches the CLI from
+    ``terminal_launch_args``. The args are written before the runner check, so a runner
+    that registers later reads them; one that is already up must switch the pane live.
+
+    :param session_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
+    :param conv: The session row after the request's other writes.
+    :param launch_args: Launch args that select the requested mode.
+    :param runner_router: The session's ``RunnerRouter``, or ``None`` in-process.
+    :param conversation_store: Store the args are saved to.
+    :returns: Whether the CLI will start in the mode, with no runner up to switch live.
+    """
+    from omnigent.runtime import get_runner_client
+
+    async def runner_reachable() -> bool:
+        client = await _get_runner_client(session_id, runner_router) or get_runner_client()
+        return client is not None
+
+    if (
+        conv.host_id is None
+        or conv.external_session_id is not None
+        or (runner_router is not None and runner_router.host_is_on_another_replica(conv.host_id))
+        or await runner_reachable()
+    ):
+        return False
+    if conv.terminal_launch_args != launch_args:
+        await asyncio.to_thread(
+            conversation_store.update_conversation, session_id, terminal_launch_args=launch_args
+        )
+    return not await runner_reachable()
+
+
 async def _handle_external_session_todos(
     session_id: str,
     body: SessionEventInput,
@@ -14646,6 +14687,7 @@ __all__ = [
     "_mcp_ok_response",
     "_mcp_tool_result",
     "_merge_claude_permission_launch_args",
+    "_merge_codex_permission_launch_args",
     "_merge_pending_file_blocks",
     "_message_text",
     "_model_options_from_wire",
@@ -14752,6 +14794,7 @@ __all__ = [
     "_runner_launch_owner",
     "_same_provider_family",
     "_same_provider_family_impl",
+    "_save_mode_for_native_launch",
     "_scope_muted_label_seed",
     "_seed_missing_title",
     "_seed_missing_title_from_user_message",

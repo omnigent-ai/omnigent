@@ -13559,6 +13559,83 @@ async def test_patch_permission_mode_requires_live_runner_before_persisting(
     assert snapshot["terminal_launch_args"] is None
 
 
+@pytest.mark.parametrize(
+    ("wrapper", "field", "mode", "label_key", "event_type", "launch_args"),
+    [
+        (
+            "claude-code-native-ui",
+            "permission_mode",
+            "acceptEdits",
+            "omnigent.claude_native.permission_mode",
+            "session.permission_mode",
+            ["--model", "opus", "--permission-mode", "acceptEdits"],
+        ),
+        (
+            "codex-native-ui",
+            "approval_mode",
+            "approve-for-me",
+            "omnigent.codex_native.approval_mode",
+            "session.codex_approval_mode",
+            ["--model", "opus", *PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"]],
+        ),
+    ],
+    ids=["claude", "codex"],
+)
+@pytest.mark.parametrize("state", ["starting", "launched", "other_replica"])
+async def test_patch_mode_before_native_cli_launches_applies_at_launch(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    wrapper: str,
+    field: str,
+    mode: str,
+    label_key: str,
+    event_type: str,
+    launch_args: list[str],
+    state: str,
+) -> None:
+    """
+    A mode picked before a host-bound native CLI first launches is saved to its launch args.
+
+    Once the CLI has launched, or its host is on another replica, the pick still needs a runner.
+    """
+    from omnigent.runner.routing import RunnerRouter
+
+    published: list[tuple[str, dict[str, Any]]] = []
+    _capture_published(monkeypatch, published)
+    monkeypatch.setattr(
+        RunnerRouter,
+        "host_is_on_another_replica",
+        lambda self, host_id: state == "other_replica",
+    )
+    agent = await create_test_agent(client)
+    session = await _create_session(
+        client,
+        agent["id"],
+        labels={"omnigent.ui": "terminal", "omnigent.wrapper": wrapper},
+        terminal_launch_args=["--model", "opus"],
+    )
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_host_id(session["id"], host_id=uuid.uuid4().hex, workspace="/tmp/native")
+    if state == "launched":
+        store.set_external_session_id(session["id"], "a1b2c3d4-1234-5678-9abc-def012345678")
+
+    resp = await client.patch(f"/v1/sessions/{session['id']}", json={field: mode})
+    snapshot = (await client.get(f"/v1/sessions/{session['id']}")).json()
+
+    mode_events = [event for _, event in published if event["type"] == event_type]
+    if state != "starting":
+        assert resp.status_code == 503, resp.text
+        assert label_key not in snapshot["labels"]
+        assert snapshot["terminal_launch_args"] == ["--model", "opus"]
+        assert mode_events == []
+    else:
+        assert resp.status_code == 200, resp.text
+        assert snapshot["labels"][label_key] == mode
+        assert snapshot["terminal_launch_args"] == launch_args
+        assert len(mode_events) == 1
+
+
 async def test_patch_permission_mode_silent_skips_the_switch_without_crashing(
     client: httpx.AsyncClient,
 ) -> None:
