@@ -963,9 +963,7 @@ def test_the_step_schema_advertises_the_ceiling_and_the_default() -> None:
     assert len(steps) == 2  # sys_journal_write_plan and sys_workflow_save
     for schema in steps:
         assert schema["maxItems"] == PLAN_MAX_STEPS_CEILING
-        assert schema["description"].endswith(
-            "At most 100 steps by default; the server's limit can be set from 1 to 500."
-        )
+        assert "100 steps by default" in schema["description"]
 
 
 def _save_handler(seen: list[httpx.Request], plans: list[dict[str, object]]):

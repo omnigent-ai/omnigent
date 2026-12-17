@@ -51,6 +51,7 @@ from omnigent.entities.session_journal import (
     JOURNAL_KINDS,
     JOURNAL_MAX_ENTRIES,
     JOURNAL_PAGE_MAX,
+    PLAN_MAX_STEPS_CEILING,
     InvalidJournalEntryError,
     JournalAppend,
     JournalEntry,
@@ -452,7 +453,9 @@ class SessionJournalStore:
             the current plan aren't all done.
         :raises JournalSessionNotFoundError: If the session doesn't exist.
         """
-        fields = normalize_content(kind, content)
+        # The configured step limit is applied after the idempotency lookup, so a
+        # retry returns what it wrote even after the limit is lowered.
+        fields = normalize_content(kind, content, max_steps=PLAN_MAX_STEPS_CEILING)
         if not isinstance(idempotency_key, str) or not idempotency_key.strip():
             raise InvalidJournalEntryError("idempotency_key must not be empty")
         if len(idempotency_key) > IDEMPOTENCY_KEY_MAX_CHARS:
@@ -494,6 +497,9 @@ class SessionJournalStore:
                         "idempotency_key was already used for a different kind of entry"
                     )
                 return earlier, False, None
+            limit = plan_max_steps()
+            if kind == "plan" and len(fields["steps"]) > limit:
+                raise InvalidJournalEntryError(too_many_steps_message(limit))
             entry_text, entry_content = stored, fields
             run_started_text = None
             copied_plan_text = None
@@ -530,7 +536,6 @@ class SessionJournalStore:
             elif starts_run:
                 assert previous_content is not None
                 # A new run copies the current plan, so it must fit a since-lowered step limit.
-                limit = plan_max_steps()
                 if len(previous_content["steps"]) > limit:
                     raise InvalidJournalEntryError(
                         f"a new run starts from the current plan of "

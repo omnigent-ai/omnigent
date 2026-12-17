@@ -146,6 +146,19 @@ def test_a_retried_append_returns_the_first_attempts_entry(journal: SessionJourn
         journal.append(SESSION, "plan", _plan("a"), idempotency_key="tool:call_1")
 
 
+def test_a_retried_plan_returns_its_entry_after_the_step_limit_is_lowered(
+    journal: SessionJournalStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plan = _plan("a", "b", "c")
+    first = journal.append(SESSION, "plan", plan, idempotency_key="tool:call_1")
+    monkeypatch.setenv(PLAN_MAX_STEPS_ENV, "2")
+    retry = journal.append(SESSION, "plan", plan, idempotency_key="tool:call_1")
+    assert not retry.created and retry.entry == first.entry
+    with pytest.raises(InvalidJournalEntryError, match=r"^a plan has at most 2 steps"):
+        journal.append(SESSION, "plan", plan, idempotency_key="tool:call_2")
+    assert journal.list_entries(SESSION).entries == [first.entry]
+
+
 def test_a_status_without_a_step_names_the_only_step_of_the_plan(
     journal: SessionJournalStore,
 ) -> None:

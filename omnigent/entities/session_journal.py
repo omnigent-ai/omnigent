@@ -50,8 +50,7 @@ NOTE_BODY_MAX_BYTES = 4096
 # A plan's default step limit; a server operator can change it with PLAN_MAX_STEPS_ENV.
 PLAN_MAX_STEPS = 100
 PLAN_MAX_STEPS_ENV = "OMNIGENT_WORKFLOW_MAX_STEPS"
-# The highest limit the setting accepts. Runners check against it, so the server's
-# configured limit decides; the plan's byte limits usually bind well before it.
+# The highest PLAN_MAX_STEPS_ENV value. Runners pre-check against it; the server applies its own.
 PLAN_MAX_STEPS_CEILING = 500
 PLAN_MAX_RAW_BYTES = 32 * 1024
 # A plan's name says its goal in a few words, e.g. "Cut GET /orders p95 by 20%". A
@@ -409,7 +408,6 @@ def normalize_plan(
 
 
 def too_many_steps_message(limit: int) -> str:
-    """The error for a plan over *limit* steps, naming the setting that raises it."""
     """The refusal for a plan over *limit* steps, naming how to raise a lower limit."""
     message = f"a plan has at most {limit} steps"
     if limit < PLAN_MAX_STEPS_CEILING:
@@ -420,11 +418,14 @@ def too_many_steps_message(limit: int) -> str:
     return message
 
 
-def normalize_content(kind: str, content: Mapping[str, Any]) -> dict[str, Any]:
+def normalize_content(
+    kind: str, content: Mapping[str, Any], *, max_steps: int | None = None
+) -> dict[str, Any]:
     """Check an entry's content for its kind and return the content to store.
 
     :param kind: One of :data:`JOURNAL_KINDS`.
     :param content: The kind's fields; for a plan, without ``version``.
+    :param max_steps: A plan's step limit; ``None`` uses :func:`plan_max_steps`.
     :raises InvalidJournalEntryError: If the kind is unknown, has no writer yet,
         or a field is invalid.
     """
@@ -446,6 +447,7 @@ def normalize_content(kind: str, content: Mapping[str, Any]) -> dict[str, Any]:
             name=content.get("name"),
             source=content.get("source", "agent"),
             description=content.get("description"),
+            max_steps=max_steps,
         )
     if kind in JOURNAL_KINDS:
         raise InvalidJournalEntryError(f"{kind} entries can't be written yet")

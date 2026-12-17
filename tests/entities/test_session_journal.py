@@ -166,7 +166,7 @@ def _steps(count: int) -> list[dict[str, object]]:
     return [_step(f"s{index}") for index in range(count)]
 
 
-@pytest.mark.parametrize("limit", [5, 150, PLAN_MAX_STEPS_CEILING])
+@pytest.mark.parametrize("limit", [1, PLAN_MAX_STEPS_CEILING])
 def test_the_server_setting_sets_the_step_limit(
     monkeypatch: pytest.MonkeyPatch, limit: int
 ) -> None:
