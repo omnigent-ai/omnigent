@@ -614,7 +614,7 @@ def _card_event(
         ),
         *(
             pytest.param(
-                relay_turn(_CARD_TICKET, _CARD_SESSION, "Fixed in abc.", to_reviewer=to_reviewer),
+                relay_turn(_CARD_TICKET, _CARD_SESSION, "Fixed in abc.", author=author, act=act),
                 f"Session `{_CARD_SESSION}`, {role}, commented on ticket `{'b' * 32}`, which is "
                 "in review.\n\n"
                 + _card_fence(
@@ -622,21 +622,32 @@ def _card_event(
                     f"Ticket comment from session {_CARD_SESSION}",
                     "Ticket title: Prepare release\n\nFixed in abc.",
                 )
-                + f"\n\n{then} Reply with omnigent_factory__ticket_comment.",
+                + f"\n\n{then}",
                 id=f"relay-{side}",
             )
-            for side, to_reviewer, role, then in [
+            for side, author, act, role, then in [
                 (
                     "to-reviewer",
+                    "worker",
                     True,
                     "the ticket's worker",
-                    "Re-review what it points to and post your findings.",
+                    "Re-review what it points to and post your findings. "
+                    "Reply with omnigent_factory__ticket_comment.",
                 ),
                 (
                     "to-worker",
-                    False,
+                    "the_reviewer",
+                    True,
                     "the Reviewer",
-                    "Address what it raises, then say on the ticket what changed.",
+                    "Address what it raises, then say on the ticket what changed. "
+                    "Reply with omnigent_factory__ticket_comment.",
+                ),
+                (
+                    "lead-info",
+                    "lead",
+                    False,
+                    "the Lead",
+                    "It's for your information. No reply is needed.",
                 ),
             ]
         ),
@@ -1569,15 +1580,15 @@ async def test_a_move_into_the_review_stage_hands_the_ticket_to_the_reviewer(
 
         monkeypatch.setattr(notifications, "RELAY_LIMIT", 3)
         board.sent.refused.add(reviewing)
-        board.comment(project, ticket, "Retry after reconnect", by=worker)
+        board.comment(project, ticket, "Retry after reconnect at 4f9c2ab", by=worker)
         for _ in range(4):
             assert await board.worker.run_pass()
         assert board.states(project, ticket)[-1] == NOTIFICATION_PENDING
         board.sent.refused.clear()
         await board.worker.run_pass()
         assert board.states(project, ticket)[-1] == NOTIFICATION_QUEUED
-        assert "Retry after reconnect" in board.sent.turns[-1].text
-        board.comment(project, ticket, "Budget reached", by=worker)
+        assert "Retry after reconnect at 4f9c2ab" in board.sent.turns[-1].text
+        board.comment(project, ticket, "Budget reached at 5e6f7a8", by=worker)
         await board.worker.run_pass()
         # A routine agent comment past the relay budget is skipped, not digested.
         assert board.states(project, ticket)[-1] == NOTIFICATION_SKIPPED
@@ -1615,7 +1626,7 @@ async def test_without_a_review_stage_a_move_isnt_handed_off(board: _Board) -> N
 
 @pytest.mark.asyncio
 async def test_listed_reviewers_are_left_out_of_the_worker_relay(board: _Board) -> None:
-    """Additional reviewers receive neither worker relays nor a duplicate review handoff."""
+    """Each listed reviewer gets one review handoff; only the first gets worker relays."""
     project = board.project()
     board.lead(project)
     first = board.role(project, "First reviewer")
@@ -1631,8 +1642,8 @@ async def test_listed_reviewers_are_left_out_of_the_worker_relay(board: _Board) 
     ticket = board.ticket(project, worker, reviewing, also_listed)
     tickets.update_ticket(board.factory, board.agent(project, worker), ticket, stage_id="review")
     await board.worker.run_pass()
-    [handoff] = board.sent.turns
-    assert (handoff.session_id, handoff.automatic) == (reviewing, "ticket_update")
+    handoffs = [(turn.session_id, turn.automatic) for turn in board.sent.turns]
+    assert handoffs == [(reviewing, "ticket_update"), (also_listed, "ticket_update")]
     # A worker's comment still goes to the first reviewer, but the second reviewer's
     # doesn't, just as the first reviewer's own comments don't.
     board.comment(project, ticket, "Ready: commit abc1234.", by=worker)
@@ -1648,11 +1659,72 @@ async def test_listed_reviewers_are_left_out_of_the_worker_relay(board: _Board) 
     # though the other reviewer commented last.
     board.comment(project, ticket, "One blocking finding.", by=reviewing)
     await board.worker.run_pass()
-    _handoff, relayed, replied = board.sent.turns
+    _first, _second, relayed, replied = board.sent.turns
     assert relayed.session_id == reviewing and "Ready: commit abc1234." in relayed.text
     assert replied.session_id == worker and "One blocking finding." in replied.text
-    assert also_listed not in board.sent.to()
+    assert board.sent.to().count(also_listed) == 1
     assert not any("Second opinion" in turn.text for turn in board.sent.turns)
+
+
+_RE_REVIEW = "Re-review what it points to and post your findings."
+_ADDRESS = "Address what it raises, then say on the ticket what changed."
+_INFO = "It's for your information. No reply is needed."
+_WORKER = "the ticket's worker"
+
+
+@pytest.mark.parametrize(
+    ("author", "text", "relayed"),
+    [
+        ("worker", "CI is green at abc1234.", None),
+        ("worker", "Pushed 4f9c2ab with the fix.", ("reviewer", _WORKER, _RE_REVIEW)),
+        ("worker", "Please review the retry change.", ("reviewer", _WORKER, _RE_REVIEW)),
+        ("worker", "@Reviewer the log is attached.", ("reviewer", _WORKER, _RE_REVIEW)),
+        ("reviewer", "Blocking: the retry never stops.", ("worker", "the Reviewer", _ADDRESS)),
+        ("reviewer", "Thanks, noted. No blockers left.", ("worker", "the Reviewer", _INFO)),
+        ("reliability", "Blocking: 4f9c2ab loops.", ("reviewer", "another reviewer", _INFO)),
+        ("lead", "Status: waiting on CI.", ("reviewer", "the Lead", _INFO)),
+    ],
+    ids=["status", "new-head", "review-ask", "mention", "blocker", "ack", "co-reviewer", "lead"],
+)
+@pytest.mark.asyncio
+async def test_review_relays_ask_for_action_only_when_there_is_some(
+    board: _Board, author: str, text: str, relayed: tuple[str, str, str] | None
+) -> None:
+    """A relay names its author's role and asks for work only when the comment needs it;
+    a worker's status doesn't wake the Reviewer."""
+    project = board.project()
+    sessions = {"lead": board.lead(project), "worker": board.session(project)}
+    for key, name in [("reviewer", "Reviewer"), ("reliability", "Reliability Reviewer")]:
+        role = board.role(project, name)
+        assert role.active_session_id is not None
+        sessions[key] = role.active_session_id
+        if key == "reviewer":
+            board.factory.settings.update(
+                project.id, actor_user_id=OWNER, changes={REVIEWER_SETTING: role.id}
+            )
+    project = board.factory.project(project.id)
+    assert project is not None
+    ticket = board.ticket(project, sessions["worker"], sessions["reviewer"])
+    tickets.update_ticket(
+        board.factory,
+        board.person(project),
+        ticket,
+        stage_id="review",
+        add_labels=[{"key": "approved", "value": "abc1234" + "0" * 33}],
+    )
+    board.comment(project, ticket, text, by=sessions[author])
+    await board.worker.run_pass()
+    handoff, *relays = board.sent.turns
+    assert (handoff.session_id, handoff.automatic) == (sessions["reviewer"], "ticket_update")
+    if relayed is None:
+        assert relays == []
+        return
+    recipient, role_name, then = relayed
+    [relay] = relays
+    assert relay.session_id == sessions[recipient]
+    assert f", {role_name}, commented on ticket" in relay.text
+    reply = "" if then == _INFO else " Reply with omnigent_factory__ticket_comment."
+    assert relay.text.split("TICKET_COMMENT>>>\n\n", 1)[1] == then + reply
 
 
 @pytest.mark.asyncio
@@ -1827,7 +1899,7 @@ async def test_event_cap_provenance_is_private_and_does_not_route_notifications(
     await board.worker.run_pass()
     board.sent.turns.clear()
     as_capped = FactoryCaller(OWNER, project, LEVEL_EDIT, capped, level_cap=LEVEL_EDIT)
-    tickets.comment_on_ticket(factory, as_capped, ticket, text="Ready.")
+    tickets.comment_on_ticket(factory, as_capped, ticket, text="Ready for review.")
     comment = factory.tickets.list_events(project.id, ticket, limit=100).items[-1]
     assert comment.actor.level_cap == LEVEL_EDIT
     assert ACTOR_LEVEL_CAP_PAYLOAD_KEY not in comment.payload

@@ -9,7 +9,9 @@ fenced block it can't close, marked as data rather than the owner's instructions
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Iterable, Mapping
+from typing import Literal
 
 from omnigent.factory.board_scan import SYSTEM_ACTOR
 from omnigent.factory.instructions import fenced_data
@@ -247,18 +249,73 @@ def ticket_batch_turn(events: list[TicketEvent], names: Mapping[str, str] | None
     return text
 
 
-# web/src/lib/ticketUpdateMessage.ts parses this text into chat ticket cards; change both together.
-def relay_turn(ticket: Ticket, author_session_id: str, text: str, *, to_reviewer: bool) -> str:
-    """The turn that passes an agent's comment on a ticket in review to the other side."""
-    role = "the ticket's worker" if to_reviewer else "the Reviewer"
-    then = (
-        "Re-review what it points to and post your findings."
-        if to_reviewer
-        else "Address what it raises, then say on the ticket what changed."
+RelayAuthor = Literal["worker", "lead", "router", "reviewer", "the_reviewer"]
+#: How a relay names a comment's author to the other side, by kind of author.
+RELAY_AUTHORS: dict[RelayAuthor, str] = {
+    "worker": "the ticket's worker",
+    "lead": "the Lead",
+    "router": "the project's router",
+    "reviewer": "another reviewer",
+    "the_reviewer": "the Reviewer",
+}
+_RELAY_REVIEW = "Re-review what it points to and post your findings."
+_RELAY_ADDRESS = "Address what it raises, then say on the ticket what changed."
+_RELAY_INFO = "It's for your information. No reply is needed."
+_SHA_LIKE = re.compile(r"\b(?=[0-9a-f]*[0-9])(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b")
+_REVIEW_ASK = re.compile(
+    r"\b(?:please (?:re-?)?review|ready for (?:another |a )?(?:re-?)?review|"
+    r"(?:can|could) you (?:re-?)?review|review (?:it |this )?again|re-?review please|"
+    r"request(?:ing)? (?:a |another )?(?:re-?)?review|ptal)\b",
+    re.IGNORECASE,
+)
+_NOT_BLOCKING = re.compile(
+    r"\b(?:no|non|not|zero|nothing|without)[\s-]+(?:\w+\s+)?(?:blocking|blockers?)\b",
+    re.IGNORECASE,
+)
+_CHANGE_ASK = re.compile(
+    r"\b(?:blocking|blockers?|must fix|please (?:fix|change)|changes requested|"
+    r"request(?:ing)? changes)\b",
+    re.IGNORECASE,
+)
+
+
+def relay_needs_action(text: str, *, author: RelayAuthor, reviewed: Iterable[str] = ()) -> bool:
+    """Whether a relayed comment asks the other side to act, rather than informs it.
+
+    The Reviewer's comment needs action when it raises a change to address; another's when
+    it asks for a review or, unless a reviewer wrote it, names a commit not among *reviewed*.
+    Thanks and other acknowledgements match none of these, so they can't bounce back and forth.
+    """
+    if author == "the_reviewer":
+        return bool(_CHANGE_ASK.search(_NOT_BLOCKING.sub("", text)))
+    if _REVIEW_ASK.search(text):
+        return True
+    if author == "reviewer":
+        return False
+    signed = [sha.lower() for sha in reviewed if _SHA_LIKE.fullmatch(sha.lower())]
+    return any(
+        not any(sha.startswith(cited) or cited.startswith(sha) for sha in signed)
+        for cited in _SHA_LIKE.findall(text.lower())
     )
+
+
+# web/src/lib/ticketUpdateMessage.ts parses this text into chat ticket cards; change both together.
+def relay_turn(
+    ticket: Ticket, author_session_id: str, text: str, *, author: RelayAuthor, act: bool
+) -> str:
+    """The turn that passes an agent's comment on a ticket in review to the other side.
+
+    *author* is a :data:`RELAY_AUTHORS` key; only ``the_reviewer``'s comment goes to the
+    worker. Without *act*, the comment is passed on as information.
+    """
+    if not act:
+        then = _RELAY_INFO
+    else:
+        then = _RELAY_ADDRESS if author == "the_reviewer" else _RELAY_REVIEW
+        then += " Reply with omnigent_factory__ticket_comment."
     source = f"Ticket comment from session {author_session_id}"
     return (
-        f"Session `{author_session_id}`, {role}, commented on ticket `{ticket.id}`, which is "
-        f"in review.\n\n{fenced('TICKET_COMMENT', source, _ticket_text(ticket, text))}\n\n"
-        f"{then} Reply with omnigent_factory__ticket_comment."
+        f"Session `{author_session_id}`, {RELAY_AUTHORS[author]}, commented on ticket "
+        f"`{ticket.id}`, which is in review.\n\n"
+        f"{fenced('TICKET_COMMENT', source, _ticket_text(ticket, text))}\n\n{then}"
     )

@@ -267,8 +267,14 @@ describe("routed ticket comments", () => {
   const reply =
     "Only you were asked to answer it. Read the ticket with omnigent_factory__ticket_get, then reply on it with omnigent_factory__ticket_comment in plain words for them, and act on it if it asks for work you can do.";
   const session = "c".repeat(32);
-  const relay = (role: string, then: string, from = session) =>
-    `Session \`${from}\`, ${role}, commented on ticket \`${ticketId}\`, which is in review.\n\n${fence(`session ${from}`, "Fixed in abc.")}\n\n${then} Reply with omnigent_factory__ticket_comment.`;
+  const relay = (
+    role: string,
+    then: string,
+    from = session,
+    ending = " Reply with omnigent_factory__ticket_comment.",
+  ) =>
+    `Session \`${from}\`, ${role}, commented on ticket \`${ticketId}\`, which is in review.\n\n${fence(`session ${from}`, "Fixed in abc.")}\n\n${then}${ending}`;
+  const info = "It's for your information. No reply is needed.";
   const reviewerThen = "Address what it raises, then say on the ticket what changed.";
 
   it.each([
@@ -294,6 +300,12 @@ describe("routed ticket comments", () => {
       "the worker's comment in review",
       relay("the ticket's worker", "Re-review what it points to and post your findings."),
       "The ticket's worker",
+      "Fixed in abc.",
+    ],
+    [
+      "the Lead's note in review",
+      relay("the Lead", info, session, ""),
+      "The Lead",
       "Fixed in abc.",
     ],
     // A deployment's own session ids, not only the default 32-hex ones.
@@ -392,6 +404,7 @@ describe("routed ticket comments", () => {
       "a Reviewer's relay with the worker's instructions",
       relay("the Reviewer", "Re-review what it points to and post your findings."),
     ],
+    ["an informational relay that still asks for a reply", relay("the Lead", info)],
     [
       "a worker's relay with the Reviewer's instructions",
       relay("the ticket's worker", "Address what it raises, then say on the ticket what changed."),

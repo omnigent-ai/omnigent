@@ -89,12 +89,15 @@ from omnigent.factory.responder import (
     MENTIONED_AWAY,
     ROUTER,
     WORKER,
+    RelayAuthor,
     comment_turn,
+    relay_needs_action,
     relay_turn,
     responder_order,
     review_turn,
     ticket_batch_turn,
 )
+from omnigent.factory.signoffs import APPROVED_LABEL, label_values
 from omnigent.factory.stages import project_stages, review_stage
 from omnigent.factory.ticket_store import (
     HANDOFF_PAYLOAD_KEY,
@@ -359,6 +362,27 @@ def _routine_stage(settings: Mapping[str, Any], stage_id: object) -> bool:
 def _sender_names(roles: Mapping[str, ProjectIdentity]) -> dict[str, str]:
     """Each role's active session, by id, so a digest names its senders."""
     return {role.active_session_id: role.name for role in roles.values() if role.active_session_id}
+
+
+#: Labels whose value names a commit someone already signed off on, so it isn't a new head.
+_REVIEWED_LABELS = (APPROVED_LABEL, "gate-ok")
+
+
+def _relay_author(
+    roles: Mapping[str, ProjectIdentity], session_id: str, router_id: str | None
+) -> RelayAuthor:
+    """Which :data:`RELAY_AUTHORS` kind wrote a comment relayed to the Reviewer.
+
+    A role named as a reviewer that isn't one of the project's reviewers still reviews.
+    """
+    role = next((role for role in roles.values() if role.active_session_id == session_id), None)
+    if role is None:
+        return "worker"
+    if role.is_lead:
+        return "lead"
+    if role.id == router_id:
+        return "router"
+    return "reviewer" if "review" in role.name.lower() else "worker"
 
 
 class _HopRoles:
@@ -1806,8 +1830,8 @@ class FactoryNotifications:
     def _review(
         self, project: Project, ticket: Ticket, event: TicketEvent, load_roles: _HopRoles
     ) -> _Plan | int:
-        """Hand a ticket moving into review to the Reviewer, or pass an agent's comment
-        on it between the Reviewer and the worker."""
+        """Hand a ticket moving into review to each listed reviewer, or pass an agent's
+        comment on it between the first reviewer and the worker."""
         settings = factory_settings(project.config)
         stage = review_stage(settings, project_stages(settings))
         reviewer_ids = reviewer_identities(settings)
@@ -1818,35 +1842,57 @@ class FactoryNotifications:
         moved_in = event.kind == "updated" and moved_to == stage.id
         if not moved_in and (event.kind != "comment" or ticket.stage_id != stage.id):
             return NOTIFICATION_DIGEST_PENDING
-        reviewer = self._role_session(
-            project, self._runtime.identities.get_identity(project.id, reviewer_ids[0])
-        )
         author = event.actor.session_id
-        if reviewer is not None and author == reviewer.id and moved_in:
-            return NOTIFICATION_DIGEST_PENDING
         if moved_in:
-            deliveries = [_Delivery(reviewer, review_turn(ticket, stage.name))] if reviewer else []
+            # Each listed reviewer gets the handoff; a single reviewer needs no role listing.
+            if len(reviewer_ids) == 1:
+                identity = self._runtime.identities.get_identity(project.id, reviewer_ids[0])
+                first = self._role_session(project, identity)
+                sessions = [first] if first is not None else []
+            else:
+                sessions = list(
+                    self._reviewer_sessions(project, reviewer_ids, load_roles).values()
+                )
+            deliveries = [
+                _Delivery(session, review_turn(ticket, stage.name))
+                for session in sessions
+                if session.id != author
+            ]
+            if not deliveries and sessions:
+                return NOTIFICATION_DIGEST_PENDING
             return _Plan([deliveries], automatic="ticket_update")
         assert author is not None
+        # A relay names its author's role, so it reads the pass's role listing.
+        roles = load_roles()
+        reviewer = self._role_session(project, roles.get(reviewer_ids[0]))
         # The other listed reviewers aren't workers. What they write isn't relayed to the
         # first reviewer, just as the first reviewer's own comments aren't.
         also_reviewing = self._reviewer_sessions(project, reviewer_ids[1:], load_roles)
         if author in also_reviewing:
             return NOTIFICATION_DIGEST_PENDING
+        text = str(event.payload.get("text") or "")
+        router_id = effective_router(settings, list(roles))
+        if reviewer is None or author != reviewer.id:
+            kind = _relay_author(roles, author, router_id)
+            signed = label_values(ticket.labels)
+            reviewed = [signed.get(key, "") for key in _REVIEWED_LABELS]
+            names = {role.id: role.name for role in roles.values()}
+            act = relay_needs_action(text, author=kind, reviewed=reviewed) or (
+                reviewer_ids[0] in mentioned_roles(text, names)
+            )
+            # A worker's status in review waits for a new head or an ask to wake the Reviewer.
+            if (kind == "worker" and not act) or not self._relay_allowed(event):
+                return NOTIFICATION_DIGEST_PENDING
+            turn = relay_turn(ticket, author, text, author=kind, act=act)
+            return _Plan([[_Delivery(reviewer, turn)]] if reviewer is not None else [], relay=True)
         if not self._relay_allowed(event):
             return NOTIFICATION_DIGEST_PENDING
-        text = str(event.payload.get("text") or "")
-        if reviewer is None or author != reviewer.id:
-            turn = relay_turn(ticket, author, text, to_reviewer=True)
-            return _Plan([[_Delivery(reviewer, turn)]] if reviewer is not None else [], relay=True)
         comments = self._runtime.tickets.recent_events(
             project.id, ticket.id, "comment", before=event.position, limit=_RECENT_COMMENTS
         )
-        turn = relay_turn(ticket, author, text, to_reviewer=False)
-        roles = load_roles()
-        router = self._role_session(
-            project, roles.get(effective_router(settings, list(roles)) or "")
-        )
+        act = relay_needs_action(text, author="the_reviewer")
+        turn = relay_turn(ticket, author, text, author="the_reviewer", act=act)
+        router = self._role_session(project, roles.get(router_id or ""))
         excluded = {reviewer.id, router.id if router is not None else None, *also_reviewing}
         tiers = self._worker_tiers(
             project,
@@ -1860,16 +1906,16 @@ class FactoryNotifications:
 
     def _reviewer_sessions(
         self, project: Project, identity_ids: Sequence[str], load_roles: _HopRoles
-    ) -> set[str]:
-        """The live sessions of the listed reviewers *identity_ids*. Nothing is read when
-        there are none, as in a project with a single reviewer."""
+    ) -> dict[str, Conversation]:
+        """The live sessions of the listed reviewers *identity_ids*, by id and in order.
+        Nothing is read when there are none, as in a project with a single reviewer."""
         if not identity_ids:
-            return set()
+            return {}
         roles = load_roles()
         sessions = [
             self._role_session(project, roles.get(identity_id)) for identity_id in identity_ids
         ]
-        return {session.id for session in sessions if session is not None}
+        return {session.id: session for session in sessions if session is not None}
 
     def _relay_allowed(self, event: TicketEvent) -> bool:
         now = self._clock()
