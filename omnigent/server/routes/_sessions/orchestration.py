@@ -366,6 +366,7 @@ from omnigent.server.routes._sessions.helpers import (
     _handle_advise_models_mcp,
     _HostRunnerStopAttempt,
     _inheritable_parent_runner_id,
+    _inherited_parent_acp_permission_mode,
     _inherited_parent_permission_launch_args,
     _invalidate_runner_backed_snapshot_state,
     _is_acp_executor_harness,
@@ -15942,13 +15943,28 @@ async def _create_session_from_existing_agent(
     initial_labels.update(project_resolution.launch_labels)
     initial_labels.update(getattr(request.state, "role_launch_labels", None) or {})
     # A client's ACP label was dropped by _reject_server_reserved_label_seed; the mode is
-    # the validated permission_mode.
+    # the validated permission_mode or the parent's.
     from omnigent.native.permission_modes import (
         ACP_PERMISSION_MODE_LABEL_KEY,
         ACP_PERMISSION_MODES,
     )
 
     acp_permission_mode = body.permission_mode
+    # A sub-agent nothing configured starts in its parent's mode; its spec's own mode wins.
+    if (
+        acp_permission_mode is None
+        and inherits_modes
+        and needs_launch_args_from_spec
+        and _spec_leaves_permission_mode_open(own_spec)
+    ):
+        acp_permission_mode = await asyncio.to_thread(
+            _inherited_parent_acp_permission_mode,
+            _parent_for_routing,
+            selected_harness,
+            child_host_id=body.host_id,
+            shares_parent_runner=parent_runner_id is not None,
+            conversation_store=conversation_store,
+        )
     if acp_permission_mode is not None and selected_harness in ACP_PERMISSION_MODES:
         initial_labels[ACP_PERMISSION_MODE_LABEL_KEY] = acp_permission_mode
     if role_session is not None and role_session.started_by is not None:
