@@ -648,9 +648,9 @@ def create_worktree(
         :data:`WORKTREE_CREATE_BUDGET_S`.
     :returns: The worktree root, branch, and relocated selected directory.
     :raises WorktreeError: If the branch name is invalid, the path is
-        not a git repo, the base ref can't be resolved, or
-        ``git worktree add`` fails (e.g. the branch already exists in
-        create mode, is missing or still checked out in
+        not a git repo, the base ref can't be resolved, the branch can't
+        be created (e.g. it already exists), or ``git worktree add`` fails
+        (e.g. the branch is missing or still checked out in
         existing-branch mode).
     """
     budget_s = WORKTREE_CREATE_BUDGET_S if timeout_s is None else timeout_s
