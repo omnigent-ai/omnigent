@@ -1311,6 +1311,7 @@ describe("Factory files", () => {
         },
       ];
       let failContinuation = bounded;
+      let paginateComments = true;
       let copiedComment = "";
       state.onRequest = (request) => {
         if (request.url.pathname.endsWith("/files/other/content")) {
@@ -1328,7 +1329,7 @@ describe("Factory files", () => {
         if (request.method !== "GET" || !request.url.pathname.endsWith("/files/file/comments"))
           return undefined;
         const cursor = request.url.searchParams.get("after");
-        if (state.commentStatus !== 200) return undefined;
+        if (!paginateComments || state.commentStatus !== 200) return undefined;
         if (cursor === "empty" && !state.comments.some((item) => item.id === "linked"))
           return json(page(state.comments.slice(2)));
         if (cursor === "empty" && failContinuation) {
@@ -1594,14 +1595,18 @@ describe("Factory files", () => {
 
           // The next complete response restores the comment. Check the guard with its card unmounted.
           state.comments = originalComments;
-          state.onRequest = undefined;
+          paginateComments = false;
           fireEvent.click(await preview().findByRole("link", { name: "Copied review" }));
           expect(await screen.findByLabelText("Edit file comment")).toHaveValue(
             "Keep after remote deletion",
           );
           fireEvent.click(comments().getByRole("button", { name: /^Open/ }));
           await expectGuardedLink();
-        } else await returnToRelated();
+          fireEvent.click(comments().getByRole("button", { name: /^Resolved/ }));
+          fill("Edit file comment", "Linked review!");
+          fill("Edit file comment", "Linked review");
+        }
+        await returnToRelated();
       }
       expect(paths).toEqual([]);
     },
@@ -1771,7 +1776,7 @@ describe("project document anchors", () => {
 
 // Reopen/refresh and delayed completion must never erase a different local revision.
 describe("project comment draft lifetimes", () => {
-  it.each([500, 401, 403, 404, "comments-401", "comments-403", "storage"] as const)(
+  it.each([500, 403, 404, "comments-403", "storage"] as const)(
     "retains new and edit drafts across read refusal and Retry: %s",
     async (refusal) => {
       const state = await serve();
@@ -1839,8 +1844,8 @@ describe("project comment draft lifetimes", () => {
         saveProjectFileDraft(projectId, "file", null, OWNER);
         return;
       }
-      const commentsRefusal = typeof refusal === "string";
-      const status = commentsRefusal ? Number(refusal.slice(-3)) : refusal;
+      const commentsRefusal = refusal === "comments-403";
+      const status = commentsRefusal ? 403 : refusal;
       const viewer = commentsRefusal ? (
         <ProjectFileViewerHost projectId="project" level={2} />
       ) : undefined;

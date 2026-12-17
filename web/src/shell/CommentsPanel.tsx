@@ -647,6 +647,10 @@ interface CommentCardProps {
   now: Date;
 }
 
+export function hasPendingCommentEdit(editBody: string | undefined, currentBody: string) {
+  return editBody !== undefined && editBody !== currentBody;
+}
+
 function CommentCard({
   pendingEdits,
   editDraft,
@@ -669,7 +673,7 @@ function CommentCard({
   // A restored draft seeds the edit, so the unsaved-edit guard counts it too.
   const [editBody, setEditBody] = useState(editDraft ?? c.body);
   useLayoutEffect(() => {
-    if (!pendingEdits || !editing || editBody === c.body) return;
+    if (!pendingEdits || !editing || !hasPendingCommentEdit(editBody, c.body)) return;
     pendingEdits.add(c.id);
     return () => {
       pendingEdits.delete(c.id);

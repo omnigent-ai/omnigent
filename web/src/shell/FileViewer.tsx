@@ -183,7 +183,7 @@ import {
   isPdfFile,
   openHtmlArtifactInNewTab,
 } from "./codeViewerHelpers";
-import { CommentsPanel, type ActiveSelection } from "./CommentsPanel";
+import { CommentsPanel, hasPendingCommentEdit, type ActiveSelection } from "./CommentsPanel";
 import { isDataTablePath, isSpreadsheetPath } from "./dataTable";
 import { isVegaLitePath } from "@/components/charts/vegaLiteSpec";
 import { useScrollRestore } from "./useScrollRestore";
@@ -841,7 +841,7 @@ function FileViewerBody({
       const edits = savedDraftRef.current?.edits;
       if (!edits) return false;
       return completeComments
-        ? completeComments.some(({ id }) => edits[id]?.trim())
+        ? completeComments.some(({ id, body }) => hasPendingCommentEdit(edits[id], body))
         : Object.values(edits).some((body) => body.trim());
     };
     return () => {
