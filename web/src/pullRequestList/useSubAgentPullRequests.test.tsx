@@ -259,7 +259,7 @@ describe("useSubAgentPullRequests failed reads", () => {
     const names = [...(result.current?.merge.sources.values() ?? [])].map(
       (source) => source.session?.name,
     );
-    expect(names).toEqual(expect.arrayContaining(["child-a", "Check login"]));
+    expect(names).toEqual(expect.arrayContaining(["child-a", "Check login · auth"]));
     expect(names.some((name) => name?.startsWith("untitled:"))).toBe(false);
   });
 
