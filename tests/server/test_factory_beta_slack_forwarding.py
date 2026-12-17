@@ -515,6 +515,7 @@ async def test_slack_reply_instructions_in_forward_and_slot(
     from omnigent.factory.beta.slack_threads import slot_tool
     from omnigent.factory.beta.tools import BetaToolCall
     from omnigent.server.session_orchestration import orchestration_message
+    from omnigent.tools.builtins.session_message import SESSION_MESSAGE_ORIGIN
 
     env = manager
     if reply_as_bot is not None:
@@ -551,6 +552,7 @@ async def test_slack_reply_instructions_in_forward_and_slot(
     forwarded = orchestration_message(env.source, "Please investigate.", context=context)
     assert forwarded.data == {
         "role": "user",
+        "origin": SESSION_MESSAGE_ORIGIN,
         "content": [
             {
                 "type": "input_text",

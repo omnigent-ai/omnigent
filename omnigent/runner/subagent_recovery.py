@@ -35,6 +35,7 @@ from omnigent.runner.subagent_work import (
     subagent_follow_up_can_start,
     undelivered_subagent_dispatch_id,
 )
+from omnigent.util.http_retry import wait_out_rate_limits
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 _logger = logging.getLogger("omnigent.runner.app")
@@ -127,8 +128,10 @@ def build_subagent_recovery(
         :returns: ``False`` only for a parent the server reports gone or archived.
         """
         try:
-            resp = await server_client.get(
-                f"/v1/sessions/{parent_id}", params=_SESSION_METADATA_PARAMS, timeout=10.0
+            resp = await wait_out_rate_limits(
+                lambda: server_client.get(
+                    f"/v1/sessions/{parent_id}", params=_SESSION_METADATA_PARAMS, timeout=10.0
+                )
             )
             if resp.status_code == 404:
                 return False
