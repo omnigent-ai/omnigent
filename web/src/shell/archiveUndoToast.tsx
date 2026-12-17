@@ -41,12 +41,25 @@ let batchStartedAtMs: number | null = null;
 // app-level client, so the latest one correctly unarchives the whole batch.
 let activeQueryClient: QueryClient | null = null;
 let activeNavigate: NavigateFn | null = null;
+// Closes the pill at the batch's absolute deadline. Sonner pauses its own
+// countdown while the pointer rests on the pill, so it alone can't enforce it.
+let deadlineTimer: ReturnType<typeof setTimeout> | null = null;
 
 function clearBatch(): void {
   batched = [];
   batchStartedAtMs = null;
   activeQueryClient = null;
   activeNavigate = null;
+  if (deadlineTimer !== null) {
+    clearTimeout(deadlineTimer);
+    deadlineTimer = null;
+  }
+}
+
+function closeAtDeadline(): void {
+  deadlineTimer = null;
+  clearBatch();
+  toast.dismiss(ARCHIVE_UNDO_TOAST_ID);
 }
 
 function runUndo(): void {
@@ -81,7 +94,8 @@ function runViewArchived(): void {
  * shortens the remaining time toward it. So the pill can't outlive the
  * earliest-archived session's server teardown grace and offer an Undo for a
  * runner already stopped. An archive arriving after the deadline starts a FRESH
- * batch rather than extending the expiring one.
+ * batch rather than extending the expiring one. The deadline holds even while
+ * the pointer rests on the pill, and its close button dismisses it at once.
  */
 export function showArchiveUndoToast(
   queryClient: QueryClient,
@@ -94,8 +108,9 @@ export function showArchiveUndoToast(
   // has hit its absolute deadline — a late archive must not join a batch whose
   // pill is expiring, or it would extend an Undo past the server grace.
   if (batchStartedAtMs === null || now - batchStartedAtMs >= ARCHIVE_UNDO_MAX_LIFETIME_MS) {
-    batched = [];
+    clearBatch();
     batchStartedAtMs = now;
+    deadlineTimer = setTimeout(closeAtDeadline, ARCHIVE_UNDO_MAX_LIFETIME_MS);
   }
   activeQueryClient = queryClient;
   activeNavigate = navigate;
@@ -119,6 +134,7 @@ export function showArchiveUndoToast(
     duration: remaining,
     action: { label: "Undo", onClick: runUndo },
     cancel: { label: "View archived", onClick: runViewArchived },
+    closeButton: true,
     testId: "archive-undo-toast-item",
     onAutoClose: clearBatch,
     onDismiss: clearBatch,

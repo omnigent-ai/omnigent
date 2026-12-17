@@ -421,7 +421,11 @@ the header menu), and each place is a separate entry point.
   decides so), archiving also stops the managed sandbox when no other session
   uses it (another session on the host, or a side chat or sub-agent of the
   session, keeps it running); the next message after an unarchive resumes it,
-  unless the managed sandbox reaper has terminated it by then.
+  unless the managed sandbox reaper has terminated it by then. Each archive
+  shows an "Archived N sessions" pill with Undo and View archived; archives in
+  quick succession merge into it. It closes within 5 seconds of the first
+  archive, even while the pointer rests on it, and its × closes it at once
+  without undoing.
 - `row-quick-actions`: on non-touch desktop clients with a sidebar narrower than
   320px, hovering a row immediately opens Pin, Archive and the "…" menu in a
   panel beside it. The same panel expands to session details after the usual
@@ -1811,7 +1815,8 @@ feature overrides cannot enable unavailable ticket routes.
 - **`unarchive`, Undo toast:**
   `tests/e2e_ui/sessions/test_sidebar_lifecycle.py::test_sidebar_session_organization_round_trip`
   archives two sessions and restores both to Mine through Undo, including after
-  a reload.
+  a reload. The pill's × and its 5-second close while hovered have web unit
+  coverage in `web/src/shell/archiveUndoToast.test.tsx`.
 - **`delete`:**
   `tests/e2e_ui/sessions/test_sidebar_delete.py::test_delete_session_removes_row_and_from_store`,
   `tests/e2e_ui/sessions/test_sidebar_bulk_actions.py::test_bulk_delete_removes_sessions`

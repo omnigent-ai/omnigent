@@ -1,6 +1,7 @@
 // Tests for the post-archive Undo toast. Contract: archives in quick succession
 // merge into ONE toast whose count updates live, Undo unarchives the whole merged
-// batch via undoArchiveConversations, and "View archived" navigates to Settings.
+// batch via undoArchiveConversations, "View archived" navigates to Settings, and
+// the close button or the batch deadline (even while hovered) closes the pill.
 // The batch is module state, so it's reset between cases and leftover toasts are
 // dismissed.
 
@@ -206,6 +207,65 @@ describe("showArchiveUndoToast", () => {
       await vi.advanceTimersByTimeAsync(500);
     });
     expect(screen.queryByText(/^Archived/)).not.toBeInTheDocument();
+  });
+
+  it("dismisses via the close button without undoing, and drops the batch", async () => {
+    mountToaster();
+    await show(["a", "b"]);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    screen.getByText("Archived 2 sessions");
+    act(() => {
+      fireEvent.click(screen.getByRole("button", { name: "Close toast" }));
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(500);
+    });
+    expect(screen.queryByText(/^Archived/)).not.toBeInTheDocument();
+    expect(mocks.undoArchiveConversations).not.toHaveBeenCalled();
+
+    // The dismissed batch is gone: the next archive's Undo covers only itself.
+    await show(["c"]);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    screen.getByText("Archived 1 session");
+    act(() => {
+      fireEvent.click(screen.getByRole("button", { name: "Undo" }));
+    });
+    expect(mocks.undoArchiveConversations).toHaveBeenLastCalledWith(queryClient, convs("c"));
+  });
+
+  it("closes at the batch deadline even while the pointer rests on the pill", async () => {
+    mountToaster();
+    await show(["a"]);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    // Hovering pauses Sonner's own 3s countdown.
+    fireEvent.mouseMove(screen.getByText("Archived 1 session"));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4000);
+    });
+    expect(screen.getByText("Archived 1 session")).toBeInTheDocument();
+
+    // The 5s deadline from the archive still closes it, and drops the batch.
+    // Advance in two steps: Sonner schedules its unmount from an effect.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1100);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(500);
+    });
+    expect(screen.queryByText(/^Archived/)).not.toBeInTheDocument();
+    await show(["b"]);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByText("Archived 1 session")).toBeInTheDocument();
   });
 
   it("bounds the merged pill by an absolute deadline instead of resetting it", async () => {
