@@ -2352,6 +2352,17 @@ def _probe_codex_model_catalog(
     )
 
 
+def _parse_debug_models_stdout(stdout: str) -> object:
+    """Parse ``codex debug models`` JSON, skipping a launcher wrapper's banner lines before it."""
+    try:
+        return json.loads(stdout)
+    except ValueError:
+        start = stdout.find("\n{")
+        if start < 0:
+            raise
+        return json.loads(stdout[start + 1 :])
+
+
 def _run_codex_debug_models(
     argv: Sequence[str],
     *,
@@ -2378,7 +2389,7 @@ def _run_codex_debug_models(
         )
         return None
     try:
-        catalog = json.loads(completed.stdout)
+        catalog = _parse_debug_models_stdout(completed.stdout)
     except ValueError as exc:
         logger.warning("could not parse the codex model catalog (%s)", exc)
         return None

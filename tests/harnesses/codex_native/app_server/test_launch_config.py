@@ -905,6 +905,8 @@ async def test_start_without_catalog_snapshot_checks_the_live_models(
                     ]
                 }
             }
+        if method == "config/read":
+            return {"result": {"config": {}}}
         assert method == "config/batchWrite"
         if write_failure in ("rejected", "unwritable"):
             raise app_server.CodexAppServerResponseError(
@@ -970,6 +972,8 @@ async def test_start_without_catalog_snapshot_checks_the_live_models(
                     ],
                 },
             ),
+            # Codex may inherit a provider here, so its effective config is attributed.
+            call("config/read", {"includeLayers": False, "cwd": str(tmp_path)}),
         ]
         assert (source_home / "config.toml").read_text() == original
         assert not (private_home / "config.toml").is_symlink()
