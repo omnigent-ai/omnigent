@@ -22,7 +22,9 @@ import {
   withoutSandboxHosts,
 } from "./useHosts";
 import * as host from "@/lib/host";
+import * as capabilities from "@/lib/capabilities";
 import { applyHarnessFixResult } from "@/lib/harnessFix";
+import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import { ApiError } from "@/lib/sessionsApi";
 
 const fetchMock = vi.fn();
@@ -500,6 +502,79 @@ describe("useHosts", () => {
       vi.useRealTimers();
     }
   });
+
+  it("polls /v1/hosts at a host-supplied interval", async () => {
+    // A positive host value replaces the 60 s default poll.
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    host.setOmnigentHostConfig({ pollIntervals: { hosts: 10 } });
+    fetchMock.mockImplementation(async () => mockResponse({ hosts: [] }));
+    try {
+      const { result } = renderHook(() => useHosts(), { wrapper });
+      await waitFor(() => expect(result.current.isSuccess).toBe(true));
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      await act(async () => vi.advanceTimersByTimeAsync(10_000));
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    } finally {
+      host.setOmnigentHostConfig({});
+      vi.useRealTimers();
+    }
+  });
+
+  it("uses a safety refresh with healthy push and resumes polling after disconnect", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const connected = vi.spyOn(sessionUpdatesSocket, "isConnected").mockReturnValue(true);
+    vi.spyOn(capabilities, "reducedUiPollingEnabled").mockReturnValue(true);
+    fetchMock.mockImplementation(async () => mockResponse({ hosts: [] }));
+    try {
+      const { result, rerender } = renderHook(() => useHosts(), { wrapper });
+      await waitFor(() => expect(result.current.isSuccess).toBe(true));
+
+      await act(async () => vi.advanceTimersByTimeAsync(60_000));
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      await act(async () => vi.advanceTimersByTimeAsync(240_000));
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+
+      connected.mockReturnValue(false);
+      rerender();
+      await act(async () => vi.advanceTimersByTimeAsync(60_000));
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["flag disabled", "setup flow", "host override", "failed read"])(
+    "keeps the normal polling cadence for %s despite a connected stream",
+    async (scenario) => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      vi.spyOn(sessionUpdatesSocket, "isConnected").mockReturnValue(true);
+      vi.spyOn(capabilities, "reducedUiPollingEnabled").mockReturnValue(
+        scenario !== "flag disabled",
+      );
+      if (scenario === "host override")
+        host.setOmnigentHostConfig({ pollIntervals: { hosts: 10 } });
+      fetchMock.mockImplementation(async () =>
+        mockResponse({ hosts: [] }, scenario === "failed read" ? 503 : 200),
+      );
+      try {
+        const { result } = renderHook(
+          () => useHosts({ refetchOnFocus: scenario === "setup flow" }),
+          { wrapper },
+        );
+        await waitFor(() => expect(result.current.isFetching).toBe(false));
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+
+        await act(async () =>
+          vi.advanceTimersByTimeAsync(scenario === "host override" ? 10_000 : 60_000),
+        );
+        await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+      } finally {
+        host.setOmnigentHostConfig({});
+        vi.useRealTimers();
+      }
+    },
+  );
 
   it("shows a freshly fetched host in the pickers without another poll, sandbox hosts excluded", async () => {
     // The connect-a-machine poll and the harness fix dialog fetch the list on demand

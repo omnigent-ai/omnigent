@@ -204,6 +204,7 @@ export function FactoryTeamEditor({
   initialSelection = LEAD_IDENTITY_ID,
   reviewWorkflow,
   rulesRefusal = false,
+  routingStatus,
   onSelectionChange,
 }: {
   projectId: string;
@@ -217,6 +218,8 @@ export function FactoryTeamEditor({
   reviewWorkflow: boolean;
   /** Turns identity-route denials into the durable Rules refusal state. */
   rulesRefusal?: boolean;
+  /** Shown at the top of Routing, above the router and reviewer choices. */
+  routingStatus?: ReactNode;
   onSelectionChange?: (selection: string, replace?: boolean) => void;
 }) {
   const root = useRef<HTMLDivElement>(null);
@@ -407,6 +410,7 @@ export function FactoryTeamEditor({
               <p className="text-sm text-muted-foreground">
                 Who receives the board’s routed events, and who reviews changes.
               </p>
+              {routingStatus}
               <RoutingChoices
                 projectId={projectId}
                 identities={all}
@@ -1103,6 +1107,7 @@ function IdentityPane({
             agentId={agentId}
             agentSelectionSupported={agentSelectionSupported}
             ownerSet={identity.owner_set}
+            permission={identity}
             onAgentChange={(next) => {
               setAgentId(next);
               setSaved(null);

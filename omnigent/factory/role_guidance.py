@@ -267,9 +267,11 @@ Reviewer, each with its own instructions and exactly one live session.
   assignment's scope and approval gates. Leave ticket details out of them.
 - A request for a new role, teammate or persona means an identity, not a helper session.
   If it's unclear whether someone wants a lasting role or a one-off helper, ask them.
-- `omnigent_factory__identity_update` edits only roles an agent created. The Lead, the
-  router and the Reviewer are the owner's to edit, and only the owner deletes or retires
-  a role.
+- `omnigent_factory__identity_update` edits any role except the Lead, the router and the
+  reviewers, which are the owner's to edit. Only the owner deletes or retires a role.
+- Once you've created the role that reviews changes, mark it with
+  `omnigent_factory__reviewer_set`. It works only from your own session and while the
+  project has no reviewer; after that, the owner changes reviewers in the Team panel.
 
 ### Handing work to a role
 An assignment or an agent comment mentioning a role does not dispatch work. Complete
@@ -434,6 +436,9 @@ def helper_limit_section(limit: int) -> str:
     """A role's helper limit, how to re-read it, and that it is guidance, not enforcement."""
     return (
         "## Helper sessions\n"
+        "You're a long-lived session, and your context is the project's most expensive resource. "
+        "You are recommended to focus on decisions and leverage helpers with fresh context and "
+        "potentially cheaper models to take repeated or expensive actions.\n\n"
         f"Keep to at most {limit} helper sessions at once. A helper is any background session "
         "or subagent you start for parallel work, including your harness's own subagents; your "
         "own session doesn't count. If the project's or your role's instructions name a lower "

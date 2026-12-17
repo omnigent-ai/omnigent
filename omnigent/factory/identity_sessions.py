@@ -17,7 +17,7 @@ replaces a live identity session; this route resumes it.
 # annotations, which are local to the router factory, as real objects.
 import asyncio
 import logging
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import ExitStack, asynccontextmanager, nullcontext
 from dataclasses import replace
 from typing import Annotated, Any
@@ -41,7 +41,12 @@ from omnigent.factory.identity_store import (
 from omnigent.factory.module import gate
 from omnigent.factory.notifications import TurnActor, turn_level
 from omnigent.factory.runtime import FactoryRuntime, IdentityStart
-from omnigent.factory.session_overlay import identity_start_key, with_project_defaults
+from omnigent.factory.session_overlay import (
+    identity_start_key,
+    uses_sandbox_placement,
+    with_project_defaults,
+)
+from omnigent.harness_availability import harness_launch_availability
 from omnigent.native.native_coding_agents import NATIVE_CODING_AGENTS
 from omnigent.planes.api import (
     RoleSessionAuthority,
@@ -229,16 +234,34 @@ async def _adopt_role_session(
     return await _ready_role_session(factory, project_id, identity_id, started)
 
 
-def default_project_agent(request: Request, factory: FactoryRuntime) -> Agent | None:
-    """Choose the first registered native agent allowed by the server."""
+def default_project_agent(
+    request: Request,
+    factory: FactoryRuntime,
+    host_id: str | None,
+    *,
+    configured_harnesses: Mapping[str, object] | None,
+) -> tuple[Agent | None, list[str]]:
+    """Choose a native agent and report registered defaults blocked by the host."""
     suppressed = getattr(request.app.state, "suppressed_agent_names", ())
+    unavailable = []
     for native in NATIVE_CODING_AGENTS:
         if native.agent_name in suppressed:
             continue
+        available, _ = harness_launch_availability(
+            native.harness, configured_harnesses if host_id else None
+        )
+        if available is False:
+            unavailable.append(native)
+            continue
         agent = factory.agent_store.get_by_name(native.agent_name) if factory.agent_store else None
         if agent is not None and agent.operator_authored:
-            return agent
-    return None
+            return agent, []
+    blocked_harnesses = []
+    for native in unavailable:
+        agent = factory.agent_store.get_by_name(native.agent_name) if factory.agent_store else None
+        if agent is not None and agent.operator_authored:
+            blocked_harnesses.append(native.display_name)
+    return None, blocked_harnesses
 
 
 async def start_identity_session(
@@ -567,17 +590,38 @@ async def _start_identity_session(
         return identity
 
     snapshot = await asyncio.to_thread(check_existing_start)
+    from omnigent.server.routes._session_create_validation import (
+        saved_managed_repository,
+        server_sandbox_providers,
+    )
+
+    sandbox_providers = server_sandbox_providers(request)
 
     def settings_for(identity: ProjectIdentity) -> tuple[IdentityStart, Agent | None]:
+        # A role in a sandbox project gets its own sandbox, as a person's session there does.
+        managed = bool(sandbox_providers) and uses_sandbox_placement(
+            identity.session_overrides, project.config
+        )
         start, agent = factory.identity_session_settings(
             project,
             identity.id,
             explicit={"project_id", "project_identity_id", "title"},
             source_session_id=caller.source_session_id,
+            managed=managed,
             identity=identity,
             check_live=False,
         )
         fields = dict(start.fields)
+        if managed:
+            # A sandbox clones the project's repository; it has no host path or worktree.
+            for field in ("workspace", "git"):
+                fields.pop(field, None)
+            fields["host_type"] = "managed"
+            if (repository := saved_managed_repository(project.config)) is not None:
+                fields["workspaces"] = [repository]
+            provider = project.config.get("sandbox_provider")
+            if isinstance(provider, str) and provider in sandbox_providers:
+                fields["sandbox_provider"] = provider
         configured = fields.get("agent_id") or project.config.get("agent_id")
         if not configured:
             if identity.agent_id is not None:
@@ -586,12 +630,15 @@ async def _start_identity_session(
                     code=ErrorCode.FACTORY_ROLE_AGENT_REQUIRED,
                 )
             saved_host = identity.session_overrides.get("host_id") or project.config.get("host_id")
-            sandbox = saved_host == "__sandbox__" or project.config.get("host_type") == "managed"
+            sandbox = saved_host == "__sandbox__" or uses_sandbox_placement(
+                identity.session_overrides, project.config
+            )
             hosts = request.app.state.host_store
+            host = None
             if saved_host and not sandbox and hosts is not None:
                 from omnigent.server.routes._host_launch import resolve_host_owner
 
-                resolve_host_owner(
+                host = resolve_host_owner(
                     user_id=caller.principal_id, host_id=saved_host, host_store=hosts
                 )
             online = (
@@ -606,8 +653,21 @@ async def _start_identity_session(
                     f"Connect a host to start the {identity.name}",
                     code=ErrorCode.FACTORY_ROLE_AGENT_REQUIRED,
                 )
-            agent = default_project_agent(request, factory)
+            agent, blocked_harnesses = default_project_agent(
+                request,
+                factory,
+                saved_host,
+                configured_harnesses=host.configured_harnesses if host else None,
+            )
             if agent is None:
+                if blocked_harnesses:
+                    harnesses = ", ".join(blocked_harnesses)
+                    raise OmnigentError(
+                        "No default agent can run on this host. Install or configure a native "
+                        f"harness ({harnesses}) on the host, or choose an available agent "
+                        f"for the {identity.name}",
+                        code=ErrorCode.FACTORY_ROLE_AGENT_REQUIRED,
+                    )
                 raise OmnigentError(
                     f"Choose an agent for the {identity.name}",
                     code=ErrorCode.FACTORY_ROLE_AGENT_REQUIRED,
@@ -683,7 +743,8 @@ async def _start_identity_session(
         ):
             raise OmnigentError("The role settings changed; retry", code=ErrorCode.CONFLICT)
         fields = dict(validated[0].fields)
-        for field in ("agent_id", "workspace", "git"):
+        placement = () if fields.get("host_type") == "managed" else ("workspace", "git")
+        for field in ("agent_id", *placement):
             if field not in fields and field in project.config:
                 fields[field] = project.config[field]
         if not fields.get("agent_id"):
@@ -706,9 +767,10 @@ async def _start_identity_session(
                     **fields,
                     "agent_revision": (agent.bundle_location, agent.version) if agent else None,
                 },
-                generated_worktree=with_project_defaults(
-                    identity.session_overrides, project.config
-                ).get("use_worktree")
+                generated_worktree="git" in fields
+                and with_project_defaults(identity.session_overrides, project.config).get(
+                    "use_worktree"
+                )
                 is True,
             ),
             user_id=caller.principal_id,

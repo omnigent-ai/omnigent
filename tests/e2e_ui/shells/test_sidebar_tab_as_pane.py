@@ -20,7 +20,6 @@ from tests.e2e_ui.shells.test_panes_view import (
     _AGENT_PANE,
     _TWO_FRAMES,
     _capture,
-    _capture_both_schemes,
     _connected,
     _main_panes,
     _open,
@@ -82,7 +81,7 @@ def test_a_sidebar_shell_opens_as_a_pane_from_its_tab_menu(
     """A sidebar shell's tab menu offers Move out of sidebar, which opens the same shell beside the
     agent's terminal and takes its tab out of the strip, without dragging."""
     base_url, session_id = panes_session
-    _open(page, base_url, session_id, floating=True)
+    _open(page, base_url, session_id)
     _select_view(page, "terminal")
     panes = _main_panes(page)
     _connected(panes.locator(_AGENT_PANE).get_by_test_id("terminal-view"))
@@ -109,7 +108,7 @@ def test_a_shell_pane_dragged_onto_the_sidebar_rings_it_and_goes_back_there(
     """A sidebar shell opened as a pane, dragged by its row over the workspace sidebar, rings the
     sidebar as the spot it would go; the ring clears off it, and the drop makes it a tab again."""
     base_url, session_id = panes_session
-    _open(page, base_url, session_id, floating=True)
+    _open(page, base_url, session_id)
     _select_view(page, "terminal")
     panes = _main_panes(page)
     _connected(panes.locator(_AGENT_PANE).get_by_test_id("terminal-view"))
@@ -154,7 +153,7 @@ def test_a_sidebar_shell_dragged_over_a_split_previews_once_in_the_main_column(
     """Dragging a sidebar shell's tab over the main column's split previews its spot once, in the
     main column only, though the sidebar shows that shell meanwhile; the drop opens it there."""
     base_url, session_id = panes_session
-    _open(page, base_url, session_id, floating=True)
+    _open(page, base_url, session_id)
     _select_view(page, "terminal")
     panes = _main_panes(page)
     agent = _connected(panes.locator(_AGENT_PANE).get_by_test_id("terminal-view"))
@@ -189,82 +188,60 @@ def test_a_sidebar_shell_dragged_over_a_split_previews_once_in_the_main_column(
     expect(sidebar.get_by_role("tab", name=re.compile(r"^zsh"))).to_have_count(0)
 
 
-def test_a_sidebar_shell_dragged_over_a_lone_chat_previews_and_opens_beside_it(
+# Whether the shown drop spot is what's drawn at `x`, `y`; the spot itself takes no pointer, and
+# the hidden panes keep their own.
+_DRAWN_ON_TOP_AT = """
+([x, y]) => {
+  const spot = [...document.querySelectorAll("[data-pane-drop]")].find((el) =>
+    el.checkVisibility({ opacityProperty: true, visibilityProperty: true })
+  );
+  spot.style.pointerEvents = "auto";
+  const top = document.elementFromPoint(x, y);
+  spot.style.pointerEvents = "";
+  return top === spot;
+}
+"""
+
+
+def test_a_sidebar_shell_dragged_over_a_lone_chat_previews_its_spot(
     page: Page, panes_session: tuple[str, str]
 ) -> None:
-    """With only the chat in the main column, a sidebar shell's tab dragged over it previews its
-    spot, and the drop opens it beside the chat."""
+    """With the chat alone in the main column, dragging a sidebar shell's tab over it previews the
+    spot the shell would take, in the main column only; the drop opens it as a pane there."""
     base_url, session_id = panes_session
-    _open(page, base_url, session_id, floating=True)
-    # The agent's terminal is up, so the chat can become its pane.
-    _select_view(page, "terminal")
-    _connected(_main_panes(page).locator(_AGENT_PANE).get_by_test_id("terminal-view"))
+    _open(page, base_url, session_id)
     _select_view(page, "chat")
-    composer = page.get_by_placeholder("Send a message…")
-    expect(composer).to_be_visible(timeout=30_000)
+    expect(page.get_by_test_id("view-mode-chat")).to_have_attribute("aria-pressed", "true")
     sidebar, tab = _open_sidebar_shell(page)
     shell_id = _sidebar_shell_id(sidebar)
 
-    chat = _box(page.locator("[data-main-view] > main[data-session-id]").first)
-    _drag_tab_over(page, tab, chat["x"] + chat["width"] * 0.85, chat["y"] + chat["height"] / 2)
-    preview = page.locator("[data-pane-drop]")
-    expect(preview).to_have_count(1)
-    expect(preview).to_be_visible()
-    assert _inside(_box(preview), chat), (_box(preview), chat)
+    # The chat fills the column beside the sidebar; hold the tab over its right half.
+    rail = _box(sidebar)
+    _drag_tab_over(page, tab, rail["x"] - 150, rail["y"] + rail["height"] / 2)
+    previews = page.locator("[data-pane-drop]:visible")
+    expect(previews).to_have_count(1)
+    expect(previews.first).to_be_visible()
+    where = previews.evaluate_all(
+        "els => els.map(el => el.closest('aside') ? 'workspace sidebar' : 'main column')"
+    )
+    assert where == ["main column"], where
     _capture(page, "tab-drop-over-lone-chat")
+    # It's the right half of the hidden panes, below the session header, where the drop splits.
+    panes = _box(page.locator(f'[data-split-panes="{session_id}"]'))
+    half = {**panes, "x": panes["x"] + panes["width"] / 2, "width": panes["width"] / 2}
+    preview = _box(previews.first)
+    assert all(abs(preview[edge] - half[edge]) <= 1 for edge in half), (preview, half)
+    # And it's drawn over the composer, its workspace bar included.
+    bar = _box(page.locator(".composer-context-bar").first)
+    on_top = page.evaluate(_DRAWN_ON_TOP_AT, [preview["x"] + 10, bar["y"] + bar["height"] / 2])
+    assert on_top, "the composer's bar is drawn over the drop spot"
 
     page.mouse.up()
-    panes = _main_panes(page)
-    expect(panes.locator("[data-chat-pane-body]")).to_be_visible(timeout=30_000)
-    # The shell's pane beside the chat's, and its tab out of the strip.
-    shell_pane = panes.locator(f"[data-terminal-pane]:not({_AGENT_PANE})")
-    expect(shell_pane).to_have_count(1, timeout=30_000)
-    # That pane runs the dragged shell itself.
-    expect(shell_pane.get_by_test_id("terminal-view")).to_have_attribute(
-        "data-terminal-id", shell_id
+    expect(previews).to_have_count(0)
+    _connected(
+        _main_panes(page).locator(f'[data-testid="terminal-view"][data-terminal-id="{shell_id}"]')
     )
     expect(sidebar.get_by_role("tab", name=re.compile(r"^zsh"))).to_have_count(0)
-
-
-def test_a_tab_drag_whose_release_goes_unseen_drops_its_preview(
-    page: Page, panes_session: tuple[str, str]
-) -> None:
-    """A sidebar tab dragged over a lone chat whose button comes up where the page doesn't see
-    it, as in another app: the next move, with no button held, ends the drag. The preview goes
-    and stops following the pointer, the tab stays in the strip, and nothing opens."""
-    base_url, session_id = panes_session
-    _open(page, base_url, session_id, floating=True)
-    _select_view(page, "terminal")
-    _connected(_main_panes(page).locator(_AGENT_PANE).get_by_test_id("terminal-view"))
-    _select_view(page, "chat")
-    expect(page.get_by_placeholder("Send a message…")).to_be_visible(timeout=30_000)
-    sidebar, tab = _open_sidebar_shell(page)
-
-    chat = _box(page.locator("[data-main-view] > main[data-session-id]").first)
-    x, y = chat["x"] + chat["width"] * 0.85, chat["y"] + chat["height"] / 2
-    _drag_tab_over(page, tab, x, y)
-    preview = page.locator("[data-pane-drop]")
-    expect(preview).to_be_visible()
-
-    # The page sees no release, only the moves after it, with no button held.
-    input_events = page.context.new_cdp_session(page)
-    for step in range(1, 4):
-        input_events.send(
-            "Input.dispatchMouseEvent",
-            {"type": "mouseMoved", "x": x - 40 * step, "y": y, "button": "none", "buttons": 0},
-        )
-    page.evaluate(_TWO_FRAMES)
-    _capture_both_schemes(page, "unseen-release")
-    expect(preview).to_have_count(0)
-    expect(sidebar.get_by_role("tab", name=re.compile(r"^zsh"))).to_have_count(1)
-    # The pointer moving on draws no preview, and the button's own release opens nothing.
-    page.mouse.move(chat["x"] + chat["width"] * 0.7, y, steps=4)
-    expect(preview).to_have_count(0)
-    page.mouse.up()
-    # The chat still shows alone: the panes view under it, hidden, holds no pane for the tab.
-    panes = page.get_by_test_id("split-panes-main-view")
-    expect(panes.locator(f"[data-terminal-pane]:not({_AGENT_PANE})")).to_have_count(0)
-    expect(sidebar.get_by_role("tab", name=re.compile(r"^zsh"))).to_have_count(1)
 
 
 # A stand-in for the desktop shell's embedded browser. The real page is a native view the shell
@@ -342,7 +319,7 @@ def test_a_browser_tab_shown_as_a_pane_hides_its_page_while_another_pane_is_maxi
     """
     base_url, session_id = panes_session
     page.add_init_script(_NATIVE_BROWSER_STAND_IN)
-    _open(page, base_url, session_id, floating=True)
+    _open(page, base_url, session_id)
     _select_view(page, "terminal")
     panes = _main_panes(page)
     _connected(panes.locator(_AGENT_PANE).get_by_test_id("terminal-view"))

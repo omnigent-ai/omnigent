@@ -1,7 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ApiError } from "./sessionsApi";
-import { APP_QUERY_DEFAULTS, isRetryableRequestError, queryRetryDelay } from "./queryRetry";
+import {
+  APP_QUERY_DEFAULTS,
+  isLastingRefusal,
+  isRetryableRequestError,
+  queryRetryDelay,
+} from "./queryRetry";
 import { noteRateLimited, resetRateLimitWindowForTests } from "./throttleWindow";
 
 afterEach(() => {
@@ -26,6 +31,22 @@ describe("isRetryableRequestError", () => {
   it("keeps retrying network failures and errors without a status", () => {
     expect(isRetryableRequestError(new TypeError("Failed to fetch"))).toBe(true);
     expect(isRetryableRequestError(new Error("500 Internal Server Error"))).toBe(true);
+  });
+});
+
+describe("isLastingRefusal", () => {
+  it.each([401, 403, 404])("treats a %i as refused for good", (status) => {
+    expect(isLastingRefusal(new ApiError("x", status, null))).toBe(true);
+  });
+
+  it.each([500, 503, 429, 408, 400, 409])("doesn't treat a %i as refused for good", (status) => {
+    expect(isLastingRefusal(new ApiError("x", status, null))).toBe(false);
+  });
+
+  it("doesn't treat a network failure or an error without a status as refused", () => {
+    expect(isLastingRefusal(new TypeError("Failed to fetch"))).toBe(false);
+    expect(isLastingRefusal(new Error("404"))).toBe(false);
+    expect(isLastingRefusal(null)).toBe(false);
   });
 });
 

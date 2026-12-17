@@ -22,7 +22,9 @@ from omnigent.harnesses.claude_native.bridge import (
     BRIDGE_ID_LABEL_KEY,
     CLAUDE_FRAMEWORK_CONTEXT_FILE,
     CLAUDE_FRAMEWORK_CONTEXT_PROMPT_FILE,
+    CLAUDE_INSTRUCTIONS_UPDATE_FILE,
     CLAUDE_STARTUP_CONTEXT_FILE,
+    CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE,
     _offset_after_last_main_reply,
     approval_wait_marker_path,
     hold_approval_wait_marker,
@@ -76,6 +78,9 @@ _PERMISSION_DEADLINE_MARGIN_S = 60.0
 # A question stops retrying a lost poll this long before the server drops an
 # answer submitted meanwhile, leaving time for the last re-POST to claim it.
 _QUESTION_ANSWER_WINDOW_MARGIN_S = 30.0
+_TRAILING_RELAY_DETAIL = (
+    "The policy relay serves a previous session and no direct policy route is configured."
+)
 
 
 def _env_float(name: str, default: float) -> float:
@@ -175,6 +180,8 @@ def main(argv: list[str] | None = None) -> int:
         return observe_main(raw_argv[1:])
     if raw_argv and raw_argv[0] == "permission-request":
         return _main_permission_request(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "elicitation":
+        return _main_mcp_elicitation(raw_argv[1:])
     if raw_argv and raw_argv[0] == "ask-user-question":
         # Retired PreToolUse forwarder: settings written before the upgrade
         # still name it until the terminal restarts. Exit 0 with no output so
@@ -185,8 +192,12 @@ def main(argv: list[str] | None = None) -> int:
         return _main_evaluate_policy(raw_argv[1:])
     if raw_argv and raw_argv[0] == "route-turn":
         return _main_route_turn(raw_argv[1:])
-    if raw_argv and raw_argv[0] in ("framework-context", "startup-context"):
-        return _main_framework_context(raw_argv[1:], startup=raw_argv[0] == "startup-context")
+    if raw_argv and raw_argv[0] in ("framework-context", "startup-context", "instructions-update"):
+        return _main_framework_context(
+            raw_argv[1:],
+            startup=raw_argv[0] == "startup-context",
+            instructions_update=raw_argv[0] == "instructions-update",
+        )
     # Backwards compat: older bridge dirs may still reference the
     # pre-tool-use subcommand before the terminal is restarted.
     if raw_argv and raw_argv[0] == "pre-tool-use":
@@ -748,10 +759,12 @@ def _post_hook_with_reattach(
     watches on a headless sub-agent. Re-POSTs with one stable
     ``_omnigent_elicitation_id`` so the server re-parks the SAME
     elicitation and can hand back a gap verdict via its pre-resolved
-    tombstone. Retries transport errors and 5xx; a 4xx is final.
+    tombstone. Retries transport errors, 429 and 5xx; any other 4xx is final.
 
-    Transient transport errors and 5xx responses back off within the request's
-    day-long human-answer window. A connection held for at least the healthy
+    Transient transport errors, 429 and 5xx responses back off within the
+    request's day-long human-answer window; a 429 waits at least its
+    ``Retry-After``, and one that outlasts the time left ends the wait. A
+    connection held for at least the healthy
     poll floor and then severed re-POSTs immediately, resetting the backoff.
     Every retry carries the same elicitation id. A hard 4xx is final.
 
@@ -791,9 +804,9 @@ def _post_hook_with_reattach(
         parked wait still rides out an unreachable server. ``None`` keeps the
         day-long deadline alone.
     :returns: The successful (2xx) response, or ``None`` when the server
-        rejects the request (a 4xx, including an auth rejection that can't be
-        re-minted before any held poll), or when the answer
-        window, or deadline runs out.
+        rejects the request (a 4xx other than 429, including an auth rejection
+        that can't be re-minted before any held poll), or when the answer
+        window or deadline runs out, or a rate limit outlasts it.
     """
     body = {
         **payload,
@@ -806,6 +819,7 @@ def _post_hook_with_reattach(
         _is_login_redirect_or_unauthorized,
         is_loopback_url,
     )
+    from omnigent.util.http_retry import parse_retry_after, retry_wait_seconds
 
     # The request deadline also bounds outages and repeated proxy severs.
     deadline = time.monotonic() + _PERMISSION_TIMEOUT_S - _PERMISSION_DEADLINE_MARGIN_S
@@ -838,6 +852,7 @@ def _post_hook_with_reattach(
                 read=min(_PERMISSION_POLL_READ_TIMEOUT_S, remaining_s),
             )
             never_connected = False
+            rate_limited: httpx.Response | None = None
             try:
                 with httpx.Client(
                     headers=headers,
@@ -892,23 +907,29 @@ def _post_hook_with_reattach(
                     _sleep_before_retry(backoff_s, retry_by)
                     backoff_s = min(backoff_s * 2, _PERMISSION_RETRY_MAX_BACKOFF_S)
                     continue
-                if exc.response.status_code < 500:
+                if exc.response.status_code == 429:
+                    # A rate limiter turned the request away before the server took it:
+                    # re-POST the same elicitation once its Retry-After allows.
+                    rate_limited = exc.response
+                    is_hard_failure = True
+                elif exc.response.status_code < 500:
                     print(
                         f"omnigent {hook_label} hook: Omnigent request rejected: {exc}",
                         file=sys.stderr,
                     )
                     return None
-                # A fast 5xx is a sick server (the spin). One that arrives only
-                # after the poll was held past the floor is a gateway timing out
-                # an idle long-poll (a 504 at 300s) — a held-poll sever.
-                held_s = time.monotonic() - attempt_started
-                is_hard_failure = held_s < _PERMISSION_HELD_POLL_FLOOR_S
-                kind = "sick" if is_hard_failure else "held-poll severed by gateway"
-                print(
-                    f"omnigent {hook_label} hook: Omnigent request failed "
-                    f"({kind}); retrying: {exc}",
-                    file=sys.stderr,
-                )
+                else:
+                    # A fast 5xx is a sick server (the spin). One that arrives only
+                    # after the poll was held past the floor is a gateway timing out
+                    # an idle long-poll (a 504 at 300s) — a held-poll sever.
+                    held_s = time.monotonic() - attempt_started
+                    is_hard_failure = held_s < _PERMISSION_HELD_POLL_FLOOR_S
+                    kind = "sick" if is_hard_failure else "held-poll severed by gateway"
+                    print(
+                        f"omnigent {hook_label} hook: Omnigent request failed "
+                        f"({kind}); retrying: {exc}",
+                        file=sys.stderr,
+                    )
             except httpx.HTTPError as exc:
                 # Classify by HOW it failed, not by elapsed time (a proxy severs a
                 # legitimately-held poll in seconds-to-minutes, so wall-clock can't
@@ -951,8 +972,30 @@ def _post_hook_with_reattach(
                     file=sys.stderr,
                 )
                 return None
+            retry_delay_s = backoff_s
+            if rate_limited is not None:
+                # Never re-POST before the limit's Retry-After. One that outlasts the
+                # time left to answer ends the wait, as an exhausted retry budget does.
+                time_left_s = retry_by - time.monotonic()
+                if (
+                    parse_retry_after(rate_limited.headers.get("retry-after")) or 0.0
+                ) > time_left_s:
+                    print(
+                        f"omnigent {hook_label} hook: Omnigent rate limit outlasts the time "
+                        "left to answer — failing ask",
+                        file=sys.stderr,
+                    )
+                    return None
+                retry_delay_s = retry_wait_seconds(
+                    rate_limited, backoff=backoff_s, max_hint=time_left_s
+                )
+                print(
+                    f"omnigent {hook_label} hook: Omnigent rate limited the request; "
+                    f"retrying in {retry_delay_s:.0f}s",
+                    file=sys.stderr,
+                )
             # Two-line backoff; not worth a retry lib in this dependency-light hook.
-            _sleep_before_retry(backoff_s, retry_by)
+            _sleep_before_retry(retry_delay_s, retry_by)
             backoff_s = min(backoff_s * 2, _PERMISSION_RETRY_MAX_BACKOFF_S)
 
 
@@ -998,6 +1041,84 @@ def _permission_hook_reauth(
         return mint()
 
     return reauth
+
+
+def _main_mcp_elicitation(argv: list[str]) -> int:
+    """Forward an MCP elicitation to the session and return its verdict to Claude."""
+    args = _parse_permission_args(argv)
+    try:
+        payload = json.loads(sys.stdin.read() or "{}")
+    except json.JSONDecodeError:
+        return 0
+    if not isinstance(payload, dict):
+        return 0
+    if _payload_is_unencodable(payload):
+        # Decline rather than raise: an encoding failure must not strand the
+        # elicitation without a verdict.
+        print(
+            "omnigent claude elicitation hook: payload cannot be encoded; declining",
+            file=sys.stderr,
+        )
+        sys.stdout.write(
+            json.dumps(
+                {"hookSpecificOutput": {"hookEventName": "Elicitation", "action": "decline"}}
+            )
+        )
+        return 0
+    bridge_dir = Path(args.bridge_dir)
+    session_id = read_active_session_id(bridge_dir)
+    config = read_permission_hook_config(bridge_dir)
+    server_url = args.omnigent_server_url or config.get("ap_server_url")
+    if not session_id or not isinstance(server_url, str) or not server_url:
+        return 0
+    headers = _parse_headers(args.omnigent_auth_headers_json)
+    started_from: object = None
+    if not headers:
+        raw_headers = config.get("ap_auth_headers")
+        if isinstance(raw_headers, dict):
+            headers = {str(key): str(value) for key, value in raw_headers.items()}
+            started_from = raw_headers
+    _merge_identity_headers(headers, server_url)
+    url = (
+        f"{server_url.rstrip('/')}/v1/sessions/"
+        f"{url_component(session_id)}/hooks/claude-elicitation"
+    )
+    response = _post_hook_with_reattach(
+        url,
+        headers,
+        payload,
+        "claude elicitation",
+        reauth=_permission_hook_reauth(bridge_dir, server_url, headers, started_from),
+        wait_marker=approval_wait_marker_path(session_id, bridge_dir=bridge_dir),
+    )
+    if response is not None and response.content:
+        sys.stdout.write(response.text)
+    return 0
+
+
+# A payload UTF-8 can't carry (a lone surrogate) makes the HTTP client raise before anything is
+# sent, so the hook must deny instead of ending without a verdict.
+_UNENCODABLE_TOOL_INPUT_MESSAGE = (
+    "Omnigent denied this tool call: its input holds characters that cannot be sent for approval."
+)
+
+
+def _payload_is_unencodable(payload: object) -> bool:
+    """
+    Return whether httpx could not send a hook payload as a JSON body.
+
+    Mirrors httpx's ``encode_json`` (``allow_nan=False``, UTF-8), so anything
+    the POST would fail on is caught here and denied.
+
+    :param payload: The parsed hook JSON, e.g. ``{"tool_input": {"command": "ls"}}``.
+    :returns: ``True`` for a lone surrogate such as ``"\\ud800"`` or a
+        non-finite number such as ``NaN`` anywhere in it.
+    """
+    try:
+        json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (UnicodeEncodeError, ValueError):
+        return True
+    return False
 
 
 def _main_permission_request(argv: list[str]) -> int:
@@ -1049,6 +1170,23 @@ def _main_permission_request(argv: list[str]) -> int:
         f"{ap_server_url.rstrip('/')}/v1/sessions/"
         f"{url_component(session_id)}/hooks/permission-request"
     )
+    if _payload_is_unencodable(payload):
+        print(
+            "omnigent claude permission hook: tool input cannot be encoded; denying",
+            file=sys.stderr,
+        )
+        decision = {"behavior": "deny", "message": _UNENCODABLE_TOOL_INPUT_MESSAGE}
+        sys.stdout.write(
+            json.dumps(
+                {
+                    "hookSpecificOutput": {
+                        "hookEventName": "PermissionRequest",
+                        "decision": decision,
+                    }
+                }
+            )
+        )
+        return 0
     is_question = payload.get("tool_name") == "AskUserQuestion"
     resp = _post_hook_with_reattach(
         url,
@@ -1152,7 +1290,9 @@ def _main_evaluate_policy(argv: list[str]) -> int:
     from omnigent.native.native_policy_hook import (
         evaluation_response_to_hook_output,
         fail_ask_hook_output,
+        fail_closed_hook_output,
         hook_payload_to_evaluation_request,
+        is_request_encoding_failure,
         policy_hook_deadline,
         policy_hook_reauth,
         post_evaluate_with_retry,
@@ -1202,8 +1342,23 @@ def _main_evaluate_policy(argv: list[str]) -> int:
             sys.stdout.write(json.dumps(out))
         return 0
 
+    if _payload_is_unencodable(payload):
+        # Deny rather than ask: asking falls back to Claude Code's terminal prompt.
+        out = fail_closed_hook_output(hook_event, "tool input cannot be encoded")
+        if out is not None:
+            sys.stdout.write(json.dumps(out))
+        return 0
+
     # Prefer the relay; fall back to direct server call when relay not yet up.
     relay = read_relay_policy_config(bridge_dir)
+    relay_trails = relay is not None and relay[2] != session_id
+    if relay is not None and relay_trails:
+        print(
+            "omnigent evaluate-policy hook: skipping a relay that serves a previous "
+            f"session (relay session {relay[2]}, current session {session_id})",
+            file=sys.stderr,
+        )
+        relay = None
     if relay:
         relay_url, relay_token, _sid = relay
         url = relay_policy_evaluate_url(relay_url)
@@ -1216,7 +1371,7 @@ def _main_evaluate_policy(argv: list[str]) -> int:
         config = read_permission_hook_config(bridge_dir)
         ap_server_url = config.get("ap_server_url")
         if not isinstance(ap_server_url, str) or not ap_server_url:
-            return 0
+            return _fail_closed(_TRAILING_RELAY_DETAIL) if relay_trails else 0
         headers = {}
         raw_headers = config.get("ap_auth_headers")
         if isinstance(raw_headers, dict):
@@ -1242,6 +1397,12 @@ def _main_evaluate_policy(argv: list[str]) -> int:
         absolute_deadline=policy_hook_deadline(_CLAUDE_POLICY_HOOK_TIMEOUT_S, hook_started_at),
     )
     if resp is None:
+        if is_request_encoding_failure(api_error):
+            # Deny outright, as for an unencodable payload above.
+            out = fail_closed_hook_output(hook_event, api_error)
+            if out is not None:
+                sys.stdout.write(json.dumps(out))
+            return 0
         return _fail_closed(api_error or (reauth.failure_reason if reauth else None))
     if not resp.content:
         print("omnigent evaluate-policy hook: empty Omnigent response", file=sys.stderr)
@@ -1253,10 +1414,7 @@ def _main_evaluate_policy(argv: list[str]) -> int:
         print("omnigent evaluate-policy hook: malformed Omnigent response", file=sys.stderr)
         return _fail_closed()
 
-    # Through the relay the server evaluated the relay's session, which can
-    # trail a session switch.
-    if relay is None or relay[2] == session_id:
-        policy_allow_cache.record(bridge_dir, cache_generation, eval_response, requested_at)
+    policy_allow_cache.record(bridge_dir, cache_generation, eval_response, requested_at)
     hook_output = evaluation_response_to_hook_output(hook_event, eval_response)
     if hook_output is not None:
         sys.stdout.write(json.dumps(hook_output))
@@ -1277,23 +1435,47 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def _main_framework_context(argv: list[str], *, startup: bool = False) -> int:
+def _main_framework_context(
+    argv: list[str], *, startup: bool = False, instructions_update: bool = False
+) -> int:
     """Return persistent startup context or consume one pending prompt notice."""
     args = _parse_evaluate_policy_args(argv)
     payload = sys.stdin.read()
     filename = CLAUDE_STARTUP_CONTEXT_FILE if startup else CLAUDE_FRAMEWORK_CONTEXT_FILE
+    if instructions_update:
+        filename = CLAUDE_INSTRUCTIONS_UPDATE_FILE
     path = Path(args.bridge_dir) / filename
     prompt_path = Path(args.bridge_dir) / CLAUDE_FRAMEWORK_CONTEXT_PROMPT_FILE
+    claimed_path = None
     try:
-        text = path.read_text(encoding="utf-8")
+        if instructions_update:
+            claimed = path.with_name(f"{path.name}.{secrets.token_hex(16)}.claimed")
+            os.rename(path, claimed)
+            claimed_path = path = claimed
+        if startup:
+            text = ""
+            with contextlib.suppress(FileNotFoundError):
+                text = path.read_text(encoding="utf-8")
+            with contextlib.suppress(FileNotFoundError):
+                current = (path.parent / CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE).read_text(
+                    encoding="utf-8"
+                )
+                text = "\n\n".join(part for part in (current, text) if part)
+        else:
+            text = path.read_text(encoding="utf-8")
         if not startup:
-            if not _context_matches_prompt(prompt_path, payload):
+            if not instructions_update and not _context_matches_prompt(prompt_path, payload):
                 # Another prompt's context, e.g. one written after Claude queued this prompt.
                 return 0
-            path.unlink(missing_ok=True)
-            prompt_path.unlink(missing_ok=True)
+            if not instructions_update:
+                path.unlink(missing_ok=True)
+                prompt_path.unlink(missing_ok=True)
     except OSError:
         return 0
+    finally:
+        if claimed_path is not None:
+            with contextlib.suppress(OSError):
+                claimed_path.unlink(missing_ok=True)
     if text:
         sys.stdout.write(
             json.dumps(

@@ -121,12 +121,17 @@ import {
   returnPendingInitialPrompt,
   isTempConvId,
   retryConversationLoad,
-  sendHandedOffPrompt,
   type ChatState,
   type PendingInitialPrompt,
   type PendingUserMessage,
   useChatStore,
 } from "@/store/chatStore";
+import {
+  forgetLaunchNote,
+  hasCommittedUserMessage,
+  shownLaunchNote,
+  useLaunchNoteFor,
+} from "@/store/launchNotes";
 import { trackPlanStop } from "@/store/planStops";
 import {
   registerContinuePlan,
@@ -181,13 +186,15 @@ import { useChildSessions } from "@/hooks/useChildSessions";
 import { useMentionListings } from "@/hooks/useMentionListings";
 import { useMentionBrowser } from "@/hooks/useMentionBrowser";
 import { getSessionDraft, promoteSessionDraft, setSessionDraft } from "@/lib/sessionDrafts";
-import { quoteTextStart, settleQuoteLines } from "@/lib/replyDraftDocument";
+import { quoteTextStart, settleQuoteLines, unweaveReplyDraft } from "@/lib/replyDraftDocument";
 import {
   appendReplyDraft,
   appendReplyQuote,
+  authoredReplyText,
   restoreReplyDraft,
   serializeReplyDraft,
   snapshotReplyDraft,
+  withReplyText,
   type ComposerDraft,
   type StoredReplyDraft,
 } from "@/lib/replyDraft";
@@ -338,14 +345,19 @@ import { RewindPicker } from "@/components/RewindPicker";
 import { isFeatureEnabled, type ServerInfo } from "@/lib/capabilities";
 import { ChatPaneBody } from "@/shell/ChatPaneBody";
 import { MainTerminalSurface } from "@/shell/MainTerminalSurface";
-import { LoneChatPaneDropPreview } from "@/shell/PaneDropPreview";
-import { useFloatingPanesShown } from "@/shell/useFloatingPanes";
+import { usePendingAppPaneDrop } from "@/shell/appPanes";
+import { PaneDropPreview } from "@/shell/PaneDropPreview";
+import { BELOW_SESSION_HEADER } from "@/shell/sessionHeaderInset";
 import { useChatInPanes } from "@/shell/panesViewGate";
 import { UNTITLED_CONVERSATION_LABEL } from "@/shell/sidebarNav";
 import { NewChatLandingScreen } from "@/shell/NewChatDialog";
 import { ResumeWithDirectoryDialog } from "@/shell/ResumeWithDirectoryDialog";
 import { useSessionReconnect, wakeSandboxSession } from "@/hooks/useSessionReconnect";
-import { canAutoWakeSandbox, useSandboxAutoWake } from "@/hooks/useSandboxAutoWake";
+import {
+  canAutoWakeSandbox,
+  useSandboxAutoWake,
+  useSandboxPrewarmOnTyping,
+} from "@/hooks/useSandboxAutoWake";
 import { isSandboxLaunchStopped } from "@/lib/sandboxStatus";
 import { ReconnectSessionDialog } from "@/shell/ReconnectSessionDialog";
 import { useTerminalFirst } from "@/shell/TerminalFirstContext";
@@ -608,6 +620,22 @@ export function ChatPage() {
   const hasPendingInitialMessage = useChatStore((s) =>
     s.pendingUserMessages.some((message) => message.initialDraft !== undefined),
   );
+  // A floating launch's note shows Working, and no Stop, until its message is in the transcript.
+  const launchNote = useLaunchNoteFor(activeConversationId);
+  // Scanned only while a note is held, so the streaming store updates don't pay for it.
+  const sessionHasCommitted = useChatStore(
+    (s) => launchNote !== undefined && hasCommittedUserMessage(s.blocks),
+  );
+  const sessionPendingCount = useChatStore((s) => s.pendingUserMessages.length);
+  const launchNoteShown =
+    shownLaunchNote(launchNote, {
+      hasCommitted: sessionHasCommitted,
+      pendingCount: sessionPendingCount,
+    }) !== null;
+  useEffect(() => {
+    if (launchNote !== undefined && sessionHasCommitted && activeConversationId)
+      forgetLaunchNote(activeConversationId);
+  }, [launchNote, sessionHasCommitted, activeConversationId]);
   const nativeInputPending = useChatStore((s) =>
     hasSentNativeInputPending(s.isNativeTerminalSession, s.pendingUserMessages),
   );
@@ -666,10 +694,6 @@ export function ChatPage() {
   const dispatchFirstMessage = useCallback(
     (prompt: PendingInitialPrompt, agent: string) => {
       if (!effectiveConvId) return;
-      if (prompt.pendingTempId !== undefined) {
-        sendHandedOffPrompt(effectiveConvId, prompt, agent);
-        return;
-      }
       const { send, sendSlashCommand } = useChatStore.getState();
       dispatchInitialPrompt(
         prompt,
@@ -786,6 +810,7 @@ export function ChatPage() {
     status,
     sessionStatus,
     hasPendingInitialMessage,
+    launchNoteShown,
     nativeInputPending,
     conversationId: sessionConvId,
   });
@@ -1153,8 +1178,11 @@ export function ChatPage() {
   // but gate submission until the temp id is promoted below.
   const sendDisabledReason = isTempConvId(effectiveConvId) ? "Starting the session…" : null;
   const readOnlyReason = readOnlyReasonForSessionLabels(activeSession, activeConv);
-  // Explicit host-requiring view actions (Files, Changes, Pull Requests) wake
-  // an asleep sandbox through Reconnect host; merely opening a session does not.
+  // A sub-agent has no sidebar row, so until its snapshot loads nothing says it takes input.
+  const approvalsReadOnly =
+    readOnlyReason !== null || (activeSession == null && activeConv == null);
+  // Explicit host-requiring view actions (Files, Changes, Pull Requests) and typing
+  // a prompt wake an asleep sandbox through Reconnect host; merely opening a session does not.
   // The snapshot's launch stage counts too: the chat store may not have loaded it yet.
   const autoWakeLaunch = sandboxStatus ?? activeSession?.sandboxStatus ?? null;
   const sandboxAutoWakeAllowed: boolean | null =
@@ -1270,9 +1298,9 @@ export function ChatPage() {
       isTempConvId(effectiveConvId) &&
       activeConversationId !== null &&
       !isTempConvId(activeConversationId);
-    // A first message held on screen, such as a handed-off launch's, stays up through the load.
+    // A first message held on screen, such as a floating launch's note, stays up through the load.
     if (
-      (loadingConversation && !hasPendingInitialMessage) ||
+      (loadingConversation && !hasPendingInitialMessage && !launchNoteShown) ||
       (activeConversationId !== effectiveConvId && !promotingTempConversation)
     )
       return <HydratingPlaceholder />;
@@ -1309,6 +1337,7 @@ export function ChatPage() {
       permissionLevel={permissionLevel}
       permissionPending={permissionPending}
       readOnlyReason={readOnlyReason}
+      approvalsReadOnly={approvalsReadOnly}
       sendDisabledReason={sendDisabledReason}
       effortLevels={effortLevels}
       showEffort={showEffort}
@@ -1479,6 +1508,8 @@ interface MainAgentSurfaceProps {
   permissionPending?: boolean;
   /** Forces composer read-only with the given placeholder when non-null. See ``ComposerProps.readOnlyReason``. */
   readOnlyReason: string | null;
+  /** Hides approval verdicts: the session is structurally read-only or its labels aren't known yet. */
+  approvalsReadOnly: boolean;
   /** Keeps drafting enabled while temporarily blocking submission. */
   sendDisabledReason: string | null;
   effortLevels: readonly string[];
@@ -1654,6 +1685,7 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
   permissionLevel,
   permissionPending,
   readOnlyReason,
+  approvalsReadOnly,
   sendDisabledReason,
   effortLevels,
   showEffort,
@@ -1699,6 +1731,8 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
     marked: chatMarked,
   } = useChatInPanes(conversationId, !showTerminal);
   useMessageDeepLinkChatView(conversationId);
+  // A lone chat covers the hidden panes, so a tab dragged over it shows its drop spot here.
+  const chatTabDrop = usePendingAppPaneDrop(!showTerminal && !chatInPanes ? conversationId : null);
 
   // All hook calls below must run on every render regardless of
   // `showTerminal` — Rules of Hooks. The single return at the bottom
@@ -1877,8 +1911,6 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
   // Hidden overlays retain layout so FitAddon geometry stays stable; the chat
   // surface unmounts while Terminal is shown.
   const mountTerminal = shouldMountTerminalSurface(conversationId, terminalFirst);
-  // As MainTerminalSurface reads it: floating panes leave a hidden split's tab drop preview here.
-  const floatingPanesShown = useFloatingPanesShown();
   // Non-owners attach read-only: a shared PTY can't attribute input
   // per-user, so only the owner may type. They drive the agent via the
   // composer instead. Server enforces this too.
@@ -1978,10 +2010,19 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
   return (
     <ChatPullRequestReferenceScope sessionId={isTempConvId(conversationId) ? null : conversationId}>
       {terminalSurfaces}
-      {/* A tab dragged over a chat shown alone: its panes wait hidden, so it previews here. */}
-      {floatingPanesShown && !showTerminal && !chatInPanes && conversationId && mountTerminal && (
-        <LoneChatPaneDropPreview conversationId={conversationId} />
-      )}
+      {chatTabDrop ? (
+        // The hidden panes' own box, which the drop was measured in, drawn over the composer.
+        <div
+          className={cn(
+            "pointer-events-none absolute inset-0 z-30 flex flex-col",
+            BELOW_SESSION_HEADER,
+          )}
+        >
+          <div className="relative min-h-0 flex-1">
+            <PaneDropPreview drop={chatTabDrop} />
+          </div>
+        </div>
+      ) : null}
       {!showTerminal && (
         <ChatPaneBody sessionId={conversationId ?? ""} host={chatPaneHost} marked={chatMarked}>
           {/* The scrolling transcript column owns every streaming-hot store
@@ -2000,8 +2041,15 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
                 isMobileViewport={isMobileViewport}
                 showsWorking={showsWorking}
                 agentsError={agentsError}
+                canGreetOwner={
+                  !disabled &&
+                  !composerReadOnly &&
+                  !permissionPending &&
+                  isOwnerLevel(permissionLevel)
+                }
                 sandboxLaunching={sandboxLaunching}
                 spacerMeasureRef={spacerMeasureRef}
+                readOnly={approvalsReadOnly}
               />
             </ApprovalAnswerableContext.Provider>
           </EditSentMessageContext.Provider>
@@ -2852,6 +2900,7 @@ function ComposerImpl(
   // No server session behind a temp id — gate goal/workspace fetches on it so
   // the create window issues no `/v1/sessions/temp:*` requests.
   const composerSessionId = isTempConvId(conversationId) ? null : conversationId;
+  const prewarmSandboxForTyping = useSandboxPrewarmOnTyping(composerSessionId, fullText);
   // Over a full screen space the pickers show only in its Open session menu: a shortcut or
   // command opens that menu first, then the picker once the menu offers its slot.
   const [pendingPicker, setPendingPicker] = useState<"harness" | "permission" | null>(null);
@@ -5074,6 +5123,13 @@ function ComposerImpl(
     if (replyDocument !== null) setReplyDocument(input.value);
     else editText(id, input.value);
     dirtyRef.current = true;
+    prewarmSandboxForTyping(
+      authoredReplyText(
+        replyDocument !== null
+          ? unweaveReplyDraft(input.value)
+          : withReplyText(draft, id, input.value),
+      ),
+    );
     if (commandError !== null) setCommandError(null);
     if (attachmentError !== null) clearError();
     // Sessions are taggable in every harness; files only in native ones.
@@ -5847,12 +5903,15 @@ export function useWorkingSignals({
   status,
   sessionStatus,
   hasPendingInitialMessage,
+  launchNoteShown = false,
   nativeInputPending,
   conversationId,
 }: {
   status: ChatState["status"];
   sessionStatus: SessionStatus;
   hasPendingInitialMessage: boolean;
+  /** A floating launch's note is showing: Working lights, but Stop doesn't. */
+  launchNoteShown?: boolean;
   nativeInputPending: boolean;
   conversationId: string | undefined;
 }): { isWorking: boolean; indicatorSendInFlight: boolean } {
@@ -5867,7 +5926,7 @@ export function useWorkingSignals({
   return {
     isWorking,
     indicatorSendInFlight:
-      status === "streaming" || awaitingNativePickup || hasPendingInitialMessage,
+      status === "streaming" || awaitingNativePickup || hasPendingInitialMessage || launchNoteShown,
   };
 }
 

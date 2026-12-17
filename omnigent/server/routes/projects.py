@@ -17,12 +17,16 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
+from collections.abc import Mapping
 from typing import Any
 
 from fastapi import APIRouter, Query, Request
 
+from omnigent.db.envelope import EnvelopeCipherUnavailableError, EnvelopeDecodeError
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.project_settings import factory_enabled, project_config_view
+from omnigent.factory.session_overlay import auto_compact_window_value
 from omnigent.server.auth import AuthProvider
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes._session_create_validation import (
@@ -40,17 +44,27 @@ from omnigent.server.schemas import (
 from omnigent.server.session_orchestration import require_named_source_private
 from omnigent.stores.conversation_store import ConversationStore
 from omnigent.stores.permission_store import PermissionStore
-from omnigent.stores.project_store import ProjectOrderPreference, ProjectStore, apply_project_order
+from omnigent.stores.project_store import (
+    FACTORY_CONFIG_KEY,
+    ProjectOrderPreference,
+    ProjectStore,
+    apply_project_order,
+)
+from omnigent.stores.project_store.factory_seal import open_factory_settings_batch
 
 _logger = logging.getLogger(__name__)
 _DEFAULT_PROJECT_PAGE = 50
 _MAX_PROJECT_PAGE = 200
 
 
-def _to_response(project: Project) -> dict[str, Any]:
+def _to_response(
+    project: Project, config: dict[str, Any] | None = None, *, open_settings: bool = True
+) -> dict[str, Any]:
     """Convert a :class:`Project` entity to a ``ProjectObject`` response dict.
 
     :param project: The entity to convert.
+    :param config: The config to return, or ``None`` for the project's own.
+    :param open_settings: Whether a sealed Factory part is opened, see ``project_config_view``.
     :returns: Dict matching the :class:`ProjectObject` shape.
     """
     return {
@@ -59,13 +73,75 @@ def _to_response(project: Project) -> dict[str, Any]:
         "name": project.name,
         "created_at": project.created_at,
         "updated_at": project.updated_at,
-        "config": project.config,
+        "config": (
+            project_config_view(project.config, open_settings=open_settings)
+            if config is None
+            else config
+        ),
     }
+
+
+def _to_response_or_plain(project: Project, open_settings: bool) -> dict[str, Any]:
+    """Convert a project; if its sealed Factory settings cannot be opened, keep only its plain
+    Factory flags, so a key failure does not fail an ordinary project read or edit."""
+    try:
+        return _to_response(project, open_settings=open_settings)
+    except (EnvelopeCipherUnavailableError, EnvelopeDecodeError) as exc:
+        _logger.warning(
+            "Returned project %s without its Factory settings: %s",
+            project.id,
+            type(exc).__name__,
+        )
+        return _to_response(project, open_settings=False)
+
+
+def _to_responses(projects: list[Project], open_settings: bool) -> list[dict[str, Any]]:
+    """Convert several projects; run in a thread, since opening a seal may call a key service.
+
+    The sealed settings open in chunks of at most ``OPEN_BATCH_MAX_ENTRIES`` per key call, and
+    each project renders from its own result. A project whose settings could not be opened, or
+    whose own Factory is off, is listed with its plain Factory flags.
+    """
+    if not open_settings:
+        return [_to_response(project, open_settings=False) for project in projects]
+    opened = open_factory_settings_batch(
+        [
+            project.config.get(FACTORY_CONFIG_KEY) if factory_enabled(project.config) else None
+            for project in projects
+        ]
+    )
+    listed: list[dict[str, Any]] = []
+    for index, project in enumerate(projects):
+        result = opened.get(index)
+        if result is None:
+            listed.append(_to_response(project, open_settings=False))
+        elif isinstance(result, Exception):
+            _logger.warning(
+                "Returned project %s without its Factory settings: %s",
+                project.id,
+                type(result).__name__,
+            )
+            listed.append(_to_response(project, open_settings=False))
+        else:
+            config = {**project.config, FACTORY_CONFIG_KEY: result}
+            listed.append(_to_response(project, config=config))
+    return listed
+
+
+def _opens_settings(request: Request, user_id: str | None) -> bool:
+    """Whether the owner's Factory is on, so their sealed settings may be opened."""
+    enabled_for = getattr(request.app.state, "factory_enabled_for", None)
+    return bool(callable(enabled_for) and enabled_for(user_id))
 
 
 def shared_project_response(project: Project, level: int) -> dict[str, Any]:
     """A project shared with the caller, without its owner's session defaults."""
-    return {**_to_response(project), "config": {}, "shared": True, "permission_level": level}
+    return {
+        **_to_response(project, config={}),
+        "shared": True,
+        "permission_level": level,
+        "owner_id": project.user_id,
+    }
 
 
 async def _shared_projects(
@@ -88,6 +164,15 @@ async def _shared_page(
         return None, None
     shared, cursor = await asyncio.to_thread(factory.shared_projects_page, user_id)
     return [shared_project_response(project, level) for project, level in shared], cursor
+
+
+def _check_auto_compact_window(config: Mapping[str, Any] | None) -> None:
+    """Refuse a saved project ``auto_compact_window`` the identity override would refuse.
+
+    :raises OmnigentError: ``INVALID_INPUT`` for a value outside the allowed range.
+    """
+    if config is not None and "auto_compact_window" in config:
+        auto_compact_window_value(config["auto_compact_window"])
 
 
 def create_projects_router(
@@ -144,6 +229,7 @@ def create_projects_router(
         """
         user_id = require_user(request, auth_provider)
         await _require_private_source(request, user_id)
+        _check_auto_compact_window(body.config)
         if body.factory_enabled:
             await _validate_factory_runtime(request, user_id, body.config)
         project = await asyncio.to_thread(
@@ -156,7 +242,8 @@ def create_projects_router(
         # Push the change to the owner's other connected clients so their
         # sidebars pick up the new folder without a reload.
         announce_projects_changed(user_id)
-        return _to_response(project)
+        open_settings = _opens_settings(request, user_id)
+        return await asyncio.to_thread(_to_response, project, open_settings=open_settings)
 
     @router.get("/projects", response_model=None, responses={200: {"model": ProjectList}})
     async def list_projects(
@@ -194,7 +281,9 @@ def create_projects_router(
                 raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
             return {
                 "object": "list",
-                "data": [_to_response(p) for p in page],
+                "data": await asyncio.to_thread(
+                    _to_responses, page, _opens_settings(request, user_id)
+                ),
                 "first_id": page[0].id if page else None,
                 "last_id": page[-1].id if page else None,
                 "has_more": has_more,
@@ -212,7 +301,9 @@ def create_projects_router(
         shared, shared_cursor = await _shared_page(request, user_id)
         listing: dict[str, Any] = {
             "object": "list",
-            "data": [_to_response(p) for p in projects],
+            "data": await asyncio.to_thread(
+                _to_responses, projects, _opens_settings(request, user_id)
+            ),
         }
         if shared is not None:
             listing["shared_projects"] = sorted(
@@ -257,7 +348,10 @@ def create_projects_router(
         user_id = require_user(request, auth_provider)
         project = await asyncio.to_thread(project_store.get, project_id, user_id=user_id)
         if project is not None:
-            return _to_response(project)
+            open_settings = _opens_settings(request, user_id)
+            return await asyncio.to_thread(
+                _to_response_or_plain, project, open_settings=open_settings
+            )
         shared = await _shared_projects(request, user_id, [project_id])
         if shared:
             return shared[0]
@@ -282,6 +376,7 @@ def create_projects_router(
         user_id = require_user(request, auth_provider)
         await _require_private_source(request, user_id)
         expected_runtime_config: dict[str, Any] | None = None
+        _check_auto_compact_window(body.config)
         if body.config is not None:
             factory_enabled_for = getattr(request.app.state, "factory_enabled_for", None)
             if callable(factory_enabled_for) and factory_enabled_for(user_id):
@@ -313,7 +408,8 @@ def create_projects_router(
         # (another tab, the mobile app) if it is pushed; nothing else refreshes
         # their projects cache until a full reload.
         announce_projects_changed(user_id)
-        return _to_response(project)
+        open_settings = _opens_settings(request, user_id)
+        return await asyncio.to_thread(_to_response_or_plain, project, open_settings)
 
     @router.delete("/projects/{project_id}")
     async def delete_project(request: Request, project_id: str) -> dict[str, Any]:

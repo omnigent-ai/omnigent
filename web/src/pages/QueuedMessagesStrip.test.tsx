@@ -326,6 +326,11 @@ describe("QueuedMessagesStrip", () => {
           messages={[
             msg("q_1", "before"),
             { ...msg("q_2", "held"), waitingForHost: true },
+            {
+              ...msg("q_sandbox", "sandbox"),
+              waitingForHost: true,
+              sandboxStartDeadline: Date.now() + 60_000,
+            },
             msg("q_3", "after"),
           ]}
           onDelete={vi.fn()}
@@ -335,19 +340,21 @@ describe("QueuedMessagesStrip", () => {
         />
       </TooltipProvider>,
     );
-    const [before, held, after] = screen.getAllByRole("button", {
-      name: "Send queued message now",
-    });
-    expect(before).toBeDisabled();
-    expect(held).toBeDisabled();
-    expect(after).toBeDisabled();
-    fireEvent.click(before!);
+    const buttons = screen.getAllByRole("button", { name: "Send queued message now" });
+    expect(buttons).toHaveLength(4);
+    for (const button of buttons) {
+      expect(button).toBeDisabled();
+      fireEvent.click(button);
+    }
     expect(onSteer).not.toHaveBeenCalled();
     for (const button of screen.getAllByRole("button", {
       name: "Interrupt and send queued message",
     })) {
       expect(button).toBeDisabled();
     }
+    expect(screen.getAllByText(/^Waiting for (host|sandbox)$/).map((el) => el.textContent)).toEqual(
+      ["Waiting for host", "Waiting for sandbox"],
+    );
   });
 
   it("leaves a rate-limited send to the transcript and holds the queue behind it", () => {

@@ -37,6 +37,7 @@ from omnigent.db.db_models import (
     SqlProject,
     SqlProjectIdentity,
     SqlProjectTicket,
+    SqlProjectTicketEvent,
     current_workspace_id,
 )
 from omnigent.db.envelope_rows import flush_envelope_rows, get_envelope_row
@@ -59,6 +60,7 @@ from omnigent.factory.identity_store import (
     LEAD_IDENTITY_UUID,
     RETIRE_REASON_MAX_CHARS,
     RETIRED_SETTING,
+    REVIEWER_CHOICE_OPEN_SETTING,
     REVIEWER_IDENTITY_MAX,
     REVIEWER_SETTING,
     ROUTER_SETTING,
@@ -85,6 +87,8 @@ from omnigent.factory.stages import (
 )
 from omnigent.factory.ticket_store import (
     EventActor,
+    TicketEvent,
+    flushed_event,
     lock_stage_tickets,
     move_locked_ticket,
     parse_id,
@@ -97,7 +101,13 @@ from omnigent.factory.work_rules import (
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE
 from omnigent.stores.project_store import FACTORY_CONFIG_KEY
 from omnigent.stores.project_store.access import GRANTABLE_LEVELS
+from omnigent.stores.project_store.factory_seal import (
+    PLAIN_SETTINGS_KEYS,
+    SEALED_SETTINGS_KEY,
+    open_factory_settings,
+)
 from omnigent.stores.project_store.sqlalchemy_store import (
+    SealedConfigTooLargeError,
     decode_config,
     encode_config,
     project_entity,
@@ -120,6 +130,7 @@ NON_OWNER_SETTINGS: Mapping[str, int] = MappingProxyType(
         ROUTER_SETTING: LEVEL_MANAGE,
         REVIEWER_SETTING: LEVEL_MANAGE,
         EXTRA_REVIEWERS_SETTING: LEVEL_MANAGE,
+        REVIEWER_CHOICE_OPEN_SETTING: LEVEL_MANAGE,
         RETIRED_SETTING: LEVEL_MANAGE,
         MAX_CONCURRENT_HELPERS_SETTING: LEVEL_MANAGE,
     }
@@ -140,6 +151,7 @@ SETTINGS_KEYS: frozenset[str] = frozenset(
         ROUTER_SETTING,
         REVIEWER_SETTING,
         EXTRA_REVIEWERS_SETTING,
+        REVIEWER_CHOICE_OPEN_SETTING,
         RETIRED_SETTING,
         REVIEW_STAGE_SETTING,
         MAX_CONCURRENT_HELPERS_SETTING,
@@ -160,9 +172,39 @@ _SPACE_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 
 
 def factory_settings(config: Mapping[str, Any]) -> dict[str, Any]:
-    """The Factory settings in a project's *config*, or ``{}`` when it has none."""
+    """The Factory settings in a project's *config*, or ``{}`` when it has none.
+
+    Opens the sealed part when there is one, which may cost a key call on a cold cache.
+    """
     settings = config.get(FACTORY_CONFIG_KEY)
-    return dict(settings) if isinstance(settings, dict) else {}
+    return open_factory_settings(settings) if isinstance(settings, dict) else {}
+
+
+def factory_enabled(config: Mapping[str, Any]) -> bool:
+    """Whether the project's Factory settings turn Factory on. Never opens the seal."""
+    settings = config.get(FACTORY_CONFIG_KEY)
+    return isinstance(settings, dict) and settings.get("enabled") is True
+
+
+def project_config_view(
+    config: Mapping[str, Any], *, open_settings: bool = True
+) -> dict[str, Any]:
+    """*config* for a response. With *open_settings* false, a sealed Factory part shows
+    only its plain flags, so no key call is made for an owner whose Factory is off."""
+    settings = config.get(FACTORY_CONFIG_KEY)
+    if not isinstance(settings, dict):
+        return dict(config)
+    if open_settings or SEALED_SETTINGS_KEY not in settings:
+        return {**config, FACTORY_CONFIG_KEY: factory_settings(config)}
+    return {
+        **config,
+        FACTORY_CONFIG_KEY: {k: settings[k] for k in PLAIN_SETTINGS_KEYS if k in settings},
+    }
+
+
+def _changed(before: Mapping[str, Any], after: Mapping[str, Any]) -> bool:
+    """Whether settings differ as stored JSON, where ``1`` and ``true`` are different values."""
+    return json.dumps(before, sort_keys=True) != json.dumps(after, sort_keys=True)
 
 
 def home_space_id_or_none(value: object) -> str | None:
@@ -290,6 +332,9 @@ def _checked(key: str, value: object, project_id: str) -> object:
         return validate_mandate(value)
     if key == WORK_RULES_SETTING:
         return validate_work_rules(value).document()
+    if key == REVIEWER_CHOICE_OPEN_SETTING:
+        # Only turning Factory on opens it; a change can only remove it.
+        raise _invalid(f"{REVIEWER_CHOICE_OPEN_SETTING} can only be removed")
     if key == REVIEWER_SETTING:
         if not isinstance(value, str) or not _PROJECT_ID.fullmatch(value):
             raise _invalid(f"{REVIEWER_SETTING} must be an identity id")
@@ -383,10 +428,23 @@ def _encode_within_room(config: dict[str, Any], saving: str, shorten: str) -> st
     try:
         return encode_config(config)
     except OmnigentError as exc:
+        lead = f"Not enough room to save {saving}"
         raise _invalid(
-            f"Not enough room to save {saving}: shorten {shorten}, "
-            "or delete an old retired identity"
+            _room_refusal(
+                exc, lead, shorten, f"{lead}: shorten {shorten}, or delete an old retired identity"
+            )
         ) from exc
+
+
+def _room_refusal(cause: OmnigentError, lead: str, shorten: str, plain: str) -> str:
+    """*plain*, unless *cause* is a sealed-size refusal, which states its plain bytes."""
+    if not isinstance(cause, SealedConfigTooLargeError):
+        return plain
+    return (
+        f"{lead}: the settings are {cause.plain_length:,} bytes as plain text, over the "
+        f"{cause.limit:,}-byte limit once encrypted. Shorten {shorten}, "
+        "or delete an old retired identity."
+    )
 
 
 class SqlAlchemyFactorySettingsStore:
@@ -414,6 +472,10 @@ class SqlAlchemyFactorySettingsStore:
             query_name_prefix="omnigent.factory.project_settings",
         )
 
+    def lead_exists(self, project_id: str) -> bool:
+        """Whether the project has its Lead. Opens no Factory settings."""
+        return self._identities.identity_exists(project_id, LEAD_IDENTITY_UUID)
+
     def snapshot(self, project: Project) -> FactorySettingsSnapshot:
         """Capture a project's settings and memoize its opt-in check for this read."""
         return FactorySettingsSnapshot(
@@ -426,9 +488,7 @@ class SqlAlchemyFactorySettingsStore:
         Projects without an explicit true ``enabled`` setting need no identity read.
         """
         candidates = [
-            project_id
-            for project_id, config in projects.items()
-            if _enabled(factory_settings(config))
+            project_id for project_id, config in projects.items() if factory_enabled(config)
         ]
         if not candidates:
             return set()
@@ -485,7 +545,7 @@ class SqlAlchemyFactorySettingsStore:
                     config.pop(key, None)
                 else:
                     config[key] = value
-            encoded = encode_config(config)
+            encoded = encode_config(config, seal=False)
             if row.config != encoded:
                 row.config = encoded
                 row.updated_at = now_epoch()
@@ -552,6 +612,7 @@ class SqlAlchemyFactorySettingsStore:
                     code=ErrorCode.CONFLICT,
                 )
             settings = factory_settings(config)
+            unchanged = dict(settings)
             if settings.get(FILES_DELETING):
                 raise OmnigentError(
                     "Project deletion is in progress; retry deletion before changing settings",
@@ -569,7 +630,9 @@ class SqlAlchemyFactorySettingsStore:
                         code=ErrorCode.CONFLICT,
                     )
                 # Discard keys an older server could have accepted before owner opt-in.
-                settings = {}
+                # A project set up from here may have the Lead choose its first reviewers.
+                fresh: dict[str, Any] = {REVIEWER_CHOICE_OPEN_SETTING: True}
+                settings = fresh
             if WORK_RULES_SETTING in checked:
                 check_work_rules_change(settings, checked[WORK_RULES_SETTING])
             if EXTRA_REVIEWERS_SETTING not in checked:
@@ -593,15 +656,16 @@ class SqlAlchemyFactorySettingsStore:
                 RETIRED_SETTING,
             } & checked.keys():
                 _check_identity_settings(session, project_id, settings)
-            config[FACTORY_CONFIG_KEY] = settings
-            encoded = (
-                _encode_within_room(config, "the mandate", "it or the stages")
-                if checked.get("mandate") is not None
-                else encode_config(config)
-            )
-            if encoded != row.config:
-                row.config = encoded
-                row.updated_at = now_epoch()
+            if _changed(unchanged, settings):
+                config[FACTORY_CONFIG_KEY] = settings
+                encoded = (
+                    _encode_within_room(config, "the mandate", "it or the stages")
+                    if checked.get("mandate") is not None
+                    else encode_config(config)
+                )
+                if encoded != row.config:
+                    row.config = encoded
+                    row.updated_at = now_epoch()
             if enabled:
                 insert_lead_if_missing(session, project_id)
             flush_envelope_rows(session)
@@ -622,10 +686,10 @@ class SqlAlchemyFactorySettingsStore:
                 return None
             _require_allowed(row, ["enabled"], actor_user_id, None)
             config = decode_config(row.config)
-            settings = factory_settings(config)
-            if settings.get("enabled") is True:
-                config[FACTORY_CONFIG_KEY] = {**settings, "enabled": False}
-                row.config = encode_config(config)
+            # Flip the plain flag on the stored form, so cleanup needs no key call.
+            if factory_enabled(config):
+                config[FACTORY_CONFIG_KEY] = {**config[FACTORY_CONFIG_KEY], "enabled": False}
+                row.config = encode_config(config, seal=False, enforce_limit=False)
                 row.updated_at = now_epoch()
             return project_entity(row)
 
@@ -668,6 +732,7 @@ class SqlAlchemyFactorySettingsStore:
             _require_allowed(row, [RETIRED_SETTING], actor_user_id, actor_level)
             config = decode_config(row.config)
             settings = factory_settings(config)
+            unchanged = dict(settings)
             normalize_extra_reviewers(session, project_id, settings)
             retired = retired_identities(settings)
             if entry is None:
@@ -692,17 +757,17 @@ class SqlAlchemyFactorySettingsStore:
             if not retired:
                 settings.pop(RETIRED_SETTING)
             _check_identity_settings(session, project_id, settings)
-            config[FACTORY_CONFIG_KEY] = settings
-            try:
-                encoded = encode_config(config)
-            except OmnigentError as exc:
-                raise _invalid(
-                    "Not enough room to record this retirement: shorten the reason or "
-                    "delete an old retired identity"
-                ) from exc
-            if encoded != row.config:
-                row.config = encoded
-                row.updated_at = now_epoch()
+            if _changed(unchanged, settings):
+                config[FACTORY_CONFIG_KEY] = settings
+                try:
+                    encoded = encode_config(config)
+                except OmnigentError as exc:
+                    lead = "Not enough room to record this retirement"
+                    plain = f"{lead}: shorten the reason or delete an old retired identity"
+                    raise _invalid(_room_refusal(exc, lead, "the reason", plain)) from exc
+                if encoded != row.config:
+                    row.config = encoded
+                    row.updated_at = now_epoch()
             return project_entity(row)
 
         return run_write_transaction(self._session, "set_factory_identity_retired", write)
@@ -716,6 +781,7 @@ class SqlAlchemyFactorySettingsStore:
         moves: Mapping[str, str],
         actor_level: int | None = None,
         authority: FactoryAuthority | None = None,
+        recorded: list[TicketEvent] | None = None,
     ) -> Stages | None:
         """Replace the project's stages with *document*, moving removed stages' tickets.
 
@@ -728,6 +794,8 @@ class SqlAlchemyFactorySettingsStore:
         describes.
         The owner may edit stages; anyone else needs *actor_level* to satisfy the
         ``stages`` level in :data:`NON_OWNER_SETTINGS`, EDIT.
+
+        *recorded*, when given, receives the ``updated`` events of the committed moves.
 
         :returns: The new stages, or ``None`` when the project doesn't exist.
         :raises OmnigentError: ``FORBIDDEN`` when the actor may not edit stages;
@@ -744,6 +812,8 @@ class SqlAlchemyFactorySettingsStore:
         writer = authority.user_id if authority is not None else actor.user_id
 
         def write(session: Session) -> Stages | None:
+            # A retried transaction starts over.
+            moved_rows: list[SqlProjectTicketEvent] = []
             found.clear()
             require_active_account(session, writer)
             row = session.get(
@@ -754,6 +824,7 @@ class SqlAlchemyFactorySettingsStore:
             _require_allowed(row, [STAGES_SETTING], writer, actor_level)
             config = decode_config(row.config)
             settings = factory_settings(config)
+            unchanged = dict(settings)
             before = project_stages(settings)
             change = stage_change(before, document, moves)
             if actor.session_id is not None:
@@ -786,7 +857,7 @@ class SqlAlchemyFactorySettingsStore:
                     )
             for stage_id, ticket in moving:
                 target = change.moves[stage_id]
-                move_locked_ticket(
+                moved_row = move_locked_ticket(
                     session,
                     ticket,
                     target.id,
@@ -800,6 +871,8 @@ class SqlAlchemyFactorySettingsStore:
                     actor=actor,
                     session_ids=self._session_ids,
                 )
+                if moved_row is not None:
+                    moved_rows.append(moved_row)
             settings[STAGES_SETTING] = change.stages.document()
             # Outside the document, which an older server's format-1 reader must still parse.
             outcomes = change.stages.outcomes()
@@ -807,15 +880,21 @@ class SqlAlchemyFactorySettingsStore:
                 settings[STAGE_OUTCOMES_SETTING] = outcomes
             else:
                 settings.pop(STAGE_OUTCOMES_SETTING, None)
-            config[FACTORY_CONFIG_KEY] = settings
-            encoded = _encode_within_room(config, "these stages", "them or the mandate")
-            if encoded != row.config:
-                row.config = encoded
-                row.updated_at = now_epoch()
+            if _changed(unchanged, settings):
+                config[FACTORY_CONFIG_KEY] = settings
+                encoded = _encode_within_room(config, "these stages", "them or the mandate")
+                if encoded != row.config:
+                    row.config = encoded
+                    row.updated_at = now_epoch()
             flush_envelope_rows(session)
+            # The flush gives each new event its workspace, which the push's checks need.
+            committed_events[:] = [flushed_event(row, self._session_ids) for row in moved_rows]
             return change.stages
 
+        committed_events: list[TicketEvent] = []
         stages = run_write_transaction(self._session, "update_factory_stages", write)
+        if recorded is not None:
+            recorded.extend(committed_events)
         if stages is not None:
             log_stored_redactions(project_id, found)
         return stages

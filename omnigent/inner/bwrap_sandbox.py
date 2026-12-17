@@ -86,10 +86,12 @@ from ._seccomp import (
 )
 from .datamodel import HostWritePathSpec, OSEnvSandboxSpec, OSEnvSpec
 from .sandbox import (
+    DEFAULT_CWD_ALLOW_HIDDEN,
     HOST_SANDBOX_BACKEND_ENV,
     SandboxBackend,
     SandboxPolicy,
     _check_relative_grant_containment,
+    _contained_relative_grant,
     register_backend,
 )
 
@@ -102,10 +104,8 @@ _LOGGER = logging.getLogger(__name__)
 _PR_SET_NO_NEW_PRIVS = 38
 
 # Top-level cwd dotfiles allowed through by default when the spec
-# doesn't override ``cwd_allow_hidden``. ``.venv`` is whitelisted so the
-# common Python project layout (per the project's CLAUDE.md guidance to
-# use ``.venv`` with ``uv``) keeps working out of the box.
-_DEFAULT_CWD_ALLOW_HIDDEN = (".venv",)
+# doesn't override ``cwd_allow_hidden``.
+_DEFAULT_CWD_ALLOW_HIDDEN = DEFAULT_CWD_ALLOW_HIDDEN
 
 # Read-only directory binds that make the standard Linux toolchain
 # usable inside the sandbox (libc, dynamic linker, system Python and
@@ -988,8 +988,25 @@ def _resolve_grant(cwd: Path, root: str) -> Path:
     access, so a symlink there must not block the launch.
     """
     resolved = _resolve_root(cwd, root)
+    if _single_grant_resolution_enabled() and not _is_unchecked_grant(root):
+        return Path(_contained_relative_grant(cwd, root, os.path.expanduser(root)))
     _check_relative_grant_containment(cwd, root)
     return resolved
+
+
+def _single_grant_resolution_enabled() -> bool:
+    """Return whether relative grants bind the containment-checked path.
+
+    ``OMNIGENT_BWRAP_SINGLE_GRANT_RESOLUTION_ENABLED=0`` restores the earlier
+    two-resolution behaviour as a kill switch.
+    """
+    return os.environ.get("OMNIGENT_BWRAP_SINGLE_GRANT_RESOLUTION_ENABLED", "").strip() != "0"
+
+
+def _is_unchecked_grant(root: str) -> bool:
+    """Return whether *root* is an absolute, ``~`` or ``..`` grant, which the
+    containment check deliberately leaves to the spec author."""
+    return Path(os.path.expanduser(root)).is_absolute() or ".." in Path(root).parts
 
 
 def _is_same_path(a: Path, b: Path) -> bool:

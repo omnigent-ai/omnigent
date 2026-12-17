@@ -16,6 +16,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
+from omnigent.planes.routes import iter_effective_routes, original_route
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.server.agent_session_scope import AgentSessionScope
 from omnigent.server.auth import LEVEL_OWNER
@@ -298,6 +299,50 @@ async def test_with_factory_on_an_agent_reaches_only_its_own_project_and_its_sta
             await asyncio.gather(stream, return_exceptions=True)
 
 
+async def test_stream_rechecks_an_unfiled_agents_project_after_filing(
+    multi_user_app: FastAPI, multi_user_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    from omnigent.runtime import session_stream
+    from tests._helpers.polling import poll_until_async
+    from tests.server.integration.test_sessions_permissions import _end_stream_via_close
+
+    _set_factory(multi_user_app, True)
+    client = multi_user_client
+    alice = await _alice_with_two_projects(client, db_uri)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    source_id = alice["agent"][ORCHESTRATION_SOURCE_HEADER]
+    project_id = conversations.get_conversation(source_id).project_id
+    conversations.set_conversation_project(source_id, None)
+    parent_id = alice["other_session"]
+    stream = asyncio.create_task(
+        client.get(f"/v1/sessions/{parent_id}/stream", headers=alice["agent"])
+    )
+    try:
+        await poll_until_async(lambda: session_stream.has_subscribers(parent_id), timeout_s=5)
+        conversations.set_conversation_project(source_id, project_id)
+        for child_id in (alice["other_child"], alice["own_session"]):
+            session_stream.publish(
+                parent_id,
+                {
+                    "type": "session.child_session.updated",
+                    "conversation_id": parent_id,
+                    "child_session_id": child_id,
+                    "child": {"id": child_id, "title": "After filing", "status": "idle"},
+                },
+            )
+        response = await _end_stream_via_close(parent_id, stream)
+        assert response.status_code == 200, response.text
+        updates = [
+            json.loads(line[6:])
+            for line in response.text.splitlines()
+            if line.startswith("data: {") and "After filing" in line
+        ]
+        assert [update["child_session_id"] for update in updates] == [alice["own_session"]]
+    finally:
+        stream.cancel()
+        await asyncio.gather(stream, return_exceptions=True)
+
+
 async def test_with_factory_on_a_runner_token_call_without_a_source_header_is_scoped_too(
     multi_user_app: FastAPI, multi_user_client: httpx.AsyncClient, db_uri: str
 ) -> None:
@@ -496,6 +541,13 @@ async def test_with_factory_on_a_token_for_an_overflowing_runner_reaches_only_un
     seen = _listed(await client.get(_LIST, headers=token_only))
     assert alice["unfiled"] in seen
     assert alice["own_session"] not in seen
+    # Nor can it switch the sessions it does reach to a mode that skips approval.
+    skip = await client.patch(
+        f"/v1/sessions/{alice['agent'][ORCHESTRATION_SOURCE_HEADER]}",
+        headers=token_only,
+        json={"terminal_launch_args": ["--dangerously-skip-permissions"]},
+    )
+    assert skip.status_code == 400 and "skips approval" in skip.text, skip.text
 
 
 @pytest.mark.parametrize("factory", [True, False], ids=["factory_on", "factory_off"])
@@ -615,25 +667,33 @@ def test_every_route_naming_a_session_carries_the_scope(multi_user_app: FastAPI)
     from fastapi.routing import APIWebSocketRoute
     from starlette.routing import Mount
 
-    def routes(items: list[Any], prefix: str = "") -> Any:
+    def routes(items: Any, prefix: str = "") -> Any:
         for route in items:
-            if isinstance(route, Mount):
-                yield from routes(route.routes, prefix + route.path)
+            if isinstance(original_route(route), Mount):
+                # The view's path carries every include prefix; the unwrapped
+                # mount's own path does not (see iter_effective_routes).
+                yield from routes(original_route(route).routes, prefix + route.path)
             else:
-                yield prefix + getattr(route, "path", ""), route
+                yield prefix + route.path, route
 
+    # Flatten fastapi 0.162's included-router markers (see iter_effective_routes);
+    # each yielded route still exposes its prefix-applied path and, unwrapped,
+    # the original route for the class checks below.
     named = [
         (path, route)
-        for path, route in routes(multi_user_app.routes)
+        for path, route in routes(iter_effective_routes(multi_user_app.routes))
         if "{session_id}" in path or "{source_id}" in path
     ]
     assert len(named) > 100
-    assert any(isinstance(route, APIWebSocketRoute) for _, route in named)
+    assert any(isinstance(original_route(route), APIWebSocketRoute) for _, route in named)
     unscoped = [
         path
         for path, route in named
         if not any(
             getattr(dependency.call, "__name__", "") == "refuse_other_project_session"
+            # Read the dependant from the route view: included routes carry
+            # their include-time dependencies there (fastapi 0.162), not on the
+            # original route object.
             for dependency in getattr(getattr(route, "dependant", None), "dependencies", [])
         )
     ]

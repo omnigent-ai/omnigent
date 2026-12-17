@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import faulthandler
 import json
-import math
+import logging
 import os
+import threading
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
@@ -18,6 +20,7 @@ from uuid import uuid4
 import httpx
 import pytest
 import pytest_asyncio
+from _pytest.faulthandler import fault_handler_stderr_fd_key
 from asgiref.testing import ApplicationCommunicator
 from fastapi import FastAPI
 from starlette.datastructures import Headers
@@ -43,6 +46,7 @@ from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStor
 from tests._helpers.polling import poll_until_async
 from tests._helpers.session import bundle_files
 from tests._helpers.statements import recorded_statements
+from tests.budgets import budget
 from tests.e2e.conftest import configure_mock_llm
 from tests.e2e.conftest import mock_llm_server_url as mock_llm_server_url
 from tests.server.integration.test_runner_tunnel_route import _connect_route
@@ -53,8 +57,11 @@ from tests.server.integration.test_sessions_tunnel_three_layer import (
 from tests.server.test_runner_query_budget import _counts
 from tests.server.test_runner_query_budget import budget_app as budget_app
 
-# Each on cell runs first; its measured latency gives the paired off cell a five-second margin.
-_ON_SECONDS: dict[str, float] = {}
+# Each cell owns its window: delivery cells wait for the saved input, and disabled
+# cells only need long enough to show that nothing was submitted.
+_DELIVERY_WINDOW_SECONDS = 40.0
+_DISABLED_WINDOW_SECONDS = 6.0
+_EARLIER_TEXT = "Earlier submission awaiting its receipt"
 _CASES = (
     "server_restart",
     "tunnel_drop",
@@ -230,7 +237,12 @@ async def _recovery_stack(
                 "Origin": OMNIGENT_INTERNAL_WS_ORIGIN,
             },
         ) as server_client,
-        httpx.AsyncClient(base_url=mock_llm_server_url, timeout=5) as mock,
+        # Control polling must not race the mock server closing an idle socket.
+        httpx.AsyncClient(
+            base_url=mock_llm_server_url,
+            timeout=budget(5),
+            limits=httpx.Limits(max_keepalive_connections=0),
+        ) as mock,
     ):
         manager = HarnessProcessManager()
         await manager.start()
@@ -289,6 +301,9 @@ async def _recovery_stack(
 
 @pytest_asyncio.fixture
 async def recovery(
+    pytestconfig: pytest.Config,
+    case: str,
+    features: str,
     budget_app: FastAPI,
     db_uri: str,
     tmp_path: Path,
@@ -303,7 +318,105 @@ async def recovery(
         monkeypatch,
         receipt_timeout_s=0.5,
     ) as env:
-        yield env
+        # Temporary hang diagnostic. Remove with the recovery fix.
+        delay = 120
+        stderr = pytestconfig.stash.get(fault_handler_stderr_fd_key, 2)
+        label = f"Recovery grid hang dump: case={case} flag={'on' if features else 'off'}"
+
+        def dump_tasks() -> None:
+            with open(stderr, "w", closefd=False) as stream:
+                print(f"\n{label} asyncio tasks", file=stream)
+                for task in asyncio.all_tasks():
+                    task.print_stack(file=stream)
+
+        # Label the native dump independently of the potentially blocked event loop.
+        header = threading.Timer(delay - 1, os.write, args=(stderr, f"\n{label}\n".encode()))
+        header.start()
+        tasks = asyncio.get_running_loop().call_later(delay + 1, dump_tasks)
+        try:
+            faulthandler.dump_traceback_later(delay, file=stderr, exit=False)
+            yield env
+        finally:
+            faulthandler.cancel_dump_traceback_later()
+            header.cancel()
+            tasks.cancel()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("features", ["saved_message_delivery", ""], ids=["on", "off"])
+async def test_patch_bind_wakes_saved_input(
+    budget_app: FastAPI,
+    db_uri: str,
+    tmp_path: Path,
+    mock_llm_server_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    features: str,
+) -> None:
+    # Real PATCH, tunnel and harness delivery guard the gap after connect recovery ends.
+    caplog.set_level(logging.INFO, logger="omnigent.server.routes.runner_tunnel")
+    async with _recovery_stack(
+        budget_app, db_uri, tmp_path, mock_llm_server_url, monkeypatch
+    ) as env:
+        conv = env.store.create_conversation(title="Late bind", agent_id=env.agent_id)
+        env.session_ids.append(conv.id)
+        env.store.set_session_live_status(conv.id, "idle")
+        text = f"late-bind-target-{uuid4().hex}"
+        saved_id = await env.save(conv, text)
+        await env.connect()
+        await poll_until_async(
+            lambda: any(
+                getattr(row, "event_name", None) == "runner_recovery"
+                and row.attributes.get("outcome") == "completed"
+                and row.attributes.get("runner_id") == env.runner_id
+                for row in caplog.records
+            ),
+            timeout_s=10,
+        )
+        await poll_until_async(
+            lambda: not env.app.state.session_inputs._runner_workers, timeout_s=10
+        )
+        await asyncio.wrap_future(session_live_state.submit("late bind barrier", lambda: None))
+        assert await env.requests() == []
+        from tests.server.test_runner_query_budget import (
+            _RECOVERY_PASS_QUERY_NAMES,
+            _recovery_queries,
+        )
+
+        with (
+            recorded_statements(engines=[env.store._engine, env.store._conv_engine]) as sql,
+            _recovery_queries(env.store, _RECOVERY_PASS_QUERY_NAMES) as recovery_queries,
+        ):
+            response = await env.client.patch(
+                f"/v1/sessions/{conv.id}", json={"runner_id": env.runner_id}
+            )
+            assert response.status_code == 200, response.text
+        if not features:
+            # With the gate off, the bind must not start the connect recovery pass's reads.
+            assert recovery_queries == []
+            result = {"case": "patch_bind_off", "statements": _counts(sql), "sql": sql}
+            if output := os.environ.get("SAVED_RECOVERY_MEASUREMENTS"):
+                with Path(output).open("a") as stream:
+                    stream.write(json.dumps(result) + "\n")
+            deadline = time.monotonic() + 1
+            while time.monotonic() < deadline:
+                assert await env.requests() == []
+                await asyncio.sleep(0.05)
+            # Outcome, not SQL: the bind route itself reads conversation_items.
+            assert not env.app.state.session_inputs._drains
+            assert [item.id for item in env.store.list_pending_inputs(conv.id)] == [saved_id]
+            return
+        async with asyncio.timeout(10):
+            while not any(text in json.dumps(row) for row in await env.requests()):
+                await asyncio.sleep(0.05)
+            await poll_until_async(
+                lambda: (
+                    not env.store.list_pending_inputs(conv.id)
+                    and not env.app.state.session_inputs._drains
+                ),
+                timeout_s=10,
+            )
+        assert sum(text in json.dumps(row) for row in await env.requests()) == 1
 
 
 @pytest.mark.asyncio
@@ -330,10 +443,15 @@ async def test_saved_message_recovery(
     if case in {"tunnel_drop", "retry_waiting_only", "scheduled_first", "other_replica"}:
         await env.connect()
         await asyncio.sleep(0)
+    if case == "retry_waiting_only":
+        # Save only after the connection pass ends, so Retry is the wake under test.
+        await poll_until_async(
+            lambda: not env.app.state.session_inputs._runner_workers, timeout_s=10
+        )
     if case == "tunnel_drop":
         await env.disconnect()
     if case == "lost_receipt":
-        receipt_id = await env.save(conv, "Earlier submission awaiting its receipt")
+        receipt_id = await env.save(conv, _EARLIER_TEXT)
         assert env.store.transition_pending_input(
             conv.id,
             receipt_id,
@@ -425,6 +543,9 @@ async def test_saved_message_recovery(
                 == "saved"
             )
         elif case == "retry_waiting_only":
+            # Only Retry can start the queued input here; nothing was submitted before it.
+            assert await env.requests() == []
+            assert env.store.list_pending_inputs(conv.id)
             response = await env.client.post(
                 f"/v1/sessions/{conv.id}/events",
                 json={"type": "retry_session"},
@@ -432,14 +553,15 @@ async def test_saved_message_recovery(
             assert response.status_code == 202, response.text
         else:
             await env.connect()
-        limit = 6.0 if case in {"stopped", "other_replica"} else 40.0
-        if not enabled:
-            limit = math.ceil(_ON_SECONDS.get(case, 2.0)) + 5.0
+        limit = _DELIVERY_WINDOW_SECONDS
+        if not enabled or case in {"stopped", "other_replica"}:
+            limit = _DISABLED_WINDOW_SECONDS
         delivered = False
         elapsed = None
         with contextlib.suppress(TimeoutError):
             async with asyncio.timeout(max(0, limit - (time.monotonic() - started))):
-                while True:
+                # Bound the window even if an observer request consumes cancellation.
+                while time.monotonic() < started + limit:
                     if any(text in json.dumps(row) for row in await env.requests()):
                         delivered = True
                         elapsed = time.monotonic() - started
@@ -447,8 +569,6 @@ async def test_saved_message_recovery(
                     await asyncio.sleep(0.05)
         observed = time.monotonic() - started
         counts = _counts(statements)
-    if enabled:
-        _ON_SECONDS[case] = elapsed if delivered else observed
     result = {
         "case": case,
         "flag": "on" if enabled else "off",
@@ -464,6 +584,22 @@ async def test_saved_message_recovery(
             stream.write(json.dumps(result) + "\n")
     expected = case == "scheduled_first" or (enabled and case not in {"stopped", "other_replica"})
     assert delivered == expected, result
+    submitted = [json.dumps(row) for row in await env.requests()]
+    assert sum(text in row for row in submitted) == (1 if expected else 0), result
+    assert not any(_EARLIER_TEXT in row for row in submitted), result
+    if case in {"lost_receipt", "tunnel_drop"}:
+        if delivered:
+            # An unconfirmed submission stays failed for an explicit retry; nothing else is queued.
+            settled = ["failed"] if case == "lost_receipt" else []
+            await poll_until_async(
+                lambda: (
+                    [item.status for item in env.store.list_pending_inputs(conv.id)] == settled
+                ),
+                timeout_s=10,
+            )
+        else:
+            # Disabled delivery keeps the saved input queued for a later explicit wake.
+            assert env.store.list_pending_inputs(conv.id), result
     if case == "other_replica" and enabled:
         # A remote save after the single pass waits for a reconnect or another delivery event.
         await env.disconnect()

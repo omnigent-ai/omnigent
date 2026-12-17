@@ -26,6 +26,7 @@ import {
 import { toast } from "sonner";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import type * as CapabilitiesModule from "@/lib/capabilities";
 
 import type * as StackReadModule from "@/pullRequestPage/usePullRequestStack";
 import type * as StackDiffModule from "@/pullRequestPage/stackDiff/usePullRequestStackDiff";
@@ -154,6 +155,12 @@ const state = vi.hoisted(() => ({
 }));
 
 vi.mock("@/hooks/useViewerId", () => ({ useViewerId: () => "alice" }));
+// The server's `github_read_budget` flag; off unless a test turns it on, as before server info loads.
+const readBudget = vi.hoisted(() => ({ on: false }));
+vi.mock("@/lib/capabilities", async (importOriginal) => ({
+  ...(await importOriginal<typeof CapabilitiesModule>()),
+  githubReadBudgetEnabled: () => readBudget.on,
+}));
 
 // The commit list reads for real; it also notes where the page's secondary reads wait now.
 
@@ -2405,6 +2412,37 @@ describe("PullRequestPanel", () => {
     expect(within(byReviewer).queryByText("Author")).toBeNull();
   });
 
+  it("shows a github.com commenter's picture, and initials elsewhere or for a bot", () => {
+    // jsdom never loads images; a finished one lets the avatar swap its initial for it.
+    vi.stubGlobal(
+      "Image",
+      class {
+        complete = true;
+        naturalWidth = 64;
+        addEventListener() {}
+        removeEventListener() {}
+      },
+    );
+    state.info!.data!.pr!.url = "https://github.com/acme/app/pull/6000";
+    state.info!.data!.pr!.comments = [
+      { author: "octocat", body: "Looks good", created_at: null, url: null },
+      { author: "renovate[bot]", body: "Rebased", created_at: null, url: null },
+    ];
+    const { unmount } = renderComments();
+    const [human, bot] = screen.getAllByRole("listitem");
+    expect(
+      within(human).getByTestId("pull-request-author-avatar").querySelector("img"),
+    ).toHaveAttribute("src", "https://avatars.githubusercontent.com/octocat?s=64");
+    expect(bot.querySelector("img")).toBeNull();
+    expect(within(bot).getByText("R")).toBeInTheDocument();
+    unmount();
+
+    state.info!.data!.pr!.url = "https://gitlab.example.com/acme/app/-/merge_requests/6000";
+    renderComments();
+    expect(screen.queryByTestId("pull-request-author-avatar")).toBeNull();
+    expect(screen.getAllByRole("listitem")[0]!.querySelector("img")).toBeNull();
+  });
+
   it("marks incomplete checks and comments without claiming they are empty", () => {
     state.info!.data!.pr!.checks = {
       passing: 0,
@@ -2720,6 +2758,37 @@ describe("PullRequestPanel", () => {
       expect(screen.queryByText("Couldn’t open this repository")).toBeNull();
       expect(document.body.innerHTML).not.toContain("<b>x</b>");
       expect(document.body).not.toHaveTextContent("<b>x</b>");
+    },
+  );
+
+  it.each([1, 2])(
+    "says GitHub is rate limiting a first read, with the account picker for %i accounts",
+    (count) => {
+      readBudget.on = true;
+      onTestFinished(() => {
+        readBudget.on = false;
+      });
+      const info = state.info!.data!;
+      info.pr = null;
+      info.authenticated = false;
+      info.pr_read = "no_answer";
+      info.pr_read_reason = "rate_limited";
+      info.rate_limited = { kind: "primary", host: "github.com" };
+      info.accounts = ["personal", "work"].slice(0, count).map((login) => ({
+        login,
+        active: login === "personal",
+        state: "success",
+        host: "github.com",
+      }));
+      info.selected_account = "personal";
+      renderPanel();
+      const emptyState = screen.getByText(
+        "GitHub is rate limiting the session’s host",
+      ).parentElement!;
+      expect(emptyState).toHaveTextContent("Pull requests load again shortly.");
+      const account = screen.queryByRole("combobox", { name: "GitHub account" });
+      if (count > 1) expect(emptyState).toContainElement(account);
+      else expect(account).toBeNull();
     },
   );
 
@@ -3063,6 +3132,7 @@ describe("PullRequestPanel", () => {
       // The session's PR reads, its own and the shared records of its PRs, by one predicate.
       undefined,
       ["session-pull-requests", "conv_1"],
+      ["branch-pull-request", "conv_1"],
       // The desktop shell's account checks and commit lists; commit diffs never change.
       ["github-fast-track", "account_status"],
       ["github-fast-track", "pull_request_commits"],
@@ -5662,7 +5732,10 @@ describe("session PR selection", () => {
       renderPanel();
 
       expect(await screen.findByText(message)).toBeInTheDocument();
-      expect(screen.getByText(/No open PR for/)).toBeInTheDocument();
+      expect(screen.getByText("No PR linked to this session")).toBeInTheDocument();
+      expect(screen.getByText(/Workspace checkout:/)).toHaveTextContent(
+        "Workspace checkout: test/pr-view",
+      );
       expect(screen.queryByRole("button", { name: /Link a PR/ })).toBeNull();
     },
   );
@@ -9987,8 +10060,11 @@ describe("pull requests while the session's machine comes back", () => {
     });
   });
 
-  /** Let reads, retries and renders run for `ms`. */
-  const wait = (ms = 0) => act(() => vi.advanceTimersByTimeAsync(ms));
+  /** Let reads and retries run, then flush their queued notifications. */
+  const wait = async (ms = 0) => {
+    await act(() => vi.advanceTimersByTimeAsync(ms));
+    await act(() => vi.advanceTimersByTimeAsync(1));
+  };
   const blamesAccess = () => screen.queryByText(/can’t see|may not have access/);
 
   it("walks a resumed machine from asleep to its pull request without blaming access", async () => {

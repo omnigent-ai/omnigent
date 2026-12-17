@@ -52,6 +52,7 @@ MANAGER_OVERRIDES: dict[str, Any] = {
     "effort": "high",
     "cost_control": {"max_usd": 5},
     "subagent_routing": {"default": "m1"},
+    "auto_compact_window": 180_000,
 }
 
 
@@ -325,7 +326,7 @@ def test_session_overrides_are_allowlisted_and_owner_only_keys_stay_with_the_own
     assert cleared is not None and cleared.session_overrides == {}
 
 
-def test_only_model_effort_cost_and_routing_are_open_to_managers() -> None:
+def test_only_tuning_overrides_are_open_to_managers() -> None:
     assert set(MANAGER_OVERRIDES) == SESSION_OVERRIDE_KEYS - OWNER_ONLY_OVERRIDE_KEYS
     assert set(PLACEMENT_AND_TOOL_OVERRIDES) == OWNER_ONLY_OVERRIDE_KEYS
 
@@ -452,16 +453,10 @@ def test_identity_actor_authority_grid(
     if factory_on:
         owned = create(actor_user_id=OWNER, name="Owner's")
         assert made.created_by_session_id == agent_session
-        edited = update(made.id, actor_user_id=OWNER, by_agent=True, instructions="Help.")
-        assert edited is not None and edited.instructions == "Help."
-        _refused(
-            ErrorCode.FORBIDDEN,
-            update,
-            owned.id,
-            actor_user_id=OWNER,
-            by_agent=True,
-            instructions="x",
-        )
+        # Agents edit unprotected roles whoever created them.
+        for identity_id in (made.id, owned.id):
+            edited = update(identity_id, actor_user_id=OWNER, by_agent=True, instructions="Help.")
+            assert edited is not None and edited.instructions == "Help."
         for identity_id in (owned.id, made.id):
             _refused(ErrorCode.FORBIDDEN, delete, identity_id, actor_user_id=OWNER, by_agent=True)
         _refused(ErrorCode.FORBIDDEN, delete, made.id, actor_user_id=None)
