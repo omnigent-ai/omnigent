@@ -2593,7 +2593,7 @@ async def test_project_poll_skips_outbox_election(board, monkeypatch, digests, s
             return
         checked.assert_awaited_once_with(("quiet",))
         assert sum("project_ticket_events" in sql for sql in statements) == scans
-        assert sum("beta_factory_queue" in sql for sql in statements) == (2 if digests else 0)
+        assert not any("beta_factory_queue" in sql for sql in statements)
     finally:
         await worker.stop()
 

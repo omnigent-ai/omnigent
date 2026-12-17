@@ -68,7 +68,13 @@ from omnigent.factory.background import (
     ResolveProjects,
     project_background_scope,
 )
-from omnigent.factory.board_scan import SYSTEM_ACTOR, BoardScan, positive_seconds
+from omnigent.factory.board_scan import (
+    REMINDERS_PER_PASS,
+    SYSTEM_ACTOR,
+    BoardScan,
+    BoardScanDelivery,
+    positive_seconds,
+)
 from omnigent.factory.identity_store import (
     IDENTITY_PAGE_MAX,
     effective_router,
@@ -112,6 +118,7 @@ from omnigent.factory.ticket_store import (
     notification_singleton_recipient,
 )
 from omnigent.inner._subprocess_lifecycle import to_thread_joined
+from omnigent.planes.api import TurnDeliveryRequest
 from omnigent.runtime.telemetry import telemetry_guarded
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
@@ -398,6 +405,7 @@ class FactoryNotifications:
         clock: Callable[[], float] = time.time,
         monotonic: Callable[[], float] = time.monotonic,
         owned_projects: OwnedProjects | None = None,
+        board_scan_delivery: BoardScanDelivery | None = None,
         elect_scanner: Callable[[], bool] = lambda: False,
         batch_writes_enabled: Callable[[], bool] = lambda: False,
         github_credential: Callable[[str | None], Awaitable[tuple[str, str | None]]] | None = None,
@@ -419,6 +427,8 @@ class FactoryNotifications:
         self._interval_scale = interval_scale
         # The scale read at the start of this tick; 1.0 until the first read.
         self._scale = 1.0
+        self._board_scan_delivery = board_scan_delivery
+        self._board_deliveries = 0
         self._board_scan = BoardScan(
             runtime,
             owner_scope,
@@ -427,6 +437,8 @@ class FactoryNotifications:
             clock=clock,
             monotonic=monotonic,
             enabled=lambda: self._enabled(),
+            owned_projects=owned_projects,
+            delivery=board_scan_delivery,
             github_credential=github_credential,
             scan_interval=scan_interval,
         )
@@ -598,11 +610,13 @@ class FactoryNotifications:
             task.exception()
 
     async def _poll_projects(self) -> None:
-        """Every pod scans its slice. Only the independent board scan needs election."""
+        """Share each tick's ownership answers across the outbox and board scan."""
+        assert self._owned_projects is not None
         while True:
             try:
-                await self.run_pass()
-                await self._board_scan.maybe_scan(leased=True)
+                resolve = self._runtime.project_ownership.for_tick(self._owned_projects)
+                await self.run_pass(resolve=resolve)
+                await self._board_scan.maybe_scan(leased=False, resolve=resolve)
             except Exception:
                 _logger.exception("Could not deliver Factory ticket activity")
             await self._read_scale()
@@ -738,7 +752,9 @@ class FactoryNotifications:
                 del self._poll_delivery_tasks[task]
                 task.cancel()
 
-    async def run_pass(self, *, leased: bool = False) -> bool:
+    async def run_pass(
+        self, *, leased: bool = False, resolve: ResolveProjects | None = None
+    ) -> bool:
         """Settle up to :data:`PAGES_PER_PASS` pages of pending events.
 
         :returns: Whether events are left that a later pass may deliver.
@@ -747,12 +763,13 @@ class FactoryNotifications:
         exhausted: set[int] = set()
         self._pass_roles.clear()
         self._attempted_batches.clear()
-        resolve = None
+        self._board_deliveries = 0
         for page_number in range(PAGES_PER_PASS):
             if not await self._background_open():
                 return False
             if page_number == 0 and self._owned_projects is not None:
-                resolve = self._runtime.project_ownership.for_tick(self._owned_projects)
+                if resolve is None:
+                    resolve = self._runtime.project_ownership.for_tick(self._owned_projects)
                 await self._drop_lost_projects(resolve)
             if leased and self._lease_until and self._monotonic() >= self._lease_until:
                 if not await asyncio.to_thread(self._take_lease):
@@ -1198,9 +1215,14 @@ class FactoryNotifications:
         access = await asyncio.to_thread(turn_level, self._runtime, project, actor)
         expired = self._clock() - batch.created_at >= NO_ROUTER_MAX_AGE_SECONDS
         own = singleton is not None and singleton.actor.session_id == batch.session_id
+        board_delivery = (
+            self._board_scan_delivery
+            if singleton is not None and singleton.actor.agent_id == SYSTEM_ACTOR
+            else None
+        )
         if access is None or expired or own:
             saved = True
-            if expired:
+            if expired and board_delivery is None:
                 # A saved automatic input keeps its normal queue lifecycle after expiry.
                 try:
                     saved = await asyncio.to_thread(
@@ -1249,6 +1271,36 @@ class FactoryNotifications:
             return False
         if self._clock() < self._retry_at.get(retry_key, (0, 0.0))[1]:
             return True
+        if board_delivery is not None:
+            if self._board_deliveries >= REMINDERS_PER_PASS or not await asyncio.to_thread(
+                self._enabled
+            ):
+                return True
+            async with _delivery_claim(singleton or batch) as claimed:
+                if not claimed:
+                    return True
+                self._board_deliveries += 1
+                reminder = TurnDeliveryRequest(
+                    workspace_id=batch.workspace_id,
+                    project_id=batch.project_id,
+                    stable_id=input_id,
+                    text=batch.text,
+                    user_id=batch.user_id,
+                    automatic="ticket_update",
+                )
+                try:
+                    outcome = await board_delivery.deliver(project, (batch.session_id,), reminder)
+                except Exception:  # noqa: BLE001 - Leave the reservation pending without hook data.
+                    _record_outcome("failed")
+                    return True
+                if outcome not in ("delivered", "refused"):
+                    return True
+                if outcome == "delivered":
+                    _record_outcome("delivered")
+                state = NOTIFICATION_QUEUED if outcome == "delivered" else NOTIFICATION_SKIPPED
+                await self._settle_digest(batch, state, singleton)
+                self._forget_batch(retry_key)
+                return False
         session = await asyncio.to_thread(self._runtime.project_session, project, batch.session_id)
         if session is None and singleton is not None:
             await self._settle_digest(batch, NOTIFICATION_SKIPPED, singleton)
