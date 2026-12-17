@@ -1732,10 +1732,10 @@ async def _seed_authenticated_session(auth_client: httpx.AsyncClient, db_uri: st
 # statements (conversation + metadata + labels), which is exactly how an
 # earlier "6 queries" claim survived being wrong by five.
 #
-# Measured (both dialects) for the seed below: one owner grant, one agent
+# Budget for the seed below: one owner grant, one agent
 # declaring one tool_call policy, one conversation, no declared labels, no
-# children. Composition: the handler's conversation load 3, session-policy
-# lookup, agent row, spawn-tree read 4: the walk of the tree's ids and usage,
+# children. Composition: the handler's conversation load 3, agent and its
+# root 1, spawn-tree read 4: the walk of the tree's ids and usage,
 # then full rows for the session and its root as one bulk triplet, at any tree
 # size within a page. (It was a 3-statement listing that hydrated every member.)
 #
@@ -1750,7 +1750,7 @@ async def _seed_authenticated_session(auth_client: httpx.AsyncClient, db_uri: st
 # ``conversation=`` argument makes the builder re-read the conversation and
 # pushes this up, which no behavioural assertion can see because both
 # variants return the same verdict.
-_EVALUATE_ROUTE_SQL_BUDGET = 9
+_EVALUATE_ROUTE_SQL_BUDGET = 8
 
 
 @pytest.mark.asyncio

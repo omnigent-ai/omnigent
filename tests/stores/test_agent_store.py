@@ -25,6 +25,7 @@ from omnigent.stores.agent_store.sqlalchemy_store import (
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
+from tests._helpers.statements import recorded_statements
 
 
 def test_create_and_get(agent_store: SqlAlchemyAgentStore) -> None:
@@ -624,6 +625,7 @@ def test_session_scoped_agent_resolves_to_root_top_level(
 def test_session_scoped_agent_resolves_to_root_child_minted(
     agent_store: SqlAlchemyAgentStore,
     conversation_store: SqlAlchemyConversationStore,
+    db_uri: str,
 ) -> None:
     """A child-minted agent resolves to its spawn-tree root, never ``None``.
 
@@ -666,10 +668,20 @@ def test_session_scoped_agent_resolves_to_root_child_minted(
         sub_agent_name="worker_b",
     )
 
-    fetched = agent_store.get(created.agent.id)
+    with recorded_statements(db_uri) as statements:
+        fetched = agent_store.get(created.agent.id)
     assert fetched is not None
     assert fetched.session_id is not None  # the #4501 regression: must not be None
     assert fetched.session_id == parent.id  # the shared spawn-tree root
+    reads = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
+    assert len(reads) == 1, reads
+
+    # A user agent with the same ID in another workspace has no such binding.
+    with workspace_scope(42):
+        unbound = agent_store.create_user_agent(
+            created.agent.id, "unbound", "unbound/bundle", owner="owner@example.test"
+        )
+        assert agent_store.get(created.agent.id) == unbound
 
 
 def test_session_scoped_agent_without_children_resolves_to_root(

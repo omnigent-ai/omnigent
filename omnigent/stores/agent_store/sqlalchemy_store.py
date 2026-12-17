@@ -5,7 +5,7 @@ from __future__ import annotations
 import builtins
 from typing import cast
 
-from sqlalchemy import CursorResult, and_, asc, case, desc, select, update
+from sqlalchemy import CursorResult, and_, asc, bindparam, case, desc, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -34,6 +34,24 @@ from omnigent.stores.agent_store import _UNSET, AgentStore, is_original_agent
 # copies than this newer than an original sees that original only on a later
 # page; upgrade path is a column marking copies.
 _USER_AGENT_READ_CAP = 50
+
+# A shared agent can have many conversations. Keep the same bounded root
+# lookup for split databases and for the scalar result on a single database.
+_SELECT_AGENT_ROOT = (
+    select(SqlConversation.root_conversation_id)
+    .where(
+        SqlConversation.workspace_id == bindparam("workspace_id"),
+        SqlConversation.agent_id == bindparam("agent_id"),
+    )
+    .limit(1)
+)
+_SELECT_AGENT_WITH_ROOT = select(
+    SqlAgent,
+    case((SqlAgent.kind == encode_agent_kind("user"), _SELECT_AGENT_ROOT.scalar_subquery())),
+).where(
+    SqlAgent.workspace_id == bindparam("workspace_id"),
+    SqlAgent.id == bindparam("agent_id"),
+)
 
 
 def _is_original(row: SqlAgent) -> bool:
@@ -124,12 +142,8 @@ class SqlAlchemyAgentStore(AgentStore):
         """
         with self._conv_session("select_session_id_for_agent") as conv_sess:
             return conv_sess.execute(
-                select(SqlConversation.root_conversation_id)
-                .where(
-                    SqlConversation.workspace_id == current_workspace_id(),
-                    SqlConversation.agent_id == agent_id,
-                )
-                .limit(1)
+                _SELECT_AGENT_ROOT,
+                {"workspace_id": current_workspace_id(), "agent_id": agent_id},
             ).scalar_one_or_none()
 
     def create(
@@ -201,6 +215,18 @@ class SqlAlchemyAgentStore(AgentStore):
         from sqlalchemy.orm import undefer
 
         with self._session("select_agent_by_id") as session:
+            if self._conv_engine is self._engine:
+                stmt = _SELECT_AGENT_WITH_ROOT
+                if include_project:
+                    stmt = stmt.options(undefer(SqlAgent.project_id))
+                result = session.execute(
+                    stmt,
+                    {"workspace_id": current_workspace_id(), "agent_id": agent_id},
+                ).one_or_none()
+                if result is None:
+                    return None
+                agent, root_id = result
+                return sql_agent_to_entity(agent, session_id=root_id)
             row = session.get(
                 SqlAgent,
                 (current_workspace_id(), agent_id),
