@@ -34,10 +34,12 @@ from starlette.types import Message
 from omnigent.db.utils import builtin_agent_id, installed_agent_id
 from omnigent.entities import Agent
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.agent_config import agent_config_object, edit_agent_bundle
 from omnigent.server.auth import AuthProvider
 from omnigent.server.bundles import content_bundle_location, validate_agent_bundle
+from omnigent.server.proactive_agent import PROACTIVE_AGENT_IDS
 from omnigent.server.routes._auth_helpers import require_user as _require_user
 from omnigent.server.routes._content_type import require_json_content_type
 from omnigent.server.routes._origin import require_trusted_origin
@@ -45,11 +47,12 @@ from omnigent.server.schemas import (
     AgentConfigObject,
     AgentConfigPatch,
     AgentDetailObject,
+    AgentList,
     AgentObject,
     ErrorResponse,
     MCPServerSummary,
-    PaginatedList,
     SkillSummary,
+    mcp_server_summary,
 )
 from omnigent.spec import AgentSpec
 from omnigent.stores import AgentStore, ConversationStore
@@ -67,7 +70,28 @@ _USER_AGENTS_PAGE_LIMIT = 50
 _IN_USE_COUNT_CAP = 100
 
 
-def _to_agent_object(agent: Agent, agent_cache: AgentCache) -> AgentObject:
+def _owns_user_agent(agent: Agent, user_id: str | None) -> bool:
+    """
+    Whether *agent* is the caller's own user agent.
+
+    :param agent: Agent row.
+    :param user_id: Authenticated caller id.
+    :returns: ``True`` for a user agent the caller created.
+    """
+    return (
+        agent.kind == "user"
+        and not agent.operator_authored
+        and user_id is not None
+        and agent.created_by == user_id
+    )
+
+
+def _to_agent_object(
+    agent: Agent,
+    agent_cache: AgentCache,
+    *,
+    reveal_endpoints: bool = False,
+) -> AgentObject:
     """
     Convert a runtime Agent entity to an API-layer AgentObject.
 
@@ -86,6 +110,7 @@ def _to_agent_object(agent: Agent, agent_cache: AgentCache) -> AgentObject:
     skills: list[SkillSummary] = []
     terminals: list[str] = []
     harness: str | None = None
+    loads_user_settings = True
     # Prefer the stored entity's description; fall back to the spec's
     # top-level description when the stored value is unset (single-file
     # YAML agents don't persist it at registration today). Lets the
@@ -108,21 +133,19 @@ def _to_agent_object(agent: Agent, agent_cache: AgentCache) -> AgentObject:
             for s in loaded.spec.skills
             if s.user_invocable
         ]
+        # Server agents carry ${VAR} values expanded from the server env and
+        # are listed to every account, so only a user's own agent shows its
+        # full endpoints.
         mcp_servers = [
-            MCPServerSummary(
-                name=srv.name,
-                transport=srv.transport,
-                description=srv.description,
-                url=srv.url,
-                headers=dict.fromkeys(srv.headers, "[REDACTED]") if srv.headers else {},
-                command=srv.command,
-                args=srv.args,
+            mcp_server_summary(
+                srv, reveal_endpoint=reveal_endpoints and not agent.operator_authored
             )
             for srv in loaded.spec.mcp_servers
         ]
         # Kind for the Add Agent picker (Codex vs Claude). Stays None
         # when the bundle can't be loaded (the except below).
         harness = loaded.spec.executor.harness_kind
+        loads_user_settings = loaded.spec.loads_user_settings
     except Exception:  # spec load failure must not break the list
         _logger.debug(
             "Failed to load spec for agent %s; mcp_servers/skills will be empty",
@@ -139,6 +162,7 @@ def _to_agent_object(agent: Agent, agent_cache: AgentCache) -> AgentObject:
         harness=harness,
         mcp_servers=mcp_servers,
         mcp_servers_editable=False,
+        loads_user_settings=loads_user_settings,
         skills=skills,
         terminals=terminals,
         # Seeded built-ins use a deterministic, name-derived id; an
@@ -433,7 +457,9 @@ def create_builtin_agents_router(
         if updated is None:
             # A concurrent identical edit may reference this same content-addressed artifact.
             return _config_error(412, "precondition_failed", "Agent changed; reload before saving")
-        agent_cache.evict(agent.id)
+        # Evicting deletes the extracted bundle from disk; keep it off the event loop,
+        # and finish it even if the request is cancelled, so the cache can't go stale.
+        await to_thread_joined(agent_cache.evict, agent.id)
         _config_headers(response, updated)
         return agent_config_object(updated, spec)
 
@@ -445,13 +471,22 @@ def create_builtin_agents_router(
         before: str | None = Query(default=None),
         order: str = Query(default="desc", pattern="^(asc|desc)$"),
         scope: str | None = Query(default=None, pattern="^user$"),
-    ) -> PaginatedList:
+    ) -> AgentList:
         """List server agents, or with ``scope=user`` the caller's own agents.
 
         Server agents come from ``agent_store.list()``, which never returns
         user agents. ``scope=user`` returns the caller's user agents newest
         first, at most 50 per page and paged with ``after`` only; ``last_id``
         is the last row the server read, which may not be in ``data``.
+
+        Packaged built-ins the deployment suppressed via
+        ``OMNIGENT_SEEDED_AGENTS``, and the built-in proactive agent, are
+        filtered out after the store page is read, so ``first_id``,
+        ``last_id`` and ``has_more`` describe the rows read, not the rows
+        returned. A page can hold fewer than ``limit`` rows,
+        or none; keep following ``last_id`` while ``has_more`` is true.
+        Suppressing hides a row without deleting it, so a session already
+        bound to one keeps working.
 
         :param request: The incoming FastAPI request (for auth).
         :param limit: Maximum number of agents to return (1-1000; ``scope=user``
@@ -460,16 +495,32 @@ def create_builtin_agents_router(
         :param before: Cursor: return agents before this id (server agents only).
         :param order: Sort order, ``"asc"`` or ``"desc"`` (server agents only).
         :param scope: ``"user"`` to list the caller's own agents.
-        :returns: A :class:`PaginatedList` of agents.
+        :returns: An :class:`AgentList` of agents; for server agents it also names
+            the packaged built-ins the deployment suppressed.
         """
         user_id = _require_user(request, auth_provider)
         if scope != "user":
-            page = agent_store.list(limit=limit, after=after, before=before, order=order)
-            return PaginatedList(
-                data=[_to_agent_object(a, agent_cache) for a in page.data],
+            page = await asyncio.to_thread(
+                agent_store.list, limit=limit, after=after, before=before, order=order
+            )
+            # Written at lifespan startup; absent when the app never seeded.
+            suppressed: frozenset[str] = getattr(
+                request.app.state, "suppressed_agent_names", frozenset()
+            )
+            return AgentList(
+                # On a cache miss each spec load reads the bundle from the artifact store.
+                data=await asyncio.to_thread(
+                    lambda: [
+                        _to_agent_object(a, agent_cache)
+                        for a in page.data
+                        # The proactive agent runs only from its hidden tasks.
+                        if a.name not in suppressed and a.id not in PROACTIVE_AGENT_IDS
+                    ]
+                ),
                 first_id=page.first_id,
                 last_id=page.last_id,
                 has_more=page.has_more,
+                suppressed_agent_names=sorted(suppressed),
             )
         require_user_agents()
         if before is not None or order != "desc":
@@ -483,10 +534,14 @@ def create_builtin_agents_router(
             limit=min(limit, _USER_AGENTS_PAGE_LIMIT),
             after=after,
         )
+        # ``list_user_agents`` returns only the caller's own agents.
         data = await asyncio.to_thread(
-            lambda: [_to_agent_object(a, agent_cache) for a in page.data]
+            lambda: [
+                _to_agent_object(a, agent_cache, reveal_endpoints=_owns_user_agent(a, user_id))
+                for a in page.data
+            ]
         )
-        return PaginatedList(
+        return AgentList(
             data=data, first_id=page.first_id, last_id=page.last_id, has_more=page.has_more
         )
 
@@ -512,7 +567,12 @@ def create_builtin_agents_router(
             )
         ):
             raise OmnigentError(f"Agent not found: {agent_id!r}", code=ErrorCode.NOT_FOUND)
-        summary = await asyncio.to_thread(_to_agent_object, agent, agent_cache)
+        summary = await asyncio.to_thread(
+            _to_agent_object,
+            agent,
+            agent_cache,
+            reveal_endpoints=_owns_user_agent(agent, user_id),
+        )
         return AgentDetailObject(**summary.model_dump(), user_owned=agent.kind == "user")
 
     # Multipart is CORS-safelisted, so a cross-site form post needs the Origin check.
@@ -544,6 +604,7 @@ def create_builtin_agents_router(
             validate_agent_bundle,
             bundle_bytes,
             enforce_handler_allowlist=True,
+            validate_policy_params=True,
         )
         if spec.name is None:  # validate_agent_bundle rejects this; narrows the type
             raise OmnigentError("agent spec has no name", code=ErrorCode.INVALID_INPUT)
@@ -557,7 +618,12 @@ def create_builtin_agents_router(
             bundle_bytes=bundle_bytes,
         )
         # Loads (extracts) the just-written bundle; keep it off the event loop.
-        return await asyncio.to_thread(_to_agent_object, agent, agent_cache)
+        return await asyncio.to_thread(
+            _to_agent_object,
+            agent,
+            agent_cache,
+            reveal_endpoints=_owns_user_agent(agent, user_id),
+        )
 
     @router.delete("/agents/{agent_id}")
     async def remove_agent(
@@ -601,7 +667,7 @@ def create_builtin_agents_router(
                 )
         # Blobs stay: copies of this agent may share its bundle_location.
         await asyncio.to_thread(agent_store.delete, agent.id)
-        agent_cache.evict(agent.id)
+        await to_thread_joined(agent_cache.evict, agent.id)
         return {"id": agent.id, "deleted": True}
 
     return router

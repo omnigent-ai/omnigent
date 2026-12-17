@@ -2,25 +2,45 @@
 
 from __future__ import annotations
 
+import os
+
 import pytest
 from alembic import command
+from packaging.version import Version
 from sqlalchemy import Engine, inspect, text
 
 from omnigent.db.cockroachdb import (
     _CRDB_BOOTSTRAP_MARKER_TABLE,
     _CRDB_BOOTSTRAP_MARKER_TOKEN,
     CRDB_BASELINE_REVISION,
+    _crdb_revision_is_supported,
     _crdb_server_version,
     _prepare_crdb_schema_transaction,
 )
 from omnigent.db.utils import (
     _build_alembic_config,
+    _ensure_conversation_tables,
     _get_current_db_revision,
     _get_head_db_revision,
     _initialize_or_verify_schema,
+    get_or_create_conversation_engine,
     get_or_create_engine,
     is_cockroachdb,
 )
+
+
+@pytest.mark.parametrize(
+    ("branches", "supported"),
+    [
+        (("086cb9e32408", "8e1a06fad781"), True),
+        (("8a4f1e9c2b07", "8e1a06fad781"), False),
+    ],
+)
+def test_cockroachdb_requires_every_branch_above_its_baseline(
+    branches: tuple[str, ...], supported: bool
+) -> None:
+    uri = "sqlite://"
+    assert _crdb_revision_is_supported(uri, branches, _get_head_db_revision(uri)) is supported
 
 
 def _crdb_engine(db_uri: str) -> Engine:
@@ -35,11 +55,40 @@ def test_cockroachdb_bootstrap_is_at_head(db_uri: str) -> None:
     assert _get_current_db_revision(engine) == _get_head_db_revision(db_uri)
 
 
+def test_cockroachdb_server_matches_matrix_version(db_uri: str) -> None:
+    engine = _crdb_engine(db_uri)
+    expected = os.environ.get("OMNIGENT_TEST_CRDB_VERSION")
+    if not expected:
+        pytest.skip("requires OMNIGENT_TEST_CRDB_VERSION from the compatibility matrix")
+    assert _crdb_server_version(engine) == Version(expected)
+
+
 def test_cockroachdb_uses_read_committed(db_uri: str) -> None:
     engine = _crdb_engine(db_uri)
     with engine.connect() as connection:
         isolation = connection.execute(text("SHOW transaction_isolation")).scalar_one()
     assert str(isolation).lower() == "read committed"
+
+
+@pytest.mark.parametrize("entrypoint", ["primary", "conversation", "cached-conversation"])
+def test_verification_rejects_serializable_isolation(db_uri: str, entrypoint: str) -> None:
+    # A live driver can silently substitute isolation even when the schema revision matches.
+    engine = _crdb_engine(db_uri)
+    if entrypoint == "cached-conversation":
+        # The prepared engine is already cached under this URI; change its real pool policy.
+        engine.update_execution_options(isolation_level="SERIALIZABLE")
+        try:
+            with pytest.raises(RuntimeError, match="requires READ COMMITTED"):
+                get_or_create_conversation_engine(db_uri, schema_policy="verify")
+        finally:
+            engine.update_execution_options(isolation_level="READ COMMITTED")
+    else:
+        serializable = engine.execution_options(isolation_level="SERIALIZABLE")
+        with pytest.raises(RuntimeError, match="requires READ COMMITTED"):
+            if entrypoint == "primary":
+                _initialize_or_verify_schema(serializable, db_uri, schema_policy="verify")
+            else:
+                _ensure_conversation_tables(serializable, schema_policy="verify")
 
 
 def test_cockroachdb_search_indexes_exist(db_uri: str) -> None:
@@ -58,13 +107,14 @@ def test_cockroachdb_search_indexes_exist(db_uri: str) -> None:
 
 def test_cockroachdb_upgrades_from_supported_baseline(db_uri: str) -> None:
     engine = _crdb_engine(db_uri)
+    version = _crdb_server_version(engine)
     head = _get_head_db_revision(db_uri)
     if head == CRDB_BASELINE_REVISION:
         pytest.skip("requires a migration after the CRDB baseline")
 
     config = _build_alembic_config(db_uri)
     with engine.connect() as connection:
-        _prepare_crdb_schema_transaction(connection, _crdb_server_version(engine))
+        _prepare_crdb_schema_transaction(connection, version)
         config.attributes["connection"] = connection
         command.downgrade(config, CRDB_BASELINE_REVISION)
         connection.commit()
@@ -73,6 +123,15 @@ def test_cockroachdb_upgrades_from_supported_baseline(db_uri: str) -> None:
 
     _initialize_or_verify_schema(engine, db_uri)
 
+    assert _get_current_db_revision(engine) == head
+
+    with engine.connect() as connection:
+        _prepare_crdb_schema_transaction(connection, version)
+        config.attributes["connection"] = connection
+        command.downgrade(config, "086cb9e32408")
+        connection.commit()
+    assert _get_current_db_revision(engine) == ("086cb9e32408", "8e1a06fad781")
+    _initialize_or_verify_schema(engine, db_uri)
     assert _get_current_db_revision(engine) == head
 
 

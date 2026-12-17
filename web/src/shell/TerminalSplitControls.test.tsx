@@ -6,6 +6,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { readSessionWorkspaceState, writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
+import { writePreferredShell } from "./preferredShell";
 import { TerminalSplitControls } from "./TerminalSplitControls";
 import {
   TerminalFirstContextProvider,
@@ -19,6 +20,7 @@ const BASH_KEY = "terminal:terminal_bash_u-1";
 
 const fixture = vi.hoisted(() => ({
   createTerminal: vi.fn(),
+  createPending: false,
   deleteTerminal: vi.fn(),
   declaredShells: ["zsh", "bash"],
   mobile: false,
@@ -32,13 +34,14 @@ vi.mock("@/hooks/useIsMobileViewport", () => ({ useIsMobileViewport: () => fixtu
 vi.mock("@/hooks/useTerminals", async (importOriginal) => ({
   ...(await importOriginal<typeof UseTerminalsModule>()),
   useTerminals: () => ({ terminals: fixture.terminals }),
-  useCreateTerminal: () => ({ mutate: fixture.createTerminal, isPending: false }),
+  useCreateTerminal: () => ({ launch: fixture.createTerminal, isPending: fixture.createPending }),
   useDeleteTerminal: () => ({ mutate: fixture.deleteTerminal, isPending: false }),
 }));
 
 beforeEach(() => {
   fixture.createTerminal.mockReset();
   fixture.deleteTerminal.mockReset();
+  fixture.createPending = false;
   fixture.declaredShells = ["zsh", "bash"];
   fixture.mobile = false;
   fixture.terminals = [AGENT];
@@ -49,6 +52,7 @@ function renderControls(
   conversationId: string,
   {
     enabled = true,
+    panesView = false,
     permissionLevel = null as number | null,
     context = {} as Partial<TerminalFirstContextValue>,
   } = {},
@@ -61,7 +65,10 @@ function renderControls(
   } as TerminalFirstContextValue;
   return render(
     <CapabilitiesProvider
-      info={{ ...FALLBACK_SERVER_INFO, features: { splittable_terminal_view_ui: enabled } }}
+      info={{
+        ...FALLBACK_SERVER_INFO,
+        features: { splittable_terminal_view_ui: enabled, workspace_sidebar_v2: panesView },
+      }}
     >
       <TerminalFirstContextProvider value={terminalFirst}>
         <TooltipProvider>
@@ -77,6 +84,8 @@ function renderControls(
 
 it.each([
   ["the feature is off", () => renderControls("conv_gate", { enabled: false })],
+  // The panes view splits from its panes' own rows and keys.
+  ["the panes view shows", () => renderControls("conv_gate", { panesView: true })],
   [
     "the viewport is mobile",
     () => {
@@ -97,13 +106,16 @@ it.each([
       return renderControls("conv_gate");
     },
   ],
-])("renders nothing when %s", (_case, renderCase) => {
+])("renders nothing and leaves the split chords unbound when %s", (_case, renderCase) => {
   renderCase();
   expect(screen.queryByRole("button", { name: "Split right" })).toBeNull();
+  fireEvent.keyDown(window, { code: "Backslash", ctrlKey: true, altKey: true, shiftKey: true });
+  fireEvent.keyDown(window, { code: "Minus", ctrlKey: true, altKey: true });
+  expect(fixture.createTerminal).not.toHaveBeenCalled();
 });
 
 it("splits the agent pane with the picked shell and focuses the new pane", async () => {
-  fixture.createTerminal.mockImplementation((_shell: string, { onSuccess }) => onSuccess(BASH));
+  fixture.createTerminal.mockImplementation((_shell: string, { onOpen }) => onOpen(BASH));
   renderControls("conv_controls_split");
 
   // Radix menus open on pointerdown, not click.
@@ -122,6 +134,58 @@ it("splits the agent pane with the picked shell and focuses the new pane", async
       focusedKey: BASH_KEY,
     }),
   );
+});
+
+it("splits right with the preferred shell from the keyboard, skipping the picker", async () => {
+  fixture.createTerminal.mockImplementation((_shell: string, { onOpen }) => onOpen(BASH));
+  writePreferredShell("bash");
+  renderControls("conv_controls_hotkey");
+
+  fireEvent.keyDown(window, { code: "Backslash", ctrlKey: true, altKey: true, shiftKey: true });
+
+  expect(fixture.createTerminal).toHaveBeenCalledExactlyOnceWith("bash", expect.anything());
+  expect(screen.queryByRole("menu")).toBeNull();
+  await waitFor(() =>
+    expect(readSessionWorkspaceState("conv_controls_hotkey").terminalSplit).toEqual({
+      layout: { axis: "columns", ratio: 0.5, children: [AGENT_KEY, BASH_KEY] },
+      focusedKey: BASH_KEY,
+    }),
+  );
+});
+
+it("drops only the opened pane when its shell's create fails", async () => {
+  const zsh = { id: "terminal_zsh_u-2", name: "zsh", session: "u-2", running: true };
+  fixture.terminals = [AGENT, BASH];
+  fixture.createTerminal.mockImplementation((_shell: string, { onOpen, onError }) => {
+    onOpen(zsh);
+    onError(new Error("launch failed"), zsh);
+  });
+  writeSessionWorkspaceState("conv_controls_rollback", {
+    terminalSplit: {
+      layout: { axis: "columns", ratio: 0.5, children: [AGENT_KEY, BASH_KEY] },
+      focusedKey: BASH_KEY,
+    },
+  });
+  renderControls("conv_controls_rollback");
+
+  fireEvent.keyDown(window, { code: "Backslash", ctrlKey: true, altKey: true, shiftKey: true });
+
+  // The existing panes and layout survive; focus falls back to a remaining pane.
+  await waitFor(() =>
+    expect(readSessionWorkspaceState("conv_controls_rollback").terminalSplit).toEqual({
+      layout: { axis: "columns", ratio: 0.5, children: [AGENT_KEY, BASH_KEY] },
+      focusedKey: AGENT_KEY,
+    }),
+  );
+});
+
+it("claims the split chord without a second shell while one is being created", () => {
+  fixture.createPending = true;
+  renderControls("conv_controls_pending");
+
+  // false: the chord was claimed, so a focused terminal never receives it.
+  expect(fireEvent.keyDown(window, { code: "Minus", ctrlKey: true, altKey: true })).toBe(false);
+  expect(fixture.createTerminal).not.toHaveBeenCalled();
 });
 
 function saveSplit(conversationId: string, focusedKey: string) {
@@ -145,6 +209,19 @@ it("closes the focused shell only after confirmation", async () => {
   fireEvent.click(screen.getByRole("button", { name: "Close pane" }));
   fireEvent.click(await screen.findByRole("button", { name: "Close shell" }));
   expect(fixture.deleteTerminal).toHaveBeenCalledWith(BASH.id);
+});
+
+it("asks about one shell, and kills it once, when Close pane is clicked twice", async () => {
+  fixture.terminals = [AGENT, BASH];
+  saveSplit("conv_controls_double_close", BASH_KEY);
+  renderControls("conv_controls_double_close");
+
+  const close = screen.getByRole("button", { name: "Close pane" });
+  fireEvent.click(close);
+  fireEvent.click(close);
+  expect(await screen.findByText("Close shell?")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Close shell" }));
+  expect(fixture.deleteTerminal).toHaveBeenCalledExactlyOnceWith(BASH.id);
 });
 
 it("offers no close for the agent pane", () => {

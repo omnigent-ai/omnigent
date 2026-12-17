@@ -10,12 +10,14 @@ import asyncio
 from dataclasses import asdict
 from typing import Any
 
-from fastapi import APIRouter, Request
-from pydantic import BaseModel, model_validator
+from fastapi import APIRouter, Query, Request
+from pydantic import BaseModel, field_validator, model_validator
 
 from omnigent.db.enum_codecs import COMMENT_STATUS
 from omnigent.entities import Comment
+from omnigent.entities.comment import PullRequestCommentAnchor
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ, AuthProvider
 from omnigent.server.routes._auth_helpers import (
     attribution_user,
@@ -23,8 +25,13 @@ from omnigent.server.routes._auth_helpers import (
     require_access,
 )
 from omnigent.server.routes._errors import session_not_found
+from omnigent.server.scheduled import session_triggers
 from omnigent.stores import ConversationStore
-from omnigent.stores.comment_store import CommentStore
+from omnigent.stores.comment_store import (
+    MAX_COMMENT_PAGE_SIZE,
+    CommentStore,
+    serialize_comment_anchor,
+)
 from omnigent.stores.permission_store import PermissionStore
 
 
@@ -58,6 +65,13 @@ def _format_message(comments: list[Comment]) -> str:
 # ── Request models ─────────────────────────────────────────────────────────────
 
 
+class CommentPage(BaseModel):
+    """A bounded comment page; filtered pages can be empty and still have a cursor."""
+
+    comments: list[Comment]
+    next_cursor: str | None
+
+
 class AddCommentRequest(BaseModel):
     """Request body for ``POST /sessions/{id}/comments``.
 
@@ -77,6 +91,16 @@ class AddCommentRequest(BaseModel):
     start_index: int
     end_index: int
     anchor_content: str | None = None
+    anchor_metadata: PullRequestCommentAnchor | None = None
+
+    @field_validator("anchor_metadata")
+    @classmethod
+    def _validate_anchor_storage_size(
+        cls, anchor: PullRequestCommentAnchor | None
+    ) -> PullRequestCommentAnchor | None:
+        """Reject anchors that cannot fit the persisted column with a validation error."""
+        serialize_comment_anchor(anchor)
+        return anchor
 
     @model_validator(mode="after")
     def _validate_range(self) -> AddCommentRequest:
@@ -224,13 +248,17 @@ def create_comments_router(
         """
         user_id = get_user_id(request, auth_provider)
         await _require_session_access(user_id, session_id, LEVEL_EDIT)
-        comment = store.add(
+        # Store writes run in a worker thread so a slow database doesn't stall the
+        # event loop. Joined: a cancelled request still waits for its write to land.
+        comment = await to_thread_joined(
+            store.add,
             conversation_id=session_id,
             path=body.path,
             body=body.body,
             start_index=body.start_index,
             end_index=body.end_index,
             anchor_content=body.anchor_content,
+            anchor_metadata=body.anchor_metadata,
             # Map the single-user "local" sentinel to None (matching the
             # sessions/messages write paths) so single-user comments record
             # no author and stay editable/deletable by any editor — both the
@@ -238,6 +266,7 @@ def create_comments_router(
             # client's Edit/Delete affordances key off ``created_by is None``.
             created_by=attribution_user(user_id),
         )
+        session_triggers.notify("comment.created", session_id, occurrence=comment.id)
         return asdict(comment)
 
     @router.get("/sessions/{session_id}/comments")
@@ -245,7 +274,10 @@ def create_comments_router(
         request: Request,
         session_id: str,
         path: str | None = None,
-    ) -> list[dict[str, Any]]:
+        include_pr_comments: bool = False,
+        limit: int = Query(MAX_COMMENT_PAGE_SIZE, ge=1, le=MAX_COMMENT_PAGE_SIZE),
+        after: str | None = Query(None, pattern=r"^[0-9a-f]{32}$"),
+    ) -> list[dict[str, Any]] | CommentPage:
         """List comments for a session, optionally filtered by file.
 
         Requires ``LEVEL_READ`` on the session in multi-user mode.
@@ -254,13 +286,27 @@ def create_comments_router(
         :param session_id: The session to query, e.g. ``"conv_abc123"``.
         :param path: When provided, only return comments for this file,
             e.g. ``"src/App.tsx"``.
-        :returns: List of serialized comment dicts.
+        :param include_pr_comments: Opt in to bounded pages including PR anchors.
+            Legacy callers receive the Files-only array.
+        :param limit: Maximum rows examined per page, plus one continuation row.
+        :param after: Exclusive comment ID from the previous page's next_cursor.
+        :returns: A Files-only array, or a page in ID order when opted in.
+            Path filtering happens after paging; follow next_cursor even when
+            comments is empty. Pagination parameters apply only to this mode.
         :raises OmnigentError: 401/403/404 if the user lacks read permission.
         """
         user_id = get_user_id(request, auth_provider)
         await _require_session_access(user_id, session_id, LEVEL_READ)
-        comments = store.list_for_conversation(session_id, path=path)
-        return [asdict(c) for c in comments]
+        if include_pr_comments:
+            comments, next_cursor = await asyncio.to_thread(
+                store.list_page, session_id, limit=limit, after_id=after
+            )
+            return CommentPage(
+                comments=[c for c in comments if path is None or c.path == path],
+                next_cursor=next_cursor,
+            )
+        comments = await asyncio.to_thread(store.list_for_conversation, session_id, path=path)
+        return [asdict(c) for c in comments if c.anchor_metadata is None]
 
     @router.patch("/sessions/{session_id}/comments/{comment_id}")
     async def update_comment(
@@ -300,13 +346,15 @@ def create_comments_router(
         # an unknown status out of the store, where the enum codec would raise
         # into an opaque 500; the column is a closed enum (draft/addressed).
         if body.status is not None and body.status not in COMMENT_STATUS:
-            if store.get(comment_id, session_id) is None:
+            if await asyncio.to_thread(store.get, comment_id, session_id) is None:
                 raise OmnigentError("Comment not found", code=ErrorCode.NOT_FOUND)
             raise OmnigentError(
                 f"invalid status {body.status!r}; must be one of {sorted(COMMENT_STATUS)}",
                 code=ErrorCode.INVALID_INPUT,
             )
-        comment = store.update_comment(comment_id, session_id, status=body.status, body=body.body)
+        comment = await to_thread_joined(
+            store.update_comment, comment_id, session_id, status=body.status, body=body.body
+        )
         if comment is None:
             raise OmnigentError("Comment not found", code=ErrorCode.NOT_FOUND)
         return asdict(comment)
@@ -335,7 +383,7 @@ def create_comments_router(
         await _require_session_access(user_id, session_id, LEVEL_EDIT)
         if permission_store is not None:
             await _require_comment_author(user_id, comment_id, session_id)
-        deleted = store.delete(comment_id, session_id)
+        deleted = await to_thread_joined(store.delete, comment_id, session_id)
         if deleted is None:
             raise OmnigentError("Comment not found", code=ErrorCode.NOT_FOUND)
         return {"deleted": True}
@@ -346,7 +394,7 @@ def create_comments_router(
         session_id: str,
         body: SendCommentsRequest,
     ) -> dict[str, Any]:
-        """Mark comments as addressed and format them into an agent message.
+        """Mark Files comments addressed and format them into an agent message.
 
         Fetches each requested comment, marks it ``addressed``,
         and formats the full set into a grouped, sorted message string
@@ -362,7 +410,7 @@ def create_comments_router(
         :returns: ``{"formatted_message": str, "sent_comment_ids": list[str]}``.
         :raises OmnigentError: 401/403/404 if the user lacks edit permission,
             or 404 if any requested comment is not found or does not belong to
-            this session.
+            this session; 400 if a requested comment belongs to a PR review.
         """
         user_id = get_user_id(request, auth_provider)
         await _require_session_access(user_id, session_id, LEVEL_EDIT)
@@ -378,6 +426,11 @@ def create_comments_router(
                 comment = store.get(cid, session_id)
                 if comment is None:
                     raise OmnigentError(f"Comment not found: {cid}", code=ErrorCode.NOT_FOUND)
+                if comment.anchor_metadata is not None:
+                    raise OmnigentError(
+                        "PR review comments must be sent through the chat composer",
+                        code=ErrorCode.INVALID_INPUT,
+                    )
                 fetched.append(comment)
             for comment in fetched:
                 store.update_comment(comment.id, session_id, status="addressed")

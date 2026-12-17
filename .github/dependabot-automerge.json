@@ -1,5 +1,6 @@
 {
   "cooldown_days": 7,
+  "max_base_refreshes": 20,
   "python": {
     "default": "minor",
     "manual": [
@@ -21,6 +22,7 @@
       "opentelemetry-exporter-http-transport",
       "opentelemetry-exporter-otlp-common",
       "opentelemetry-instrumentation",
+      "opentelemetry-instrumentation-logging",
       "opentelemetry-instrumentation-aiohttp-client",
       "opentelemetry-instrumentation-asgi",
       "opentelemetry-instrumentation-fastapi",

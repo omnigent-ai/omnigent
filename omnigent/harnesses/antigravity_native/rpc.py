@@ -1183,19 +1183,20 @@ def _list_agy_pids() -> list[int]:
     """
     Return pids of running ``agy`` processes (best-effort).
 
-    Isolated as a seam so tests can stub it. Matches the agy binary path
-    (``.../bin/agy``) to avoid matching unrelated commands that merely mention
-    "agy". Prefers ``pgrep -f`` (portable across Linux + macOS); when ``pgrep``
-    is unavailable — e.g. a minimal container image without ``procps`` — falls
-    back to a ``/proc`` cmdline scan (:func:`_list_agy_pids_from_proc`) so
-    discovery still works rather than silently yielding no candidates (which
-    surfaces to the user as the misleading "is the agy terminal still open?").
+    Isolated as a seam so tests can stub it. Matches processes whose executable
+    is named ``agy`` (a bare ``agy`` typed in a shell or any install path), not
+    wrappers that merely pass it as an argument. Prefers ``pgrep -f`` (portable
+    across Linux + macOS); when ``pgrep`` is unavailable — e.g. a minimal
+    container image without ``procps`` — falls back to a ``/proc`` cmdline scan
+    (:func:`_list_agy_pids_from_proc`) so discovery still works rather than
+    silently yielding no candidates (which surfaces to the user as the
+    misleading "is the agy terminal still open?").
 
     :returns: Candidate agy pids, newest-not-guaranteed order.
     """
     try:
         completed = subprocess.run(
-            ["pgrep", "-f", r"bin/agy"],
+            ["pgrep", "-f", r"(^|/)agy( |$)"],
             capture_output=True,
             text=True,
             timeout=_LSOF_TIMEOUT_S,
@@ -1223,7 +1224,7 @@ def _list_agy_pids() -> list[int]:
 
 
 def _is_agy_executable(executable: str) -> bool:
-    return executable == "bin/agy" or executable.endswith("/bin/agy")
+    return Path(executable).name == "agy"
 
 
 def _list_agy_pids_from_proc() -> list[int]:
@@ -1231,10 +1232,8 @@ def _list_agy_pids_from_proc() -> list[int]:
     Enumerate agy pids by scanning ``/proc/<pid>/cmdline`` (no ``pgrep`` needed).
 
     The Linux-only fallback for :func:`_list_agy_pids`. Matches the executable
-    rather than wrapper arguments containing ``bin/agy``. The launcher satisfies this because
-    :func:`omnigent.harnesses.antigravity_native.launch.agy_binary_path` resolves to an
-    absolute ``.../bin/agy`` path. Unreadable or vanished ``/proc`` entries are
-    skipped; a missing ``/proc`` (non-Linux) yields ``[]``.
+    rather than wrapper arguments naming ``agy``. Unreadable or vanished ``/proc``
+    entries are skipped; a missing ``/proc`` (non-Linux) yields ``[]``.
 
     :returns: Candidate agy pids.
     """
@@ -1408,7 +1407,7 @@ def _agy_pid_in_pane_subtree(pane_pid: int) -> int | None:
     sandboxed launch. So: if the pane pid is itself a live agy pid, return it;
     otherwise breadth-first walk the pane pid's descendants and return the first
     that is a live agy pid. The walk is intersected with :func:`_list_agy_pids`
-    (the same ``bin/agy`` cmdline match used everywhere) so a non-agy descendant
+    (the same executable-name match used everywhere) so a non-agy descendant
     is never mistaken for agy, and is depth- and visited-bounded so a cyclic or
     pathological process table cannot hang it.
 
@@ -1531,9 +1530,20 @@ def resolve_pane_agy_rpc_port(socket_path: Path, tmux_target: str) -> int | None
     return resolve_pane_agy_rpc_port_state(socket_path, tmux_target).port
 
 
+class ColdStartPortLog:
+    """Lets a caller that re-resolves repeatedly report the restricted-``/proc`` fallback once."""
+
+    __slots__ = ("fallback_reported",)
+
+    def __init__(self) -> None:
+        self.fallback_reported = False
+
+
 def resolve_cold_start_agy_rpc_port(
     tmux_socket: Path | None,
     tmux_target: str | None,
+    *,
+    log: ColdStartPortLog | None = None,
 ) -> int | None:
     """
     Pick the connect-RPC port a cold-start should ``StartCascade`` onto.
@@ -1573,6 +1583,9 @@ def resolve_cold_start_agy_rpc_port(
     :param tmux_socket: This session's tmux socket path, or ``None`` when no local
         pane is reachable (remote runner).
     :param tmux_target: This session's tmux target, or ``None`` as above.
+    :param log: Shared across a caller's repeated attempts so the restricted-
+        ``/proc`` candidate-scan fallback is logged at WARNING the first time it is
+        actually taken and at DEBUG afterwards; ``None`` always warns.
     :returns: The port to ``StartCascade`` onto, or ``None`` when the port is not
         resolvable yet (the caller keeps polling until its deadline).
     """
@@ -1602,12 +1615,15 @@ def resolve_cold_start_agy_rpc_port(
                 tmux_target,
             )
             return None
-        _logger.warning(
+        _logger.log(
+            logging.DEBUG if log is not None and log.fallback_reported else logging.WARNING,
             "agy cold-start: pane agy found for target=%s but no source attributes a "
             "port for ANY agy (restricted /proc); falling back to the host-wide "
             "candidate scan — safe only while this host runs a single agy",
             tmux_target,
         )
+        if log is not None:
+            log.fallback_reported = True
     candidates = _candidate_agy_rpc_ports()
     if not candidates:
         return None

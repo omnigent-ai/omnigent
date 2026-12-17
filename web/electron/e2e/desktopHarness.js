@@ -48,6 +48,17 @@ const MOCK_LLM_SERVER = path.join(
 /** The Python interpreter used to run the server + mock (override for venvs). */
 const PYTHON = process.env.OMNIGENT_PYTHON || "python3";
 
+/** Worktree-first PYTHONPATH for spawned python processes: the repo root plus
+ * its local SDK packages (`omnigent_client` lives in sdks/python-client, and
+ * the server imports it at startup), ahead of whatever the ambient env has —
+ * ambient entries may be relative and break when cwd is web/electron. */
+const PYTHON_PATH = [
+  REPO_ROOT,
+  path.join(REPO_ROOT, "sdks", "python-client"),
+  path.join(REPO_ROOT, "sdks", "ui"),
+  process.env.PYTHONPATH || "",
+].join(path.delimiter);
+
 /** A minimal agent spec, mirroring conftest's _TEST_AGENT_YAML. The
  * ``executor.harness`` is required (the spec loader rejects the spec without
  * it), so keep the shape in sync with the Python suite's fixture. */
@@ -65,7 +76,8 @@ os_env:
     type: none
 `;
 
-const HEALTH_TIMEOUT_MS = 30_000;
+// Generous: a cold `omnigent server` boot on a loaded CI box can exceed 30s.
+const HEALTH_TIMEOUT_MS = 120_000;
 const HEALTH_POLL_MS = 500;
 
 /**
@@ -178,7 +190,7 @@ async function spawnServer(tmpDir, { env: extraEnv } = {}) {
 
   const mockOut = fs.openSync(mockLog, "w");
   const mockProc = spawn(PYTHON, [MOCK_LLM_SERVER, String(mockPort)], {
-    env: { ...process.env, PYTHONPATH: REPO_ROOT },
+    env: { ...process.env, PYTHONPATH: PYTHON_PATH },
     stdio: ["ignore", mockOut, mockOut],
   });
   // A bad PYTHON (ENOENT) fires 'error' async; surface it as a rejection rather
@@ -232,7 +244,7 @@ async function spawnServer(tmpDir, { env: extraEnv } = {}) {
     {
       env: {
         ...cleanEnv,
-        PYTHONPATH: REPO_ROOT,
+        PYTHONPATH: PYTHON_PATH,
         OPENAI_BASE_URL: `${mockUrl}/v1`,
         OPENAI_API_KEY: "mock-key",
         ANTHROPIC_API_KEY: "",
@@ -273,7 +285,7 @@ async function spawnServer(tmpDir, { env: extraEnv } = {}) {
     await close();
     throw serverSpawnError ?? err;
   }
-  return { serverUrl, close };
+  return { serverUrl, mockUrl, close };
 }
 
 /** Whether ffmpeg is on PATH — needed for the composited display capture. */
@@ -368,8 +380,12 @@ function startDisplayCapture(recordDir, display) {
  *   e.g. a scratch `HOME` so credential files stay out of the real one.
  * @param {string[]} [opts.preload] Modules the main process requires before
  *   `main.js`, e.g. a stand-in system browser that must exist from launch.
+ * @param {boolean} [opts.displayCapture] `false` skips the display capture, for a
+ *   journey that starts its own once setup is done.
+ * @param {boolean} [opts.waitForShell] `false` returns right after launch with
+ *   `window: null`, for journeys whose shell may never load a page.
  * @returns {Promise<{ electronApp: import("playwright").ElectronApplication,
- *   window: import("playwright").Page, userDataDir: string,
+ *   window: import("playwright").Page | null, userDataDir: string,
  *   stopDisplayCapture: () => Promise<void> }>} `stopDisplayCapture` must be
  *   awaited before `saveRecording` (it finalizes the composited capture; a
  *   no-op when no display capture ran).
@@ -408,8 +424,10 @@ async function launchDesktop(opts) {
   // as root or in a container — Electron's Chromium refuses to start without
   // --no-sandbox, and --disable-dev-shm-usage avoids the tiny /dev/shm a
   // container gives it. Off by default so local (macOS/dev) runs are unchanged.
+  // xvfb has no GPU, and a launch whose GL init stalls paints no frame at all, so
+  // actionability checks never see the element as stable; composite in software.
   if (process.env.OMNIGENT_PW_NO_SANDBOX) {
-    args.push("--no-sandbox", "--disable-dev-shm-usage");
+    args.push("--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu");
   }
 
   // Film the composited display (window + embedded WebContentsViews) alongside
@@ -418,7 +436,8 @@ async function launchDesktop(opts) {
   // recording" would silently drop the very content a journey renders inside
   // an embedded browser view. The display capture becomes the primary clip in
   // saveRecording; the per-page clips remain as context.
-  const displayCapture = startDisplayCapture(opts.recordDir, process.env.DISPLAY);
+  const displayCapture =
+    opts.displayCapture === false ? null : startDisplayCapture(opts.recordDir, process.env.DISPLAY);
 
   const stopDisplayCapture = async () => {
     if (displayCapture) await displayCapture.stop();
@@ -436,6 +455,10 @@ async function launchDesktop(opts) {
   } catch (err) {
     await stopDisplayCapture();
     throw err;
+  }
+  // Journeys whose shell window may never commit a document locate it themselves.
+  if (opts.waitForShell === false) {
+    return { electronApp, window: null, userDataDir, stopDisplayCapture };
   }
   // If locating the shell fails after launch succeeds, close the app so the
   // Electron process isn't orphaned (the caller never got a handle to close).
@@ -521,6 +544,12 @@ function saveRecording(recordDir, name) {
   return saved;
 }
 
+async function desktopBrowserWindow(window) {
+  const application = applicationsByWindow.get(window);
+  if (!application) throw new Error("Unknown desktop test window");
+  return application.browserWindow(window);
+}
+
 /** Main-process test setup; this capability is never exposed to a renderer. */
 async function execInBrowserView(window, conversationId, js) {
   const electronApp = applicationsByWindow.get(window);
@@ -562,14 +591,17 @@ async function openBrowserFixture(window, conversationId, url) {
 }
 
 module.exports = {
+  desktopBrowserWindow,
   execInBrowserView,
   openBrowserFixture,
   APP_ROOT,
   REPO_ROOT,
   WEB_UI_DIST,
+  PYTHON_PATH,
   desktopDepsAvailable,
   findFreePort,
   spawnServer,
   launchDesktop,
   saveRecording,
+  startDisplayCapture,
 };

@@ -13,7 +13,10 @@ import logging
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, replace
-from typing import TypedDict, cast
+from typing import TYPE_CHECKING, TypedDict, TypeVar, cast
+
+if TYPE_CHECKING:
+    from omnigent.runner.transports.ws_tunnel.frames import PendingBodyChunk
 
 _logger = logging.getLogger(__name__)
 
@@ -50,6 +53,7 @@ class TunnelDiagnosticAttrs(TunnelKeepaliveSettings, total=False):
     send_errors: int
     send_cancellations: int
     last_send_outcome: str | None
+    last_send_error_type: str | None
     outbound_queue_depth: int | None
     outbound_queue_high_water: int | None
     app_pings_queued: int
@@ -78,11 +82,20 @@ class TunnelDiagnosticAttrs(TunnelKeepaliveSettings, total=False):
     last_app_pong_sent_age_s: float | None
 
 
-@dataclass(frozen=True, slots=True)
-class OutboundFrame:
-    """An unchanged wire payload timestamped with its diagnostics' monotonic clock."""
+# A WebSocket message: JSON text, or binary (a request-body chunk).
+_Payload = TypeVar("_Payload", str, bytes)
 
-    data: str
+
+@dataclass(slots=True)
+class OutboundFrame:
+    """An unchanged wire payload timestamped with its diagnostics' monotonic clock.
+
+    A request's frame is emptied when the request closes before it is written, so an
+    abandoned upload's bytes leave memory at once and the sender skips the frame.
+    """
+
+    # JSON text frame, or a request-body chunk the sender builds just before writing it.
+    data: str | PendingBodyChunk
     queued_at: float
     app_ping_ts: int | None = None
 
@@ -158,6 +171,7 @@ class TunnelDiagnostics:
         self._send_errors = 0
         self._send_cancellations = 0
         self._last_send_outcome: str | None = None
+        self._last_send_error_type: str | None = None
         self._queue_depth: int | None = None
         self._queue_high_water: int | None = None
         self._queued_pings = 0
@@ -264,8 +278,8 @@ class TunnelDiagnostics:
 
     async def send(
         self,
-        send_text: Callable[[str], Awaitable[None]],
-        data: str,
+        send_text: Callable[[_Payload], Awaitable[None]],
+        data: _Payload,
         *,
         app_ping_ts: int | None = None,
     ) -> None:
@@ -283,14 +297,16 @@ class TunnelDiagnostics:
                 self._pings.pop(next(iter(self._pings)))
                 self._ping_samples_dropped += 1
         outcome = "completed"
+        error_type: str | None = None
         try:
             await send_text(data)
         except asyncio.CancelledError:
             outcome = "cancelled"
             self._send_cancellations += 1
             raise
-        except Exception:
+        except Exception as exc:
             outcome = "error"
+            error_type = type(exc).__name__[:64]
             self._send_errors += 1
             raise
         else:
@@ -302,6 +318,7 @@ class TunnelDiagnostics:
             now = self._clock()
             self._send_duration.observe(now - started, now)
             self._last_send_outcome = outcome
+            self._last_send_error_type = error_type
             self._sends_in_flight -= 1
             self._active_sends.pop(token, None)
             if now - started >= _SLOW_OPERATION_S:
@@ -331,6 +348,7 @@ class TunnelDiagnostics:
             "send_errors": self._send_errors,
             "send_cancellations": self._send_cancellations,
             "last_send_outcome": self._last_send_outcome,
+            "last_send_error_type": self._last_send_error_type,
             "outbound_queue_depth": self._queue_depth,
             "outbound_queue_high_water": self._queue_high_water,
             "app_pings_queued": self._queued_pings,
