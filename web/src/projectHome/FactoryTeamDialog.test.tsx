@@ -3132,6 +3132,27 @@ describe("the Team's layout", () => {
     expect(fold).toHaveTextContent("Project defaults");
   });
 
+  it("calls a role Project defaults when the project copied its agent from the default", async () => {
+    serve({
+      owned: true,
+      identities: [
+        LEAD,
+        { ...DESIGNER, agent_id: "ag_role", agent_is_role_copy: true, owner_set: ["agent_id"] },
+      ],
+    });
+    renderHome();
+    const dialog = await openTeam({ unfold: false });
+    fireEvent.click(
+      within(within(dialog).getByRole("navigation")).getByRole("button", { name: "Designer" }),
+    );
+    const fold = within(dialog).getByRole("button", { name: /^Agent & model/ });
+    // The project's own copy is no choice: it reads as the default it came from.
+    expect(fold).toHaveTextContent("Project defaults");
+    unfoldSettings(dialog);
+    await pickOption(dialog, "Agent", "Codex");
+    expect(fold).toHaveTextContent("Custom");
+  });
+
   it("calls a role Custom for a Manager when its owner set the agent", async () => {
     serve({
       owned: false,
@@ -3148,6 +3169,28 @@ describe("the Team's layout", () => {
     );
     expect(within(dialog).getByRole("button", { name: /^Agent & model/ })).toHaveTextContent(
       "Custom",
+    );
+  });
+
+  it("reads a project-copied agent as the default for a Manager too", async () => {
+    serve({
+      owned: false,
+      level: MANAGER,
+      identities: [
+        LEAD,
+        { ...DESIGNER, agent_id: "ag_role", agent_is_role_copy: true, owner_set: ["agent_id"] },
+      ],
+    });
+    renderHome();
+    const dialog = await openTeam({ unfold: false });
+    expect(within(dialog).getByRole("button", { name: /^Agent & model/ })).toHaveTextContent(
+      "Project defaults",
+    );
+    fireEvent.click(
+      within(within(dialog).getByRole("navigation")).getByRole("button", { name: "Designer" }),
+    );
+    expect(within(dialog).getByRole("button", { name: /^Agent & model/ })).toHaveTextContent(
+      "Project defaults",
     );
   });
 

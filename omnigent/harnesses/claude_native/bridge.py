@@ -2076,6 +2076,10 @@ def prune_orphaned_bridge_dirs() -> int:
     return native_bridge_common.prune_orphaned_dirs(_BRIDGE_ROOT)
 
 
+# Claude Code stops offering its fullscreen renderer once it has been shown this many times.
+_CLAUDE_FULLSCREEN_UPSELL_MAX_SHOWS = 3
+
+
 def claude_global_config_path(
     cwd: Path | None = None, env: Mapping[str, str] | None = None
 ) -> Path:
@@ -2132,8 +2136,9 @@ def ensure_claude_workspace_trusted(
     per-directory "Do you trust the files in this folder?" dialog gated
     by ``projects["<abs cwd>"].hasTrustDialogAccepted``, an "Adding a new
     directory" question (2.1.326+) for each ``--add-dir`` gated by the same
-    key, and a "Make auto mode your default permission mode?" question gated
-    by ``hasSeenAutoDefaultNudge``. None fires a
+    key, a "Make auto mode your default permission mode?" question gated
+    by ``hasSeenAutoDefaultNudge``, and a "Try the new fullscreen renderer?"
+    offer gated by ``fullscreenUpsellSeenCount``. None fires a
     ``PermissionRequest`` hook, so on a host-spawned (web-UI-driven)
     session there is nobody at the terminal to answer them: Claude hangs
     and the web UI shows nothing. This is acute with
@@ -2204,6 +2209,12 @@ def ensure_claude_workspace_trusted(
     # user's own settings pin another default. Declining it sets only this key.
     if data.get("hasSeenAutoDefaultNudge") is not True:
         data["hasSeenAutoDefaultNudge"] = True
+        changed = True
+    # "Try the new fullscreen renderer?" startup offer. Its "Not now" raises the
+    # seen count to the cap, which also keeps the classic renderer Omnigent reads.
+    seen_count = data.get("fullscreenUpsellSeenCount")
+    if not isinstance(seen_count, int) or seen_count < _CLAUDE_FULLSCREEN_UPSELL_MAX_SHOWS:
+        data["fullscreenUpsellSeenCount"] = _CLAUDE_FULLSCREEN_UPSELL_MAX_SHOWS
         changed = True
 
     # Per-directory trust gate. Claude keys its ``projects`` map by the

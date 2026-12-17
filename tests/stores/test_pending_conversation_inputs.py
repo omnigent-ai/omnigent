@@ -257,6 +257,20 @@ def test_bound_pending_read_and_failed_claim_does_not_change_history(db_uri):
     assert "ix_conversation_items_response_id" in str(plan)
 
 
+def test_pending_input_probe_matches_its_unbatched_form(db_uri):
+    from omnigent.stores.conversation_store import ConversationStore
+
+    store = SqlAlchemyConversationStore(db_uri)
+    ids = sorted(store.create_conversation().id for _ in range(3))
+    store.append(ids[0], [_input()])
+    store.append(ids[1], [_input().model_copy(update={"status": "failed"})])
+    for read in (SqlAlchemyConversationStore, ConversationStore):
+        # A failed-only queue has nothing to deliver, so neither form reports it.
+        assert read.sessions_with_pending_inputs(store, ids) == [ids[0]]
+    with workspace_scope(17):
+        assert store.sessions_with_pending_inputs(ids) == []
+
+
 def test_transition_is_one_conditional_write_on_the_pending_row(db_uri, monkeypatch):
     store = SqlAlchemyConversationStore(db_uri)
     session = store.create_conversation()

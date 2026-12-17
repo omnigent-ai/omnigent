@@ -13,7 +13,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from itertools import batched
-from typing import Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
 import httpx
 from fastapi import (
@@ -49,6 +49,10 @@ from omnigent.debug_logging import (
     set_current_runner_id,
     set_current_user_id,
 )
+
+if TYPE_CHECKING:
+    from omnigent.server.scheduled.task_policies import LaunchTree
+
 from omnigent.entities import (
     Agent,
     CommentsFingerprint,
@@ -1314,6 +1318,7 @@ def register_core_routes(
         sandbox_provider: str | None,
         workspaces: list[str],
         requested_host_id: str | None = None,
+        caller_slice_keyed: bool = False,
         held_runner_id: str | None = None,
         before_start: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
@@ -1352,8 +1357,10 @@ def register_core_routes(
             and the working directory is the parent that holds them.
         :param requested_host_id: Host id the caller chose for the sandbox
             host (already checked against existing hosts),
-            or ``None`` to mint one: here when *request* is keyed on a
+            or ``None`` to mint one: here when the caller is keyed on a
             host-sharded deployment, so the host keys by it, else in the launch.
+        :param caller_slice_keyed: Whether the original role start was keyed
+            before the session plane rebuilt the request.
         :param held_runner_id: The claim a move holds on the session's runner
             until the sandbox binds; see :func:`_run_managed_launch`.
         :param before_start: Run once the launch is visible to message
@@ -1423,7 +1430,11 @@ def register_core_routes(
         # launch clones inside the sandbox; parse each now so a malformed
         # URL is a synchronous 4xx, not a background failure.
         repos = [parse_repo_workspace(w) for w in workspaces]
-        if requested_host_id is None and _deployment_is_sharded() and routed_slice_key(request):
+        if (
+            requested_host_id is None
+            and _deployment_is_sharded()
+            and (caller_slice_keyed or routed_slice_key(request))
+        ):
             # Keyed callers re-address via wrong_replica by host id, so mint one to key
             # the host; keyless callers only reach the default replica, so stay unkeyed.
             requested_host_id = uuid.uuid4().hex
@@ -1482,6 +1493,8 @@ def register_core_routes(
             session_id,
             launch,
             conversation_store=conversation_store,
+            host_store=host_store_for_managed,
+            sandbox_config=sandbox_config,
             tracker=managed_launches,
             startup=getattr(request.app.state, "startup_inputs", None),
             held_runner_id=held_runner_id,
@@ -2262,17 +2275,35 @@ def register_core_routes(
                 body.sibling_source_id = sibling_source.id
                 body.project_id = sibling_source.project_id
         launching_task = None
+        launch_tree: LaunchTree | Exception | None = None
         if source is not None:
-            from omnigent.server.scheduled.run_sharing import launching_automation
+            from omnigent.server.scheduled.run_sharing import shared_launch_task
+            from omnigent.server.scheduled.task_policies import resolve_launch_tree
 
-            # An agent's launch from an automation run's tree joins that automation's runs.
-            launching_task = await asyncio.to_thread(
-                launching_automation,
-                source,
-                user_id=user_id,
-                conversation_store=conversation_store,
-                scheduled_task_store=getattr(request.app.state, "scheduled_task_store", None),
-            )
+            # An agent's launch from an automation run's tree joins that automation's
+            # runs and is given its policies. One lookup serves both: a failure only
+            # leaves the launch unshared, but it must not pass for "no policies".
+            try:
+                launch_tree = await asyncio.to_thread(
+                    resolve_launch_tree,
+                    source,
+                    conversation_store=conversation_store,
+                    scheduled_task_store=getattr(request.app.state, "scheduled_task_store", None),
+                    # Off, a launch from a session with an automation's policies is
+                    # refused below, so the automation is not read for them.
+                    read_policy_task=request.app.state.feature_flags.enabled(
+                        Feature.AUTOMATION_POLICIES
+                    ),
+                    # The ownership check above read the root already.
+                    root=getattr(request.state, "orchestration_source_root", None),
+                )
+            except Exception as exc:
+                _logger.exception(
+                    "could not find the automation session %s launches from", source.id
+                )
+                launch_tree = exc
+            else:
+                launching_task = shared_launch_task(launch_tree, user_id)
         # With Factory on, an agent's new session starts with its source's cap.
         # With Factory off, nothing here changes.
         source_level_cap = None
@@ -2292,6 +2323,7 @@ def register_core_routes(
             source=source,
             orchestration_source=orchestration_source,
             launching_task=launching_task,
+            launch_tree=launch_tree,
             running_task=running_task,
             continuation=continuation,
             level_cap=source_level_cap,
@@ -2332,6 +2364,7 @@ def register_core_routes(
         source: Conversation | None,
         orchestration_source: str | None,
         launching_task: ScheduledTask | None,
+        launch_tree: LaunchTree | Exception | None = None,
         running_task: ScheduledTask | None = None,
         identity_source: str | None = None,
         continuation: Conversation | None = None,
@@ -2521,6 +2554,23 @@ def register_core_routes(
                         app_state=request.app.state,
                         host_registry=getattr(request.app.state, "host_registry", None),
                     )
+                if launch_tree is not None:
+                    from omnigent.server.scheduled.task_policies import (
+                        set_launched_session_policies,
+                    )
+
+                    # Before the first input is saved, so a session launched from an
+                    # automation's run never runs without that automation's policies.
+                    # A failure here undoes the create.
+                    await set_launched_session_policies(
+                        launch_tree,
+                        resp.id,
+                        enabled=request.app.state.feature_flags.enabled(
+                            Feature.AUTOMATION_POLICIES
+                        ),
+                        conversation_store=conversation_store,
+                        policy_store=getattr(request.app.state, "policy_store", None),
+                    )
                 await _accept_initial_input(request, resp.id, body.initial_input, user_id)
                 if (
                     role_session is None
@@ -2551,6 +2601,9 @@ def register_core_routes(
                         sandbox_provider=resolved_body.sandbox_provider,
                         workspaces=resolved_body.managed_repo_workspaces(),
                         requested_host_id=resolved_body.requested_host_id,
+                        caller_slice_keyed=(
+                            role_session is not None and role_session.caller_slice_keyed
+                        ),
                     )
             finally:
                 # Push the new session to this user's other open tabs (see the
@@ -3611,6 +3664,9 @@ def register_core_routes(
         # with 401 instead (user_id stays None only when auth is
         # disabled entirely — no auth_provider).
         user_id = _require_user(request, auth_provider)
+        # An empty cursor (``?after=``) means the same as omitting it.
+        after = after or None
+        before = before or None
         normalized_query = search_query if search_query else None
         # Map the visibility filter to store-level ACL params.
         # "mine": only sessions the caller owns — no accessible_by needed
@@ -4682,6 +4738,7 @@ def register_core_routes(
         expected_runner: Conversation | None = None,
         expected_identity: tuple[str, str] | None = None,
         stopped_by: str | None = None,
+        withdraw_startup: bool = False,
     ) -> bool:
         """Persist archive state and schedule teardown only after a successful write."""
         if expected_runner is not None:
@@ -4690,6 +4747,8 @@ def register_core_routes(
                 if expected_identity is not None
                 else {}
             )
+            if withdraw_startup:
+                archive_options["withdraw_startup"] = True
             updated = await asyncio.to_thread(
                 conversation_store.archive_conversation_if_runner,
                 session_id,
@@ -4743,6 +4802,7 @@ def register_core_routes(
         expected_runner: Conversation | None = None,
         expected_identity: tuple[str, str] | None = None,
         stopped_by: str | None = None,
+        withdraw_startup: bool = False,
     ) -> bool:
         """Archive a session for a verified owner through the normal lifecycle path."""
         await _require_access(
@@ -4756,6 +4816,7 @@ def register_core_routes(
             expected_runner=expected_runner,
             expected_identity=expected_identity,
             stopped_by=stopped_by,
+            withdraw_startup=withdraw_startup,
         ):
             return False
         await asyncio.to_thread(
