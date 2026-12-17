@@ -87,6 +87,7 @@ from omnigent.harness_plugins import (
     native_provider_for_key,
 )
 from omnigent.host.launch_audit import request_client_audit_attributes
+from omnigent.planes.routes import iter_effective_routes
 from omnigent.resources import examples as _examples_resources
 from omnigent.resources import proactive as _proactive_resources
 from omnigent.runner.chrome_browser_profile import (
@@ -1009,7 +1010,9 @@ def _error_audit_extra(
     route = request.scope.get("route")
     operation = getattr(route, "name", None) or "unmatched"
     attributes.setdefault("method", request.method)
-    attributes.setdefault("route", getattr(route, "path", None) or "<unmatched>")
+    # Include prefixes are missing from scope["route"].path on fastapi 0.162
+    # (see _matched_route_path); the audit row keeps the full template.
+    attributes.setdefault("route", _matched_route_path(request) or "<unmatched>")
     request_id = getattr(request.state, "audit_request_id", None)
     if isinstance(request_id, str):
         attributes.setdefault("request_id", request_id)
@@ -1444,6 +1447,26 @@ class _HttpMetricsMiddleware:
             )
 
 
+def _matched_route_path(request: Request) -> str | None:
+    """The matched route's path template, include prefixes applied, or ``None``.
+
+    fastapi 0.162 serves included routers through their original route objects,
+    so for those ``scope["route"].path`` lacks the ``include_router(prefix=...)``
+    prefix; the prefix-applied view rides the request as the effective route
+    context (``scope["fastapi"]["effective_route_context"]``, set by fastapi's
+    ``_IncludedRouter._handle_selected``). Older fastapi flattened includes, so
+    there ``scope["route"].path`` already carries the prefix.
+    """
+    route = request.scope.get("route")
+    if not isinstance(route, Route | Mount):
+        return None
+    fastapi_scope = request.scope.get("fastapi")
+    effective = (
+        fastapi_scope.get("effective_route_context") if isinstance(fastapi_scope, dict) else None
+    )
+    return getattr(effective, "path", None) or route.path
+
+
 def request_route_template_for_metrics(request: Request) -> str:
     """
     Return the low-cardinality route template for metrics attributes.
@@ -1456,10 +1479,7 @@ def request_route_template_for_metrics(request: Request) -> str:
     :returns: Route template such as ``"/v1/sessions/{session_id}"``,
         or ``"<unmatched>"`` if no matched route is available.
     """
-    route = request.scope.get("route")
-    if isinstance(route, Route | Mount):
-        return route.path
-    return _UNMATCHED_ROUTE_TEMPLATE
+    return _matched_route_path(request) or _UNMATCHED_ROUTE_TEMPLATE
 
 
 def _resolve_audit_route(request: Request) -> tuple[str, str, str | None]:
@@ -1476,11 +1496,16 @@ def _resolve_audit_route(request: Request) -> tuple[str, str, str | None]:
     """
     route_path = get_route_path(request.scope)
     standard_route_types = (Route, APIRoute)
-    for route in request.app.router.routes:
+    for route in iter_effective_routes(request.app.router.routes):
         try:
             # Standard misses need neither a child scope nor another routed-path read.
-            # Custom route types retain their own matching behavior.
-            if type(route) in standard_route_types and route.path_regex.match(route_path) is None:
+            # Custom route types retain their own matching behavior. Included
+            # routes arrive as prefix-applied views (see iter_effective_routes)
+            # whose wrapped type is the original route's.
+            if (
+                type(getattr(route, "route", route)) in standard_route_types
+                and route.path_regex.match(route_path) is None
+            ):
                 continue
             match, child_scope = route.matches(request.scope)
         except Exception:  # noqa: BLE001 — route matching must never fail a request
@@ -7402,29 +7427,45 @@ def create_app(
     app.add_middleware(_RejectInternalPathsMiddleware, base_path=resolved_base_path)
 
     if plane != "all":
-        from omnigent.planes.routes import PROJECT_SERVED_NOW, SHARED_ROUTES, route_identity
-
-        app.state.project_served_routes = tuple(
-            route for route in app.routes if route_identity(route) in PROJECT_SERVED_NOW
+        from omnigent.planes.routes import (
+            FACTORY_SETTINGS_ROUTE,
+            PROJECT_SERVED_NOW,
+            SHARED_ROUTES,
+            iter_effective_routes,
+            retain_routes,
+            route_identity,
         )
-        # Retain the existing endpoints and dependencies; only their ownership changes.
-        # FastAPI GET routes do not implicitly add HEAD, so match GET exactly.
-        project_route = "/v1/projects/{project_id}/factory"
-        app.router.routes[:] = [
+
+        # The session plane forwards project-plane requests by matching them
+        # against this inventory, so record it before this plane's own routes
+        # are narrowed (the forwarder must keep matching dropped routes).
+        app.state.project_served_routes = tuple(
             route
-            for route in app.routes
-            if (
-                (
+            for route in iter_effective_routes(app.routes)
+            if route_identity(route) in PROJECT_SERVED_NOW
+        )
+        # Retain the existing endpoints and dependencies; only their ownership
+        # changes. Route identity is used instead of path+method: fastapi 0.162
+        # serves included routers through their original (unprefixed) routes, so
+        # paths read at this level no longer carry the include prefix.
+        if plane == "project":
+            retain_routes(
+                app.router.routes,
+                lambda route: (
                     route_identity(route) in PROJECT_SERVED_NOW
                     or route_identity(route) in SHARED_ROUTES
-                )
-                if plane == "project"
-                else not (
-                    getattr(route, "path", None) == project_route
-                    and getattr(route, "methods", None) == {"GET"}
-                )
+                ),
             )
-        ]
+        else:
+            retain_routes(
+                app.router.routes,
+                lambda route: route_identity(route) != FACTORY_SETTINGS_ROUTE,
+            )
+        # The in-place route edits above don't bump fastapi's routes-version
+        # for the app router itself (retain_routes bumps the included ones).
+        mark_changed = getattr(app.router, "_mark_routes_changed", None)
+        if callable(mark_changed):
+            mark_changed()
 
     if plane == "session":
 

@@ -9,6 +9,7 @@ from omnigent.connections.github import GithubConnectionStore
 from omnigent.planes.routes import (
     PROJECT_SERVED_NOW,
     SHARED_ROUTES,
+    iter_effective_routes,
     record_route_planes,
     route_identity,
 )
@@ -140,7 +141,9 @@ def test_project_routes_across_optional_routers(
     app = _build_route_app(db_uri, tmp_path, source)
     try:
         recorded = record_route_planes(app.routes)
-        assert [entry.route for entry in recorded] == app.routes
+        # The recorded inventory covers every route once, in dispatch order —
+        # the flattened view on fastapi 0.162+ (see iter_effective_routes).
+        assert [entry.route for entry in recorded] == list(iter_effective_routes(app.routes))
         assert all(
             entry.methods and entry.target in ("session", "project", "shared")
             for entry in recorded

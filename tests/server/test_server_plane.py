@@ -23,6 +23,7 @@ from omnigent.planes.guards import CONVERSATION_READS, PlaneWriteError
 from omnigent.planes.routes import (
     PROJECT_SERVED_NOW,
     SHARED_ROUTES,
+    iter_effective_routes,
     record_route_planes,
     route_identity,
 )
@@ -84,13 +85,15 @@ def plane_app(runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pyte
 
 
 def _routes(app: FastAPI) -> list[tuple[str, tuple[str, ...], Any]]:
+    # Flatten fastapi 0.162's included-router markers so the inventory sees the
+    # real per-endpoint routes (paths with include prefixes applied).
     return [
         (
             route.path,
             tuple(sorted(getattr(route, "methods", ()) or ())),
             getattr(route, "endpoint", None),
         )
-        for route in app.routes
+        for route in iter_effective_routes(app.routes)
     ]
 
 
@@ -216,7 +219,11 @@ async def test_plane_route_mounting(
             SHARED_ROUTES
         )
         assert routes == {(FACTORY_PATH, "GET"), ("/health", "GET"), *PROJECT_TICKET_WRITES}
-        assert len(app.routes) == len(PROJECT_SERVED_NOW) + len(SHARED_ROUTES)
+        # Count the flattened inventory: fastapi 0.162 groups included routes
+        # under one marker per router (see iter_effective_routes).
+        assert len(list(iter_effective_routes(app.routes))) == len(PROJECT_SERVED_NOW) + len(
+            SHARED_ROUTES
+        )
 
 
 @pytest.mark.asyncio

@@ -24,6 +24,7 @@ from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.tools import TOOLS, FactoryTools
 from omnigent.mcp_selection import FACTORY_MCP_SELECTION, FACTORY_MCP_SERVICE, MCP_SELECTION_HEADER
+from omnigent.planes.routes import iter_effective_routes
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
@@ -193,9 +194,10 @@ async def test_gated_off_sessions_are_offered_no_tools_and_run_no_factory_query(
             )
             assert called.status_code == (403 if features else 404), (name, called.text)
     assert contents.status_code == 200, contents.text
-    assert any(route.path == "/v1/factory/mcp" for route in client._transport.app.routes) == bool(
-        features
-    )
+    assert any(
+        route.path == "/v1/factory/mcp"
+        for route in iter_effective_routes(client._transport.app.routes)
+    ) == bool(features)
     assert FACTORY_MCP_SELECTION not in json.loads(contents.headers[MCP_SELECTION_HEADER])
     assert listed.status_code == (403 if features else 404)
     assert not any(table in statement for statement in statements for table in FACTORY_TABLES)
@@ -217,7 +219,10 @@ async def test_a_gateway_mounted_with_factory_off_still_refuses_every_call(
         agent = await _created_session(client, db_uri, project_id, cap)
         listed = await _rpc(client, agent, "tools/list")
         called = await _rpc(client, agent, "tools/call", {"name": "ticket_list", "arguments": {}})
-    assert any(route.path == "/v1/factory/mcp" for route in client._transport.app.routes)
+    assert any(
+        route.path == "/v1/factory/mcp"
+        for route in iter_effective_routes(client._transport.app.routes)
+    )
     assert listed.status_code == 403, listed.text
     assert called.status_code == 403, called.text
     assert not any(table in statement for statement in statements for table in FACTORY_TABLES)
