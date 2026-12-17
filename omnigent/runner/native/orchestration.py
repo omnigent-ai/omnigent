@@ -5436,12 +5436,17 @@ async def _auto_create_kimi_terminal(
     ):
         launch_flags += ["-m", launch_config.model_override]
     kimi_args = [*launch_flags, *kimi_args]
+    memory_preference = await _session_memory_opted_out(agent_spec, server_client, session_id)
     # Written before the session home is built, which skips existing entries,
     # so a global ``SYSTEM.md`` is never symlinked in its place.
     write_kimi_system_prompt(
         kimi_home,
         await _native_startup_instructions(
-            agent_spec, server_client, session_id, workspace=workspace
+            agent_spec,
+            server_client,
+            session_id,
+            workspace=workspace,
+            memory_suppressed=memory_preference is not False,
         ),
     )
     if any(
