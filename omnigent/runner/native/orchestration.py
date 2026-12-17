@@ -3138,15 +3138,26 @@ async def _auto_create_pi_terminal(
         tools=pi_tools,
         usage_baseline=launch_config.native_usage_baseline,
     )
-    pi_command = resolve_pi_executable()
-    from omnigent.harnesses.pi_native.main import (
-        check_pi_cli_version_floor,
-        pi_version,
-    )
+    if harness == "omp-native":
+        # omp (oh-my-pi) speaks pi's RPC protocol; resolve its executable
+        # via the shared resolver (OMNIGENT_OMP_PATH override, PATH, then
+        # the global-install ladder) and skip the pi version floor — omp
+        # versions on its own clock. A missing CLI raises
+        # HARNESS_NOT_CONFIGURED with the OMNIGENT_OMP_PATH remedy, matching
+        # the codex-native harnesses instead of failing as a generic 500.
+        from omnigent.harnesses.omp_native.main import resolve_omp_executable
 
-    pi_cli_version = await asyncio.to_thread(pi_version, pi_command)
-    if pi_cli_version is not None:
-        check_pi_cli_version_floor(pi_cli_version)
+        pi_command = resolve_omp_executable()
+    else:
+        pi_command = resolve_pi_executable()
+        from omnigent.harnesses.pi_native.main import (
+            check_pi_cli_version_floor,
+            pi_version,
+        )
+
+        pi_cli_version = await asyncio.to_thread(pi_version, pi_command)
+        if pi_cli_version is not None:
+            check_pi_cli_version_floor(pi_cli_version)
     # Rebuild the local Pi session JSONL from committed Omnigent items so a
     # cold-resume or fork opens with prior conversation context (parity with
     # claude-native / codex-native). Returns the id to launch with via
