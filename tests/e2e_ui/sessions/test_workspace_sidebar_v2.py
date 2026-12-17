@@ -319,6 +319,54 @@ def test_switch_app_puts_a_new_tab_in_the_tabs_place(
     expect(selected).to_have_attribute("data-workspace-tab-id", new_tab)
 
 
+# Counts what the tab just left still draws: its buttons and badges ease their inherited
+# `visibility` over 150ms, so they show on unless the panel itself is transparent.
+_COUNT_GHOSTS = """
+() => {
+  window.__ghosts = null;
+  (async () => {
+    const start = performance.now();
+    let worst = 0;
+    while (performance.now() - start < 300) {
+      await new Promise((frame) => requestAnimationFrame(frame));
+      for (const panel of document.querySelectorAll("[data-workspace-tab-panel]")) {
+        const style = getComputedStyle(panel);
+        if (style.visibility !== "hidden" || style.opacity === "0") continue;
+        const showing = [...panel.querySelectorAll("*")].filter(
+          (el) =>
+            getComputedStyle(el).visibility === "visible" && el.getBoundingClientRect().width > 0
+        );
+        worst = Math.max(worst, showing.length);
+      }
+    }
+    window.__ghosts = worst;
+  })();
+}
+"""
+
+
+def test_switching_tabs_leaves_nothing_of_the_old_tab_showing(
+    page: Page, workspace_session: tuple[str, str]
+) -> None:
+    """Right after a switch, no button or badge of the tab just left is still drawn."""
+    base_url, session_id = workspace_session
+    _set_flag(page, True)
+    _open_session(page, base_url, session_id, "desktop")
+    open_right_rail(page)
+    sidebar = page.get_by_role("complementary", name="Workspace")
+    expect(sidebar.get_by_role("group", name="Workspace history")).to_be_visible(timeout=60_000)
+    _open_app(page, sidebar, "Files")
+    expect(sidebar.get_by_role("treeitem").first).to_be_visible(timeout=30_000)
+    _open_app(page, sidebar, "Diffs")
+    page.wait_for_timeout(1_000)
+
+    for name in ("Files", "Diffs"):
+        page.evaluate(_COUNT_GHOSTS)
+        sidebar.get_by_role("tab", name=re.compile(rf"^{name}")).first.click()
+        page.wait_for_function("window.__ghosts !== null")
+        assert page.evaluate("window.__ghosts") == 0, f"switching to {name} left ghosts"
+
+
 def test_all_tabs_groups_the_tabs_and_closes_them_by_row_and_by_group(
     page: Page, workspace_session: tuple[str, str]
 ) -> None:

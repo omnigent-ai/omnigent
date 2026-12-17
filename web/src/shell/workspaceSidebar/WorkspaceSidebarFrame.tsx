@@ -241,8 +241,9 @@ export function WorkspaceSidebarTabPanel({
       className={cn(
         "flex min-h-0 flex-1 flex-col",
         // Not display:none: hidden rows would measure 0px and collapse
-        // a virtualized tree's height, losing its scroll position.
-        !selected && "invisible absolute inset-0",
+        // a virtualized tree's height, losing its scroll position. opacity-0 too: buttons and
+        // badges with `transition: all` would keep showing for 150ms after the switch.
+        !selected && "invisible absolute inset-0 opacity-0",
       )}
     >
       {children}
