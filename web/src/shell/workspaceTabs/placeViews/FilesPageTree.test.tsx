@@ -153,6 +153,7 @@ function renderTree(
   const onShowHiddenChange = vi.fn();
   const onShowIgnoredChange = vi.fn();
   const onSortChange = vi.fn();
+  const onLeaveFile = vi.fn();
   const tree = (ignored: boolean) => (
     <TestProviders>
       <FilesPageTree
@@ -167,12 +168,14 @@ function renderTree(
         showIgnored={ignored}
         onShowIgnoredChange={onShowIgnoredChange}
         onFileSelect={onFileSelect}
+        onLeaveFile={onLeaveFile}
       />
     </TestProviders>
   );
   const view = render(tree(showIgnored));
   return {
     onFileSelect,
+    onLeaveFile,
     onShowHiddenChange,
     onShowIgnoredChange,
     onSortChange,
@@ -432,6 +435,7 @@ describe("FilesPageTree", () => {
             showIgnored={showIgnored}
             onShowIgnoredChange={setShowIgnored}
             onFileSelect={vi.fn()}
+            onLeaveFile={vi.fn()}
           />
         </TestProviders>
       );
@@ -501,6 +505,7 @@ describe("FilesPageTree", () => {
             showIgnored
             onShowIgnoredChange={vi.fn()}
             onFileSelect={vi.fn()}
+            onLeaveFile={vi.fn()}
           />
         </FileViewerContext.Provider>
       </TestProviders>,
@@ -541,6 +546,20 @@ describe("FilesPageTree", () => {
     renderTree(listed([entry("src/lib")]));
     act(() => captured.tree?.onNavigateDir?.("lib"));
     expect(rememberedBrowseLocation("conv_1")).toBe("/work/repo/src/lib");
+  });
+
+  it("leaves the viewed file for its folder's list from Go to parent folder", () => {
+    const nested = renderTree(listed([entry("src")]));
+    fireEvent.click(screen.getByRole("button", { name: "Go to parent folder" }));
+    expect(rememberedBrowseLocation("conv_1")).toBe("/work/repo/src");
+    expect(nested.onLeaveFile).toHaveBeenCalledOnce();
+    cleanup();
+    // A file in the folder the tree already shows still leaves for its list.
+    rememberBrowseLocation("conv_1", null);
+    const atRoot = renderTree(listed([entry("README.md")]), false, { activePath: "README.md" });
+    fireEvent.click(screen.getByRole("button", { name: "Go to parent folder" }));
+    expect(rememberedBrowseLocation("conv_1")).toBeNull();
+    expect(atRoot.onLeaveFile).toHaveBeenCalledOnce();
   });
 
   it("reveals the viewed file from its header button, and lets the request go once taken", () => {
@@ -587,6 +606,7 @@ describe("FilesPageTree", () => {
           showIgnored
           onShowIgnoredChange={vi.fn()}
           onFileSelect={vi.fn()}
+          onLeaveFile={vi.fn()}
         />
       </TestProviders>,
     );
@@ -1092,6 +1112,7 @@ describe("FilesPageTree", () => {
           showIgnored
           onShowIgnoredChange={vi.fn()}
           onFileSelect={vi.fn()}
+          onLeaveFile={vi.fn()}
         />
       );
       const tabs = (firstActive: boolean, firstMounted = true) => (
@@ -1139,6 +1160,7 @@ describe("FilesPageTree", () => {
             showIgnored
             onShowIgnoredChange={vi.fn()}
             onFileSelect={vi.fn()}
+            onLeaveFile={vi.fn()}
           />
         </div>
       );

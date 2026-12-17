@@ -18,6 +18,8 @@ import { rememberBrowseLocation } from "../filesPane/browseLocations";
 
 /** The ⌘K name for rooting the tree at the viewed file's folder. */
 export const ACTIVE_FOLDER_AS_ROOT_LABEL = "Show active file’s folder as tree root";
+/** The Files header button that roots the tree at the viewed file's folder. */
+export const GO_TO_PARENT_FOLDER_LABEL = "Go to parent folder";
 /** The way back from a folder to the workspace, in the header, its menus and ⌘K. */
 export const BACK_TO_WORKING_FOLDER_LABEL = "Back to working folder";
 export const NO_ACTIVE_FOLDER_REASON = "Open a file to show its folder as the tree root.";

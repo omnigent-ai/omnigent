@@ -129,3 +129,32 @@ def test_a_breadcrumb_root_opens_the_hidden_tree_on_a_narrow_page(
     tree.get_by_role("button", name="Back to working folder").click()
     expect(_row(tree, "README.md")).to_be_visible(timeout=30_000)
     expect(focused_row).to_have_count(1, timeout=10_000)
+
+
+def test_go_to_parent_folder_leaves_the_file_for_its_folders_list(
+    page: Page, nested_session: tuple[str, str]
+) -> None:
+    """On a narrow page the tree beside a file is a popover; its Go to parent folder closes the
+    file, and the Files tab is again a list, rooted at the file's folder."""
+    base_url, session_id = nested_session
+    sidebar = open_workspace(page, base_url, session_id)
+    _open_app(page, sidebar, "Files")
+    expect(_row(sidebar, "README.md")).to_be_visible(timeout=30_000)
+    place = _open_owners(page, sidebar)
+    expect(sidebar.get_by_role("tab", name=re.compile(r"^OWNERS"))).to_have_attribute(
+        "aria-selected", "true"
+    )
+
+    place.get_by_role("button", name="Show Files tree").click()
+    tree = page.get_by_role("dialog", name="Workspace files")
+    tree.get_by_role("button", name="Go to parent folder").click()
+
+    # The file closed, and the Files tab lists the folder it was in.
+    expect(sidebar.get_by_role("tab", name=re.compile(r"^Files"))).to_have_attribute(
+        "aria-selected", "true", timeout=15_000
+    )
+    place = sidebar.locator('[data-testid="workspace-files-place"]:visible')
+    expect(place.get_by_role("navigation", name="File path")).to_have_count(0)
+    expect(_row(place, "notes.md")).to_be_visible(timeout=30_000)
+    expect(_row(place, "README.md")).to_have_count(0)
+    expect(place.get_by_test_id("files-page-tree-header")).to_contain_text("widgets")
