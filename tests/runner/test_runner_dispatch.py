@@ -16619,3 +16619,65 @@ async def test_eager_mcp_cache_keeps_named_child_scope_after_revision_change(mon
             assert response.status_code == 200, response.text
             assert "Worker instructions." in recording.posted_bodies[-1]["instructions"]
             assert "Root instructions." not in recording.posted_bodies[-1]["instructions"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delivery", ["merged", "queued"])
+async def test_turn_opener_echo_survives_merged_and_queued_inputs(
+    started_manager: HarnessProcessManager,
+    delivery: str,
+) -> None:
+    import uuid
+
+    opening_id, later_id = uuid.uuid4().hex, uuid.uuid4().hex
+    session_id = uuid.uuid4().hex
+    async with httpx.AsyncClient(
+        base_url="http://server",
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json={"data": []})),
+    ) as server:
+        app = create_runner_app(process_manager=started_manager, server_client=server)
+        observed: list[dict[str, Any]] = []
+
+        def saw_start() -> bool:
+            queue = app.state.session_event_queues.get(session_id)
+            while queue is not None and not queue.empty():
+                observed.append(queue.get_nowait())
+            return any(event.get("type") == "response.in_progress" for event in observed)
+
+        async with _runner_test_client(app) as http:
+            body = {"type": "message", "role": "user", "model": "test/turn-opener"}
+            accepted = await http.post(
+                f"/v1/sessions/{session_id}/events",
+                json={
+                    **body,
+                    "persisted_item_id": opening_id,
+                    "content": [{"type": "input_text", "text": "opening"}],
+                },
+            )
+            assert accepted.status_code == 202, accepted.text
+            await poll_until_async(saw_start, timeout_s=20)
+            buffered = await http.post(
+                f"/v1/sessions/{session_id}/events",
+                json={
+                    **body,
+                    "persisted_item_id": later_id,
+                    "content": [{"type": "input_text", "text": delivery}],
+                },
+            )
+            assert buffered.status_code == 202, buffered.text
+            observed.extend(
+                await _drain_turn_events(
+                    app.state.session_event_queues,
+                    session_id,
+                    until_status="idle",
+                    timeout=20,
+                )
+            )
+    starts = [event for event in observed if event.get("type") == "response.in_progress"]
+    assert len(starts) == (2 if delivery == "merged" else 3), observed
+    assert [event.get("persisted_item_id") for event in starts] == (
+        [opening_id, opening_id] if delivery == "merged" else [opening_id, opening_id, later_id]
+    )
+    assert starts[0]["response"]["id"] == starts[1]["response"]["id"]
+    if delivery == "queued":
+        assert starts[-1]["response"]["id"] != starts[0]["response"]["id"]

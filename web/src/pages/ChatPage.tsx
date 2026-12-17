@@ -345,8 +345,6 @@ import { RewindPicker } from "@/components/RewindPicker";
 import { isFeatureEnabled, type ServerInfo } from "@/lib/capabilities";
 import { ChatPaneBody } from "@/shell/ChatPaneBody";
 import { MainTerminalSurface } from "@/shell/MainTerminalSurface";
-import { LoneChatPaneDropPreview } from "@/shell/PaneDropPreview";
-import { useFloatingPanesShown } from "@/shell/useFloatingPanes";
 import { useChatInPanes } from "@/shell/panesViewGate";
 import { UNTITLED_CONVERSATION_LABEL } from "@/shell/sidebarNav";
 import { NewChatLandingScreen } from "@/shell/NewChatDialog";
@@ -1165,6 +1163,9 @@ export function ChatPage() {
   // but gate submission until the temp id is promoted below.
   const sendDisabledReason = isTempConvId(effectiveConvId) ? "Starting the session…" : null;
   const readOnlyReason = readOnlyReasonForSessionLabels(activeSession, activeConv);
+  // A sub-agent has no sidebar row, so until its snapshot loads nothing says it takes input.
+  const approvalsReadOnly =
+    readOnlyReason !== null || (activeSession == null && activeConv == null);
   // Explicit host-requiring view actions (Files, Changes, Pull Requests) and typing
   // a prompt wake an asleep sandbox through Reconnect host; merely opening a session does not.
   // The snapshot's launch stage counts too: the chat store may not have loaded it yet.
@@ -1321,6 +1322,7 @@ export function ChatPage() {
       permissionLevel={permissionLevel}
       permissionPending={permissionPending}
       readOnlyReason={readOnlyReason}
+      approvalsReadOnly={approvalsReadOnly}
       sendDisabledReason={sendDisabledReason}
       effortLevels={effortLevels}
       showEffort={showEffort}
@@ -1491,6 +1493,8 @@ interface MainAgentSurfaceProps {
   permissionPending?: boolean;
   /** Forces composer read-only with the given placeholder when non-null. See ``ComposerProps.readOnlyReason``. */
   readOnlyReason: string | null;
+  /** Hides approval verdicts: the session is structurally read-only or its labels aren't known yet. */
+  approvalsReadOnly: boolean;
   /** Keeps drafting enabled while temporarily blocking submission. */
   sendDisabledReason: string | null;
   effortLevels: readonly string[];
@@ -1666,6 +1670,7 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
   permissionLevel,
   permissionPending,
   readOnlyReason,
+  approvalsReadOnly,
   sendDisabledReason,
   effortLevels,
   showEffort,
@@ -1889,8 +1894,6 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
   // Hidden overlays retain layout so FitAddon geometry stays stable; the chat
   // surface unmounts while Terminal is shown.
   const mountTerminal = shouldMountTerminalSurface(conversationId, terminalFirst);
-  // As MainTerminalSurface reads it: floating panes leave a hidden split's tab drop preview here.
-  const floatingPanesShown = useFloatingPanesShown();
   // Non-owners attach read-only: a shared PTY can't attribute input
   // per-user, so only the owner may type. They drive the agent via the
   // composer instead. Server enforces this too.
@@ -1990,10 +1993,6 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
   return (
     <ChatPullRequestReferenceScope sessionId={isTempConvId(conversationId) ? null : conversationId}>
       {terminalSurfaces}
-      {/* A tab dragged over a chat shown alone: its panes wait hidden, so it previews here. */}
-      {floatingPanesShown && !showTerminal && !chatInPanes && conversationId && mountTerminal && (
-        <LoneChatPaneDropPreview conversationId={conversationId} />
-      )}
       {!showTerminal && (
         <ChatPaneBody sessionId={conversationId ?? ""} host={chatPaneHost} marked={chatMarked}>
           {/* The scrolling transcript column owns every streaming-hot store
@@ -2012,8 +2011,15 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
                 isMobileViewport={isMobileViewport}
                 showsWorking={showsWorking}
                 agentsError={agentsError}
+                canGreetOwner={
+                  !disabled &&
+                  !composerReadOnly &&
+                  !permissionPending &&
+                  isOwnerLevel(permissionLevel)
+                }
                 sandboxLaunching={sandboxLaunching}
                 spacerMeasureRef={spacerMeasureRef}
+                readOnly={approvalsReadOnly}
               />
             </ApprovalAnswerableContext.Provider>
           </EditSentMessageContext.Provider>

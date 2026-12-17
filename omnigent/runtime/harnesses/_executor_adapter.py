@@ -377,8 +377,6 @@ class ExecutorAdapter(HarnessApp):
         _seen_tool_call_ids: set[str] = set()
         _turn_outcome: str | None = None
 
-        user_message = _extract_last_user_message(request.input)
-
         turn_finished = asyncio.Event()
         self._turn_finished = turn_finished
         # Watcher forwards mid-turn steering injections into the in-flight executor session.
@@ -420,7 +418,7 @@ class ExecutorAdapter(HarnessApp):
                 if tctx is not None:
                     agent_span = tctx.start_agent_span(
                         agent_name=request.model or "unknown",
-                        user_message=user_message,
+                        user_message=_extract_last_user_message(request.input),
                         model=request.model_override or request.model,
                     )
 
@@ -1813,27 +1811,26 @@ def _extract_last_user_message(
     if isinstance(input_value, str):
         return input_value
     # Conversation-history shape: find last user message
-    last_user_text = ""
-    for item in input_value:
+    for item in reversed(input_value):
         role = item.get("role")
         if role == "user":
             content = item.get("content")
             if isinstance(content, str):
-                last_user_text = content
-            elif isinstance(content, list):
+                return content
+            if isinstance(content, list):
                 parts = []
                 for block in content:
                     text = block.get("text")
                     if isinstance(text, str):
                         parts.append(text)
                 if parts:
-                    last_user_text = "\n".join(parts)
+                    return "\n".join(parts)
         # Single-turn content-block shape (no role key)
         elif role is None:
             text = item.get("text")
             if isinstance(text, str):
-                last_user_text = text
-    return last_user_text
+                return text
+    return ""
 
 
 def _extract_injection_content(

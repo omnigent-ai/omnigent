@@ -89,7 +89,7 @@ function renderHeader(props: {
   actionConversation?: Conversation | null;
   conversationTitle?: string | null;
   projectName?: string | null;
-  showProjectName?: boolean;
+  projectLinkTo?: string;
   titleLinkTo?: string;
   boundAgent?: Agent;
   wrapperLabel?: string | null;
@@ -130,7 +130,7 @@ function renderHeader(props: {
             actionConversation={props.actionConversation}
             conversationTitle={props.conversationTitle ?? null}
             projectName={props.projectName ?? null}
-            showProjectName={props.showProjectName}
+            projectLinkTo={props.projectLinkTo}
             titleLinkTo={props.titleLinkTo}
             boundAgent={props.boundAgent}
             wrapperLabel={props.wrapperLabel ?? null}
@@ -464,7 +464,7 @@ describe("ChatHeader — conversation breadcrumb", () => {
         conversationId: "lead-session",
         conversationTitle: "Lead",
         projectName: "Example Factory",
-        showProjectName: true,
+        projectLinkTo: "/projects/Example%20Factory?projectId=example",
       });
       if (mobile) expect(screen.queryByRole("navigation", { name: "Conversation" })).toBeNull();
       else
@@ -1409,30 +1409,26 @@ describe("ChatHeader — right panel toggle beside a sidebar that collapses itse
   it("hides while the sidebar is open, so its own Collapse button is the only one", () => {
     renderHeader({
       sidebarOpen: true,
-      conversationId: "conv_floating",
+      conversationId: "conv_tabs",
       rightPanelOpen: true,
       rightPanelCollapsesItself: true,
     });
     expect(toggle("Collapse right panel")).toBeNull();
     expect(toggle("Expand right panel")).toBeNull();
-    // Nothing sits in the corner, so the header keeps its usual end padding.
-    expect(document.querySelector("header")).not.toHaveAttribute("data-corner-toggle");
   });
 
   it("shows Expand right panel while the sidebar is collapsed", () => {
     renderHeader({
       sidebarOpen: true,
-      conversationId: "conv_floating",
+      conversationId: "conv_tabs",
       rightPanelOpen: false,
       rightPanelCollapsesItself: true,
     });
     expect(toggle("Expand right panel")).not.toBeNull();
-    // The row ends where the open sidebar's Collapse button sits, so the toggle keeps its spot.
-    expect(document.querySelector("header")).toHaveAttribute("data-corner-toggle");
   });
 
   it("keeps Collapse right panel when the sidebar has no corner button of its own", () => {
-    renderHeader({ sidebarOpen: true, conversationId: "conv_floating", rightPanelOpen: true });
+    renderHeader({ sidebarOpen: true, conversationId: "conv_tabs", rightPanelOpen: true });
     expect(toggle("Collapse right panel")).not.toBeNull();
   });
 });

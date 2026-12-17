@@ -49,7 +49,14 @@ from omnigent.runner.native import ResolvedSpec
 from omnigent.runner.native import orchestration as native_runtime
 from omnigent.runner.resource_registry import SessionResourceRegistry
 from omnigent.scheduled_context import SCHEDULED_RUN_HEADER
-from omnigent.spec.types import AgentSpec, ExecutorSpec, MCPServerConfig, ToolsConfig
+from omnigent.spec.types import (
+    MEMORY_TOOL_NAMES,
+    AgentSpec,
+    ExecutorSpec,
+    MCPServerConfig,
+    ToolGroupsConfig,
+    ToolsConfig,
+)
 from omnigent.terminals import TerminalListEntry, TerminalRegistry
 from omnigent.terminals.pane_reaper import PaneRef
 from tests.debug_log_helpers import capture_debug_rows
@@ -1621,6 +1628,100 @@ def _switch_app(
         server_client=server_client,  # type: ignore[arg-type]  # duck-typed for test
         spec_resolver=spec_resolver,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_mcp", [False, True])
+async def test_native_relay_follows_launch_memory_preference(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_mcp: bool
+) -> None:
+    import omnigent.runner.app as runner_app
+    from omnigent.memory_availability import (
+        with_authored_memory_tools,
+        with_memory_preference,
+        without_memory_tools,
+    )
+
+    register = runner_app.register_resource_routes
+    callbacks: dict[str, Any] = {}
+
+    def capture(*args: Any, **kwargs: Any) -> Any:
+        callbacks.update(kwargs)
+        return register(*args, **kwargs)
+
+    monkeypatch.setattr(runner_app, "register_resource_routes", capture)
+    agent_id = "ag_memory"
+    spec = AgentSpec(
+        spec_version=1,
+        tool_groups=ToolGroupsConfig(memory=True),
+        mcp_servers=[MCPServerConfig(name="alpha", transport="registry")] if with_mcp else [],
+    )
+    spec = with_memory_preference(without_memory_tools(spec, opted_out=True))
+
+    class MemoryServer(_SwitchableServerClient):
+        memory_reads = 0
+
+        async def get(self, url: str, **kwargs: Any) -> _SwitchableServerClient._Response:
+            if url == "/v1/info":
+                return self._Response({"memory": True, "features": {}})
+            if url == "/v1/memory/entry":
+                self.memory_reads += 1
+                return self._Response({"path": "/note", "content": "saved"})
+            return await super().get(url, **kwargs)
+
+    server = MemoryServer(agent_id)
+    app = _switch_app(tmp_path, server, {agent_id: spec})
+    session_id = f"conv_{uuid.uuid4().hex[:12]}"
+    bridge_dir = prepare_bridge_dir(session_id, workspace=tmp_path)
+    relay_file = bridge_dir / _TOOL_RELAY_FILE
+    ensure = callbacks["_ensure_comment_relay_started"]
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://runner"
+        ) as client:
+            try:
+                await ensure(session_id, explicit_bridge_dir=bridge_dir)
+                assert not (_relay_tool_names(relay_file) & MEMORY_TOOL_NAMES)
+                await client.post(
+                    f"/v1/sessions/{session_id}/mcp/execute",
+                    json={
+                        "method": "tools/call",
+                        "params": {"name": "memory_get", "arguments": {"path": "/note"}},
+                    },
+                )
+                assert server.memory_reads == 0
+                await ensure(session_id, explicit_bridge_dir=bridge_dir, memory_suppressed=False)
+                assert _relay_tool_names(relay_file) & MEMORY_TOOL_NAMES
+                result = await client.post(
+                    f"/v1/sessions/{session_id}/mcp/execute",
+                    json={
+                        "method": "tools/call",
+                        "params": {"name": "memory_get", "arguments": {"path": "/note"}},
+                    },
+                )
+                assert json.loads(result.json()["result"]["output"])["content"] == "saved"
+                assert server.memory_reads == 1
+                enabled_spec = with_authored_memory_tools(spec)
+                await ensure(
+                    session_id,
+                    explicit_bridge_dir=bridge_dir,
+                    effective_spec_entry=ResolvedSpec(spec=enabled_spec, workdir=tmp_path),
+                    memory_suppressed=True,
+                )
+                assert not (_relay_tool_names(relay_file) & MEMORY_TOOL_NAMES)
+                await ensure(
+                    session_id,
+                    explicit_bridge_dir=bridge_dir,
+                    effective_spec_entry=ResolvedSpec(spec=enabled_spec, workdir=tmp_path),
+                )
+                assert not (_relay_tool_names(relay_file) & MEMORY_TOOL_NAMES)
+                await ensure(session_id, explicit_bridge_dir=bridge_dir, memory_suppressed=False)
+                assert _relay_tool_names(relay_file) & MEMORY_TOOL_NAMES
+            finally:
+                await client.delete(f"/v1/sessions/{session_id}")
+    finally:
+        shutil.rmtree(bridge_dir, ignore_errors=True)
 
 
 async def _launch_bridged(client: httpx.AsyncClient, session_id: str) -> None:
