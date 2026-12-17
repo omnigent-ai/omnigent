@@ -122,6 +122,7 @@ from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.entities.conversation import message_label
 from omnigent.inner.native_attachments import ATTACHMENT_MARKER_STRIP_PATTERN
 from omnigent.native.input_diagnostics import input_attributes, log_input_event
+from omnigent.runtime.project_instructions_notice import is_command_text
 
 # Active pending work expires after ten minutes. Forwarded shell correlation
 # survives that lease under the per-conversation cap for delayed mirrors.
@@ -142,9 +143,6 @@ _MAX_ENTRIES_PER_CONVERSATION = 64
 # the person typed is never mistaken for a generated one.
 _ONE_LEADING_ATTACHMENT_MARKER_RE = re.compile(rf"^\s*(?:{ATTACHMENT_MARKER_STRIP_PATTERN})\s*")
 _ATTACHMENT_BLOCK_TYPES = frozenset({"input_image", "input_file"})
-
-# Words Claude Code's composer treats as /exit when sent on their own.
-_CLAUDE_EXIT_WORDS = frozenset({"exit", "quit", ":q", ":q!", ":wq", ":wq!"})
 
 NativeInputCauseClass = Literal[
     "rejected_before_handoff",
@@ -1488,14 +1486,6 @@ def _is_command_entry(entry: _Entry, *, claude_commands: bool) -> bool:
     :returns: Whether the entry is such a command.
     """
     return is_command_text(_content_text(entry.content), claude_commands=claude_commands)
-
-
-def is_command_text(text: str, *, claude_commands: bool) -> bool:
-    """Whether *text* is a ``/`` command, or with *claude_commands* a ``!`` shell or exit word."""
-    text = _collapse_whitespace(text)
-    if text.startswith("/"):
-        return True
-    return claude_commands and (text.startswith("!") or text.lower() in _CLAUDE_EXIT_WORDS)
 
 
 def _attachment_count(content: list[dict[str, Any]]) -> int:

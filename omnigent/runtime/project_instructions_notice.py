@@ -19,8 +19,6 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from omnigent.runtime.pending_inputs import is_command_text
-
 #: Runner hello capability: the runner saves project-instruction updates for its sessions.
 CAP_PROJECT_INSTRUCTION_REFRESH = "project_instruction_refresh"
 #: Runner hello capability: person text is neutralized and prompt notices may lead it.
@@ -181,6 +179,18 @@ def neutralize_person_text(content: Any) -> Any:
             block = {**block, "text": normalize_person_text(block["text"])}
         neutral.append(block)
     return neutral
+
+
+# Words Claude Code's composer treats as /exit when sent on their own.
+_CLAUDE_EXIT_WORDS = frozenset({"exit", "quit", ":q", ":q!", ":wq", ":wq!"})
+
+
+def is_command_text(text: str, *, claude_commands: bool) -> bool:
+    """Whether *text* is a ``/`` command, or with *claude_commands* a ``!`` shell or exit word."""
+    text = " ".join(text.split())
+    if text.startswith("/"):
+        return True
+    return claude_commands and (text.startswith("!") or text.lower() in _CLAUDE_EXIT_WORDS)
 
 
 def defuse_person_turn(content: Any) -> Any:
