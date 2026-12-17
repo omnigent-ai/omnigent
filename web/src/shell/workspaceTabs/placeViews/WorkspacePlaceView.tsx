@@ -325,11 +325,6 @@ function FilesPlaceView({
         ? treeFileChosen(path, { newTab: options?.newTab, tabId })
         : fileTabFileChosen(place, path),
     );
-  // A Files tab closes its file back to the tree; another file tab goes to the Files tab used last.
-  const leaveFile = () =>
-    filesTab
-      ? onNavigate({ kind: "files" }, { replace: false })
-      : onOpen({ place: { kind: "files" } }, { opener: "user" });
   return (
     <WorkspaceSidebarLayout
       data-testid="workspace-files-place"
@@ -351,10 +346,6 @@ function FilesPlaceView({
           onFileSelect={(path, options) => {
             tree.dismissPopover();
             openPickedFile(path, options);
-          }}
-          onLeaveFile={() => {
-            tree.dismissPopover();
-            leaveFile();
           }}
         />
       }
@@ -404,7 +395,13 @@ function FilesPlaceView({
             onNavigate({ kind: "files", path: place.path, comment }, { replace: false })
           }
           onOpenFile={(path) => openPickedFile(path)}
-          onClose={leaveFile}
+          // A Files tab closes its file back to the tree; another file tab goes to the Files tab
+          // used last.
+          onClose={() =>
+            filesTab
+              ? onNavigate({ kind: "files" }, { replace: false })
+              : onOpen({ place: { kind: "files" } }, { opener: "user" })
+          }
           onShowChanges={() =>
             run(
               fileViewDiffRequested(

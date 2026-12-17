@@ -153,7 +153,6 @@ function renderTree(
   const onShowHiddenChange = vi.fn();
   const onShowIgnoredChange = vi.fn();
   const onSortChange = vi.fn();
-  const onLeaveFile = vi.fn();
   const tree = (ignored: boolean) => (
     <TestProviders>
       <FilesPageTree
@@ -168,14 +167,12 @@ function renderTree(
         showIgnored={ignored}
         onShowIgnoredChange={onShowIgnoredChange}
         onFileSelect={onFileSelect}
-        onLeaveFile={onLeaveFile}
       />
     </TestProviders>
   );
   const view = render(tree(showIgnored));
   return {
     onFileSelect,
-    onLeaveFile,
     onShowHiddenChange,
     onShowIgnoredChange,
     onSortChange,
@@ -369,6 +366,16 @@ describe("FilesPageTree", () => {
     expect(rememberedBrowseLocation("conv_1")).toBe("/work/repo/src");
   });
 
+  it("steps up a folder from its header as its ⋯ does, back to the working folder", () => {
+    rememberBrowseLocation("conv_1", "/work/repo/src");
+    renderTree(listed([entry("src/a.ts")]));
+    const up = () => screen.getByRole("button", { name: "Go to parent folder" });
+    fireEvent.click(up());
+    expect(rememberedBrowseLocation("conv_1")).toBeNull();
+    // At the working folder, a viewer who can't browse outside it has nowhere above to go.
+    expect(up()).toHaveAttribute("aria-disabled", "true");
+  });
+
   it("lists an opened folder again on Refresh, showing what it holds now", async () => {
     captured.real = true;
     // Each refresh's listing is one object, as the query cache holds it.
@@ -435,7 +442,6 @@ describe("FilesPageTree", () => {
             showIgnored={showIgnored}
             onShowIgnoredChange={setShowIgnored}
             onFileSelect={vi.fn()}
-            onLeaveFile={vi.fn()}
           />
         </TestProviders>
       );
@@ -505,7 +511,6 @@ describe("FilesPageTree", () => {
             showIgnored
             onShowIgnoredChange={vi.fn()}
             onFileSelect={vi.fn()}
-            onLeaveFile={vi.fn()}
           />
         </FileViewerContext.Provider>
       </TestProviders>,
@@ -546,20 +551,6 @@ describe("FilesPageTree", () => {
     renderTree(listed([entry("src/lib")]));
     act(() => captured.tree?.onNavigateDir?.("lib"));
     expect(rememberedBrowseLocation("conv_1")).toBe("/work/repo/src/lib");
-  });
-
-  it("leaves the viewed file for its folder's list from Go to parent folder", () => {
-    const nested = renderTree(listed([entry("src")]));
-    fireEvent.click(screen.getByRole("button", { name: "Go to parent folder" }));
-    expect(rememberedBrowseLocation("conv_1")).toBe("/work/repo/src");
-    expect(nested.onLeaveFile).toHaveBeenCalledOnce();
-    cleanup();
-    // A file in the folder the tree already shows still leaves for its list.
-    rememberBrowseLocation("conv_1", null);
-    const atRoot = renderTree(listed([entry("README.md")]), false, { activePath: "README.md" });
-    fireEvent.click(screen.getByRole("button", { name: "Go to parent folder" }));
-    expect(rememberedBrowseLocation("conv_1")).toBeNull();
-    expect(atRoot.onLeaveFile).toHaveBeenCalledOnce();
   });
 
   it("reveals the viewed file from its header button, and lets the request go once taken", () => {
@@ -606,7 +597,6 @@ describe("FilesPageTree", () => {
           showIgnored
           onShowIgnoredChange={vi.fn()}
           onFileSelect={vi.fn()}
-          onLeaveFile={vi.fn()}
         />
       </TestProviders>,
     );
@@ -1112,7 +1102,6 @@ describe("FilesPageTree", () => {
           showIgnored
           onShowIgnoredChange={vi.fn()}
           onFileSelect={vi.fn()}
-          onLeaveFile={vi.fn()}
         />
       );
       const tabs = (firstActive: boolean, firstMounted = true) => (
@@ -1160,7 +1149,6 @@ describe("FilesPageTree", () => {
             showIgnored
             onShowIgnoredChange={vi.fn()}
             onFileSelect={vi.fn()}
-            onLeaveFile={vi.fn()}
           />
         </div>
       );

@@ -1,13 +1,7 @@
 // Shows the browsed folder, or name-filter matches, with root, reveal and Go to File
 // controls and the tree's ⋯ menu.
 
-import {
-  FolderDotIcon,
-  FolderUpIcon,
-  ListFilterIcon,
-  LocateFixedIcon,
-  SearchIcon,
-} from "lucide-react";
+import { FolderDotIcon, ListFilterIcon, LocateFixedIcon, SearchIcon } from "lucide-react";
 import {
   type KeyboardEvent,
   type RefObject,
@@ -65,10 +59,7 @@ import { FilesTreeMatches } from "@/shell/fileTree/FilesTreeMatches";
 import { REVEAL_ACTIVE_FILE_LABEL } from "@/shell/fileTree/revealActiveFile";
 import { GO_TO_FILE_LABEL, GO_TO_FILE_UNAVAILABLE } from "@/shell/goToFile/goToFileCommands";
 import {
-  ALREADY_ROOT_REASON,
   BACK_TO_WORKING_FOLDER_LABEL,
-  GO_TO_PARENT_FOLDER_LABEL,
-  planActiveFolderAsTreeRoot,
   planFolderAsTreeRoot,
   planWorkingFolderReturn,
   showTreeRoot,
@@ -103,8 +94,6 @@ export interface FilesPageTreeProps {
    * a ⌘-click (Ctrl-click off macOS) or a middle click, which want it in its own tab.
    */
   onFileSelect: (path: string, options?: { newTab: true }) => void;
-  /** Leave the open file for the list of its folder, which Go to parent folder roots the tree at. */
-  onLeaveFile: () => void;
 }
 
 /** The globs a filter narrows the tree by: only while it has no name, which searches instead. */
@@ -199,7 +188,6 @@ export function FilesPageTree({
   showIgnored,
   onShowIgnoredChange,
   onFileSelect,
-  onLeaveFile,
 }: FilesPageTreeProps) {
   const onShowHidden = () => onShowHiddenChange(true);
   const onShowIgnored = () => onShowIgnoredChange(true);
@@ -225,18 +213,6 @@ export function FilesPageTree({
     showIgnored,
     onShowIgnored,
   });
-  const parentFolderPlan = planActiveFolderAsTreeRoot({
-    activePath: activePath ?? null,
-    browsed,
-    workspaceRoot,
-    canBrowseOutside,
-  });
-  const parentFolder = parentFolderPlan.availability;
-  // With its folder already the root, the file still leaves for that folder's list.
-  const parentFolderBlocked =
-    parentFolder.available || parentFolder.reason === ALREADY_ROOT_REASON
-      ? null
-      : (parentFolder.reason ?? GO_TO_PARENT_FOLDER_LABEL);
   const away = planWorkingFolderReturn({ browsed, workspaceRoot }).availability.available;
   const folderName =
     browsed === null
@@ -347,6 +323,8 @@ export function FilesPageTree({
       if (searching) void search.refetch();
     },
   });
+  // The header steps up a folder as its ⋯ does.
+  const parentFolder = folderActions.find((action) => action.key === "parent-folder");
   // Typing keeps the previous matches in view, but a new root's search starts from none:
   // matches from the old folder would open the wrong paths. Switching ignored files off
   // starts from none too, so the old search's ignored matches don't linger.
@@ -448,17 +426,16 @@ export function FilesPageTree({
       >
         <LocateFixedIcon />
       </HeaderButton>
-      <HeaderButton
-        label={GO_TO_PARENT_FOLDER_LABEL}
-        tooltip={parentFolderBlocked ?? GO_TO_PARENT_FOLDER_LABEL}
-        disabled={parentFolderBlocked !== null}
-        onClick={() => {
-          showTreeRoot(conversationId, parentFolderPlan.root);
-          onLeaveFile();
-        }}
-      >
-        <FolderUpIcon />
-      </HeaderButton>
+      {parentFolder ? (
+        <HeaderButton
+          label={parentFolder.label}
+          tooltip={parentFolder.label}
+          disabled={parentFolder.disabled}
+          onClick={parentFolder.onSelect}
+        >
+          {parentFolder.icon}
+        </HeaderButton>
+      ) : null}
       <HeaderButton
         label={GO_TO_FILE_LABEL}
         tooltip={fileFinderAvailable ? GO_TO_FILE_LABEL : GO_TO_FILE_UNAVAILABLE}

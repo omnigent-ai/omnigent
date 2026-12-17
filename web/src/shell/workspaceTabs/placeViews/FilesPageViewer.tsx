@@ -52,6 +52,7 @@ import { FileBreadcrumbs } from "@/shell/FileBreadcrumbs";
 import { FileViewer } from "@/shell/FileViewer";
 import { type FilePosition, useWorkspacePaths } from "@/shell/FileViewerContext";
 import { SaveStatusChip } from "@/shell/SaveStatusChip";
+import { rememberBrowseLocation } from "@/shell/filesPane/browseLocations";
 import { useMarkdownCommentRemap } from "@/shell/useMarkdownCommentRemap";
 
 import { WORKSPACE_SIDEBAR_LAYOUT, WORKSPACE_TOOLBAR_CLASS } from "../WorkspaceSidebarLayout";
@@ -121,6 +122,10 @@ export function FilesPageViewer({
         workspaceName={workspaceFolderName(workspaceRoot)}
         onOpenFile={onOpenFile}
         canBrowseOutside={isOwnerLevel(permissionLevel ?? null)}
+        onShowAllFiles={() => {
+          rememberBrowseLocation(conversationId, null);
+          onClose();
+        }}
       />
     </TooltipProvider>
   );
