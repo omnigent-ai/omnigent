@@ -320,7 +320,7 @@ async def test_health_batch_reports_strict_runner_and_host_liveness(
         selects = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
         print(f"health: {len(selects)} SELECTs, {meter.checkouts} checkouts")
         assert meter.checkouts == 1, (len(selects), meter.checkouts)
-        assert len(selects) == 3
+        assert len(selects) == 2
 
     assert resp.status_code == 200
     body = resp.json()
