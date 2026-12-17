@@ -3893,3 +3893,24 @@ async def test_an_automation_moved_to_another_session_is_not_paused_by_an_older_
     session.fail(1000 + 900 * 4)
     assert await _fire_checks(store, session, task) is None
     assert store.get(task.id).state == "active"
+
+
+async def test_an_automation_pauses_only_once_its_pause_mark_is_saved(store) -> None:
+    session = _SessionLabels(_SESSION_OLD)
+    task = _continuing_task(store, _SESSION_OLD)
+    for index in range(4):
+        session.fail(1000 + 900 * index)
+        assert await _fire_checks(store, session, task) is None
+    session.fail(1000 + 900 * 4)
+    saved = session.set_labels
+
+    def unavailable(conversation_id: str, updates: dict[str, str]) -> None:
+        raise RuntimeError("database unavailable")
+
+    session.set_labels = unavailable
+    # Without its mark, a resumed task would count these failures again, so it keeps running.
+    assert await _fire_checks(store, session, task) is None
+    assert store.get(task.id).state == "active"
+    session.set_labels = saved
+    assert await _fire_checks(store, session, task) is not None
+    assert store.get(task.id).state == "paused"

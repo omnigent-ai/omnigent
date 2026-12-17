@@ -10,8 +10,8 @@ from omnigent.server.scheduled.failure_streak import (
     FailureStreak,
     advance_streak,
     non_transient_failure_reason,
-    read_streaks,
-    write_streaks,
+    parse_streak,
+    streak_label_key,
 )
 
 
@@ -89,10 +89,9 @@ def test_a_paused_streak_counts_only_failures_after_the_pause() -> None:
     assert _advance(paused, 6000) == FailureStreak("task_a", 1, 6000, 6000)
 
 
-def test_each_automation_keeps_its_own_streak_in_the_label() -> None:
-    streaks = {
-        "task_a": FailureStreak("task_a", 2, 1000, 1500),
-        "task_b": FailureStreak("task_b", 0, 900, 900),
-    }
-    assert read_streaks(write_streaks(streaks)) == streaks
-    assert read_streaks("") == {} == read_streaks("garbage;task_c:x:1:2")
+def test_a_streak_round_trips_through_its_own_label() -> None:
+    streak = FailureStreak("task_a", 2, 1000, 1500)
+    assert streak_label_key("task_a") != streak_label_key("task_b")
+    assert parse_streak("task_a", streak.label_value()) == streak
+    assert parse_streak("task_a", "") is None
+    assert parse_streak("task_a", "x:1:2") is None

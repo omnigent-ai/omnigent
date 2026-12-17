@@ -99,6 +99,7 @@ from omnigent.factory.slack_manager_fire import (
     skip_disabled_manager_fire,
 )
 from omnigent.factory.slack_trigger import factory_target, manager_marker_policy
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.mcp_selection import mcp_selection_revision
 from omnigent.native.permission_modes import (
     APPROVAL_SKIPPING_PERMISSION_MODES,
@@ -148,12 +149,11 @@ from omnigent.server.scheduled.dispatch_scheduler import (
     StartupLease,
 )
 from omnigent.server.scheduled.failure_streak import (
-    FAILURE_STREAK_LABEL_KEY,
     REPEATED_FAILURES_ERROR_CODE,
     advance_streak,
     non_transient_failure_reason,
-    read_streaks,
-    write_streaks,
+    parse_streak,
+    streak_label_key,
 )
 from omnigent.server.scheduled.harness_settings import (
     forget_unrecorded_legacy_run_session,
@@ -1749,46 +1749,49 @@ async def _pause_after_repeated_failures(
     and this run fails with no session, so it shows in the owner's Inbox once, with the
     reason and how to resume. A task edited since the claim is left running.
     """
+    key = streak_label_key(task.id)
     labels = conv.labels
-    stored = labels.get(FAILURE_STREAK_LABEL_KEY, "")
-    streaks = read_streaks(stored)
+    stored = labels.get(key, "")
     error_code = labels.get(_LAST_TASK_ERROR_CODE_LABEL_KEY, "")
     error_message = labels.get(_LAST_TASK_ERROR_MESSAGE_LABEL_KEY, "")
     streak = advance_streak(
         task.id,
-        streaks.get(task.id),
+        parse_streak(task.id, stored),
         error_code=error_code,
         error_message=error_message,
         error_at=labels.get(_LAST_TASK_ERROR_AT_LABEL_KEY, ""),
     )
-    reason = non_transient_failure_reason(error_code, error_message)
-    paused = (
-        streak is not None
-        and streak.pauses
-        and await _pause_for_revoked_identity(
-            deps,
-            task,
-            why=f"failed {streak.count} turns in a row in its session ({reason})",
-            same_session=True,
-        )
-    )
-    if streak is None:
-        streaks.pop(task.id, None)
-    else:
-        # A pause that didn't happen keeps the streak, so the next run tries again.
-        streaks[task.id] = streak.after_pause() if paused else streak
-    if (value := write_streaks(streaks)) != stored:
+
+    async def save(value: str) -> bool:
+        if value == stored:
+            return True
         try:
-            await asyncio.to_thread(
-                deps.conversation_store.set_labels, conv.id, {FAILURE_STREAK_LABEL_KEY: value}
-            )
+            # Joined, so a cancelled fire still finishes the write before the next one.
+            await to_thread_joined(deps.conversation_store.set_labels, conv.id, {key: value})
         except Exception:
             _logger.warning(
                 "scheduled fire: could not record task %s failure streak", task.id, exc_info=True
             )
-    if not paused:
+            return False
+        return True
+
+    if streak is None or not streak.pauses:
+        await save(streak.label_value() if streak is not None else "")
         return False
-    assert streak is not None
+    # The pause's mark goes first, so a resumed task never counts these failures again.
+    if not await save(streak.after_pause().label_value()):
+        return False
+    reason = non_transient_failure_reason(error_code, error_message)
+    if not await _pause_for_revoked_identity(
+        deps,
+        task,
+        why=f"failed {streak.count} turns in a row in its session ({reason})",
+        same_session=True,
+    ):
+        # Not paused: keep counting, so the next run tries again.
+        stored = streak.after_pause().label_value()
+        await save(streak.label_value())
+        return False
     message = error_message.strip()
     await recorder.finish(
         "failed",

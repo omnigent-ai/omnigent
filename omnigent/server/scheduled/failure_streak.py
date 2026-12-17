@@ -12,8 +12,8 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
-# The session label holding each automation's streak; see :func:`read_streaks`.
-FAILURE_STREAK_LABEL_KEY = "omnigent.scheduled_failure_streak"
+# Prefix of the session label holding one automation's streak, ``<count>:<first at>:<last at>``.
+FAILURE_STREAK_LABEL_PREFIX = "omnigent.scheduled_failure_streak."
 # The error code of the run that paused its automation.
 REPEATED_FAILURES_ERROR_CODE = "continued_session_failing"
 
@@ -106,35 +106,30 @@ class FailureStreak:
             and self.last_at - self.first_at >= pause_after_seconds()
         )
 
+    def label_value(self) -> str:
+        """The streak as stored in its :func:`streak_label_key` label."""
+        return f"{self.count}:{self.first_at}:{self.last_at}"
+
     def after_pause(self) -> FailureStreak:
         """The streak once its automation paused: empty, but past the failures it counted."""
         return FailureStreak(self.task_id, 0, self.last_at, self.last_at)
 
 
-def read_streaks(value: str | None) -> dict[str, FailureStreak]:
-    """Each automation's streak in a :data:`FAILURE_STREAK_LABEL_KEY` value, by task id.
-
-    Several automations can continue one session, so the label holds one
-    ``<task id>:<count>:<first at>:<last at>`` entry per automation, separated by ``;``.
-    """
-    streaks: dict[str, FailureStreak] = {}
-    for entry in (value or "").split(";"):
-        parts = entry.rsplit(":", 3)
-        if len(parts) != 4 or not parts[0]:
-            continue
-        try:
-            streaks[parts[0]] = FailureStreak(parts[0], *(int(part) for part in parts[1:]))
-        except ValueError:
-            continue
-    return streaks
+def streak_label_key(task_id: str) -> str:
+    """The session label holding *task_id*'s streak; each automation has its own."""
+    return f"{FAILURE_STREAK_LABEL_PREFIX}{task_id}"
 
 
-def write_streaks(streaks: dict[str, FailureStreak]) -> str:
-    """The :data:`FAILURE_STREAK_LABEL_KEY` value for *streaks*; ``""`` when there are none."""
-    return ";".join(
-        f"{streak.task_id}:{streak.count}:{streak.first_at}:{streak.last_at}"
-        for streak in sorted(streaks.values(), key=lambda streak: streak.task_id)
-    )
+def parse_streak(task_id: str, value: str | None) -> FailureStreak | None:
+    """*task_id*'s streak from its label value, or ``None`` when there is none."""
+    parts = (value or "").split(":")
+    if len(parts) != 3:
+        return None
+    try:
+        count, first_at, last_at = (int(part) for part in parts)
+    except ValueError:
+        return None
+    return FailureStreak(task_id, count, first_at, last_at)
 
 
 def advance_streak(
@@ -152,7 +147,7 @@ def advance_streak(
     failure already counted, because no turn ran since, leaves it as it is.
 
     :param task_id: The automation about to run, e.g. ``"task_abc"``.
-    :param previous: Its streak so far, from :func:`read_streaks`, or ``None``.
+    :param previous: Its streak so far, from :func:`parse_streak`, or ``None``.
     :param error_code: The session's last turn error code, or ``""`` when none.
     :param error_message: That error's text, or ``""``.
     :param error_at: When it failed, as a Unix time string, or ``""``.

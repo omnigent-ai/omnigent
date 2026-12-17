@@ -280,7 +280,7 @@ saved.
   A turn in progress doesn't count, and the last occurrence always starts.
 - **Repeated failures.** A run that continues a session first counts the session's
   last failed turn into the task's streak (`failure_streak.py`, session label
-  `omnigent.scheduled_failure_streak`). Only sign-in, authentication and gone-terminal
+  `omnigent.scheduled_failure_streak.<task id>`). Only sign-in, authentication and gone-terminal
   failures count; a turn that succeeds, or fails for another reason, ends the streak.
   After five in a row spanning an hour (`OMNIGENT_SCHEDULED_FAILURE_PAUSE_SECONDS`),
   the run pauses the task and fails with `continued_session_failing` and no session, so
