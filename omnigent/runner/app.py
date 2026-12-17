@@ -2846,6 +2846,8 @@ def create_runner_app(
             command=event.command,
             exit_status=event.exit_status,
             output=event.last_output,
+            exit_signal=event.exit_signal,
+            process_start_refused=event.process_start_refused,
         )
         if diagnosis is None and event.closed_outside_omnigent:
             diagnosis = TERMINAL_CLOSED_OUTSIDE_OMNIGENT

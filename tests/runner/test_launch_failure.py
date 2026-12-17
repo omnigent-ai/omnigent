@@ -7,6 +7,7 @@ import pytest
 from omnigent.errors import ErrorCategory
 from omnigent.llms.errors import REQUEST_SIZE_OVERFLOW_GUIDANCE
 from omnigent.runner.launch_failure import (
+    HOST_PROCESS_LIMIT,
     FailureDiagnosis,
     classify_native_turn_error,
     classify_terminal_failure,
@@ -258,6 +259,88 @@ def test_unclassified_failure_returns_none() -> None:
         )
         is None
     )
+
+
+# What a Claude Code pane shows when the host is at its process limit: hooks
+# and MCP servers fail to spawn, then Claude Code aborts.
+_PROCESS_LIMIT_OUTPUT = (
+    "PreToolUse:Bash hook error\n"
+    "Failed with non-blocking status code: Error occurred while executing hook\n"
+    "command: EAGAIN: resource temporarily unavailable, posix_spawn '/bin/sh'\n"
+)
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        _PROCESS_LIMIT_OUTPUT,
+        "RuntimeError: can't start new thread",
+        "bash: fork: retry: Resource temporarily unavailable",
+        "sh: 1: Cannot fork",
+    ],
+)
+@pytest.mark.parametrize("exit_status", [134, 1, None])
+def test_classifies_host_process_limit_from_output(output: str, exit_status: int | None) -> None:
+    diagnosis = classify_terminal_failure(command="claude", exit_status=exit_status, output=output)
+    assert diagnosis == HOST_PROCESS_LIMIT
+    assert diagnosis.category is ErrorCategory.HOST
+
+
+def test_classifies_host_process_limit_from_the_runners_own_refusal() -> None:
+    # The pane only shows Claude Code's exit banner; the runner's refused spawn says why.
+    diagnosis = classify_terminal_failure(
+        command="env",
+        exit_status=134,
+        output="Claude Code exited with code 134",
+        process_start_refused=True,
+    )
+    assert diagnosis == HOST_PROCESS_LIMIT
+
+
+def test_a_clean_exit_is_not_a_process_limit_failure() -> None:
+    assert (
+        classify_terminal_failure(
+            command="claude",
+            exit_status=0,
+            output=_PROCESS_LIMIT_OUTPUT,
+            process_start_refused=True,
+        )
+        is None
+    )
+
+
+def test_pane_text_wins_over_the_runners_host_wide_refusal() -> None:
+    diagnosis = classify_terminal_failure(
+        command="claude",
+        exit_status=1,
+        output="Not logged in · Please run /login",
+        process_start_refused=True,
+    )
+    assert diagnosis is not None
+    assert diagnosis.title == "Agent isn't signed in"
+
+
+@pytest.mark.parametrize(
+    ("exit_status", "exit_signal", "title"),
+    [
+        (137, None, "The agent CLI was killed"),
+        (None, "SIGKILL", "The agent CLI was killed"),
+        (143, None, "The agent CLI was stopped from outside Omnigent"),
+        (None, "SIGTERM", "The agent CLI was stopped from outside Omnigent"),
+        (134, None, "The agent CLI crashed"),
+        (None, "SIGABRT", "The agent CLI crashed"),
+        (None, "SIGSEGV", "The agent CLI crashed"),
+    ],
+)
+def test_classifies_signal_exits(
+    exit_status: int | None, exit_signal: str | None, title: str
+) -> None:
+    diagnosis = classify_terminal_failure(
+        command="claude", exit_status=exit_status, output="", exit_signal=exit_signal
+    )
+    assert diagnosis is not None
+    assert diagnosis.title == title
+    assert diagnosis.category is ErrorCategory.RUNNER
 
 
 def test_none_inputs_do_not_raise() -> None:
