@@ -8,6 +8,7 @@ import {
   useAvailableDesktopCommands,
   useDesktopCommand,
 } from "./desktopCommands";
+import { PICK_LIST_INPUT_ATTRIBUTE } from "./listNavigationKeys";
 import type { DesktopCommandState } from "./nativeBridge";
 
 type CommandListener = (event: { command: string; browserViewId: string | null }) => void;
@@ -40,6 +41,14 @@ async function flushReports(): Promise<void> {
   await Promise.resolve();
 }
 
+/** The last reported pick-list focus, once a focus event or the list's attribute has reported. */
+async function settledPickListFocused(): Promise<boolean | undefined> {
+  // The event or attribute queues a report on one microtask, which runs on the next.
+  await flushReports();
+  await flushReports();
+  return setDesktopCommandState.mock.lastCall?.[0].pickListFocused;
+}
+
 beforeEach(() => {
   listener = null;
   installShell();
@@ -64,6 +73,7 @@ describe("useDesktopCommand", () => {
       command: "close",
       browserViewId: "browser-tab:s:t",
       closingQuits: false,
+      quitDetail: null,
     });
   });
 
@@ -96,9 +106,13 @@ describe("useDesktopCommand", () => {
     expect(shell).not.toHaveBeenCalled();
   });
 
-  it("ignores commands while a dialog holds focus", () => {
+  it("ignores commands while a dialog holds focus, except Quit", () => {
     const handler = vi.fn();
-    renderHook(() => useDesktopCommand("new-browser-tab", handler));
+    const quit = vi.fn();
+    renderHook(() => {
+      useDesktopCommand("new-browser-tab", handler);
+      useDesktopCommand("quit", quit);
+    });
     const dialog = document.createElement("div");
     dialog.setAttribute("role", "dialog");
     const input = document.createElement("input");
@@ -107,7 +121,27 @@ describe("useDesktopCommand", () => {
     input.focus();
 
     send("new-browser-tab");
+    send("quit");
     expect(handler).not.toHaveBeenCalled();
+    expect(quit).toHaveBeenCalledTimes(1);
+  });
+
+  it("still reloads while a dialog holds focus", () => {
+    const reload = vi.fn();
+    const newTab = vi.fn();
+    renderHook(() => useDesktopCommand("reload", reload));
+    renderHook(() => useDesktopCommand("new-browser-tab", newTab));
+    const dialog = document.createElement("div");
+    dialog.setAttribute("role", "dialog");
+    const input = document.createElement("input");
+    dialog.append(input);
+    document.body.append(dialog);
+    input.focus();
+
+    send("reload");
+    send("new-browser-tab");
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(newTab).not.toHaveBeenCalled();
   });
 
   it("uses the latest handler without re-registering", async () => {
@@ -141,6 +175,7 @@ describe("useDesktopCommand", () => {
       commands: ["archive-session", "close", "new-browser-tab", "toggle-pin-session"],
       sessionPinned: false,
       sessionArchived: false,
+      pickListFocused: false,
     });
 
     rerender({ pinned: true, browser: false });
@@ -149,6 +184,7 @@ describe("useDesktopCommand", () => {
       commands: ["archive-session", "close", "toggle-pin-session"],
       sessionPinned: true,
       sessionArchived: false,
+      pickListFocused: false,
     });
 
     unmount();
@@ -157,8 +193,44 @@ describe("useDesktopCommand", () => {
       commands: [],
       sessionPinned: false,
       sessionArchived: false,
+      pickListFocused: false,
     });
     expect(setDesktopCommandState).toHaveBeenCalledTimes(3);
+  });
+
+  it("reports while an open pick list has the keyboard, so the menu leaves it Ctrl-N", async () => {
+    renderHook(() => useDesktopCommand("close", () => {}));
+    const field = document.createElement("input");
+    const other = document.createElement("input");
+    document.body.append(field, other);
+    expect(await settledPickListFocused()).toBe(false);
+
+    field.focus();
+    field.setAttribute(PICK_LIST_INPUT_ATTRIBUTE, "");
+    expect(await settledPickListFocused()).toBe(true);
+    // The list closing drops its attribute, with the field still focused.
+    field.removeAttribute(PICK_LIST_INPUT_ATTRIBUTE);
+    expect(await settledPickListFocused()).toBe(false);
+    field.setAttribute(PICK_LIST_INPUT_ATTRIBUTE, "");
+    expect(await settledPickListFocused()).toBe(true);
+    other.focus();
+    expect(await settledPickListFocused()).toBe(false);
+  });
+
+  it("corrects a report left by a removed pick list on the next Ctrl-N or Ctrl-P", async () => {
+    renderHook(() => useDesktopCommand("close", () => {}));
+    const field = document.createElement("input");
+    field.setAttribute(PICK_LIST_INPUT_ATTRIBUTE, "");
+    document.body.append(field);
+    field.focus();
+    expect(await settledPickListFocused()).toBe(true);
+    // Removing the focused field moves focus to the body without a focus event.
+    field.remove();
+    await settledPickListFocused();
+    document.body.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "n", code: "KeyN", ctrlKey: true, bubbles: true }),
+    );
+    expect(await settledPickListFocused()).toBe(false);
   });
 
   it("coalesces a burst of registrations into one report", async () => {

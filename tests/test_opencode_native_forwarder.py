@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -838,18 +839,136 @@ async def test_usage_updated_overrides_cumulative_totals() -> None:
     assert usage["context_tokens"] == 100  # latest step, not the totals
 
 
-async def test_usage_dedupes_identical_posts() -> None:
+@pytest.mark.parametrize("history_size", [0, 1, 1024])
+async def test_authoritative_usage_does_not_rescan_step_history(
+    history_size: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
     server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
     fwd = _forwarder(server, opencode)
-    await fwd.handle_event(_step_started("msg_a"))
+    for index in range(history_size):
+        fwd._record_step_usage(
+            f"msg_{index}",
+            {
+                "cost": 0.01,
+                "tokens": {
+                    "input": 1000 + index,
+                    "output": 50,
+                    "cache": {"read": 20, "write": 3},
+                },
+            },
+            None,
+        )
+    token_reads = 0
+    original_int_or_zero = fwd_mod._int_or_zero
+
+    def count_token_read(value: object) -> int:
+        nonlocal token_reads
+        token_reads += 1
+        return original_int_or_zero(value)
+
+    monkeypatch.setattr(fwd_mod, "_int_or_zero", count_token_read)
+    await fwd.handle_event(
+        _event(
+            "session.usage.updated",
+            cost=0.05,
+            tokens={"input": 900, "output": 40, "cache": {"read": 30}},
+        )
+    )
+    usage = _datas(server.posts, "external_session_usage")[-1]
+    assert usage == {
+        "cumulative_cost_usd": 0.05,
+        "cumulative_input_tokens": 900,
+        "cumulative_output_tokens": 40,
+        "cumulative_cache_read_input_tokens": 30,
+        **({"context_tokens": 1023 + history_size - 1} if history_size else {}),
+    }
+    # Only authoritative totals and the latest step contribute to this report.
+    assert token_reads == (6 if history_size else 3)
+
+
+async def test_usage_keeps_latest_inserted_step_when_an_older_step_changes() -> None:
+    server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
+    fwd = _forwarder(server, opencode)
+    for message_id, input_tokens in [("msg_first", 10), ("msg_last", 20), ("msg_first", 30)]:
+        fwd._record_step_usage(
+            message_id,
+            {"cost": 0.01, "tokens": {"input": input_tokens, "output": 1}},
+            None,
+        )
+    await fwd._post_session_usage()
+    fallback = _datas(server.posts, "external_session_usage")[-1]
+    assert fallback["cumulative_input_tokens"] == 50
+    assert fallback["cumulative_cost_usd"] == 0.02
+    assert fallback["context_tokens"] == 20
+
+    await fwd.handle_event(
+        _event("session.usage.updated", cost=0.05, tokens={"input": 900, "output": 40})
+    )
+    authoritative = _datas(server.posts, "external_session_usage")[-1]
+    assert authoritative["cumulative_input_tokens"] == 900
+    assert authoritative["cumulative_cost_usd"] == 0.05
+    assert authoritative["context_tokens"] == 20
+
+
+@pytest.mark.parametrize(
+    "first_delivery",
+    ["accepted", "transport-error", "401", "503", "302", "timeout", "retry-timeout"],
+)
+async def test_usage_dedupes_identical_posts(
+    first_delivery: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    attempts: list[dict[str, Any]] = []
+    accepted: list[dict[str, Any]] = []
+    statuses: list[str] = []
+    monkeypatch.setattr(fwd_mod, "_USAGE_POST_TIMEOUT_SECONDS", 0.02, raising=False)
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        event = json.loads(request.content)
+        if event["type"] != "external_session_usage":
+            if event["type"] == "external_session_status":
+                statuses.append(event["data"]["status"])
+            return httpx.Response(200)
+        attempts.append(event["data"])
+        if (first_delivery == "timeout" and len(attempts) == 1) or (
+            first_delivery == "retry-timeout" and len(attempts) == 2
+        ):
+            await asyncio.Future()
+        if len(attempts) == 1 and first_delivery != "accepted":
+            if first_delivery == "transport-error":
+                raise httpx.ConnectError("Server unavailable", request=request)
+            if first_delivery == "retry-timeout":
+                return httpx.Response(503)
+            return httpx.Response(int(first_delivery))
+        accepted.append(event["data"])
+        return httpx.Response(200)
+
+    opencode = _FakeOpenCodeClient()
     ended = _step_ended(
         "msg_a",
         cost=0.01,
         tokens={"input": 1, "output": 1, "reasoning": 0, "cache": {"read": 0, "write": 0}},
     )
-    await fwd.handle_event(ended)
-    await fwd.handle_event(ended)
-    assert len(_datas(server.posts, "external_session_usage")) == 1
+    async with httpx.AsyncClient(
+        base_url="http://server.test", transport=httpx.MockTransport(respond), timeout=None
+    ) as server:
+        fwd = _forwarder(server, opencode)  # type: ignore[arg-type]
+        await fwd.handle_event(_step_started("msg_a"))
+
+        async def finish_turn() -> None:
+            await fwd.handle_event(ended)
+            await fwd.handle_event(_event("session.execution.succeeded"))
+            assert statuses[-1] == "idle"
+            await fwd.handle_event(ended)
+
+        await asyncio.wait_for(finish_turn(), timeout=5)
+
+    expected_attempts = (
+        1 if first_delivery == "accepted" else 3 if first_delivery == "retry-timeout" else 2
+    )
+    assert len(attempts) == expected_attempts
+    assert accepted == [attempts[0]]
+    assert accepted[0]["cumulative_cost_usd"] == 0.01
+    assert accepted[0]["cumulative_input_tokens"] == 1
 
 
 async def test_step_failed_flushes_text_and_records_usage() -> None:
@@ -999,18 +1118,95 @@ async def test_shutdown_interrupt_posts_interrupted_then_idle() -> None:
     assert _status_edges(server.posts)[-1]["status"] == "idle"
 
 
-async def test_interrupt_persists_partial_streamed_text() -> None:
+@pytest.mark.parametrize("reason", ["user", "shutdown"])
+@pytest.mark.parametrize("session_id", [_SESSION, "ses_child"])
+async def test_interrupt_persists_partial_streamed_text(
+    reason: str, session_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Streamed text without ``text.ended`` is kept and retires its preview."""
+    concatenated_chars = 0
+
+    class CopyCountingText(str):
+        def __add__(self, other: str) -> CopyCountingText:
+            nonlocal concatenated_chars
+            concatenated_chars += len(self) + len(other)
+            return CopyCountingText(str.__add__(self, other))
+
+        def __radd__(self, other: str) -> CopyCountingText:
+            return CopyCountingText(other) + self
+
+    server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
+    fwd = _forwarder(server, opencode)
+    if session_id != _SESSION:
+        await fwd.handle_event(_child_created(session_id))
+    await fwd.handle_event(_step_started("msg_1", sessionID=session_id))
+    chunks = [CopyCountingText(f"fragment-{index}:\u03bb\U0001f642\n") for index in range(512)]
+    for chunk in chunks:
+        await fwd.handle_event(
+            _event(
+                "session.text.delta",
+                sessionID=session_id,
+                assistantMessageID="msg_1",
+                ordinal=0,
+                delta=chunk,
+            )
+        )
+    text = "".join(chunks)
+    # Count prefix-copy work instead of relying on a machine-dependent timing budget.
+    assert concatenated_chars <= len(text)
+    assert [data["delta"] for data in _datas(server.posts, "external_output_text_delta")] == chunks
+
+    buffers = list(fwd._turns[session_id].streamed_text.values())
+    closed_at_post: list[bool] = []
+    original_post = server.post
+
+    async def observe_post(url: str, *, json: dict[str, Any]) -> httpx.Response:
+        if json.get("type") == "external_conversation_item":
+            closed_at_post.append(all(buffer.closed for buffer in buffers))
+            await asyncio.sleep(0)
+        return await original_post(url, json=json)
+
+    monkeypatch.setattr(server, "post", observe_post)
+    interrupted = _event("session.execution.interrupted", sessionID=session_id, reason=reason)
+    await fwd.handle_event(interrupted)
+    await fwd.handle_event(interrupted)
+    items = _items(server.posts)
+    assert len(items) == 1
+    item = items[0]
+    assert item["item_data"]["content"][0]["text"] == text
+    assert item["message_id"] == "opencode:msg_1:text:0"
+    target = "conv_1" if session_id == _SESSION else server.child_conversation_id
+    assert all(
+        url == f"/v1/sessions/{target}/events"
+        for url, body in server.posts
+        if body["type"] == "external_conversation_item"
+    )
+    assert not fwd._turns[session_id].streamed_text
+    assert closed_at_post == [True]
+
+
+async def test_interrupt_keeps_partial_text_separate_from_completed_text() -> None:
     server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
     fwd = _forwarder(server, opencode)
     await fwd.handle_event(_step_started("msg_1"))
+    for ordinal, delta in [(1, "unfinished "), (0, "draft"), (1, "\u03bb\U0001f642\r\n")]:
+        await fwd.handle_event(
+            _event("session.text.delta", assistantMessageID="msg_1", ordinal=ordinal, delta=delta)
+        )
     await fwd.handle_event(
-        _event("session.text.delta", assistantMessageID="msg_1", ordinal=0, delta="Half an")
+        _event("session.text.ended", assistantMessageID="msg_1", ordinal=0, text="authoritative")
     )
     await fwd.handle_event(_event("session.execution.interrupted", reason="user"))
-    item = _items(server.posts)[-1]
-    assert item["item_data"]["content"][0]["text"] == "Half an"
-    assert item["message_id"] == "opencode:msg_1:text:0"
+    items = _items(server.posts)
+    assert [item["item_data"]["content"][0]["text"] for item in items] == [
+        "authoritative",
+        "unfinished \u03bb\U0001f642\r\n",
+    ]
+    assert [item["message_id"] for item in items] == [
+        "opencode:msg_1:text:0",
+        "opencode:msg_1:text:1",
+    ]
+    assert not fwd._turns[_SESSION].streamed_text
 
 
 # --- retry ------------------------------------------------------------------
@@ -1268,25 +1464,81 @@ async def test_permission_asked_dedupes() -> None:
     assert len(opencode.permission_replies) == 1
 
 
-async def test_permission_reply_failure_is_surfaced() -> None:
-    """OpenCode blocks the turn until answered, so a failed reply must be visible."""
+@pytest.mark.parametrize(
+    "turn_state",
+    [
+        "active",
+        "next_step",
+        "interrupted",
+        "interrupted_flushing",
+        "replacement",
+        "replacement_before_task",
+    ],
+)
+async def test_permission_reply_failure_is_surfaced(turn_state: str) -> None:
+    """A failed reply blocks only the turn that requested permission."""
     server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
+    flush_started, release_flush = asyncio.Event(), asyncio.Event()
 
     async def failing_reply(*_args: Any, **_kwargs: Any) -> bool:
-        raise OpenCodeClientError("reply failed: 500")
+        if turn_state == "next_step":
+            await fwd.handle_event(_step_started("msg_2"))
+        elif turn_state == "interrupted_flushing":
+            await asyncio.wait_for(flush_started.wait(), timeout=5)
+        elif turn_state in {"interrupted", "replacement"}:
+            await fwd.handle_event(_event("session.execution.interrupted", reason="user"))
+            if turn_state == "replacement":
+                await fwd.handle_event(_step_started("msg_2"))
+        raise OpenCodeClientError("reply failed: 404")
 
     opencode.reply_permission = failing_reply  # type: ignore[method-assign]
     fwd = _forwarder(server, opencode)
     await fwd.handle_event(_step_started("msg_1"))
+    if turn_state == "interrupted_flushing":
+        original_flush = fwd._flush_pending_text
+
+        async def held_flush(turn: fwd_mod._SessionTurn) -> None:
+            flush_started.set()
+            await release_flush.wait()
+            await original_flush(turn)
+
+        fwd._flush_pending_text = held_flush  # type: ignore[method-assign]
     await fwd.handle_event(_asked("per_err"))
-    await _drain(fwd)
+    if turn_state == "replacement_before_task":
+        await fwd.handle_event(_event("session.execution.interrupted", reason="user"))
+        await fwd.handle_event(_step_started("msg_2"))
+    terminal = (
+        asyncio.create_task(
+            fwd.handle_event(_event("session.execution.interrupted", reason="user"))
+        )
+        if turn_state == "interrupted_flushing"
+        else None
+    )
+    try:
+        await _drain(fwd)
+        if terminal is not None:
+            assert flush_started.is_set()
+            assert not terminal.done()
+    finally:
+        if terminal is not None:
+            release_flush.set()
+            await terminal
     statuses = _datas(server.posts, "external_session_status")
-    assert statuses[-1]["status"] == "running"
-    assert statuses[-1]["blocked_on"] == "permission reply failed for per_err"
+    if turn_state in {"active", "next_step"}:
+        assert statuses[-1]["status"] == "running"
+        assert statuses[-1]["blocked_on"] == "permission reply failed for per_err"
+    else:
+        assert all("blocked_on" not in status for status in statuses)
+        assert statuses[-1] == (
+            {"status": "idle", "response_id": "msg_1"}
+            if turn_state in {"interrupted", "interrupted_flushing"}
+            else {"status": "running", "response_id": "msg_2"}
+        )
 
 
-async def test_late_tui_permission_answer_clears_blocked_on() -> None:
-    """The TUI answering after our reply failed means OpenCode is no longer blocked."""
+@pytest.mark.parametrize("replacement", [False, True])
+async def test_late_tui_permission_answer_clears_blocked_on(replacement: bool) -> None:
+    """A late TUI answer clears its turn's failure, never a replacement's."""
     server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
 
     async def failing_reply(*_args: Any, **_kwargs: Any) -> bool:
@@ -1298,10 +1550,23 @@ async def test_late_tui_permission_answer_clears_blocked_on() -> None:
     await fwd.handle_event(_asked("per_late"))
     await _drain(fwd)
     assert _datas(server.posts, "external_session_status")[-1]["blocked_on"]
+    if replacement:
+        await fwd.handle_event(_event("session.execution.interrupted", reason="user"))
+        await fwd.handle_event(_step_started("msg_2"))
+        await fwd.handle_event(_asked("per_current"))
+        await _drain(fwd)
+        assert _datas(server.posts, "external_session_status")[-1]["blocked_on"] == (
+            "permission reply failed for per_current"
+        )
+    before_resolution = len(server.posts)
     await fwd.handle_event(_event("permission.replied", requestID="per_late", reply="once"))
     last = _datas(server.posts, "external_session_status")[-1]
     assert last["status"] == "running"
-    assert "blocked_on" not in last
+    if replacement:
+        assert len(server.posts) == before_resolution
+        assert last["blocked_on"] == "permission reply failed for per_current"
+    else:
+        assert "blocked_on" not in last
 
 
 async def test_tui_permission_answer_during_failed_reply_skips_blocked_on() -> None:
@@ -1607,22 +1872,42 @@ async def test_form_created_dedupes() -> None:
     assert opencode.form_replies == [(_SESSION, "frm_1", {"q0": "Tabs"})]
 
 
-async def test_form_reply_failure_cancels_and_logs() -> None:
-    """A failed reply must still cancel the form and surface a blocked status."""
+@pytest.mark.parametrize("turn_state", ["active", "interrupted", "replacement_before_task"])
+async def test_form_reply_failure_cancels_and_logs(turn_state: str) -> None:
+    """Cancel a failed form reply, surfacing it only while its turn is current."""
     server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
     server.hook_response = {"action": "accept", "content": {"q0": "Tabs"}}
 
     async def failing_reply(*_args: Any, **_kwargs: Any) -> bool:
-        raise OpenCodeClientError("reply failed: 500")
+        raise OpenCodeClientError("reply failed: 404")
+
+    async def cancel_form(session_id: str, form_id: str) -> bool:
+        opencode.form_cancels.append((session_id, form_id))
+        if turn_state == "interrupted":
+            await fwd.handle_event(_event("session.execution.interrupted", reason="user"))
+        return True
 
     opencode.reply_form = failing_reply  # type: ignore[method-assign]
+    opencode.cancel_form = cancel_form  # type: ignore[method-assign]
     fwd = _forwarder(server, opencode)
+    await fwd.handle_event(_step_started("msg_1"))
     await fwd.handle_event(_form_event("frm_1", _SINGLE))
+    if turn_state == "replacement_before_task":
+        await fwd.handle_event(_event("session.execution.interrupted", reason="user"))
+        await fwd.handle_event(_step_started("msg_2"))
     await _drain(fwd)
     assert opencode.form_cancels == [(_SESSION, "frm_1")]
     statuses = _datas(server.posts, "external_session_status")
-    assert statuses[-1]["status"] == "running"
-    assert statuses[-1]["blocked_on"] == "form reply failed for frm_1"
+    if turn_state == "active":
+        assert statuses[-1]["status"] == "running"
+        assert statuses[-1]["blocked_on"] == "form reply failed for frm_1"
+    else:
+        assert all("blocked_on" not in status for status in statuses)
+        assert statuses[-1] == (
+            {"status": "idle", "response_id": "msg_1"}
+            if turn_state == "interrupted"
+            else {"status": "running", "response_id": "msg_2"}
+        )
 
 
 async def test_form_unexpected_error_cancels_and_surfaces(

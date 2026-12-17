@@ -17,15 +17,16 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import time
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from starlette.websockets import WebSocketDisconnect
+from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from omnigent.entities import Conversation, SessionPermission
 from omnigent.inner.terminal import TerminalInstance
@@ -37,7 +38,10 @@ from omnigent.runtime import (
     set_runner_router,
     set_runner_ws_factory,
 )
-from omnigent.server._runner_ws_tunnel import make_tunnel_ws_factory
+from omnigent.server._runner_ws_tunnel import (
+    RunnerUnavailableWSError,
+    make_tunnel_ws_factory,
+)
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_OWNER,
@@ -49,6 +53,9 @@ from omnigent.server.host_registry import HostRegistry
 from omnigent.server.routes.terminal_attach import create_terminal_attach_router
 from omnigent.terminals import TerminalRegistry
 from omnigent.terminals.ws_common import WS_CLOSE_INTERNAL_ERROR, WS_CLOSE_WRONG_REPLICA
+from tests._helpers.websocket import receive_json_before
+from tests.budgets import budget
+from tests.debug_log_helpers import capture_debug_rows
 from tests.runner.helpers import make_test_terminal_instance
 
 
@@ -564,16 +571,29 @@ async def test_attach_terminal_read_grant_only_allows_read_only_proxy() -> None:
 
 
 @pytest.mark.parametrize(
-    ("runner_id", "host_live_elsewhere", "expected_code"),
+    ("runner_id", "host_live_elsewhere", "expected_code", "runtime_failure"),
     [
-        ("runner_reconnecting", True, WS_CLOSE_WRONG_REPLICA),
-        ("runner_reconnecting", False, 1013),
-        (None, False, WS_CLOSE_INTERNAL_ERROR),
+        ("runner_reconnecting", True, WS_CLOSE_WRONG_REPLICA, None),
+        ("runner_reconnecting", False, 1013, None),
+        (None, False, WS_CLOSE_INTERNAL_ERROR, None),
+        ("old_runner", False, WS_CLOSE_INTERNAL_ERROR, "capability"),
+        ("old_runner", False, WS_CLOSE_INTERNAL_ERROR, "bundle"),
     ],
-    ids=["wrong_replica", "runner_tunnel_not_connected", "no_runner_pinned"],
+    ids=[
+        "wrong_replica",
+        "runner_tunnel_not_connected",
+        "no_runner_pinned",
+        "capability",
+        "bundle",
+    ],
 )
 async def test_attach_terminal_tunnel_factory_failure_close_code(
-    app: FastAPI, runner_id: str | None, host_live_elsewhere: bool, expected_code: int
+    app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+    runner_id: str | None,
+    host_live_elsewhere: bool,
+    expected_code: int,
+    runtime_failure: str | None,
 ) -> None:
     """
     A tunnel-factory failure closes with a code matching its cause: 4400
@@ -601,6 +621,22 @@ async def test_attach_terminal_tunnel_factory_failure_close_code(
         host_registry=HostRegistry(),
         host_store=_HostLiveness(),
     )
+    if runtime_failure:
+        from unittest.mock import Mock
+
+        from omnigent.errors import ErrorCode, OmnigentError
+        from omnigent.server.runtime_compatibility import RuntimeSupportError
+
+        failure = (
+            RuntimeSupportError("Cannot load /example/agent.yaml", code=ErrorCode.CONFLICT)
+            if runtime_failure == "bundle"
+            else OmnigentError("TCP egress support", code=ErrorCode.RUNNER_CAPABILITY_MISMATCH)
+        )
+        monkeypatch.setattr(
+            router,
+            "client_for_existing_conversation",
+            Mock(side_effect=failure),
+        )
     set_runner_ws_factory(make_tunnel_ws_factory(router, tunnels))
 
     with (
@@ -612,6 +648,65 @@ async def test_attach_terminal_tunnel_factory_failure_close_code(
         ws.receive_bytes()
 
     assert exc_info.value.code == expected_code
+    if runtime_failure:
+        assert failure.code in exc_info.value.reason
+        assert "upgrade host/runner" in exc_info.value.reason
+        assert "/example/agent.yaml" not in exc_info.value.reason
+
+
+async def test_attach_terminal_await_launch_waits_for_waking_runner(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An ``await_launch`` attach waits out a runner the shell create is waking.
+
+    Without the flag the same miss closes 1013 at once and the browser re-dials
+    on its backoff; with it, the relay retries until the runner's tunnel is up.
+    """
+    monkeypatch.setattr("omnigent.server.routes.terminal_attach._RUNNER_WS_RETRY_S", 0.01)
+    pty_bytes = b"$ "
+    connected = _FakeRunnerWSFactory(_FakeRunnerWSConn(outgoing=[pty_bytes]))
+    attempts: list[str] = []
+
+    def waking_factory(runner_path: str) -> object:
+        attempts.append(runner_path)
+        if len(attempts) < 3:
+            raise RunnerUnavailableWSError("runner is offline")
+        return connected(runner_path)
+
+    set_runner_ws_factory(waking_factory)
+
+    with TestClient(app).websocket_connect(
+        "/v1/sessions/conv_ws/resources/terminals/terminal_zsh_u-ab12cd/attach?await_launch=true"
+    ) as ws:
+        assert ws.receive_bytes() == pty_bytes
+
+    assert len(attempts) == 3
+
+
+async def test_attach_terminal_await_launch_gives_up_on_a_runner_that_never_connects(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Past the launch wait, an unavailable runner still closes 1013 for a re-dial."""
+    monkeypatch.setattr("omnigent.server.routes.terminal_attach._RUNNER_WS_RETRY_S", 0.01)
+    monkeypatch.setattr("omnigent.entities.session_resources.TERMINAL_LAUNCH_ATTACH_WAIT_S", 0.1)
+    attempts: list[str] = []
+
+    def offline_factory(runner_path: str) -> object:
+        attempts.append(runner_path)
+        raise RunnerUnavailableWSError("runner is offline")
+
+    set_runner_ws_factory(offline_factory)
+
+    with (
+        TestClient(app).websocket_connect(
+            "/v1/sessions/conv_ws/resources/terminals/terminal_zsh_u-ab12cd/attach?await_launch=true"
+        ) as ws,
+        pytest.raises(WebSocketDisconnect) as exc_info,
+    ):
+        ws.receive_bytes()
+
+    assert exc_info.value.code == 1013
+    assert len(attempts) > 1
 
 
 async def test_attach_terminal_proxies_to_runner_ws_factory(app: FastAPI) -> None:
@@ -625,22 +720,67 @@ async def test_attach_terminal_proxies_to_runner_ws_factory(app: FastAPI) -> Non
 
     :param app: The FastAPI app fixture.
     """
+    control = '{"type": "tmux-replies", "replies": []}'
     pty_bytes = b"\x1b[31mhello\x1b[0m"
-    conn = _FakeRunnerWSConn(outgoing=[pty_bytes])
+    more_bytes = b" world"
+    conn = _FakeRunnerWSConn(outgoing=[control, pty_bytes, more_bytes])
     factory = _FakeRunnerWSFactory(conn)
     set_runner_ws_factory(factory)
 
-    with TestClient(app).websocket_connect(
-        "/v1/sessions/conv_ws/resources/terminals/terminal_bash_s1/attach?read_only=true"
-    ) as ws:
-        # The runner emits one binary frame, then closes cleanly.
-        msg = ws.receive_bytes()
-        assert msg == pty_bytes
+    with (
+        capture_debug_rows("server") as rows,
+        TestClient(app).websocket_connect(
+            "/v1/sessions/conv_ws/resources/terminals/terminal_bash_s1/attach?read_only=true"
+        ) as ws,
+    ):
+        # Control JSON leads, then two output frames, then a clean close.
+        assert ws.receive_text() == control
+        assert ws.receive_bytes() == pty_bytes
+        assert ws.receive_bytes() == more_bytes
         with pytest.raises(WebSocketDisconnect):
             ws.receive_bytes()
 
     assert factory.calls == [
         "/v1/sessions/conv_ws/resources/terminals/terminal_bash_s1/attach?read_only=true"
+    ]
+    # One timing row per attach, for terminal output rather than the control frame.
+    (first_output,) = [row for row in rows if row["event_name"] == "terminal_attach_first_output"]
+    assert first_output["session_id"] == "conv_ws"
+    assert int(cast(dict[str, str], first_output["attributes"])["first_output_ms"]) >= 0
+
+
+async def test_attach_terminal_control_only_attach_logs_no_first_output(app: FastAPI) -> None:
+    """An attach that relays only control JSON reports no first-output timing."""
+    control = '{"type": "tmux-replies", "replies": []}'
+    set_runner_ws_factory(_FakeRunnerWSFactory(_FakeRunnerWSConn(outgoing=[control])))
+
+    with (
+        capture_debug_rows("server") as rows,
+        TestClient(app).websocket_connect(
+            "/v1/sessions/conv_ws/resources/terminals/terminal_bash_s1/attach"
+        ) as ws,
+    ):
+        assert ws.receive_text() == control
+        with pytest.raises(WebSocketDisconnect):
+            ws.receive_bytes()
+
+    assert [row for row in rows if row["event_name"] == "terminal_attach_first_output"] == []
+
+
+async def test_attach_terminal_proxy_forwards_await_launch(app: FastAPI) -> None:
+    """``?await_launch=true`` reaches the runner so it waits for the launch."""
+    factory = _FakeRunnerWSFactory(_FakeRunnerWSConn())
+    set_runner_ws_factory(factory)
+
+    with TestClient(app).websocket_connect(
+        "/v1/sessions/conv_ws/resources/terminals/terminal_zsh_u-ab12cd/attach?await_launch=true"
+    ) as ws:
+        with pytest.raises(WebSocketDisconnect):
+            ws.receive_bytes()
+
+    assert factory.calls == [
+        "/v1/sessions/conv_ws/resources/terminals/terminal_zsh_u-ab12cd/attach"
+        "?read_only=false&await_launch=true"
     ]
 
 
@@ -678,36 +818,6 @@ async def test_attach_terminal_proxy_forwards_browser_bytes_to_runner(
         f"Expected runner to receive b'ls\\n', got {conn.received!r}. "
         f"If text appears, the binary-direction translation is wrong."
     )
-
-
-async def test_attach_terminal_runner_close_propagates_close_code(
-    app: FastAPI,
-) -> None:
-    """
-    A runner-side WS close with code 4404 (terminal not found) is
-    mirrored on the browser side so the UI can show "no such
-    terminal" instead of a generic disconnect.
-
-    :param app: The FastAPI app fixture.
-    """
-    from websockets.exceptions import ConnectionClosedError
-    from websockets.frames import Close
-
-    class _ImmediateCloseConn(_FakeRunnerWSConn):
-        async def recv(self) -> bytes | str:
-            close = Close(4404, "terminal not found or not running")
-            raise ConnectionClosedError(close, None, None)
-
-    factory = _FakeRunnerWSFactory(_ImmediateCloseConn())
-    set_runner_ws_factory(factory)
-
-    with TestClient(app).websocket_connect(
-        "/v1/sessions/conv_ws/resources/terminals/terminal_bash_missing/attach"
-    ) as ws:
-        with pytest.raises(WebSocketDisconnect) as exc_info:
-            ws.receive_bytes()
-
-    assert exc_info.value.code == 4404
 
 
 # ── WS attach: local fallback when no ws factory ─────────
@@ -767,3 +877,123 @@ async def test_attach_terminal_local_fallback_uses_control_mode(
         pass
 
     assert calls == [(str(tmp_path / "bash-s1.sock"), "main", True)]
+
+
+async def test_attach_terminal_local_fallback_await_launch_waits_for_registration(
+    app: FastAPI,
+    server_registry: TerminalRegistry,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The in-process path also waits for an in-flight launch to register."""
+    calls: list[str] = []
+
+    async def fake_control(websocket: WebSocket, *, socket_path: str, **_: object) -> None:
+        calls.append(socket_path)
+        await websocket.close()
+
+    monkeypatch.setattr(
+        "omnigent.server.routes.terminal_attach.bridge_tmux_control_to_websocket",
+        fake_control,
+    )
+    from omnigent.entities import session_resources
+
+    real_lookup = session_resources.resolve_terminal_entry_by_resource_id
+    lookups: list[str] = []
+
+    def lookup(session_id: str, terminal_id: str, terminal_registry: object) -> object:
+        # The route's own lookup misses and registers the terminal, as a
+        # launch finishing just after the attach arrived would.
+        lookups.append(terminal_id)
+        if len(lookups) == 1:
+            _seed_registry(
+                server_registry, "conv_local_wait", [_make_running_instance("zsh", "u1", tmp_path)]
+            )
+            return None
+        return real_lookup(session_id, terminal_id, terminal_registry)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(session_resources, "resolve_terminal_entry_by_resource_id", lookup)
+
+    with TestClient(app).websocket_connect(
+        "/v1/sessions/conv_local_wait/resources/terminals/terminal_zsh_u1/attach?await_launch=true"
+    ) as ws:
+        with pytest.raises(WebSocketDisconnect):
+            ws.receive_bytes()
+
+    assert calls == [str(tmp_path / "zsh-u1.sock")]
+    assert len(lookups) == 2
+
+
+@contextlib.contextmanager
+def _served_on_loopback(app: FastAPI) -> Iterator[int]:
+    """Serve *app* through real uvicorn on a free loopback port; yield the port."""
+    import threading
+    import time
+
+    import uvicorn
+
+    server = uvicorn.Server(
+        uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning", lifespan="off")
+    )
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + budget(15.0)
+    while not server.started:
+        if not thread.is_alive() or time.monotonic() > deadline:
+            raise RuntimeError("uvicorn did not start")
+        time.sleep(0.05)
+    try:
+        yield server.servers[0].sockets[0].getsockname()[1]
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+
+
+@pytest.mark.parametrize(
+    ("runner_code", "browser_code"),
+    [(1006, 1011), (1005, 1011), (4404, 4404)],
+)
+async def test_a_runner_close_ends_the_live_attach_with_a_code_it_can_send(
+    app: FastAPI, runner_code: int, browser_code: int
+) -> None:
+    """A runner close ends the live attach with a close frame a client can receive."""
+    from websockets.asyncio.client import connect
+    from websockets.exceptions import ConnectionClosed
+
+    conn = _FakeRunnerWSConn(
+        close_code=runner_code, close_reason="tunnel aborted", wait_close_after=1
+    )
+    set_runner_ws_factory(_FakeRunnerWSFactory(conn))
+
+    with _served_on_loopback(app) as port:
+        url = f"ws://127.0.0.1:{port}/v1/sessions/conv_ws/resources/terminals/terminal_bash_s1/attach"
+        async with connect(url) as ws:
+            await ws.send(b"whoami\n")
+            with pytest.raises(ConnectionClosed) as closed:
+                await asyncio.wait_for(ws.recv(), timeout=budget(5.0))
+
+    assert closed.value.rcvd is not None, "the attach ended without a close frame"
+    assert closed.value.rcvd.code == browser_code
+
+
+def test_a_runner_send_failure_closes_the_live_attach(app: FastAPI) -> None:
+    """A send failure closes the client even while the runner's receive side waits."""
+    from websockets.exceptions import ConnectionClosed
+
+    class _SendClosedRunnerWSConn(_FakeRunnerWSConn):
+        async def send(self, data: str | bytes) -> None:
+            raise ConnectionClosed(rcvd=None, sent=None)
+
+        async def recv(self) -> str | bytes:
+            return await asyncio.Future()
+
+    set_runner_ws_factory(_FakeRunnerWSFactory(_SendClosedRunnerWSConn()))
+
+    with TestClient(app).websocket_connect(
+        "/v1/sessions/conv_ws/resources/terminals/terminal_bash_s1/attach"
+    ) as ws:
+        ws.send_bytes(b"whoami\n")
+        with pytest.raises(WebSocketDisconnect) as closed:
+            receive_json_before(ws, time.monotonic() + budget(5.0))
+
+    assert closed.value.code == 1011

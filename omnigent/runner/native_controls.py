@@ -49,6 +49,7 @@ from omnigent.runner.native import (
     _CodexNativeModelOptionsNotReady,
     _opencode_model_options_from_catalog,
     _opencode_model_ref,
+    _readvertise_live_claude_tmux_target,
 )
 from omnigent.runner.resource_registry import CODEX_NATIVE_TERMINAL_ROLE, SessionResourceRegistry
 from omnigent.spec.types import AgentSpec
@@ -237,6 +238,7 @@ class _EnsureCommentRelayStartedFn(Protocol):
         explicit_bridge_dir: Path | None = None,
         await_notify: bool = False,
         session_labels: Mapping[str, str] | None = None,
+        memory_suppressed: bool | None = None,
     ) -> None: ...
 
 
@@ -311,6 +313,7 @@ class NativeControls:
     handle_claude_native_permission_mode_change: Callable[
         [str, str | None], Coroutine[Any, Any, Response]
     ]
+    handle_claude_native_run_in_background: Callable[[str], Coroutine[Any, Any, Response]]
     handle_claude_sdk_clear: Callable[[str], Coroutine[Any, Any, Response]]
     handle_claude_sdk_compact: Callable[[str], Coroutine[Any, Any, Response]]
     handle_codex_native_approval_mode_change: Callable[[str, str], Coroutine[Any, Any, Response]]
@@ -977,15 +980,18 @@ def build_native_controls(
             )
         return JSONResponse(status_code=200, content={"approval_mode": preset.value})
 
-    async def _codex_native_model_options(conv_id: str) -> list[_JsonObject]:
+    async def _codex_native_model_options(
+        conv_id: str, *, retry_unreachable: bool = True
+    ) -> list[_JsonObject]:
         from omnigent.harnesses.codex_native.app_server import (
             client_for_transport,
             list_codex_model_options,
             mark_launch_default,
         )
         from omnigent.harnesses.codex_native.bridge import read_codex_home_config_model
+        from omnigent.runner.native.orchestration import _AUTO_CODEX_APP_SERVERS
 
-        state = await _codex_native_bridge_state_for_session(
+        state, bridge_dir = await _codex_native_bridge_state_and_dir_for_session(
             conv_id,
             action="model options",
             missing_state_log_level=logging.DEBUG,
@@ -997,8 +1003,25 @@ def build_native_controls(
             state.socket_path,
             client_name="omnigent-codex-native-runner",
         )
+        failed_backend = _AUTO_CODEX_APP_SERVERS.get(conv_id)
         try:
-            await codex_client.connect()
+            try:
+                await codex_client.connect()
+            except (ConnectionRefusedError, FileNotFoundError):
+                if not retry_unreachable:
+                    raise
+                # Only retire the same stopped, owned launch. Its replacement and
+                # the one catalog retry share a single recovery budget.
+                async with asyncio.timeout(_CODEX_SETTINGS_READY_TIMEOUT_S):
+                    if not await _close_unreachable_owned_codex(
+                        conv_id, state, bridge_dir, failed_backend
+                    ):
+                        raise
+                    if await _ready_codex_bridge_for_settings(conv_id) is None:
+                        raise _CodexNativeModelOptionsNotReady(
+                            "Codex-native model options are not ready yet."
+                        ) from None
+                    return await _codex_native_model_options(conv_id, retry_unreachable=False)
             rows = await list_codex_model_options(codex_client)
         finally:
             with contextlib.suppress(Exception):
@@ -1223,6 +1246,37 @@ def build_native_controls(
             return Response(status_code=204)
         return Response(status_code=200)
 
+    async def _handle_claude_native_run_in_background(conv_id: str) -> Response:
+        """
+        Move a claude-native session's running tasks to the background from Chat.
+
+        Sends Claude Code's own Ctrl+B to the pane, as the terminal view does.
+        A pane with nothing running ignores the key, so it needs no guard.
+        """
+        from omnigent.harnesses.claude_native.bridge import (
+            bridge_dir_for_bridge_id,
+            inject_run_in_background,
+        )
+
+        bridge_id = await _claude_native_bridge_id_for_session(
+            server_client=server_client,
+            session_id=conv_id,
+        )
+        bridge_dir = bridge_dir_for_bridge_id(bridge_id)
+        try:
+            await asyncio.to_thread(inject_run_in_background, bridge_dir, timeout_s=1.0)
+        except (RuntimeError, OSError) as exc:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "claude_native_run_in_background_failed",
+                    "detail": _client_safe_error_detail(
+                        exc, context="claude-native run in background"
+                    ),
+                },
+            )
+        return Response(status_code=200)
+
     async def _prepare_claude_native_pane_for_injection(
         conv_id: str,
         bridge_dir: Path,
@@ -1263,6 +1317,15 @@ def build_native_controls(
         # only job is to decide whether the readiness poll below runs at all.
         instance = terminal_registry.get(conv_id, terminal_name, "main")
         if instance is not None and await instance.is_alive():
+            # A live pane can still lack its tmux advertisement or hold a stale
+            # one; restore it so the inject below does not time out.
+            await asyncio.to_thread(
+                _readvertise_live_claude_tmux_target,
+                bridge_dir,
+                instance,
+                terminal_registry=terminal_registry,
+                session_id=conv_id,
+            )
             return
         await _ensure_native_terminal_for_turn(conv_id, "claude-native")
         if terminal_registry.get(conv_id, terminal_name, "main") is None:
@@ -2618,6 +2681,7 @@ def build_native_controls(
         handle_claude_native_effort_change=_handle_claude_native_effort_change,
         handle_claude_native_model_change=_handle_claude_native_model_change,
         handle_claude_native_permission_mode_change=_handle_claude_native_permission_mode_change,
+        handle_claude_native_run_in_background=_handle_claude_native_run_in_background,
         handle_claude_sdk_clear=_handle_claude_sdk_clear,
         handle_claude_sdk_compact=_handle_claude_sdk_compact,
         handle_codex_native_approval_mode_change=_handle_codex_native_approval_mode_change,

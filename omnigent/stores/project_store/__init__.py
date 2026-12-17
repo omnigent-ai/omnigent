@@ -14,10 +14,18 @@ from __future__ import annotations
 
 import builtins
 from abc import ABC, abstractmethod
-from collections.abc import Callable
-from typing import Any, Literal, TypedDict, TypeVar
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from typing import TYPE_CHECKING, Any, Literal, TypedDict, TypeVar
+
+if TYPE_CHECKING:
+    from omnigent.stores.project_store.access import ProjectAccessProvider
 
 from omnigent.entities import Project
+
+#: ``projects.config`` key reserved for the Factory module's per-project settings.
+#: Generic config writes ignore a client-supplied value and keep the stored one.
+FACTORY_CONFIG_KEY = "factory"
 
 
 class ProjectOrderPreference(TypedDict):
@@ -41,6 +49,27 @@ class ProjectStore(ABC):
             e.g. ``"sqlite:///chat.db"`` for SQLAlchemy.
         """
         self.storage_location = storage_location
+
+    def factory_tables_ready(self) -> bool:
+        """Stores without a Factory-table gate keep their existing deletion behavior."""
+        return True
+
+    def sql_grants_ready(self) -> bool:
+        """Whether deletion may clean up historical SQL grants and member markers."""
+        return self.factory_tables_ready()
+
+    def ticket_numbers_ready(self) -> bool:
+        """Whether stable ticket-number storage may be read or cleaned up."""
+        return self.factory_tables_ready()
+
+    @contextmanager
+    def project_deletion_scope(self) -> Iterator[None]:
+        """Allow stores with a readiness gate to snapshot it for a project deletion."""
+        yield
+
+    def set_access_provider(self, provider: ProjectAccessProvider) -> None:
+        """Bind the server's provider for stores that clean up grants during deletion."""
+        del provider
 
     @abstractmethod
     def create(
@@ -88,6 +117,21 @@ class ProjectStore(ABC):
         ...
 
     @abstractmethod
+    def list_page(
+        self, *, user_id: str | None, limit: int, after_id: str | None = None
+    ) -> tuple[builtins.list[Project], bool]:
+        """
+        Return one page of the owner's projects in ``list`` order.
+
+        :param user_id: The owner whose projects to return.
+        :param limit: Maximum projects to return, at least 1.
+        :param after_id: Continue after this project, the previous page's last id.
+        :returns: ``(projects, has_more)``.
+        :raises ValueError: If ``after_id`` is not one of the owner's projects.
+        """
+        ...
+
+    @abstractmethod
     def update(
         self,
         project_id: str,
@@ -95,6 +139,7 @@ class ProjectStore(ABC):
         user_id: str | None,
         name: str | None = None,
         config: dict[str, Any] | None = None,
+        expected_runtime_config: dict[str, Any] | None = None,
     ) -> Project | None:
         """
         Update mutable fields of an owned project.
@@ -108,6 +153,8 @@ class ProjectStore(ABC):
             non-empty, unique among the owner's projects.
         :param config: New config object to replace the stored one, or ``None``
             to leave it unchanged. An empty dict clears the stored defaults.
+        :param expected_runtime_config: If set, reject the write when the locked
+            row's Factory enabled state or runtime target no longer matches it.
         :returns: The updated :class:`Project`, or ``None`` if not found.
         :raises OmnigentError: ``ALREADY_EXISTS`` if the new name collides with
             another of the owner's projects.
@@ -144,6 +191,15 @@ class ProjectStore(ABC):
     ) -> ProjectOrderPreference:
         """Save owned IDs; unranked projects append. Null retains IDs in alphabetical mode."""
         raise NotImplementedError
+
+    def get_for_access(self, project_ids: Sequence[str]) -> dict[str, Project]:
+        """Projects by id, whoever owns them, for deciding a caller's access.
+
+        Never return one to a caller before checking their access to it. This
+        default finds none, so a store without it shares no project.
+        """
+        del project_ids
+        return {}
 
 
 _T = TypeVar("_T")

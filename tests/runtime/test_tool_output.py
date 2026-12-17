@@ -7,13 +7,17 @@ Each assertion is chosen so the corresponding production breakage turns it red.
 from __future__ import annotations
 
 import json
+from typing import Any
 
 import pytest
 
 from omnigent.runtime.mcp_tool_result import encode_mcp_image_result
 from omnigent.runtime.tool_output import MAX_TOOL_OUTPUT_BYTES, cap_tool_output
-from omnigent.runtime.tool_result_replay import tool_result_content_blocks
-from tests._image_fixtures import _TINY_PNG_BASE64
+from omnigent.runtime.tool_result_replay import (
+    image_omitted_placeholder,
+    tool_result_content_blocks,
+)
+from tests._image_fixtures import _TINY_JPEG_BASE64, _TINY_PNG_BASE64
 
 _TRUNCATION_MARKER = "[output truncated by omnigent:"
 
@@ -64,6 +68,42 @@ def test_cap_tool_output_truncates_on_a_character_boundary() -> None:
     assert len(kept.encode("utf-8")) > MAX_TOOL_OUTPUT_BYTES - 3
 
 
+@pytest.mark.parametrize("length", [1024, MAX_TOOL_OUTPUT_BYTES, 8 * MAX_TOOL_OUTPUT_BYTES])
+def test_ascii_tool_output_does_not_allocate_an_encoded_copy(length: int) -> None:
+    encoded_characters = 0
+
+    class CountingText(str):
+        def encode(self, encoding: str = "utf-8", errors: str = "strict") -> bytes:
+            nonlocal encoded_characters
+            encoded_characters += len(self)
+            return super().encode(encoding, errors)
+
+    output = CountingText("x" * length)
+    expected = "x" * min(length, MAX_TOOL_OUTPUT_BYTES)
+    if length > MAX_TOOL_OUTPUT_BYTES:
+        expected += (
+            f"\n\n[output truncated by omnigent: {length - MAX_TOOL_OUTPUT_BYTES} "
+            f"of {length} bytes omitted]"
+        )
+
+    assert cap_tool_output(output) == expected
+    assert encoded_characters == 0
+
+
+@pytest.mark.parametrize("output", ["", "x\x00\nxyz", "caf\u00e9", "x\u20ac\U0001f642end"])
+@pytest.mark.parametrize("max_bytes", [-1, 0, 1, 2, 3, 4, 7, 16])
+def test_plain_tool_output_preserves_exact_utf8_cap(output: str, max_bytes: int) -> None:
+    encoded = output.encode("utf-8")
+    expected = output
+    if len(encoded) > max_bytes:
+        expected = encoded[:max_bytes].decode("utf-8", errors="ignore") + (
+            f"\n\n[output truncated by omnigent: {len(encoded) - max_bytes} "
+            f"of {len(encoded)} bytes omitted]"
+        )
+
+    assert cap_tool_output(output, max_bytes=max_bytes) == expected
+
+
 @pytest.mark.parametrize("is_error", [False, True])
 def test_cap_image_history_preserves_text_after_oversized_image(is_error: bool) -> None:
     output = encode_mcp_image_result(
@@ -106,6 +146,72 @@ def test_cap_image_history_retains_images_that_fit_in_order() -> None:
     assert "omitted from history" in blocks[3]["text"]
     assert blocks[4] == {"type": "text", "text": "after"}
     assert cap_tool_output(capped) == capped
+
+
+@pytest.mark.parametrize("is_error", [False, True])
+@pytest.mark.parametrize("canonical_input", [False, True])
+@pytest.mark.parametrize("omitted_images", [1, 2, 3])
+def test_cap_image_history_stops_at_exact_serialized_boundary(
+    is_error: bool, canonical_input: bool, omitted_images: int
+) -> None:
+    content: list[dict[str, Any]] = [
+        {"type": "text", "text": 'Before: "\u00e9"\n'},
+        *[
+            {
+                "type": "image",
+                "mimeType": "image/jpeg",
+                "data": _TINY_JPEG_BASE64,
+                "annotations": {"title": title},
+            }
+            for title in ("one", "two", "six")
+        ],
+        {"type": "text", "text": "After: \u2603"},
+    ]
+    output = encode_mcp_image_result(content, is_error=is_error)
+    if not canonical_input:
+        output = json.dumps(json.loads(output), ensure_ascii=False, separators=(",", ":"))
+    expected_content = list(content)
+    for index in range(1, omitted_images + 1):
+        expected_content[index] = {
+            "type": "text",
+            "text": image_omitted_placeholder("image/jpeg"),
+        }
+    if omitted_images == 3:
+        if is_error:
+            expected_content.insert(0, {"type": "text", "text": "Error:"})
+        expected = json.dumps(expected_content)
+    else:
+        expected = encode_mcp_image_result(expected_content, is_error=is_error)
+
+    assert cap_tool_output(output, max_bytes=len(expected.encode("utf-8"))) == expected
+
+
+@pytest.mark.parametrize("image_count", [128, 256, 512])
+def test_cap_image_history_serialization_work_is_linear(
+    monkeypatch: pytest.MonkeyPatch, image_count: int
+) -> None:
+    output = encode_mcp_image_result(
+        [
+            {"type": "image", "mimeType": "image/png", "data": _TINY_PNG_BASE64}
+            for _ in range(image_count)
+        ],
+        is_error=True,
+    )
+    original_dumps = json.dumps
+    serialized_bytes = 0
+
+    def counting_dumps(value: object, *args: Any, **kwargs: Any) -> str:
+        nonlocal serialized_bytes
+        serialized = original_dumps(value, *args, **kwargs)
+        serialized_bytes += len(serialized.encode("utf-8"))
+        return serialized
+
+    # Count the real serializer's work, including every envelope rebuild.
+    monkeypatch.setattr(json, "dumps", counting_dumps)
+    capped = cap_tool_output(output, max_bytes=16 * 1024)
+
+    assert _TRUNCATION_MARKER in capped
+    assert serialized_bytes <= 4 * len(output.encode("utf-8"))
 
 
 def test_cap_ordinary_json_with_image_field_uses_existing_byte_cap() -> None:

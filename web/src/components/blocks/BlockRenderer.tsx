@@ -9,34 +9,43 @@
 //    hidden ("Read 2 files", rendered by `ToolGroupSummary`). While
 //    the run is the live activity, the trailing `STREAMING_TAIL`
 //    tools stay visible as individual rows so the user can watch
-//    recent steps. Still-in-progress spinners and durable
-//    routing/fan-out cards never fold regardless of position.
+//    recent steps. Still-in-progress spinners, durable routing/fan-out
+//    cards and messages to other sessions never fold regardless of position.
 //
 // 2. Turn folding: once settled, each work run collapses behind a
 //    "Worked" row, sub-agent notices included. Pending elicitations,
-//    routing cards, the newest notices and assistant messages stay
-//    visible; opt-in `foldNarration` folds narration too (Codex
-//    commentary, else all but the last message).
+//    routing cards, messages to other sessions, task markers, the newest
+//    notices and assistant messages stay visible; opt-in `foldNarration`
+//    folds narration too (Codex commentary, else all but the last message).
 
 import type { ReactNode } from "react";
 import { useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ChevronRightIcon } from "lucide-react";
 import { LIVE_ITEM_PREFIX } from "@/lib/blocks";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { isFeatureEnabled } from "@/lib/capabilities";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { ConversationScrollLockContext } from "@/components/ai-elements/conversation";
+import { formatDuration } from "@/lib/relativeTime";
 import type { RenderItem } from "@/lib/renderItems";
+import { outboundSessionMessage } from "@/lib/sessionMessageOrigin";
 import type { SessionStatus } from "@/lib/types";
 import type { ActiveResponse } from "@/store/types";
 import { cn } from "@/lib/utils";
 import { FilePathAwareMessageResponse } from "./ChatMarkdown";
 import { ElicitationCard } from "./ApprovalCard";
 import { ReasoningView } from "./ReasoningView";
+import { OutboundSessionMessageCard } from "./SessionMessageCard";
 import { SlashCommandCard } from "./SlashCommandCard";
 import { SmartRoutingCard } from "./SmartRoutingCard";
-import { SubagentActivityMessage } from "./SubagentActivityMessage";
+import { renderFactoryFenceCard } from "./factoryFenceCards";
+import { FenceCardContext } from "@/components/ai-elements/message";
+import { readTaskActivity, showsTaskActivity } from "@/lib/taskActivity";
+import { ActivityNotice } from "./TaskActivityMessage";
 import { TerminalCommandCard } from "./TerminalCommandCard";
 import { ErrorBanner, PolicyDeniedBanner, RetryIndicator } from "./StatusBlocks";
 import { ToolCard, ToolGroupSummary } from "./ToolCard";
+import { foldNoticeRuns, type TaskMarkerItem, type TurnSegment } from "./turnSegments";
 
 // Re-exported for the existing import sites; it lives in ./ChatMarkdown so
 // surfaces rendered *by* this module can use it without an import cycle.
@@ -125,7 +134,10 @@ type FoldInputs = Pick<
   | "showsWorking"
   | "defaultExpanded"
   | "foldNarration"
->;
+> & {
+  /** The server's workflows feature, which plan-task markers need to show. */
+  workflowsEnabled?: boolean;
+};
 
 /**
  * How live a turn is, from the bubble's own lifecycle and the session's.
@@ -200,7 +212,12 @@ export function rendersOnlyWorkedFold(inputs: FoldInputs): boolean {
   if (inputs.defaultExpanded) return false;
   const { isOwnTurnLive, possiblyLive } = turnLiveness(inputs);
   if (isOwnTurnLive || possiblyLive) return false;
-  const partition = partitionTurn(inputs.items, foldsNarration(inputs), inputs.continued);
+  const partition = partitionTurn(
+    inputs.items,
+    foldsNarration(inputs),
+    inputs.continued,
+    inputs.workflowsEnabled,
+  );
   return (
     hasFoldableShape(inputs.items, partition, inputs.continued) &&
     partition.segments.every((segment) => segment.kind === "work") &&
@@ -241,14 +258,15 @@ export function BlockRenderer({
     showsWorking,
   });
 
+  const workflowsEnabled = isFeatureEnabled(useServerInfo(), "workflows");
   // Keep each message visible even when a later tool call follows it,
   // unless the user opted into folding narration.
   const partition = partitionTurn(
     items,
     foldsNarration({ items, turnLifecycle, foldNarration }),
     continued,
+    workflowsEnabled,
   );
-  const workRunCount = partition.segments.filter((segment) => segment.kind === "work").length;
   // Once the fold has SHOWN on a settled bubble, possibly-live no
   // longer reopens it. A scheduled wake (a /loop cron or wakeup
   // firing) flips the session to running — Working shimmer included —
@@ -313,6 +331,7 @@ export function BlockRenderer({
 
   if (showFold) {
     const rendered: ReactNode[] = [];
+    const durations = workRunDurations(partition.segments, workedForS);
     for (const segment of partition.segments) {
       if (segment.kind === "text") {
         rendered.push(
@@ -324,17 +343,16 @@ export function BlockRenderer({
         );
         continue;
       }
-      if (segment.kind === "exempt") {
+      if (segment.kind === "exempt" || segment.kind === "marker") {
         rendered.push(
           renderItem(segment.item, segment.index, false, false, false, false, onRetryError),
         );
         continue;
       }
-      // The available duration spans the entire turn, not each work run.
       rendered.push(
         <TurnWorkedFold
           key={`worked:${segment.startIndex}`}
-          workedForS={workRunCount === 1 ? workedForS : undefined}
+          workedForS={durations.get(segment)}
           animateCollapse={animateCollapse}
           defaultOpen={defaultExpanded}
         >
@@ -463,10 +481,6 @@ interface TurnPartition {
   latest: { items: RenderItem[]; startIndex: number } | null;
 }
 
-type TurnSegment =
-  | { kind: "work" | "text"; items: RenderItem[]; startIndex: number }
-  | { kind: "exempt"; item: RenderItem; index: number };
-
 // A trailing `turn_diff` belongs with earlier work, after the last message.
 const TRAILING_WRAPUP_TOOLS = new Set(["turn_diff"]);
 
@@ -474,6 +488,13 @@ const TRAILING_WRAPUP_TOOLS = new Set(["turn_diff"]);
 function isTrailingWrapup(item: RenderItem): boolean {
   if (item.kind === "reasoning") return true;
   return item.kind === "tool" && TRAILING_WRAPUP_TOOLS.has(item.execution.name);
+}
+
+/** A task's start or end, or a plan change, that the chat shows (sub-agent notices aren't). */
+function isShownTaskMarker(item: RenderItem, workflowsEnabled: boolean): item is TaskMarkerItem {
+  if (item.kind !== "subagent_activity") return false;
+  const activity = readTaskActivity(item.data);
+  return activity !== null && showsTaskActivity(activity, workflowsEnabled);
 }
 
 /**
@@ -484,6 +505,7 @@ function partitionTurn(
   items: RenderItem[],
   foldNarration = false,
   continued = false,
+  workflowsEnabled = false,
 ): TurnPartition {
   const latestStart = continued ? items.length : latestNewsStart(items);
   const settled = items.slice(0, latestStart);
@@ -506,6 +528,10 @@ function partitionTurn(
       built.push({ kind: "exempt", item, index: i });
       continue;
     }
+    if (isShownTaskMarker(item, workflowsEnabled)) {
+      built.push({ kind: "marker", item, index: i });
+      continue;
+    }
     const kind = item.kind === "text" && !foldsText(item, i) ? "text" : "work";
     const previous = built[built.length - 1];
     if (previous?.kind === kind) previous.items.push(item);
@@ -525,6 +551,41 @@ function partitionTurn(
 }
 
 /**
+ * Each work run's "Worked for" seconds. Task markers split the turn's time into
+ * stretches; a run alone in its stretch reads that stretch's time, from the marker
+ * before it (or the turn's start) to the next (or the turn's end). Runs that share
+ * a stretch can't be timed apart, so they read "Worked".
+ */
+function workRunDurations(
+  segments: TurnSegment[],
+  workedForS: number | undefined,
+): Map<TurnSegment, number> {
+  const durations = new Map<TurnSegment, number>();
+  let runs: TurnSegment[] = [];
+  let startS: number | undefined = 0;
+  const endStretch = (endS: number | undefined) => {
+    const [run, ...others] = runs;
+    if (
+      run &&
+      others.length === 0 &&
+      startS !== undefined &&
+      endS !== undefined &&
+      endS >= startS
+    ) {
+      durations.set(run, endS - startS);
+    }
+    runs = [];
+    startS = endS;
+  };
+  for (const segment of segments) {
+    if (segment.kind === "work") runs.push(segment);
+    else if (segment.kind === "marker") endStretch(segment.item.turnElapsedS);
+  }
+  endStretch(workedForS);
+  return durations;
+}
+
+/**
  * Where the turn's latest news starts: trailing sub-agent notices and the
  * uncommitted output after them, which may belong to a response not named
  * yet. It stays visible after the fold until committed output follows.
@@ -538,31 +599,6 @@ function latestNewsStart(items: RenderItem[]): number {
 
 function isNoticeOrUncommitted(item: RenderItem): boolean {
   return item.kind === "subagent_activity" || (!isFailureItem(item) && isProvisionalItem(item));
-}
-
-/**
- * A run of only notices folds with the nearest work, earlier first. With no
- * work in the turn there is no row to fold into, so the notices stay visible.
- */
-function foldNoticeRuns(segments: TurnSegment[]): TurnSegment[] {
-  const isNoticeRun = (segment: TurnSegment): boolean =>
-    segment.kind === "work" && segment.items.every((item) => item.kind === "subagent_activity");
-  const workRuns = segments.filter((segment) => segment.kind === "work" && !isNoticeRun(segment));
-  return segments.flatMap((segment, index): TurnSegment[] => {
-    if (segment.kind !== "work" || !isNoticeRun(segment)) return [segment];
-    const earlier = workRuns.findLast((run) => segments.indexOf(run) < index);
-    const target = earlier ?? workRuns[0];
-    if (target?.kind !== "work") {
-      return segment.items.map((item, k) => ({
-        kind: "exempt",
-        item,
-        index: segment.startIndex + k,
-      }));
-    }
-    if (earlier) target.items.push(...segment.items);
-    else target.items.unshift(...segment.items);
-    return [];
-  });
 }
 
 /**
@@ -641,7 +677,7 @@ function TurnWorkedFold({
   defaultOpen: boolean;
   children: ReactNode;
 }) {
-  const label = workedForS !== undefined ? `Worked for ${formatWorkedFor(workedForS)}` : "Worked";
+  const label = workedForS !== undefined ? `Worked for ${formatDuration(workedForS)}` : "Worked";
   const [open, setOpen] = useState(animateCollapse || defaultOpen);
   // Closing over the trace it replaces, the fold keeps that trace laid out as it was on
   // screen, so only its height changes; an opened fold indents it under the row.
@@ -772,18 +808,6 @@ function nearestScrollContainer(el: HTMLElement): HTMLElement | null {
   return null;
 }
 
-/** "8s", "1m 46s", "1h 2m" — matches the native CLIs' worked-for stamps. */
-function formatWorkedFor(seconds: number): string {
-  const s = Math.max(1, Math.round(seconds));
-  if (s < 60) return `${s}s`;
-  const m = Math.floor(s / 60);
-  const rem = s % 60;
-  if (m < 60) return rem > 0 ? `${m}m ${rem}s` : `${m}m`;
-  const h = Math.floor(m / 60);
-  const mm = m % 60;
-  return mm > 0 ? `${h}h ${mm}m` : `${h}h`;
-}
-
 /**
  * Split a contiguous tool run into the part that folds into the
  * collapsed summary group versus the part rendered individually.
@@ -836,7 +860,9 @@ const SESSION_SEND_NAMES = new Set(["sys_session_send", "mcp__omnigent__sys_sess
 function isPersistentToolCard(item: RenderItem): boolean {
   return (
     item.kind === "tool" &&
-    (ADVISE_MODELS_NAMES.has(item.execution.name) || SESSION_SEND_NAMES.has(item.execution.name))
+    (ADVISE_MODELS_NAMES.has(item.execution.name) ||
+      SESSION_SEND_NAMES.has(item.execution.name) ||
+      outboundSessionMessage(item) !== null)
   );
 }
 
@@ -890,13 +916,23 @@ function renderItem(
           data-testid="assistant-text-section"
           className={cn("min-w-0", followsText && "mt-2")}
         >
-          <FilePathAwareMessageResponse
-            className="chat-markdown text-message"
-            mode={isTextStreaming || keepsStreamingMode(item) ? "streaming" : "static"}
-            isStreaming={isTextStreaming}
-          >
-            {item.text}
-          </FilePathAwareMessageResponse>
+          {/* A Factory role's reply can show a card through a fenced block. */}
+          <FenceCardContext.Provider value={renderFactoryFenceCard}>
+            <FilePathAwareMessageResponse
+              className="chat-markdown text-message"
+              allowWorkspaceImages
+              allowShellCommands
+              allowCharts
+              mode={isTextStreaming || keepsStreamingMode(item) ? "streaming" : "static"}
+              isStreaming={isTextStreaming}
+              linkPullRequestRefs
+              // Harnesses like Claude Code emit terminal-style bullets (• lines)
+              // with single newlines; keep those lines from merging into a paragraph.
+              breaks
+            >
+              {item.text}
+            </FilePathAwareMessageResponse>
+          </FenceCardContext.Provider>
           {item.previewInterrupted && item.itemId?.startsWith("live:") && (
             <div
               role="status"
@@ -918,7 +954,7 @@ function renderItem(
           duration={suppressReasoningDuration ? undefined : item.duration}
         />
       );
-    case "tool":
+    case "tool": {
       // Intelligent routing's fan-out sizing gets a structured plan card
       // instead of the generic tool row.
       if (ADVISE_MODELS_NAMES.has(item.execution.name)) {
@@ -928,6 +964,18 @@ function renderItem(
             arguments={item.execution.arguments}
             output={item.output}
             state={item.state}
+          />
+        );
+      }
+      // A message to another session reads "To @recipient", once, in place of its call.
+      const outbound = outboundSessionMessage(item);
+      if (outbound !== null) {
+        return (
+          <OutboundSessionMessageCard
+            key={key}
+            message={outbound}
+            startedAt={item.startedAt}
+            duration={item.duration}
           />
         );
       }
@@ -942,6 +990,7 @@ function renderItem(
           duration={item.duration}
         />
       );
+    }
     case "native_tool":
       // Reuse the same tool card. Native tools are server-side
       // (provider-managed) so they're always "completed" by the
@@ -1011,12 +1060,15 @@ function renderItem(
           attempt={item.attempt}
           maxAttempts={item.maxAttempts}
           delaySeconds={item.delaySeconds}
+          toolName={item.toolName}
+          errorCode={item.errorCode}
+          errorMessage={item.errorMessage}
         />
       );
     case "elicitation":
       return <ElicitationCard key={key} item={item} />;
     case "subagent_activity":
-      return <SubagentActivityMessage key={key} data={item.data} />;
+      return <ActivityNotice key={key} data={item.data} />;
   }
 }
 

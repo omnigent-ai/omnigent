@@ -4,11 +4,15 @@ import type { PullRequestChangedFile } from "@/hooks/usePullRequests";
 import {
   MATCH_LIMIT,
   buildSearchCorpus,
+  changedFilesFromPatch,
+  unquoteGitPath,
   filterChangedPaths,
   findMatches,
   firstMatchAtOrBelow,
   pullRequestFileUrl,
   pullRequestRepoUrl,
+  repositoryBranchUrl,
+  sessionCodeHostLinks,
   refreshedMatchIndex,
   selectVisibleFiles,
   type Match,
@@ -326,6 +330,181 @@ describe("pullRequestRepoUrl", () => {
   });
 });
 
+describe("repositoryBranchUrl", () => {
+  it.each([
+    [
+      "github",
+      "https://github.com/acme/app",
+      "feat/a b",
+      "https://github.com/acme/app/tree/feat/a%20b",
+    ],
+    [
+      "gitlab",
+      "https://gitlab.com/acme/app",
+      "feat/x",
+      "https://gitlab.com/acme/app/-/tree/feat/x",
+    ],
+    [
+      "azure_devops",
+      "https://dev.azure.com/acme/web/_git/app",
+      "feat/x",
+      "https://dev.azure.com/acme/web/_git/app?version=GBfeat%2Fx",
+    ],
+    ["unknown", "https://example.com/acme/app", "main", null],
+    [null, "https://github.com/acme/app", "main", null],
+  ])("links %s branch pages", (provider, repoUrl, branch, expected) => {
+    expect(repositoryBranchUrl(provider, repoUrl, branch)).toBe(expected);
+  });
+});
+
+describe("sessionCodeHostLinks", () => {
+  const PR_URL = "https://github.com/acme/app/pull/7";
+  const UPSTREAM = "https://github.com/acme/app";
+  const openPr = { state: "OPEN", head_ref: "feat/x", head_repository_url: UPSTREAM };
+  it.each([
+    { case: "an open PR", pullRequest: openPr, branchUrl: `${UPSTREAM}/tree/feat/x` },
+    {
+      case: "an open fork PR",
+      pullRequest: { ...openPr, head_repository_url: "https://github.com/someone/app" },
+      branchUrl: "https://github.com/someone/app/tree/feat/x",
+    },
+    {
+      case: "an open PR whose host doesn't name its source repository",
+      pullRequest: { state: "OPEN", head_ref: "feat/x" },
+      branchUrl: null,
+    },
+    {
+      case: "an open PR whose fork is gone",
+      pullRequest: { ...openPr, head_repository_url: null },
+      branchUrl: null,
+    },
+    {
+      case: "an open PR whose source is on another host",
+      pullRequest: { ...openPr, head_repository_url: "https://code.example.com/someone/app" },
+      branchUrl: null,
+    },
+    {
+      case: "an open PR whose source isn't a bare repository",
+      pullRequest: { ...openPr, head_repository_url: `${UPSTREAM}?tab=code` },
+      branchUrl: null,
+    },
+    {
+      case: "an open PR from another branch",
+      pullRequest: { ...openPr, head_ref: "feat/remote" },
+      branchUrl: null,
+    },
+    { case: "a merged PR", pullRequest: { ...openPr, state: "MERGED" }, branchUrl: null },
+    { case: "a PR not read yet", pullRequest: null, branchUrl: null },
+  ])("links the repository and branch of $case", ({ pullRequest, branchUrl }) => {
+    expect(
+      sessionCodeHostLinks({
+        provider: "github",
+        pullRequestUrl: PR_URL,
+        pullRequest,
+        checkoutRepository: { name_with_owner: "other/checkout" },
+        branch: "feat/x",
+      }),
+    ).toEqual({ repoUrl: UPSTREAM, branchUrl });
+  });
+
+  it.each([
+    {
+      provider: "gitlab",
+      pullRequestUrl: "https://gitlab.com/team/sub/app/-/merge_requests/7",
+      source: "https://gitlab.com/team/sub/app/",
+      repoUrl: "https://gitlab.com/team/sub/app",
+      branchUrl: "https://gitlab.com/team/sub/app/-/tree/feat/x",
+    },
+    {
+      provider: "azure_devops",
+      pullRequestUrl: "https://dev.azure.com/acme/web/_git/app/pullrequest/7",
+      source: "https://dev.azure.com/acme/web/_git/app",
+      repoUrl: "https://dev.azure.com/acme/web/_git/app",
+      branchUrl: "https://dev.azure.com/acme/web/_git/app?version=GBfeat%2Fx",
+    },
+    {
+      provider: "gitlab",
+      pullRequestUrl: "https://gitlab.com/team/sub/app/-/merge_requests/7",
+      source: "https://code.example.com/team/sub/app",
+      repoUrl: "https://gitlab.com/team/sub/app",
+      branchUrl: null,
+    },
+    {
+      provider: "gitlab",
+      pullRequestUrl: "https://gitlab.com/team/sub/app/-/merge_requests/7",
+      source: "not a url",
+      repoUrl: "https://gitlab.com/team/sub/app",
+      branchUrl: null,
+    },
+    {
+      provider: "gitlab",
+      pullRequestUrl: "https://gitlab.com/team/sub/app/-/merge_requests/7",
+      source: "http://gitlab.com/team/sub/app",
+      repoUrl: "https://gitlab.com/team/sub/app",
+      branchUrl: null,
+    },
+    {
+      provider: "gitlab",
+      pullRequestUrl: "https://gitlab.com/team/sub/app/-/merge_requests/7",
+      source: "https://user:token@gitlab.com/team/sub/app",
+      repoUrl: "https://gitlab.com/team/sub/app",
+      branchUrl: null,
+    },
+    {
+      provider: "gitlab",
+      pullRequestUrl: "https://gitlab.com/team/sub/app/-/merge_requests/7",
+      source: "https://gitlab.com/team/sub/app?ref=x",
+      repoUrl: "https://gitlab.com/team/sub/app",
+      branchUrl: null,
+    },
+    {
+      provider: "gitlab",
+      pullRequestUrl: "https://gitlab.com/team/sub/app/-/merge_requests/7",
+      source: "https://gitlab.com/team/sub/app#readme",
+      repoUrl: "https://gitlab.com/team/sub/app",
+      branchUrl: null,
+    },
+    {
+      provider: "gitlab",
+      pullRequestUrl: "https://gitlab.com/team/sub/app/-/merge_requests/7",
+      source: "https://gitlab.com:8443/team/sub/app",
+      repoUrl: "https://gitlab.com/team/sub/app",
+      branchUrl: null,
+    },
+    {
+      provider: "gitlab",
+      pullRequestUrl: "https://gitlab.com/team/sub/app/-/merge_requests/7",
+      source: "https://gitlab.com/app",
+      repoUrl: "https://gitlab.com/team/sub/app",
+      branchUrl: null,
+    },
+  ])("links a $provider PR's branch in its source $source", (input) => {
+    expect(
+      sessionCodeHostLinks({
+        provider: input.provider,
+        pullRequestUrl: input.pullRequestUrl,
+        pullRequest: { state: "OPEN", head_ref: "feat/x", head_repository_url: input.source },
+        checkoutRepository: null,
+        branch: "feat/x",
+      }),
+    ).toEqual({ repoUrl: input.repoUrl, branchUrl: input.branchUrl });
+  });
+
+  it.each([
+    {
+      provider: "github",
+      checkoutRepository: { name_with_owner: "acme/app", host: "ghe.example.com" },
+      repoUrl: "https://ghe.example.com/acme/app",
+    },
+    { provider: "gitlab", checkoutRepository: { name_with_owner: "acme/app" }, repoUrl: null },
+    { provider: "github", checkoutRepository: null, repoUrl: null },
+  ])("without a PR, links a $provider checkout's repository but not its branch", (input) => {
+    expect(
+      sessionCodeHostLinks({ ...input, pullRequestUrl: null, pullRequest: null, branch: "feat/x" }),
+    ).toEqual({ repoUrl: input.repoUrl, branchUrl: null });
+  });
+});
+
 describe("pullRequestFileUrl", () => {
   const BASE_REPO = {
     github: "https://github.com/acme/app",
@@ -512,5 +691,153 @@ describe("pullRequestFileUrl", () => {
       ...override,
     });
     expect(link).toBeNull();
+  });
+});
+
+describe("changedFilesFromPatch", () => {
+  it("maps each file's status, path and line counts from one commit's patch", () => {
+    const patch = [
+      "diff --git a/new.ts b/new.ts",
+      "new file mode 100644",
+      "--- /dev/null",
+      "+++ b/new.ts",
+      "@@ -0,0 +1,2 @@",
+      "+one",
+      "+two",
+      "diff --git a/gone.ts b/gone.ts",
+      "deleted file mode 100644",
+      "--- a/gone.ts",
+      "+++ /dev/null",
+      "@@ -1 +0,0 @@",
+      "-bye",
+      "diff --git a/old/name.ts b/new/name.ts",
+      "similarity index 90%",
+      "rename from old/name.ts",
+      "rename to new/name.ts",
+      "--- a/old/name.ts",
+      "+++ b/new/name.ts",
+      "@@ -1 +1 @@",
+      "-x",
+      "+y",
+      "diff --git a/mod.ts b/mod.ts",
+      "--- a/mod.ts",
+      "+++ b/mod.ts",
+      "@@ -1,2 +1,2 @@",
+      " keep",
+      "-was",
+      "+now",
+      "",
+    ].join("\n");
+    const diffs = parsed(patch);
+
+    expect(
+      changedFilesFromPatch(diffs).map(
+        ({ path, name, status, lines_added, lines_removed, previous_path }) => ({
+          path,
+          name,
+          status,
+          lines_added,
+          lines_removed,
+          previous_path,
+        }),
+      ),
+    ).toEqual([
+      {
+        path: "new.ts",
+        name: "new.ts",
+        status: "created",
+        lines_added: 2,
+        lines_removed: 0,
+        previous_path: null,
+      },
+      {
+        path: "gone.ts",
+        name: "gone.ts",
+        status: "deleted",
+        lines_added: 0,
+        lines_removed: 1,
+        previous_path: null,
+      },
+      {
+        path: "new/name.ts",
+        name: "name.ts",
+        status: "renamed",
+        lines_added: 1,
+        lines_removed: 1,
+        previous_path: "old/name.ts",
+      },
+      {
+        path: "mod.ts",
+        name: "mod.ts",
+        status: "modified",
+        lines_added: 1,
+        lines_removed: 1,
+        previous_path: null,
+      },
+    ]);
+  });
+  it("gives hunk-less renames and mode-only changes their status and zero counts", () => {
+    const patch = [
+      "diff --git a/a.ts b/b.ts",
+      "similarity index 100%",
+      "rename from a.ts",
+      "rename to b.ts",
+      "diff --git a/run.sh b/run.sh",
+      "old mode 100644",
+      "new mode 100755",
+      "",
+    ].join("\n");
+
+    expect(
+      changedFilesFromPatch(parsed(patch)).map(
+        ({ path, status, lines_added, lines_removed, previous_path }) => ({
+          path,
+          status,
+          lines_added,
+          lines_removed,
+          previous_path,
+        }),
+      ),
+    ).toEqual([
+      { path: "b.ts", status: "renamed", lines_added: 0, lines_removed: 0, previous_path: "a.ts" },
+      { path: "run.sh", status: "modified", lines_added: 0, lines_removed: 0, previous_path: null },
+    ]);
+  });
+  it("names files git quoted by their repository path", () => {
+    const patch = [
+      'diff --git "a/caf\\303\\251.ts" "b/docs/caf\\303\\251 v2.ts"',
+      "similarity index 90%",
+      'rename from "caf\\303\\251.ts"',
+      'rename to "docs/caf\\303\\251 v2.ts"',
+      '--- "a/caf\\303\\251.ts"',
+      '+++ "b/docs/caf\\303\\251 v2.ts"',
+      "@@ -1 +1 @@",
+      "-x",
+      "+y",
+      "",
+    ].join("\n");
+    const diffs = new Map(
+      [...parsed(patch).values()].map((diff) => [unquoteGitPath(diff.name), diff] as const),
+    );
+
+    expect(
+      changedFilesFromPatch(diffs).map(({ path, name, previous_path }) => ({
+        path,
+        name,
+        previous_path,
+      })),
+    ).toEqual([{ path: "docs/café v2.ts", name: "café v2.ts", previous_path: "café.ts" }]);
+  });
+});
+
+describe("unquoteGitPath", () => {
+  it.each([
+    ["an unquoted path", "src/a.ts", "src/a.ts"],
+    ["octal UTF-8 bytes", '"caf\\303\\251.ts"', "café.ts"],
+    ["C escapes", '"tab\\there \\"q\\" back\\\\slash\\n"', 'tab\there "q" back\\slash\n'],
+    ["an unknown escape, left as is", '"bad\\qescape"', '"bad\\qescape"'],
+    ["a lone quote", '"', '"'],
+  ])("decodes %s", (_label, input, expected) => {
+    expect(unquoteGitPath(input)).toBe(expected);
   });
 });

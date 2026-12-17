@@ -11,7 +11,7 @@ Usage::
 
 from __future__ import annotations
 
-import sys
+import argparse
 from typing import Any
 
 import uvicorn
@@ -30,4 +30,8 @@ async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
 
 
 if __name__ == "__main__":
-    uvicorn.run(app, host="127.0.0.1", port=int(sys.argv[1]), log_level="warning")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("port", type=int)
+    parser.add_argument("--listen-fd", type=int)
+    args = parser.parse_args()
+    uvicorn.run(app, host="127.0.0.1", port=args.port, fd=args.listen_fd, log_level="warning")
