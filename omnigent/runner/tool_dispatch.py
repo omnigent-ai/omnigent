@@ -6688,7 +6688,7 @@ def _project_api_item(
         content field before the window is taken.
     :returns: A compact dict — ``{type, tool, args}`` for tool calls,
         ``{type, output}`` for tool results, ``{type, role, text}`` for
-        messages.
+        messages, ``{type, code, message}`` for errors.
     """
     itype = _optional_string(item.get("type"))
     if itype == "function_call":
@@ -6714,6 +6714,16 @@ def _project_api_item(
             "role": _optional_string(item.get("role")),
             "text": _truncate_activity(
                 _text_from_api_content(item.get("content")),
+                max_chars=max_chars,
+                offset_chars=offset_chars,
+            ),
+        }
+    if itype == "error":
+        return {
+            "type": "error",
+            "code": _optional_string(item.get("code")),
+            "message": _truncate_activity(
+                _optional_string(item.get("message")),
                 max_chars=max_chars,
                 offset_chars=offset_chars,
             ),
@@ -6856,6 +6866,32 @@ async def _runner_online_or_none(
     return online if isinstance(online, bool) else None
 
 
+async def _session_runner_online(
+    snap: _JsonObject,
+    server_client: httpx.AsyncClient,
+) -> bool | None:
+    """
+    Report a session's runner connectivity, preferring the snapshot's liveness.
+
+    The snapshot also counts a tunnel another replica holds, through the
+    ``runner_last_seen`` stamp that replica refreshes. The status endpoint only
+    sees the replica that answers it, so it is the fallback for a snapshot
+    without liveness.
+
+    :param snap: ``GET /v1/sessions/{id}?include_liveness=true`` body.
+    :param server_client: HTTP client pointed at the Omnigent server.
+    :returns: ``True``/``False``, or ``None`` when no runner is bound or
+        connectivity is unknown.
+    """
+    runner_id = _optional_string(snap.get("runner_id"))
+    if runner_id is None:
+        return None
+    online = snap.get("runner_online")
+    if isinstance(online, bool):
+        return online
+    return await _runner_online_or_none(runner_id, server_client)
+
+
 async def _host_harnesses_or_none(
     host_id: str | None,
     server_client: httpx.AsyncClient,
@@ -6971,10 +7007,9 @@ async def _session_get_info_via_rest(
     reasoning effort, effective model, the server-resolved permission mode,
     parent linkage, workspace / git branch, project, persisted last-activity
     time, and the outstanding approval prompts (the prompts themselves plus a
-    count). Runner connectivity
-    is resolved best-effort via
-    ``GET /v1/runners/{id}/status`` (``runner_online`` is ``None`` when
-    the lookup fails or no runner is bound); host readiness is likewise
+    count). Runner connectivity comes from the snapshot's liveness, falling
+    back to ``GET /v1/runners/{id}/status`` (``runner_online`` is ``None``
+    when the lookup fails or no runner is bound); host readiness is
     best-effort via ``GET /v1/hosts/{id}``, and the project name via
     ``GET /v1/projects/{id}``. The full transcript is
     intentionally omitted — that is what ``sys_session_get_history`` returns.
@@ -7001,12 +7036,13 @@ async def _session_get_info_via_rest(
         )
     include_usage = args.get("include_usage") is True
     try:
-        # ``status`` is projected, so keep the live-status probe on a cache miss.
+        # ``status`` and ``runner_online`` are projected, so keep their lookups.
         resp = await _get_session_metadata(
             server_client,
             raw_target,
             timeout=30.0,
             include_usage=include_usage,
+            include_liveness=True,
             include_live_status=True,
         )
     except Exception as exc:  # noqa: BLE001
@@ -7021,10 +7057,9 @@ async def _session_get_info_via_rest(
     pending_value = snap.get("pending_elicitations")
     pending = pending_value if isinstance(pending_value, list) else []
     snap_agent_name = _optional_string(snap.get("agent_name"))
-    snap_runner_id = _optional_string(snap.get("runner_id"))
     snap_host_id = _optional_string(snap.get("host_id"))
     runner_online, configured_harnesses, project_name = await asyncio.gather(
-        _runner_online_or_none(snap_runner_id, server_client),
+        _session_runner_online(snap, server_client),
         _host_harnesses_or_none(snap_host_id, server_client),
         _project_name_or_none(_optional_string(snap.get("project_id")), server_client),
     )

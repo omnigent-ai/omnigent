@@ -18,6 +18,7 @@ from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 
 from omnigent.errors import OmnigentError
+from omnigent.planes.routes import iter_effective_routes, original_route
 from omnigent.runtime import set_runner_router
 from omnigent.server import session_pull_requests as server_prs
 from omnigent.server.auth import (
@@ -300,8 +301,8 @@ def test_every_pull_request_route_is_owner_only_or_a_listed_read(db_uri: str) ->
     prefix = "/v1/sessions/{session_id}"
     registered = {
         (method, route.path.removeprefix(prefix))
-        for route in _app(db_uri).routes
-        if isinstance(route, APIRoute)
+        for route in iter_effective_routes(_app(db_uri).routes)
+        if isinstance(original_route(route), APIRoute)
         and route.path.startswith((f"{prefix}/resources/github", f"{prefix}/pull-requests"))
         for method in route.methods
         if method != "HEAD"

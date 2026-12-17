@@ -51,6 +51,7 @@ describe("shortcut registry", () => {
       "app.quit",
       "composer.send",
       "composer.sendWithQueue",
+      "composer.interruptAndSend",
       "composer.newLine",
       "composer.newLineWithAlt",
       "composer.previousPrompt",

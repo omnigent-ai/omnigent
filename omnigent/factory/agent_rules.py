@@ -21,7 +21,7 @@ from omnigent.harness_aliases import canonicalize_harness
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.workflow import _find_spec_by_name
-from omnigent.server.auth import RESERVED_USER_LOCAL, local_single_user_enabled
+from omnigent.server.auth import canonical_owner
 from omnigent.spec import AgentSpec
 from omnigent.stores import AgentStore
 from omnigent.stores.agent_store import is_original_agent
@@ -63,10 +63,12 @@ def find_agent(factory: AgentSource, agent_id: str) -> Agent | None:
 
 
 def agent_owner(project: Project) -> str | None:
-    """Who owns *project*'s agents: its owner, or the local user on a single-user server."""
-    if project.user_id is None and local_single_user_enabled():
-        return RESERVED_USER_LOCAL
-    return project.user_id
+    """Who owns *project*'s agents: its owner, or the local user on a single-user server.
+
+    The same :func:`omnigent.server.auth.canonical_owner` project deletion
+    detaches by, so creation and deletion always name the same person.
+    """
+    return canonical_owner(project.user_id)
 
 
 def is_owner_agent(agent: Agent, project: Project) -> bool:
@@ -95,7 +97,7 @@ def spec_skips_approval(spec: AgentSpec, *, harness_override: str | None = None)
     """Whether *spec* opts into skipping approval: the launch args session create
     derives from it for an interactive session, or an SDK ``permission_mode``."""
     # Imported here: the session routes import the Factory runtime, which imports this.
-    from omnigent.server.routes._sessions.helpers import (
+    from omnigent.server.launch_resolver import (
         _derive_terminal_launch_args_from_spec,
         _spec_harness,
     )
@@ -196,7 +198,7 @@ def role_spec_launch_args(
         require_role_launch_flags,
         role_permission_args,
     )
-    from omnigent.server.routes._sessions.helpers import _spec_harness
+    from omnigent.server.launch_resolver import _spec_harness
 
     require_spec_keeps_approval(spec, whose)
     require_role_labels(labels)

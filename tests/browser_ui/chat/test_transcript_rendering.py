@@ -11,7 +11,12 @@ from pathlib import Path
 import pytest
 from playwright.sync_api import Locator, Page, Route, expect
 
-from tests.browser_ui.chat._geometry_helpers import open_live, settled_geometry
+from tests.browser_ui.chat._geometry_helpers import (
+    assert_no_overlap,
+    box,
+    open_live,
+    settled_geometry,
+)
 from tests.browser_ui.chat.session_contract import (
     ChatSessionContract,
     list_payload,
@@ -220,10 +225,10 @@ def test_large_message_fallback_keeps_message_font_size(
 
 @pytest.mark.only_browser("chromium")
 @pytest.mark.browser_context_args(has_touch=False, is_mobile=False)
-def test_custom_browser_font_default_matches_rendered_sizes_and_settings(
+def test_custom_browser_font_default_keeps_the_desktop_layout(
     page: Page, chat_session_contract: ChatSessionContract
 ) -> None:
-    """A larger browser default moves the rem breakpoint for both CSS and Settings."""
+    """A larger browser default leaves CSS, the sidebar and Settings on the 1181px breakpoint."""
     initial_size = page.evaluate("parseInt(getComputedStyle(document.documentElement).fontSize)")
     cdp = page.context.new_cdp_session(page)
     try:
@@ -238,18 +243,24 @@ def test_custom_browser_font_default_matches_rendered_sizes_and_settings(
                 message_item("custom-user", "user", "User prose.", response_id="custom"),
             ]
         )
-        page.set_viewport_size({"width": 800, "height": 844})
+        # Wider than 1181px, narrower than 73.8125rem at a 20px default (1476px).
+        page.set_viewport_size({"width": 1251, "height": 815})
         page.goto(chat.url)
         assert not page.evaluate("matchMedia('(min-width: 73.8125rem)').matches")
         assert not page.evaluate("matchMedia('(pointer: coarse)').matches")
-        for selector in ('[data-role="user"] p', '[data-testid="assistant-text-section"] p'):
-            expect(page.locator(selector)).to_have_css("font-size", "15px")
+        sidebar = page.get_by_role("complementary", name="Conversations")
+        messages = ('[data-role="user"] p', '[data-testid="assistant-text-section"] p')
+        for selector in messages:
+            expect(page.locator(selector)).to_be_visible()
+            assert_no_overlap(box(sidebar), box(page.locator(selector)))
+        expect(sidebar).not_to_have_css("background-color", "rgba(0, 0, 0, 0)")
+        for selector in messages:
+            expect(page.locator(selector)).to_have_css("font-size", "14px")
         expect(page.get_by_role("textbox", name="Message the agent", exact=True)).to_have_css(
-            "font-size", "15px"
+            "font-size", "14px"
         )
         page.goto(f"{chat.contract.base_url}/settings/appearance")
-        expect(page.get_by_test_id("ui-font-size-input")).to_have_value("15")
-        expect(page.get_by_test_id("ui-font-size-input")).to_have_css("font-size", "15px")
+        expect(page.get_by_test_id("ui-font-size-input")).to_have_value("14")
         assert page.evaluate("localStorage.getItem('omnigent:ui-font-size')") is None
     finally:
         try:

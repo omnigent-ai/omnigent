@@ -274,6 +274,10 @@ saved.
   works the other way round: the claim supersedes the waiting retry, so it
   can't start. The scheduler passes `running_since` only in this case, so a
   store asked to claim for any other task never sees the argument.
+- **Awaiting an answer.** Under `allow`, a due occurrence of a task that continues
+  a session is skipped as `session_awaiting_answer` while that session waits on
+  an approval or a question (`session_awaits_answer`, `build_session_awaits_answer`).
+  A turn in progress doesn't count, and the last occurrence always starts.
 - **Queuing.** With `queue`, `queue_overlapping_occurrence` makes the same write
   but records the occurrence as a pending `scheduled` run under its own
   `schedule:<time>` key, or as `skipped` (`queue_full`) if the task already has

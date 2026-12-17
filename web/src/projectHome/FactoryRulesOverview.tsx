@@ -418,9 +418,11 @@ export function FactoryRulesOverview({
           </div>
           <p>
             {owner ? "You own this project." : "You do not own this project."} Your access:{" "}
-            {({ 1: "Viewer", 2: "Editor", 3: "Manager", 4: "Owner" } as Record<number, string>)[
-              settings.permission_level
-            ] ?? "Not available yet"}
+            {owner
+              ? "Owner"
+              : (({ 1: "Viewer", 2: "Editor", 3: "Manager", 4: "Owner" } as Record<number, string>)[
+                  settings.permission_level
+                ] ?? "Not available yet")}
             .
           </p>
           {!manage ? (
@@ -442,16 +444,25 @@ export function FactoryRulesOverview({
             <p role="status">Loading shared access…</p>
           ) : (
             <>
-              <p>Loaded shares (the owner is not listed):</p>
-              <ul>
-                {shares.data?.pages
-                  .flatMap((page) => page.data)
-                  .map((share) => (
-                    <li key={share.user_id}>
-                      {share.user_id} · {share.level}
-                    </li>
-                  ))}
-              </ul>
+              <p>The owner has implicit access and is not listed here.</p>
+              {shares.data?.pages.some((page) => page.data.length > 0) ? (
+                <>
+                  <p>Explicit shared-access grants:</p>
+                  <ul>
+                    {shares.data.pages
+                      .flatMap((page) => page.data)
+                      .map((share) => (
+                        <li key={share.user_id}>
+                          {share.user_id} · {share.level}
+                        </li>
+                      ))}
+                  </ul>
+                </>
+              ) : (
+                <p>
+                  {shares.hasNextPage ? "No explicit shares loaded yet." : "No explicit shares."}
+                </p>
+              )}
               {shares.hasNextPage && (
                 <Button
                   variant="outline"

@@ -1314,6 +1314,7 @@ def register_core_routes(
         sandbox_provider: str | None,
         workspaces: list[str],
         requested_host_id: str | None = None,
+        caller_slice_keyed: bool = False,
         held_runner_id: str | None = None,
         before_start: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
@@ -1352,8 +1353,10 @@ def register_core_routes(
             and the working directory is the parent that holds them.
         :param requested_host_id: Host id the caller chose for the sandbox
             host (already checked against existing hosts),
-            or ``None`` to mint one: here when *request* is keyed on a
+            or ``None`` to mint one: here when the caller is keyed on a
             host-sharded deployment, so the host keys by it, else in the launch.
+        :param caller_slice_keyed: Whether the original role start was keyed
+            before the session plane rebuilt the request.
         :param held_runner_id: The claim a move holds on the session's runner
             until the sandbox binds; see :func:`_run_managed_launch`.
         :param before_start: Run once the launch is visible to message
@@ -1423,7 +1426,11 @@ def register_core_routes(
         # launch clones inside the sandbox; parse each now so a malformed
         # URL is a synchronous 4xx, not a background failure.
         repos = [parse_repo_workspace(w) for w in workspaces]
-        if requested_host_id is None and _deployment_is_sharded() and routed_slice_key(request):
+        if (
+            requested_host_id is None
+            and _deployment_is_sharded()
+            and (caller_slice_keyed or routed_slice_key(request))
+        ):
             # Keyed callers re-address via wrong_replica by host id, so mint one to key
             # the host; keyless callers only reach the default replica, so stay unkeyed.
             requested_host_id = uuid.uuid4().hex
@@ -1482,6 +1489,8 @@ def register_core_routes(
             session_id,
             launch,
             conversation_store=conversation_store,
+            host_store=host_store_for_managed,
+            sandbox_config=sandbox_config,
             tracker=managed_launches,
             startup=getattr(request.app.state, "startup_inputs", None),
             held_runner_id=held_runner_id,
@@ -2551,6 +2560,9 @@ def register_core_routes(
                         sandbox_provider=resolved_body.sandbox_provider,
                         workspaces=resolved_body.managed_repo_workspaces(),
                         requested_host_id=resolved_body.requested_host_id,
+                        caller_slice_keyed=(
+                            role_session is not None and role_session.caller_slice_keyed
+                        ),
                     )
             finally:
                 # Push the new session to this user's other open tabs (see the
@@ -4682,6 +4694,7 @@ def register_core_routes(
         expected_runner: Conversation | None = None,
         expected_identity: tuple[str, str] | None = None,
         stopped_by: str | None = None,
+        withdraw_startup: bool = False,
     ) -> bool:
         """Persist archive state and schedule teardown only after a successful write."""
         if expected_runner is not None:
@@ -4690,6 +4703,8 @@ def register_core_routes(
                 if expected_identity is not None
                 else {}
             )
+            if withdraw_startup:
+                archive_options["withdraw_startup"] = True
             updated = await asyncio.to_thread(
                 conversation_store.archive_conversation_if_runner,
                 session_id,
@@ -4743,6 +4758,7 @@ def register_core_routes(
         expected_runner: Conversation | None = None,
         expected_identity: tuple[str, str] | None = None,
         stopped_by: str | None = None,
+        withdraw_startup: bool = False,
     ) -> bool:
         """Archive a session for a verified owner through the normal lifecycle path."""
         await _require_access(
@@ -4756,6 +4772,7 @@ def register_core_routes(
             expected_runner=expected_runner,
             expected_identity=expected_identity,
             stopped_by=stopped_by,
+            withdraw_startup=withdraw_startup,
         ):
             return False
         await asyncio.to_thread(

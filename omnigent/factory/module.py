@@ -31,6 +31,7 @@ from omnigent.factory.project_settings import (
     FactorySettingsSnapshot,
     factory_turned_on,
 )
+from omnigent.factory.role_agents import mint_lead_agent
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.share_provider import SHARE_PAGE_MAX
 from omnigent.factory.stages import (
@@ -273,6 +274,9 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
         Turning it on creates the project's Lead. Turning it off keeps the data.
         """
         factory = factory_for(request, caller.project.user_id)
+        had_lead = body.enabled and await asyncio.to_thread(
+            factory.settings.lead_exists, caller.project.id
+        )
         if body.enabled:
             await validate_factory_project_runtime_config(
                 caller.project.config,
@@ -288,6 +292,9 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
         )
         if project is None:
             raise not_found()
+        if body.enabled and not had_lead:
+            # The Lead is a role like the rest, so a fresh one gets its own agent.
+            await asyncio.to_thread(mint_lead_agent, factory, project, caller.user_id)
         return await asyncio.to_thread(_settings_response, factory, project, caller)
 
     @router.patch("/projects/{project_id}/factory/settings")

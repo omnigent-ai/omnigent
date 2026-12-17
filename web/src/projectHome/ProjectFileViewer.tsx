@@ -7,6 +7,7 @@ import {
   isViewerLinkActivation,
   projectFileScopeId,
 } from "./projectFileViewerScope";
+import { saveProjectFileDraft } from "./projectFileDrafts";
 import { useWorkspaceDraftOwner } from "@/lib/workspaceDraftOwner";
 import { useParams, useSearchParams, useRebasePath, useLocation } from "@/lib/routing";
 import { projectHomePath } from "./projectHomeNavigation";
@@ -702,6 +703,7 @@ function ProjectDocumentBody({
         setFolder(result.folder);
         setMoveResult(result.folder ? `Moved to ${result.folder}` : "Moved to root");
       } else {
+        saveProjectFileDraft(projectId, file.id, null, owner);
         onDeleted(file.id);
       }
       void refreshProjectFileLists(client, projectId);
