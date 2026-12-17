@@ -1,11 +1,13 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter, useLocation } from "react-router-dom";
+import * as viewport from "@/hooks/useIsMobileViewport";
 import { writeOpenSubagentsInPanel } from "@/lib/subagentPanelPreferences";
 import { SubagentPanelOpenerContext } from "@/shell/subagentPanelOpener";
 import { BubbleView } from "@/pages/ChatPage";
 import { useChatStore } from "@/store/chatStore";
 import { buildBubbles } from "@/lib/renderItems";
+import type { Bubble } from "@/lib/renderItems";
 import { BlockStream } from "@/lib/blockStream";
 import { itemsToBlocks } from "@/lib/itemsToBlocks";
 import { parseEvent } from "@/lib/sse";
@@ -13,10 +15,50 @@ import { parseEvent } from "@/lib/sse";
 afterEach(() => {
   cleanup();
   localStorage.clear();
+  vi.restoreAllMocks();
 });
 beforeEach(() => useChatStore.setState({ sessionStatus: "idle" }));
 
 describe("sub-agent activity", () => {
+  it.each(["delegated", "returned"] as const)(
+    "places a trailing %s notice after its assistant actions",
+    (phase) => {
+      const bubble: Extract<Bubble, { kind: "assistant" }> = {
+        kind: "assistant",
+        responseId: "activity_turn",
+        stableId: "reply",
+        lifecycle: "completed",
+        error: null,
+        items: [
+          { kind: "text", itemId: "reply", text: "I started the review.", final: true },
+          {
+            kind: "subagent_activity",
+            itemId: "activity",
+            data: {
+              type: "resource_event",
+              event_type: `session.subagent.${phase}`,
+              resource_type: "session",
+              resource_id: "conv_child",
+              resource: { title: "Parfit" },
+            },
+          },
+        ],
+      };
+      render(
+        <MemoryRouter>
+          <BubbleView bubble={bubble} />
+        </MemoryRouter>,
+      );
+
+      const children = screen.getByTestId("message-bubble").children;
+      expect(children).toHaveLength(3);
+      expect(children[0]).toContainElement(screen.getByTestId("assistant-text-section"));
+      expect(children[1]).toContainElement(screen.getByRole("button", { name: "Copy" }));
+      expect(children[2]).toContainElement(screen.getByTestId("subagent-activity"));
+      expect(screen.getByRole("button", { name: "Copy" })).toHaveClass("max-md:size-8");
+    },
+  );
+
   it.each([
     ["delegated", undefined, "Started"],
     ["returned", undefined, "Completed"],
@@ -45,9 +87,10 @@ describe("sub-agent activity", () => {
         <BubbleView bubble={live[0]!} />
       </MemoryRouter>,
     );
-    expect(screen.getByTestId("subagent-activity")).toHaveTextContent(
-      `${label} Research public positioning`,
-    );
+    const activity = screen.getByTestId("subagent-activity");
+    expect(activity).toHaveTextContent(`${label} Research public positioning`);
+    expect(activity.querySelectorAll(".border-dashed")).toHaveLength(2);
+    expect(screen.getByRole("link")).toHaveClass("font-normal");
     expect(screen.getByRole("link")).toHaveAttribute("href", "/c/conv_child?debug=1&panel=agents");
     expect(screen.queryByTestId("message-bubble")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Copy" })).not.toBeInTheDocument();
@@ -69,9 +112,12 @@ describe("sub-agent activity", () => {
   });
 
   it.each([
-    [true, "/c/parent"],
-    [false, "/c/conv_child"],
-  ])("with the panel setting %s, a click lands on %s", (enabled, pathname) => {
+    [true, false, "/c/parent?panel=agents&debug=1"],
+    [false, false, "/c/conv_child?debug=1&panel=agents"],
+    [false, true, "/c/conv_child?debug=1&view=chat"],
+    [true, true, "/c/conv_child?debug=1&view=chat"],
+  ] as const)("panel %s, mobile %s opens %s", (enabled, mobile, path) => {
+    vi.spyOn(viewport, "useIsMobileViewport").mockReturnValue(mobile);
     writeOpenSubagentsInPanel(enabled);
     const opener = vi.fn(() => true);
     const item = {
@@ -86,10 +132,11 @@ describe("sub-agent activity", () => {
     };
     const [bubble] = buildBubbles(itemsToBlocks([item]), null);
     function CurrentPath() {
-      return <output data-testid="current-path">{useLocation().pathname}</output>;
+      const { pathname, search } = useLocation();
+      return <output data-testid="current-path">{pathname + search}</output>;
     }
     render(
-      <MemoryRouter initialEntries={["/c/parent"]}>
+      <MemoryRouter initialEntries={["/c/parent?panel=agents&debug=1"]}>
         <SubagentPanelOpenerContext.Provider value={opener}>
           <BubbleView bubble={bubble!} />
         </SubagentPanelOpenerContext.Provider>
@@ -99,8 +146,8 @@ describe("sub-agent activity", () => {
 
     fireEvent.click(screen.getByRole("link"));
 
-    expect(screen.getByTestId("current-path")).toHaveTextContent(pathname);
-    if (enabled) expect(opener).toHaveBeenCalledWith("conv_child");
+    expect(screen.getByTestId("current-path").textContent).toBe(path);
+    if (enabled && !mobile) expect(opener).toHaveBeenCalledWith("conv_child");
     else expect(opener).not.toHaveBeenCalled();
   });
 });

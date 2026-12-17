@@ -14,6 +14,7 @@ from omnigent.db.db_models import workspace_scope
 from omnigent.db.utils import get_or_create_engine
 from omnigent.stores.credential_store.secret_cipher import SecretTooLargeError
 from omnigent.stores.credential_store.sqlalchemy_store import CredentialStore
+from tests._helpers.statements import recorded_statements
 
 
 class _FakeCipher:
@@ -56,10 +57,14 @@ def test_upsert_get_roundtrip(db_uri: str) -> None:
         metadata={"github_login": "alice"},
     )
     # Metadata-only view hides the secret.
-    meta_only = store.get("alice@example.com", "github")
+    with recorded_statements(db_uri) as statements:
+        meta_only = store.get("alice@example.com", "github")
+    statements = [statement for statement in statements if "FROM connections" in statement]
     assert meta_only is not None
     assert meta_only.secret is None
     assert meta_only.metadata["github_login"] == "alice"
+    assert len(statements) == 1
+    assert "secret_enc" not in statements[0]
     # With-secret view decrypts.
     full = store.get("alice@example.com", "github", with_secret=True)
     assert full is not None and full.secret == {"access_token": "ghu_1", "refresh_token": "ghr_1"}
@@ -74,7 +79,13 @@ def test_provider_isolation(db_uri: str) -> None:
     assert gh is not None and gh.secret == {"k": "gh"}
     assert dd is not None and dd.secret == {"k": "dd"}
     assert store.get("alice", "slack") is None
-    assert {c.provider for c in store.list_for_user("alice")} == {"github", "datadog"}
+    with recorded_statements(db_uri) as statements:
+        connections = store.list_for_user("alice")
+    statements = [statement for statement in statements if "FROM connections" in statement]
+    assert {c.provider for c in connections} == {"github", "datadog"}
+    assert all(c.secret is None for c in connections)
+    assert len(statements) == 1
+    assert "secret_enc" not in statements[0]
 
 
 def test_update_secret_and_delete(db_uri: str) -> None:
@@ -147,8 +158,16 @@ def test_list_all_filters_by_provider(db_uri: str) -> None:
     store.upsert("a", "github", secret={"k": "1"}, metadata={})
     store.upsert("b", "github", secret={"k": "2"}, metadata={})
     store.upsert("a", "datadog", secret={"k": "3"}, metadata={})
-    assert len(store.list_all(provider="github")) == 2
-    assert len(store.list_all()) == 3
+    with recorded_statements(db_uri) as statements:
+        github = store.list_all(provider="github")
+        all_connections = store.list_all()
+    statements = [statement for statement in statements if "FROM connections" in statement]
+    assert len(github) == 2
+    assert {c.user_id for c in github} == {"a", "b"}
+    assert len(all_connections) == 3
+    assert all(c.secret is None for c in [*github, *all_connections])
+    assert len(statements) == 2
+    assert all("secret_enc" not in statement for statement in statements)
 
 
 def test_workspace_isolation(db_uri: str) -> None:

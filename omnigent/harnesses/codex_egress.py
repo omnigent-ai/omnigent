@@ -56,7 +56,7 @@ _TRACING_TARGET = re.compile(
 )
 _ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*m")
 # MCP-client targets: their TLS failures concern an MCP server, not the model endpoint.
-_NON_MODEL_TARGET_PREFIXES = ("codex_mcp", "rmcp")
+_NON_MODEL_TARGET_PREFIXES = ("codex_mcp", "codex_rmcp_client", "rmcp")
 
 
 @dataclass(frozen=True)

@@ -137,7 +137,11 @@ module.exports = pi => {
             client.post,
             "/v1/sessions",
             bundle_files({"agent.yaml": yaml.safe_dump(spec).encode()}),
-            metadata={"workspace": str(stack.workspace), "labels": labels},
+            metadata={
+                "workspace": str(stack.workspace),
+                "labels": labels,
+                "terminal_launch_args": ["--approve"] if transport == "native" else [],
+            },
         )
         response.raise_for_status()
         session_id = response.json()["session_id"]

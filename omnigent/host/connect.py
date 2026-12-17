@@ -14,9 +14,12 @@ import binascii
 import contextlib
 import errno
 import functools
+import importlib
+import itertools
 import json
 import logging
 import os
+import random
 import re
 import subprocess
 import sys
@@ -25,6 +28,7 @@ import time
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from pathlib import Path
@@ -34,6 +38,8 @@ import click
 import httpx
 import psutil
 import websockets.asyncio.client
+import yaml
+from pydantic import ValidationError
 from websockets.exceptions import ConnectionClosed, InvalidStatus, InvalidURI
 
 from omnigent._platform import (
@@ -51,6 +57,7 @@ from omnigent.debug_logging import (
     publish_origin_identity,
     runner_log_scope,
 )
+from omnigent.entities.scheduled_task import ScheduledRunLogContext
 from omnigent.errors import (
     ErrorCategory,
     ErrorImpact,
@@ -69,11 +76,31 @@ from omnigent.harness_availability import HARNESS_BINARY_MISSING, HarnessAvailab
 from omnigent.host import HOST_FATAL_EXIT_CODE
 from omnigent.host.daemon_lifecycle import DaemonLifecycleLock
 from omnigent.host.frames import (
+    DISK_STATUS_MAX_VOLUMES,
     HARNESS_NOT_CONFIGURED_ERROR_CODE,
     HOST_CAPABILITIES,
     LAUNCH_HANDLER_FAILED_ERROR_CODE,
     RUNNER_LOG_TAIL_HEADING,
+    SERVER_CAP_DISK_STATUS,
+    SERVER_CAPABILITIES_HEADER,
     WORKSPACE_MISSING_ERROR_CODE,
+    HostChromeBrowserConfigFrame,
+    HostChromeBrowserConfigResultFrame,
+    HostChromeCopySignInsFrame,
+    HostChromeCopySignInsResultFrame,
+    HostChromeProfileResetFrame,
+    HostChromeProfileResetResultFrame,
+    HostChromeProfileSetupCancelFrame,
+    HostChromeProfileSetupCancelResultFrame,
+    HostChromeProfileSetupCompletedFrame,
+    HostChromeProfileSetupConfigFrame,
+    HostChromeProfileSetupConfigResultFrame,
+    HostChromeProfileSetupFrame,
+    HostChromeProfileSetupResultFrame,
+    HostChromeProfileSetupSettingsFrame,
+    HostChromeProfileSetupStatusFrame,
+    HostChromeProfileSetupStatusResultFrame,
+    HostCloneRepositoryFrame,
     HostConnectionErrorFrame,
     HostCreateDirFrame,
     HostCreateDirResultFrame,
@@ -81,6 +108,7 @@ from omnigent.host.frames import (
     HostCreateWorktreeResultFrame,
     HostDetectCredentialsFrame,
     HostDetectCredentialsResultFrame,
+    HostDiskStatusFrame,
     HostFrame,
     HostFsRequestFrame,
     HostFsResultFrame,
@@ -119,6 +147,7 @@ from omnigent.host.frames import (
     HostPluginsResultFrame,
     HostProbeAccountsFrame,
     HostProbeAccountsResultFrame,
+    HostRecoverSessionsFrame,
     HostRefreshHarnessesFrame,
     HostRefreshHarnessesResultFrame,
     HostRemoveWorktreeFrame,
@@ -126,6 +155,8 @@ from omnigent.host.frames import (
     HostRunnerExitedFrame,
     HostRunnerStatusFrame,
     HostRunnerStatusResultFrame,
+    HostSetMcpServerEnabledFrame,
+    HostSetMcpServerEnabledResultFrame,
     HostSkillContentFrame,
     HostSkillContentResultFrame,
     HostSkillsFrame,
@@ -136,12 +167,17 @@ from omnigent.host.frames import (
     HostStopRunnerResultFrame,
     HostStoreSecretFrame,
     HostStoreSecretResultFrame,
+    HostWorkspaceCallFrame,
+    HostWorkspaceCancelFrame,
     ImportSessionChunkingUnsupportedError,
     decode_host_frame,
     encode_host_frame,
     encode_import_local_session_frames,
+    frame_for_server,
+    parse_server_capabilities,
     workspace_missing_message,
 )
+from omnigent.host.git_clone import clone_repository
 from omnigent.host.git_worktree import (
     WorktreeError,
     create_worktree,
@@ -151,6 +187,7 @@ from omnigent.host.git_worktree import (
 from omnigent.host.identity import HostIdentity, load_or_create_host_identity
 from omnigent.host.maintenance import HostMaintenanceJanitor
 from omnigent.host.runner_zygote import ZygoteManager, ZygoteRunnerProc, ZygoteUnavailable
+from omnigent.host.session_env import consume_session_env_handoff
 from omnigent.inner import _proc
 from omnigent.onboarding.harness_accounts import (
     HARNESS_ACCOUNT_KEYS,
@@ -193,16 +230,26 @@ from omnigent.process_logging import (
     should_log_to_stderr,
 )
 from omnigent.runner._zygote import ZYGOTE_ENABLED_ENV_VAR
+from omnigent.runner.chrome_browser_profile import (
+    CHROME_BROWSER_PROFILE_SETUP_ENV,
+    ChromeBrowserProfileSetup,
+    configured_profile_setup,
+    parse_profile_setup,
+    profile_setup_error,
+)
 from omnigent.runner.identity import (
     RUNNER_AUTH_REJECTED_EXIT_CODE,
     RUNNER_CONNECT_MARKER_ENV_VAR,
     RUNNER_DELEGATED_AUTH_ENV_VAR,
+    RUNNER_FINISH_WORK_SIGNAL,
     RUNNER_HOST_OWNS_GLOBAL_CLEANUP_ENV_VAR,
     RUNNER_ID_ENV_VAR,
     RUNNER_INITIAL_AUTH_TOKEN_ENV_VAR,
     RUNNER_INTERACTIVE_SHELLS_ENV_VAR,
     RUNNER_LAUNCH_HARNESS_ENV_VAR,
+    RUNNER_MCP_DISABLED_SERVERS_ACTIVE_HARNESSES_ENV_VAR,
     RUNNER_PARENT_PID_ENV_VAR,
+    RUNNER_SESSION_ENV_NAMES_ENV_VAR,
     RUNNER_SLICE_KEY_ENV_VAR,
     RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR,
     RUNNER_WORKSPACE_ENV_VAR,
@@ -227,21 +274,32 @@ from omnigent.runtime.websocket_metrics import (
     record_websocket_disconnected,
     websocket_close_code,
     websocket_close_reason,
+    websocket_rate_limit_hint,
 )
+from omnigent.scheduled_context import current_scheduled_run, scheduled_run_scope
 from omnigent.util.env_credentials import env_names_with_omnigent_prefix
 from omnigent.util.suspend_watch import watch_for_resume
 from omnigent.util.tls import client_ssl_context
 from omnigent.util.tunnel_limits import (
+    TUNNEL_AUTH_RETRY_BASE_ENV_VAR,
     TUNNEL_KEEPALIVE_PING_INTERVAL_S,
     TUNNEL_KEEPALIVE_PING_TIMEOUT_S,
+    tunnel_auth_retry_delay_s,
 )
 from omnigent.version import VERSION
 
 if TYPE_CHECKING:
+    from omnigent.host.chrome_browser_host import ChromeBrowserHost
+    from omnigent.host.chrome_profile_setup import ChromeProfileSetup, SetupOutcome
+    from omnigent.host.chrome_sign_in_copy import SignInCopier
+    from omnigent.host.mcp_tools import HostMcpTools
+    from omnigent.host.workspace_binding import WorkspaceSocketBinding
+    from omnigent.host.workspace_service import WorkspaceSocket
     from omnigent.workspace_fs import WorkspaceReader
 
 # Workspaces whose fs reader (and change registry) stay warm between requests.
 _FS_READER_CACHE_SIZE = 8
+
 
 # Older servers omit a create's timeout_s and wait 150 s for its reply; finish inside that.
 _LEGACY_SERVER_CREATE_BUDGET_S = 140.0
@@ -335,7 +393,7 @@ def _harness_now_configured(harness: str) -> bool:
 def _unavailable_harness_became_ready(
     previous: Mapping[str, HarnessAvailability],
 ) -> bool:
-    """Detect newly available binaries; auth changes wait for the full refresh."""
+    """Detect newly available binaries; auth and tmux changes wait for the full refresh."""
     return any(
         (availability is False or availability == HARNESS_BINARY_MISSING)
         and _harness_now_configured(harness)
@@ -375,6 +433,15 @@ _RUNNER_WATCH_INTERVAL_S = 0.5
 # The server's 30s send wait handles user feedback; this host check also covers
 # create-time launches and outlasts the runner's 150s pending-sign-in wait.
 _RUNNER_CONNECT_DEADLINE_S = 180.0
+
+# After the server rejects this host's credentials, the tunnel stays up until no
+# launch has been starting for the settle window, so a waiting send gets the cause.
+_REJECTED_TUNNEL_SETTLE_S = 2.0
+_REJECTED_TUNNEL_DRAIN_CAP_S = 30.0
+# A connected host re-checks its credentials on this cadence, so one that stops
+# working while no runner is starting still takes the host offline.
+_CREDENTIAL_PROBE_INTERVAL_S = 300.0
+_CREDENTIAL_PROBE_RECHECK_S = 10.0
 
 
 def _connect_marker_path(log_path: Path) -> Path:
@@ -521,9 +588,42 @@ def _connection_refused(exc: BaseException) -> bool:
     return bool(errnos) and all(int(n) == errno.ECONNREFUSED for n in errnos)
 
 
+# Warm-up and capability discovery compete with the first dial for the
+# interpreter, so they start once it settles. The cap keeps a slow dial (a
+# credential helper, a distant server) from holding them back for long.
+_FIRST_DIAL_WARMUP_MAX_WAIT_S = 0.5
 _RECONNECT_BASE_S = 0.5
 _RECONNECT_CAP_S = 3.0
 _RECONNECT_JITTER = 0.5
+# Server recycles spread over [base, base * factor] (0.5-3 s), like the runner
+# tunnel, so tunnels a rollout closes together don't all reconnect in one spike.
+_RECYCLE_SPREAD_FACTOR = 6.0
+# A rate-limited upgrade (HTTP 429) or close (1013) backs off from 1 s to a minute,
+# waiting at least the server's hint, and resets only once a tunnel works.
+_RATE_LIMIT_BACKOFF_BASE_S = 1.0
+_RATE_LIMIT_BACKOFF_CAP_S = 60.0
+# Hosts given the same hint spread over the following 20% instead of returning together.
+_RATE_LIMIT_HINT_JITTER = 0.2
+# Longest server hint honored, so a bad header can't park a host for hours.
+_RATE_LIMIT_MAX_HINT_S = 120.0
+# A skills request is answered within this long of reaching the host, inside the
+# server's 15 s relay wait; waiting for the discovery lock and a rate-limited bundle
+# read both count against it.
+_SKILLS_ANSWER_BUDGET_S = 12.0
+_SKILL_BUNDLE_READ_TIMEOUT_S = 10.0
+# Each bundle read keeps at least this long, so a request that waited still reads once.
+_SKILL_BUNDLE_MIN_READ_S = 1.0
+# When the skills request being answered must be done; set as the host takes it up.
+_skills_answer_deadline: ContextVar[float | None] = ContextVar(
+    "skills_answer_deadline", default=None
+)
+# A refused connection means nothing is listening yet (a restarting server) and
+# costs neither side anything, so it is retried on a short cadence instead of
+# the backoff ladder. The window covers a restart; past it the ladder applies.
+_REFUSED_RETRY_S = 0.25
+_REFUSED_PROMPT_WINDOW_LOOPBACK_S = 20.0
+# Shorter for a remote server, where many hosts may be retrying the same address.
+_REFUSED_PROMPT_WINDOW_REMOTE_S = 5.0
 # How often the lifecycle monitor re-checks that this daemon still owns its
 # registry record. Cheap local-file read; a stale daemon retiring within a
 # minute is prompt enough, and 60s keeps polling churn negligible.
@@ -537,22 +637,25 @@ except ValueError:
 # full default timeout on each reconnect after an established tunnel drops.
 _INITIAL_CONNECT_OPEN_TIMEOUT_S = 10.0
 _RECONNECT_OPEN_TIMEOUT_S = 3.0
+# Each consecutive handshake timeout doubles the next one up to this cap, so a
+# server slow to accept (a replica handoff, or a fresh host's first connect
+# under load) is still reached.
+_OPEN_TIMEOUT_CAP_S = 30.0
 # Consecutive handshake recycle failures before the prompt cadence gives way
 # to normal backoff. An ingress cycle is brief; sustained 502 responses are an
 # outage and shouldn't hammer the endpoint twice a second.
 _RECYCLE_PROMPT_MAX_STREAK = 10
 # Fresh hosts get a short auth-retry window for Databricks OAuth refreshes.
-# Established hosts retry auth failures indefinitely to preserve sessions.
+# Established hosts retry auth failures indefinitely, on the slower auth backoff, to
+# preserve sessions.
 _MAX_CONSECUTIVE_AUTH_ERRORS = 3
-# Consecutive connection-refused failures against a loopback server before the
-# host exits (~5 minutes at the backoff cap). Refused on loopback means no
-# process listens on the port — the local server is gone, not unreachable.
-_LOOPBACK_REFUSED_FATAL_ATTEMPTS = 100
+# Loopback refusals before exit (~5 min: prompt window, then backoff cap);
+# nothing listens on the port, so the local server is gone.
+_LOOPBACK_REFUSED_FATAL_ATTEMPTS = 160
 
-# Consecutive post-connect 401/403 (or 404) rejections (~90 s at the backoff
-# cap) before the retry loop escalates its operator message from a transient
-# hint to a "this may not self-heal" prompt. Operator-facing only — the host
-# keeps retrying and never exits.
+# Consecutive post-connect 404 rejections (~90 s at the backoff cap) before the
+# retry loop escalates its operator message from a transient hint to a "this may
+# not self-heal" prompt. Operator-facing only — the host keeps retrying.
 _AUTH_REJECT_ESCALATE_ATTEMPTS = 30
 
 # Consecutive accepted-then-silent connections (upgrade completed, then the
@@ -597,6 +700,10 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         "REQUESTS_CA_BUNDLE",
         "CURL_CA_BUNDLE",
         "NODE_EXTRA_CA_CERTS",
+        # git's own CA paths: git built on libcurl-gnutls ignores SSL_CERT_FILE,
+        # so sandboxes that terminate TLS (e.g. OpenShell) inject these instead.
+        "GIT_SSL_CAINFO",
+        "GIT_SSL_CAPATH",
         # Force UTF-8 I/O on Windows. Without this, Python on Windows defaults
         # to the system ANSI code page (e.g. cp1252), causing UnicodeEncodeError
         # when the host daemon / runner prints Unicode characters such as "✓" or
@@ -620,9 +727,12 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # Discovery and invocation must read the same harness config directories.
         "CLAUDE_CONFIG_DIR",
         "CODEX_HOME",
+        "GENIE_HOME",
         # Forge CLI config selectors must agree across CLI, daemon, and runner.
-        # Forward paths only; bearer-token environment variables remain excluded.
+        # Forward paths and hosts; bearer-token environment variables remain excluded.
         "GLAB_CONFIG_DIR",
+        "GITLAB_HOST",
+        "GLAB_HOST",
         "GH_CONFIG_DIR",
         "XDG_CONFIG_HOME",
         "XDG_CONFIG_DIRS",
@@ -649,6 +759,9 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # cli._ensure_host_daemon), never to a (possibly hosted) runner.
         "OMNIGENT_CONFIG_HOME",
         "OMNIGENT_DATA_DIR",
+        # Path to the MCP sign-in status file; the executor must read the
+        # same file the host lists in /mcp to reconnect after sign-in.
+        "OMNIGENT_MCP_AUTH_STATUS_FILE",
         # The workspace this host is bound to (cli_auth.load_databricks_org_id),
         # so runners keep routing to it when the stored record changes.
         "OMNIGENT_DATABRICKS_ORG_PIN",
@@ -701,11 +814,14 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # ``OMNIGENT_RUNNER_ENV_PASSTHROUGH=OMNIGENT_CLAUDE_SDK_NO_SANDBOX``).
         # Safe to propagate: not a secret.
         "OMNIGENT_CLAUDE_SDK_NO_SANDBOX",
+        # Opt-in routing of policy-gated claude-sdk shell through sys_os_shell, read in
+        # the runner. A plain boolean switch, not a secret.
+        "OMNIGENT_CLAUDE_SDK_GATED_SHELL_VIA_OS_TOOL_ENABLED",
         # Native-Claude launcher plugin selector: the entry-point NAME of a
         # launcher registered in the ``omnigent.claude_launcher`` group (e.g.
         # ``isaac``). Read by omnigent.claude_launcher.resolve_claude_launch in
         # the managed-host runner (``_auto_create_claude_terminal``) to wrap the
-        # Claude launch through a downstream binary (e.g. Databricks' isaac).
+        # Claude launch through a downstream binary.
         # The daemon→runner env strip would otherwise drop it, leaving the
         # runner on the default launch. Safe to propagate: not a secret, just a
         # plugin name.
@@ -791,10 +907,19 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         "OMNIGENT_HARNESS_STDERR_ENABLED",
         # Runner release flags must survive CLI -> daemon -> runner.
         "OMNIGENT_FEATURES",
-        # Idle-reap windows the runner reads at boot (``0`` disables reaping).
-        # Numeric tuning knobs, not secrets.
+        # Idle-reap windows and the human-wait hold the runner reads at boot
+        # (``0`` disables each). Numeric tuning knobs, not secrets.
         "OMNIGENT_HARNESS_IDLE_TIMEOUT_S",
         "OMNIGENT_NATIVE_PANE_IDLE_TIMEOUT_S",
+        "OMNIGENT_RUNNER_HUMAN_WAIT_HOLD_S",
+        # Preserve the Claude config-edit guard switch in spawned runners.
+        "OMNIGENT_CLAUDE_CONFIG_EDIT_GUARD_ENABLED",
+        "OMNIGENT_GOOSE_APPROVAL_GUARD",
+        # Policy-server outage fallback the native policy hook reads in the
+        # runner (``deny`` fails closed). Governance knob, not a secret.
+        "OMNIGENT_POLICY_UNAVAILABLE_ACTION",
+        # The refused-tunnel backoff base, so the host's runners follow the same schedule.
+        TUNNEL_AUTH_RETRY_BASE_ENV_VAR,
         # Opaque request-routing headers (dev/test): a JSON header map folded by
         # cli_auth.databricks_request_headers into every client→server connection
         # so a request pins to a specific server instance/replica. Must reach the
@@ -819,10 +944,22 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         "OMNIGENT_PROXY_BEARER_SERVER_URL",
         # The outer sandbox hint must survive both daemon and runner filtering.
         "OMNIGENT_HOST_SANDBOX_BACKEND",
+        # linux_bwrap's relative-grant kill switch; the runner that resolves the
+        # sandbox policy must see a host-set value.
+        "OMNIGENT_BWRAP_SINGLE_GRANT_RESOLUTION_ENABLED",
+        # The workspace git reads' no-fetch opt-out, read by spawned runners.
+        "OMNIGENT_GIT_READS_ALLOW_FETCH",
+        # Opt-in that puts Git's own message back into workspace git failure
+        # details; the runner-side reads honor it too.
+        "OMNIGENT_GIT_READS_VERBOSE_ERRORS",
+        # Antigravity's hidepid refusal switch; the runner runs the agy
+        # launch check, so a host-set value must reach it.
+        "OMNIGENT_ANTIGRAVITY_REQUIRE_HIDEPID",
         # Executable selection must survive CLI -> daemon -> runner. The
         # passthrough list is only applied at the second boundary.
         "OMNIGENT_CLAUDE_PATH",
         "OMNIGENT_CODEX_PATH",
+        "OMNIGENT_GENIE_PATH",
         "OMNIGENT_PI_PATH",
         # Credential-env denylists must survive both daemon and runner hops.
         # This carries variable names only; their values still follow normal forwarding.
@@ -831,6 +968,18 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # Keep host and spawned-runner routing decisions aligned when the
         # host-slice-key kill switch is explicitly disabled.
         "OMNIGENT_HOST_SLICE_KEY_ENABLED",
+        # Keep the native-terminal idle-poll backoff kill switch (a non-secret
+        # boolean) readable by spawned runners, where the watcher reads it.
+        "OMNIGENT_TERMINAL_IDLE_POLL_BACKOFF",
+        # Loopback DevTools address (not a secret) of the Chrome the Chrome
+        # browser tab shows; runners need it to attach.
+        "OMNIGENT_CHROME_BROWSER_CDP_URL",
+        # Path of the host-owned Chrome's state file, where runners record
+        # which session owns which tab.
+        "OMNIGENT_CHROME_BROWSER_STATE_FILE",
+        # Which pages mean the Chrome profile needs a managed sign-in (JSON, no
+        # secrets); a self-hosted fallback when the server sends no setting.
+        "OMNIGENT_CHROME_BROWSER_PROFILE_SETUP",
     }
     # Windows system / profile constants (SYSTEMROOT is mandatory for Winsock,
     # USERPROFILE for Path.home(), etc.); a no-op on POSIX. See _platform.
@@ -919,6 +1068,35 @@ _LOGIN_REDIRECT_FATAL_ATTEMPTS = 3
 _UPGRADE_BODY_MAX_CHARS = 300
 
 
+async def _close_working_copy_snapshots() -> None:
+    """Remove this host's working-copy stores; a failure is logged, never ends shutdown."""
+    try:
+        # Imported here too, so even a failed import can't end shutdown early.
+        from omnigent.host.workspace_git import snapshots
+
+        await snapshots.close()
+    except Exception:
+        _logger.warning("Couldn't remove the working-copy snapshot stores", exc_info=True)
+
+
+def _log_capability_discovery_failure(task: asyncio.Task[None]) -> None:
+    """Log an unexpected startup discovery error; the next connection retries it."""
+    if not task.cancelled() and (error := task.exception()) is not None:
+        _logger.error("Host startup capability discovery failed", exc_info=error)
+
+
+def _log_deferred_warmup_failure(task: asyncio.Task[None]) -> None:
+    """Log an unexpected warm-up error; the host serves without the warm-up."""
+    if not task.cancelled() and (error := task.exception()) is not None:
+        _logger.error("Host startup warm-up failed", exc_info=error)
+
+
+def _import_model_probe_modules() -> None:
+    """Load the modules the model-options probes import on first use."""
+    importlib.import_module("omnigent.harnesses.codex_native.app_server")
+    importlib.import_module("omnigent.harnesses.claude_native.main")
+
+
 class HostConnectError(Exception):
     """A non-retryable failure while opening the host tunnel.
 
@@ -948,10 +1126,12 @@ def _build_runner_env(
     initial_auth_token: str | None = None,
     host_id: str | None = None,
     harness: str | None = None,
+    mcp_disabled_servers_active_harnesses: list[str] | None = None,
     interactive_shells: list[str] | None = None,
     host_owns_global_cleanup: bool = False,
     harness_tmp_parent: Path | None = None,
     inference_config: dict[str, object] | None = None,
+    session_env: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
     """
     Build the environment for a spawned runner subprocess.
@@ -985,6 +1165,8 @@ def _build_runner_env(
         machine-global cleanup that standalone runners perform synchronously.
     :param harness_tmp_parent: Absolute harness socket root shared with the
         host janitor. ``None`` preserves the standalone runner default.
+    :param session_env: Variables the launching CLI forwarded for this
+        session only. They bypass the allowlist but not the runner wiring.
     :returns: The runner subprocess environment.
     """
     extra_names = {
@@ -1020,6 +1202,12 @@ def _build_runner_env(
         or key.startswith(_RUNNER_ENV_ALLOWLIST_PREFIXES)
         or key in forwarded
     }
+    # Runners start in the session workspace, so resolve a relative override here.
+    if auth_status_file := env.get("OMNIGENT_MCP_AUTH_STATUS_FILE"):
+        env["OMNIGENT_MCP_AUTH_STATUS_FILE"] = str(Path(auth_status_file).expanduser().absolute())
+    if session_env:
+        env.update(session_env)
+        env[RUNNER_SESSION_ENV_NAMES_ENV_VAR] = ",".join(sorted(session_env))
     env["RUNNER_SERVER_URL"] = server_url
     env[RUNNER_ID_ENV_VAR] = runner_id
     env[RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR] = binding_token
@@ -1045,6 +1233,10 @@ def _build_runner_env(
         env[RUNNER_SLICE_KEY_ENV_VAR] = host_id
     if harness:
         env[RUNNER_LAUNCH_HARNESS_ENV_VAR] = harness
+    if mcp_disabled_servers_active_harnesses is not None:
+        env[RUNNER_MCP_DISABLED_SERVERS_ACTIVE_HARNESSES_ENV_VAR] = json.dumps(
+            mcp_disabled_servers_active_harnesses
+        )
     if interactive_shells is not None:
         env[RUNNER_INTERACTIVE_SHELLS_ENV_VAR] = json.dumps(interactive_shells)
     return env
@@ -1072,15 +1264,6 @@ def _write_runner_inference_config(session_id: str, inference_config: dict[str, 
         with contextlib.suppress(FileNotFoundError):
             os.unlink(temp_name)
     return path
-
-
-def _is_utf8_encodable(text: str) -> bool:
-    """Return whether ``text`` has no surrogate-escaped bytes, so it encodes as UTF-8."""
-    try:
-        text.encode("utf-8")
-    except UnicodeEncodeError:
-        return False
-    return True
 
 
 def _paginate_list_dir(
@@ -1177,6 +1360,10 @@ def _with_model_configuration_source(
     return [{**model, "source": source} for model in models]
 
 
+# Orders runner handles by launch; see _RunnerHandle.launch_order.
+_RUNNER_LAUNCH_ORDER = itertools.count()
+
+
 @dataclass
 class _RunnerHandle:
     """A spawned runner subprocess and where its output lands.
@@ -1195,6 +1382,10 @@ class _RunnerHandle:
         ``None`` disables the watchdog.
     :param stop_requested: Suppress diagnostics for intentional stops
         or superseded launches, even after the exit watcher pops them.
+    :param create_time: Process start time recorded while the runner was
+        alive, used to reject a reused PID before signalling a forked runner.
+    :param launch_order: Increases with each handle, so the latest launch for
+        a session can be told from an older runner that still names it.
     """
 
     proc: subprocess.Popen[bytes] | ZygoteRunnerProc
@@ -1202,6 +1393,8 @@ class _RunnerHandle:
     session_id: str | None = None
     connect_marker: Path | None = None
     stop_requested: bool = False
+    create_time: float | None = None
+    launch_order: int = dataclass_field(default_factory=lambda: next(_RUNNER_LAUNCH_ORDER))
 
 
 @dataclass(frozen=True)
@@ -1257,6 +1450,14 @@ class HostRetryableConnectionError(Exception):
     """Server-reported channel failure that should use reconnect backoff."""
 
 
+# How long the Settings switch waits for Chrome's first launch; within the server's 30 s.
+_CHROME_BROWSER_FIRST_LAUNCH_S = 15.0
+_CHROME_BROWSER_EXTERNAL = (
+    "This host uses the Chrome that OMNIGENT_CHROME_BROWSER_CDP_URL names, so it doesn't "
+    "start its own."
+)
+
+
 class HostProcess:
     """Manages the host daemon lifecycle.
 
@@ -1274,6 +1475,11 @@ class HostProcess:
         server_url: str,
         lifecycle_lock: DaemonLifecycleLock | None = None,
         interactive_shells: list[str] | None = None,
+        server_still_ours: Callable[[], bool] | None = None,
+        chrome_browser: ChromeBrowserHost | None = None,
+        chrome_browser_requested: bool = False,
+        config_path: Path | None = None,
+        zygote: ZygoteManager | None = None,
     ) -> None:
         """Initialize the host process.
 
@@ -1284,9 +1490,29 @@ class HostProcess:
             and self-terminates once the record is deleted or reassigned.
         :param interactive_shells: Optional shell inventory override for tests.
             By default the host discovers its installed shells once at startup.
+        :param server_still_ours: For a local-mode host, reports whether the
+            local server it started is still the one on ``server_url``; while
+            it is ``False`` each attempt is treated as refused instead of dialing.
+        :param chrome_browser: The Chrome this host owns for the Chrome browser
+            tab, or ``None`` when host-owned Chrome is off.
+        :param chrome_browser_requested: Whether ``--chrome-browser`` was passed.
+        :param config_path: The host's ``config.yaml``, where Settings turns
+            host-owned Chrome on or off; the global config when ``None``.
+        :param zygote: A runner zygote the caller already began starting (see
+            :func:`_prestart_runner_zygote`); the host builds its own when ``None``.
         """
+        self._chrome_browser: ChromeBrowserHost | None = None
+        self._chrome_profile_setup: ChromeProfileSetup | None = None
+        self._chrome_sign_in_copier: SignInCopier | None = None
+        if chrome_browser is not None:
+            self._attach_chrome_browser(chrome_browser)
+        self._chrome_browser_requested = chrome_browser_requested
+        self._config_path = config_path
+        # One switch at a time, so Chrome's state and config.yaml always agree.
+        self._chrome_browser_switch_lock = asyncio.Lock()
         self._identity = identity
         self._server_url = server_url.rstrip("/")
+        self._server_still_ours = server_still_ours
         # One reader per workspace, so its registry keeps state between
         # requests (the changed-files snapshot search reuses for untracked
         # files). Each entry remembers the repository root it was built for.
@@ -1301,26 +1527,57 @@ class HostProcess:
             self._interactive_shells = ["bash"]
         self._harness_tmp_parent = resolve_harness_tmp_parent()
         self._runners: dict[str, _RunnerHandle] = {}
+        self._disk_paths: set[Path] = set()
+        # The server's Chrome browser profile setup (JSON) for this connection;
+        # it replaces the host's own values for new runners.
+        self._chrome_profile_setup_json: str | None = None
+        # The host's own setting, saved from Settings; it beats the host's environment.
+        from omnigent.config import global_config_path
+        from omnigent.host.chrome_browser_host import saved_profile_setup
+
+        self._saved_chrome_profile_setup = saved_profile_setup(global_config_path())
+        # One rewrite of config.yaml's host: section at a time; both Chrome settings live there.
+        self._host_config_save_lock = asyncio.Lock()
+        from omnigent.onboarding.provider_config import load_config
+
+        config = load_config()
+        host_config = config.get("host", {})
+        self._workspace_file_mentions: dict[str, bool] = {}
+        if config.get("acp"):
+            try:
+                from omnigent.onboarding.acp_auth import acp_file_mentions_map
+
+                self._workspace_file_mentions = acp_file_mentions_map(config)
+            except Exception:
+                _logger.debug("ACP file mention metadata unavailable", exc_info=True)
+        self._recover_interrupted_sessions = (
+            isinstance(host_config, dict)
+            and host_config.get("recover_interrupted_sessions") is True
+        )
         from omnigent.host.skills import HostSkillDiscovery
 
         self._skill_discovery = HostSkillDiscovery(self._fetch_skill_bundle)
         from omnigent.host.mcp_inventory import HostMcpInventory
 
         self._mcp_inventory = HostMcpInventory()
-        from omnigent.host.mcp_tools import HostMcpTools
-
-        self._mcp_tools = HostMcpTools()
+        # Built on first use: its imports are not needed to reach the server.
+        self._mcp_tools: HostMcpTools | None = None
         # Retain the host's refreshable auth context after the first tunnel
         # handshake so runner launches can reuse its warm bearer. Failed or
         # unavailable resolution is not latched, allowing a later reconnect
         # to retry credential discovery.
         self._auth_token_factory: Callable[[], str | None] | None = None
         self._auth_token_factory_resolved = False
+        self._credential_check_running = False
+        # A tunnel the server no longer authenticates; launches on it are refused.
+        self._credentials_rejected_ws: websockets.asyncio.client.ClientConnection | None = None
         # This host's owning user, resolved once after the first accepted tunnel
         # upgrade (GET /v1/me). Injected into every runner it spawns and published
         # to OMNIGENT_USER_ID so host/runner debug-log rows carry it. None until
         # resolved, or on a single-user server / managed host where it is absent.
         self._owner_user_id: str | None = None
+        # Background owner lookup; a launch waits for it so its runner is attributed.
+        self._owner_lookup_task: asyncio.Task[None] | None = None
         # The fronting Databricks workspace id for this server, published to
         # DATABRICKS_WORKSPACE_ID for the host's own debug-log rows and injected
         # into every runner this host spawns; None on a non-Databricks server.
@@ -1337,6 +1594,8 @@ class HostProcess:
         # connection handshake. Reconnects reuse this snapshot while the live
         # refresh task keeps it current.
         self._configured_harnesses: dict[str, HarnessAvailability] | None = None
+        # Capabilities the connected server advertised on its upgrade response.
+        self._server_capabilities: frozenset[str] = frozenset()
         self._harness_accounts: HarnessAccounts | None = None
         self._gateway_inference: dict[str, bool] | None = None
         self._capabilities_initialized = False
@@ -1350,12 +1609,15 @@ class HostProcess:
         self._active_harness_logins: dict[str, _ActiveHarnessLogin] = {}
         # Consecutive login-page redirects; reset by a successful upgrade.
         self._login_redirect_streak = 0
-        # Reset by a successful upgrade or non-auth error; bounds fresh-host refresh retries.
+        # 401/403 refusals: bounds a fresh host's refresh retries (any other error starts
+        # it over) and paces a connected host's backoff (only a successful upgrade does).
         self._auth_retry_streak = 0
         # Consecutive connection-refused connect failures; reset by an accepted
         # upgrade or any non-refused error. Fatal past a bounded streak only
         # when the server URL is loopback (the local server is gone).
         self._refused_streak = 0
+        # When the current run of refused connections began; None outside one.
+        self._refused_since: float | None = None
         # Consecutive post-connect 404s (a proxy answering for a restarting
         # backend); reset by an accepted upgrade or any non-404 error. Never
         # fatal — bounds only how loudly the retry loop escalates.
@@ -1365,6 +1627,9 @@ class HostProcess:
         # Past a bound the reconnect loop escalates instead of fast-recycling.
         self._recycle_streak = 0
         self._silent_connect_streak = 0
+        # The next handshake's open timeout: tolerant until the first accepted
+        # upgrade, short after it, doubled by each handshake timeout.
+        self._open_timeout_s = _INITIAL_CONNECT_OPEN_TIMEOUT_S
         # Per-connection markers feeding the silent-connect streak.
         self._conn_upgrade_accepted = False
         self._conn_frame_received = False
@@ -1409,11 +1674,10 @@ class HostProcess:
         # latches so future launches take the direct Popen path, while
         # ``_zygote`` is retained so a still-running zygote is reaped on daemon
         # shutdown. The zygote is an optimization, never required.
-        _zygote_optout = os.environ.get(ZYGOTE_ENABLED_ENV_VAR)
-        self._zygote_enabled = IS_POSIX and not (
-            _zygote_optout is not None and not env_truthy(_zygote_optout)
-        )
-        self._zygote: ZygoteManager | None = ZygoteManager() if self._zygote_enabled else None
+        self._zygote_enabled = _runner_zygote_enabled()
+        self._zygote: ZygoteManager | None = zygote if self._zygote_enabled else None
+        if self._zygote is None and self._zygote_enabled:
+            self._zygote = ZygoteManager()
         self._zygote_disabled = False
         # Warms the zygote at daemon start so the first launch doesn't pay
         # its one-time import; see run().
@@ -1441,11 +1705,23 @@ class HostProcess:
         # Strong refs to in-flight frame tasks (create_task results are
         # otherwise GC-able); each discards itself on completion.
         self._frame_tasks: set[asyncio.Task[None]] = set()
+        # Workspace calls in progress, by tunnel connection and request id, so the server can
+        # stop a streaming read whose caller left.
+        self._workspace_calls: dict[tuple[int, str], tuple[str, asyncio.Task[object]]] = {}
         # Background watcher that force-drops a stale tunnel on wake from system
         # suspend (laptop sleep) so the reconnect loop reattaches at once
         # instead of waiting out the ~90s keepalive timeout. See run() /
         # _on_resume_from_suspend.
         self._suspend_task: asyncio.Task[None] | None = None
+        # The owner-only workspace API socket, when workspace_direct_access is on.
+        self._workspace_socket: WorkspaceSocket | None = None
+        # The socket the hello names; served by _workspace_socket once it starts.
+        self._workspace_binding: WorkspaceSocketBinding | None = None
+        self._workspace_socket_task: asyncio.Task[None] | None = None
+        # Set once the first registration is sent or the first dial fails.
+        self._first_dial_settled = asyncio.Event()
+        self._hello_sent = False
+        self._deferred_warmup_task: asyncio.Task[None] | None = None
         # Set by _on_resume_from_suspend when it aborts a live tunnel after a
         # detected resume; read+cleared in run()'s reconnect handler to force a
         # prompt reconnect (skip the backoff).
@@ -1476,12 +1752,48 @@ class HostProcess:
         zygote_pid = self._zygote.unreaped_pid if self._zygote is not None else None
         if zygote_pid is not None:
             pids.add(zygote_pid)
+        # asyncio collects the host-owned Chrome's exit; the supervisor reads its code.
+        chrome_pid = self._chrome_browser.child_pid if self._chrome_browser is not None else None
+        if chrome_pid is not None:
+            pids.add(chrome_pid)
+        # Likewise the visible setup Chrome; setup waits on its exit.
+        setup = self._chrome_profile_setup
+        if setup is not None and (setup_pid := setup.child_pid) is not None:
+            pids.add(setup_pid)
         pids.update(
             pid
             for active in self._active_harness_logins.values()
             if (pid := active.session.pid) is not None
         )
         return pids
+
+    def signal_runners_finish_work(self, kill: Callable[[int, int], None] = os.kill) -> None:
+        """Tell live runners to finish in-flight work once this host exits.
+
+        Runs on the hangup signal-exit thread, so it only reads process state
+        and sends signals; the zygote is not a runner and is never signalled.
+        A direct child is filtered by a non-blocking poll(), which keeps its
+        PID reserved while the host remains its parent. A zygote-forked runner,
+        which the host does not reap, is validated against the start identity
+        recorded at launch so a reused PID is never signalled.
+
+        :param kill: Signal sender, defaults to :func:`os.kill`; injectable for tests.
+        """
+        if RUNNER_FINISH_WORK_SIGNAL is None:
+            return
+        zygote_pid = self._zygote.unreaped_pid if self._zygote is not None else None
+        for handle in list(self._runners.values()):
+            proc = handle.proc
+            pid = proc.pid
+            code = proc.returncode if isinstance(proc, ZygoteRunnerProc) else proc.poll()
+            if code is not None or pid == zygote_pid:
+                continue
+            if isinstance(proc, ZygoteRunnerProc) and (
+                handle.create_time is None or _proc.process_create_time(pid) != handle.create_time
+            ):
+                continue
+            with contextlib.suppress(OSError):
+                kill(pid, RUNNER_FINISH_WORK_SIGNAL)
 
     @staticmethod
     def _orphan_child_pids() -> list[int]:
@@ -1576,18 +1888,19 @@ class HostProcess:
         return await asyncio.shield(task)
 
     def _alive_runner_ids(self) -> list[str]:
-        """Return IDs of runners that are still alive.
+        """Return runner IDs without waiting for forkserver control replies.
 
-        Cleans up dead entries as a side effect.
-
-        :returns: List of alive runner ID strings.
+        :returns: IDs whose exit has not yet been observed.
         """
-        dead = [rid for rid, handle in self._runners.items() if handle.proc.poll() is not None]
-        for rid in dead:
-            self._runners.pop(rid)
-        if dead:
-            self._trigger_maintenance("runner_exited_during_reconnect")
-        return list(self._runners.keys())
+        alive = []
+        for runner_id, handle in self._runners.items():
+            proc = handle.proc
+            # Hello cannot wait for forkserver IPC. The watcher owns polling,
+            # removal and exit reporting, including exits observed during hello.
+            code = proc.returncode if isinstance(proc, ZygoteRunnerProc) else proc.poll()
+            if code is None:
+                alive.append(runner_id)
+        return alive
 
     def _tunnel_url(self) -> str:
         """Build the WebSocket tunnel URL.
@@ -1613,6 +1926,23 @@ class HostProcess:
         from omnigent.util.server_url import display_server_url
 
         return display_server_url(self._server_url)
+
+    def _print_sign_in_required(self, status: int, wait_s: float) -> None:
+        """Say that the server keeps refusing this connected host's tunnel, and when it retries.
+
+        :param status: The refusal's HTTP status, e.g. ``401``.
+        :param wait_s: Seconds until the next attempt, e.g. ``42.0``.
+        :returns: None.
+        """
+        notice = (
+            f"Sign-in required: the server has refused the host tunnel "
+            f"{self._auth_retry_streak} times in a row (HTTP {status}). Run "
+            f"`{cli_invocation()} login {self._login_hint_url()}`, or reconnect your VPN "
+            f"if this network is blocked. Retrying in {wait_s:.0f}s, backing off to about "
+            "every 5 minutes; the host reconnects on its own once the server accepts it."
+        )
+        _logger.warning("%s", notice)
+        _print_host_status(f"⚠ {notice}", stderr=True)
 
     def _credentials_fix_hint(self) -> str:
         """Build the remedy for a credential failure.
@@ -1750,36 +2080,17 @@ class HostProcess:
                 self._auth_retry_streak < _MAX_CONSECUTIVE_AUTH_ERRORS
             )
             if should_retry:
-                # A sustained streak (vs. a brief VPN blip) means the credential
-                # is very likely permanently rejected: escalate the operator
-                # signal and name re-auth, but keep retrying so a real outage
-                # self-heals.
-                if (
-                    self._auth_retry_streak >= _AUTH_REJECT_ESCALATE_ATTEMPTS
-                    and self._auth_retry_streak % _AUTH_REJECT_ESCALATE_ATTEMPTS == 0
-                ):
-                    escalated = (
-                        f"{cause} The server has rejected it "
-                        f"{self._auth_retry_streak} times in a row — this is no "
-                        "longer a transient network blip. If it persists, the "
-                        "stored credential is likely no longer valid: run "
-                        f"`{cli_invocation()} login {self._login_hint_url()}` and restart the "
-                        "host. Still retrying."
+                _logger.warning("%s Retrying — check your VPN/network.", cause)
+                if self._auth_retry_streak == 1:
+                    # The warning above lands only in the CLI log file;
+                    # print once per outage so a foreground `omnigent host`
+                    # isn't silent.
+                    _print_host_status(
+                        f"⚠ {cause} Retrying — this usually means the VPN or "
+                        "network dropped. It will reconnect automatically "
+                        "once connectivity returns.",
+                        stderr=True,
                     )
-                    _logger.warning("%s", escalated)
-                    _print_host_status(f"⚠ {escalated}", stderr=True)
-                else:
-                    _logger.warning("%s Retrying — check your VPN/network.", cause)
-                    if self._auth_retry_streak == 1:
-                        # The warning above lands only in the CLI log file;
-                        # print once per outage so a foreground `omnigent host`
-                        # isn't silent.
-                        _print_host_status(
-                            f"⚠ {cause} Retrying — this usually means the VPN or "
-                            "network dropped. It will reconnect automatically "
-                            "once connectivity returns.",
-                            stderr=True,
-                        )
                 return None
         if status == 401:
             return HostConnectError(
@@ -1968,7 +2279,10 @@ class HostProcess:
         log_runner_id = (
             token_bound_runner_id(frame.binding_token) if frame.binding_token.strip() else None
         )
-        with runner_log_scope(frame.session_id, log_runner_id):
+        with (
+            runner_log_scope(frame.session_id, log_runner_id),
+            scheduled_run_scope(frame.scheduled_run, session_id=frame.session_id),
+        ):
             _logger.info(
                 "Runner launch requested",
                 extra=debug_event(
@@ -1996,6 +2310,10 @@ class HostProcess:
             ``"failed"`` result. Deterministic preflight refusals
             include a machine-readable ``error_code``.
         """
+        if self._ws is not None and self._ws is self._credentials_rejected_ws:
+            return self._launch_failed(
+                frame, self._credentials_rejected_error(), error_category=ErrorCategory.CONFIG
+            )
         # Refuse to spawn for a harness this machine can't actually run —
         # otherwise the runner starts, the session looks alive, and the
         # first turn dies confusingly inside the executor. ``None`` (an
@@ -2012,10 +2330,16 @@ class HostProcess:
             and (binding_for_harness(frame.inference_config, frame.harness) is not None)
         )
         if has_binding:
-            from omnigent.onboarding.harness_install import missing_harness_cli
+            from omnigent.onboarding.harness_install import (
+                READINESS_CLI_PROBE_TIMEOUT_S,
+                missing_harness_cli,
+            )
 
             assert frame.harness is not None
-            harness_ready = (await asyncio.to_thread(missing_harness_cli, frame.harness)) is None
+            missing = await asyncio.to_thread(
+                missing_harness_cli, frame.harness, READINESS_CLI_PROBE_TIMEOUT_S
+            )
+            harness_ready = missing is None
         else:
             harness_ready = frame.harness is None or await asyncio.to_thread(
                 harness_is_configured, frame.harness
@@ -2053,7 +2377,14 @@ class HostProcess:
             )
 
         workspace = Path(frame.workspace).expanduser()
+        self._remember_disk_path(workspace)
         workspace_recreated = False
+        if frame.recovery and not workspace.is_dir():
+            return self._launch_failed(
+                frame,
+                workspace_missing_message(workspace),
+                error_code=WORKSPACE_MISSING_ERROR_CODE,
+            )
         if not workspace.is_dir():
             # Recreate a vanished leaf (pruned worktree, an agent's rm -rf) so the
             # session keeps working; a missing *parent* signals a stale path or an
@@ -2096,6 +2427,13 @@ class HostProcess:
             self._current_auth_token,
             initialize=False,
         )
+        session_env = (
+            await asyncio.to_thread(
+                consume_session_env_handoff, frame.session_id, frame.session_env_handoff_id
+            )
+            if frame.session_id
+            else {}
+        )
         env = _build_runner_env(
             os.environ,
             server_url=self._server_url,
@@ -2106,11 +2444,29 @@ class HostProcess:
             initial_auth_token=initial_auth_token,
             host_id=self._identity.host_id,
             harness=frame.harness,
+            mcp_disabled_servers_active_harnesses=frame.mcp_disabled_servers_active_harnesses,
             interactive_shells=self._interactive_shells,
             host_owns_global_cleanup=self._maintenance_janitor is not None,
             harness_tmp_parent=self._harness_tmp_parent,
             inference_config=frame.inference_config,
+            session_env=session_env,
         )
+        # Only a setting with a sign-in start page guides the runner; one that just
+        # lists sites to copy never replaces the next one down.
+        server_setting = (
+            parse_profile_setup(self._chrome_profile_setup_json)
+            if self._chrome_profile_setup_json is not None
+            else None
+        )
+        if self._chrome_browser is not None:
+            env.update(self._chrome_browser.runner_env())
+        saved_setting = self._saved_chrome_profile_setup
+        if self._chrome_profile_setup_json is not None and (
+            server_setting is None or server_setting.guides_sign_in
+        ):
+            env[CHROME_BROWSER_PROFILE_SETUP_ENV] = self._chrome_profile_setup_json
+        elif saved_setting is not None and saved_setting.guides_sign_in:
+            env[CHROME_BROWSER_PROFILE_SETUP_ENV] = json.dumps(saved_setting.to_json_object())
         if frame.inference_config is not None:
             try:
                 inference_path = await asyncio.to_thread(
@@ -2130,6 +2486,8 @@ class HostProcess:
         # The runner is 1:1 with this host's owner (cross-owner co-location is
         # rejected server-side), so hand it our resolved owner for user_id
         # attribution of runner-level log records.
+        if (owner_lookup := self._owner_lookup_task) is not None and not owner_lookup.done():
+            await asyncio.wait({owner_lookup})
         if self._owner_user_id:
             env[USER_ID_ENV_VAR] = self._owner_user_id
         # The workspace id is resolved from the same server URL the runner dials,
@@ -2160,6 +2518,10 @@ class HostProcess:
             )
             try:
                 proc, log_path = await asyncio.shield(spawn)
+                # A runner now exists and may connect on its own.
+                self._spawned_launch_requests.add(frame.request_id)
+                # Forkserver polls block on control IPC, just like spawning.
+                returncode = await asyncio.to_thread(proc.poll)
             except asyncio.CancelledError:
                 task = asyncio.create_task(
                     self._stop_abandoned_spawn(spawn),
@@ -2169,15 +2531,14 @@ class HostProcess:
                 task.add_done_callback(self._runner_stop_tasks.discard)
                 raise
             except OSError as exc:
+                if frame.request_id in self._spawned_launch_requests:
+                    raise
                 return self._launch_failed(
                     frame,
                     f"failed to spawn runner: {exc}",
                 )
-        # A runner now exists and may connect on its own.
-        self._spawned_launch_requests.add(frame.request_id)
-
-        if proc.poll() is not None:
-            # The runner died before Popen returned — its actual error
+        if returncode is not None:
+            # The runner exited before launch acknowledgement — its actual error
             # is in the captured log, so ship the tail with the result
             # instead of making the user go find the file on the host.
             error = _runner_exit_error(proc.returncode, log_path)
@@ -2219,8 +2580,13 @@ class HostProcess:
             log_path=log_path,
             session_id=frame.session_id or None,
             connect_marker=_connect_marker_path(log_path),
+            create_time=_proc.process_create_time(proc.pid),
         )
-        watcher = asyncio.create_task(self._watch_runner(runner_id))
+        launch_context = current_scheduled_run()
+        with scheduled_run_scope(None, session_id=frame.session_id):
+            watcher = asyncio.create_task(
+                self._watch_runner(runner_id, launch_context=launch_context)
+            )
         self._watcher_tasks.add(watcher)
         watcher.add_done_callback(self._watcher_tasks.discard)
         connect_watchdog = asyncio.create_task(
@@ -2382,6 +2748,9 @@ class HostProcess:
                     stdin=subprocess.DEVNULL,
                     stdout=log_fh,
                     stderr=log_fh,
+                    # Own session: a hangup of the daemon's terminal reaches only
+                    # the daemon, which asks its runners to finish in-flight work.
+                    **_proc.spawn_kwargs(),
                     **logging_kwargs,
                 )
             return proc, log_path
@@ -2414,6 +2783,9 @@ class HostProcess:
         )
         try:
             await self._stop_runner_and_trigger(proc, "runner_spawn_abandoned")
+            if isinstance(proc, ZygoteRunnerProc):
+                # No watcher owns an abandoned spawn's retained exit status.
+                await asyncio.to_thread(proc.wait, timeout=5.0)
         except Exception:  # detached cleanup must be observed
             _logger.warning(
                 "Failed to stop abandoned runner pid=%s",
@@ -2432,20 +2804,65 @@ class HostProcess:
         :param frame: The stop request frame.
         :returns: Result frame with status.
         """
+        return await self._finish_stop(frame, self._claim_runner_for_stop(frame))
+
+    def _claim_runner_for_stop(self, frame: HostStopRunnerFrame) -> _RunnerHandle | None:
+        """Untrack the runner a stop names, marking its exit as intentional.
+
+        This is the only part of a stop that must keep arrival order with
+        launches, so the frame dispatcher runs it under the lifecycle lock.
+
+        :param frame: The stop request frame.
+        :returns: The claimed handle, or ``None`` for an unknown runner.
+        """
         handle = self._runners.pop(frame.runner_id, None)
+        if handle is not None:
+            handle.stop_requested = True
+        return handle
+
+    async def _finish_stop(
+        self,
+        frame: HostStopRunnerFrame,
+        handle: _RunnerHandle | None,
+    ) -> HostStopRunnerResultFrame:
+        """Terminate a claimed runner and build the stop result.
+
+        Runs outside the lifecycle lock: termination can wait out the
+        runner's exit grace, and launches queued behind a burst of stops
+        would otherwise exceed the server's launch timeout.
+
+        :param frame: The stop request frame.
+        :param handle: The handle from :meth:`_claim_runner_for_stop`.
+        :returns: Result frame with status.
+        """
         if handle is None:
             return HostStopRunnerResultFrame(
                 request_id=frame.request_id,
                 status="failed",
                 error=f"unknown runner: {frame.runner_id}",
             )
-        handle.stop_requested = True
         # The poll/terminate/wait round-trips are lock-free waitpid calls for a
         # direct-Popen runner, but blocking control-socket exchanges for a
         # zygote-forked one — run them off the loop so a wedged zygote can't
         # freeze the daemon's control handler.
         await self._stop_runner_and_trigger(handle.proc, "runner_stopped")
         _logger.info("Stopped runner %s", frame.runner_id)
+        if self._chrome_browser is not None:
+            # Sessions whose current runner this was end; their tabs go with them. A
+            # session's latest launch decides, so a relaunch keeps its session's tabs.
+            launches = sorted(
+                [*self._runners.items(), (frame.runner_id, handle)],
+                key=lambda item: item[1].launch_order,
+            )
+            latest_launches = {
+                launched.session_id: launched_id
+                for launched_id, launched in launches
+                if launched.session_id
+            }
+            try:
+                await self._chrome_browser.close_runner_tabs(frame.runner_id, latest_launches)
+            except Exception:
+                _logger.warning("Could not close the session's Chrome tabs", exc_info=True)
         _print_host_status(
             f"  ↓ Runner stopped: {frame.runner_id}",
             runner_id=frame.runner_id,
@@ -2516,12 +2933,14 @@ class HostProcess:
     def _stop_runner_proc(proc: subprocess.Popen[bytes] | ZygoteRunnerProc) -> None:
         """Terminate a runner: SIGTERM, brief wait, then SIGKILL. Blocking.
 
-        Runs on a worker thread (see :meth:`_handle_stop`) because for a
-        zygote-forked runner these are blocking control-socket round-trips, not
-        lock-free waitpid calls.
+        Runs on a worker thread (see :meth:`_handle_stop`). Forked runners
+        use OS liveness so a stalled control exchange cannot postpone a stop.
 
         :param proc: The runner process handle (Popen or zygote shim).
         """
+        if isinstance(proc, ZygoteRunnerProc):
+            proc.stop()
+            return
         if proc.poll() is not None:
             return
         proc.terminate()
@@ -2598,7 +3017,9 @@ class HostProcess:
             status=status,
         )
 
-    async def _watch_runner(self, runner_id: str) -> None:
+    async def _watch_runner(
+        self, runner_id: str, *, launch_context: ScheduledRunLogContext | None = None
+    ) -> None:
         """Watch a spawned runner and report an unexpected exit.
 
         Polls the runner subprocess until it exits. An exit while the
@@ -2613,6 +3034,7 @@ class HostProcess:
 
         :param runner_id: The runner to watch, e.g.
             ``"runner_abc123..."``.
+        :param launch_context: Occurrence retained only for confirmed pre-connect failures.
         :returns: None. Returns silently for intentional stops and clean
             (exit-code-0) shutdowns.
         """
@@ -2637,50 +3059,165 @@ class HostProcess:
                 had_connected = await asyncio.to_thread(handle.connect_marker.exists)
             except OSError:
                 _logger.warning("Could not read connect marker for %s", runner_id, exc_info=True)
-        if handle.proc.returncode == 0:
-            if had_connected is not False:
-                # Post-connect code 0 includes graceful idle-reaper exits.
-                _logger.info("Runner %s exited cleanly (code 0); no crash report", runner_id)
+        # Only a confirmed pre-connect exit belongs to the launching occurrence.
+        with scheduled_run_scope(
+            launch_context if had_connected is False else None, session_id=handle.session_id
+        ):
+            if handle.proc.returncode == 0:
+                if had_connected is not False:
+                    # Post-connect code 0 includes graceful idle-reaper exits.
+                    _logger.info("Runner %s exited cleanly (code 0); no crash report", runner_id)
+                    return
+                # Pre-connect code 0 is a failed launch; send its cause to the server.
+                error = _runner_exit_error(handle.proc.returncode, handle.log_path)
+                _logger.info(
+                    "Runner %s exited cleanly (code 0) before connecting; reporting exit",
+                    runner_id,
+                )
+                await self._report_runner_exit(runner_id, error, had_connected=had_connected)
                 return
-            # Pre-connect code 0 is a failed launch; send its cause to the server.
             error = _runner_exit_error(handle.proc.returncode, handle.log_path)
-            _logger.info(
-                "Runner %s exited cleanly (code 0) before connecting; reporting exit",
+            # A credential refusal before connecting needs renewed sign-in.
+            # Other exits remain runner faults; the log tail carries the cause.
+            auth_rejected = (
+                handle.proc.returncode == RUNNER_AUTH_REJECTED_EXIT_CODE
+                and had_connected is not True
+            )
+            if auth_rejected:
+                error = f"{self._credentials_rejected_error()} Details: {error}"
+            _logger.warning(
+                "Runner %s died unexpectedly: %s",
                 runner_id,
+                error,
+                extra=debug_event(
+                    "runner_died",
+                    session_id=handle.session_id,
+                    stage="runner_process",
+                    runner_id=runner_id,
+                    error_category=(
+                        ErrorCategory.CONFIG if auth_rejected else ErrorCategory.RUNNER
+                    ).value,
+                    error_impact=ErrorImpact.BLOCKING.value,
+                    error_phase=(
+                        ErrorPhase.RUNNER_LAUNCH if auth_rejected else ErrorPhase.UNKNOWN
+                    ).value,
+                ),
             )
             await self._report_runner_exit(runner_id, error, had_connected=had_connected)
-            return
-        error = _runner_exit_error(handle.proc.returncode, handle.log_path)
-        # A credential refusal before connecting needs renewed sign-in.
-        # Other exits remain runner faults; the log tail carries the cause.
-        auth_rejected = (
-            handle.proc.returncode == RUNNER_AUTH_REJECTED_EXIT_CODE and had_connected is not True
-        )
         if auth_rejected:
-            error = (
-                "The server rejected this host's credentials, so the runner could not "
-                f"connect. Sign in again with `{cli_invocation()} login {self._login_hint_url()}` "
-                f"on this host, then retry. Details: {error}"
-            )
-        _logger.warning(
-            "Runner %s died unexpectedly: %s",
-            runner_id,
-            error,
-            extra=debug_event(
-                "runner_died",
-                session_id=handle.session_id,
-                stage="runner_process",
-                runner_id=runner_id,
-                error_category=(
-                    ErrorCategory.CONFIG if auth_rejected else ErrorCategory.RUNNER
-                ).value,
-                error_impact=ErrorImpact.BLOCKING.value,
-                error_phase=(
-                    ErrorPhase.RUNNER_LAUNCH if auth_rejected else ErrorPhase.UNKNOWN
-                ).value,
-            ),
+            await self._drop_tunnel_if_credentials_rejected()
+
+    async def _drop_tunnel_if_credentials_rejected(self) -> None:
+        """Reconnect when the server now refuses the credentials this host connects with.
+
+        The tunnel authenticates only at upgrade, so it can outlive a rejected credential.
+        Dropping it marks the host offline until a reconnect presents one that works.
+        Managed hosts are skipped because ``/v1/me`` does not accept their launch token.
+        """
+        from omnigent.host.identity import HOST_TOKEN_ENV_VAR
+
+        ws = self._ws
+        if (
+            ws is None
+            or ws is self._credentials_rejected_ws
+            or self._credential_check_running
+            or os.environ.get(HOST_TOKEN_ENV_VAR)
+        ):
+            return
+        self._credential_check_running = True
+        try:
+            rejected = await self._run_host_subprocess_in_thread(self._server_rejects_credentials)
+        except Exception:
+            _logger.debug("Could not check this host's credentials", exc_info=True)
+            return
+        finally:
+            self._credential_check_running = False
+        if not rejected or self._ws is not ws:
+            return
+        message = (
+            "The server now rejects this host's credentials, so its runners cannot "
+            f"connect. Reconnecting; if this persists, run `{cli_invocation()} login "
+            f"{self._login_hint_url()}` on this host."
         )
-        await self._report_runner_exit(runner_id, error, had_connected=had_connected)
+        _logger.warning("%s", message)
+        _print_host_status(f"⚠ {message}", stderr=True)
+        self._credentials_rejected_ws = ws
+        self._auth_token_factory = None
+        self._auth_token_factory_resolved = False
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _REJECTED_TUNNEL_DRAIN_CAP_S
+        quiet_since = loop.time()
+        try:
+            while self._ws is ws and (now := loop.time()) < deadline:
+                if await self._has_starting_runners():
+                    quiet_since = now
+                elif now - quiet_since >= _REJECTED_TUNNEL_SETTLE_S:
+                    break
+                await asyncio.sleep(_RUNNER_WATCH_INTERVAL_S)
+        finally:
+            # A tunnel left marked rejected would refuse every launch while staying online.
+            if self._ws is ws:
+                self._abort_live_tunnel()
+
+    async def _has_starting_runners(self) -> bool:
+        """Return whether a launch is in progress or a live runner has not connected yet."""
+        if self._pending_runner_launches:
+            return True
+        markers = [
+            handle.connect_marker
+            for handle in self._runners.values()
+            if handle.connect_marker is not None and not handle.stop_requested
+        ]
+
+        def any_unconnected() -> bool:
+            for marker in markers:
+                try:
+                    if not marker.exists():
+                        return True
+                except OSError:
+                    _logger.debug("Could not read connect marker %s", marker, exc_info=True)
+            return False
+
+        return await asyncio.to_thread(any_unconnected)
+
+    def _credentials_rejected_error(self) -> str:
+        """Return the sign-in instruction for a runner the server refused on credentials."""
+        return (
+            "The server rejected this host's credentials, so the runner could not "
+            f"connect. Sign in again with `{cli_invocation()} login {self._login_hint_url()}` "
+            "on this host, then retry."
+        )
+
+    async def _credential_probe_loop(self) -> None:
+        """Periodically drop the tunnel if the server refuses this host's credentials.
+
+        A refusal is checked again after a short pause, so one failed token refresh
+        does not take the host offline.
+        """
+        while True:
+            await asyncio.sleep(_CREDENTIAL_PROBE_INTERVAL_S)
+            try:
+                rejected = await self._run_host_subprocess_in_thread(
+                    self._server_rejects_credentials
+                )
+            except Exception:
+                _logger.debug("Could not probe this host's credentials", exc_info=True)
+                continue
+            if rejected:
+                await asyncio.sleep(_CREDENTIAL_PROBE_RECHECK_S)
+                await self._drop_tunnel_if_credentials_rejected()
+
+    def _server_rejects_credentials(self) -> bool:
+        """Return whether ``GET /v1/me`` refuses the tunnel's own headers as unauthenticated."""
+        from omnigent.runner._entry import _is_login_redirect_or_unauthorized
+
+        response = httpx.get(
+            f"{self._server_url}/v1/me",
+            headers=self._build_connect_headers(),
+            timeout=10.0,
+            verify=client_ssl_context(),
+        )
+        return _is_login_redirect_or_unauthorized(response)
 
     async def _watch_runner_connect(
         self, runner_id: str, *, exit_watcher: asyncio.Task[None]
@@ -2745,7 +3282,7 @@ class HostProcess:
         ws = self._ws
         if ws is not None:
             try:
-                await self._send_text(ws, encode_host_frame(report))
+                await self._send_text(ws, self._encode_frame(report))
                 return
             except Exception:  # any send failure parks the report
                 _logger.debug(
@@ -2905,7 +3442,7 @@ class HostProcess:
             if enum_error is not None:
                 await self._send_text(
                     ws,
-                    encode_host_frame(
+                    self._encode_frame(
                         HostImportLocalDoneFrame(
                             request_id=frame.request_id, status="failed", error=enum_error
                         )
@@ -2975,7 +3512,7 @@ class HostProcess:
                     continue
             await self._send_text(
                 ws,
-                encode_host_frame(
+                self._encode_frame(
                     HostImportLocalDoneFrame(
                         request_id=frame.request_id,
                         status="ok",
@@ -2993,7 +3530,7 @@ class HostProcess:
             with contextlib.suppress(Exception):
                 await self._send_text(
                     ws,
-                    encode_host_frame(
+                    self._encode_frame(
                         HostImportLocalDoneFrame(
                             request_id=frame.request_id, status="failed", error=str(exc)
                         )
@@ -3058,9 +3595,11 @@ class HostProcess:
         # Walk every entry, classifying by target type. Per-entry
         # OSError → skip (e.g. dangling symlink) so the listing
         # surfaces real entries instead of failing wholesale.
+        from omnigent.workspace_fs import is_utf8_encodable
+
         entries: list[HostListDirEntry] = []
         for de in scanned:
-            if not _is_utf8_encodable(de.path):
+            if not is_utf8_encodable(de.path):
                 # A name that isn't valid UTF-8 comes back surrogate-escaped; it
                 # can't be sent as JSON or reopened by path, so skip it too.
                 continue
@@ -3414,7 +3953,7 @@ class HostProcess:
             self._replace_capabilities(configured, self._gateway_inference, accounts)
             await self._send_text(
                 ws,
-                encode_host_frame(
+                self._encode_frame(
                     HostHarnessLoginCompletedFrame(
                         login_id=login_id,
                         success=success,
@@ -3432,7 +3971,7 @@ class HostProcess:
             with contextlib.suppress(Exception):
                 await self._send_text(
                     ws,
-                    encode_host_frame(
+                    self._encode_frame(
                         HostHarnessLoginCompletedFrame(
                             login_id=login_id,
                             success=False,
@@ -3532,6 +4071,385 @@ class HostProcess:
             status="ok",
             configured_harnesses=configured,
             harness_accounts=accounts,
+        )
+
+    def _attach_chrome_browser(self, chrome_browser: ChromeBrowserHost) -> None:
+        """Make *chrome_browser* the host's Chrome, with its profile setup and sign-in copy."""
+        from omnigent.host.chrome_profile_setup import ChromeProfileSetup
+        from omnigent.host.chrome_sign_in_copy import SignInCopier
+
+        setup = ChromeProfileSetup(
+            chrome_browser,
+            setting=self._current_chrome_profile_setup,
+            on_completed=self._report_chrome_profile_setup,
+            copying=lambda: (
+                self._chrome_sign_in_copier is not None and self._chrome_sign_in_copier.copying
+            ),
+        )
+        self._chrome_sign_in_copier = SignInCopier(
+            chrome_browser,
+            setting=self._current_copy_sign_in_domains,
+            busy=lambda: setup.busy,
+        )
+        self._chrome_profile_setup = setup
+        self._chrome_browser = chrome_browser
+
+    def _new_chrome_browser(self, data_dir: Path) -> ChromeBrowserHost:
+        """The Chrome the Settings switch starts, unprepared; tests swap in a fake."""
+        from omnigent.host.chrome_browser_host import ChromeBrowserHost
+
+        return ChromeBrowserHost(data_dir)
+
+    def _chrome_browser_config_file(self) -> Path:
+        from omnigent.config import global_config_path
+
+        return self._config_path if self._config_path is not None else global_config_path()
+
+    async def _run_chrome_browser(self) -> None:
+        """Start the attached host-owned Chrome, at host start or from the Settings switch."""
+        from omnigent.host import crash_reporting
+        from omnigent.runner.chrome_browser_state import record_host_chrome_turned_off
+
+        chrome_browser, setup = self._chrome_browser, self._chrome_profile_setup
+        if chrome_browser is None:
+            return
+        # A stop signal ends the host without its async teardown; stop Chrome then too.
+        crash_reporting.set_signal_exit_callback(chrome_browser.stop_for_signal_exit)
+        # Runners given its address while it was off may use it again.
+        await asyncio.to_thread(record_host_chrome_turned_off, chrome_browser.state_file, False)
+        if setup is not None:
+            await asyncio.to_thread(setup.recover_interrupted)
+        await chrome_browser.start()
+
+    async def _turn_chrome_browser_on(self) -> str | None:
+        """Start a host-owned Chrome now; returns why it can't, or ``None`` once it runs."""
+        from omnigent.host.chrome_browser_host import (
+            CHROME_NOT_INSTALLED,
+            ChromeProfileInUseError,
+            find_chrome_binary,
+            uses_own_chrome,
+        )
+        from omnigent.process_logging import data_dir
+
+        if uses_own_chrome():
+            return _CHROME_BROWSER_EXTERNAL
+        if await asyncio.to_thread(find_chrome_binary) is None:
+            return CHROME_NOT_INSTALLED
+        chrome_browser = self._new_chrome_browser(data_dir())
+        try:
+            await asyncio.to_thread(chrome_browser.prepare)
+        except ChromeProfileInUseError as exc:
+            return str(exc)
+        except OSError as exc:
+            _logger.exception("Could not prepare the host-owned Chrome")
+            return f"The host couldn't start its Chrome: {exc}"
+        self._attach_chrome_browser(chrome_browser)
+        try:
+            await self._run_chrome_browser()
+            # Chrome starts in the background; a first launch that fails is a failed turn-on.
+            # A slower one keeps going, and the tab shows how it ends.
+            launch_error = await chrome_browser.first_launch_error(_CHROME_BROWSER_FIRST_LAUNCH_S)
+        except Exception as exc:
+            _logger.exception("Could not start the host-owned Chrome")
+            launch_error = f"The host couldn't start its Chrome: {exc}"
+        if launch_error is not None:
+            # The start's own failure is what the owner needs to see, whatever the rollback does.
+            with contextlib.suppress(Exception):
+                await self._turn_chrome_browser_off()
+            return launch_error
+        _print_host_status(f"Chrome browser: host-owned Chrome on {chrome_browser.cdp_url}")
+        return None
+
+    async def _turn_chrome_browser_off(self, *, must_record: bool = False) -> str | None:
+        """Stop the host-owned Chrome; every runner then shows no Chrome browser.
+
+        :param must_record: Leave Chrome running, and say why, when the off marker
+            runners check can't be written; otherwise stop it anyway.
+        :returns: Why Chrome was left running, or ``None`` once it's stopped.
+        """
+        from omnigent.host import crash_reporting
+        from omnigent.runner.chrome_browser_state import record_host_chrome_turned_off
+
+        chrome_browser = self._chrome_browser
+        setup, copier = self._chrome_profile_setup, self._chrome_sign_in_copier
+        if chrome_browser is None:
+            return None
+        # Before the first await, so no setup, reset or copy starts while Chrome stops.
+        self._chrome_profile_setup = None
+        self._chrome_sign_in_copier = None
+        # First: runners launched while Chrome ran keep its address, and only this marker
+        # tells them it's gone.
+        try:
+            await asyncio.to_thread(record_host_chrome_turned_off, chrome_browser.state_file, True)
+        except OSError as exc:
+            _logger.warning("Could not record that the host's Chrome is off", exc_info=True)
+            if must_record:
+                self._chrome_profile_setup, self._chrome_sign_in_copier = setup, copier
+                return (
+                    "The host couldn't record that its Chrome is off for running sessions, "
+                    f"so it left Chrome on: {exc}"
+                )
+        if setup is not None:
+            with contextlib.suppress(Exception):
+                await setup.close()
+        await chrome_browser.stop()
+        # Only once Chrome has stopped: a cancelled or failed stop leaves it attached, so the
+        # host's shutdown, its stop signal and the orphan reaper still see it.
+        crash_reporting.set_signal_exit_callback(None)
+        self._chrome_browser = None
+        _print_host_status("Chrome browser: host-owned Chrome turned off")
+        return None
+
+    async def _handle_chrome_browser_config(
+        self, frame: HostChromeBrowserConfigFrame
+    ) -> HostChromeBrowserConfigResultFrame:
+        """Read whether the host runs its own Chrome, or turn it on or off and save that."""
+        from omnigent.host.chrome_browser_host import (
+            chrome_browser_enabled,
+            save_chrome_browser_enabled,
+        )
+        from omnigent.runner.chrome_browser import configured_cdp_url
+
+        config_file = self._chrome_browser_config_file()
+
+        async def result(
+            status: str, error: str | None = None
+        ) -> HostChromeBrowserConfigResultFrame:
+            # Only the config.yaml read blocks; the rest is the host's own state.
+            saved = await asyncio.to_thread(chrome_browser_enabled, config_file)
+            chrome_browser = self._chrome_browser
+            return HostChromeBrowserConfigResultFrame(
+                request_id=frame.request_id,
+                status=status,
+                enabled=chrome_browser is not None,
+                saved=saved,
+                requested_by_flag=self._chrome_browser_requested,
+                external=chrome_browser is None and configured_cdp_url() is not None,
+                error=error,
+            )
+
+        # A read doesn't wait for a switch in progress, which may take a while to start Chrome.
+        if not frame.save:
+            return await result("ok")
+        async with self._chrome_browser_switch_lock:
+            if frame.enabled and self._chrome_browser is None:
+                error = await self._turn_chrome_browser_on()
+                if error is not None:
+                    return await result("unavailable", error)
+            elif not frame.enabled and self._chrome_browser is not None:
+                setup, copier = self._chrome_profile_setup, self._chrome_sign_in_copier
+                if (setup is not None and setup.busy) or (copier is not None and copier.copying):
+                    return await result(
+                        "busy",
+                        "Browser setup, a reset or a sign-in copy is running. Try again when "
+                        "it finishes.",
+                    )
+                error = await self._turn_chrome_browser_off(must_record=True)
+                if error is not None:
+                    return await result("failed", error)
+            async with self._host_config_save_lock:
+                try:
+                    await asyncio.to_thread(
+                        save_chrome_browser_enabled, config_file, frame.enabled
+                    )
+                except (OSError, yaml.YAMLError, ValueError):
+                    _logger.warning("Could not save the Chrome browser setting")
+                    return await result(
+                        "failed",
+                        "The Chrome browser changed, but the host couldn't save it to its "
+                        "config.yaml, so it won't last a restart.",
+                    )
+            return await result("ok")
+
+    def _chrome_profile_setups(self) -> list[ChromeBrowserProfileSetup]:
+        """The server's profile setup setting, the host's saved one, then its env's."""
+        candidates = [
+            parse_profile_setup(self._chrome_profile_setup_json)
+            if self._chrome_profile_setup_json is not None
+            else None,
+            self._saved_chrome_profile_setup,
+            configured_profile_setup(),
+        ]
+        return [setting for setting in candidates if setting is not None]
+
+    def _current_chrome_profile_setup(self) -> ChromeBrowserProfileSetup | None:
+        """The first profile setup setting with a sign-in start page.
+
+        A setting that only lists sites to copy doesn't replace a guided one below it.
+        """
+        return next(
+            (setting for setting in self._chrome_profile_setups() if setting.guides_sign_in),
+            None,
+        )
+
+    def _current_copy_sign_in_domains(self) -> tuple[str, ...]:
+        """The copy sites of the first profile setup setting that lists any."""
+        return next(
+            (
+                tuple(setting.copy_sign_in_domains)
+                for setting in self._chrome_profile_setups()
+                if setting.copy_sign_in_domains
+            ),
+            (),
+        )
+
+    async def _handle_chrome_profile_setup_config(
+        self, frame: HostChromeProfileSetupConfigFrame
+    ) -> HostChromeProfileSetupConfigResultFrame:
+        """Read or save the host's own profile setup setting, for runners started afterwards."""
+        from omnigent.config import global_config_path
+        from omnigent.host.chrome_browser_host import save_profile_setup
+
+        if frame.save:
+            try:
+                setting = (
+                    None
+                    if frame.profile_setup is None
+                    else ChromeBrowserProfileSetup.model_validate(frame.profile_setup)
+                )
+            except ValidationError as exc:
+                return HostChromeProfileSetupConfigResultFrame(
+                    request_id=frame.request_id,
+                    status="invalid",
+                    error=profile_setup_error(exc),
+                )
+            # One save at a time, so the file and the value runners get always agree.
+            async with self._host_config_save_lock:
+                try:
+                    await asyncio.to_thread(save_profile_setup, global_config_path(), setting)
+                except (OSError, yaml.YAMLError, ValueError):
+                    _logger.warning("Could not save the Chrome browser profile setup setting")
+                    return HostChromeProfileSetupConfigResultFrame(
+                        request_id=frame.request_id,
+                        status="failed",
+                        error="The host couldn't read or save its config.yaml.",
+                    )
+                self._saved_chrome_profile_setup = setting
+        saved = self._saved_chrome_profile_setup
+        environment = configured_profile_setup()
+        return HostChromeProfileSetupConfigResultFrame(
+            request_id=frame.request_id,
+            status="ok",
+            profile_setup=saved.to_json_object() if saved is not None else None,
+            environment=environment.to_json_object() if environment is not None else None,
+        )
+
+    async def _report_chrome_profile_setup(self, outcome: SetupOutcome) -> None:
+        """Tell the connected server how a Chrome browser setup ended."""
+        ws = self._ws
+        if ws is None:
+            return
+        await self._send_text(
+            ws,
+            self._encode_frame(
+                HostChromeProfileSetupCompletedFrame(
+                    setup_id=outcome.setup_id,
+                    success=outcome.success,
+                    reason=outcome.reason,
+                    message=outcome.message,
+                )
+            ),
+        )
+
+    async def _handle_chrome_profile_frame(
+        self,
+        frame: HostChromeProfileSetupFrame
+        | HostChromeProfileSetupCancelFrame
+        | HostChromeProfileSetupStatusFrame
+        | HostChromeProfileResetFrame,
+    ) -> (
+        HostChromeProfileSetupResultFrame
+        | HostChromeProfileSetupCancelResultFrame
+        | HostChromeProfileSetupStatusResultFrame
+        | HostChromeProfileResetResultFrame
+    ):
+        """Start, cancel, report or reset the host-owned Chrome's profile setup."""
+        setup = self._chrome_profile_setup
+        unavailable = (
+            "This host doesn't own its Chrome, so it can't set the browser up. Turn on "
+            "Run a Chrome browser on this host in Settings > General > Chrome browser (or "
+            "start the host with `omnigent host --chrome-browser`), or sign your own Chrome "
+            "in by hand."
+        )
+        if isinstance(frame, HostChromeProfileSetupFrame):
+            if setup is None:
+                return HostChromeProfileSetupResultFrame(
+                    request_id=frame.request_id, status="unavailable", error=unavailable
+                )
+            started = await setup.start(
+                frame.setup_id, frame.session_id, start_url=frame.start_url
+            )
+            return HostChromeProfileSetupResultFrame(
+                request_id=frame.request_id,
+                status=started.status,
+                setup_id=started.setup_id,
+                error=started.error,
+                close_when_done=started.close_when_done,
+            )
+        if isinstance(frame, HostChromeProfileSetupStatusFrame):
+            if setup is None:
+                return HostChromeProfileSetupStatusResultFrame(
+                    request_id=frame.request_id, status="unavailable", error=unavailable
+                )
+            running_id, state = await asyncio.to_thread(setup.status)
+            return HostChromeProfileSetupStatusResultFrame(
+                request_id=frame.request_id,
+                status="ok",
+                setup_id=running_id,
+                state=state.setup.state,
+                started_by_session=state.setup.started_by_session,
+                message=state.setup.message,
+                setup_completed_at=state.setup_completed_at,
+                sign_in_available=await asyncio.to_thread(setup.sign_in_available),
+            )
+        if isinstance(frame, HostChromeProfileSetupCancelFrame):
+            if setup is None or not await setup.cancel(frame.setup_id):
+                return HostChromeProfileSetupCancelResultFrame(
+                    request_id=frame.request_id,
+                    status="not_found",
+                    error="No browser setup is running.",
+                )
+            return HostChromeProfileSetupCancelResultFrame(
+                request_id=frame.request_id, status="ok"
+            )
+        if setup is None:
+            return HostChromeProfileResetResultFrame(
+                request_id=frame.request_id, status="unavailable", error=unavailable
+            )
+        status, error = await setup.reset(frame.session_id)
+        return HostChromeProfileResetResultFrame(
+            request_id=frame.request_id, status=status, error=error
+        )
+
+    async def _handle_chrome_copy_sign_ins(
+        self, frame: HostChromeCopySignInsFrame
+    ) -> HostChromeCopySignInsResultFrame:
+        """Copy the owner's cookies from their everyday Chrome, or preview the copy."""
+        copier = self._chrome_sign_in_copier
+        if copier is None:
+            return HostChromeCopySignInsResultFrame(
+                request_id=frame.request_id,
+                status="unavailable",
+                error=(
+                    "This host doesn't own its Chrome, so it can't copy cookies into it. Turn "
+                    "host-owned Chrome on with `omnigent host --chrome-browser`."
+                ),
+            )
+        result = await (
+            copier.preview() if frame.preview else copier.copy(frame.session_id, frame.domains)
+        )
+        return HostChromeCopySignInsResultFrame(
+            request_id=frame.request_id,
+            status=result.status,
+            error=result.error,
+            reason=result.reason,
+            copied=result.copied,
+            domains=list(result.domains),
+            domains_copied=list(result.domains_copied),
+            domains_without_cookies=list(result.domains_without_cookies),
+            domains_rejected=list(result.domains_rejected),
+            skipped=result.skipped,
+            source_profile=result.source_profile,
         )
 
     async def _cancel_all_harness_logins(self) -> None:
@@ -3678,6 +4596,88 @@ class HostProcess:
             ],
         )
 
+    def _bind_workspace_socket(self) -> WorkspaceSocketBinding | None:
+        """Bind the direct workspace socket when its extra is installed, else ``None``.
+
+        The server's ``workspace_direct_access`` decides whether anyone gets a
+        token for it; without one, every call is refused.
+        """
+        from omnigent.host.workspace_binding import bind_workspace_socket, workspace_api_installed
+
+        if not workspace_api_installed():
+            _logger.debug("No `omnigent[workspace-api]`; the workspace socket is off")
+            return None
+        return bind_workspace_socket()
+
+    async def _serve_workspace_socket(self, binding: WorkspaceSocketBinding) -> None:
+        """Serve the bound workspace socket; a failure withdraws it from later hellos."""
+        listener: WorkspaceSocket | None = None
+        try:
+            # The service's imports take a few hundred ms; keep them off the loop.
+            service = await asyncio.to_thread(
+                importlib.import_module, "omnigent.host.workspace_service"
+            )
+            listener = await service.start_workspace_socket(
+                self._workspace_reader, host_id=self._identity.host_id, binding=binding
+            )
+        except asyncio.CancelledError:
+            binding.discard()
+            raise
+        except Exception:
+            _logger.warning(
+                "Workspace socket failed to start; direct access is off", exc_info=True
+            )
+        if listener is None:
+            binding.discard()
+            self._workspace_binding = None
+        self._workspace_socket = listener
+
+    async def _warm_up_after_first_dial(self) -> None:
+        """Give the first dial a head start, then begin discovery and optional warm-up."""
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(
+                self._first_dial_settled.wait(), timeout=_FIRST_DIAL_WARMUP_MAX_WAIT_S
+            )
+        # Discovery runs whether or not the server is reachable, so the next
+        # hello can carry its result.
+        self._start_capability_discovery()
+        # The probes' imports take a few hundred ms; load them off the loop so
+        # a launch that follows registration is not stuck behind them.
+        with contextlib.suppress(Exception):
+            await asyncio.to_thread(_import_model_probe_modules)
+        # Prewarm model listings once per host lifetime; reconnects keep the result.
+        self._ensure_model_options_prewarm()
+        binding = self._workspace_binding
+        if binding is not None and self._workspace_socket_task is None:
+            self._workspace_socket_task = asyncio.create_task(
+                self._serve_workspace_socket(binding), name="host-workspace-socket-start"
+            )
+
+    def _workspace_reader(self, workspace: str) -> WorkspaceReader:
+        """Return the cached reader for an existing workspace directory.
+
+        Shared by tunnel fs requests and the direct workspace socket, so both
+        reuse one reader (and its change registry) per workspace. Blocking:
+        call it from a worker thread.
+
+        :param workspace: Expanded workspace path, e.g. ``"/home/me/project"``.
+        :returns: The workspace's reader.
+        """
+        from omnigent.runtime.filesystem_registry import detect_git_root
+        from omnigent.workspace_fs import WorkspaceReader
+
+        # A workspace can gain or lose its .git while the host is running.
+        repo_root = detect_git_root(Path(workspace))
+        with self._fs_readers_lock:
+            cached = self._fs_readers.get(workspace)
+            if cached is None or cached[0] != repo_root:
+                cached = (repo_root, WorkspaceReader(Path(workspace)))
+                self._fs_readers[workspace] = cached
+                while len(self._fs_readers) > _FS_READER_CACHE_SIZE:
+                    self._fs_readers.popitem(last=False)
+            self._fs_readers.move_to_end(workspace)
+            return cached[1]
+
     def _handle_fs_request(self, frame: HostFsRequestFrame) -> HostFsResultFrame:
         """Serve a read-only workspace filesystem request from the host.
 
@@ -3695,12 +4695,7 @@ class HostProcess:
         """
         from pathlib import Path
 
-        from omnigent.runtime.filesystem_registry import detect_git_root
-        from omnigent.workspace_fs import (
-            WorkspaceReader,
-            WorkspaceReaderError,
-            read_repository_branches,
-        )
+        from omnigent.workspace_fs import WorkspaceReaderError, read_repository_branches
 
         try:
             expanded = os.path.expanduser(frame.workspace)
@@ -3734,19 +4729,14 @@ class HostProcess:
                     Path(expanded), cast("list[dict[str, str]]", params["repositories"])
                 )
             else:
-                # A workspace can gain or lose its .git while the host is running.
-                repo_root = detect_git_root(Path(expanded))
-                with self._fs_readers_lock:
-                    cached = self._fs_readers.get(expanded)
-                    if cached is None or cached[0] != repo_root:
-                        cached = (repo_root, WorkspaceReader(Path(expanded)))
-                        self._fs_readers[expanded] = cached
-                        while len(self._fs_readers) > _FS_READER_CACHE_SIZE:
-                            self._fs_readers.popitem(last=False)
-                    self._fs_readers.move_to_end(expanded)
-                    reader = cached[1]
-                with pr_resource.server_tracking(
-                    params.get("server_tracked"), params.get("default_pr_url")
+                reader = self._workspace_reader(expanded)
+                with (
+                    pr_resource.server_tracking(
+                        params.get("server_tracked"), params.get("default_pr_url")
+                    ),
+                    pr_resource.github_read_budget_scope(
+                        params.get("github_read_budget"), params.get("github_etag_reads")
+                    ),
                 ):
                     payload = self._dispatch_fs_op(reader, frame.op, frame.session_id, params)
         except WorkspaceReaderError as exc:
@@ -3784,6 +4774,7 @@ class HostProcess:
         """Discover directory or session skills in a worker thread."""
         from pathlib import Path
 
+        started = time.monotonic()
         try:
             if not frame.path or "\x00" in frame.path:
                 raise ValueError("path must be an absolute or tilde-prefixed directory")
@@ -3813,6 +4804,7 @@ class HostProcess:
                 error=str(exc),
             )
 
+        deadline_token = _skills_answer_deadline.set(started + _SKILLS_ANSWER_BUDGET_S)
         try:
             warnings: list[str] = []
             skills = self._skill_discovery.discover(frame, root, warnings=warnings)
@@ -3844,12 +4836,21 @@ class HostProcess:
                     errno=exc.errno if isinstance(exc, OSError) else None,
                 ),
             )
+            if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429:
+                return HostSkillsResultFrame(
+                    request_id=frame.request_id,
+                    status="failed",
+                    error_code="rate_limited",
+                    error="the server is rate limiting this host; try again shortly",
+                )
             return HostSkillsResultFrame(
                 request_id=frame.request_id,
                 status="failed",
                 error_code="discovery_failed",
                 error="skill discovery failed; see the host log",
             )
+        finally:
+            _skills_answer_deadline.reset(deadline_token)
 
     def _handle_harness_startup(
         self, frame: HostHarnessStartupFrame
@@ -3905,7 +4906,55 @@ class HostProcess:
             )
         return HostSkillContentResultFrame(request_id=frame.request_id, status="ok", skill=skill)
 
+    def _handle_set_mcp_server_enabled(
+        self, frame: HostSetMcpServerEnabledFrame
+    ) -> HostSetMcpServerEnabledResultFrame:
+        from omnigent.host.mcp_inventory import configured_mcp_servers, find_configured_server
+        from omnigent.mcp_disabled_servers import (
+            HARNESS_EXECUTORS,
+            DisabledServerWriteError,
+            ServerKey,
+            set_disabled,
+        )
+
+        def rejected(message: str) -> HostSetMcpServerEnabledResultFrame:
+            return HostSetMcpServerEnabledResultFrame(
+                frame.request_id, "failed", error=message, error_code="invalid_server"
+            )
+
+        if frame.harness not in HARNESS_EXECUTORS or frame.server == "omnigent":
+            return rejected("This MCP server cannot be toggled")
+        servers = configured_mcp_servers()
+        if any(
+            server.summary["harness"] == frame.harness
+            and server.summary["name"] == frame.server
+            and server.summary.get("managed") == "true"
+            for server in servers
+        ):
+            return rejected("Managed MCP servers cannot be toggled")
+        try:
+            server = find_configured_server(
+                frame.harness, frame.server, frame.plugin, frame.source_id, servers=servers
+            )
+        except LookupError:
+            return rejected("MCP server no longer exists or its source changed; refresh inventory")
+        try:
+            set_disabled(ServerKey(frame.harness, frame.server, frame.plugin), not frame.enabled)
+        except DisabledServerWriteError as exc:
+            return HostSetMcpServerEnabledResultFrame(
+                frame.request_id,
+                "failed",
+                error=str(exc),
+                error_code="io" if exc.code == "io" else "invalid_server",
+            )
+        summary = {**server.summary, "enabled": str(frame.enabled).lower(), "locked": "false"}
+        return HostSetMcpServerEnabledResultFrame(frame.request_id, "ok", server=summary)
+
     async def _handle_mcp_tools(self, frame: HostMcpToolsFrame) -> HostMcpToolsResultFrame:
+        if self._mcp_tools is None:
+            from omnigent.host.mcp_tools import HostMcpTools
+
+            self._mcp_tools = HostMcpTools()
         try:
             result = await self._mcp_tools.probe(
                 frame.harness, frame.server, frame.plugin, frame.source_id
@@ -3922,15 +4971,47 @@ class HostProcess:
         """Read the bound session bundle using this host's existing credentials."""
         from urllib.parse import quote
 
-        path = quote(frame.session_id or "", safe="")
-        return httpx.get(
-            f"{self._server_url}/v1/sessions/{path}/agent/contents",
-            headers=self._build_connect_headers(),
-            timeout=10.0,
-            # httpx's default context reads SSL_CERT_FILE eagerly and fails on a
-            # deleted bundle; verify like the host tunnel does instead.
-            verify=client_ssl_context(),
+        from omnigent.automations_availability import (
+            ACCEPTED_TOOL_GROUPS_HEADER,
+            NEGOTIATED_TOOL_GROUPS,
         )
+        from omnigent.util.http_retry import parse_retry_after, retry_wait_seconds
+
+        path = quote(frame.session_id or "", safe="")
+
+        def read(timeout: float) -> httpx.Response:
+            return httpx.get(
+                f"{self._server_url}/v1/sessions/{path}/agent/contents",
+                # This host parses every tool group, so it reads the bundle as written.
+                headers={
+                    **self._build_connect_headers(),
+                    ACCEPTED_TOOL_GROUPS_HEADER: ",".join(sorted(NEGOTIATED_TOOL_GROUPS)),
+                },
+                timeout=timeout,
+                # httpx's default context reads SSL_CERT_FILE eagerly and fails on a
+                # deleted bundle; verify like the host tunnel does instead.
+                verify=client_ssl_context(),
+            )
+
+        # A rate limiter refuses before the server reads anything, so wait a short limit
+        # out, Retry-After first. Waits and reads all end by the request's deadline.
+        deadline = _skills_answer_deadline.get()
+        if deadline is None:
+            deadline = time.monotonic() + _SKILLS_ANSWER_BUDGET_S
+        backoff = _RATE_LIMIT_BACKOFF_BASE_S
+        while True:
+            left = deadline - time.monotonic()
+            timeout = min(_SKILL_BUNDLE_READ_TIMEOUT_S, max(left, _SKILL_BUNDLE_MIN_READ_S))
+            response = read(timeout)
+            if response.status_code != 429:
+                return response
+            # Wait only if a read still fits after the wait.
+            room = deadline - time.monotonic() - _SKILL_BUNDLE_MIN_READ_S
+            hint = parse_retry_after(response.headers.get("retry-after")) or 0.0
+            if room <= 0 or hint > room:
+                return response
+            time.sleep(min(retry_wait_seconds(response, backoff=backoff, max_hint=room), room))
+            backoff *= 2
 
     async def _prewarm_model_options(self) -> bool:
         """
@@ -4001,12 +5082,19 @@ class HostProcess:
         :returns: The catalog listing, or ``None`` when unavailable.
         """
         from omnigent.harnesses.claude_native.main import (
+            PRELAUNCH_LIVE_DISCOVERY_MAX_AGE_S,
             claude_launch_catalog,
             resolve_native_claude_config,
+            reusing_live_claude_discovery,
         )
 
+        def _resolve_prelaunch_config():
+            # The picker polls; a recent live model discovery answers it.
+            with reusing_live_claude_discovery(PRELAUNCH_LIVE_DISCOVERY_MAX_AGE_S):
+                return resolve_native_claude_config(spec=None)
+
         try:
-            config = await asyncio.to_thread(resolve_native_claude_config, spec=None)
+            config = await asyncio.to_thread(_resolve_prelaunch_config)
             rows = await claude_launch_catalog(config)
         except Exception:  # no catalog, never a crash
             _logger.warning("Claude model catalog unavailable", exc_info=True)
@@ -4217,7 +5305,12 @@ class HostProcess:
                 limit=_coerce_int(params.get("limit", 500)),
             )
         if op == "github_info":
-            return r.github_info(session_id, cast("str | None", params.get("pr_url")))
+            return r.github_info(
+                session_id,
+                cast("str | None", params.get("pr_url")),
+                # Only a server that hides them from all but the owner asks for them.
+                account_rights=params.get("account_rights") is True,
+            )
         if op == "github_review_threads":
             return r.github_review_threads(
                 session_id,
@@ -4225,6 +5318,8 @@ class HostProcess:
                 str(params.get("after", "")),
                 str(params.get("head_sha", "")),
                 str(params.get("base_sha", "")),
+                # Only a server that hides them from all but the owner asks for them.
+                account_rights=params.get("account_rights") is True,
             )
         if op == "github_review_thread_comments":
             return r.github_review_thread_comments(
@@ -4232,9 +5327,15 @@ class HostProcess:
                 str(params.get("pr_url", "")),
                 str(params.get("thread_id", "")),
                 str(params.get("after", "")),
+                account_rights=params.get("account_rights") is True,
             )
         if op == "github_changes":
-            return r.github_changes(session_id, cast("str | None", params.get("pr_url")))
+            return r.github_changes(
+                session_id,
+                cast("str | None", params.get("pr_url")),
+                head_sha=cast("str | None", params.get("head_sha")),
+                base_sha=cast("str | None", params.get("base_sha")),
+            )
         if op == "github_diff":
             return r.github_file_diff(
                 cast("str | None", params.get("base")),
@@ -4251,6 +5352,25 @@ class HostProcess:
                 cast("str | None", params.get("pr_url")),
                 head_sha=cast("str | None", params.get("head_sha")),
                 base_sha=cast("str | None", params.get("base_sha")),
+            )
+        if op == "github_commits":
+            return r.github_commits(
+                session_id,
+                cast("str | None", params.get("pr_url")),
+                head_sha=cast("str | None", params.get("head_sha")),
+            )
+        if op == "github_commit_diff":
+            return r.github_commit_diff(
+                session_id,
+                cast("str | None", params.get("pr_url")),
+                commit_sha=cast("str | None", params.get("commit_sha")),
+            )
+        if op == "github_compare_diff":
+            return r.github_compare_diff(
+                session_id,
+                cast("str | None", params.get("pr_url")),
+                head_sha=cast("str | None", params.get("head_sha")),
+                from_sha=cast("str | None", params.get("from_sha")),
             )
         if op == "github_labels":
             return r.github_labels(session_id, cast("str | None", params.get("pr_url")))
@@ -4292,11 +5412,18 @@ class HostProcess:
                 error="workspace directory does not exist on host",
             )
         params = {**(frame.params or {}), "session_id": frame.session_id}
-        from omnigent.runner import pr_resource
+        from omnigent.runner import github_etag_reads, pr_resource
 
         try:
-            with pr_resource.server_tracking(
-                params.get("server_tracked"), params.get("default_pr_url")
+            with (
+                pr_resource.server_tracking(
+                    params.get("server_tracked"), params.get("default_pr_url")
+                ),
+                pr_resource.github_read_budget_scope(
+                    params.get("github_read_budget"), params.get("github_etag_reads")
+                ),
+                # A write may change a pull request in ways no ETag probe sees.
+                github_etag_reads.forgetting_after(),
             ):
                 payload = self._dispatch_fs_write_op(expanded, frame.op, params)
         except ValueError as exc:
@@ -4347,6 +5474,7 @@ class HostProcess:
                 str(params["session_id"]),
                 str(params["url"]),
                 str(params.get("action", "attach")),
+                reply=cast("str | None", params.get("reply")),
             )
         if op == "github_labels_update":
             return pr_resource.update_pr_labels(
@@ -4363,6 +5491,15 @@ class HostProcess:
                 pr_url=cast("str | None", params.get("pr_url")),
                 merge_method=params.get("merge_method"),
                 expected_head=params.get("expected_head"),
+            )
+        if op == "github_merge_as":
+            return pr_resource.merge_pr_as(
+                workspace,
+                session_id=cast("str | None", params.get("session_id")),
+                pr_url=cast("str | None", params.get("pr_url")),
+                merge_method=params.get("merge_method"),
+                expected_head=params.get("expected_head"),
+                account=params.get("account"),
             )
         if op == "github_disable_auto_merge":
             return pr_resource.disable_pr_auto_merge(
@@ -4731,6 +5868,7 @@ class HostProcess:
                 self._initialize_capabilities(),
                 name="host-capability-discovery",
             )
+            self._capability_init_task.add_done_callback(_log_capability_discovery_failure)
 
     async def _lifecycle_monitor_loop(self) -> None:
         """Self-terminate once this daemon no longer owns its registry record.
@@ -4844,6 +5982,13 @@ class HostProcess:
         self._suspend_task = asyncio.create_task(
             watch_for_resume(self._on_resume_from_suspend), name="host-suspend-watch"
         )
+        self._workspace_binding = self._bind_workspace_socket()
+        try:
+            await self._run_chrome_browser()
+        except Exception:
+            _logger.exception("Could not start the host-owned Chrome")
+            with contextlib.suppress(Exception):
+                await self._turn_chrome_browser_off()
         # Warm the runner zygote now: start() blocks on its one-time import
         # of the runner graph (~1-2s), which otherwise lands inside the first
         # session launch of the daemon's life. Best-effort — a failure
@@ -4854,19 +5999,19 @@ class HostProcess:
                 name="host-zygote-prestart",
             )
         backoff = _RECONNECT_BASE_S
+        rate_limit_backoff = 0.0
         try:
-            # Warm the pre-launch model listings once for the host lifetime so a
-            # first picker or launch can use the shared store instead of waiting
-            # on a harness probe. This is independent of any one server tunnel:
-            # reconnecting must not discard useful cold-start work.
-            self._ensure_model_options_prewarm()
-            self._start_capability_discovery()
+            self._deferred_warmup_task = asyncio.create_task(
+                self._warm_up_after_first_dial(), name="host-deferred-warmup"
+            )
+            self._deferred_warmup_task.add_done_callback(_log_deferred_warmup_failure)
             while True:
                 if self._lifecycle_lost.is_set():
                     break
                 try:
                     await self._connect_and_serve()
                     backoff = _RECONNECT_BASE_S
+                    rate_limit_backoff = 0.0
                 except (KeyboardInterrupt, asyncio.CancelledError):
                     break
                 except HostConnectError:
@@ -4875,6 +6020,7 @@ class HostProcess:
                     # ``run_host_process`` can fail loud.
                     raise
                 except Exception as exc:
+                    self._first_dial_settled.set()
                     if self._lifecycle_lost.is_set():
                         # The lifecycle monitor aborted the tunnel to retire this
                         # stale daemon; the resulting disconnect is expected, so
@@ -4888,10 +6034,10 @@ class HostProcess:
                         # riding out a messy restart isn't killed by
                         # redirects accumulated across unrelated errors.
                         self._login_redirect_streak = 0
-                    if not (
+                    if not self._ever_connected and not (
                         isinstance(exc, InvalidStatus) and exc.response.status_code in (401, 403)
                     ):
-                        # Keep the refresh window limited to consecutive auth rejections.
+                        # Keep a fresh host's refresh window to consecutive auth rejections.
                         self._auth_retry_streak = 0
                     if not (isinstance(exc, InvalidStatus) and exc.response.status_code == 404):
                         # The 404 streak counts CONSECUTIVE restart-window
@@ -4900,7 +6046,13 @@ class HostProcess:
                     # Refused on loopback is decisive: nothing listens on the
                     # port and no network path can heal it, so bound the
                     # retries. Remote refusals retry forever (outages recover).
-                    if _connection_refused(exc) and _url_is_loopback(self._server_url):
+                    refused = _connection_refused(exc)
+                    first_refusal = refused and self._refused_since is None
+                    if not refused:
+                        self._refused_since = None
+                    elif first_refusal:
+                        self._refused_since = time.monotonic()
+                    if refused and _url_is_loopback(self._server_url):
                         self._refused_streak += 1
                         if self._refused_streak >= _LOOPBACK_REFUSED_FATAL_ATTEMPTS:
                             _logger.error(
@@ -4999,32 +6151,96 @@ class HostProcess:
                             # gently instead of twice a second forever.
                             classified_recycle = False
                     recycle = woke or classified_recycle
-                    wait_s = _RECONNECT_BASE_S if recycle else backoff
-                    _logger.warning(
+                    rate_limited, hint_s = websocket_rate_limit_hint(exc)
+                    if self._conn_frame_received:
+                        # A tunnel that carried frames worked, so a later limit starts over.
+                        rate_limit_backoff = 0.0
+                    if rate_limited:
+                        rate_limit_backoff = min(
+                            max(rate_limit_backoff * 2, _RATE_LIMIT_BACKOFF_BASE_S),
+                            _RATE_LIMIT_BACKOFF_CAP_S,
+                        )
+                        wait_s = rate_limit_backoff * (1 + random.random()) / 2
+                        if hint_s is not None:
+                            # The hint is a floor: a repeated short hint still backs off.
+                            wait_s = max(
+                                wait_s,
+                                min(hint_s, _RATE_LIMIT_MAX_HINT_S)
+                                * (1 + random.random() * _RATE_LIMIT_HINT_JITTER),
+                            )
+                    elif woke:
+                        wait_s = _RECONNECT_BASE_S
+                    elif recycle:
+                        wait_s = random.uniform(
+                            _RECONNECT_BASE_S, _RECONNECT_BASE_S * _RECYCLE_SPREAD_FACTOR
+                        )
+                    else:
+                        wait_s = backoff * (1 + random.random() * _RECONNECT_JITTER)
+                    if (
+                        self._ever_connected
+                        and isinstance(exc, InvalidStatus)
+                        and exc.response.status_code in (401, 403)
+                    ):
+                        # Retry the first refusal promptly, then back off for as long as the
+                        # refusals last. A fresh host keeps its quick failure after a few.
+                        auth_wait_s = tunnel_auth_retry_delay_s(self._auth_retry_streak)
+                        if auth_wait_s is not None:
+                            wait_s = auth_wait_s
+                            self._print_sign_in_required(exc.response.status_code, wait_s)
+                    log_level = logging.WARNING
+                    if not recycle and self._refused_since is not None:
+                        refused_window_s = (
+                            _REFUSED_PROMPT_WINDOW_LOOPBACK_S
+                            if _url_is_loopback(self._server_url)
+                            else _REFUSED_PROMPT_WINDOW_REMOTE_S
+                        )
+                        refused_for_s = time.monotonic() - self._refused_since
+                        if refused_for_s < refused_window_s:
+                            wait_s = min(
+                                wait_s,
+                                _REFUSED_RETRY_S * (1 + random.random() * _RECONNECT_JITTER),
+                            )
+                            if not first_refusal:
+                                # One warning per outage; the prompt retries would flood the log.
+                                log_level = logging.DEBUG
+                    if rate_limited:
+                        suffix = " (rate limited by the server)"
+                        if rate_limit_backoff == _RATE_LIMIT_BACKOFF_BASE_S:
+                            # Once per limit, so a foreground `omnigent host` isn't silent.
+                            _print_host_status(
+                                "⚠ The server is rate limiting this host's connection. "
+                                f"Retrying in {wait_s:.1f}s; this recovers automatically.",
+                                stderr=True,
+                            )
+                    elif woke:
+                        suffix = " (resumed from suspend — prompt reconnect)"
+                    else:
+                        suffix = " (recycle — prompt reconnect)" if recycle else ""
+                    _logger.log(
+                        log_level,
                         "Host tunnel disconnected: %s. Reconnecting in %.1fs%s",
                         exc,
                         wait_s,
-                        " (resumed from suspend — prompt reconnect)"
-                        if woke
-                        else (" (recycle — prompt reconnect)" if recycle else ""),
+                        suffix,
                     )
                     # Interruptible backoff: wake early if the lifecycle
                     # monitor loses ownership mid-backoff so the top-of-loop
                     # check breaks instead of reconnecting one more time.
                     with contextlib.suppress(asyncio.TimeoutError):
                         await asyncio.wait_for(self._lifecycle_lost.wait(), timeout=wait_s)
-                    import random
-
                     if recycle:
                         backoff = _RECONNECT_BASE_S
-                    else:
-                        backoff = min(
-                            backoff * 2 * (1 + random.random() * _RECONNECT_JITTER),
-                            _RECONNECT_CAP_S,
-                        )
+                    elif not rate_limited:
+                        backoff = min(backoff * 2, _RECONNECT_CAP_S)
         except (KeyboardInterrupt, asyncio.CancelledError):
             pass
         finally:
+            # Stop the warm-up first so it cannot start a prewarm during teardown.
+            if self._deferred_warmup_task is not None:
+                self._deferred_warmup_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await self._deferred_warmup_task
+                self._deferred_warmup_task = None
             model_options_prewarm_task = self._model_options_prewarm_task
             if model_options_prewarm_task is not None:
                 model_options_prewarm_task.cancel()
@@ -5056,6 +6272,19 @@ class HostProcess:
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await self._suspend_task
                 self._suspend_task = None
+            if self._workspace_socket_task is not None:
+                self._workspace_socket_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await self._workspace_socket_task
+                self._workspace_socket_task = None
+            if self._workspace_socket is not None:
+                await self._workspace_socket.stop()
+                self._workspace_socket = None
+            elif self._workspace_binding is not None:
+                self._workspace_binding.discard()
+            self._workspace_binding = None
+            # After the socket stops, so no request is left to ask for the stores again.
+            await _close_working_copy_snapshots()
             if self._lifecycle_task is not None:
                 self._lifecycle_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -5066,6 +6295,11 @@ class HostProcess:
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await self._capability_init_task
                 self._capability_init_task = None
+            if self._owner_lookup_task is not None:
+                self._owner_lookup_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await self._owner_lookup_task
+                self._owner_lookup_task = None
             if self._zygote_prestart_task is not None:
                 self._zygote_prestart_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -5077,6 +6311,12 @@ class HostProcess:
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await watcher
             self._cleanup_runners()
+            if self._chrome_profile_setup is not None:
+                with contextlib.suppress(Exception):
+                    await self._chrome_profile_setup.close()
+            if self._chrome_browser is not None:
+                with contextlib.suppress(Exception):
+                    await self._chrome_browser.stop()
             # Final drain: _cleanup_runners has just reaped the tracked
             # runners via Popen, so any of their still-orphaned tool
             # grandchildren are now reapable and no tracked pid can be stolen.
@@ -5155,6 +6395,12 @@ class HostProcess:
         # Fresh per-connection markers for the silent-connect streak.
         self._conn_upgrade_accepted = False
         self._conn_frame_received = False
+        if self._server_still_ours is not None and not self._server_still_ours():
+            # Our local server exited; another data dir's server may now own the
+            # port, and registering there steals that host's same-name row.
+            raise ConnectionRefusedError(
+                errno.ECONNREFUSED, f"the local server at {self._server_url} is no longer running"
+            )
         url = self._tunnel_url()
         # Credential discovery may invoke the Databricks CLI. Keep it off the
         # event loop so startup capability discovery can make progress at the
@@ -5167,17 +6413,20 @@ class HostProcess:
         # (no OpenSSL default cert path), which fails handshake verification.
         # ``ssl=None`` for ws:// is the library default (no TLS).
         ssl_ctx = client_ssl_context() if url.startswith("wss://") else None
+        # websockets adds its own User-Agent on top of additional_headers; send only ours.
+        ws_headers = dict(headers)
+        from omnigent.telemetry.request_headers import pop_client_user_agent
+
+        user_agent = pop_client_user_agent(ws_headers)
+        open_timeout = self._open_timeout_s
         try:
             ws_cm = websockets.asyncio.client.connect(
                 url,
-                additional_headers=headers,
+                additional_headers=ws_headers,
+                user_agent_header=user_agent,
                 max_size=100 * 1024 * 1024,
                 ssl=ssl_ctx,
-                open_timeout=(
-                    _RECONNECT_OPEN_TIMEOUT_S
-                    if self._ever_connected
-                    else _INITIAL_CONNECT_OPEN_TIMEOUT_S
-                ),
+                open_timeout=open_timeout,
                 # Align the host->server tunnel's protocol keepalive to the same
                 # 90 s app-level budget as the runner tunnel (not the 20 s library
                 # default that drops a busy-but-healthy tunnel with 1011 — #1116).
@@ -5186,6 +6435,9 @@ class HostProcess:
                 ping_timeout=TUNNEL_KEEPALIVE_PING_TIMEOUT_S,
             )
             ws = await ws_cm.__aenter__()
+        except TimeoutError:
+            self._open_timeout_s = min(open_timeout * 2, _OPEN_TIMEOUT_CAP_S)
+            raise
         except (InvalidURI, InvalidStatus) as exc:
             if isinstance(exc, InvalidURI) or exc.response.status_code in (401, 403):
                 # Rediscover repaired credentials instead of reusing a rejected SDK cache.
@@ -5198,6 +6450,12 @@ class HostProcess:
             if fatal is not None:
                 raise fatal from exc
             raise
+        upgrade_response = getattr(ws, "response", None)
+        self._server_capabilities = parse_server_capabilities(
+            upgrade_response.headers.get(SERVER_CAPABILITIES_HEADER)
+            if upgrade_response is not None
+            else None
+        )
         # An accepted upgrade proves the credentials work: login redirects
         # from here on are server restarts, not an unauthenticated host.
         reconnect = self._ever_connected
@@ -5205,11 +6463,13 @@ class HostProcess:
         self._login_redirect_streak = 0
         self._auth_retry_streak = 0
         self._refused_streak = 0
+        self._refused_since = None
         self._transient_404_streak = 0
         self._conn_upgrade_accepted = True
         # A completed upgrade proves the endpoint healthy — the next drop's
         # prompt reconnect is wanted again.
         self._recycle_streak = 0
+        self._open_timeout_s = _RECONNECT_OPEN_TIMEOUT_S
         record_websocket_connected("host", reconnect=reconnect)
         connection_id = uuid.uuid4().hex
         connected_at = time.monotonic()
@@ -5237,7 +6497,7 @@ class HostProcess:
         disconnect_error: BaseException | None = None
         try:
             async with diagnostics.monitoring(report_diagnostics, connection_id=connection_id):
-                await self._ensure_owner_user_id(headers=headers)
+                self._start_owner_lookup(headers)
                 _logger.info(
                     "Host tunnel connected",
                     extra=debug_event(
@@ -5311,6 +6571,15 @@ class HostProcess:
             # ``async with`` this replaced; the manual enter is only so the
             # upgrade-time exception can be classified above.
             await ws_cm.__aexit__(*sys.exc_info())
+
+    def _start_owner_lookup(self, headers: dict[str, str]) -> None:
+        """Resolve the owner off the registration path; one lookup is shared across reconnects."""
+        if self._owner_user_id is not None:
+            return
+        if self._owner_lookup_task is None or self._owner_lookup_task.done():
+            self._owner_lookup_task = asyncio.create_task(
+                self._ensure_owner_user_id(headers=headers), name="host-owner-lookup"
+            )
 
     async def _ensure_owner_user_id(self, *, headers: dict[str, str] | None = None) -> None:
         """Resolve this host's owning user once and publish it for attribution.
@@ -5445,6 +6714,10 @@ class HostProcess:
             return self._tunnel_diagnostics[1]
         return None
 
+    def _encode_frame(self, frame: HostFrame) -> str:
+        """Encode *frame* in the readiness vocabulary the connected server accepts."""
+        return encode_host_frame(frame_for_server(frame, self._server_capabilities))
+
     async def _send_text(self, ws: websockets.asyncio.client.ClientConnection, data: str) -> None:
         diagnostics = self._diagnostics_for(ws)
         if diagnostics is None:
@@ -5455,10 +6728,12 @@ class HostProcess:
     async def _serve_frames(
         self, ws: websockets.asyncio.client.ClientConnection, *, connection_id: str | None = None
     ) -> None:
-        """Wait for bounded startup discovery, register, then service the connection."""
-        self._start_capability_discovery()
-        if self._capability_init_task is not None:
-            await asyncio.shield(self._capability_init_task)
+        """Register at once, then service the connection.
+
+        Startup capability discovery runs in the background, started only
+        after the hello so its probes cannot delay registration; the readiness
+        loop publishes its result as soon as it finishes.
+        """
         _tel_opt_out = False
         try:
             from omnigent.telemetry.client import is_disabled as _tel_disabled
@@ -5474,6 +6749,8 @@ class HostProcess:
                 _tel_install_id = _get_install_id()
         except Exception:  # noqa: BLE001
             pass
+        # A server that no longer sends the setting must not inherit the last one's.
+        self._chrome_profile_setup_json = None
         hello = HostHelloFrame(
             version=VERSION,
             frame_protocol_version=1,
@@ -5487,19 +6764,42 @@ class HostProcess:
             installation_id=_tel_install_id,
             capabilities=list(HOST_CAPABILITIES),
             connection_id=connection_id,
+            workspace_socket=str(binding.path) if (binding := self._workspace_binding) else None,
+            workspace_token_key=binding.token_key if binding else None,
+            recover_interrupted_sessions=self._recover_interrupted_sessions,
+            workspace_file_mentions=self._workspace_file_mentions,
+            # First hello only: a reconnect's age says nothing about startup.
+            process_age_ms=None if self._hello_sent else _proc.process_age_ms(),
         )
         try:
-            encoded_hello = encode_host_frame(hello)
+            encoded_hello = self._encode_frame(hello)
         except Exception as exc:
             raise HostConnectError(f"Could not encode host.hello: {exc}") from exc
-        await self._send_text(ws, encoded_hello)
+        try:
+            await self._send_text(ws, encoded_hello)
+        except ConnectionClosed:
+            # A server refusing this host can close before reading the hello; its reason
+            # is still queued, and the receive loop below would never run to read it.
+            await self._raise_queued_connection_error(ws)
+            raise
+        self._hello_sent = True
+        self._first_dial_settled.set()
+        self._start_capability_discovery()
         # A completed failed boot probe gets another best-effort chance only
         # after registration reaches the server. Keeping this out of the outer
         # connection-attempt loop avoids repeatedly spawning native probes while
         # the server is offline. Successful or in-flight work is retained.
-        self._ensure_model_options_prewarm()
+        if self._model_options_prewarm_task is not None:
+            self._ensure_model_options_prewarm()
         self._ws = ws
-        readiness_task = asyncio.create_task(self._harness_readiness_loop(ws))
+        disk_status_task = asyncio.create_task(self._disk_status_loop(ws))
+        readiness_task = asyncio.create_task(
+            self._harness_readiness_loop(
+                ws, published=(hello.configured_harnesses, hello.gateway_inference)
+            )
+        )
+        recovery_task = asyncio.create_task(self._session_recovery_loop(ws))
+        credential_probe_task = asyncio.create_task(self._credential_probe_loop())
         try:
             # Reports raised while disconnected must wait until registration;
             # the server cannot route them before this connection owns the host.
@@ -5542,29 +6842,108 @@ class HostProcess:
         finally:
             if (diagnostics := self._diagnostics_for(ws)) is not None:
                 diagnostics.freeze()
+            disk_status_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await disk_status_task
+            recovery_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await recovery_task
             readiness_task.cancel()
+            credential_probe_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await readiness_task
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await credential_probe_task
             await self._cancel_all_harness_logins()
+
+    def _remember_disk_path(self, path: Path) -> None:
+        if (
+            SERVER_CAP_DISK_STATUS in self._server_capabilities
+            and len(self._disk_paths) < DISK_STATUS_MAX_VOLUMES
+        ):
+            self._disk_paths.add(path)
+
+    async def _disk_status_loop(
+        self,
+        ws: websockets.asyncio.client.ClientConnection,
+    ) -> None:
+        """Report free disk space on connect and every few minutes, to a server that reads it."""
+        from omnigent.host.disk_status import (
+            DISK_STATUS_INTERVAL_S,
+            host_disk_paths,
+            read_disk_volumes,
+        )
+
+        if SERVER_CAP_DISK_STATUS not in self._server_capabilities:
+            return
+        while True:
+            paths = list(self._disk_paths)
+            try:
+                volumes = await asyncio.to_thread(read_disk_volumes, [*host_disk_paths(), *paths])
+                self._disk_paths.difference_update(paths)
+                for volume in volumes:
+                    self._remember_disk_path(Path(volume.path))
+            except Exception:
+                _logger.exception("Host disk status probe failed")
+                volumes = []
+            if volumes:
+                await self._send_text(ws, self._encode_frame(HostDiskStatusFrame(volumes=volumes)))
+            await asyncio.sleep(DISK_STATUS_INTERVAL_S)
+
+    async def _session_recovery_loop(self, ws: websockets.asyncio.client.ClientConnection) -> None:
+        """Only opted-in hosts request recovery after their local state is ready."""
+        from omnigent.session_recovery import RECOVERY_RETRY_S
+
+        if not self._recover_interrupted_sessions:
+            return
+        while True:
+            await self._send_text(
+                ws,
+                encode_host_frame(
+                    HostRecoverSessionsFrame(
+                        runners=self._alive_runner_ids(),
+                    )
+                ),
+            )
+            await asyncio.sleep(RECOVERY_RETRY_S)
 
     async def _harness_readiness_loop(
         self,
         ws: websockets.asyncio.client.ClientConnection,
+        *,
+        published: tuple[dict[str, HarnessAvailability] | None, dict[str, bool] | None]
+        | None = None,
     ) -> None:
-        """Refresh advisory capabilities without endangering the tunnel."""
-        published_configured = self._configured_harnesses
-        published_gateway = self._gateway_inference
+        """Refresh advisory capabilities without endangering the tunnel.
+
+        :param published: Readiness and gateway backing the hello already
+            reported; defaults to the current snapshot.
+        """
+        published_configured, published_gateway = (
+            published
+            if published is not None
+            else (self._configured_harnesses, self._gateway_inference)
+        )
         loop = asyncio.get_running_loop()
         next_quick = loop.time() + HARNESS_READINESS_REFRESH_INTERVAL_S
         next_full = loop.time() + HARNESS_READINESS_FULL_REFRESH_INTERVAL_S
+        # Publish startup discovery as soon as it lands rather than on the next tick.
+        startup_task = self._capability_init_task
         while True:
-            await asyncio.sleep(max(0.0, min(next_quick, next_full) - loop.time()))
+            publish_startup = False
+            if startup_task is not None:
+                # Also covers discovery that finished while the hello was sent.
+                publish_startup = True
+                await asyncio.wait({startup_task})
+            else:
+                await asyncio.sleep(max(0.0, min(next_quick, next_full) - loop.time()))
+            startup_task = None
             now = loop.time()
             generation = self._capability_generation
             configured = self._configured_harnesses
             gateway = self._gateway_inference
-            refresh_full = configured is None or now >= next_full
-            if now >= next_quick:
+            refresh_full = not publish_startup and (configured is None or now >= next_full)
+            if not publish_startup and now >= next_quick:
                 next_quick = now + HARNESS_READINESS_REFRESH_INTERVAL_S
                 if not refresh_full and configured is not None:
                     try:
@@ -5585,12 +6964,14 @@ class HostProcess:
                     self._replace_capabilities(new_configured, new_gateway)
             configured = self._configured_harnesses
             gateway = self._gateway_inference
+            # Gateway backing without readiness waits: the readiness frame needs
+            # readiness, which the next refresh or the next hello supplies.
             if configured is not None and (
                 configured != published_configured or gateway != published_gateway
             ):
                 await self._send_text(
                     ws,
-                    encode_host_frame(
+                    self._encode_frame(
                         HostHarnessReadinessFrame(
                             configured_harnesses=configured,
                             harness_accounts=self._harness_accounts,
@@ -5616,6 +6997,54 @@ class HostProcess:
             return
         if isinstance(frame, HostConnectionErrorFrame):
             self._raise_connection_error(frame)
+
+    async def _raise_queued_connection_error(
+        self, ws: websockets.asyncio.client.ClientConnection
+    ) -> None:
+        """Raise for a connection-error frame the server sent before closing *ws*, if any."""
+        with contextlib.suppress(ConnectionClosed):
+            while True:
+                raw = await ws.recv()
+                if isinstance(raw, str):
+                    self._raise_connection_error_from_raw(raw)
+
+    async def _serve_workspace_call(
+        self, ws: websockets.asyncio.client.ClientConnection, frame: HostWorkspaceCallFrame
+    ) -> None:
+        """Answer a workspace call, kept findable by its request id until it ends."""
+        from omnigent.host.workspace_service import serve_tunnel_call
+
+        key = (id(ws), frame.request_id)
+        task = asyncio.current_task()
+        if task is not None:
+            self._workspace_calls[key] = (frame.method, task)
+        try:
+            # Closed on cancel too, so a stopped read releases what it holds.
+            async with contextlib.aclosing(
+                serve_tunnel_call(self._workspace_reader, frame)
+            ) as replies:
+                # Reply per message so a long ReadFile stays within the per-reply timeout.
+                async for reply in replies:
+                    await self._send_text(ws, self._encode_frame(reply))
+        finally:
+            if self._workspace_calls.get(key, (None, None))[1] is task:
+                del self._workspace_calls[key]
+
+    def _cancel_workspace_call(
+        self, ws: websockets.asyncio.client.ClientConnection, frame: HostWorkspaceCancelFrame
+    ) -> None:
+        """Stop a streaming read whose caller left; anything else runs on to its end."""
+        from omnigent.host.workspace_methods import CANCELLABLE_STREAMS
+
+        call = self._workspace_calls.get((id(ws), frame.request_id))
+        if call is None:
+            _logger.debug("No workspace call %s to cancel", frame.request_id)
+            return
+        method, task = call
+        if method not in CANCELLABLE_STREAMS:
+            _logger.debug("Workspace call %s (%s) can't be cancelled", frame.request_id, method)
+            return
+        task.cancel()
 
     def _start_frame_task(self, ws: websockets.asyncio.client.ClientConnection, raw: str) -> None:
         """Handle one inbound frame on its own task, off the receive loop.
@@ -5782,7 +7211,7 @@ class HostProcess:
                 completion.set_result(None)
             if launch_result is not None:
                 try:
-                    await self._send_text(ws, encode_host_frame(launch_result))
+                    await self._send_text(ws, self._encode_frame(launch_result))
                 except ConnectionClosed:
                     if launch_fault is None:
                         raise
@@ -5795,19 +7224,30 @@ class HostProcess:
                 raise launch_fault
         elif isinstance(frame, HostStopRunnerFrame):
             async with self._runner_lifecycle_lock:
-                stop_result = await self._handle_stop(frame)
-            await self._send_text(ws, encode_host_frame(stop_result))
+                stopping_handle = self._claim_runner_for_stop(frame)
+            stop_result = await self._finish_stop(frame, stopping_handle)
+            await self._send_text(ws, self._encode_frame(stop_result))
         elif isinstance(frame, HostRunnerStatusFrame):
-            await self._send_text(ws, encode_host_frame(await self._handle_runner_status(frame)))
+            await self._send_text(ws, self._encode_frame(await self._handle_runner_status(frame)))
         elif isinstance(frame, HostStatFrame):
-            await self._send_text(ws, encode_host_frame(self._handle_stat(frame)))
+            # Even a single metadata lookup can block on a mounted filesystem.
+            stat_result = await asyncio.to_thread(self._handle_stat, frame)
+            await self._send_text(ws, self._encode_frame(stat_result))
         elif isinstance(frame, HostListDirFrame):
             # Stat-ing every entry can be slow on large or network-backed
             # directories; keep the tunnel's event loop free meanwhile.
             list_result = await asyncio.to_thread(self._handle_list_dir, frame)
-            await self._send_text(ws, encode_host_frame(list_result))
+            await self._send_text(ws, self._encode_frame(list_result))
         elif isinstance(frame, HostCreateDirFrame):
-            await self._send_text(ws, encode_host_frame(self._handle_create_dir(frame)))
+            create_dir_result = await asyncio.to_thread(self._handle_create_dir, frame)
+            await self._send_text(ws, self._encode_frame(create_dir_result))
+        elif isinstance(frame, HostCloneRepositoryFrame):
+            # git runs for minutes; the owned-subprocess guard keeps the orphan
+            # reaper from collecting its exit status.
+            clone_result = await self._run_host_subprocess_in_thread(
+                lambda: clone_repository(frame)
+            )
+            await self._send_text(ws, self._encode_frame(clone_result))
         elif isinstance(frame, HostInstallHarnessFrame):
             # The installer shells out (npm) and can run for minutes, so run
             # it off the event loop and reply when it completes.
@@ -5819,11 +7259,35 @@ class HostProcess:
                     install_result.configured_harnesses,
                     install_result.gateway_inference,
                 )
-            await self._send_text(ws, encode_host_frame(install_result))
+            await self._send_text(ws, self._encode_frame(install_result))
         elif isinstance(frame, HostProbeAccountsFrame):
             await self._send_text(
                 ws,
-                encode_host_frame(await self._handle_probe_harness_accounts(frame)),
+                self._encode_frame(await self._handle_probe_harness_accounts(frame)),
+            )
+        elif isinstance(frame, HostChromeProfileSetupSettingsFrame):
+            self._chrome_profile_setup_json = json.dumps(frame.profile_setup)
+        elif isinstance(frame, HostChromeProfileSetupConfigFrame):
+            await self._send_text(
+                ws, self._encode_frame(await self._handle_chrome_profile_setup_config(frame))
+            )
+        elif isinstance(frame, HostChromeCopySignInsFrame):
+            await self._send_text(
+                ws, self._encode_frame(await self._handle_chrome_copy_sign_ins(frame))
+            )
+        elif isinstance(frame, HostChromeBrowserConfigFrame):
+            await self._send_text(
+                ws, self._encode_frame(await self._handle_chrome_browser_config(frame))
+            )
+        elif isinstance(
+            frame,
+            HostChromeProfileSetupFrame
+            | HostChromeProfileSetupCancelFrame
+            | HostChromeProfileSetupStatusFrame
+            | HostChromeProfileResetFrame,
+        ):
+            await self._send_text(
+                ws, self._encode_frame(await self._handle_chrome_profile_frame(frame))
             )
         elif isinstance(frame, HostRefreshHarnessesFrame):
             refresh_result = await self._handle_refresh_harnesses(frame)
@@ -5832,21 +7296,21 @@ class HostProcess:
                     refresh_result.configured_harnesses,
                     refresh_result.gateway_inference,
                 )
-            await self._send_text(ws, encode_host_frame(refresh_result))
+            await self._send_text(ws, self._encode_frame(refresh_result))
         elif isinstance(frame, HostHarnessLoginFrame):
             await self._send_text(
                 ws,
-                encode_host_frame(await self._handle_harness_login(ws, frame)),
+                self._encode_frame(await self._handle_harness_login(ws, frame)),
             )
         elif isinstance(frame, HostHarnessLoginCancelFrame):
             await self._send_text(
                 ws,
-                encode_host_frame(await self._handle_harness_login_cancel(frame)),
+                self._encode_frame(await self._handle_harness_login_cancel(frame)),
             )
         elif isinstance(frame, HostHarnessLogoutFrame):
             await self._send_text(
                 ws,
-                encode_host_frame(await self._handle_harness_logout(frame)),
+                self._encode_frame(await self._handle_harness_logout(frame)),
             )
         elif isinstance(frame, HostStoreSecretFrame):
             # The credential write touches the OS keychain / config file, so run
@@ -5859,45 +7323,57 @@ class HostProcess:
                     secret_result.configured_harnesses,
                     secret_result.gateway_inference,
                 )
-            await self._send_text(ws, encode_host_frame(secret_result))
+            await self._send_text(ws, self._encode_frame(secret_result))
         elif isinstance(frame, HostDetectCredentialsFrame):
             # Ambient detection may probe files / a localhost socket, so run it
             # off the event loop.
             credentials_result = await asyncio.to_thread(self._handle_detect_credentials, frame)
-            await self._send_text(ws, encode_host_frame(credentials_result))
+            await self._send_text(ws, self._encode_frame(credentials_result))
         elif isinstance(frame, HostCreateWorktreeFrame):
-            await self._send_text(ws, encode_host_frame(await self._handle_create_worktree(frame)))
+            self._remember_disk_path(Path(frame.repo_path).expanduser().parent)
+            await self._send_text(
+                ws, self._encode_frame(await self._handle_create_worktree(frame))
+            )
         elif isinstance(frame, HostRemoveWorktreeFrame):
-            await self._send_text(ws, encode_host_frame(await self._handle_remove_worktree(frame)))
+            await self._send_text(
+                ws, self._encode_frame(await self._handle_remove_worktree(frame))
+            )
         elif isinstance(frame, HostListWorktreesFrame):
-            await self._send_text(ws, encode_host_frame(await self._handle_list_worktrees(frame)))
+            await self._send_text(ws, self._encode_frame(await self._handle_list_worktrees(frame)))
+        elif isinstance(frame, HostWorkspaceCallFrame):
+            await self._serve_workspace_call(ws, frame)
+        elif isinstance(frame, HostWorkspaceCancelFrame):
+            self._cancel_workspace_call(ws, frame)
         elif isinstance(frame, HostFsRequestFrame):
             # Git status and directory walks can block, so run the read
             # off the event loop and reply when it completes.
             fs_result = await asyncio.to_thread(self._handle_fs_request, frame)
-            await self._send_text(ws, encode_host_frame(fs_result))
+            await self._send_text(ws, self._encode_frame(fs_result))
         elif isinstance(frame, HostFsWriteFrame):
             # gh/git writes can block; run off the event loop and reply back.
             fs_write_result = await asyncio.to_thread(self._handle_fs_write, frame)
-            await self._send_text(ws, encode_host_frame(fs_write_result))
+            await self._send_text(ws, self._encode_frame(fs_write_result))
         elif isinstance(frame, HostSkillsFrame):
             skills_result = await asyncio.to_thread(self._handle_skills, frame)
-            await self._send_text(ws, encode_host_frame(skills_result))
+            await self._send_text(ws, self._encode_frame(skills_result))
         elif isinstance(frame, HostPluginsFrame):
             plugins_result = await asyncio.to_thread(self._handle_plugins, frame)
-            await self._send_text(ws, encode_host_frame(plugins_result))
+            await self._send_text(ws, self._encode_frame(plugins_result))
         elif isinstance(frame, HostSkillContentFrame):
             content_result = await asyncio.to_thread(self._handle_skill_content, frame)
-            await self._send_text(ws, encode_host_frame(content_result))
+            await self._send_text(ws, self._encode_frame(content_result))
+        elif isinstance(frame, HostSetMcpServerEnabledFrame):
+            enabled_result = await asyncio.to_thread(self._handle_set_mcp_server_enabled, frame)
+            await self._send_text(ws, self._encode_frame(enabled_result))
         elif isinstance(frame, HostMcpToolsFrame):
             tools_result = await self._handle_mcp_tools(frame)
-            await self._send_text(ws, encode_host_frame(tools_result))
+            await self._send_text(ws, self._encode_frame(tools_result))
         elif isinstance(frame, HostHarnessStartupFrame):
             startup_result = await asyncio.to_thread(self._handle_harness_startup, frame)
-            await self._send_text(ws, encode_host_frame(startup_result))
+            await self._send_text(ws, self._encode_frame(startup_result))
         elif isinstance(frame, HostMcpServersFrame):
             mcp_result = await asyncio.to_thread(self._handle_mcp_servers, frame)
-            await self._send_text(ws, encode_host_frame(mcp_result))
+            await self._send_text(ws, self._encode_frame(mcp_result))
         elif isinstance(frame, HostModelOptionsFrame):
             # Every dispatched frame already runs on its own task (see
             # _start_frame_task), so a cold harness probe here cannot stall
@@ -5912,7 +7388,7 @@ class HostProcess:
                     status="failed",
                     error=f"model options resolution crashed for {frame.harness!r}",
                 )
-            await self._send_text(ws, encode_host_frame(options_result))
+            await self._send_text(ws, self._encode_frame(options_result))
         elif isinstance(frame, (HostImportLocalFrame, HostImportLocalByIdFrame)):
             # Streams one host.import_local_session per session (reads run off the
             # event loop inside), then a terminal host.import_local_done.
@@ -5997,6 +7473,34 @@ def _generate_ucode_configs() -> None:
     )
 
 
+def _runner_zygote_enabled() -> bool:
+    """Whether runners fork from the zygote: POSIX, unless the opt-out env var is falsy."""
+    optout = os.environ.get(ZYGOTE_ENABLED_ENV_VAR)
+    return IS_POSIX and not (optout is not None and not env_truthy(optout))
+
+
+def _prestart_runner_zygote() -> ZygoteManager | None:
+    """Begin starting the runner zygote on a background thread.
+
+    Lets the zygote's import overlap startup work that waits on the network.
+    A failed start is left for :meth:`HostProcess._ensure_zygote_started` to
+    retry and, if it fails again, to latch the direct-spawn fallback.
+
+    :returns: The manager to hand to :class:`HostProcess`, or ``None`` when the
+        zygote is disabled.
+    """
+    if not _runner_zygote_enabled():
+        return None
+    zygote = ZygoteManager()
+
+    def start() -> None:
+        with contextlib.suppress(ZygoteUnavailable):
+            zygote.start()
+
+    threading.Thread(target=start, name="host-zygote-prestart", daemon=True).start()
+    return zygote
+
+
 def run_host_process(
     server_url: str,
     config_path: Path | None = None,
@@ -6004,6 +7508,8 @@ def run_host_process(
     daemon_target: str | None = None,
     lifecycle_lock: DaemonLifecycleLock | None = None,
     interactive_shells: list[str] | None = None,
+    server_still_ours: Callable[[], bool] | None = None,
+    chrome_browser: bool = False,
 ) -> None:
     """Entry point for ``omnigent host``.
 
@@ -6023,11 +7529,24 @@ def run_host_process(
         for the host process lifetime instead of acquiring another handle.
     :param interactive_shells: Optional shell inventory override for tests.
         By default the host discovers its installed shells once at startup.
+    :param server_still_ours: Local-mode ownership check; see :class:`HostProcess`.
+    :param chrome_browser: Run a host-owned Chrome for the Chrome browser tab
+        (``--chrome-browser``), as the ``host.chrome_browser: host`` setting does.
     :raises SystemExit: With :data:`HOST_FATAL_EXIT_CODE` when the tunnel
         fails permanently (auth / authorization / outdated server, or a
         loopback server that is gone). The actionable cause is printed
         to stderr first.
     """
+    from omnigent.cli_auth import pin_databricks_org_id
+    from omnigent.telemetry.request_headers import set_client_component
+    from omnigent.util.server_url import ServerUrl, is_workspace_hosted_url
+
+    # Foreground (`omnigent host`) and daemon hosts both identify as the host.
+    set_client_component("host")
+    if is_workspace_hosted_url(server_url):
+        # Foreground hosts need the same snapshot as auto-launched daemons.
+        # Pinning absence prevents later login metadata retargeting runners.
+        pin_databricks_org_id(server_url, ServerUrl.from_api_base(server_url).org_id)
     # Before any startup work logs, so its earliest debug-log rows are attributed.
     publish_origin_identity(server_url)
     # The loop prints and logs to the terminal; one that stops reading must not stall it.
@@ -6057,6 +7576,8 @@ def run_host_process(
             daemon_target=daemon_target,
             lifecycle_lock=lifecycle_lock,
             interactive_shells=interactive_shells,
+            server_still_ours=server_still_ours,
+            chrome_browser=chrome_browser,
         )
     except BaseException as exc:
         # A stop signal already being handled owns the exit: never returns then.
@@ -6106,6 +7627,8 @@ def _serve_host_until_exit(
     daemon_target: str | None,
     lifecycle_lock: DaemonLifecycleLock | None,
     interactive_shells: list[str] | None,
+    server_still_ours: Callable[[], bool] | None = None,
+    chrome_browser: bool = False,
 ) -> bool:
     """Run the host until it exits; see :func:`run_host_process`.
 
@@ -6160,35 +7683,45 @@ def _serve_host_until_exit(
     if _cli_log is not None and _cli_log != host_log_path:
         _print_host_status(f"CLI diagnostics: {display_log_path(_cli_log)}")
 
-    # Executor-agnostic GitHub setup: point git at the server's credential
-    # broker and attribute commits to the owner. Best-effort; the host runs in
-    # every executor and holds the launch token, so no launcher needs to inject
-    # anything GitHub-specific.
-    from omnigent.git_credential_github import (
-        configure_host_gh,
-        configure_host_git,
-        start_host_gh_refresh,
-    )
-
-    configure_host_git(server_url, identity.host_id)
-    # gh CLI ignores git's credential.helper for its own API calls, so also
-    # materialize the owner's brokered token into gh's hosts.yml, then keep it
-    # fresh: git re-fetches per op via the broker, but gh reads a static
-    # hosts.yml, so a background thread re-writes it before the GitHub token
-    # expires (~8h). All three are no-ops outside a managed sandbox; the refresher
-    # runs regardless of the startup write (its ticks re-fetch, so a transient
-    # broker blip at startup can't strand a connected owner for the whole session).
-    configure_host_gh(server_url, identity.host_id)
-    start_host_gh_refresh(server_url, identity.host_id)
-
-    # Executor-agnostic Databricks setup: when the owner has linked a workspace,
-    # materialize their per-user token as a ``~/.databrickscfg`` profile so the
-    # agent's model serving + MCP route through their Databricks Unity Gateway.
-    # Best-effort; a no-op when Databricks isn't connected/configured.
+    # Executor-agnostic owner credentials: the host runs in every executor and
+    # holds the launch token, so no launcher injects anything provider-specific.
+    # All of it is best-effort and a no-op outside a managed sandbox.
+    from omnigent.git_credential_github import begin_host_github_setup, start_host_gh_refresh
     from omnigent.host.databricks_credential import configure_host_databricks
 
+    # Overlaps the zygote's runner-graph import with the broker round trips below.
+    zygote = _prestart_runner_zygote()
+    # The host cannot dial until both brokers answer, so the GitHub request is in
+    # flight while the Databricks one runs here.
+    finish_github_setup = begin_host_github_setup(server_url, identity.host_id)
+    # Databricks: write the owner's workspace as a ``~/.databrickscfg`` profile so
+    # model serving and MCP route through their Databricks Unity Gateway.
     configure_host_databricks(server_url, identity.host_id)
+    # GitHub: make the broker git's credential helper, attribute commits to the
+    # owner, and write their token into gh's hosts.yml (gh ignores git's helper).
+    finish_github_setup()
+    # gh reads a static hosts.yml, so a thread re-writes it before the token
+    # expires (~8h). It runs even when the startup write failed.
+    start_host_gh_refresh(server_url, identity.host_id)
+
     _generate_ucode_configs()
+
+    from omnigent.host.chrome_browser_host import (
+        ChromeProfileInUseError,
+        configure_chrome_browser_host,
+    )
+    from omnigent.process_logging import data_dir
+
+    chrome_browser_host: ChromeBrowserHost | None = None
+    try:
+        chrome_browser_host = configure_chrome_browser_host(
+            data_dir(), config_path=path, requested=chrome_browser
+        )
+    except ChromeProfileInUseError as exc:
+        # Launching would kill the other host's Chrome and wipe its tab records.
+        _print_host_status(f"✗ Chrome browser: {exc}", stderr=True)
+    if chrome_browser_host is not None:
+        _print_host_status(f"Chrome browser: host-owned Chrome on {chrome_browser_host.cdp_url}")
 
     if lifecycle_lock is None and daemon_target is not None:
         lifecycle_lock = DaemonLifecycleLock.for_target(daemon_target)
@@ -6197,7 +7730,13 @@ def _serve_host_until_exit(
         server_url,
         lifecycle_lock=lifecycle_lock,
         interactive_shells=interactive_shells,
+        server_still_ours=server_still_ours,
+        chrome_browser=chrome_browser_host,
+        chrome_browser_requested=chrome_browser,
+        config_path=path,
+        zygote=zygote,
     )
+    crash_reporting.set_hangup_callback(host.signal_runners_finish_work)
     try:
         asyncio.run(host.run())
     except HostConnectError as exc:
@@ -6214,4 +7753,9 @@ def _serve_host_until_exit(
             stderr=True,
         )
         raise SystemExit(HOST_FATAL_EXIT_CODE) from exc
+    finally:
+        # Serving is over: drop the callback so a hangup during the exit-drain
+        # window cannot signal runners through a torn-down host.
+        crash_reporting.set_hangup_callback(None)
+        crash_reporting.set_signal_exit_callback(None)
     return host.lifecycle_lost

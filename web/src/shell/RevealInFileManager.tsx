@@ -4,21 +4,14 @@
 
 import { FolderOpenIcon } from "lucide-react";
 import { createContext, useContext, useState, useSyncExternalStore, type MouseEvent } from "react";
-import { createPortal } from "react-dom";
 import { toast } from "sonner";
 import {
-  DropdownMenu,
+  DropdownMenuAtPoint,
   DropdownMenuContent,
   DropdownMenuItem,
-  DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import {
-  getHostIdentity,
-  isElectronShell,
-  onHostStatusChanged,
-  revealFile,
-  supportsFileReveal,
-} from "@/lib/nativeBridge";
+import { revealFile, supportsFileReveal } from "@/lib/nativeBridge";
+import { useDesktopHostId } from "@/lib/desktopHostId";
 import { FileViewerContext } from "./FileViewerContext";
 import { getSessionHost, subscribeSessionHostChanges } from "@/lib/sessionHost";
 
@@ -31,54 +24,26 @@ export interface RevealTarget {
   path: string;
 }
 
-// This machine's host id, re-read whenever the host's status changes: a fresh
-// install has none until its first host connection.
-let localHostId: string | null = null;
-let watchingHost = false;
-const hostIdListeners = new Set<() => void>();
-
-function readLocalHostId() {
-  void getHostIdentity().then((identity) => {
-    const next = identity?.hostId ?? null;
-    if (next === localHostId) return;
-    localHostId = next;
-    hostIdListeners.forEach((listener) => listener());
-  });
-}
-
-function watchHostId(shouldWatch: boolean, listener: () => void) {
-  if (!watchingHost && shouldWatch) {
-    watchingHost = true;
-    readLocalHostId();
-    onHostStatusChanged(readLocalHostId);
-  }
-  hostIdListeners.add(listener);
-  return () => {
-    hostIdListeners.delete(listener);
-  };
-}
-
-const subscribeToDesktopHostId = (listener: () => void) => watchHostId(isElectronShell(), listener);
-
-/** This machine's host id from the desktop shell; null in a browser or before its first connect. */
-export function useDesktopHostId(): string | null {
-  return useSyncExternalStore(subscribeToDesktopHostId, () => localHostId);
-}
-
 function joinPath(base: string, path: string): string {
   if (!path) return base;
   if (/^([A-Za-z]:)?[\\/]/.test(path)) return path;
   return `${base.replace(/[\\/]+$/, "")}/${path}`;
 }
 
+/** The viewed session's host: the viewer's own, else the one the session inherits. */
+export function useSessionHostId(conversationId: string | null | undefined): string | null {
+  const ctx = useContext(FileViewerContext);
+  const inheritedHostId = useSyncExternalStore(subscribeSessionHostChanges, () =>
+    conversationId ? getSessionHost(conversationId) : null,
+  );
+  return ctx?.sessionHostId || inheritedHostId;
+}
+
 /** Resolve a file against the session's host and currently browsed folder. */
 export function useHostFileTarget(path: string | null): RevealTarget | null {
   const ctx = useContext(FileViewerContext);
   const base = useContext(RevealBaseContext);
-  const inheritedHostId = useSyncExternalStore(subscribeSessionHostChanges, () =>
-    ctx?.conversationId ? getSessionHost(ctx.conversationId) : null,
-  );
-  const hostId = ctx?.sessionHostId || inheritedHostId;
+  const hostId = useSessionHostId(ctx?.conversationId);
   const root = ctx?.workspaceRoot;
   if (path === null || !root || !hostId) return null;
   return { hostId, path: joinPath(joinPath(root, base), path) };
@@ -130,21 +95,15 @@ export function useRevealMenu(path: string | null, directory = false) {
     const box = event.currentTarget.getBoundingClientRect();
     setPoint({ x: event.clientX || box.left, y: event.clientY || box.bottom });
   };
-  const menu =
-    point &&
-    createPortal(
-      <DropdownMenu open modal={false} onOpenChange={(open) => !open && setPoint(null)}>
-        <DropdownMenuTrigger asChild>
-          <span className="fixed" style={{ left: point.x, top: point.y }} />
-        </DropdownMenuTrigger>
-        <DropdownMenuContent align="start" onCloseAutoFocus={(event) => event.preventDefault()}>
-          <DropdownMenuItem onSelect={() => revealInFileManager(target)}>
-            <FolderOpenIcon className="size-4" />
-            {revealLabel(directory)}
-          </DropdownMenuItem>
-        </DropdownMenuContent>
-      </DropdownMenu>,
-      document.body,
-    );
+  const menu = point && (
+    <DropdownMenuAtPoint point={point} onClose={() => setPoint(null)}>
+      <DropdownMenuContent align="start" onCloseAutoFocus={(event) => event.preventDefault()}>
+        <DropdownMenuItem onSelect={() => revealInFileManager(target)}>
+          <FolderOpenIcon className="size-4" />
+          {revealLabel(directory)}
+        </DropdownMenuItem>
+      </DropdownMenuContent>
+    </DropdownMenuAtPoint>
+  );
   return { onContextMenu, menu };
 }
