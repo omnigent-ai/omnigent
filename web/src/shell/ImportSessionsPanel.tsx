@@ -405,12 +405,7 @@ export function ImportSessionsPanel() {
       )}
       {result !== null && result.failures.length > 0 && (
         <div className="flex flex-col gap-2" data-testid="import-failures">
-          <span
-            className="text-sm font-medium text-destructive"
-            {...settingsControlProps(IMPORT_RUN_ENTRY, "failures", {
-              runtime: String(result.failed),
-            })}
-          >
+          <span className="text-sm font-medium text-destructive">
             {result.failed} couldn't be imported
           </span>
           <ul className="flex max-h-48 flex-col gap-2 overflow-y-auto">
