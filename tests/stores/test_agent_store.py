@@ -25,6 +25,8 @@ from omnigent.stores.agent_store.sqlalchemy_store import (
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.statements import recorded_statements
 
 
 def test_create_and_get(agent_store: SqlAlchemyAgentStore) -> None:
@@ -240,6 +242,8 @@ def test_list_pages_seek_the_cursor_among_rows_sharing_its_created_at(
     """Rows sharing a timestamp page by id, and each page seeks the whole sort key."""
     monkeypatch.setattr("omnigent.stores.agent_store.sqlalchemy_store.now_epoch", lambda: 1_000)
     project_id = uuid.uuid4().hex
+    if listing == "project":
+        SqlAlchemyProjectStore(agent_store.storage_location).create(project_id, "Board", None)
     for i in range(7):
         agent_id = uuid.uuid4().hex
         if listing == "project":
@@ -1038,12 +1042,26 @@ def _in_project(
     )
 
 
+def _project(db_uri: str, owner: str | None = _OWNER) -> str:
+    """A real project row, as the store's locked insert check requires."""
+    return SqlAlchemyProjectStore(db_uri).create(uuid.uuid4().hex, uuid.uuid4().hex, owner).id
+
+
+def _turn_on_factory(db_uri: str, project_id: str) -> None:
+    """Enable Factory on the project, as its owner's first enable does."""
+    from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project_id, actor_user_id=_OWNER, changes={"enabled": True}
+    )
+
+
 def test_without_factory_a_personal_listing_reads_unchanged(
-    agent_store: SqlAlchemyAgentStore, clock: None
+    agent_store: SqlAlchemyAgentStore, clock: None, db_uri: str
 ) -> None:
     """Without Factory no project agent can exist, so its listing never names the
     project column and reads every original the owner owns, as it always did."""
-    project, other_project = uuid.uuid4().hex, uuid.uuid4().hex
+    project, other_project = _project(db_uri), _project(db_uri)
     personal = _user_agent(agent_store, "personal")
     first, second = (
         _in_project(agent_store, "first", project),
@@ -1076,13 +1094,13 @@ def test_without_factory_a_personal_listing_reads_unchanged(
 
 
 def test_with_factory_a_personal_listing_keeps_project_agents_out_by_scope(
-    agent_store: SqlAlchemyAgentStore, clock: None
+    agent_store: SqlAlchemyAgentStore, clock: None, db_uri: str
 ) -> None:
     """With Factory available, a project agent — a role's own, or one the owner
     forked in — stays out of the personal listing until promoted, whatever its
     description says, and no edit moves it between lists."""
     agent_store.set_factory_available(lambda: True)  # as the server registers it
-    project, other_project = uuid.uuid4().hex, uuid.uuid4().hex
+    project, other_project = _project(db_uri), _project(db_uri)
     personal = _user_agent(agent_store, "personal")
     _in_project(agent_store, "first", project)
     second = _in_project(agent_store, "second", project)
@@ -1126,12 +1144,12 @@ def test_with_factory_a_personal_listing_keeps_project_agents_out_by_scope(
 
 
 def test_a_flood_of_project_agents_spends_no_personal_page(
-    agent_store: SqlAlchemyAgentStore, clock: None
+    agent_store: SqlAlchemyAgentStore, clock: None, db_uri: str
 ) -> None:
     """Project agents excluded in SQL can't exhaust the personal listing's pages:
     a picker that reads five pages of fifty still reaches an ordinary agent."""
     agent_store.set_factory_available(lambda: True)  # as the server registers it
-    project = uuid.uuid4().hex
+    project = _project(db_uri)
     ordinary = _user_agent(agent_store, "ordinary")
     # Newer than the ordinary agent: enough project agents to fill every page a
     # client reads — retained role agents accumulate as roles come and go.
@@ -1144,3 +1162,64 @@ def test_a_flood_of_project_agents_spends_no_personal_page(
         "role 299",
         "role 298",
     ]
+
+
+def test_deleting_a_project_detaches_its_agents_in_batches(
+    agent_store: SqlAlchemyAgentStore, clock: None, db_uri: str
+) -> None:
+    """Deleting a project makes its agents their owner's personal ones, batch by
+    batch — more than one batch still detaches — touching no other column and
+    deleting no row."""
+    agent_store.set_factory_available(lambda: True)  # as the server registers it
+    projects = SqlAlchemyProjectStore(db_uri)
+    projects.set_project_agent_detachment(agent_store.detach_project_agents)
+    project = _project(db_uri)
+    _turn_on_factory(db_uri, project)
+    ordinary = _user_agent(agent_store, "ordinary")
+    # More project agents than one detachment batch, so the delete loops.
+    project_agents = [_in_project(agent_store, f"role {i}", project) for i in range(250)]
+
+    assert projects.delete(project, user_id=_OWNER) is True
+
+    # Every one of them is their owner's own personal agent now, usable by id
+    # and listed — the whole set, across the listing's pages.
+    listed: set[str] = set()
+    after: str | None = None
+    while True:
+        page = agent_store.list_user_agents(_OWNER, limit=50, after=after)
+        listed |= {agent.id for agent in page.data}
+        if not page.has_more:
+            break
+        after = page.last_id
+    assert listed == {ordinary.id} | {agent.id for agent in project_agents}
+    for agent in project_agents[:3]:
+        fetched = agent_store.get_for_factory(agent.id)
+        assert fetched is not None and fetched.project_id is None
+    assert agent_store.list_project_agents(_OWNER, project).data == []
+
+
+def test_deleting_a_project_names_the_agents_column_only_under_the_gate(
+    agent_store: SqlAlchemyAgentStore, clock: None, db_uri: str
+) -> None:
+    """Without the Factory gate a deletion detaches nothing and names the
+    project column nowhere, as on a database that doesn't have it yet."""
+    ungated = SqlAlchemyAgentStore(db_uri)
+    projects = SqlAlchemyProjectStore(db_uri)
+    projects.set_project_agent_detachment(ungated.detach_project_agents)
+    project = _project(db_uri)
+    _turn_on_factory(db_uri, project)
+    kept = _in_project(ungated, "role-agent", project)
+
+    with recorded_statements(db_uri) as captured:
+        assert projects.delete(project, user_id=_OWNER) is True
+
+    assert not [
+        statement
+        for statement in captured
+        if "project_id" in statement and "agents" in statement.lower()
+    ]
+    # Nothing detached: the agent stays a project agent, and the gate-off
+    # personal listing still reads it, as it always did.
+    still = ungated.get_for_factory(kept.id)
+    assert still is not None and still.project_id == project
+    assert kept.id in {agent.id for agent in ungated.list_user_agents(_OWNER).data}

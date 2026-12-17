@@ -524,6 +524,10 @@ class SqlAlchemyProjectStore(ProjectStore):
         self._factory_tables_ready = factory_tables_ready or (lambda: True)
         self._sql_grants_ready = sql_grants_ready
         self._ticket_numbers_ready = ticket_numbers_ready
+        # The agent store's project-agent detach, registered by the server and
+        # run inside project deletion; stores that hold no project agents
+        # (and unregistered ones) detach nothing.
+        self._detach_project_agents: Callable[[Session, str | None, str], None] | None = None
         self._ticket_numbers_ready_cache: bool | None = None
         self._ticket_numbers_retry_at = 0.0
         self._ticket_numbers_last_error = False
@@ -545,6 +549,13 @@ class SqlAlchemyProjectStore(ProjectStore):
 
     def set_access_provider(self, provider: ProjectAccessProvider) -> None:
         self._access_provider = provider
+
+    def set_project_agent_detachment(
+        self, detach: Callable[[Session, str | None, str], None]
+    ) -> None:
+        """Register the agent store's detach, so deleting a project makes its
+        agents their owner's personal ones inside the deletion transaction."""
+        self._detach_project_agents = detach
 
     def factory_tables_ready(self) -> bool:
         """Return the current readiness, or this deletion's saved decision."""
@@ -889,6 +900,11 @@ class SqlAlchemyProjectStore(ProjectStore):
                         "Project identity cleanup is incomplete; try deleting it again",
                         code=ErrorCode.CONFLICT,
                     )
+                # The project's lists and promotion die with it, so its agents
+                # become their owner's personal ones here, under the same lock
+                # their inserts take.
+                if self._detach_project_agents is not None:
+                    self._detach_project_agents(session, row.user_id, project_id)
                 # Grants may remain from before the registered provider changed.
                 if (
                     self.sql_grants_ready()

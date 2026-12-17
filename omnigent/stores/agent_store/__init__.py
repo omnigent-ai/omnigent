@@ -7,6 +7,8 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable
 from typing import Any
 
+from sqlalchemy.orm import Session
+
 from omnigent.entities import Agent, PagedList
 
 _UNSET: Any = object()
@@ -295,6 +297,12 @@ class AgentStore(ABC):
         can hold project agents keeps them out of it. Stores that never hold
         project agents ignore it."""
         del available
+
+    def detach_project_agents(self, session: Session, owner: str | None, project_id: str) -> None:
+        """Make *owner*'s agents in *project_id* personal inside the caller's
+        project-deletion transaction. Stores that never hold project agents
+        ignore it."""
+        del session, owner, project_id
 
     def list_user_agents(
         self,

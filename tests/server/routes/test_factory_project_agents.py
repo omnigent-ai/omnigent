@@ -14,6 +14,8 @@ from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjec
 from omnigent.server.auth import LEVEL_MANAGE, LEVEL_READ
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.session import bundle_files
 from tests.server.routes.test_factory_identity_sessions import (  # noqa: F401
     ALICE,
@@ -138,7 +140,9 @@ async def test_identities_run_personal_project_and_server_agents_and_inherit_oth
     sdk = "harness: claude-sdk\n    permission_mode: default"
     personal = _user_agent(db_uri, tmp_path, ALICE, "mine", sdk)
     here = _user_agent(db_uri, tmp_path, ALICE, "here", sdk, project_id=project_id)
-    elsewhere = _user_agent(db_uri, tmp_path, ALICE, "there", sdk, project_id=uuid.uuid4().hex)
+    elsewhere = _user_agent(
+        db_uri, tmp_path, ALICE, "there", sdk, project_id=_other_project(db_uri)
+    )
     bobs = _user_agent(db_uri, tmp_path, BOB, "bobs", sdk)
     # A conversation using one of the owner's agents doesn't make it a session's private
     # copy, so the agent stays usable. Bob's agent, used by his own session, stays his.
@@ -228,6 +232,61 @@ async def test_a_scanner_sensitive_role_name_never_reaches_the_projects_agents(
     listed = await client.get(f"/v1/projects/{project_id}/agents", headers=AS_BOB)
     assert listed.status_code == 200, listed.text
     assert sensitive not in listed.text
+
+
+def _other_project(db_uri: str) -> str:
+    """A second real project, for agents that belong to a different project."""
+    return SqlAlchemyProjectStore(db_uri).create(uuid.uuid4().hex, uuid.uuid4().hex, ALICE).id
+
+
+async def test_deleting_a_project_returns_its_agents_to_their_owner(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    tmp_path: Path,
+) -> None:
+    """A deleted project's agents — one forked in, one minted for a role —
+    become their owner's personal ones: listed again, usable by id, with the
+    session that ran one untouched."""
+    client = client_for("factory")
+    project_id, _identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    sdk = "harness: claude-sdk\n    permission_mode: default"
+    personal = _user_agent(db_uri, tmp_path, ALICE, "mine", sdk)
+    forked = await client.post(
+        f"/v1/projects/{project_id}/agents/fork",
+        json={"agent_id": personal},
+        headers=HEADERS,
+    )
+    assert forked.status_code == 200, forked.text
+    fork_id = forked.json()["id"]
+    made = await client.post(
+        f"/v1/projects/{project_id}/identities",
+        json={"name": "PM"},
+        headers=HEADERS,
+    )
+    assert made.status_code == 200, made.text
+    minted = made.json()["agent_id"]
+    assert minted is not None
+    # A session of the role's agent, running when the project goes.
+    session = SqlAlchemyConversationStore(db_uri).create_conversation(
+        agent_id=minted, project_id=project_id
+    )
+
+    deleted = await client.delete(f"/v1/projects/{project_id}", headers=HEADERS)
+    assert deleted.status_code == 200, deleted.text
+
+    # Both agents are the owner's own again: the personal listing shows them,
+    # the project's is gone with the project.
+    mine = await client.get("/v1/agents", params={"scope": "user"}, headers=HEADERS)
+    assert mine.status_code == 200, mine.text
+    listed = {agent["id"] for agent in mine.json()["data"]}
+    assert {fork_id, minted} <= listed
+    project_list = await client.get(f"/v1/projects/{project_id}/agents", headers=HEADERS)
+    assert project_list.status_code == 404
+    # Usable by id, with the session that ran one untouched.
+    for agent_id in (fork_id, minted):
+        detail = await client.get(f"/v1/agents/{agent_id}", headers=HEADERS)
+        assert detail.status_code == 200, detail.text
+    assert SqlAlchemyConversationStore(db_uri).get_conversation(session.id) is not None
 
 
 async def test_an_edited_role_agent_stays_out_of_the_owners_own_list(

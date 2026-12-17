@@ -14,6 +14,7 @@ from omnigent.db.converters import sql_agent_to_entity
 from omnigent.db.db_models import (
     SqlAgent,
     SqlConversation,
+    SqlProject,
     current_workspace_id,
 )
 from omnigent.db.enum_codecs import encode_agent_kind
@@ -28,13 +29,16 @@ from omnigent.db.utils import (
     schema_options,
 )
 from omnigent.entities import Agent, PagedList
-from omnigent.errors import StaleCursorError
+from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.stores.agent_store import _UNSET, AgentStore, is_original_agent
 
 # ponytail: fixed read cap per "my agents" call. A user with more fork/switch
 # copies than this newer than an original sees that original only on a later
 # page; upgrade path is a column marking copies.
 _USER_AGENT_READ_CAP = 50
+# One detachment batch per statement, bounded like the identity cleanup a
+# project deletion runs beside it.
+_DETACH_BATCH = 200
 
 
 def _is_original(row: SqlAgent) -> bool:
@@ -537,13 +541,23 @@ class SqlAlchemyAgentStore(AgentStore):
         :param bundle_location: Artifact key, ``"<agent_id>/<sha256>"``.
         :param owner: Owning user id, or ``None`` on an auth-less server.
         :param description: Optional description.
-        :param project_id: The project it belongs to, or ``None`` for a personal agent.
+        :param project_id: The project it belongs to, or ``None`` for a personal
+            agent. The insert locks that project's row and shares the lock with
+            project deletion, so an agent never lands in a project whose
+            deletion has committed.
         :returns: The created :class:`Agent`.
         :raises IntegrityError: When a row with *agent_id* already exists.
+        :raises OmnigentError: ``NOT_FOUND`` when *project_id* names no project.
         """
         created_at = now_epoch()
 
         def write(session: Session) -> Agent:
+            if project_id is not None:
+                locked = session.get(
+                    SqlProject, (current_workspace_id(), project_id), with_for_update=True
+                )
+                if locked is None:
+                    raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
             row = SqlAgent(
                 id=agent_id,
                 created_at=created_at,
@@ -585,6 +599,60 @@ class SqlAlchemyAgentStore(AgentStore):
     ) -> PagedList[Agent]:
         """*owner*'s agents in *project_id*, newest first, paged like personal ones."""
         return self._list_owned(owner, project_id, limit, after)
+
+    def detach_project_agents(self, session: Session, owner: str | None, project_id: str) -> None:
+        """Make *owner*'s agents in *project_id* personal, in the caller's transaction.
+
+        A project's lists and promotion die with the project, and its agents
+        stay owned by the same person, so project deletion detaches them —
+        exactly what promotion does, batch by batch, touching no other column
+        and deleting no row: sessions and ids keep working. The caller holds
+        the project row's lock, and every insert of a project agent takes the
+        same lock, so an agent racing the deletion is either detached here or
+        its insert finds the project gone. Names the additive project column,
+        so it runs only under the Factory gate; without Factory no project
+        agent can exist, and the rows stay as they are.
+        """
+        if self._factory_available is None or not self._factory_available():
+            return
+        owned = (
+            SqlAgent.created_by == owner if owner is not None else SqlAgent.created_by.is_(None)
+        )
+        while True:
+            ids = builtins.list(
+                session.scalars(
+                    select(SqlAgent.id)
+                    .with_hint(
+                        SqlAgent,
+                        "FORCE INDEX (ix_agents_owner_project_created)",
+                        dialect_name="mysql",
+                    )
+                    .where(
+                        SqlAgent.workspace_id == current_workspace_id(),
+                        SqlAgent.kind == encode_agent_kind("user"),
+                        owned,
+                        SqlAgent.project_id == project_id,
+                    )
+                    .order_by(SqlAgent.id)
+                    .limit(_DETACH_BATCH)
+                )
+            )
+            if not ids:
+                return
+            session.execute(
+                update(SqlAgent)
+                .prefix_with(
+                    "/* queryName=omnigent.agent_store.detach_project_agents */",
+                    dialect="mysql",
+                )
+                .where(
+                    SqlAgent.workspace_id == current_workspace_id(),
+                    SqlAgent.id.in_(ids),
+                )
+                .values(project_id=None, updated_at=now_epoch())
+            )
+            if len(ids) < _DETACH_BATCH:
+                return
 
     def promote_project_agent(
         self, agent_id: str, *, owner: str | None, project_id: str

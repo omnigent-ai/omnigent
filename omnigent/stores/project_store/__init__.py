@@ -21,6 +21,8 @@ from typing import TYPE_CHECKING, Any, Literal, TypedDict, TypeVar
 if TYPE_CHECKING:
     from omnigent.stores.project_store.access import ProjectAccessProvider
 
+from sqlalchemy.orm import Session
+
 from omnigent.entities import Project
 
 #: ``projects.config`` key reserved for the Factory module's per-project settings.
@@ -70,6 +72,14 @@ class ProjectStore(ABC):
     def set_access_provider(self, provider: ProjectAccessProvider) -> None:
         """Bind the server's provider for stores that clean up grants during deletion."""
         del provider
+
+    def set_project_agent_detachment(
+        self, detach: Callable[[Session, str | None, str], None]
+    ) -> None:
+        """Register the agent store's detach, so deleting a project makes its
+        agents their owner's personal ones inside the deletion transaction.
+        Stores that never delete Factory projects ignore it."""
+        del detach
 
     @abstractmethod
     def create(

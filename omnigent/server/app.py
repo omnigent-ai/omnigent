@@ -3787,10 +3787,14 @@ def create_app(
     # The personal agent listing filters project agents out in SQL, but only
     # while Factory is available: its additive ``agents.project_id`` column
     # exists only there, and without Factory no project agent can exist. This
-    # is the same gate Factory's own runtime reads.
+    # is the same gate Factory's own runtime reads. Deleting a project makes
+    # its agents their owner's personal ones inside the deletion transaction,
+    # so they never strand between the lists.
     agent_store.set_factory_available(
         lambda: app.state.feature_flags.may_be_enabled(Feature.FACTORY)
     )
+    if project_store is not None:
+        project_store.set_project_agent_detachment(agent_store.detach_project_agents)
     # Factory's stores open lazily, only once a gated path asks for them.
     app.state.factory = (
         FactoryRuntime(
