@@ -120,6 +120,7 @@ import {
   type WorkspaceSidebarStripEntry,
   WorkspaceSidebarTabPanel,
 } from "../workspaceSidebar/WorkspaceSidebarFrame";
+import { HIDDEN_LAYER } from "../hiddenLayer";
 import { UNSUPPORTED_TAB_TITLE, UnsupportedTabContent } from "../workspaceSidebar/unsupportedTab";
 import { useWorkspaceSidebarTabActions } from "../workspaceSidebar/useWorkspaceSidebarTabActions";
 import { useCanStartSideChat } from "@/hooks/usePermissions";
@@ -2011,8 +2012,7 @@ function WorkspaceTabsPanelImpl({
                   className={cn(
                     "absolute inset-0 flex min-h-0 flex-col",
                     "bg-card",
-                    // As a hidden tab: its children would show and take clicks as they ease out.
-                    selectedShellKey === null && "pointer-events-none invisible opacity-0",
+                    selectedShellKey === null && HIDDEN_LAYER,
                   )}
                 >
                   <SidebarTerminalPanes
