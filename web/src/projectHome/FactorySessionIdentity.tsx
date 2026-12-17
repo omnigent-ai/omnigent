@@ -1,3 +1,7 @@
+import type { ReactNode } from "react";
+import { isFeatureEnabled } from "@/lib/capabilities";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { FactoryLeadGreeting, projectNeedsSetup } from "./FactorySetupProject";
 import { PixelOmni } from "@/components/pixelAvatars";
 import { otto } from "@/components/pixelAvatars/avatars/otto";
 import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
@@ -5,33 +9,65 @@ import { useSession } from "@/hooks/useSession";
 import { cn } from "@/lib/utils";
 import { FactoryAvatar } from "./FactoryAvatar";
 import { useFactoryFeature } from "./useFactoryProject";
-import { useFactorySessionRole } from "./useFactorySessionRole";
+import { useFactorySessionTeam } from "./useFactorySessionRole";
 
-export function FactorySessionIdentity({ sessionId }: { sessionId: string }) {
+export function FactorySessionIdentity({
+  sessionId,
+  children,
+  canGreetOwner,
+}: {
+  sessionId: string;
+  canGreetOwner?: boolean;
+  children?: ReactNode;
+}) {
   const featureOn = useFactoryFeature();
+  const info = useServerInfo();
   const { session } = useSession(featureOn ? sessionId : null);
-  const role = useFactorySessionRole({
+  const team = useFactorySessionTeam({
     sessionId: session?.id,
     projectId: session?.projectId,
     labels: session?.labels,
   });
-  if (!role || !session) return null;
+  if (!team || !session) return children;
+  const { role, settings, identities } = team;
   return (
-    <div className={cn("flex justify-center py-4", role.is_lead && "md:hidden")}>
-      <span role="img" aria-label={`${role.name} agent`} className="relative inline-flex">
-        <FactoryAvatar
-          name={role.name}
-          colorKey={role.id}
-          className="size-20 shadow-sm ring-8 ring-muted/20 [&_[data-slot=avatar-fallback]]:text-2xl"
-        />
-        <span className="absolute -right-0.5 -bottom-0.5 grid size-7 place-items-center rounded-full border border-border/70 bg-background shadow-xs">
-          <ComposerAgentIcon
-            agent={{ name: session.agentName ?? "", harness: session.harness ?? null }}
-            className="size-4"
+    <>
+      <div className={cn("flex justify-center py-4", role.is_lead && "md:hidden")}>
+        <span role="img" aria-label={`${role.name} agent`} className="relative inline-flex">
+          <FactoryAvatar
+            name={role.name}
+            colorKey={role.id}
+            className="size-20 shadow-sm ring-8 ring-muted/20 [&_[data-slot=avatar-fallback]]:text-2xl"
           />
+          <span className="absolute -right-0.5 -bottom-0.5 grid size-7 place-items-center rounded-full border border-border/70 bg-background shadow-xs">
+            <ComposerAgentIcon
+              agent={{ name: session.agentName ?? "", harness: session.harness ?? null }}
+              className="size-4"
+            />
+          </span>
         </span>
-      </span>
-    </div>
+      </div>
+      {children &&
+      role.is_lead &&
+      role.active_session_id === sessionId &&
+      session.projectId &&
+      session.agentId &&
+      canGreetOwner &&
+      isFeatureEnabled(info, "factory") &&
+      projectNeedsSetup(settings.mandate, identities) ? (
+        <FactoryLeadGreeting
+          key={`${sessionId}:${settings.beta_available === true}`}
+          sessionId={sessionId}
+          projectId={session.projectId}
+          agentId={session.agentId}
+          betaAvailable={settings.beta_available === true}
+        >
+          {children}
+        </FactoryLeadGreeting>
+      ) : (
+        children
+      )}
+    </>
   );
 }
 

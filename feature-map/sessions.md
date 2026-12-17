@@ -338,10 +338,10 @@ the header menu), and each place is a separate entry point.
   in-page chat panel and shows its pressed state, reusing the panel's URL state.
   It's hidden without an active Lead session.
   `web/src/projectHome/FactoryProjectToolsRail.test.tsx` covers it.
-  A board link with `lead=open`, which a new Factory project's page gets, opens the
-  same chat once a fresh roster read names the Lead's session. It waits while the
-  Lead's session starts, and a panel the viewer opens meanwhile cancels it. A Lead
-  with no session opens Team instead, with a toast giving the start's reason
+  With project pages on, a Lead start that fails or is still pending after one
+  retry falls back to the board with `?lead=open`. The Lead panel opens once the
+  roster shows a session, unless the viewer opens another panel first. A failed
+  start with no session opens Team and shows the reason in a toast
   (`web/src/projectHome/FactoryTicketBoard.test.tsx`, "Factory team session panel").
   **Files**, on the same rail (`?tool=files`), opens a closable panel beside the
   board, with a loaded-file count, Upload, a New menu (Folder… and Link…) and
@@ -502,9 +502,12 @@ the header menu), and each place is a separate entry point.
   creating the project. If setup cannot be confirmed, it keeps the created project
   for retry, including when the open dialog is reopened from ⌘K. Turning the switch
   off creates the project without a Factory request
-  (`web/src/shell/NewProjectButton.test.tsx`). With project pages on, the sidebar
-  then opens a new Factory project's page with its Lead's chat beside the board;
-  other projects only expand (`web/src/shell/Sidebar.newProject.test.tsx`).
+  (`web/src/shell/NewProjectButton.test.tsx`). Both the sidebar and canvas dialogs
+  open a new Factory project's full-page Lead chat. The sidebar only expands
+  other projects (`web/src/shell/Sidebar.newProject.test.tsx`). Turning on Factory
+  in settings opens the chat only if the project still needs setup and there are
+  no unsaved edits. The empty Lead chat offers **Explain how Factories work**
+  and, with beta on, **Help me set up my team**.
 - `project-rename`: the project menu opens a dialog with the name selected;
   typing replaces it without losing characters as the menu closes.
   Double-clicking the folder's name renames it inline instead, like a session

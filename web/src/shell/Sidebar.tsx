@@ -390,7 +390,7 @@ import { PrimaryNavLink } from "@/shell/PrimaryNavLink";
 import { SpaceSidebarNav, useFullScreenSpaceId } from "@/spaces/ui/SpaceSidebarNav";
 import { useExtensions } from "@/extensions/ExtensionProvider";
 import { extensionPathParts, resolveExtensionPageFromPath } from "@/extensions/catalog";
-import { NewProjectButton } from "./NewProjectButton";
+import { type CreatedProject, NewProjectButton } from "./NewProjectButton";
 import { SessionImportStatus } from "./SessionImportStatus";
 import { useSessionImportStore } from "@/store/sessionImport";
 import { useSettingsRoute, useTrackSettingsReturn } from "./settingsNav";
@@ -476,7 +476,7 @@ import { isCanvasPathname } from "@/canvas/canvasNavigation";
 import {
   PROJECT_ID_PARAM,
   projectHomePath,
-  projectLeadHomePath,
+  projectLeadLandingPath,
   projectNameFromHomePath,
 } from "@/projectHome/projectHomeNavigation";
 import {
@@ -1303,12 +1303,17 @@ function SidebarImpl({
     }
     setTemporaryMine(false);
   }, [location.pathname, navigationType, rebasePath, temporaryMine]);
-  const openProjectHome = useStableCallback(
-    (projectName: string, projectId?: string, { openLead = false } = {}) => {
-      const currentId = new URLSearchParams(location.search).get(PROJECT_ID_PARAM);
-      if (openLead) navigate(projectLeadHomePath(projectName, projectId));
-      else if (projectName !== projectHomeName || currentId !== (projectId ?? null))
-        navigate(projectHomePath(projectName, projectId));
+  const openProjectHome = useStableCallback((projectName: string, projectId?: string) => {
+    const currentId = new URLSearchParams(location.search).get(PROJECT_ID_PARAM);
+    if (projectName !== projectHomeName || currentId !== (projectId ?? null))
+      navigate(projectHomePath(projectName, projectId));
+    if (isMobileViewport() && !isSideBySideSidebarViewport()) onClose();
+  });
+  const openCreatedLead = useStableCallback(
+    (name: string, { id, leadSessionId }: CreatedProject) => {
+      const path = projectLeadLandingPath(name, id, leadSessionId, projectKanban);
+      if (!path) return;
+      navigate(path);
       if (isMobileViewport() && !isSideBySideSidebarViewport()) onClose();
     },
   );
@@ -2128,6 +2133,7 @@ function SidebarImpl({
                       newSessionProjectName={newSessionProjectName}
                       projectHomeName={projectHomeName}
                       onOpenProjectHome={projectKanban ? openProjectHome : undefined}
+                      onOpenCreatedLead={openCreatedLead}
                       activeTab={availableTab}
                       onShowMine={showMine}
                       ownerFilter={ownerFilter}
@@ -2772,11 +2778,8 @@ interface ConversationListProps {
   /** Project whose home page is open, if any. */
   projectHomeName: string | null;
   /** Opens a project's home; when set, clicking a project row opens it instead of toggling. */
-  onOpenProjectHome?: (
-    projectName: string,
-    projectId?: string,
-    options?: { openLead?: boolean },
-  ) => void;
+  onOpenProjectHome?: (projectName: string, projectId?: string) => void;
+  onOpenCreatedLead: (name: string, created: CreatedProject) => void;
   activeTab: SidebarTab;
   onShowMine: () => void;
   ownerFilter: SidebarOwnerFilter;
@@ -2828,6 +2831,7 @@ function ConversationList({
   newSessionProjectName,
   projectHomeName,
   onOpenProjectHome,
+  onOpenCreatedLead,
   activeTab,
   onShowMine,
   ownerFilter,
@@ -3543,15 +3547,12 @@ function ConversationList({
       return next;
     });
   }, []);
-  // A new Factory project also opens its page, with its Lead's chat beside the board. Its id
-  // pins the Lead request to it while the project list catches up, so a shared namesake can't
-  // take the request.
   const openCreatedProject = useCallback(
-    (projectName: string, { id, factory }: { id: string; factory: boolean }) => {
+    (projectName: string, created: CreatedProject) => {
       expandProject(projectName);
-      if (factory) onOpenProjectHome?.(projectName, id, { openLead: true });
+      if (created.factory) onOpenCreatedLead(projectName, created);
     },
-    [expandProject, onOpenProjectHome],
+    [expandProject, onOpenCreatedLead],
   );
   // Expansion is keyed by name, so carry it over a rename; otherwise the
   // renamed folder reopens collapsed, listing only the open session.
@@ -5604,7 +5605,7 @@ function ProjectHeaderActions({
   onExpansion: (id: ProjectExpansionId) => void;
   /** Whether the menu's Select sessions item shows, as `selectSessionsEntry` decides. */
   selectProjectSessions: boolean;
-  onProjectCreated: (projectName: string, created: { id: string; factory: boolean }) => void;
+  onProjectCreated: (projectName: string, created: CreatedProject) => void;
   onEnterSelectionMode: () => void;
 }) {
   const sortReason = sortChoices.find((choice) => !choice.availability.available)?.availability;
