@@ -1780,6 +1780,7 @@ describe("project comment draft lifetimes", () => {
     "retains new and edit drafts across read refusal and Retry: %s",
     async (refusal) => {
       const state = await serve();
+      state.comments = [{ ...comment }];
       if (refusal === "storage") {
         const projectId = "cold-project";
         const draftKey = JSON.stringify([OWNER, projectId, "file"]);
@@ -1808,7 +1809,7 @@ describe("project comment draft lifetimes", () => {
         const storedWrite = vi.spyOn(Storage.prototype, "setItem");
         const storedRemoval = vi.spyOn(Storage.prototype, "removeItem");
         mount(view(2, "file", projectId));
-        await screen.findByLabelText("File comment");
+        const card = (await screen.findByText(comment.body)).closest<HTMLElement>(".rounded-lg")!;
         fill("File comment", "Pasted text");
         expect
           .soft({
@@ -1829,6 +1830,11 @@ describe("project comment draft lifetimes", () => {
           body: "Pasted text continued",
           ...unseen,
         });
+        expect(within(card).getByLabelText("Edit file comment")).toHaveValue("Stored edit");
+        fill("Edit file comment", "Stored edit continued");
+        expect(screen.getByLabelText("Edit file comment")).toHaveValue("Stored edit continued");
+        const { edits, editRevisions } = readProjectFileDraft(projectId, "file", OWNER)!;
+        expect(edits[comment.id]).toBe("Stored edit continued");
         cleanup();
         vi.resetModules();
         const refreshed = await import("./projectFileDrafts");
@@ -1839,7 +1845,7 @@ describe("project comment draft lifetimes", () => {
         refreshed.updateProjectFileDraft(projectId, "file", { body }, OWNER);
         refusedArea.mockRestore();
         const merged = refreshed.readProjectFileDraft(projectId, "file", OWNER);
-        expect(merged).toMatchObject({ body, ...unseen });
+        expect(merged).toMatchObject({ body, edits, editRevisions });
         expect(JSON.parse(window.sessionStorage.getItem(storageKey)!).value).toEqual(merged);
         saveProjectFileDraft(projectId, "file", null, OWNER);
         return;
@@ -1851,7 +1857,6 @@ describe("project comment draft lifetimes", () => {
       ) : undefined;
       const opened = vi.spyOn(window, "open").mockReturnValue(null);
       state.content += "\n\n[Related notes](/v1/projects/project/files/other/content)";
-      state.comments = [{ ...comment }];
       const client = mount(viewer, undefined, ["/?artifact=file"]);
       await select(0, 7);
       fireEvent.click(await screen.findByRole("button", { name: "Edit comment" }));

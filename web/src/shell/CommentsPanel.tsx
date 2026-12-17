@@ -1,4 +1,12 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type RefObject,
+} from "react";
 import { CheckIcon, Link2Icon, WandSparklesIcon, XIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
@@ -679,12 +687,19 @@ function CommentCard({
       pendingEdits.delete(c.id);
     };
   }, [pendingEdits, editing, editBody, c.body, c.id]);
+  const startEdit = useCallback(() => {
+    setEditBody(editDraft ?? c.body);
+    setEditing(true);
+  }, [editDraft, c.body]);
   const previousEditDraft = useRef(editDraft);
-  useEffect(() => {
-    if (projectComment && previousEditDraft.current !== undefined && editDraft === undefined)
-      setEditing(false);
+  useLayoutEffect(() => {
+    const previous = previousEditDraft.current;
     previousEditDraft.current = editDraft;
-  }, [projectComment, editDraft]);
+    if (!projectComment || previous === editDraft) return;
+    if (editDraft === undefined) setEditing(false);
+    else if (previous === undefined && (!editing || !hasPendingCommentEdit(editBody, c.body)))
+      startEdit();
+  }, [projectComment, editDraft, editing, editBody, c.body, startEdit]);
   const editGeneration = useRef(0);
   useEffect(
     () => () => {
@@ -730,17 +745,7 @@ function CommentCard({
     setExpanded(false);
   }, [c.id]);
 
-  useEffect(() => {
-    if (!editing) setEditBody(c.body);
-  }, [c.id, c.body, editing]);
-
   const statusLabel = c.status === "addressed" ? (projectComment ? "Resolved" : "Sent") : null;
-
-  function startEdit() {
-    setEditBody(c.body);
-    setEditing(true);
-    setTimeout(() => textareaRef.current?.focus(), 0);
-  }
 
   function cancelEdit() {
     setEditing(false);
@@ -928,6 +933,7 @@ function CommentCard({
                   onClick={(e) => {
                     e.stopPropagation();
                     startEdit();
+                    setTimeout(() => textareaRef.current?.focus(), 0);
                   }}
                 >
                   Edit
