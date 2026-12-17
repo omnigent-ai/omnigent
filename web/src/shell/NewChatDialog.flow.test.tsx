@@ -3432,6 +3432,30 @@ describe("NewChatLandingScreen create flow", () => {
     expect(body.terminal_launch_args).toBeUndefined();
   });
 
+  it("sends Ask as permission_mode default so it overrides an ACP spec's bypass", async () => {
+    setAgents([
+      agent({
+        id: "ag_agy_acp",
+        name: "antigravity-acp",
+        display_name: "Antigravity ACP",
+        harness: "antigravity-acp",
+      }),
+    ]);
+    vi.mocked(authenticatedFetch).mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ id: "conv_agy_acp" }),
+    } as unknown as Response);
+
+    renderLanding();
+    await waitForWorkspaceSeed();
+    typeMessage("go");
+    fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+
+    await waitFor(() => expect(authenticatedFetch).toHaveBeenCalledTimes(1));
+    const [, init] = vi.mocked(authenticatedFetch).mock.calls[0] as [string, RequestInit];
+    expect(JSON.parse(init.body as string).permission_mode).toBe("default");
+  });
+
   it("shows a danger banner while the antigravity-native bypass is selected", async () => {
     setAgents([
       agent({ id: "ag_agy", name: "antigravity-native-ui", display_name: "Antigravity" }),
