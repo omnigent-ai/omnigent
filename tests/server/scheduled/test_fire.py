@@ -712,6 +712,9 @@ class FakePolicyStore:
         self.deleted.append(policy_id)
         return True
 
+    def list_managed(self, session_id: str, *, manages: Any) -> list[Any]:
+        return [row for row in self._live(session_id) if manages(row.id, row.name)]
+
     def sync_managed(self, session_id: str, policies: list[Any], *, manages: Any) -> int:
         """All or nothing, like the real store: a failure leaves every row as it was."""
         self.sync_failures -= 1

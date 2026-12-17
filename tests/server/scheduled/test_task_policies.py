@@ -290,7 +290,10 @@ def test_a_launch_gets_the_policies_of_the_automation_that_keeps_them_on_its_roo
 
 
 async def test_a_refused_takeover_leaves_the_session_and_its_launches_with_the_first_automation(
-    db_uri: str, conversations: SqlAlchemyConversationStore, store: _CountingStore
+    db_uri: str,
+    conversations: SqlAlchemyConversationStore,
+    store: _CountingStore,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     tasks = SqlAlchemyScheduledTaskStore(db_uri)
     first = _task(tasks, _TASK_ID, _BLOCK_POLICY)
@@ -311,11 +314,27 @@ async def test_a_refused_takeover_leaves_the_session_and_its_launches_with_the_f
     enforced = _saved(store, session_id)
     assert label() == first.id
 
+    # What a launch would follow at the moment each write of policies starts.
+    followed: list[str | None] = []
+    started, release = threading.Event(), threading.Event()
+    release.set()
+    sync_managed = SqlAlchemyPolicyStore.sync_managed
+
+    def observed(policy_store: SqlAlchemyPolicyStore, *args: Any, **kwargs: Any) -> int:
+        followed.append(label())
+        started.set()
+        assert release.wait(timeout=30)
+        return sync_managed(policy_store, *args, **kwargs)
+
+    monkeypatch.setattr(SqlAlchemyPolicyStore, "sync_managed", observed)
+
     # The first automation's policy holds the name, so the second's is refused.
     with pytest.raises(TaskPolicyConflict):
         await keep_task_policies_on_session(
             *stores, second.id, second.policies, session_id, held_by=first.id
         )
+    # The label never named the second automation, not even while it was trying.
+    assert followed == [first.id]
     assert label() == first.id
     assert _saved(store, session_id) == enforced
 
@@ -340,10 +359,22 @@ async def test_a_refused_takeover_leaves_the_session_and_its_launches_with_the_f
         )
     assert label() == first.id
     assert _saved(store, session_id) == enforced
-    # Policies under other names are added, and then the label follows them.
-    await keep_task_policies_on_session(
-        *stores, second.id, (_ASK_POLICY,), session_id, held_by=first.id
+    # Policies under other names are added, and then the label follows them, even
+    # when the caller is cancelled while they are being written.
+    followed.clear()
+    started.clear()
+    release.clear()
+    takeover = asyncio.create_task(
+        keep_task_policies_on_session(
+            *stores, second.id, (_ASK_POLICY,), session_id, held_by=first.id
+        )
     )
+    assert await asyncio.to_thread(started.wait, 30)
+    takeover.cancel()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await takeover
+    assert followed == [first.id]
     assert label() == second.id
     assert set(_saved(store, session_id)) == {"no_deploy", "ask"}
 
