@@ -228,9 +228,9 @@ def test_stream_reopen_skips_offline_runner_files_reads(
         open_right_rail(page)
         rail = page.get_by_role("complementary", name="Workspace")
         # The runner is offline but its host is up, so the host serves the tree.
-        expect(rail.get_by_role("button", name=re.compile(re.escape(_FILE_NAME))).first).to_be_visible(
-            timeout=30_000
-        )
+        expect(
+            rail.get_by_role("button", name=re.compile(re.escape(_FILE_NAME))).first
+        ).to_be_visible(timeout=30_000)
         page.wait_for_timeout(_AFTER_REOPEN_MS)
 
         reopened_at = time.monotonic()
@@ -241,7 +241,9 @@ def test_stream_reopen_skips_offline_runner_files_reads(
             "three stream reopens re-read the offline runner's Files panel: "
             f"{session.reads.timeline()}"
         )
-        expect(rail.get_by_role("button", name=re.compile(re.escape(_FILE_NAME))).first).to_be_visible()
+        expect(
+            rail.get_by_role("button", name=re.compile(re.escape(_FILE_NAME))).first
+        ).to_be_visible()
 
         # A message brings the runner back; its turn's end refetches the panel once.
         configure_mock_llm(mock_llm_server_url, [{"text": _REPLY}], match=_PROMPT)
@@ -288,12 +290,15 @@ def test_cold_load_stops_env_retries_once_runner_known_offline(
             assert time.monotonic() < deadline, "liveness never reported runner and host offline"
             page.wait_for_timeout(100)
         settled = session.reads.offline_at + 0.5
-        page.wait_for_timeout(20_000)
-        env_reads = session.reads.since(0, "env")
-        assert len(env_reads) <= 1 and session.reads.since(settled, "env") == [], (
-            "the environment kept being read after liveness said runner and host were offline: "
-            f"{session.reads.timeline()}"
-        )
+        # Watch long enough for main's retry ladder (1, 2, 4, 8 s) to show itself.
+        window_end = time.monotonic() + 20
+        while time.monotonic() < window_end:
+            assert session.reads.since(settled, "env") == [], (
+                "the environment kept being read after liveness said runner and host were "
+                f"offline: {session.reads.timeline()}"
+            )
+            page.wait_for_timeout(250)
+        assert len(session.reads.since(0, "env")) <= 1, session.reads.timeline()
         open_right_rail(page)
         rail = page.get_by_role("complementary", name="Workspace")
         expect(rail.get_by_text("Agent is asleep")).to_be_visible(timeout=10_000)
