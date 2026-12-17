@@ -86,7 +86,9 @@ def test_subagents_matches_its_implementing_mechanism() -> None:
     capability on ``/v1/harnesses`` that nothing implements, or implement one it
     does not publish.
     """
-    subagent_capable = {agent.harness for agent in native_agents() if agent.subagent_wrapper_label}
+    subagent_capable = {
+        agent.harness for agent in native_agents() if agent.subagent_wrapper_label
+    } | {"copilot"}
     for harness, capability in harness_capabilities().items():
         expected = harness in subagent_capable
         assert capability.subagents == expected, harness
@@ -101,13 +103,13 @@ def test_native_harnesses_resume_warm() -> None:
 
 def test_workspace_file_mentions_cover_native_agents_and_claude_sdk() -> None:
     # Native executors deliver files as an "[Attached: <path>]" marker their CLI
-    # reads; claude-sdk's CLI reads it from the session workspace cwd.
+    # reads; claude-sdk and copilot read files from the session workspace cwd.
     declared = {
         harness
         for harness, capability in harness_capabilities().items()
         if capability.workspace_file_mentions
     }
-    assert declared == {agent.harness for agent in native_agents()} | {"claude-sdk"}
+    assert declared == {agent.harness for agent in native_agents()} | {"claude-sdk", "copilot"}
 
 
 def test_p0_bench_harnesses_declare_interrupt_and_streaming() -> None:

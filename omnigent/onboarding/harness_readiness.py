@@ -293,8 +293,9 @@ def _harness_availability_core(harness: str) -> HarnessAvailability:
 
         return cursor_api_key_configured() or bool(os.environ.get("CURSOR_API_KEY"))
     if canonical == COPILOT_KEY:
-        # In-process SDK (no binary to gate on). Ready with a stored or env GitHub
-        # token, a Databricks provider or credentialed profile, or a gh login.
+        # The SDK manages its runtime, so readiness checks credentials rather
+        # than a separate CLI: stored/env GitHub token, Databricks provider or
+        # credentialed profile, or a gh login.
         from omnigent.onboarding.copilot_auth import (
             COPILOT_BACKEND_GITHUB,
             COPILOT_TOKEN_ENV_VARS,

@@ -1,6 +1,6 @@
-"""CopilotExecutor: run agents through the GitHub Copilot SDK (``github-copilot-sdk``).
+"""CopilotExecutor: run agents through the Microsoft Copilot SDK (``microsoft-copilot-sdk``).
 
-Drives GitHub Copilot via :mod:`copilot` (the ``github-copilot-sdk`` package) —
+Drives GitHub Copilot via :mod:`copilot` (the ``microsoft-copilot-sdk`` package) —
 one persistent :class:`copilot.CopilotClient` + :class:`copilot.CopilotSession`
 per Omnigent conversation, created once and reused turn to turn. Each
 ``run_turn`` issues one ``session.send_and_wait`` and translates the session's
@@ -15,15 +15,15 @@ bridged into Copilot **in-process** via the SDK's ``tools``: each
 :class:`~omnigent.inner.executor.ToolSpec` becomes a :class:`copilot.Tool`
 whose async ``handler`` routes back to the executor's ``_tool_executor`` — the
 same pattern the claude-sdk / cursor harnesses use. So a Copilot agent can call
-``sys_*``, orchestrate sub-agents, and respect policies, i.e. full first-party
-parity. Unlike cursor's daemon-thread bridge, the Copilot SDK awaits tool
+``sys_*`` and orchestrate sub-agents through Omnigent's policy checks.
+Unlike cursor's daemon-thread bridge, the Copilot SDK awaits tool
 handlers *in its own event loop* (``CopilotSession._execute_tool_and_respond``),
 so the bridged handler is a plain coroutine that ``await``\\s ``_tool_executor``
 directly — no ``run_coroutine_threadsafe`` hop.
 
 Native tools — Copilot's built-in ``create`` / ``view`` / ``edit`` / ``bash`` run
-*inside* the SDK rather than through Omnigent's bridged-tool dispatch. They are
-gated through a two-stage check inside the SDK ``on_permission_request`` handler
+*inside* the SDK rather than through Omnigent's bridged-tool dispatch. Permission
+requests surfaced by the runtime pass through ``permissions.on_request``
 (:meth:`CopilotExecutor._on_permission_request`, parity with the cursor harness):
 
 1. **Policy hard-deny**: if the policy evaluator returns ``POLICY_ACTION_DENY``
@@ -32,12 +32,14 @@ gated through a two-stage check inside the SDK ``on_permission_request`` handler
 2. **User elicitation**: for any other outcome (ALLOW, ASK, or no evaluator
    wired), ``_elicitation_handler`` is invoked so the user can approve or
    reject from the web-UI approval card. If no handler is wired (single-process
-   / pre-turn paths) the call is approved, preserving prior behavior.
+   / pre-turn paths) the call is approved, unless managed settings require
+   human approval.
 
 Native tool calls still leave no ``function_call`` item in the persisted
 transcript — only the streamed narration is recorded — so an ``on:[tool_call]``
 guardrail won't *see* them as items, but the policy IS evaluated for them at
-permission time. Bridged ``sys_*`` tools are gated + recorded server-side via
+permission time. Runtime-auto-approved calls do not reach this handler.
+Bridged ``sys_*`` tools are gated + recorded server-side via
 ``_tool_executor`` (and registered ``skip_permission=True``, so they never reach
 the permission handler).
 
@@ -45,7 +47,7 @@ Auth: a **GitHub token** that carries Copilot access — a fine-grained PAT with
 the "Copilot Requests" permission, or an OAuth token from the GitHub CLI (``gh``)
 / Copilot CLI app. Resolved from a spec ``api_key`` or the ambient
 ``COPILOT_GITHUB_TOKEN`` / ``GH_TOKEN`` / ``GITHUB_TOKEN`` (the same precedence
-the bundled CLI uses). Classic ``ghp_`` tokens are not accepted by Copilot.
+the Copilot CLI uses). Classic ``ghp_`` tokens are not accepted by Copilot.
 
 With a :class:`CopilotGatewayConfig`, the session instead uses the SDK's
 bring-your-own-provider mode against the Databricks Unity Gateway: each model is
@@ -53,26 +55,28 @@ sent to the gateway surface its family speaks, authenticated by a bearer token
 minted from the configured shell command and re-minted on its refresh interval.
 
 Requirements:
-    The ``github-copilot-sdk`` package must be installed (it bundles the
-    Copilot CLI binary it drives as a backing server). Installed via the
-    ``copilot`` extra; imported lazily so a missing install surfaces as a
-    request-time error, not an app-boot crash.
+    The ``microsoft-copilot-sdk`` package must be installed. It provides (or
+    downloads on first use) the Copilot CLI runtime, spawned here over stdio.
+    Installed via the ``copilot`` extra; imported lazily so a missing install
+    surfaces as a request-time error, not an app-boot crash.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import json
 import logging
 import os
 import re
+import secrets
 import signal
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol, TypeAlias
+from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeAlias
 
 from omnigent.llms._usage_observer import notify_from_dict as _notify_usage_from_dict
 from omnigent.runtime.mcp_tool_result import decode_mcp_image_result
@@ -81,12 +85,17 @@ from omnigent.util.reasoning_effort import COPILOT_EFFORTS, validate_effort
 from .datamodel import OSEnvSpec
 from .executor import (
     CompactionComplete,
+    CompactionStarted,
+    EnqueuedContent,
     Executor,
     ExecutorConfig,
     ExecutorError,
     ExecutorEvent,
     Message,
     ReasoningChunk,
+    SubAgentCompleted,
+    SubAgentStarted,
+    SubAgentToolCall,
     TextChunk,
     ToolCallComplete,
     ToolCallRequest,
@@ -95,7 +104,20 @@ from .executor import (
     TurnComplete,
     classify_tool_result,
 )
+from .native_attachments import parse_data_uri
 from .sandbox import reject_unsupported_harness_sandbox
+
+if TYPE_CHECKING:
+    from copilot import (
+        ClientGitHubOptions,
+        PermissionRequest,
+        PermissionRequestResult,
+        SessionEvent,
+        SessionGitHubOptions,
+        SessionInferenceOptions,
+        SystemMessageConfig,
+    )
+    from copilot.session import PermissionInvocation
 
 logger = logging.getLogger(__name__)
 
@@ -115,7 +137,7 @@ GITHUB_TOKEN_ENV_VARS = ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN")
 # pins the two spellings equal.
 COPILOT_HOST_ENV_VAR = "COPILOT_GH_HOST"
 
-# The user's ambient host, captured before we ever write the var ourselves.
+# The user's ambient host, captured at module import.
 _AMBIENT_HOST = os.environ.get(COPILOT_HOST_ENV_VAR) or None
 
 # Upper bound (seconds) on one ``send_and_wait``. The SDK default is 60s, far
@@ -162,10 +184,14 @@ def _gateway_wire_model(model: str) -> str:
     return re.sub(r"^databricks/", "", model, flags=re.IGNORECASE)
 
 
+# Stable BYOK provider name referenced by SDK 2 ``ProviderModelConfig`` and ``default_provider``.
+_GATEWAY_PROVIDER_NAME = "databricks"
+
+
 def gateway_provider_config(
     gateway: CopilotGatewayConfig, model: str, bearer_token: str
 ) -> dict[str, object]:
-    """Build the SDK ``ProviderConfig`` that sends *model* to its gateway surface.
+    """Build the SDK ``NamedProviderConfig`` that sends *model* to its gateway surface.
 
     Claude models use the Anthropic Messages surface, GPT and Responses-only
     families the Codex Responses surface, and every other model MLflow chat
@@ -174,7 +200,7 @@ def gateway_provider_config(
     :param gateway: The gateway transport.
     :param model: Gateway model id, e.g. ``"databricks-claude-sonnet-4-6"``.
     :param bearer_token: A freshly minted workspace bearer token.
-    :returns: A ``ProviderConfig`` mapping for ``create_session(provider=...)``.
+    :returns: A ``NamedProviderConfig`` mapping for ``inference.providers``.
     """
     from omnigent.databricks_ai_gateway import (
         COPILOT_AGENT,
@@ -190,15 +216,21 @@ def gateway_provider_config(
     surface = databricks_pi_surface_for_model(model)
     provider: dict[str, object]
     if surface is DatabricksPiSurface.ANTHROPIC:
-        provider = {"type": "anthropic", "base_url": gateway.base_url("anthropic")}
+        provider = {
+            "name": _GATEWAY_PROVIDER_NAME,
+            "type": "anthropic",
+            "base_url": gateway.base_url("anthropic"),
+        }
     elif surface is DatabricksPiSurface.RESPONSES:
         provider = {
+            "name": _GATEWAY_PROVIDER_NAME,
             "type": "openai",
             "wire_api": "responses",
             "base_url": gateway.base_url("openai"),
         }
     else:
         provider = {
+            "name": _GATEWAY_PROVIDER_NAME,
             "type": "openai",
             "wire_api": "completions",
             "base_url": gateway.base_url("mlflow"),
@@ -210,6 +242,102 @@ def gateway_provider_config(
         client_surface=harness_client_surface(),
     )
     return provider
+
+
+def _gateway_session_github() -> SessionGitHubOptions:
+    """Disable Copilot API (CAPI) models so BYOK gateway models are used exclusively."""
+    return {"capi": {"enabled": False}}
+
+
+def _gateway_session_inference(
+    provider: dict[str, object],
+    model: str,
+    reasoning_effort: str | None,
+) -> SessionInferenceOptions:
+    """Build SDK 2 ``inference`` options for a Databricks gateway session."""
+    return {
+        "reasoning_effort": reasoning_effort or None,  # type: ignore[typeddict-item]
+        "providers": [provider],  # type: ignore[list-item]
+        "models": [{"id": model, "provider": _GATEWAY_PROVIDER_NAME}],
+        "default_provider": _GATEWAY_PROVIDER_NAME,
+    }
+
+
+@dataclass(frozen=True)
+class CopilotByokProviderConfig:
+    """Generic bring-your-own-key provider configuration for SDK 2 sessions.
+
+    Maps directly onto ``NamedProviderConfig`` in ``inference.providers`` with
+    ``github={"capi": {"enabled": False}}``. Supports OpenAI, Anthropic, Azure
+    Foundry / OpenAI, and Google endpoints with static credentials or a dynamic
+    ``bearer_token_provider``.
+    """
+
+    name: str
+    type: Literal["openai", "anthropic", "azure", "google"]
+    base_url: str
+    api_key: str | None = None
+    bearer_token: str | None = None
+    bearer_token_provider: Callable[..., Any] | None = None  # type: ignore[explicit-any]
+    wire_api: Literal["completions", "responses"] | None = None
+    azure: dict[str, Any] | None = None  # type: ignore[explicit-any]
+    headers: dict[str, str] | None = None
+
+    def to_named_provider_config(self) -> dict[str, object]:
+        """Serialize to an SDK 2 ``NamedProviderConfig`` mapping."""
+        cfg: dict[str, object] = {
+            "name": self.name,
+            "type": self.type,
+            "base_url": self.base_url,
+        }
+        if self.wire_api is not None:
+            cfg["wire_api"] = self.wire_api
+        if self.api_key is not None:
+            cfg["api_key"] = self.api_key
+        if self.bearer_token is not None:
+            cfg["bearer_token"] = self.bearer_token
+        if self.bearer_token_provider is not None:
+            cfg["bearer_token_provider"] = self.bearer_token_provider
+        if self.azure is not None:
+            cfg["azure"] = dict(self.azure)
+        if self.headers is not None:
+            cfg["headers"] = dict(self.headers)
+        return cfg
+
+
+@dataclass(frozen=True)
+class CopilotEntraConfig:
+    """Microsoft Entra ID / Foundry auth configuration for SDK 2 ``CopilotClient``."""
+
+    client_id: str
+    mats_app_name: str | None = None
+    one_auth_application_id: str | None = None
+
+    def to_sdk_config(self) -> Any:  # type: ignore[explicit-any]
+        """Construct an SDK 2 ``EntraAuthConfig`` instance."""
+        from copilot import EntraAuthConfig
+
+        return EntraAuthConfig(
+            client_id=self.client_id,
+            mats_app_name=self.mats_app_name,
+            one_auth_application_id=self.one_auth_application_id,
+        )
+
+
+def _byok_session_inference(
+    provider: CopilotByokProviderConfig,
+    model: str | None,
+    reasoning_effort: str | None,
+) -> SessionInferenceOptions:
+    """Build SDK 2 ``inference`` options for a generic BYOK provider session."""
+    inference: dict[str, Any] = {  # type: ignore[explicit-any]
+        "reasoning_effort": reasoning_effort or None,
+        "providers": [provider.to_named_provider_config()],
+        "default_provider": provider.name,
+    }
+    if model is not None:
+        inference["models"] = [{"id": model, "provider": provider.name}]
+    return inference  # type: ignore[return-value]
 
 
 async def _mint_gateway_token(command: str) -> str:
@@ -270,7 +398,7 @@ def _resolve_reasoning_effort(config: ExecutorConfig | None) -> str | None:
     The runtime adapter threads a web ``/reasoning`` pick into
     ``config.extra["reasoning_effort"]`` (see
     :class:`~omnigent.runtime.harnesses._executor_adapter.ExecutorAdapter`).
-    The Copilot SDK exposes it only as ``create_session(reasoning_effort=...)``,
+    The Copilot SDK takes it in ``create_session(inference={"reasoning_effort": ...})``,
     so like the model it is fixed at session creation (a change recreates the
     session in :meth:`run_turn`). ``None`` lets the model use its default.
 
@@ -364,6 +492,133 @@ def _build_copilot_prompt(messages: list[Message], *, is_first_turn: bool) -> st
     return _latest_user_text(messages)
 
 
+def _extract_attachments_from_content(
+    content: Any,  # type: ignore[explicit-any]
+    *,
+    cwd: str | None = None,
+) -> list[dict[str, Any]]:  # type: ignore[explicit-any]
+    """Extract SDK 2 ``BlobAttachment`` / ``FileAttachment`` dicts from message content."""
+    if not isinstance(content, list):
+        return []
+    attachments: list[dict[str, Any]] = []
+    for part in content:
+        if not isinstance(part, dict):
+            continue
+        part_type = part.get("type")
+        display_name = part.get("displayName") or part.get("filename") or part.get("name")
+        display_name_str = (
+            str(display_name) if isinstance(display_name, str) and display_name else None
+        )
+
+        if part_type == "input_image":
+            raw_url = part.get("image_url")
+            if isinstance(raw_url, dict):
+                raw_url = raw_url.get("url")
+            if isinstance(raw_url, str) and raw_url.startswith("data:"):
+                try:
+                    parsed = parse_data_uri(raw_url)
+                except ValueError:
+                    continue
+                att: dict[str, Any] = {
+                    "type": "blob",
+                    "data": parsed.base64_payload,
+                    "mimeType": parsed.mime_type or "image/png",
+                }
+                if display_name_str:
+                    att["displayName"] = display_name_str
+                attachments.append(att)
+                continue
+            raw_path = part.get("path") or part.get("file_path")
+            if isinstance(raw_path, str) and raw_path.strip():
+                file_att = _file_attachment(raw_path, display_name_str, cwd=cwd)
+                if file_att is not None:
+                    attachments.append(file_att)
+        elif part_type == "input_file":
+            file_data = part.get("file_data")
+            if isinstance(file_data, str) and file_data.startswith("data:"):
+                try:
+                    parsed = parse_data_uri(file_data)
+                except ValueError:
+                    continue
+                att = {
+                    "type": "blob",
+                    "data": parsed.base64_payload,
+                    "mimeType": parsed.mime_type or "application/octet-stream",
+                }
+                if display_name_str:
+                    att["displayName"] = display_name_str
+                attachments.append(att)
+                continue
+            raw_path = part.get("path") or part.get("file_path")
+            if isinstance(raw_path, str) and raw_path.strip():
+                file_att = _file_attachment(raw_path, display_name_str, cwd=cwd)
+                if file_att is not None:
+                    attachments.append(file_att)
+        elif part_type == "image":
+            data = part.get("data")
+            mime_type = part.get("mimeType") or part.get("media_type")
+            if isinstance(data, str) and data and isinstance(mime_type, str) and mime_type:
+                att = {"type": "blob", "data": data, "mimeType": mime_type}
+                if display_name_str:
+                    att["displayName"] = display_name_str
+                attachments.append(att)
+        elif part_type == "file":
+            raw_path = part.get("path") or part.get("file_path")
+            if isinstance(raw_path, str) and raw_path.strip():
+                file_att = _file_attachment(raw_path, display_name_str, cwd=cwd)
+                if file_att is not None:
+                    attachments.append(file_att)
+    return attachments
+
+
+def _file_attachment(
+    raw_path: str,
+    display_name: str | None,
+    *,
+    cwd: str | None = None,
+) -> dict[str, Any] | None:  # type: ignore[explicit-any]
+    """Build an SDK 2 ``FileAttachment`` confined strictly inside ``cwd``."""
+    if not isinstance(raw_path, str) or not raw_path.strip() or "\x00" in raw_path:
+        logger.warning("CopilotExecutor: rejecting malformed file attachment path")
+        return None
+    path_str = raw_path.strip().removeprefix("file://")
+    if not path_str or "\x00" in path_str or path_str.startswith("~"):
+        logger.warning("CopilotExecutor: rejecting invalid file attachment path %r", raw_path)
+        return None
+    try:
+        root = Path(cwd or os.getcwd()).resolve(strict=True)
+        if not root.is_dir():
+            return None
+        candidate = Path(path_str)
+        if not candidate.is_absolute():
+            candidate = root / candidate
+        resolved = candidate.resolve(strict=False)
+    except (OSError, RuntimeError, ValueError):
+        logger.warning("CopilotExecutor: could not resolve file attachment path %r", raw_path)
+        return None
+    if not resolved.is_relative_to(root) or resolved == root:
+        logger.warning(
+            "CopilotExecutor: rejecting file attachment outside working directory: %r", raw_path
+        )
+        return None
+    att: dict[str, Any] = {"type": "file", "path": str(resolved)}
+    if display_name:
+        att["displayName"] = display_name
+    return att
+
+
+def _latest_user_attachments(
+    messages: list[Message],
+    *,
+    cwd: str | None = None,
+) -> list[dict[str, Any]]:  # type: ignore[explicit-any]
+    """Extract multimodal attachments from the latest user message."""
+    for msg in reversed(messages):
+        if msg.get("role") == "user":
+            return _extract_attachments_from_content(msg.get("content"), cwd=cwd)
+    return []
+
+
 # ---------------------------------------------------------------------------
 # Bridged-tool result encoding
 # ---------------------------------------------------------------------------
@@ -373,26 +628,53 @@ def _encode_tool_result(result: object) -> object:
     """Encode a bridged-tool result as a :class:`copilot.ToolResult`.
 
     Top-level dispatch failures, policy blocks, and errored image envelopes
-    surface as failures. Payloads remain text-only: strings pass through and
-    other values are JSON-encoded, preserving the complete tool evidence.
+    surface as failures. Image envelopes also attach SDK 2 ``ToolBinaryResult``
+    entries while preserving the complete JSON text for LLM and downstream consumers.
     """
-    from copilot import ToolResult  # lazy: optional dependency
+    import copilot as copilot_mod  # lazy: optional dependency
+
+    ToolResult = copilot_mod.ToolResult
+    ToolBinaryResult = getattr(copilot_mod, "ToolBinaryResult", None)
 
     image_result = decode_mcp_image_result(result)
+    binary_results: list[Any] = []  # type: ignore[explicit-any]
+    if image_result is not None and ToolBinaryResult is not None:
+        for idx, block in enumerate(image_result.content):
+            if block.get("type") == "image":
+                data = block.get("data")
+                mime_type = block.get("mimeType")
+                if isinstance(data, str) and data and isinstance(mime_type, str) and mime_type:
+                    binary_results.append(
+                        ToolBinaryResult(
+                            data=data,
+                            mime_type=mime_type,
+                            type="image",
+                            description=f"tool image {idx + 1}",
+                        )
+                    )
+
+    extra_kwargs: dict[str, Any] = (  # type: ignore[explicit-any]
+        {"binary_results_for_llm": binary_results} if binary_results else {}
+    )
     if isinstance(result, dict) and (
         result.get("error")
         or result.get("blocked")
         or (image_result is not None and image_result.is_error)
     ):
         text = json.dumps(result, default=str)
-        return ToolResult(text_result_for_llm=text, result_type="failure", error=text)
+        return ToolResult(
+            text_result_for_llm=text,
+            result_type="failure",
+            error=text,
+            **extra_kwargs,
+        )
     if isinstance(result, str):
         return ToolResult(text_result_for_llm=result)
     try:
         text = json.dumps(result, default=str)
     except (TypeError, ValueError):
         text = str(result)
-    return ToolResult(text_result_for_llm=text)
+    return ToolResult(text_result_for_llm=text, **extra_kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -405,10 +687,10 @@ class _CopilotSession(Protocol):
 
     session_id: str
 
-    def on(self, callback: Callable[[object], None]) -> Callable[[], None]:
+    def on(self, handler: Callable[[SessionEvent], None]) -> Callable[[], None]:
         pass
 
-    async def send_and_wait(self, prompt: str, *, timeout: float) -> object:
+    async def send_and_wait(self, prompt: str, *, timeout: float, **kwargs: Any) -> object:  # type: ignore[explicit-any]
         pass
 
     async def abort(self) -> object:
@@ -421,11 +703,14 @@ class _CopilotSessionState:
 
     client: object | None = None
     session: _CopilotSession | None = None
+    vendor_session_id: str | None = None
     system_prompt: str | None = None
     model: str | None = None
     reasoning_effort: str | None = None
     tools_fingerprint: str | None = None
     has_sent_prompt: bool = False
+    # Set once torn down, so a startup still in flight discards what it builds.
+    closed: bool = False
     # Gateway sessions only: the create-session arguments a token refresh
     # resumes with, and when the current bearer was minted (monotonic seconds).
     session_options: dict[str, Any] = field(default_factory=dict)  # type: ignore[explicit-any]
@@ -433,6 +718,15 @@ class _CopilotSessionState:
     # call_id -> tool name, populated on TOOL_EXECUTION_START so the matching
     # TOOL_EXECUTION_COMPLETE (which carries only the id) can name its tool.
     call_names: dict[str, str] = field(default_factory=dict)
+    # Tool names bridged via _make_tools (already evaluated server-side by
+    # tool_dispatch.py, so skipped in native PHASE_TOOL_RESULT hooks).
+    bridged_tool_names: set[str] = field(default_factory=set)
+    # call_id -> deny reason (or None if allowed), populated after on_post_tool_use
+    # returns so TOOL_EXECUTION_COMPLETE emits BLOCKED on denial and avoids re-eval.
+    post_tool_decisions: dict[str, str | None] = field(default_factory=dict)
+    # Active subagent child keys and event.agent_id -> child_key mapping.
+    active_subagents: set[str] = field(default_factory=set)
+    subagent_keys_by_agent_id: dict[str, str] = field(default_factory=dict)
 
 
 class CopilotExecutor(Executor):
@@ -450,6 +744,13 @@ class CopilotExecutor(Executor):
         agent_name: str | None = None,
         skills_filter: str | list[str] = "all",
         gateway: CopilotGatewayConfig | None = None,
+        byok_provider: CopilotByokProviderConfig | None = None,
+        entra: CopilotEntraConfig | None = None,
+        mcp_servers: dict[str, Any] | None = None,  # type: ignore[explicit-any]
+        skill_directories: list[str] | None = None,
+        custom_agents: list[dict[str, Any]] | None = None,  # type: ignore[explicit-any]
+        selected_agent: str | None = None,
+        resume_session_id: str | None = None,
     ) -> None:
         """Create a CopilotExecutor.
 
@@ -465,19 +766,34 @@ class CopilotExecutor(Executor):
         :param github_host: GitHub Enterprise hostname (e.g. ``"acme.ghe.com"``)
             to authenticate against. ``None`` falls back to the configured
             ``copilot.github_host``, then Copilot's default ``github.com``.
-        :param bundle_dir: Reserved for future skill wiring; unused in v1.
-        :param agent_name: Optional agent name (reserved for parity).
-        :param skills_filter: Accepted for parity; copilot has no skill
-            mechanism wired here.
+        :param bundle_dir: Optional bundle directory; if a ``skills/`` subdir
+            exists it is passed to SDK 2 ``skills.directories``.
+        :param agent_name: Optional Omnigent agent name.
+        :param skills_filter: ``"all"``, ``"none"``, or a list of skill names.
         :param gateway: Route the session through the Databricks Unity Gateway
             instead of GitHub's backend; no GitHub token is used.
+        :param byok_provider: Generic BYOK provider (OpenAI, Anthropic, Azure
+            Foundry, Google); disables CAPI and skips GitHub auth.
+        :param entra: Optional Microsoft Entra ID auth config for ``CopilotClient``.
+        :param mcp_servers: Optional SDK 2 ``mcp.servers`` map.
+        :param skill_directories: Explicit SDK 2 ``skills.directories`` paths.
+        :param custom_agents: Optional SDK 2 ``agents.definitions`` list.
+        :param selected_agent: Optional SDK 2 ``agents.selected`` agent name.
+        :param resume_session_id: Optional vendor session id to resume on first turn.
         """
         reject_unsupported_harness_sandbox(os_env, "Copilot")
         self._cwd = cwd or (os_env.cwd if os_env is not None else None)
         self._os_env_spec = os_env
         self._model_override = model
         self._gateway = gateway
-        if gateway is not None:
+        self._byok_provider = byok_provider
+        self._entra = entra
+        self._mcp_servers = dict(mcp_servers) if mcp_servers else None
+        self._skill_directories = list(skill_directories) if skill_directories else None
+        self._custom_agents = list(custom_agents) if custom_agents else None
+        self._selected_agent = selected_agent
+        self._resume_session_id = resume_session_id
+        if gateway is not None or byok_provider is not None:
             self._github_host: str | None = None
             self._github_token: str | None = None
         else:
@@ -492,15 +808,19 @@ class CopilotExecutor(Executor):
         # Omnigent's session (policy gating, sub-agent dispatch, logging).
         self._tool_executor: ToolExecutor | None = None
         # Installed by the runtime adapter; evaluates PHASE_LLM_REQUEST /
-        # PHASE_LLM_RESPONSE policies (the same round-trip pi / claude-sdk /
-        # cursor use). ``None`` on single-process / pre-turn paths (no-op).
+        # PHASE_LLM_RESPONSE / PHASE_TOOL_CALL / PHASE_TOOL_RESULT policies.
         self._policy_evaluator: Callable[[str, dict[str, object]], Awaitable[object]] | None = None
         # Installed by the runtime adapter; surfaces native-tool calls to the
-        # user via the web-UI elicitation approval card. ``None`` when no
-        # handler is wired (single-process / test paths → default approve).
-        self._elicitation_handler: Callable[[str, dict[str, object]], Awaitable[bool]] | None = (
+        # user via the web-UI elicitation approval card.
+        self._elicitation_handler: Callable[[str, dict[str, object]], Awaitable[Any]] | None = (  # type: ignore[explicit-any]
             None
         )
+        # Optional adapter-wired bridges for multi-choice approval and interactive user input.
+        self._elicitation_choice_handler: (
+            Callable[[str, dict[str, object], Sequence[str]], Awaitable[str | None]] | None
+        ) = None
+        self._form_elicitation_handler: Callable[[str, Any], Awaitable[Any]] | None = None  # type: ignore[explicit-any]
+        self._ask_question_handler: Callable[[dict[str, Any]], Awaitable[Any]] | None = None  # type: ignore[explicit-any]
 
     def supports_streaming(self) -> bool:
         return True
@@ -515,9 +835,19 @@ class CopilotExecutor(Executor):
         return True
 
     def supports_live_message_queue(self) -> bool:
-        # The SDK exposes no confirmed mid-turn steer wired here, so a message
-        # can't be injected into a running turn.
-        return False
+        return True
+
+    def preserves_message_content_blocks(self) -> bool:
+        return True
+
+    def vendor_session_id(self, session_key: str) -> str | None:
+        """Return the tracked Copilot SDK session id for *session_key*, if any."""
+        state = self._session_states.get(session_key)
+        if state is None:
+            return None
+        return state.vendor_session_id or (
+            getattr(state.session, "session_id", None) if state.session is not None else None
+        )
 
     def _session_key(self, messages: list[Message]) -> str:
         if messages:
@@ -600,33 +930,22 @@ class CopilotExecutor(Executor):
 
     async def _on_permission_request(
         self,
-        request: object,
-        _invocation: dict[str, str],
-    ) -> object:
+        request: PermissionRequest,
+        _invocation: PermissionInvocation,
+    ) -> PermissionRequestResult:
         """Gate a Copilot NATIVE-tool permission request through policy + elicitation.
 
-        Installed as ``create_session(on_permission_request=...)``. The SDK awaits
-        this in its own event loop, so it ``await``\\s ``_policy_evaluator`` and
-        ``_elicitation_handler`` directly (no thread hop). Only Copilot's built-in
-        tools (``bash`` / ``edit`` / ``view`` / ``create`` / ``url``) reach here;
-        bridged ``sys_*`` tools are registered ``skip_permission=True`` and are
-        gated + recorded server-side via ``_tool_executor`` instead.
-
-        Two-stage gate (parity with the cursor harness):
-
-        1. **Policy hard-deny**: if the policy evaluator returns
-           ``POLICY_ACTION_DENY``, reject immediately without prompting the user.
-           The model sees the denial and continues (individual call blocked, not
-           the whole turn).
-        2. **User elicitation**: for any other outcome (ALLOW, ASK, or no
-           evaluator wired), invoke ``_elicitation_handler`` so the user can
-           approve or reject from the web-UI card. When no handler is wired
-           (single-process / pre-turn paths) the call is approved by default,
-           preserving prior behavior.
+        Two-stage gate:
+        1. Policy hard-deny (``PHASE_TOOL_CALL``) rejects immediately without prompting.
+        2. User elicitation surfaces Approve Once / Approve for Session / Reject
+           (via ``_elicitation_choice_handler`` or ``_elicitation_handler``).
         """
-        from copilot.rpc import (  # lazy: optional dependency
-            PermissionDecisionApproveOnce,
-            PermissionDecisionReject,
+        import copilot.rpc as copilot_rpc  # lazy: optional dependency
+
+        PermissionDecisionApproveOnce = copilot_rpc.PermissionDecisionApproveOnce
+        PermissionDecisionReject = copilot_rpc.PermissionDecisionReject
+        PermissionDecisionApproveForSession = getattr(
+            copilot_rpc, "PermissionDecisionApproveForSession", None
         )
 
         try:
@@ -642,14 +961,191 @@ class CopilotExecutor(Executor):
                 reason = getattr(verdict, "reason", "") or "blocked by policy"
                 return PermissionDecisionReject(feedback=f"Denied by Omnigent policy: {reason}")
 
-        # Stage 2 — user elicitation: surface an approval card.
+        # Stage 2 — user elicitation: multi-choice scopes first, else binary card.
+        can_offer_session = bool(getattr(request, "can_offer_session_approval", True))
+        choice_handler = self._elicitation_choice_handler
+        if choice_handler is not None:
+            choices = (
+                ("Approve once", "Approve for session", "Reject")
+                if can_offer_session
+                else ("Approve once", "Reject")
+            )
+            chosen = await choice_handler(name, args, choices)
+            if chosen == "Approve for session" and can_offer_session:
+                if PermissionDecisionApproveForSession is not None:
+                    return PermissionDecisionApproveForSession()
+                return PermissionDecisionApproveOnce(approved_interactively=True)
+            if chosen == "Approve once":
+                return PermissionDecisionApproveOnce(approved_interactively=True)
+            return PermissionDecisionReject(feedback="Denied via Omnigent approval UI")
+
         handler = self._elicitation_handler
         if handler is not None:
-            approved = await handler(name, args)
-            if not approved:
+            decision = await handler(name, args)
+            if isinstance(decision, str) and decision.strip().lower() in (
+                "session",
+                "approve-for-session",
+                "approve_for_session",
+                "approve for session",
+            ):
+                if can_offer_session and PermissionDecisionApproveForSession is not None:
+                    return PermissionDecisionApproveForSession()
+                return PermissionDecisionApproveOnce(approved_interactively=True)
+            if not decision:
                 return PermissionDecisionReject(feedback="Denied via Omnigent approval UI")
+            return PermissionDecisionApproveOnce(approved_interactively=True)
 
+        # No human to ask: never auto-approve what managed settings require a
+        # person to approve (the SDK's ``approve_all`` refuses these too).
+        if _invocation.get("managed_settings_enabled", False) or (
+            getattr(request, "managed_approval_required", False) is True
+        ):
+            return PermissionDecisionReject(feedback="Managed approval required")
         return PermissionDecisionApproveOnce()
+
+    async def _on_user_input_request(
+        self,
+        request: dict[str, Any],  # type: ignore[explicit-any]
+        _invocation: dict[str, str],
+    ) -> dict[str, Any]:  # type: ignore[explicit-any]
+        """Bridge SDK 2 ``ask_user`` / user-input requests to Omnigent elicitation."""
+        question = str(request.get("question") or "")
+        raw_choices = request.get("choices")
+        choices = [str(c) for c in raw_choices if c] if isinstance(raw_choices, list) else []
+        allow_freeform = bool(request.get("allowFreeform", True))
+
+        form_handler = self._form_elicitation_handler
+        if form_handler is not None:
+            from omnigent.server.schemas import ElicitationRequestParams
+
+            answer_prop: dict[str, Any] = {"type": "string"}  # type: ignore[explicit-any]
+            if choices and not allow_freeform:
+                answer_prop["enum"] = choices
+            elif choices:
+                answer_prop["description"] = f"Options: {', '.join(choices)}"
+            params = ElicitationRequestParams(
+                mode="form",
+                message=question or "Copilot is requesting input",
+                requestedSchema={
+                    "type": "object",
+                    "properties": {"answer": answer_prop},
+                    "required": ["answer"],
+                },
+                url=None,
+                phase="user_input",
+                policy_name="copilot_user_input",
+                content_preview=question[:300],
+            )
+            elicitation_id = f"elicit_{secrets.token_hex(16)}"
+            result = await form_handler(elicitation_id, params)
+            if getattr(result, "action", None) == "accept":
+                content = getattr(result, "content", None)
+                if isinstance(content, dict):
+                    answer = content.get("answer")
+                    if not isinstance(answer, str):
+                        answer = next((v for v in content.values() if isinstance(v, str)), "")
+                    if answer:
+                        return {"answer": answer, "wasFreeform": answer not in choices}
+            return {"answer": "", "wasFreeform": True}
+
+        choice_handler = self._elicitation_choice_handler
+        if choice_handler is not None and choices:
+            chosen = await choice_handler(
+                "ask_user",
+                {"question": question, "choices": choices},
+                choices,
+            )
+            if chosen:
+                return {"answer": chosen, "wasFreeform": chosen not in choices}
+            return {"answer": "", "wasFreeform": True}
+
+        return {"answer": "", "wasFreeform": True}
+
+    def _find_session_state_by_vendor_id(self, session_id: object) -> _CopilotSessionState | None:
+        if not isinstance(session_id, str) or not session_id:
+            return None
+        for st in self._session_states.values():
+            if st.closed:
+                continue
+            if st.vendor_session_id == session_id or (
+                st.session is not None and getattr(st.session, "session_id", None) == session_id
+            ):
+                return st
+        return None
+
+    async def _on_post_tool_use(
+        self,
+        hook_input: dict[str, Any],  # type: ignore[explicit-any]
+        invocation: dict[str, str],
+    ) -> dict[str, Any] | None:  # type: ignore[explicit-any]
+        """Evaluate ``PHASE_TOOL_RESULT`` policy after a native tool finishes.
+
+        Fails open on evaluator errors (matching Omnigent's tool-result phase
+        contract). On ``POLICY_ACTION_DENY``, replaces the tool output before it
+        reaches the model.
+        """
+        evaluator = self._policy_evaluator
+        if evaluator is None:
+            return None
+        session_id = hook_input.get("sessionId") or (
+            invocation.get("session_id") if isinstance(invocation, dict) else None
+        )
+        owner = self._find_session_state_by_vendor_id(session_id)
+        tool_name = str(hook_input.get("toolName") or "tool")
+        if owner is not None and tool_name in owner.bridged_tool_names:
+            return None
+        tool_args = _coerce_args(hook_input.get("toolArgs"))
+        tool_result = hook_input.get("toolResult")
+        call_id = hook_input.get("toolCallId")
+        try:
+            verdict = await evaluator(
+                "PHASE_TOOL_RESULT",
+                {"name": tool_name, "arguments": tool_args, "result": tool_result},
+            )
+        except Exception as exc:  # noqa: BLE001 — PHASE_TOOL_RESULT fails open
+            logger.warning("CopilotExecutor PHASE_TOOL_RESULT policy eval failed: %s", exc)
+            return None
+        if getattr(verdict, "action", "") == "POLICY_ACTION_DENY":
+            reason = getattr(verdict, "reason", "") or "blocked by policy"
+            if owner is not None and isinstance(call_id, str) and call_id:
+                owner.post_tool_decisions[call_id] = reason
+            from copilot import ToolResult  # lazy: optional dependency
+
+            denied = ToolResult(
+                text_result_for_llm=f"Tool result denied by Omnigent policy: {reason}",
+                result_type="denied",
+                error=reason,
+            )
+            return {"modifiedResult": denied, "suppressOutput": True}
+        if owner is not None and isinstance(call_id, str) and call_id:
+            owner.post_tool_decisions[call_id] = None
+        return None
+
+    def _resolve_skill_options(self) -> dict[str, Any] | None:  # type: ignore[explicit-any]
+        """Build SDK 2 ``skills`` options from configured directories and bundle."""
+        if self._skills_filter == "none":
+            return {"enabled": False}
+        directories: list[str] = []
+        if self._skill_directories:
+            directories.extend(os.path.abspath(d) for d in self._skill_directories)
+        if self._bundle_dir is not None:
+            bundle_skills = self._bundle_dir / "skills"
+            if bundle_skills.is_dir():
+                resolved = os.path.abspath(str(bundle_skills))
+                if resolved not in directories:
+                    directories.append(resolved)
+        if not directories:
+            return None
+        return {"enabled": True, "directories": directories}
+
+    def _resolve_agent_options(self) -> dict[str, Any] | None:  # type: ignore[explicit-any]
+        """Build SDK 2 ``agents`` options from custom agent definitions / selection."""
+        opts: dict[str, Any] = {}  # type: ignore[explicit-any]
+        if self._custom_agents:
+            opts["definitions"] = list(self._custom_agents)
+        if self._selected_agent:
+            opts["selected"] = self._selected_agent
+        return opts or None
 
     async def _ensure_session(
         self,
@@ -658,23 +1154,24 @@ class CopilotExecutor(Executor):
         tools: list[ToolSpec],
         system_prompt: str,
         reasoning_effort: str | None = None,
+        resume_session_id: str | None = None,
     ) -> None:
-        """Start the SDK client and create the session if not already live.
+        """Start the SDK client and create (or resume) the session if not already live.
 
         On any bring-up failure the partially-started client is stopped before
-        propagating, so a bad token / launch error can't orphan the bundled
+        propagating, so a bad token / launch error can't orphan the Copilot
         CLI subprocess.
         """
         if state.session is not None:
             return
         try:
-            from copilot import CopilotClient
+            from copilot import CopilotClient, RuntimeConnection
         except ImportError as exc:
             from omnigent.onboarding.copilot_auth import COPILOT_EXTRA
             from omnigent.onboarding.extra_install import extra_install_display
 
             raise ImportError(
-                "CopilotExecutor requires the 'github-copilot-sdk' package. "
+                "CopilotExecutor requires the 'microsoft-copilot-sdk' package. "
                 f"Install it with: {extra_install_display(COPILOT_EXTRA)}"
             ) from exc
 
@@ -682,17 +1179,8 @@ class CopilotExecutor(Executor):
         # must be absolute"), and a spec / os_env can hand us a relative cwd
         # (e.g. ``.``), so always resolve to an absolute path.
         cwd = os.path.abspath(self._cwd or os.getcwd())
-        # A GHE hostname reaches the bundled CLI only as an env var; the SDK has
-        # no host parameter. Set it in our own environment rather than passing
-        # ``env=`` — the SDK inherits ``os.environ`` only when ``env`` is None,
-        # so handing it a dict would strip everything else from the subprocess.
-        # Assign both ways so a hostless executor can't inherit a host another
-        # one left behind.
-        if self._github_host:
-            os.environ[COPILOT_HOST_ENV_VAR] = self._github_host
-        else:
-            os.environ.pop(COPILOT_HOST_ENV_VAR, None)
         provider: dict[str, object] | None = None
+        client_github: ClientGitHubOptions
         if self._gateway is not None:
             if model is None:
                 raise ValueError(
@@ -702,52 +1190,115 @@ class CopilotExecutor(Executor):
             provider = gateway_provider_config(
                 self._gateway, model, await _mint_gateway_token(self._gateway.auth_command)
             )
+            if state.closed:
+                return
             state.token_minted_at = time.monotonic()
-            client = CopilotClient(
-                working_directory=cwd, log_level="error", use_logged_in_user=False
-            )
+            client_github = {"use_logged_in_user": False}
+        elif self._byok_provider is not None:
+            client_github = {"use_logged_in_user": False}
         else:
-            client = CopilotClient(
-                github_token=self._github_token,
-                working_directory=cwd,
-                log_level="error",
-            )
+            client_github = {"token": self._github_token}
+
+        client_kwargs: dict[str, Any] = {  # type: ignore[explicit-any]
+            "mode": "coding-agent",
+            "runtime": RuntimeConnection.for_spawned_stdio(
+                working_directory=cwd, env=_runtime_env(self._github_host)
+            ),
+            "github": client_github,
+            "observability": {"log_level": "error"},
+        }
+        if self._entra is not None:
+            client_kwargs["entra"] = self._entra.to_sdk_config()
+
+        # SDK 2 defaults to in-process hosting, but this harness needs a child env
+        # and cwd. Construction may download the runtime, so keep it off the loop.
+        client = await asyncio.to_thread(CopilotClient, **client_kwargs)
+        if state.closed:
+            return
         try:
-            # ``start()`` is inside the try: it spawns the bundled Copilot CLI
+            # ``start()`` is inside the try: it spawns the Copilot CLI
             # subprocess *before* connecting/verifying, and the SDK's own error
             # path re-raises without terminating that subprocess — only
             # ``client.stop()`` reaps it. So a start failure (bad token, version
             # skew) must still hit ``_safe_stop`` below, or it orphans the CLI.
             await client.start()
+            if state.closed:
+                await _safe_stop(client)
+                return
             # ``append`` keeps Copilot's own operating instructions (how to use
             # its built-in tools) and layers the Omnigent agent's system prompt
             # on top — a ``replace`` would strip the tool-use guidance the model
             # relies on. ``None`` when the spec carries no system prompt.
-            system_message = (
+            system_message: SystemMessageConfig | None = (
                 {"mode": "append", "content": system_prompt} if system_prompt else None
             )
             session_options: dict[str, Any] = {  # type: ignore[explicit-any]
                 "model": model,
-                "streaming": True,
                 "system_message": system_message,
-                "tools": self._make_tools(tools) or None,
-                "on_permission_request": self._on_permission_request,
                 "working_directory": cwd,
-                "reasoning_effort": reasoning_effort or None,
+                "permissions": {"on_request": self._on_permission_request},
+                "interaction": {"on_user_input_request": self._on_user_input_request},
+                "hooks": {"handlers": {"on_post_tool_use": self._on_post_tool_use}},
+                "events": {
+                    "streaming": True,
+                    "include_sub_agent_streaming_events": True,
+                },
+                "tools": {"definitions": self._make_tools(tools) or None},
+                "inference": {"reasoning_effort": reasoning_effort or None},
             }
             if provider is not None:
-                # ``provider`` matches the SDK's ``ProviderConfig`` TypedDict, which
-                # lives in the optional dependency.
-                gateway_client: Any = client  # type: ignore[explicit-any]
-                session = await gateway_client.create_session(**session_options, provider=provider)
-            else:
+                assert model is not None
+                session_options["github"] = _gateway_session_github()
+                session_options["inference"] = _gateway_session_inference(
+                    provider, model, reasoning_effort
+                )
+            elif self._byok_provider is not None:
+                session_options["github"] = _gateway_session_github()
+                session_options["inference"] = _byok_session_inference(
+                    self._byok_provider, model, reasoning_effort
+                )
+            if self._mcp_servers:
+                session_options["mcp"] = {"servers": dict(self._mcp_servers)}
+            skill_opts = self._resolve_skill_options()
+            if skill_opts is not None:
+                session_options["skills"] = skill_opts
+            agent_opts = self._resolve_agent_options()
+            if agent_opts is not None:
+                session_options["agents"] = agent_opts
+
+            session = None
+            resumed_existing = False
+            target_resume_id = (
+                resume_session_id or state.vendor_session_id or self._resume_session_id
+            )
+            if target_resume_id and callable(getattr(client, "resume_session", None)):
+                try:
+                    session = await client.resume_session(target_resume_id, **session_options)
+                    resumed_existing = session is not None
+                except Exception as exc:  # noqa: BLE001 — fall back cleanly to create_session
+                    logger.warning(
+                        "CopilotExecutor: resume_session(%r) failed (%s); creating fresh session",
+                        target_resume_id,
+                        exc,
+                    )
+            if session is None:
                 session = await client.create_session(**session_options)
+            if state.closed:
+                await _safe_stop(session)
+                await _safe_stop(client)
+                return
         except BaseException:
             await _safe_stop(client)
             raise
         state.client = client
         state.session = session
+        state.vendor_session_id = getattr(session, "session_id", None) or state.vendor_session_id
         state.session_options = session_options
+        state.bridged_tool_names = {
+            name for t in tools if isinstance((name := t.get("name")), str) and name
+        }
+        if resumed_existing:
+            state.has_sent_prompt = True
 
     async def _refresh_gateway_token(self, state: _CopilotSessionState, model: str) -> None:
         """Re-mint an aged gateway bearer and resume the session with it.
@@ -765,9 +1316,19 @@ class CopilotExecutor(Executor):
         provider = gateway_provider_config(
             gateway, model, await _mint_gateway_token(gateway.auth_command)
         )
-        state.session = await client.resume_session(
-            state.session.session_id, **state.session_options, provider=provider
+        if state.closed or state.session is None:
+            return
+        resume_options = dict(state.session_options)
+        resume_options["github"] = _gateway_session_github()
+        resume_options["inference"] = _gateway_session_inference(
+            provider, model, state.reasoning_effort
         )
+        resumed = await client.resume_session(state.session.session_id, **resume_options)
+        if state.closed:
+            await _safe_stop(resumed)
+            return
+        state.session = resumed
+        state.session_options = resume_options
         state.token_minted_at = time.monotonic()
 
     async def run_turn(
@@ -779,47 +1340,116 @@ class CopilotExecutor(Executor):
     ) -> AsyncIterator[ExecutorEvent]:
         session_key = self._session_key(messages)
         requested_model = (config.model if config else None) or self._model_override
-        model = (
-            _gateway_wire_model(requested_model)
-            if self._gateway is not None and requested_model
-            else _resolve_model(requested_model)
-        )
+        if self._gateway is not None and requested_model:
+            model: str | None = _gateway_wire_model(requested_model)
+        elif self._byok_provider is not None:
+            model = requested_model
+        else:
+            model = _resolve_model(requested_model)
         reasoning_effort = _resolve_reasoning_effort(config)
         tools_fp = _tools_fingerprint(tools)
+        resume_id = (
+            str(config.extra["resume_session_id"])
+            if config is not None and config.extra.get("resume_session_id")
+            else None
+        )
         state = self._session_states.setdefault(session_key, _CopilotSessionState())
 
-        # System prompt, model, reasoning effort, and tool set are all fixed at
-        # session creation, so a change to any of them means a fresh session
-        # (otherwise a changed tool set would leave the initial ``tools`` stale
-        # for the conversation, and a new ``/reasoning`` pick would never apply).
-        if state.session is not None and (
-            state.system_prompt != system_prompt
-            or state.model != model
-            or state.reasoning_effort != reasoning_effort
-            or state.tools_fingerprint != tools_fp
-        ):
-            await self._close_state(state)
-            state = _CopilotSessionState()
-            self._session_states[session_key] = state
-        is_first_turn = not state.has_sent_prompt
+        # System prompt and tool set are fixed at session creation. When only
+        # model or reasoning_effort changed on a standard Copilot session, try
+        # SDK 2 ``switch_model`` in place before falling back to a fresh session.
+        if state.session is not None:
+            structural_change = (
+                state.system_prompt != system_prompt or state.tools_fingerprint != tools_fp
+            )
+            model_or_effort_change = (
+                state.model != model or state.reasoning_effort != reasoning_effort
+            )
+            if structural_change:
+                await self._close_state(state)
+                state = _CopilotSessionState()
+                self._session_states[session_key] = state
+            elif model_or_effort_change:
+                switched = False
+                switch_fn: Any = getattr(state.session, "switch_model", None)  # type: ignore[explicit-any]
+                if (
+                    self._gateway is None
+                    and self._byok_provider is None
+                    and model is not None
+                    and callable(switch_fn)
+                ):
+                    try:
+                        maybe_result = switch_fn(model, reasoning_effort=reasoning_effort)
+                        switch_result = (
+                            await maybe_result
+                            if inspect.isawaitable(maybe_result)
+                            else maybe_result
+                        )
+                        switched = _model_switch_applied(switch_result, model)
+                        if not switched:
+                            logger.warning(
+                                "CopilotExecutor: switch_model(%r, %r) not applied "
+                                "(status=%r, deferred=%r); recreating",
+                                model,
+                                reasoning_effort,
+                                getattr(switch_result, "status", None),
+                                getattr(switch_result, "deferred", None),
+                            )
+                    except Exception as exc:  # noqa: BLE001 — fall back to fresh session
+                        logger.warning(
+                            "CopilotExecutor: switch_model(%r, %r) failed (%s); recreating",
+                            model,
+                            reasoning_effort,
+                            exc,
+                        )
+                if switched:
+                    state.model = model
+                    state.reasoning_effort = reasoning_effort
+                else:
+                    await self._close_state(state)
+                    state = _CopilotSessionState()
+                    self._session_states[session_key] = state
+
         state.system_prompt = system_prompt
         state.model = model
         state.reasoning_effort = reasoning_effort
         state.tools_fingerprint = tools_fp
+        state.bridged_tool_names = {
+            name for t in tools if isinstance((name := t.get("name")), str) and name
+        }
+        state.post_tool_decisions.clear()
 
         try:
-            await self._ensure_session(state, model, tools, system_prompt, reasoning_effort)
+            await self._ensure_session(
+                state,
+                model,
+                tools,
+                system_prompt,
+                reasoning_effort,
+                resume_session_id=resume_id,
+            )
             if model is not None:
                 await self._refresh_gateway_token(state, model)
         except Exception as exc:  # noqa: BLE001 — surfaced as ExecutorError (CancelledError propagates)
-            await self.close_session(session_key)
+            if state.closed:
+                return
+            # Drop only this turn's state; an interrupt may have installed a replacement.
+            if self._session_states.get(session_key) is state:
+                del self._session_states[session_key]
+            await self._close_state(state)
             yield ExecutorError(message=f"Failed to start copilot-sdk session: {exc}")
             return
+        if state.closed or state.session is None:
+            return
 
+        is_first_turn = not state.has_sent_prompt
+        attachments = _latest_user_attachments(messages, cwd=self._cwd)
         prompt = _build_copilot_prompt(messages, is_first_turn=is_first_turn)
-        if not prompt:
+        if not prompt and not attachments:
             yield TurnComplete(response=None)
             return
+        if not prompt and attachments:
+            prompt = "Please inspect the attached file(s)."
 
         # PHASE_LLM_REQUEST policy (parity with claude-sdk / cursor / pi):
         # evaluate before the LLM call so a DENY blocks it. No-op when unwired.
@@ -853,8 +1483,11 @@ class CopilotExecutor(Executor):
             queue.put_nowait(event)
 
         unsubscribe = session.on(_on_event)
+        send_kwargs: dict[str, Any] = {"timeout": _SEND_TIMEOUT_S}  # type: ignore[explicit-any]
+        if attachments:
+            send_kwargs["attachments"] = attachments
         send_task: asyncio.Task[Any] = asyncio.ensure_future(  # type: ignore[explicit-any]
-            session.send_and_wait(prompt, timeout=_SEND_TIMEOUT_S)
+            session.send_and_wait(prompt, **send_kwargs)
         )
 
         response_text = ""
@@ -872,7 +1505,10 @@ class CopilotExecutor(Executor):
             nonlocal response_text, tool_calls, separate_next_text, usage_model, turn_error
             etype = str(getattr(event, "type", ""))
             data = _event_data(event)
+            event_agent_id = _event_agent_id(event)
             if etype.endswith("ASSISTANT_MESSAGE_DELTA"):
+                if event_agent_id is not None:
+                    return
                 text = str(data.get("deltaContent") or "")
                 if text:
                     if separate_next_text and response_text:
@@ -884,24 +1520,46 @@ class CopilotExecutor(Executor):
                     response_text += text
                     yield TextChunk(text=text)
             elif etype.endswith("ASSISTANT_REASONING_DELTA"):
+                if event_agent_id is not None:
+                    return
                 text = str(data.get("deltaContent") or "")
                 if text:
                     yield ReasoningChunk(delta=text, event_type="reasoning_text")
             elif etype.endswith("TOOL_EXECUTION_START"):
                 name = str(data.get("toolName") or "tool")
                 call_id = data.get("toolCallId")
+                args = _coerce_args(data.get("arguments"))
                 if call_id:
                     state.call_names[str(call_id)] = name
+                if event_agent_id is not None:
+                    child_key = state.subagent_keys_by_agent_id.get(event_agent_id)
+                    if child_key is None:
+                        if event_agent_id in state.active_subagents:
+                            child_key = event_agent_id
+                        elif len(state.active_subagents) == 1:
+                            child_key = next(iter(state.active_subagents))
+                        else:
+                            child_key = event_agent_id
+                    yield SubAgentToolCall(
+                        child_key=child_key,
+                        call_id=str(call_id or f"subcall_{secrets.token_hex(6)}"),
+                        name=name,
+                        args=args,
+                    )
+                    return
                 tool_calls += 1
                 separate_next_text = True
                 yield ToolCallRequest(
                     name=name,
-                    args=_coerce_args(data.get("arguments")),
+                    args=args,
                     metadata={"call_id": call_id},
                 )
             elif etype.endswith("TOOL_EXECUTION_COMPLETE"):
+                if event_agent_id is not None:
+                    return
                 call_id = data.get("toolCallId")
-                name = state.call_names.get(str(call_id), "tool") if call_id else "tool"
+                call_id_str = str(call_id) if call_id else ""
+                name = state.call_names.get(call_id_str, "tool") if call_id_str else "tool"
                 result = _unwrap_tool_result(data.get("result"))
                 classification = classify_tool_result(result)
                 status = classification.status
@@ -910,6 +1568,32 @@ class CopilotExecutor(Executor):
                 if data.get("success") is False or raw_error:
                     status = ToolCallStatus.ERROR
                     error = error or _unwrap_tool_error(raw_error) or "tool call failed"
+                # Skip PHASE_TOOL_RESULT for Omnigent's own bridged tools (already
+                # evaluated server-side in tool_dispatch.py). For native tools,
+                # propagate hook denials as BLOCKED or run the fallback check.
+                if name not in state.bridged_tool_names:
+                    if call_id_str and call_id_str in state.post_tool_decisions:
+                        deny_reason = state.post_tool_decisions.pop(call_id_str)
+                        if deny_reason is not None:
+                            status = ToolCallStatus.BLOCKED
+                            error = deny_reason
+                            result = None
+                    elif policy_eval is not None:
+                        try:
+                            tr_verdict = await policy_eval(
+                                "PHASE_TOOL_RESULT",
+                                {"name": name, "result": result},
+                            )
+                        except Exception as exc:  # noqa: BLE001 — PHASE_TOOL_RESULT fails open
+                            logger.warning(
+                                "CopilotExecutor PHASE_TOOL_RESULT eval failed on complete: %s",
+                                exc,
+                            )
+                            tr_verdict = None
+                        if getattr(tr_verdict, "action", "") == "POLICY_ACTION_DENY":
+                            status = ToolCallStatus.BLOCKED
+                            error = getattr(tr_verdict, "reason", "") or "blocked by policy"
+                            result = None
                 separate_next_text = True
                 yield ToolCallComplete(
                     name=name,
@@ -918,6 +1602,63 @@ class CopilotExecutor(Executor):
                     error=error,
                     metadata={"call_id": call_id},
                 )
+            elif etype.endswith("SUBAGENT_STARTED"):
+                child_key = str(
+                    data.get("toolCallId")
+                    or event_agent_id
+                    or data.get("agentName")
+                    or f"sub_{secrets.token_hex(4)}"
+                )
+                title = str(data.get("agentDisplayName") or data.get("agentName") or "Subagent")
+                task = str(data.get("agentDescription") or "")
+                state.active_subagents.add(child_key)
+                state.subagent_keys_by_agent_id[child_key] = child_key
+                if event_agent_id is not None:
+                    state.subagent_keys_by_agent_id[event_agent_id] = child_key
+                yield SubAgentStarted(child_key=child_key, title=title, task=task)
+            elif etype.endswith("SUBAGENT_COMPLETED"):
+                child_key = str(
+                    data.get("toolCallId")
+                    or (
+                        state.subagent_keys_by_agent_id.get(event_agent_id)
+                        if event_agent_id is not None
+                        else None
+                    )
+                    or data.get("agentName")
+                    or "subagent"
+                )
+                state.active_subagents.discard(child_key)
+                for aid in [
+                    k for k, v in state.subagent_keys_by_agent_id.items() if v == child_key
+                ]:
+                    state.subagent_keys_by_agent_id.pop(aid, None)
+                cancelled = bool(data.get("cancelled", False))
+                yield SubAgentCompleted(
+                    child_key=child_key,
+                    ok=not cancelled,
+                    summary="Cancelled" if cancelled else "",
+                )
+            elif etype.endswith("SUBAGENT_FAILED"):
+                child_key = str(
+                    data.get("toolCallId")
+                    or (
+                        state.subagent_keys_by_agent_id.get(event_agent_id)
+                        if event_agent_id is not None
+                        else None
+                    )
+                    or data.get("agentName")
+                    or "subagent"
+                )
+                state.active_subagents.discard(child_key)
+                for aid in [
+                    k for k, v in state.subagent_keys_by_agent_id.items() if v == child_key
+                ]:
+                    state.subagent_keys_by_agent_id.pop(aid, None)
+                yield SubAgentCompleted(
+                    child_key=child_key,
+                    ok=False,
+                    summary=str(data.get("error") or "Subagent failed"),
+                )
             elif etype.endswith("ASSISTANT_USAGE"):
                 usage_model = data.get("model") or usage_model
                 _accumulate_usage(usage_acc, data)
@@ -925,6 +1666,8 @@ class CopilotExecutor(Executor):
                 turn_error = str(
                     data.get("message") or data.get("errorMessage") or "copilot session error"
                 )
+            elif etype.endswith("SESSION_COMPACTION_START"):
+                yield CompactionStarted()
             elif etype.endswith("SESSION_COMPACTION_COMPLETE"):
                 # The Copilot SDK auto-compacted the session's context window.
                 # Surface it as a CompactionComplete so the runner persists a
@@ -1020,7 +1763,113 @@ class CopilotExecutor(Executor):
             _notify_usage_from_dict(model=usage_model or model or "copilot", usage=usage)
         yield TurnComplete(response=final, usage=usage)
 
+    async def enqueue_session_message(
+        self,
+        session_key: str,
+        content: EnqueuedContent,
+        *,
+        mode: Literal["immediate", "enqueue"] = "immediate",
+    ) -> bool:
+        """Forward a mid-turn steering or queued message via SDK 2 ``session.send``."""
+        state = self._session_states.get(session_key)
+        if state is None or state.closed or state.session is None:
+            return False
+        send_fn: Any = getattr(state.session, "send", None)  # type: ignore[explicit-any]
+        if not callable(send_fn):
+            return False
+
+        resolved_mode: Literal["immediate", "enqueue"] = mode
+        attachments: list[dict[str, Any]] = []  # type: ignore[explicit-any]
+        if isinstance(content, str):
+            prompt_text = content
+        elif isinstance(content, list):
+            prompt_text = _extract_text({"role": "user", "content": content})
+            attachments = _extract_attachments_from_content(content, cwd=self._cwd)
+        elif isinstance(content, dict):
+            raw_mode = content.get("mode")
+            if raw_mode in ("immediate", "enqueue"):
+                resolved_mode = raw_mode
+            inner = content.get("content", content.get("text", ""))
+            if isinstance(inner, list):
+                prompt_text = _extract_text({"role": "user", "content": inner})
+                attachments = _extract_attachments_from_content(inner, cwd=self._cwd)
+            else:
+                prompt_text = str(inner or "")
+        else:
+            prompt_text = str(content or "")
+
+        if not prompt_text and not attachments:
+            return False
+        if not prompt_text and attachments:
+            prompt_text = "Please inspect the attached file(s)."
+
+        send_kwargs: dict[str, Any] = {"mode": resolved_mode}  # type: ignore[explicit-any]
+        if attachments:
+            send_kwargs["attachments"] = attachments
+        try:
+            send_result = send_fn(prompt_text, **send_kwargs)
+            if inspect.isawaitable(send_result):
+                await send_result
+            return True
+        except Exception as exc:  # noqa: BLE001 — steering failure returns False cleanly
+            logger.warning("CopilotExecutor: enqueue_session_message failed: %s", exc)
+            return False
+
+    async def compact_session(
+        self,
+        session_key: str,
+        *,
+        custom_instructions: str | None = None,
+        token_limit: int | None = None,
+    ) -> CompactionComplete | None:
+        """Trigger manual history compaction via SDK 2 ``session.rpc.history.compact``."""
+        state = self._session_states.get(session_key)
+        if state is None or state.closed or state.session is None:
+            return None
+        rpc = getattr(state.session, "rpc", None)
+        history = getattr(rpc, "history", None) if rpc is not None else None
+        compact_fn: Any = getattr(history, "compact", None) if history is not None else None  # type: ignore[explicit-any]
+        if not callable(compact_fn):
+            return None
+
+        params = None
+        if custom_instructions is not None or token_limit is not None:
+            import copilot.rpc as copilot_rpc  # lazy: optional dependency
+
+            req_cls = getattr(copilot_rpc, "SessionHistoryCompactRequest", None)
+            if req_cls is not None:
+                params = req_cls(
+                    custom_instructions=custom_instructions,
+                    token_limit=token_limit,
+                )
+        compact_res = compact_fn(params) if params is not None else compact_fn()
+        result = await compact_res if inspect.isawaitable(compact_res) else compact_res
+        if result is None or getattr(result, "success", True) is False:
+            return None
+        summary = (
+            getattr(result, "summary_content", None)
+            or getattr(result, "summary", None)
+            or "[GitHub Copilot compaction: context was compacted]"
+        )
+        context_window = getattr(result, "context_window", None)
+        post_tokens = (
+            getattr(context_window, "current_tokens", None) if context_window is not None else None
+        )
+        if post_tokens is None:
+            post_tokens = (
+                getattr(result, "post_compaction_tokens", None)
+                or getattr(result, "tokens_remaining", None)
+                or 0
+            )
+        return CompactionComplete(
+            summary=str(summary),
+            token_count=int(post_tokens) if isinstance(post_tokens, (int, float)) else 0,
+            model=state.model,
+            compacted_messages=None,
+        )
+
     async def _close_state(self, state: _CopilotSessionState) -> None:
+        state.closed = True
         if state.session is not None:
             await _safe_stop(state.session)
             state.session = None
@@ -1028,6 +1877,11 @@ class CopilotExecutor(Executor):
             await _safe_stop(state.client)
             state.client = None
         state.call_names.clear()
+        state.bridged_tool_names.clear()
+        state.post_tool_decisions.clear()
+        state.active_subagents.clear()
+        state.subagent_keys_by_agent_id.clear()
+        state.active_subagents.clear()
 
     async def close_session(self, session_key: str) -> None:
         state = self._session_states.pop(session_key, None)
@@ -1071,6 +1925,16 @@ class CopilotExecutor(Executor):
 # ---------------------------------------------------------------------------
 
 
+def _runtime_env(github_host: str | None) -> dict[str, str]:
+    """Return a copy of ``os.environ`` for the CLI with the GHE host set or cleared."""
+    env = os.environ.copy()
+    if github_host:
+        env[COPILOT_HOST_ENV_VAR] = github_host
+    else:
+        env.pop(COPILOT_HOST_ENV_VAR, None)
+    return env
+
+
 def _ambient_github_token(host: str | None = None) -> str | None:
     """Return an ambient GitHub token: env vars first, then the ``gh`` CLI login.
 
@@ -1095,10 +1959,8 @@ def _ambient_github_token(host: str | None = None) -> str | None:
 def _configured_github_host() -> str | None:
     """Return the configured GHE hostname: env var first, then the config block.
 
-    Reads the *ambient* env var captured at import, not the live one — the
-    executor writes ``COPILOT_HOST_ENV_VAR`` to hand the host to the bundled CLI,
-    and reading that back would let one executor's host leak into a later
-    hostless one.
+    Reads the *ambient* env var captured at import, so a later change to the
+    process env cannot leak into a hostless executor.
     """
     from omnigent.onboarding.copilot_auth import copilot_github_host
 
@@ -1195,9 +2057,91 @@ def _permission_policy_input(
         path = args.get("fileName")
         if not isinstance(path, str) or not path.strip():
             raise _PermissionPolicyInputError("Copilot write request is missing its path.")
-        args["path"] = _normalize_copilot_write_path(path, cwd=cwd)
+        normalized_file_name = _normalize_copilot_write_path(path, cwd=cwd)
+        args["path"] = normalized_file_name
+
+        if "resolvedPath" in args and args["resolvedPath"] is not None:
+            resolved_path = args["resolvedPath"]
+            if not isinstance(resolved_path, str) or not resolved_path.strip():
+                raise _PermissionPolicyInputError(
+                    "Copilot write request has invalid resolvedPath."
+                )
+            normalized_resolved = _normalize_copilot_write_path(resolved_path, cwd=cwd)
+            if Path(normalized_resolved).is_absolute():
+                raise _PermissionPolicyInputError(
+                    "Copilot write resolvedPath escapes working directory."
+                )
+            if normalized_resolved != normalized_file_name:
+                raise _PermissionPolicyInputError(
+                    "Copilot write resolvedPath disagrees with fileName."
+                )
+
+        if "fileEdits" in args and args["fileEdits"] is not None:
+            file_edits = args["fileEdits"]
+            if not isinstance(file_edits, list):
+                raise _PermissionPolicyInputError("Copilot write request has invalid fileEdits.")
+            for edit in file_edits:
+                if not isinstance(edit, dict):
+                    raise _PermissionPolicyInputError("Copilot write fileEdit entry is invalid.")
+                for side_key in ("before", "after"):
+                    side = edit.get(side_key)
+                    if side is None:
+                        continue
+                    if not isinstance(side, dict):
+                        raise _PermissionPolicyInputError(
+                            f"Copilot write fileEdit.{side_key} is invalid."
+                        )
+                    edit_path = side.get("path")
+                    if not isinstance(edit_path, str) or not edit_path.strip():
+                        raise _PermissionPolicyInputError(
+                            f"Copilot write fileEdit.{side_key}.path is missing."
+                        )
+                    normalized_edit_path = _normalize_copilot_write_path(edit_path, cwd=cwd)
+                    if Path(normalized_edit_path).is_absolute():
+                        raise _PermissionPolicyInputError(
+                            f"Copilot write fileEdit.{side_key}.path escapes working directory."
+                        )
 
     return str(name), args
+
+
+def _model_switch_applied(result: Any, requested_model: str) -> bool:  # type: ignore[explicit-any]
+    """Return True only when SDK 2 ``ModelSwitchToResult`` confirms an immediate switch."""
+    if result is None:
+        return False
+    if bool(getattr(result, "deferred", False)):
+        return False
+    if getattr(result, "confirmation", None) is not None:
+        return False
+    status = getattr(result, "status", None)
+    if status is not None:
+        status_val = str(getattr(status, "value", status)).lower()
+        if status_val not in ("applied", "unchanged"):
+            return False
+    applied_model = getattr(result, "model_id", None)
+    if isinstance(applied_model, str) and applied_model and applied_model != requested_model:
+        return False
+    if status is None and not (
+        isinstance(applied_model, str) and applied_model == requested_model
+    ):
+        return False
+    return True
+
+
+def _event_agent_id(event: Any) -> str | None:  # type: ignore[explicit-any]
+    """Return the subagent ``agent_id`` on a Copilot ``SessionEvent``, or ``None`` for root."""
+    agent_id = getattr(event, "agent_id", None)
+    if isinstance(agent_id, str) and agent_id:
+        return agent_id
+    try:
+        payload = event.to_dict()
+    except Exception:  # noqa: BLE001 — fall back to dict lookup below
+        payload = event if isinstance(event, dict) else None
+    if isinstance(payload, dict):
+        wire_id = payload.get("agentId") or payload.get("agent_id")
+        if isinstance(wire_id, str) and wire_id:
+            return wire_id
+    return None
 
 
 def _event_data(event: Any) -> dict[str, Any]:  # type: ignore[explicit-any]
@@ -1313,7 +2257,7 @@ def _finalize_usage(acc: dict[str, int]) -> dict[str, Any] | None:  # type: igno
 async def _safe_stop(obj: Any) -> None:  # type: ignore[explicit-any]
     """Best-effort async teardown of a ``copilot`` client / session.
 
-    :class:`copilot.CopilotClient` exposes ``stop()`` (terminates the bundled
+    :class:`copilot.CopilotClient` exposes ``stop()`` (terminates the spawned
     CLI subprocess it launched); :class:`copilot.CopilotSession` exposes
     ``disconnect()``. Prefer ``stop`` then ``disconnect``; a teardown failure
     must not mask the original error or leave the closer raising.

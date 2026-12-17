@@ -3467,6 +3467,19 @@ def test_copilot_overview_install_command_is_selection_only(
     assert "pip install" not in Text.from_markup(options[copilot]).plain
 
 
+def test_copilot_drillin_offers_install_when_sdk_missing(
+    isolated_config, _copilot_sdk_absent
+) -> None:
+    """Drilling into Copilot with the SDK absent names ``microsoft-copilot-sdk``."""
+    # L1 14=Copilot -> install offer 3=show command -> token menu q=back -> L1 q.
+    stdin = "\n".join(["14", "3", "q", "q"]) + "\n"
+    result = CliRunner().invoke(cli, ["setup"], input=stdin)
+    assert result.exit_code == 0, result.output
+    out = result.output
+    assert "microsoft-copilot-sdk" in out
+    assert "omnigent[copilot]" in out
+
+
 @pytest.mark.parametrize(
     "choice,sdk_probe,unexpected_header",
     [

@@ -31,11 +31,15 @@ accepted by Copilot.
 
 from __future__ import annotations
 
+import importlib.metadata
 import importlib.util
+import logging
+import shutil
 import subprocess
+import sys
 
 from omnigent.errors import OmnigentError
-from omnigent.onboarding.extra_install import extra_install_command
+from omnigent.onboarding.extra_install import _is_uv_tool_install, extra_install_command
 from omnigent.onboarding.provider_config import (
     ANTHROPIC_FAMILY,
     DATABRICKS_KIND,
@@ -46,6 +50,8 @@ from omnigent.onboarding.provider_config import (
     load_providers,
     resolve_secret,
 )
+
+logger = logging.getLogger(__name__)
 
 # The secret-store name (and thus ``keychain:<name>``) under which a Copilot
 # GitHub token is stored — stable so the setup flow and the resolver agree.
@@ -116,13 +122,53 @@ def looks_like_github_copilot_token(value: str) -> bool:
     return value.startswith(_GITHUB_TOKEN_PREFIXES)
 
 
-# The OPTIONAL pip extra that ships the Copilot SDK (``github-copilot-sdk``,
+# The OPTIONAL pip extra that ships the Copilot SDK (``microsoft-copilot-sdk``,
 # imported as ``copilot``) — not in the default install, so the ``copilot:``
 # token can be set with no SDK present. Setup surfaces the command verbatim when
 # the extra is missing. Mirrors cursor's ``CURSOR_EXTRA`` / antigravity's
 # ``ANTIGRAVITY_EXTRA``. The name carries literal brackets — markup-rendered
 # surfaces must escape it.
 COPILOT_EXTRA = "copilot"
+COPILOT_SDK_DIST = "microsoft-copilot-sdk"
+LEGACY_COPILOT_SDK_DIST = "github-copilot-sdk"
+
+
+def _dist_version(name: str) -> str | None:
+    """Return the installed version of distribution ``name``, or ``None``."""
+    try:
+        return importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        return None
+
+
+def copilot_sdk_install_issue() -> str | None:
+    """Return an actionable diagnostic for a mixed or legacy Copilot SDK install, or ``None``.
+
+    Both ``github-copilot-sdk`` 1.x and ``microsoft-copilot-sdk`` 2.x install
+    the ``copilot`` package. A mixed or legacy installation must uninstall the
+    legacy distribution before reinstalling the ``copilot`` extra.
+    """
+    sdk_version = _dist_version(COPILOT_SDK_DIST)
+    legacy_version = _dist_version(LEGACY_COPILOT_SDK_DIST)
+    if sdk_version is not None and legacy_version is not None:
+        return (
+            f"Both legacy '{LEGACY_COPILOT_SDK_DIST}' ({legacy_version}) and "
+            f"'{COPILOT_SDK_DIST}' ({sdk_version}) are installed and share the 'copilot' "
+            f"package; uninstall '{LEGACY_COPILOT_SDK_DIST}' first, then reinstall the "
+            "copilot extra."
+        )
+    if legacy_version is not None:
+        return (
+            f"Legacy '{LEGACY_COPILOT_SDK_DIST}' ({legacy_version}) is installed, but "
+            f"Omnigent requires '{COPILOT_SDK_DIST}' 2.x; uninstall "
+            f"'{LEGACY_COPILOT_SDK_DIST}' first, then install the copilot extra."
+        )
+    if sdk_version is not None and sdk_version.split(".", 1)[0] != "2":
+        return (
+            f"Installed '{COPILOT_SDK_DIST}' ({sdk_version}) is unsupported; "
+            f"Omnigent requires '{COPILOT_SDK_DIST}' 2.x."
+        )
+    return None
 
 
 def copilot_sdk_installed() -> bool:
@@ -131,15 +177,25 @@ def copilot_sdk_installed() -> bool:
     The executor imports it lazily on the first turn
     (:mod:`omnigent.inner.copilot_executor`), so a token can be set with no SDK;
     setup uses this to detect that and offer to install it. The
-    ``github-copilot-sdk`` package is imported as ``copilot``. Mirrors
+    ``microsoft-copilot-sdk`` package is imported as ``copilot``. Mirrors
     :func:`omnigent.onboarding.cursor_auth.cursor_sdk_installed` /
     :func:`omnigent.onboarding.antigravity_auth.antigravity_sdk_installed`:
     :func:`importlib.util.find_spec` avoids importing the heavy SDK, and the
     guard catches the ``ModuleNotFoundError`` it raises when a parent package is
     absent.
 
-    :returns: ``True`` when ``copilot`` is importable.
+    The legacy ``github-copilot-sdk`` 1.x also provides ``copilot``, so the
+    ``microsoft-copilot-sdk`` distribution must be installed at major version 2
+    and the legacy distribution must be absent.
+
+    :returns: ``True`` when SDK 2 is installed and ``copilot`` is importable.
     """
+    sdk_version = _dist_version(COPILOT_SDK_DIST)
+    if sdk_version is None or sdk_version.split(".", 1)[0] != "2":
+        return False
+    if _dist_version(LEGACY_COPILOT_SDK_DIST) is not None:
+        # A legacy install alongside SDK 2 may have overwritten shared files.
+        return False
     try:
         return importlib.util.find_spec("copilot") is not None
     except ModuleNotFoundError:
@@ -159,25 +215,93 @@ def copilot_install_command() -> list[str]:
     return extra_install_command(COPILOT_EXTRA)
 
 
+def _legacy_copilot_uninstall_command() -> list[str] | None:
+    """Return the argv to remove legacy ``github-copilot-sdk``, or ``None`` for ``uv tool``."""
+    if _is_uv_tool_install():
+        return None
+    if shutil.which("uv") is not None:
+        return ["uv", "pip", "uninstall", "--python", sys.executable, LEGACY_COPILOT_SDK_DIST]
+    return [sys.executable, "-P", "-m", "pip", "uninstall", "-y", LEGACY_COPILOT_SDK_DIST]
+
+
+def copilot_runtime_download_command() -> list[str]:
+    """Return the argv that pre-downloads the native Copilot SDK 2 runtime."""
+    return [sys.executable, "-m", "copilot", "download-runtime"]
+
+
 def install_copilot_sdk() -> bool:
-    """Install the ``copilot`` extra; return whether the SDK is now present.
+    """Install the ``copilot`` extra and pre-download the native runtime.
 
-    Shells out to :func:`copilot_install_command` and re-checks
-    :func:`copilot_sdk_installed`; pip/uv output is not captured so failures are
-    visible. Mirrors :func:`omnigent.onboarding.cursor_auth.install_cursor_sdk`.
+    Uninstalls legacy ``github-copilot-sdk`` first when present (best-effort),
+    shells out to :func:`copilot_install_command`, re-checks
+    :func:`copilot_sdk_installed`, and pre-downloads the native Copilot runtime
+    via ``python -m copilot download-runtime``.
 
-    :returns: ``True`` when ``copilot`` is importable after the attempt;
-        ``False`` if the process failed to spawn, timed out, or the SDK is still
-        absent.
+    :returns: ``True`` when SDK 2 is installed and the runtime download succeeds;
+        ``False`` if any step fails to spawn, times out, or exits non-zero.
     """
+    uninstalled_legacy = False
+    if _dist_version(LEGACY_COPILOT_SDK_DIST) is not None:
+        uninstall_cmd = _legacy_copilot_uninstall_command()
+        if uninstall_cmd is not None:
+            try:
+                uninstall_result = subprocess.run(uninstall_cmd, check=False, timeout=120)
+                if uninstall_result.returncode == 0:
+                    uninstalled_legacy = True
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                logger.warning(
+                    "Best-effort uninstall of %s failed: %s", LEGACY_COPILOT_SDK_DIST, exc
+                )
+
+    install_cmd = list(copilot_install_command())
+    if uninstalled_legacy:
+        if len(install_cmd) >= 3 and install_cmd[:3] == ["uv", "pip", "install"]:
+            install_cmd = [
+                *install_cmd[:3],
+                "--reinstall-package",
+                COPILOT_SDK_DIST,
+                *install_cmd[3:],
+            ]
+        elif "pip" in install_cmd and "install" in install_cmd:
+            install_idx = install_cmd.index("install") + 1
+            install_cmd = [
+                *install_cmd[:install_idx],
+                "--force-reinstall",
+                *install_cmd[install_idx:],
+            ]
+
     try:
-        subprocess.run(copilot_install_command(), check=False, timeout=600)
+        install_result = subprocess.run(install_cmd, check=False, timeout=600)
     except (OSError, subprocess.TimeoutExpired):
+        return False
+    if install_result.returncode != 0:
         return False
     # Invalidate import caches so a just-installed package is seen without
     # restarting the process.
     importlib.invalidate_caches()
-    return copilot_sdk_installed()
+    if not copilot_sdk_installed():
+        return False
+
+    download_cmd = copilot_runtime_download_command()
+    try:
+        download_result = subprocess.run(download_cmd, check=False, timeout=600)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        msg = (
+            f"Copilot SDK installed, but downloading the native runtime failed ({exc}). "
+            "Run `python -m copilot download-runtime` when online, or set COPILOT_CLI_PATH."
+        )
+        logger.warning(msg)
+        print(msg, file=sys.stderr)
+        return False
+    if download_result.returncode != 0:
+        msg = (
+            f"Copilot SDK installed, but `python -m copilot download-runtime` exited with code "
+            f"{download_result.returncode}. Run it manually when online, or set COPILOT_CLI_PATH."
+        )
+        logger.warning(msg)
+        print(msg, file=sys.stderr)
+        return False
+    return True
 
 
 def copilot_github_token_ref(config: dict[str, object] | None = None) -> str | None:
