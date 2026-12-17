@@ -16665,6 +16665,25 @@ def _create_session_from_bundle(
                 parent, _spec_harness(spec), spec
             )
         metadata = metadata.model_copy(update={"terminal_launch_args": terminal_launch_args})
+        acp_permission_mode = (
+            _inherited_parent_acp_permission_mode(
+                parent,
+                _spec_harness(spec),
+                child_host_id=metadata.host_id,
+                shares_parent_runner=runner_id is not None,
+                conversation_store=conversation_store,
+            )
+            if _spec_leaves_permission_mode_open(spec)
+            else None
+        )
+        if acp_permission_mode is not None:
+            from omnigent.native.permission_modes import ACP_PERMISSION_MODE_LABEL_KEY
+
+            labels = {
+                **(metadata.labels or {}),
+                ACP_PERMISSION_MODE_LABEL_KEY: acp_permission_mode,
+            }
+            metadata = metadata.model_copy(update={"labels": labels})
     elif metadata.terminal_launch_args is None:
         # Top-level bundle create (the ``omnigent run <dir>`` shape): honor the
         # spec's explicit bypass opt-ins (e.g. codex-native ``yolo: true``);
