@@ -3,6 +3,7 @@ import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { startTransition, Suspense, useState, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { useHostDiskStatus } from "./useHostDiskStatus";
 import {
   cancelHarnessLogin,
   fetchHarnessLogin,
@@ -11,6 +12,8 @@ import {
   logoutHarnessOnHost,
   refreshHarnessAccountsOnHost,
   startHarnessLogin,
+  type Host,
+  type HostDiskStatus,
   useDetectedCredentials,
   useHostFileMentions,
   useHostModelOptions,
@@ -216,6 +219,150 @@ describe("useRefreshHarnessAccounts", () => {
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
     expect(result.current.data).toBeNull();
   });
+});
+
+describe("host detail polls", () => {
+  const listedHost: Host = {
+    host_id: "host/1",
+    name: "Laptop",
+    owner: "local",
+    status: "online",
+    disk_status: null,
+  };
+  const advertised = { "acp:demo": true };
+  const detail = { ...listedHost, workspace_file_mentions: advertised };
+  const diskReport: HostDiskStatus = { level: "low", checked_at: 1, volumes: [] };
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    fetchMock.mockResolvedValue(mockResponse(detail));
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  // Hold the host's reply until both intervals have fired.
+  async function nextPoll(reply: Host, delayMs = 0) {
+    const poll = deferred<Response>();
+    fetchMock.mockClear().mockReturnValue(poll.promise);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000 + delayMs);
+      poll.resolve(mockResponse(reply));
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    return fetchMock.mock.calls.map(([url]) => url);
+  }
+
+  it("shares each minute's host detail poll until file mentions opt out", async () => {
+    const { result } = renderHook(
+      () => ({
+        disk: useHostDiskStatus(listedHost.host_id, listedHost).data,
+        mentions: useHostFileMentions(listedHost.host_id),
+      }),
+      { wrapper },
+    );
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    expect(result.current).toEqual({ disk: null, mentions: advertised });
+
+    const first = await nextPoll({ ...detail, disk_status: diskReport });
+    expect(result.current).toEqual({ disk: diskReport, mentions: advertised });
+    const second = await nextPoll({ ...listedHost, disk_status: diskReport });
+    expect(result.current).toEqual({ disk: diskReport, mentions: null });
+    const third = await nextPoll(detail);
+    expect(result.current).toEqual({ disk: null, mentions: null });
+    const path = "/v1/hosts/host%2F1";
+    expect([first, second, third]).toEqual([[path], [path], [path]]);
+  });
+
+  it("lets file mentions time out without cancelling the shared disk poll", async () => {
+    // Run the platform deadline on the same clock as the polls.
+    vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(), ms);
+      return controller.signal;
+    });
+    const { result } = renderHook(
+      () => ({
+        mentions: useHostFileMentions(listedHost.host_id),
+        disk: useHostDiskStatus(listedHost.host_id, listedHost).data,
+      }),
+      { wrapper },
+    );
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    expect(result.current.mentions).toEqual(advertised);
+    await nextPoll({ ...detail, disk_status: diskReport }, 5_000);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0]![1].signal.aborted).toBe(false);
+    expect(result.current).toEqual({ mentions: null, disk: diskReport });
+  });
+
+  it("does not join a later file-mention poll to a stalled disk read", async () => {
+    const { result, rerender } = renderHook(
+      (showDisk: boolean) => ({
+        mentions: useHostFileMentions(listedHost.host_id),
+        disk: useHostDiskStatus(showDisk ? listedHost.host_id : null, listedHost),
+      }),
+      { wrapper, initialProps: false },
+    );
+    await act(async () => vi.advanceTimersByTimeAsync(1_000));
+    expect(result.current.mentions).toEqual(advertised);
+    fetchMock.mockReturnValueOnce(deferred<Response>().promise);
+    rerender(true);
+    expect(await nextPoll(listedHost)).toEqual(["/v1/hosts/host%2F1"]);
+    expect(result.current.mentions).toBeNull();
+    expect(result.current.disk.isFetching).toBe(true);
+  });
+
+  it("does not reuse a disk read invalidated before file mentions mount", async () => {
+    const client = new QueryClient();
+    const pending = deferred<Response>();
+    fetchMock.mockReturnValueOnce(pending.promise);
+    const { result, rerender } = renderHook(
+      (enabled: boolean) => {
+        useHostDiskStatus(listedHost.host_id, listedHost);
+        return useHostFileMentions(enabled ? listedHost.host_id : null);
+      },
+      {
+        initialProps: false,
+        wrapper: ({ children }) => (
+          <QueryClientProvider client={client}>{children}</QueryClientProvider>
+        ),
+      },
+    );
+    void client.invalidateQueries({ queryKey: ["hosts"] });
+    rerender(true);
+    await act(async () => {
+      pending.resolve(mockResponse(listedHost));
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(result.current).toEqual(advertised);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([true, false])(
+    "keeps host reads separate and aborts only after the last reader leaves (AbortSignal.any: %s)",
+    (supportsAny) => {
+      if (!supportsAny)
+        vi.stubGlobal("AbortSignal", { timeout: AbortSignal.timeout.bind(AbortSignal) });
+      fetchMock.mockReturnValue(deferred<Response>().promise);
+      const { rerender, unmount } = renderHook(
+        (id: string) => ({
+          disk: useHostDiskStatus(listedHost.host_id, listedHost),
+          mentions: useHostFileMentions(id),
+        }),
+        { wrapper, initialProps: listedHost.host_id },
+      );
+      rerender("other");
+      expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+        "/v1/hosts/host%2F1",
+        "/v1/hosts/other",
+      ]);
+      const signals = fetchMock.mock.calls.map(([, init]) => init.signal as AbortSignal);
+      expect(signals.every((signal) => !signal.aborted)).toBe(true);
+      unmount();
+      expect(signals.every((signal) => signal.aborted)).toBe(true);
+    },
+  );
 });
 
 describe("useHosts", () => {

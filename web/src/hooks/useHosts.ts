@@ -4,12 +4,17 @@ import {
   useQuery,
   useQueryClient,
   type QueryClient,
+  type QueryFunctionContext,
 } from "@tanstack/react-query";
 import { useCallback, useEffect, useLayoutEffect, useRef } from "react";
 import { useSessionUpdatesConnected } from "@/hooks/useSessionUpdatesConnected";
 import { reducedUiPollingEnabled } from "@/lib/capabilities";
-import { authenticatedFetch } from "@/lib/identity";
-import { getOmnigentPollIntervals, getOmnigentServerIdentity } from "@/lib/host";
+import { authenticatedFetch, getCurrentUserId } from "@/lib/identity";
+import {
+  getOmnigentHostGeneration,
+  getOmnigentPollIntervals,
+  getOmnigentServerIdentity,
+} from "@/lib/host";
 import { harnessAccountKey } from "@/lib/nativeHarnessModes";
 import { ApiError, apiErrorFromResponse } from "@/lib/sessionsApi";
 import type { NativeModelOption } from "@/lib/types";
@@ -123,14 +128,77 @@ export async function fetchHostDetail(hostId: string, signal: AbortSignal): Prom
   return response.json();
 }
 
+const FILE_MENTIONS_TIMEOUT_MS = 5_000;
+
+interface HostDetailRead {
+  controller: AbortController;
+  promise: Promise<Host>;
+  queryKey: QueryFunctionContext["queryKey"];
+  startedAt: number;
+  readers: number;
+}
+const hostDetailReads = new WeakMap<QueryClient, Map<string, HostDetailRead>>();
+
+/** Disk status and file mentions poll the same host, but own separate deadlines and caches. */
+export function queryHostDetail(
+  hostId: string,
+  { client, queryKey, signal }: QueryFunctionContext,
+  deadline?: AbortSignal,
+): Promise<Host> {
+  signal.throwIfAborted();
+  deadline?.throwIfAborted();
+  let reads = hostDetailReads.get(client);
+  if (!reads) {
+    reads = new Map();
+    hostDetailReads.set(client, reads);
+  }
+  const key = JSON.stringify([getOmnigentHostGeneration(), getCurrentUserId(), hostId]);
+  let read = reads.get(key);
+  // A host change needs a new answer. A stalled disk read must not swallow a later probe.
+  if (
+    !read ||
+    client.getQueryState(queryKey)?.isInvalidated ||
+    client.getQueryState(read.queryKey)?.isInvalidated !== false ||
+    Date.now() - read.startedAt >= FILE_MENTIONS_TIMEOUT_MS
+  ) {
+    const controller = new AbortController();
+    const promise = fetchHostDetail(hostId, controller.signal).finally(() => {
+      if (reads.get(key)?.controller === controller) reads.delete(key);
+    });
+    read = { controller, promise, queryKey, startedAt: Date.now(), readers: 0 };
+    reads.set(key, read);
+  }
+
+  read.readers++;
+  return new Promise<Host>((resolve, reject) => {
+    // Keep both signals live even on clients without AbortSignal.any.
+    const stopListening = () => {
+      signal.removeEventListener("abort", onAbort);
+      deadline?.removeEventListener("abort", onAbort);
+    };
+    const onAbort = () => {
+      stopListening();
+      const reason = signal.aborted ? signal.reason : deadline?.reason;
+      if (--read.readers === 0) {
+        if (reads.get(key) === read) reads.delete(key);
+        read.controller.abort(reason);
+      }
+      reject(reason);
+    };
+    signal.addEventListener("abort", onAbort);
+    deadline?.addEventListener("abort", onAbort);
+    void read.promise.then(resolve, reject).finally(stopListening);
+  });
+}
+
 export function useHostFileMentions(hostId: string | null) {
   const query = useQuery({
     queryKey: ["host-file-mentions", hostId, getOmnigentServerIdentity()],
-    queryFn: async ({ signal }) => {
-      const deadline = AbortSignal.timeout(5_000);
-      const host = await fetchHostDetail(
+    queryFn: async (context) => {
+      const host = await queryHostDetail(
         hostId!,
-        AbortSignal.any?.([signal, deadline]) ?? deadline,
+        context,
+        AbortSignal.timeout(FILE_MENTIONS_TIMEOUT_MS),
       );
       return host.host_id === hostId && host.status === "online"
         ? (host.workspace_file_mentions ?? null)
