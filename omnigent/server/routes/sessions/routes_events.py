@@ -2098,13 +2098,22 @@ def register_events_routes(
             )
             == "claude-sdk"
         )
-        # An archived session takes no new input, the way saved timers,
-        # reminders and peer sends already refuse one. Restoring it resumes
-        # the conversation, so the refusal names that.
-        if human_input and conv.archived:
+        # Archiving keeps the session's grants, so only its owner can pick an
+        # archived session back up; other collaborators wait for a restore.
+        if (
+            human_input
+            and conv.archived
+            and not await asyncio.to_thread(
+                _is_session_owner,
+                user_id,
+                conv,
+                auth_provider=auth_provider,
+                permission_store=permission_store,
+            )
+        ):
             raise OmnigentError(
-                "This session is archived; restore it to send messages.",
-                code=ErrorCode.CONFLICT,
+                "This session is archived; only its owner can send messages to it.",
+                code=ErrorCode.FORBIDDEN,
             )
         # Checked and marked with no await between, so an input and a
         # ``/clear`` moving the session cannot both proceed. Covers saved

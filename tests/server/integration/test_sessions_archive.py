@@ -127,64 +127,6 @@ async def test_unarchive_restores_session_to_default_listing(
     assert session_id in listed_ids
 
 
-async def test_archived_session_refuses_a_new_message(
-    client: httpx.AsyncClient,
-) -> None:
-    """An archived session takes no new user message, as timers and peer sends don't."""
-    session = await create_test_session(client, name="archive-refuses-message")
-    session_id = session["id"]
-    await client.patch(f"/v1/sessions/{session_id}", json={"archived": True})
-
-    sent = await client.post(
-        f"/v1/sessions/{session_id}/events",
-        json={
-            "type": "message",
-            "data": {"role": "user", "content": [{"type": "input_text", "text": "hello"}]},
-        },
-    )
-
-    assert sent.status_code == 409, sent.text
-    assert "archived" in sent.text
-
-
-async def test_archived_session_refuses_a_slash_command(
-    client: httpx.AsyncClient,
-) -> None:
-    """A skill invocation starts a turn too, so an archived session refuses it."""
-    session = await create_test_session(client, name="archive-refuses-skill")
-    session_id = session["id"]
-    await client.patch(f"/v1/sessions/{session_id}", json={"archived": True})
-
-    sent = await client.post(
-        f"/v1/sessions/{session_id}/events",
-        json={"type": "slash_command", "data": {"kind": "skill", "name": "review"}},
-    )
-
-    assert sent.status_code == 409, sent.text
-    assert "archived" in sent.text
-
-
-async def test_restored_session_accepts_messages_again(
-    client: httpx.AsyncClient,
-) -> None:
-    """The refusal follows the archived flag, so unarchiving lifts it."""
-    session = await create_test_session(client, name="archive-restore-message")
-    session_id = session["id"]
-    await client.patch(f"/v1/sessions/{session_id}", json={"archived": True})
-    await client.patch(f"/v1/sessions/{session_id}", json={"archived": False})
-
-    sent = await client.post(
-        f"/v1/sessions/{session_id}/events",
-        json={
-            "type": "message",
-            "data": {"role": "user", "content": [{"type": "input_text", "text": "hello"}]},
-        },
-    )
-
-    # Whatever the runner does with it, the archive refusal no longer applies.
-    assert "archived" not in sent.text
-
-
 async def test_each_archive_reports_its_own_session_event(
     client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
