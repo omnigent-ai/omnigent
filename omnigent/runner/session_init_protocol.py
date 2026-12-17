@@ -94,6 +94,9 @@ class RunnerSessionInitEnvelope(BaseModel):  # type: ignore[explicit-any]  # Pyd
     # The relay records an ``input_only`` failure under its own response id and
     # keeps the tracked turn; an older server would end that turn instead.
     accepts_input_only_failures: bool = False
+    # The server strips and matches prompt-channel notice echoes; an older server leaves
+    # it out, and the runner then adds no note to the session's launch instructions.
+    accepts_project_instruction_notice: bool = False
     # Whether the server can route. The runner holds no routing backends of
     # its own, so this is how it learns to advertise ``sys_advise_models``.
     smart_routing_available: bool = False
@@ -226,6 +229,7 @@ def build_runner_session_init_payload(
         require_recovery_admission=require_recovery_admission,
         accepts_inferred_status=True,
         accepts_input_only_failures=True,
+        accepts_project_instruction_notice=True,
         smart_routing_available=smart_routing_available,
         agent_revision=agent_revision,
         chrome_browser_agent_tools=chrome_browser_agent_tools,

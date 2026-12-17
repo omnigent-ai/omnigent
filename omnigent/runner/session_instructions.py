@@ -37,6 +37,8 @@ _UNRESOLVED = object()
 _pending: dict[str, object] = {}
 # Sessions launched with the nonce note, whose process reads updates from its prompt.
 _prompt_channel: set[str] = set()
+# Sessions whose server said at init that it strips and matches notice echoes.
+_notice_servers: set[str] = set()
 # The session whose id named a transferred Claude process's launch nonce.
 _nonce_session: dict[str, str] = {}
 
@@ -73,7 +75,16 @@ def forget_session_instructions(session_id: str) -> None:
     _given.pop(session_id, None)
     _pending.pop(session_id, None)
     _prompt_channel.discard(session_id)
+    _notice_servers.discard(session_id)
     _nonce_session.pop(session_id, None)
+
+
+def remember_notice_server(session_id: str, supported: bool) -> None:
+    """Record whether *session_id*'s server handles prompt-channel notice echoes."""
+    if supported:
+        _notice_servers.add(session_id)
+    else:
+        _notice_servers.discard(session_id)
 
 
 def latest_session_instructions(session_id: str) -> str | None:
@@ -102,10 +113,13 @@ def remember_launched_instructions(session_id: str, text: str | None, *, prompt:
         _prompt_channel.discard(session_id)
 
 
-def launch_session_instructions(session_id: str) -> str | None:
-    """Return a non-Claude launch's saved text, noted when it has Factory text, and record it."""
+def launch_session_instructions(session_id: str, *, prompt_channel: bool = True) -> str | None:
+    """Return a launch's saved text and record it; noted when it has Factory text, the
+    launch reads updates from its prompt, and the session's server handles their echoes.
+    """
     text = latest_session_instructions(session_id)
-    noted = with_update_channel_note(text, session_id)
+    supported = prompt_channel and session_id in _notice_servers
+    noted = with_update_channel_note(text, session_id) if supported else text
     remember_launched_instructions(session_id, text, prompt=noted != text)
     return noted
 
@@ -125,6 +139,8 @@ def transfer_session_instructions(source_session_id: str, target_session_id: str
     if target_session_id not in _latest and source_session_id in _latest:
         _latest[target_session_id] = _latest[source_session_id]
     _nonce_session[target_session_id] = _nonce_session.get(source_session_id, source_session_id)
+    if source_session_id in _notice_servers:
+        _notice_servers.add(target_session_id)
     if source_session_id in _prompt_channel:
         _prompt_channel.add(target_session_id)
     else:

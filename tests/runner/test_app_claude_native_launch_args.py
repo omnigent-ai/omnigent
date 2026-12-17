@@ -1835,6 +1835,34 @@ async def test_auto_launch_prepares_configured_caller_settings(
     assert validator.await_args.kwargs["selected_command"] == command
 
 
+async def test_claude_launch_gets_factory_text_without_the_prompt_block_note(
+    bridge_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import Mock
+
+    from omnigent.runner import session_instructions
+    from omnigent.runner.resource_registry import SessionResourceRegistry
+    from omnigent.runtime import project_instructions_notice as notice
+
+    session_id = "conv_claude_factory"
+    monkeypatch.setattr(session_instructions, "_latest", {})
+    monkeypatch.setattr(session_instructions, "_notice_servers", set())
+    session_instructions.remember_notice_server(session_id, True)
+    mandate = notice.FACTORY_PROJECT_NOTICE_HEADING + "\nShip weekly."
+    session_instructions.remember_session_instructions(session_id, mandate)
+    registry = Mock(spec=SessionResourceRegistry)
+    registry.launch_required_terminal.side_effect = RuntimeError("stop at launch")
+    with pytest.raises(RuntimeError, match="stop at launch"):
+        await _auto_create_claude_terminal_for_test(
+            monkeypatch, session_id=session_id, workspace=bridge_dir, registry=registry
+        )
+    # Claude reads updates from its hidden channel, so its prompt never trusts a nonce block.
+    args = registry.launch_required_terminal.await_args.kwargs["spec"].args
+    launch = Path(args[args.index("--append-system-prompt-file") + 1]).read_text()
+    assert "Ship weekly." in launch
+    assert notice.session_nonce(session_id) not in launch
+
+
 @pytest.mark.parametrize("portable_skill", [True, False], ids=["portable-skill", "no-skills"])
 async def test_auto_create_claude_terminal_seeds_trust_with_launch_env(
     bridge_dir: Path,

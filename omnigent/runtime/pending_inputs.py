@@ -1046,6 +1046,37 @@ def release(conversation_id: str, drained: DrainedInput) -> None:
             _forget_queue_locked(conversation_id)
 
 
+@dataclass(frozen=True)
+class EchoForms:
+    """An echo's comparable text, and per attachment count its marker-stripped form."""
+
+    needle: str
+    marker_needles: dict[int, str]
+
+
+def prepare_echo(
+    conversation_id: str, text: str, text_normalizer: Callable[[str], str]
+) -> EchoForms:
+    """Normalize *text* and fill each queued entry's form, off the event loop.
+
+    Run in a worker thread: the lock is held only to list and store, never to normalize.
+    """
+
+    def comparable(value: str) -> str:
+        return _collapse_whitespace(text_normalizer(value))
+
+    with _lock:
+        queued = list((_pending.get(conversation_id) or {}).values())
+        missing = [entry for entry in queued if text_normalizer not in entry.comparable_texts]
+        counts = {_attachment_count(entry.content) for entry in queued} - {0}
+    for entry in missing:
+        form = comparable(_content_text(entry.content))
+        with _lock:
+            entry.comparable_texts.setdefault(text_normalizer, form)
+    markers = {count: comparable(_strip_generated_markers(text, count)) for count in counts}
+    return EchoForms(comparable(text), markers)
+
+
 def resolve_matching_text(
     conversation_id: str,
     text: str,
@@ -1056,6 +1087,7 @@ def resolve_matching_text(
     report_ambiguity: bool = False,
     text_normalizer: Callable[[str], str] | None = None,
     notice_token: str | None = None,
+    echo_forms: EchoForms | None = None,
 ) -> MatchedDrain:
     """
     Drain through the first pending entry whose text matches ``text``.
@@ -1087,6 +1119,7 @@ def resolve_matching_text(
     :param text_normalizer: A transport's text transformation, applied to both the
         mirror and each entry before the whitespace and attachment-marker comparisons.
     :param notice_token: Consider only the input whose echo token this is.
+    :param echo_forms: ``text``'s forms from :func:`prepare_echo`, so it isn't renormalized here.
     :param hold: Keep the matched and skipped entries in place, marked held,
         instead of removing them; the caller settles each with
         :func:`release` or :func:`restore`. Entries already held are skipped.
@@ -1109,7 +1142,7 @@ def resolve_matching_text(
             entry.comparable_texts[text_normalizer] = cached
         return cached
 
-    marker_needles: dict[int, str] = {}
+    marker_needles: dict[int, str] = dict(echo_forms.marker_needles) if echo_forms else {}
 
     def marker_needle(attachments: int) -> str:
         if (needle := marker_needles.get(attachments)) is None:
@@ -1117,7 +1150,7 @@ def resolve_matching_text(
             marker_needles[attachments] = needle
         return needle
 
-    exact_needle = comparable_text(text)
+    exact_needle = echo_forms.needle if echo_forms else comparable_text(text)
     if not exact_needle:
         return MatchedDrain(matched=None, skipped=[])
     with _lock:

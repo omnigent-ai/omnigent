@@ -8478,6 +8478,7 @@ async def _native_startup_instructions(
     workspace: str | Path | None = None,
     memory_suppressed: bool = False,
     memory_guidance_task: asyncio.Task[str | None] | None = None,
+    prompt_channel: bool = True,
 ) -> str:
     """
     Compose a native harness's startup instructions, including long-term memory.
@@ -8495,6 +8496,8 @@ async def _native_startup_instructions(
         in the memory guidance.
     :param memory_guidance_task: A task from :func:`_start_memory_guidance_prefetch`
         for this launch, awaited instead of reading the memory index again.
+    :param prompt_channel: The launch reads instruction updates from its prompt, so its
+        text may carry the nonce note; hidden-channel Claude launches pass ``False``.
     :returns: The joined text.
     """
     if memory_suppressed:
@@ -8512,7 +8515,7 @@ async def _native_startup_instructions(
         _native_startup_instructions_from_spec(agent_spec),
         *launch_notes,
         memory_guidance,
-        launch_session_instructions(session_id),
+        launch_session_instructions(session_id, prompt_channel=prompt_channel),
     ]
     return "\n\n".join(part for part in parts if part)
 
@@ -11218,6 +11221,8 @@ async def _auto_create_claude_terminal(
         workspace=workspace,
         memory_suppressed=memory_opted_out is not False,
         memory_guidance_task=memory_guidance_task,
+        # Claude takes updates through its hidden channel, so it gets no prompt-block note.
+        prompt_channel=False,
     )
     given_project_instructions = latest_session_instructions(session_id)
     claude_args = augment_claude_args(

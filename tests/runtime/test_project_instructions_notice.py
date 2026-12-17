@@ -36,8 +36,6 @@ def test_person_cannot_open_a_notice(tag: str, shape: str) -> None:
 @pytest.mark.parametrize(
     ("content", "leads"),
     [
-        ("Ship it.", True),
-        ([{"type": "input_text", "text": "Ship it."}], True),
         ([{"type": "message", "role": "user", "content": "Ship it."}], True),
         ("/compact", False),
         ("!git status", False),

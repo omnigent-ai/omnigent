@@ -4005,6 +4005,12 @@ async def _persist_external_conversation_item_unlocked(
             and router.runner_has_capability(conv.runner_id, CAP_PROJECT_INSTRUCTION_NOTICE)
         )
         text_normalizer = normalize_person_text if notice_runner else None
+        # Normalized off the loop; entries queued meanwhile are filled on first match.
+        echo_forms = (
+            await asyncio.to_thread(pending_inputs.prepare_echo, session_id, text, text_normalizer)
+            if text_normalizer is not None
+            else None
+        )
         matched = pending_inputs.resolve_matching_text(
             session_id,
             text,
@@ -4012,34 +4018,43 @@ async def _persist_external_conversation_item_unlocked(
             claude_commands=claude_commands,
             text_normalizer=text_normalizer,
             report_ambiguity=on_input_receipt is not None,
+            echo_forms=echo_forms,
         )
         drained = matched.matched
         match_method = matched.match_method
         unmatched_notice = False
         if drained is None and notice_runner:
-            stripped, token = strip_instructions_update_content(item.data.content)
-            # Only a queued input's own token marks the runner's block; a person's stays.
-            if token is not None and pending_inputs.has_notice_token(session_id, token):
-                # Kept out of the transcript even unsettled, since the block names the nonce.
+            stripped, token = await asyncio.to_thread(
+                strip_instructions_update_content, item.data.content
+            )
+            if token is not None:
+                # Such a runner defuses person text, so a well-formed leading block is its own:
+                # stripped even for a dead token, since the block names the session nonce.
                 item = item.model_copy(
                     update={"data": item.data.model_copy(update={"content": stripped})}
                 )
+                stripped_text = _message_text(stripped) or ""
+                stripped_forms = await asyncio.to_thread(
+                    pending_inputs.prepare_echo, session_id, stripped_text, normalize_person_text
+                )
+                live = pending_inputs.has_notice_token(session_id, token)
                 matched = pending_inputs.resolve_matching_text(
                     session_id,
-                    _message_text(stripped) or "",
+                    stripped_text,
                     hold=True,
                     claude_commands=claude_commands,
-                    report_ambiguity=True,
+                    report_ambiguity=live or on_input_receipt is not None,
                     text_normalizer=text_normalizer,
-                    notice_token=token,
+                    # Only a live token settles its own input, so a same-text twin stays.
+                    notice_token=token if live else None,
+                    echo_forms=stripped_forms,
                 )
                 drained = matched.matched
-                if drained is not None and matched.match_method in {
-                    "normalized_text",
-                    "attachment_normalized_text",
-                }:
-                    match_method = matched.match_method
-                else:
+                match_method = matched.match_method
+                if live and (
+                    drained is None
+                    or match_method not in {"normalized_text", "attachment_normalized_text"}
+                ):
                     _restore_drained_inputs(
                         session_id, [*matched.skipped, *matched.uncertain], drained
                     )
@@ -8720,18 +8735,18 @@ def _build_native_terminal_message_event(
 
     # So the session's runner hears host Chrome turned on: an off answer isn't re-read.
     event.update(host_chrome_turn_flag())
-    # Only an input queued here has an echo token this server can strip from its echo,
-    # and only a runner advertising the notice capability leads a turn with it.
+    # A capable runner gets the key on every turn, telling it this server strips its block;
+    # the value is the input's echo token when it's queued here, else empty.
     pending_id = (input_delivery or {}).get("pending_id")
     router = get_server_runner_router()
     if (
-        isinstance(pending_id, str)
-        and conv.runner_id
+        conv.runner_id
         and router is not None
         and router.runner_has_capability(conv.runner_id, CAP_PROJECT_INSTRUCTION_NOTICE)
-        and (token := pending_inputs.notice_token_for(conv.id, pending_id))
     ):
-        event[PROJECT_INSTRUCTION_NOTICE_TURN_KEY] = token
+        queued = isinstance(pending_id, str)
+        token = pending_inputs.notice_token_for(conv.id, pending_id) if queued else None
+        event[PROJECT_INSTRUCTION_NOTICE_TURN_KEY] = token or ""
     # The web's stable id for this message rides along so the runner can name
     # it on a turn that fails before the harness receives it; the relay then
     # settles exactly that queued entry (see _settle_undelivered_native_input).

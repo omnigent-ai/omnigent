@@ -63,6 +63,7 @@ def test_delivery_identity_and_original_enqueue_time_survive_retry_and_restore(
     )
     first = pending_inputs.record("conv", [_text_block("private first")], stable_id="a" * 32)
     original = pending_inputs.delivery_attributes_for("conv", first)
+    token = pending_inputs.notice_token_for("conv", first)
     now = 101.0
     assert (
         pending_inputs.record("conv", [_text_block("private first")], stable_id="a" * 32) == first
@@ -86,6 +87,7 @@ def test_delivery_identity_and_original_enqueue_time_survive_retry_and_restore(
     }
     assert restored["input_enqueued_at_ms"] == 100000
     assert "private first" not in repr(restored)
+    assert token and pending_inputs.notice_token_for("conv", first) == token
     redrained = pending_inputs.resolve("conv", first)
     assert redrained is not None and redrained.interrupted is interrupted
 

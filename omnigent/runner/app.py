@@ -202,6 +202,7 @@ from omnigent.runner.session_instructions import (
     latest_session_skills,
     mark_delivery_unresolved,
     remember_given_instructions,
+    remember_notice_server,
     remember_pending_instructions,
     remember_session_instructions,
     remember_session_skills,
@@ -3463,6 +3464,7 @@ def create_runner_app(
         # An empty string clears the saved text; a message without the field keeps it.
         remember_session_instructions(session_id, envelope.session_instructions)
         remember_session_skills(session_id, envelope.session_skills)
+        remember_notice_server(session_id, envelope.accepts_project_instruction_notice)
         return _SessionInitContext(envelope=envelope)
 
     def _fresh_session_init_envelope(session_id: str) -> RunnerSessionInitEnvelope | None:
@@ -8208,8 +8210,10 @@ def create_runner_app(
             given_instructions = None
             if is_native_harness(harness_name) and body.get("role", "user") == "user":
                 noted = uses_prompt_channel(conv_id)
-                if noted:
-                    # A person's look-alike tags can't pose as the nonce block added below.
+                if PROJECT_INSTRUCTION_NOTICE_TURN_KEY in body:
+                    # This server strips any well-formed leading block and matches defused
+                    # text, so a person's look-alike tags must never form one. Older servers
+                    # send no key and see the person's text unchanged.
                     event_body["content"] = neutralize_person_text(event_body.get("content"))
                 given_instructions = latest_session_instructions(conv_id)
                 instructions_update = session_instructions_update(conv_id)
