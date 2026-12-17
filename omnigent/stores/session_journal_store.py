@@ -61,6 +61,8 @@ from omnigent.entities.session_journal import (
     WorkflowRunPage,
     normalize_content,
     normalize_step_id,
+    plan_max_steps,
+    too_many_steps_message,
 )
 from omnigent.errors import StaleCursorError
 from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
@@ -527,6 +529,14 @@ class SessionJournalStore:
                 run_started_text = encoded[1] if starts_run else None
             elif starts_run:
                 assert previous_content is not None
+                # A new run copies the current plan, so it must fit a since-lowered step limit.
+                limit = plan_max_steps()
+                if len(previous_content["steps"]) > limit:
+                    raise InvalidJournalEntryError(
+                        f"a new run starts from the current plan of "
+                        f"{len(previous_content['steps'])} steps, but "
+                        f"{too_many_steps_message(limit)}; write a shorter plan first"
+                    )
                 copied_plan_text, run_started_text = self._stored_contents(
                     [
                         {

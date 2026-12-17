@@ -454,7 +454,7 @@ class WorkflowStore:
                 name=row.name if name is None else name,
                 description=description if describes else current.description,
                 steps=current.steps if steps is None else steps,
-                # Saved steps stay editable after an operator lowers the step limit.
+                # A metadata-only edit keeps steps over a since-lowered step limit.
                 max_steps=PLAN_MAX_STEPS_CEILING if steps is None else None,
             )
             # The plan keeps the description's source, so a new source rewrites it.

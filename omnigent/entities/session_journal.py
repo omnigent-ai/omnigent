@@ -385,7 +385,7 @@ def normalize_plan(
         raise InvalidJournalEntryError("a plan needs at least one step")
     limit = plan_max_steps() if max_steps is None else max_steps
     if len(steps) > limit:
-        raise InvalidJournalEntryError(_too_many_steps(limit))
+        raise InvalidJournalEntryError(too_many_steps_message(limit))
     normalized = [_plan_step(raw, index) for index, raw in enumerate(steps)]
     ids = [step["id"] for step in normalized]
     duplicates = sorted(step_id for step_id, count in Counter(ids).items() if count > 1)
@@ -408,7 +408,8 @@ def normalize_plan(
     return content
 
 
-def _too_many_steps(limit: int) -> str:
+def too_many_steps_message(limit: int) -> str:
+    """The error for a plan over *limit* steps, naming the setting that raises it."""
     """The refusal for a plan over *limit* steps, naming how to raise a lower limit."""
     message = f"a plan has at most {limit} steps"
     if limit < PLAN_MAX_STEPS_CEILING:

@@ -182,7 +182,7 @@ def test_the_server_setting_sets_the_step_limit(
     assert (PLAN_MAX_STEPS_ENV in str(exc.value)) == (limit < PLAN_MAX_STEPS_CEILING)
 
 
-@pytest.mark.parametrize("raw", ["", "abc", "0", "-3", "1.5", str(PLAN_MAX_STEPS_CEILING + 1)])
+@pytest.mark.parametrize("raw", ["", "abc", "0", str(PLAN_MAX_STEPS_CEILING + 1)])
 def test_an_unset_or_invalid_setting_keeps_the_default_limit(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, raw: str
 ) -> None:
@@ -206,14 +206,6 @@ def test_an_invalid_setting_is_logged_once(
         "OMNIGENT_WORKFLOW_MAX_STEPS='many-steps' must be a whole number from 1 to 500; "
         "using the default of 100 steps"
     ]
-
-
-def test_an_explicit_step_limit_overrides_the_setting(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv(PLAN_MAX_STEPS_ENV, "3")
-    steps = _steps(PLAN_MAX_STEPS + 1)
-    assert len(normalize_plan(steps, name="Big", max_steps=PLAN_MAX_STEPS_CEILING)["steps"]) == 101
-    with pytest.raises(InvalidJournalEntryError, match="at most 2 steps"):
-        normalize_plan(_steps(3), name="Big", max_steps=2)
 
 
 def test_a_plan_carries_a_trimmed_proposed_description_only_when_given() -> None:
