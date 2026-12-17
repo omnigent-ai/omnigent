@@ -15,7 +15,7 @@ from collections.abc import (
     Sequence,
 )
 from contextlib import AbstractContextManager, asynccontextmanager, contextmanager, nullcontext
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from omnigent.db.account_authority import account_authority_scope
 from omnigent.db.db_models import current_workspace_id, workspace_scope
@@ -35,45 +35,56 @@ BackgroundScope = Callable[[int], AbstractContextManager[None]]
 _provider: BackgroundScope | None = None
 
 
+class OwnershipResult(NamedTuple):
+    """Projects absent from both sets have unknown ownership."""
+
+    owned: set[str]
+    not_owned: set[str]
+
+
+ResolveProjects = Callable[[Sequence[str]], Coroutine[Any, Any, OwnershipResult]]
+
+
 class ProjectOwnership:
     """Share one outstanding lookup between the server's outbox and retention ticks."""
 
     def __init__(self) -> None:
-        self._pending: asyncio.Task[set[str]] | None = None
+        self._pending: asyncio.Task[set[str] | None] | None = None
 
-    def for_tick(
-        self, hook: OwnedProjects
-    ) -> Callable[[Sequence[str]], Coroutine[Any, Any, set[str]]]:
-        """Cache both positive and negative answers by project, across all pages."""
+    def for_tick(self, hook: OwnedProjects) -> ResolveProjects:
+        """Try each project once per tick, caching only confirmed answers."""
         checked: set[str] = set()
         owned: set[str] = set()
+        not_owned: set[str] = set()
         blocked = self._pending is not None
 
-        async def resolve(project_ids: Sequence[str]) -> set[str]:
+        async def resolve(project_ids: Sequence[str]) -> OwnershipResult:
             nonlocal blocked
             requested = tuple(dict.fromkeys(key for key in project_ids if key not in checked))
-            if not requested:
-                return owned.intersection(project_ids)
             checked.update(requested)
-            batch: set[str] = set()
-            if self._pending is not None:
+            if requested and self._pending is not None:
                 blocked = True
-            if not blocked:
+            if requested and not blocked:
                 # A timeout must not cancel a hook whose thread can still be running.
                 task = asyncio.create_task(self._lookup(hook, requested))
                 self._pending = task
                 done, _ = await asyncio.wait([task], timeout=OWNED_PROJECTS_TIMEOUT_SECONDS)
                 if done and not task.cancelled():
                     batch = task.result()
-                    owned.update(batch)
+                    if batch is not None:
+                        owned.update(batch)
+                        not_owned.update(set(requested) - batch)
                 else:
                     blocked = True
-            _logger.info(
-                "Factory project ownership: owned=%d skipped=%d",
-                len(batch),
-                len(requested) - len(batch),
+            result = OwnershipResult(
+                owned.intersection(project_ids), not_owned.intersection(project_ids)
             )
-            return owned.intersection(project_ids)
+            _logger.debug(
+                "Factory project ownership: owned=%d not_owned=%d",
+                len(result.owned),
+                len(result.not_owned),
+            )
+            return result
 
         return resolve
 
@@ -83,15 +94,15 @@ class ProjectOwnership:
         resolve = self.for_tick(hook)
 
         def filter_projects(project_ids: Sequence[str]) -> set[str]:
-            return asyncio.run_coroutine_threadsafe(resolve(project_ids), loop).result()
+            return asyncio.run_coroutine_threadsafe(resolve(project_ids), loop).result().owned
 
         return filter_projects
 
-    async def _lookup(self, hook: OwnedProjects, requested: Sequence[str]) -> set[str]:
+    async def _lookup(self, hook: OwnedProjects, requested: Sequence[str]) -> set[str] | None:
         try:
             return set(requested).intersection(await hook(requested))
         except Exception:  # noqa: BLE001 - Leave the batch untouched without logging hook data.
-            return set()
+            return None
         finally:
             self._pending = None
 

@@ -2398,14 +2398,37 @@ async def test_project_owners_split_delivery(board: _Board, monkeypatch, mode: s
         owned_projects=None if mode == "no-hook" else owns_second,
         batch_writes_enabled=lambda: True,
     )
-    with recorded_statements(board.db_uri, own_work_only=True) as statements:
-        await worker.run_pass()
-    if mode == "no-hook":
-        assert set(other.to()) == {first_lead, second_lead, third_lead, away_lead}
-        return
-    if mode == "timeout":
-        await worker.run_pass()
+    retry = (0, first.id, "input")
+    worker._defer_batch(retry)
+    second_retry = (0, second.id, "input")
+    worker._defer_batch(second_retry)
+    backoff = worker._retry_at[retry]
+    delivery = asyncio.create_task(asyncio.Event().wait())
+    worker._delivery_tasks[delivery] = first.id
+    try:
+        with recorded_statements(board.db_uri, own_work_only=True) as statements:
+            await worker.run_pass()
+        if mode == "no-hook":
+            assert set(other.to()) == {first_lead, second_lead, third_lead, away_lead}
+            return
+        assert second_retry in worker._retry_at
+        if mode == "split":
+            assert retry not in worker._retry_at
+            assert delivery not in worker._delivery_tasks
+            assert delivery.cancelled()
+        else:
+            assert worker._retry_at[retry] == backoff
+            assert worker._delivery_tasks[delivery] == first.id
+            assert not delivery.done()
+        if mode == "timeout":
+            await worker.run_pass()  # The previous lookup is still outstanding.
+            assert worker._retry_at[retry] == backoff
+            assert worker._delivery_tasks[delivery] == first.id
+            assert not delivery.done()
+    finally:
         release.set()
+        delivery.cancel()
+        await asyncio.gather(delivery, return_exceptions=True)
     expected = [[first.id, second.id], [third.id]]
     assert checked == (expected[:1] if mode == "timeout" else expected)
     assert board.states(first, ticket) == [NOTIFICATION_PENDING] * 2

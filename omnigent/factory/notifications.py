@@ -66,6 +66,7 @@ from omnigent.factory.assignees import ASSIGNEE_LABEL, assigned_identity
 from omnigent.factory.background import (
     BackgroundScopeUnavailableError,
     OwnedProjects,
+    ResolveProjects,
     project_background_scope,
 )
 from omnigent.factory.board_scan import SYSTEM_ACTOR, BoardScan
@@ -696,26 +697,25 @@ class FactoryNotifications:
             )
         return again
 
-    async def _drop_lost_projects(self, resolve: OwnedProjects) -> None:
+    async def _drop_lost_projects(self, resolve: ResolveProjects) -> None:
         """Recheck even quiet projects without resetting shared discovery cursors."""
         retained = [key[1] for key in chain(self._retry_at, self._candidate_cursors, self._relays)]
         retained.extend(self._delivery_tasks.values())
-        owned = await resolve(retained)
+        ownership = await resolve(retained)
         for key in list(self._retry_at):
-            if key[1] not in owned:
+            if key[1] in ownership.not_owned:
                 self._forget_batch(key)
         for key in list(self._candidate_cursors):
-            if key[1] not in owned:
+            if key[1] in ownership.not_owned:
                 del self._candidate_cursors[key]
         for key, relays in list(self._relays.items()):
-            if (
-                key[1] not in owned
-                or not relays
-                or self._clock() - relays[-1][1] >= RELAY_WINDOW_SECONDS
+            if key[1] in ownership.not_owned or (
+                key[1] in ownership.owned
+                and (not relays or self._clock() - relays[-1][1] >= RELAY_WINDOW_SECONDS)
             ):
                 del self._relays[key]
         for task, project_id in list(self._delivery_tasks.items()):
-            if project_id not in owned:
+            if project_id in ownership.not_owned:
                 del self._delivery_tasks[task]
                 task.cancel()
 
@@ -763,7 +763,7 @@ class FactoryNotifications:
                 after=self._lane_cursors.get(lane),
             )
             owned = (
-                await resolve([event.project_id for event in page.items])
+                (await resolve([event.project_id for event in page.items])).owned
                 if resolve is not None
                 else None
             )
