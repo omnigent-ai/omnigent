@@ -129,6 +129,29 @@ describe("authenticatedFetch transient write retries", () => {
     expect(sentAt).toEqual([0]);
   });
 
+  it("gives a keyed write that isn't replay-safe one try on a 502 or a lost connection", async () => {
+    const unsafe = { ...RENAME, replaySafe: false };
+    answers(status(502), ok);
+    const res = (await send(unsafe)) as Response;
+    expect(res.status).toBe(502);
+    expect(sentAt).toEqual([0]);
+
+    sentAt = [];
+    answers(lost, ok);
+    const error = await send(unsafe);
+    expect(error).toBeInstanceOf(TypeError);
+    expect(sentAt).toEqual([0]);
+  });
+
+  it("still retries a 429 on a keyed write that isn't replay-safe", async () => {
+    answers(status(429), ok);
+
+    const res = (await send({ ...RENAME, replaySafe: false })) as Response;
+
+    expect(res.status).toBe(200);
+    expect(sentAt).toHaveLength(2);
+  });
+
   it("gives a keyed write one try on a 502 or a lost connection with the feature off", async () => {
     transient.on = false;
     answers(status(502), ok);
@@ -225,5 +248,37 @@ describe("authenticatedFetch transient write retries", () => {
 
     expect(await pending).toBeInstanceOf(DOMException);
     expect(sentAt).toEqual([0]);
+  });
+});
+
+describe("updateSession transient write retries", () => {
+  /** Send *updates* through the real `updateSession`, run every timer, and settle. */
+  async function update(updates: Record<string, unknown>): Promise<void> {
+    const { updateSession } = await import("./sessionsApi");
+    const pending = updateSession("s1", updates).catch(() => undefined);
+    await vi.runAllTimersAsync();
+    await pending;
+  }
+
+  it.each([
+    ["a 502", status(502)],
+    ["a lost connection", lost],
+  ])("never sends a live model change again after %s", async (_label, failure) => {
+    answers(failure, ok);
+
+    await update({ modelOverride: "gpt-5" });
+
+    expect(sentAt).toEqual([0]);
+  });
+
+  it.each([
+    ["a silent model change", { modelOverride: "gpt-5", silent: true }],
+    ["another setting", { costControlModeOverride: "on" }],
+  ])("rides out a 502 on %s", async (_label, updates) => {
+    answers(status(502), ok);
+
+    await update(updates);
+
+    expect(sentAt).toEqual([0, 1_000]);
   });
 });

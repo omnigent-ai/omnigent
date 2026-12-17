@@ -720,6 +720,13 @@ export interface AuthenticatedRequestInit extends RequestInit {
    * sets fields; a write without one is never sent again after those.
    */
   replaces?: string | readonly string[];
+  /**
+   * `false` for a keyed write that isn't safe to send twice, because the server
+   * appends something each time it applies it. It still supersedes and is superseded
+   * by key, and still retries a 429, but is never sent again after a 502, 503, 504
+   * or a lost connection. Defaults to `true` for a write with `replaces`.
+   */
+  replaySafe?: boolean;
 }
 
 export async function authenticatedFetch(
@@ -737,7 +744,7 @@ export async function authenticatedFetch(
   // This write replaces what an older one sharing a key set: if that one is still
   // retrying, its retry would land after this write and undo it.
   replacementSeq += 1;
-  const write = { keys, seq: replacementSeq };
+  const write = { keys, seq: replacementSeq, replaySafe: options?.replaySafe !== false };
   for (const key of keys) {
     latestReplacements.set(key, write.seq);
     waitingReplacements.get(key)?.abort(supersededWriteError());
@@ -755,6 +762,8 @@ export async function authenticatedFetch(
 interface ReplacementWrite {
   keys: readonly string[];
   seq: number;
+  /** Whether it may be sent again after a 502, 503, 504 or a lost connection. */
+  replaySafe: boolean;
 }
 
 /** Whether a newer write sharing one of its keys has gone out since *write*. */
@@ -786,7 +795,7 @@ async function sendTry(
   try {
     return { response: await send() };
   } catch (error) {
-    if (write !== null && !signal?.aborted && isNetworkFailure(error)) {
+    if (write?.replaySafe === true && !signal?.aborted && isNetworkFailure(error)) {
       if (transientWriteRetriesEnabled()) return { lostConnection: error };
     }
     throw error;
@@ -801,14 +810,15 @@ function isRateLimited(outcome: TryOutcome): boolean {
 /**
  * Whether to send again: after a 429, which means the write wasn't taken, and, with
  * `transient_write_retries` on, after a 502, 503, 504 or a lost connection when the write
- * names what it replaces. Such a write sets fields, so sending it twice has the effect of
- * sending it once, and a newer write to the same fields supersedes it while it waits.
+ * names what it replaces and doesn't opt out with `replaySafe: false`. Such a write sets
+ * fields, so sending it twice has the effect of sending it once, and a newer write to the
+ * same fields supersedes it while it waits.
  */
 function shouldRetry(outcome: TryOutcome, write: ReplacementWrite | null): boolean {
   if (!("response" in outcome)) return true;
   if (isRateLimited(outcome)) return true;
   return (
-    write !== null &&
+    write?.replaySafe === true &&
     TRANSIENT_WRITE_STATUSES.has(outcome.response.status) &&
     transientWriteRetriesEnabled()
   );
