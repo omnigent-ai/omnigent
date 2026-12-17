@@ -5708,7 +5708,7 @@ async def test_restart_stopped_role_sandbox(
     from omnigent.server import managed_hosts
     from omnigent.server.managed_hosts import ManagedSandboxConfig, ManagedSandboxDeployment
     from omnigent.server.routes import sessions
-    from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.routes._sessions import helpers, orchestration
     from omnigent.server.routes.sessions import routes_core
     from omnigent.stores.conversation_store import STARTUP_LABEL
     from tests.server.helpers import FakeSandboxLauncher
@@ -5867,15 +5867,28 @@ async def test_restart_stopped_role_sandbox(
         monkeypatch.setattr(store, "handoff_archived_host", paused_handoff)
         response = await _start(client, project_id, "orchestrator")
         assert response.status_code == 200, response.text
+        shutdown = None
         try:
             assert await asyncio.to_thread(entered.wait, budget(10))
             task = launches[-1]
             entry = app.state.managed_launches.get(response.json()["session_id"])
-            if state != "cancel-reuse-after-commit":
+            if state == "cancel-reuse":
+                monkeypatch.setattr(helpers, "_MANAGED_LAUNCH_FAILURE_RECORD_TIMEOUT_S", 0.05)
+                shutdown = asyncio.create_task(sessions.cancel_managed_launch_tasks())
+                await asyncio.wait_for(asyncio.shield(shutdown), timeout=budget(0.5))
+                assert any(
+                    record.levelname == "WARNING"
+                    and "1 managed launch task(s) still running" in record.getMessage()
+                    for record in caplog.records
+                )
+                assert task in helpers._managed_launch_tasks and not task.done()
+            elif state == "cancel-release":
                 task.cancel()
                 await asyncio.sleep(0)
         finally:
             proceed.set()
+            if shutdown is not None:
+                await shutdown
         with pytest.raises(asyncio.CancelledError):
             await task
         assert await asyncio.to_thread(committed.wait, budget(10))
