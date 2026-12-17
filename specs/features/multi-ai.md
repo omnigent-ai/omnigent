@@ -87,7 +87,7 @@ These rules apply across all three modes (with mode-specific constraints noted b
 | Roster sizing | Click **`+`** to add more agents; remove/rename/reorder while in draft or paused. Removing down to **1** agent dissolves the Forum into a standard single-agent session (100% identical in data model and behavior) |
 | Workspace | All agents share the **same workspace directory** as collaborators |
 | Turn cadence | Sequential round-robin: `Agent 1 → Agent 2 → … → Agent N → next round` |
-| Layout | Single unified conversation timeline with clear per-agent avatar/badge, custom name, and `(harness, model)` label on every message |
+| Layout | One conversation, read like a mail thread. Each agent has its own colour (a left rail, its name, a dot) and its custom name and `(harness, model)` label on every reply. Earlier rounds fold to a header (`Round 1 · 3 replies`) and earlier replies to one line (who, and the first words), leaving the newest reply and any turn being written open. A round that has only just started does not fold the reply before it. What the user opens or folds by hand stays that way |
 
 #### Loop & Termination
 1. The user sends an opening prompt.
@@ -140,7 +140,7 @@ These rules apply across all three modes (with mode-specific constraints noted b
 | Optional stances | Before starting, each Debater slot has an optional **Stance / Position** text input (e.g., *"Argue for monolith"*, *"Argue for microservices"*). If left blank, debaters adopt opposing sides based on the user's topic |
 | Workspace | All 3 agents share the **same workspace directory** as collaborators |
 | Turn cadence | **Moderator + Final Verdict:** `Debater 1 → Debater 2 → … → Judge (brief round commentary/direction) → repeat` |
-| Layout | Single unified timeline (like Forum) with strong visual attribution: every turn clearly identifies the speaker, optional stance badge, and `(harness, model)`, and **Judge** messages use a distinct visual treatment (accent border/header, Judge badge/icon, and a highlighted card for the **Final Verdict**) |
+| Layout | One thread per round, never folded. The debaters' replies sit one step in under the prompt, each with its own colour, optional stance badge and `(harness, model)` label; the **Judge** comes back out to the margin to close the round, with a distinct treatment (accent border/header, Judge badge) and an unmistakable **Final Verdict** card |
 
 #### Round Cadence & Verdict
 1. The user submits the debate topic (and optional stances).
@@ -163,7 +163,7 @@ These rules apply across all three modes (with mode-specific constraints noted b
 | Default / Allowed Agents | 2 default, `1+` (`+` to add; `1` dissolves to a regular session) | 2 default, `2+` (`+` to add) | 3 default, `2+` Debaters (`+` to add) + exactly 1 Judge |
 | Execution Pattern | Sequential round-robin | Parallel per round | Sequential: D1 → D2 → Judge |
 | Workspace Strategy | Shared workspace | Dedicated subdir per agent under worktree | Shared workspace |
-| Layout | Unified timeline | Side-by-side columns | Unified timeline (Judge highlighted) |
+| Layout | Conversation with folding rounds and replies | Side-by-side columns | Thread per round, Judge at the margin |
 | Optional Stance Input | No | No | Yes (per Debater) |
 | Primary Termination | All `[PASS]`, max rounds, Pause | All `[PASS]`, max rounds, Pause | Judge `[VERDICT]`, Call Verdict, max rounds, Pause |
 | Post-Run Action | Follow-up & resume | Pick winner / Continue with agent, or follow-up | Review Final Verdict, or follow-up |

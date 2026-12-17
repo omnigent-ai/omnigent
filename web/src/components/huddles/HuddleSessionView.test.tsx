@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { HuddleSessionView } from "./HuddleSessionView";
@@ -796,5 +796,138 @@ describe("HuddleSessionView", () => {
       "p_1",
       "p_2",
     ]);
+  });
+
+  describe("threaded timelines", () => {
+    const agent = (id: string, name: string, role = "participant") => ({
+      id,
+      child_session_id: `conv_${id}`,
+      display_name: name,
+      harness: "codex-native",
+      model: "gpt-5-codex",
+      order: Number(id.slice(-1)),
+      role,
+      active: true,
+    });
+    const prompt = (id: string, text: string) => ({
+      id,
+      type: "message",
+      data: { role: "user", content: [{ type: "input_text", text }] },
+    });
+    const turn = (
+      id: string,
+      speaker: ReturnType<typeof agent>,
+      round: number,
+      text: string,
+      kind = "response",
+    ) => ({
+      id,
+      type: "message",
+      data: {
+        role: "assistant",
+        content: [{ type: "output_text", text }],
+        huddle_meta: {
+          participant_id: speaker.id,
+          display_name: speaker.display_name,
+          harness: speaker.harness,
+          model: speaker.model,
+          role: speaker.role,
+          round,
+          kind,
+          child_session_id: speaker.child_session_id,
+        },
+      },
+    });
+    const serve = (mode: string, participants: unknown[], items: unknown[]) =>
+      mockFetch.mockImplementation(async () =>
+        jsonResponse({
+          id: "conv_thread",
+          title: "Thread",
+          huddle: {
+            version: 1,
+            mode,
+            status: "paused",
+            max_rounds: 100,
+            current_round: 2,
+            participants,
+          },
+          items,
+        }),
+      );
+
+    it("sets a Debate's replies one step in and brings the Judge back out", async () => {
+      const pro = agent("p_1", "Pro", "debater");
+      const con = agent("p_2", "Con", "debater");
+      const judge = agent("p_3", "Judge", "judge");
+      serve(
+        "debate",
+        [pro, con, judge],
+        [
+          prompt("it_u", "Monolith or microservices?"),
+          turn("it_d1", pro, 1, "A monolith keeps deploys simple."),
+          turn("it_d2", con, 1, "That breaks down at scale."),
+          turn("it_j", judge, 1, "Address team size next.", "judge_note"),
+        ],
+      );
+      renderView("conv_thread");
+      const replies = await screen.findByTestId("huddle-debate-replies");
+
+      // Both debaters answer inside the thread; the Judge closes the round outside it.
+      expect(within(replies).getAllByTestId("huddle-message-card")).toHaveLength(2);
+      expect(within(replies).getByText("That breaks down at scale.")).toBeInTheDocument();
+      expect(within(replies).queryByTestId("huddle-judge-card")).not.toBeInTheDocument();
+      expect(screen.getByTestId("huddle-judge-card")).toHaveTextContent("Address team size next.");
+      // Nothing folds in a Debate.
+      expect(screen.queryByTestId("huddle-round-toggle-1")).not.toBeInTheDocument();
+    });
+
+    it("folds a Collaboration's earlier rounds and replies, leaving the newest open", async () => {
+      const alpha = agent("p_1", "Alpha");
+      const beta = agent("p_2", "Beta");
+      serve(
+        "forum",
+        [alpha, beta],
+        [
+          prompt("it_u", "Design our auth flow"),
+          turn("it_a1", alpha, 1, "Use JWT for sessions."),
+          turn("it_a2", beta, 1, "Add a short expiry."),
+          turn("it_a3", alpha, 2, "Keep both, plus rotation."),
+          turn("it_a4", beta, 2, "And revoke on logout."),
+          turn("it_p", alpha, 2, "[PASS]", "pass"),
+        ],
+      );
+      renderView("conv_thread");
+      const earlier = await screen.findByTestId("huddle-round-toggle-1");
+
+      // The earlier round is a header; the latest is open on its newest reply.
+      expect(earlier).toHaveAttribute("aria-expanded", "false");
+      expect(earlier).toHaveTextContent("Round 1");
+      expect(earlier).toHaveTextContent("2 replies");
+      expect(screen.queryByText("Use JWT for sessions.")).not.toBeInTheDocument();
+      const latest = screen.getByTestId("huddle-round-toggle-2");
+      expect(latest).toHaveAttribute("aria-expanded", "true");
+      expect(latest).toHaveTextContent("2 replies · 1 passed");
+      expect(screen.getAllByTestId("huddle-message-card")).toHaveLength(1);
+      expect(screen.getByTestId("huddle-message-card")).toHaveTextContent("And revoke on logout.");
+      // The reply before it is one line: who, and how it starts.
+      const folded = screen.getByTestId("huddle-reply-toggle-it_a3");
+      expect(folded).toHaveAttribute("aria-expanded", "false");
+      expect(folded).toHaveTextContent("Alpha");
+      expect(folded).toHaveTextContent("Keep both, plus rotation.");
+      expect(screen.getByTestId("huddle-pass-row-it_p")).toHaveTextContent("Alpha passed");
+
+      // Opening a line shows the reply in full, and it can be folded back.
+      fireEvent.click(folded);
+      expect(screen.getAllByTestId("huddle-message-card")).toHaveLength(2);
+      fireEvent.click(screen.getByTestId("huddle-reply-toggle-it_a3"));
+      expect(screen.getAllByTestId("huddle-message-card")).toHaveLength(1);
+
+      // Opening the earlier round lists its replies as lines.
+      fireEvent.click(earlier);
+      expect(screen.getByTestId("huddle-reply-toggle-it_a1")).toHaveTextContent(
+        "Use JWT for sessions.",
+      );
+      expect(screen.getAllByTestId("huddle-message-card")).toHaveLength(1);
+    });
   });
 });

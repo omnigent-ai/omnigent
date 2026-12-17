@@ -3,6 +3,8 @@ import {
   AlertCircleIcon,
   ArrowLeftIcon,
   CheckCircle2Icon,
+  ChevronDownIcon,
+  ChevronRightIcon,
   Columns2Icon,
   ExternalLinkIcon,
   GavelIcon,
@@ -194,6 +196,7 @@ function ParticipantIdentity({
  */
 function ParticipantChip({
   participant: p,
+  colorDot,
   hostId,
   isSpeaking,
   needsInput,
@@ -207,6 +210,8 @@ function ParticipantChip({
   onRemove,
 }: {
   participant: HuddleParticipant;
+  /** The agent's colour in the timeline, where turns are coloured by agent. */
+  colorDot?: string;
   hostId: string | null;
   isSpeaking: boolean;
   needsInput: boolean;
@@ -286,7 +291,11 @@ function ParticipantChip({
           ) : (
             isSpeaking && <Loader2Icon className="size-2.5 animate-spin" />
           )}
-          {p.role === "judge" && <GavelIcon className="size-2.5" />}
+          {p.role === "judge" ? (
+            <GavelIcon className="size-2.5" />
+          ) : (
+            colorDot && <span aria-hidden className={cn("size-2 rounded-full", colorDot)} />
+          )}
           <span className="font-medium text-foreground">{p.display_name}</span>
           <ParticipantIdentity
             harness={p.harness}
@@ -606,6 +615,8 @@ export function HuddleSessionView({ sessionId, title, huddlesEnabled }: HuddleSe
         : "Collaboration";
   const roundsUsed = roundsUsedInRun(huddle);
   const awaitingInput = new Set(huddle.awaiting_input_participant_ids ?? []);
+  // Competition's columns already tell the agents apart.
+  const chipColors = huddle.mode === "competition" ? null : agentColors(huddle.participants);
   const speakingIds = speakingParticipantIds(huddle);
   const usage = usageSummary(huddle.usage);
   const canResume =
@@ -807,6 +818,7 @@ export function HuddleSessionView({ sessionId, title, huddlesEnabled }: HuddleSe
                 <ParticipantChip
                   key={p.id}
                   participant={p}
+                  colorDot={chipColors?.get(p.id)?.dot}
                   hostId={hostId}
                   isSpeaking={speakingIds.includes(p.id)}
                   needsInput={awaitingInput.has(p.id)}
@@ -980,8 +992,10 @@ export function HuddleSessionView({ sessionId, title, huddlesEnabled }: HuddleSe
             busyAction={busyAction}
             onPickWinner={handlePickWinner}
           />
+        ) : huddle.mode === "debate" ? (
+          <DebateThread huddle={huddle} hostId={hostId} items={items} liveText={liveText} />
         ) : (
-          <UnifiedTimeline huddle={huddle} hostId={hostId} items={items} liveText={liveText} />
+          <CollaborationThread huddle={huddle} hostId={hostId} items={items} liveText={liveText} />
         )}
       </div>
 
@@ -1068,160 +1082,535 @@ function RoundDivider({ round }: { round: number }) {
   );
 }
 
-function UnifiedTimeline({
-  huddle,
+/** One agent's colour in the timeline: a left rail, a tinted name and a dot. */
+interface AgentColor {
+  rail: string;
+  name: string;
+  dot: string;
+}
+
+// Hues that stay apart from amber (the Judge) and red (errors), in light and dark.
+const AGENT_COLORS: readonly AgentColor[] = [
+  { rail: "border-l-sky-500", name: "text-sky-700 dark:text-sky-300", dot: "bg-sky-500" },
+  {
+    rail: "border-l-emerald-500",
+    name: "text-emerald-700 dark:text-emerald-300",
+    dot: "bg-emerald-500",
+  },
+  {
+    rail: "border-l-violet-500",
+    name: "text-violet-700 dark:text-violet-300",
+    dot: "bg-violet-500",
+  },
+  { rail: "border-l-rose-500", name: "text-rose-700 dark:text-rose-300", dot: "bg-rose-500" },
+  { rail: "border-l-teal-500", name: "text-teal-700 dark:text-teal-300", dot: "bg-teal-500" },
+  {
+    rail: "border-l-orange-500",
+    name: "text-orange-700 dark:text-orange-300",
+    dot: "bg-orange-500",
+  },
+  {
+    rail: "border-l-fuchsia-500",
+    name: "text-fuchsia-700 dark:text-fuchsia-300",
+    dot: "bg-fuchsia-500",
+  },
+  { rail: "border-l-lime-500", name: "text-lime-700 dark:text-lime-300", dot: "bg-lime-500" },
+];
+const JUDGE_COLOR: AgentColor = {
+  rail: "border-l-amber-500",
+  name: "text-amber-800 dark:text-amber-200",
+  dot: "bg-amber-500",
+};
+// An agent whose session was deleted has left the roster.
+const FORMER_AGENT_COLOR: AgentColor = {
+  rail: "border-l-border",
+  name: "text-foreground",
+  dot: "bg-muted-foreground/50",
+};
+
+/** Each agent's colour, by when it joined the huddle, so reordering keeps it. */
+function agentColors(participants: readonly HuddleParticipant[]): Map<string, AgentColor> {
+  const colors = new Map<string, AgentColor>();
+  let next = 0;
+  for (const participant of participants) {
+    colors.set(
+      participant.id,
+      participant.role === "judge" ? JUDGE_COLOR : AGENT_COLORS[next++ % AGENT_COLORS.length],
+    );
+  }
+  return colors;
+}
+
+type ThreadBlock =
+  | { kind: "user"; item: WireMessageItem }
+  | { kind: "round"; key: string; round: number; turns: WireMessageItem[] };
+type RoundBlock = Extract<ThreadBlock, { kind: "round" }>;
+
+/**
+ * The timeline as prompts and rounds of turns. A round with a turn still
+ * being written is included even before its first turn is recorded.
+ */
+function threadBlocks(items: readonly WireMessageItem[], liveRound: number | null): ThreadBlock[] {
+  const blocks: ThreadBlock[] = [];
+  let lastRound = 0;
+  const roundBlock = (round: number): RoundBlock => {
+    const last = blocks.at(-1);
+    if (last?.kind === "round" && last.round === round) return last;
+    // A round has one block; the count only keeps keys apart if one is ever split.
+    const earlier = blocks.filter((block) => block.kind === "round" && block.round === round);
+    const key = `round-${round}${earlier.length > 0 ? `-${earlier.length + 1}` : ""}`;
+    const block: RoundBlock = { kind: "round", key, round, turns: [] };
+    blocks.push(block);
+    return block;
+  };
+  for (const item of items) {
+    if (!extractItemText(item)) continue;
+    if (item.data?.role === "user") {
+      blocks.push({ kind: "user", item });
+      continue;
+    }
+    lastRound = item.data?.huddle_meta?.round ?? lastRound;
+    roundBlock(lastRound).turns.push(item);
+  }
+  if (liveRound !== null) roundBlock(liveRound);
+  return blocks;
+}
+
+function speakingParticipants(huddle: HuddleState): HuddleParticipant[] {
+  return speakingParticipantIds(huddle)
+    .map((id) => huddle.participants.find((p) => p.id === id))
+    .filter((p): p is HuddleParticipant => p !== undefined);
+}
+
+/** The first words of a reply, for its folded line. */
+function replySnippet(text: string): string {
+  const words = text
+    .replace(/```[\s\S]*?(?:```|$)/g, " ")
+    .replace(/[#>*_`]+/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return words.slice(0, 200) || "…";
+}
+
+/** A turn's harness and model, with a link to the agent's own session. */
+function TurnSource({ meta, hostId }: { meta: HuddleMessageMeta; hostId: string | null }) {
+  return (
+    <div className="flex shrink-0 items-center gap-2 text-[11px] text-muted-foreground">
+      <ParticipantIdentity harness={meta.harness} model={meta.model} hostId={hostId} />
+      {meta.child_session_id && (
+        <Link
+          to={`/c/${meta.child_session_id}`}
+          className="inline-flex items-center gap-0.5 hover:text-foreground"
+          title="Open participant session"
+        >
+          <ExternalLinkIcon className="size-3" />
+        </Link>
+      )}
+    </div>
+  );
+}
+
+function TurnBody({ item }: { item: WireMessageItem }) {
+  const text = extractItemText(item);
+  return item.data?.huddle_meta?.kind === "error" ? (
+    <div className="whitespace-pre-wrap leading-relaxed">{text}</div>
+  ) : (
+    <ProseMarkdown>{text}</ProseMarkdown>
+  );
+}
+
+function PassRow({
+  item,
+  meta,
+  color,
+}: {
+  item: WireMessageItem;
+  meta: HuddleMessageMeta;
+  color: AgentColor;
+}) {
+  return (
+    <div
+      data-testid={`huddle-pass-row-${item.id}`}
+      className="flex items-center gap-2 px-2 py-1.5 text-xs text-muted-foreground"
+    >
+      <span aria-hidden className={cn("size-2 shrink-0 rounded-full", color.dot)} />
+      <span>
+        <strong className={cn("font-medium", color.name)}>{meta.display_name}</strong> passed —
+        nothing more to add.
+      </span>
+    </div>
+  );
+}
+
+/** An agent's reply, shown in full: its colour on the left edge and on its name. */
+function AgentTurn({
+  item,
+  color,
   hostId,
-  items,
+  onFold,
+}: {
+  item: WireMessageItem;
+  color: AgentColor;
+  hostId: string | null;
+  /** Set where the reply can be folded back to one line. */
+  onFold?: () => void;
+}) {
+  const meta = item.data?.huddle_meta ?? null;
+  const name = meta?.display_name ?? item.data?.agent ?? "Agent";
+  const title = (
+    <>
+      <span className={cn("font-semibold", color.name)}>{name}</span>
+      {meta?.stance && (
+        <span className="rounded-full bg-muted px-2 py-0.5 text-[11px] text-muted-foreground">
+          Stance: {meta.stance}
+        </span>
+      )}
+    </>
+  );
+  return (
+    <article
+      data-testid="huddle-message-card"
+      className={cn(
+        "rounded-xl border border-l-[3px] p-4 text-sm",
+        meta?.kind === "error"
+          ? "border-destructive/40 bg-destructive/10"
+          : cn("border-border bg-card", color.rail),
+      )}
+    >
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+        {onFold ? (
+          <button
+            type="button"
+            aria-expanded
+            data-testid={`huddle-reply-toggle-${item.id}`}
+            onClick={onFold}
+            className="-ml-1 flex flex-wrap items-center gap-2 rounded-md px-1 text-left hover:bg-muted/60"
+          >
+            {title}
+            <ChevronDownIcon aria-hidden className="size-3.5 text-muted-foreground" />
+          </button>
+        ) : (
+          <div className="flex flex-wrap items-center gap-2">{title}</div>
+        )}
+        {meta && <TurnSource meta={meta} hostId={hostId} />}
+      </div>
+      <TurnBody item={item} />
+    </article>
+  );
+}
+
+/** A turn still being written, in its agent's colour. */
+function LiveTurn({
+  speaker,
+  round,
+  color,
+  hostId,
   liveText,
 }: {
+  speaker: HuddleParticipant;
+  round: number;
+  color: AgentColor;
+  hostId: string | null;
+  liveText: LiveText;
+}) {
+  const live = liveText[speaker.id];
+  // Text left over from this agent's earlier round is not this turn's.
+  const streaming = live?.round === round ? live.text : "";
+  return (
+    <article
+      data-testid="huddle-active-indicator"
+      className={cn(
+        "rounded-xl border border-l-[3px] border-border bg-card p-4 text-sm",
+        color.rail,
+      )}
+    >
+      <div className="mb-2 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+        <Loader2Icon className={cn("size-3.5 animate-spin", color.name)} />
+        <span className={cn("font-semibold", color.name)}>{speaker.display_name}</span>
+        <span>Round {round}</span>
+        <ParticipantIdentity harness={speaker.harness} model={speaker.model} hostId={hostId} />
+      </div>
+      {streaming ? (
+        <ProseMarkdown>{streaming}</ProseMarkdown>
+      ) : (
+        <span className="text-xs text-muted-foreground">Working…</span>
+      )}
+    </article>
+  );
+}
+
+interface ThreadProps {
   huddle: HuddleState;
   hostId: string | null;
   items: WireMessageItem[];
   liveText: LiveText;
-}) {
-  let lastRound: number | null = null;
-  const speakers = speakingParticipantIds(huddle)
-    .map((id) => huddle.participants.find((p) => p.id === id))
-    .filter((p): p is HuddleParticipant => p !== undefined);
+}
+
+// One step in from the prompt, along a line that ties a round's replies together.
+const THREAD_INDENT = "ml-2 flex flex-col border-l border-border pl-4 md:ml-3 md:pl-6";
+
+/**
+ * A Debate as a thread: the debaters' replies sit one step in under the
+ * prompt, and the Judge comes back out to the margin to close each round.
+ */
+function DebateThread({ huddle, hostId, items, liveText }: ThreadProps) {
+  const colors = useMemo(() => agentColors(huddle.participants), [huddle.participants]);
+  const colorOf = (id: string | undefined) => (id && colors.get(id)) || FORMER_AGENT_COLOR;
+  const speakers = speakingParticipants(huddle);
+  const liveRound = speakers.length > 0 ? huddle.current_round : null;
+  const blocks = threadBlocks(items, liveRound);
+
+  const roundRows = (block: RoundBlock) => {
+    const rows: ReactNode[] = [];
+    let replies: ReactNode[] = [];
+    const closeReplies = () => {
+      if (replies.length === 0) return;
+      rows.push(
+        <div
+          key={`replies-${rows.length}`}
+          data-testid="huddle-debate-replies"
+          className={cn(THREAD_INDENT, "gap-2")}
+        >
+          {replies}
+        </div>,
+      );
+      replies = [];
+    };
+    for (const item of block.turns) {
+      const meta = item.data?.huddle_meta ?? null;
+      if (meta?.role === "judge") {
+        closeReplies();
+        rows.push(<JudgeTurn key={item.id} item={item} meta={meta} hostId={hostId} />);
+      } else {
+        replies.push(
+          <AgentTurn
+            key={item.id}
+            item={item}
+            color={colorOf(meta?.participant_id)}
+            hostId={hostId}
+          />,
+        );
+      }
+    }
+    for (const speaker of block.round === liveRound ? speakers : []) {
+      const live = (
+        <LiveTurn
+          key={`live-${speaker.id}`}
+          speaker={speaker}
+          round={block.round}
+          color={colorOf(speaker.id)}
+          hostId={hostId}
+          liveText={liveText}
+        />
+      );
+      if (speaker.role === "judge") {
+        closeReplies();
+        rows.push(live);
+      } else {
+        replies.push(live);
+      }
+    }
+    closeReplies();
+    return rows;
+  };
 
   return (
     <div className="mx-auto flex max-w-4xl flex-col gap-3" data-testid="huddle-unified-timeline">
-      {items.map((item) => {
-        const text = extractItemText(item);
-        if (!text) return null;
-        const isUser = item.data?.role === "user";
-        const meta = item.data?.huddle_meta ?? null;
-        const showRoundDivider = meta !== null && meta.round !== lastRound;
-        if (meta !== null) lastRound = meta.round;
-
-        const isJudge = meta?.role === "judge";
-        const isVerdict = meta?.kind === "verdict";
-        const isError = meta?.kind === "error";
-
-        return (
-          <div key={item.id} className="flex flex-col gap-2">
-            {showRoundDivider && meta && <RoundDivider round={meta.round} />}
-
-            {meta?.kind === "pass" ? (
-              <div
-                data-testid={`huddle-pass-row-${item.id}`}
-                className="flex items-center justify-between rounded-lg border border-dashed border-border/70 bg-muted/30 px-3 py-1.5 text-xs text-muted-foreground"
-              >
-                <span>
-                  <strong className="font-medium text-foreground">{meta.display_name}</strong>{" "}
-                  passed — nothing more to add.
-                </span>
-                <ParticipantIdentity
-                  harness={meta.harness}
-                  model={meta.model}
-                  hostId={hostId}
-                  className="text-[10px]"
-                />
-              </div>
-            ) : isUser ? (
-              <UserPrompt text={text} />
-            ) : (
-              <article
-                data-testid={
-                  isVerdict
-                    ? "huddle-verdict-card"
-                    : isJudge
-                      ? "huddle-judge-card"
-                      : "huddle-message-card"
-                }
-                className={cn(
-                  "rounded-2xl border p-4 text-sm",
-                  isVerdict
-                    ? "border-amber-500 bg-amber-500/10 ring-1 ring-amber-500/30"
-                    : isJudge
-                      ? "border-amber-500/50 bg-amber-500/5"
-                      : isError
-                        ? "border-destructive/40 bg-destructive/10"
-                        : "border-border bg-card",
-                )}
-              >
-                <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-2">
-                    {isJudge && <GavelIcon className="size-4 text-amber-600 dark:text-amber-400" />}
-                    <span className="font-semibold text-foreground">
-                      {meta?.display_name ?? item.data?.agent ?? "Agent"}
-                    </span>
-                    {isVerdict && (
-                      <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/20 px-2 py-0.5 text-[11px] font-semibold text-amber-800 dark:text-amber-200">
-                        <CheckCircle2Icon className="size-3" />
-                        Final Verdict
-                      </span>
-                    )}
-                    {isJudge && !isVerdict && (
-                      <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-800 dark:text-amber-200">
-                        Judge
-                      </span>
-                    )}
-                    {meta?.stance && (
-                      <span className="rounded-full bg-muted px-2 py-0.5 text-[11px] text-muted-foreground">
-                        Stance: {meta.stance}
-                      </span>
-                    )}
-                  </div>
-                  {meta && (
-                    <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
-                      <ParticipantIdentity
-                        harness={meta.harness}
-                        model={meta.model}
-                        hostId={hostId}
-                      />
-                      {meta.child_session_id && (
-                        <Link
-                          to={`/c/${meta.child_session_id}`}
-                          className="inline-flex items-center gap-0.5 hover:text-foreground"
-                          title="Open participant session"
-                        >
-                          <ExternalLinkIcon className="size-3" />
-                        </Link>
-                      )}
-                    </div>
-                  )}
-                </div>
-                {isError ? (
-                  <div className="whitespace-pre-wrap leading-relaxed">{text}</div>
-                ) : (
-                  <ProseMarkdown>{text}</ProseMarkdown>
-                )}
-              </article>
-            )}
+      {blocks.map((block) =>
+        block.kind === "user" ? (
+          <UserPrompt key={block.item.id} text={extractItemText(block.item)} />
+        ) : (
+          <div key={block.key} className="flex flex-col gap-2">
+            <RoundDivider round={block.round} />
+            {roundRows(block)}
           </div>
+        ),
+      )}
+    </div>
+  );
+}
+
+/** The Judge's commentary or Final Verdict, at the margin. */
+function JudgeTurn({
+  item,
+  meta,
+  hostId,
+}: {
+  item: WireMessageItem;
+  meta: HuddleMessageMeta;
+  hostId: string | null;
+}) {
+  const isVerdict = meta.kind === "verdict";
+  return (
+    <article
+      data-testid={isVerdict ? "huddle-verdict-card" : "huddle-judge-card"}
+      className={cn(
+        "rounded-xl border p-4 text-sm",
+        isVerdict
+          ? "border-amber-500 bg-amber-500/10 ring-1 ring-amber-500/30"
+          : meta.kind === "error"
+            ? "border-destructive/40 bg-destructive/10"
+            : "border-amber-500/50 bg-amber-500/5",
+      )}
+    >
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <GavelIcon className="size-4 text-amber-600 dark:text-amber-400" />
+          <span className="font-semibold text-foreground">{meta.display_name}</span>
+          {isVerdict ? (
+            <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/20 px-2 py-0.5 text-[11px] font-semibold text-amber-800 dark:text-amber-200">
+              <CheckCircle2Icon className="size-3" />
+              Final Verdict
+            </span>
+          ) : (
+            <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-800 dark:text-amber-200">
+              Judge
+            </span>
+          )}
+        </div>
+        <TurnSource meta={meta} hostId={hostId} />
+      </div>
+      <TurnBody item={item} />
+    </article>
+  );
+}
+
+/** What a round holds, for its header: "3 replies · 1 passed". */
+function roundSummary(turns: readonly WireMessageItem[], live: boolean): string {
+  const passes = turns.filter((item) => item.data?.huddle_meta?.kind === "pass").length;
+  const replies = turns.length - passes;
+  const parts = [
+    replies > 0 && `${replies} ${replies === 1 ? "reply" : "replies"}`,
+    passes > 0 && `${passes} passed`,
+    live && "in progress",
+  ].filter(Boolean);
+  return parts.join(" · ");
+}
+
+/**
+ * A Collaboration as a conversation: earlier rounds fold to a header and
+ * earlier replies to one line each, leaving the newest reply open. What the
+ * user opens or folds by hand stays that way.
+ */
+function CollaborationThread({ huddle, hostId, items, liveText }: ThreadProps) {
+  const colors = useMemo(() => agentColors(huddle.participants), [huddle.participants]);
+  const colorOf = (id: string | undefined) => (id && colors.get(id)) || FORMER_AGENT_COLOR;
+  const speakers = speakingParticipants(huddle);
+  const liveRound = speakers.length > 0 ? huddle.current_round : null;
+  const blocks = threadBlocks(items, liveRound);
+  const [roundChoices, setRoundChoices] = useState<Record<number, boolean>>({});
+  const [replyChoices, setReplyChoices] = useState<Record<string, boolean>>({});
+
+  const rounds = blocks.filter((block): block is RoundBlock => block.kind === "round");
+  const latestRound = rounds.at(-1)?.round ?? null;
+  const isReply = (item: WireMessageItem) => item.data?.huddle_meta?.kind !== "pass";
+  const newestReply = rounds.flatMap((block) => block.turns).findLast(isReply);
+  // The latest round is open, and so is the one holding the newest reply: a
+  // round that has only just started must not fold away what is being read.
+  const roundOpen = (block: RoundBlock) =>
+    roundChoices[block.round] ??
+    (block.round === latestRound ||
+      (newestReply !== undefined && block.turns.includes(newestReply)));
+  // Errors are short and need acting on, so they are never folded.
+  const replyOpen = (item: WireMessageItem) =>
+    item.data?.huddle_meta?.kind === "error" || (replyChoices[item.id] ?? item === newestReply);
+
+  return (
+    <div className="mx-auto flex max-w-4xl flex-col gap-3" data-testid="huddle-unified-timeline">
+      {blocks.map((block) => {
+        if (block.kind === "user") {
+          return <UserPrompt key={block.item.id} text={extractItemText(block.item)} />;
+        }
+        const open = roundOpen(block);
+        const live = block.round === liveRound;
+        const speakerIds = [
+          ...new Set(block.turns.flatMap((item) => item.data?.huddle_meta?.participant_id ?? [])),
+        ];
+        return (
+          <section key={block.key} className="flex flex-col gap-1">
+            <button
+              type="button"
+              aria-expanded={open}
+              data-testid={`huddle-round-toggle-${block.round}`}
+              onClick={() => setRoundChoices((current) => ({ ...current, [block.round]: !open }))}
+              className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-muted-foreground hover:bg-muted/60"
+            >
+              {open ? (
+                <ChevronDownIcon aria-hidden className="size-3.5 shrink-0" />
+              ) : (
+                <ChevronRightIcon aria-hidden className="size-3.5 shrink-0" />
+              )}
+              <span className="font-medium text-foreground">Round {block.round}</span>
+              <span>{roundSummary(block.turns, live)}</span>
+              {!open && (
+                <span aria-hidden className="flex items-center gap-1">
+                  {speakerIds.map((id) => (
+                    <span key={id} className={cn("size-2 rounded-full", colorOf(id).dot)} />
+                  ))}
+                </span>
+              )}
+              {live && <Loader2Icon aria-hidden className="size-3 animate-spin" />}
+            </button>
+            {open && (
+              <div className={cn(THREAD_INDENT, "gap-1.5")}>
+                {block.turns.map((item) => {
+                  const meta = item.data?.huddle_meta ?? null;
+                  const color = colorOf(meta?.participant_id);
+                  if (meta?.kind === "pass") {
+                    return <PassRow key={item.id} item={item} meta={meta} color={color} />;
+                  }
+                  const setOpen = (next: boolean) =>
+                    setReplyChoices((current) => ({ ...current, [item.id]: next }));
+                  if (replyOpen(item)) {
+                    return (
+                      <AgentTurn
+                        key={item.id}
+                        item={item}
+                        color={color}
+                        hostId={hostId}
+                        onFold={meta?.kind === "error" ? undefined : () => setOpen(false)}
+                      />
+                    );
+                  }
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      aria-expanded={false}
+                      data-testid={`huddle-reply-toggle-${item.id}`}
+                      onClick={() => setOpen(true)}
+                      className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-sm hover:bg-muted/60"
+                    >
+                      <span aria-hidden className={cn("size-2 shrink-0 rounded-full", color.dot)} />
+                      <span className={cn("shrink-0 font-medium", color.name)}>
+                        {meta?.display_name ?? item.data?.agent ?? "Agent"}
+                      </span>
+                      <span className="min-w-0 flex-1 truncate text-muted-foreground">
+                        {replySnippet(extractItemText(item))}
+                      </span>
+                      <ChevronRightIcon
+                        aria-hidden
+                        className="size-3.5 shrink-0 text-muted-foreground"
+                      />
+                    </button>
+                  );
+                })}
+                {live &&
+                  speakers.map((speaker) => (
+                    <LiveTurn
+                      key={`live-${speaker.id}`}
+                      speaker={speaker}
+                      round={block.round}
+                      color={colorOf(speaker.id)}
+                      hostId={hostId}
+                      liveText={liveText}
+                    />
+                  ))}
+              </div>
+            )}
+          </section>
         );
       })}
-
-      {huddle.status === "running" &&
-        speakers.map((speaker) => {
-          const live = liveText[speaker.id];
-          // Text left over from this agent's earlier round is not this turn's.
-          const streaming = live?.round === huddle.current_round ? live.text : "";
-          return (
-            <article
-              key={speaker.id}
-              data-testid="huddle-active-indicator"
-              className="rounded-2xl border border-blue-500/30 bg-blue-500/5 p-4 text-sm"
-            >
-              <div className="mb-2 flex items-center gap-2 text-xs text-blue-700 dark:text-blue-300">
-                <Loader2Icon className="size-3.5 animate-spin" />
-                <span className="font-semibold">{speaker.display_name}</span>
-                <span>Round {huddle.current_round}</span>
-                <ParticipantIdentity
-                  harness={speaker.harness}
-                  model={speaker.model}
-                  hostId={hostId}
-                />
-              </div>
-              {streaming ? (
-                <ProseMarkdown>{streaming}</ProseMarkdown>
-              ) : (
-                <span className="text-xs text-muted-foreground">Working…</span>
-              )}
-            </article>
-          );
-        })}
     </div>
   );
 }
