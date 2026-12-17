@@ -12,6 +12,7 @@ sleeps.
 from __future__ import annotations
 
 import asyncio
+import time
 from dataclasses import dataclass, field, replace
 
 import pytest
@@ -482,6 +483,62 @@ async def test_ten_minute_timer_by_execution(execution_target, session_mode):
         scheduler.stop()
 
 
+def _task_stacks(tasks: list[asyncio.Task]) -> str:
+    """Render each task's name, done state and innermost suspended frames."""
+    blocks = []
+    for task in tasks:
+        frames = [
+            f"    {frame.f_code.co_filename}:{frame.f_lineno} in {frame.f_code.co_name}"
+            for frame in task.get_stack()[-15:]
+        ]
+        blocks.append(
+            f"- {task.get_name()} done={task.done()}\n" + "\n".join(frames or ["    (no frames)"])
+        )
+    return "\n".join(blocks) if blocks else "  (none)"
+
+
+def _fire_state(fire: asyncio.Task | None) -> str:
+    """Report a fire task's done and cancelled flags, or that it never started."""
+    if fire is None:
+        return "none"
+    return f"done={fire.done()} cancelled={fire.cancelled()}"
+
+
+def _describe_grid_state(
+    *,
+    scenario: str,
+    store,
+    task_id: str,
+    clock: FakeClock,
+    timers: FakeScheduleSeam,
+    checked_clock: asyncio.Event,
+    launch_frames: list,
+    scheduled_fire: asyncio.Task | None,
+    manual_fire: asyncio.Task | None,
+) -> str:
+    """Summarize the lifecycle grid's runs, clocks, fake timers and live fire tasks."""
+    from omnigent.server.scheduled import fire as fire_module
+
+    rows, _ = store.list_runs(task_id)
+    return "\n".join(
+        [
+            f"scenario={scenario} checked_clock={checked_clock.is_set()} "
+            f"fake_clock_now={clock.now()!r}",
+            "runs (status, error_code, scheduled_at, fired_at): "
+            + repr([(r.status, r.error_code, r.scheduled_at, r.fired_at) for r in rows]),
+            f"launch_frames={len(launch_frames)} "
+            f"scheduled_fire={_fire_state(scheduled_fire)} manual_fire={_fire_state(manual_fire)}",
+            f"fake_timers_live (delays)={[timer.delay for timer in timers.live()]}",
+            "fire_module._PENDING_FIRES:",
+            _task_stacks(list(fire_module._PENDING_FIRES)),
+            "asyncio.all_tasks():",
+            _task_stacks(
+                [task for task in asyncio.all_tasks() if task is not asyncio.current_task()]
+            ),
+        ]
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "scenario",
@@ -529,6 +586,7 @@ async def test_host_reconnect_and_missed_run_history(
     from omnigent.stores.host_store import HostStore
     from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
     from tests._helpers.polling import poll_until_async
+    from tests.budgets import budget
     from tests.server.test_host_registry import FakeWebSocket, _make_hello
 
     store = SqlAlchemyScheduledTaskStore(db_uri)
@@ -752,6 +810,32 @@ async def test_host_reconnect_and_missed_run_history(
     peer = None
     manual_fire = None
     scheduled_fire = None
+
+    def grid_state() -> str:
+        return _describe_grid_state(
+            scenario=scenario,
+            store=store,
+            task_id=task.id,
+            clock=clock,
+            timers=timers,
+            checked_clock=checked_clock,
+            launch_frames=launch_frames,
+            scheduled_fire=scheduled_fire,
+            manual_fire=manual_fire,
+        )
+
+    async def poll_grid(label: str, predicate, *, timeout_s: float) -> None:
+        # A timed-out wait names the step and dumps the state that explains it.
+        started = time.monotonic()
+        try:
+            await poll_until_async(predicate, timeout_s=timeout_s, interval_s=0.01)
+        except AssertionError as error:
+            elapsed = time.monotonic() - started
+            raise AssertionError(
+                f"{label}: {error} (waited {elapsed:.2f}s wall, budget {timeout_s:g}s)\n"
+                f"{grid_state()}"
+            ) from error
+
     capture = contextlib.ExitStack()
     try:
         if scenario == "gate_off":
@@ -769,7 +853,13 @@ async def test_host_reconnect_and_missed_run_history(
             assert reconnect_statements == []
             with recorded_statements(db_uri) as statements:
                 await fire_module.build_on_fire(deps)(task.workspace_id, task.id)
-                await asyncio.wait_for(_drain(), timeout=1)
+                try:
+                    await asyncio.wait_for(_drain(), timeout=budget(1))
+                except TimeoutError as error:
+                    raise AssertionError(
+                        f"gate_off: the offline fire did not drain within budget {budget(1):g}s\n"
+                        f"{grid_state()}"
+                    ) from error
             assert not checked_clock.is_set()
             # Pinned-host authorization requires one read.
             assert len([sql for sql in statements if "from hosts" in sql.lower()]) == 1
@@ -801,13 +891,13 @@ async def test_host_reconnect_and_missed_run_history(
                         lease,
                     )
                 )
-            await poll_until_async(
+            await poll_grid(
+                "manual run did not fail fast",
                 lambda: (
                     checked_clock.is_set()
                     or any(row.status == "failed" for row in store.list_runs(task.id)[0])
                 ),
-                timeout_s=5,
-                interval_s=0.01,
+                timeout_s=budget(5),
             )
             assert not checked_clock.is_set(), "Manual Run now entered the reconnect grace"
             rows, _ = store.list_runs(task.id)
@@ -827,7 +917,11 @@ async def test_host_reconnect_and_missed_run_history(
             statements.clear()
             peer = asyncio.create_task(host_peer())
             await timers.fire_latest()
-            await poll_until_async(lambda: bool(launch_frames), timeout_s=10, interval_s=0.01)
+            await poll_grid(
+                "host_reads: online fire did not launch",
+                lambda: bool(launch_frames),
+                timeout_s=budget(10),
+            )
             host_reads = [query for query in statements if "from hosts" in query.lower()]
             assert host_reads and len(host_reads) <= 6, host_reads
             assert all("hosts.host_id =" in query for query in host_reads), host_reads
@@ -850,13 +944,13 @@ async def test_host_reconnect_and_missed_run_history(
             )
         else:
             await timers.fire_latest()
-        await poll_until_async(
+        await poll_grid(
+            "scheduled fire did not reach the reconnect grace or a run row",
             lambda: (
                 checked_clock.is_set()
                 or any(row.status != "starting" for row in store.list_runs(task.id)[0])
             ),
-            timeout_s=5,
-            interval_s=0.01,
+            timeout_s=budget(5),
         )
         assert checked_clock.is_set(), "The fire failed before its reconnect grace"
         expected_statuses = ["starting"] if scenario == "accounting_during_wait" else []
@@ -919,22 +1013,22 @@ async def test_host_reconnect_and_missed_run_history(
             conn = registry.register(host_id, FakeWebSocket(), _make_hello(), owner="local")
             peer = asyncio.create_task(host_peer())
             if changed_during_wait:
-                await poll_until_async(
+                await poll_grid(
+                    "edited task: no launch or skip row",
                     lambda: bool(launch_frames) or bool(store.list_runs(task.id)[0]),
-                    timeout_s=10,
-                    interval_s=0.01,
+                    timeout_s=budget(10),
                 )
                 assert not launch_frames, "A task edited during reconnect still launched"
                 rows, _ = store.list_runs(task.id)
                 assert len(rows) == 1 and rows[0].status == "skipped"
                 assert rows[0].error_code in {"task_unavailable", "task_changed"}
                 return
-            await poll_until_async(
+            await poll_grid(
+                "reconnect: host reconnected but no launch frame",
                 lambda: (
                     bool(launch_frames) or (scheduled_fire is not None and scheduled_fire.done())
                 ),
-                timeout_s=10,
-                interval_s=0.01,
+                timeout_s=budget(10),
             )
             assert launch_frames, store.list_runs(task.id)[0]
             session = deps.conversation_store.get_conversation(launch_frames[0]["session_id"])
@@ -946,8 +1040,10 @@ async def test_host_reconnect_and_missed_run_history(
                 assert all("hosts.host_id =" in query for query in host_reads), host_reads
         else:
             clock.advance(1)
-            await poll_until_async(
-                lambda: bool(store.list_runs(task.id)[0]), timeout_s=5, interval_s=0.01
+            await poll_grid(
+                "offline fire: no run row",
+                lambda: bool(store.list_runs(task.id)[0]),
+                timeout_s=budget(5),
             )
             rows, _ = store.list_runs(task.id)
             assert len(rows) == 1
