@@ -11,7 +11,7 @@ import re
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
@@ -1701,6 +1701,44 @@ def delete_fts_rowid_range(
                 "AND conversation_id = :cid"
             ),
             {"first": rowid_range[0], "last": rowid_range[1], "cid": conversation_id},
+        )
+
+
+def fts_rowid_page(session: Session, after_rowid: int, limit: int) -> list[tuple[int, str]]:
+    """
+    Read the next FTS rows in rowid order, a seek on the rowid (SQLite-family only).
+
+    :param session: An active SQLAlchemy session.
+    :param after_rowid: The last rowid already read, or ``0`` to start.
+    :param limit: Rows to read.
+    :returns: ``(rowid, conversation_id)`` pairs; empty without FTS5.
+    """
+    if not (session.bind and _supports_fts5(session.bind.dialect.name)):
+        return []
+    return [
+        (rowid, conversation_id)
+        for rowid, conversation_id in session.execute(
+            text(
+                f"SELECT rowid, conversation_id FROM {_FTS_TABLE} "
+                "WHERE rowid > :after ORDER BY rowid LIMIT :limit"
+            ),
+            {"after": after_rowid, "limit": limit},
+        )
+    ]
+
+
+def delete_fts_rowids(session: Session, rowids: Sequence[int]) -> None:
+    """
+    Remove FTS rows by rowid (SQLite-family only).
+
+    :param session: An active SQLAlchemy session.
+    :param rowids: Rowids from :func:`fts_rowid_page`; the caller bounds how many.
+    """
+    if rowids and session.bind and _supports_fts5(session.bind.dialect.name):
+        placeholders = ", ".join(f":rowid{index}" for index in range(len(rowids)))
+        session.execute(
+            text(f"DELETE FROM {_FTS_TABLE} WHERE rowid IN ({placeholders})"),
+            {f"rowid{index}": rowid for index, rowid in enumerate(rowids)},
         )
 
 

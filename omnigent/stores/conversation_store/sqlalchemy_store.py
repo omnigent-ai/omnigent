@@ -82,10 +82,11 @@ from omnigent.db.utils import (
     SchemaPolicy,
     _supports_fts5,
     build_search_snippet,
-    delete_fts_by_conversation_ids,
     delete_fts_rowid_range,
+    delete_fts_rowids,
     ensure_fts_table,
     extract_search_text,
+    fts_rowid_page,
     generate_conversation_id,
     generate_item_id,
     get_or_create_conversation_engine,
@@ -234,8 +235,11 @@ _MAX_EXTERNAL_ID_PROBES = 200
 # Subtree deletion and fork copies run in bounded transactions of these sizes.
 _SUBTREE_PARENT_BATCH_SIZE = 500
 _SUBTREE_CHILD_PAGE_SIZE = 500
+_SEARCH_ROWID_PAGE_SIZE = 500
 _DELETE_CONVERSATION_BATCH_SIZE = 100
 _FORK_COPY_CHUNK_SIZE = 500
+# Marks a conversation whose delete has started; a fork of it does not publish.
+_DELETING_LABEL_KEY = "omnigent.deleting"
 # Collection passes before the root is deleted even if children keep appearing.
 _SUBTREE_DELETE_PASSES = 3
 _FAMILY_READ_BATCH_SIZE = 10
@@ -1223,8 +1227,8 @@ def _fetch_search_snippets(
 # 100 binds; SQLite's floor is 999 on pre-3.32 builds (MySQL allows 65535).
 _D1_MAX_BOUND_PARAMETERS = 100
 _SQLITE_MAX_BOUND_PARAMETERS = 999
-# Item keys per delete: two binds per (id, created_at) key plus the two scope binds.
-_DELETE_ITEM_CHUNK_SIZE = (_SQLITE_MAX_BOUND_PARAMETERS - 2) // 2
+# Most item keys one delete takes; the dialect's bind ceiling can lower it.
+_DELETE_ITEM_CHUNK_SIZE = 500
 # Byte budget for dialects without a per-statement packet limit. MySQL reads
 # the connection's actual max_allowed_packet instead (see
 # _bulk_insert_budget_bytes).
@@ -1249,12 +1253,21 @@ def _bulk_insert_max_rows(dialect_name: str, column_count: int) -> int:
     :param column_count: Number of physical columns each row binds.
     :returns: Rows per statement, at least 1.
     """
-    max_parameters = (
+    return max(1, _max_bound_parameters(dialect_name) // column_count)
+
+
+def _max_bound_parameters(dialect_name: str) -> int:
+    """Bind parameters one statement may carry on *dialect_name*."""
+    return (
         _D1_MAX_BOUND_PARAMETERS
         if dialect_name == "cloudflare_d1"
         else _SQLITE_MAX_BOUND_PARAMETERS
     )
-    return max(1, max_parameters // column_count)
+
+
+def _item_key_batch_size(dialect_name: str) -> int:
+    """Item keys per delete: two binds per ``(id, created_at)`` plus two scope binds."""
+    return max(1, min(_DELETE_ITEM_CHUNK_SIZE, (_max_bound_parameters(dialect_name) - 2) // 2))
 
 
 def _bulk_insert_budget_bytes(session: Session, dialect_name: str) -> int:
@@ -1346,11 +1359,11 @@ class _SubtreeChanged(Exception):
     """A sub-agent appeared under a batch being deleted; the batch's rows roll back."""
 
 
-def _delete_conversation_item_chunk(session: Session, conversation_id: str) -> int:
-    """Delete up to one chunk of a conversation's items and return how many it removed.
+def _delete_conversation_item_chunk(session: Session, conversation_id: str, limit: int) -> int:
+    """Delete up to *limit* of a conversation's items and return how many it removed.
 
     Keys come from a ``LIMIT`` scan of the primary-key prefix, so each call examines
-    at most :data:`_DELETE_ITEM_CHUNK_SIZE` rows; ``created_at`` allows partition pruning.
+    at most *limit* rows; ``created_at`` allows partition pruning.
     """
     keys = session.execute(
         select(SqlConversationItem.id, SqlConversationItem.created_at)
@@ -1358,7 +1371,7 @@ def _delete_conversation_item_chunk(session: Session, conversation_id: str) -> i
             SqlConversationItem.workspace_id == current_workspace_id(),
             SqlConversationItem.conversation_id == conversation_id,
         )
-        .limit(_DELETE_ITEM_CHUNK_SIZE)
+        .limit(limit)
     ).all()
     if keys:
         session.execute(
@@ -9736,6 +9749,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                     (current_workspace_id(), source_conversation_id),
                 )
                 is None
+                # A delete that started may have removed items this copy needed.
+                or session.get(
+                    SqlConversationLabel,
+                    (current_workspace_id(), source_conversation_id, _DELETING_LABEL_KEY),
+                )
+                is not None
             ):
                 raise LookupError(f"conversation not found: {source_conversation_id!r}")
             new_conv = SqlConversation(**new_conv_values)
@@ -10072,6 +10091,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         notify_deleted = run_delete_hooks and bool(getattr(self, "_delete_hooks", ()))
 
         origin_label_keys = (SCHEDULED_TASK_ORIGIN_LABEL_KEY, PROJECT_IDENTITY_LABEL_KEY)
+        # Kept until the row transaction: origins for a retry, the marker for forks.
+        kept_label_keys = (*origin_label_keys, _DELETING_LABEL_KEY)
         dialect_name = self._conv_engine.dialect.name
 
         def child_page(parent_id: str, after: tuple[int, str] | None) -> list[tuple[str, int]]:
@@ -10158,7 +10179,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 SqlConversationLabel.conversation_id == batch_id,
             )
             if keep_origins:
-                stmt = stmt.where(SqlConversationLabel.key.not_in(origin_label_keys))
+                stmt = stmt.where(SqlConversationLabel.key.not_in(kept_label_keys))
             keys = list(
                 ap_sess.scalars(
                     stmt.order_by(SqlConversationLabel.key).limit(_DELETE_LABEL_BATCH_SIZE)
@@ -10214,21 +10235,51 @@ class SqlAlchemyConversationStore(ConversationStore):
                 delete(SqlConversationLabel).where(
                     SqlConversationLabel.workspace_id == current_workspace_id(),
                     SqlConversationLabel.conversation_id.in_(batch_ids),
-                    SqlConversationLabel.key.in_(origin_label_keys),
+                    SqlConversationLabel.key.in_(kept_label_keys),
                 )
             )
 
         def delete_search_rows(conversation_ids: Iterable[str]) -> None:
-            # The SQLite search index can only be filtered by scanning it, so it is
-            # cleared with one statement per batch of conversations.
-            for search_ids in batched(conversation_ids, _SUBTREE_PARENT_BATCH_SIZE):
-                run_write_transaction(
-                    self._conv_session_immediate,
-                    "delete_conversation_search_rows",
-                    lambda ap_sess, batch=search_ids: delete_fts_by_conversation_ids(
-                        ap_sess, list(batch)
-                    ),
-                )
+            # The SQLite search index has no conversation lookup, so one pass walks it
+            # by rowid, a bounded page per read, deleting the deleted conversations' rows.
+            if not _supports_fts5(dialect_name):
+                return
+            deleted = set(conversation_ids)
+            delete_size = _max_bound_parameters(dialect_name) - 1
+            after = 0
+            while deleted:
+                with self._conv_session("read_search_rowid_page") as ap_sess:
+                    page = fts_rowid_page(ap_sess, after, _SEARCH_ROWID_PAGE_SIZE)
+                matches = [rowid for rowid, owner in page if owner in deleted]
+                for rowids in batched(matches, delete_size):
+                    run_write_transaction(
+                        self._conv_session_immediate,
+                        "delete_conversation_search_rows",
+                        lambda ap_sess, batch=rowids: delete_fts_rowids(ap_sess, batch),
+                    )
+                if len(page) < _SEARCH_ROWID_PAGE_SIZE:
+                    return
+                after = page[-1][0]
+
+        def mark_deleting(ap_sess: Session, batch_ids: Sequence[str]) -> None:
+            # A plain insert, so a failing label-write path cannot block the delete.
+            for batch_id in batch_ids:
+                if (
+                    ap_sess.get(
+                        SqlConversationLabel,
+                        (current_workspace_id(), batch_id, _DELETING_LABEL_KEY),
+                    )
+                    is None
+                ):
+                    ap_sess.add(
+                        SqlConversationLabel(
+                            workspace_id=current_workspace_id(),
+                            conversation_id=batch_id,
+                            key=_DELETING_LABEL_KEY,
+                            value="1",
+                            updated_at=now_epoch(),
+                        )
+                    )
 
         def delete_items(batch_ids: Sequence[str]) -> int:
             return sum(
@@ -10416,6 +10467,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                             early_ids = [
                                 batch_id for batch_id in batch_ids if batch_id not in late_ids
                             ]
+                            # Before any item goes, so a fork copying them cannot publish.
+                            run_write_transaction(
+                                self._conv_session_immediate,
+                                "mark_conversations_deleting",
+                                lambda ap_sess, batch=batch_ids: mark_deleting(ap_sess, batch),
+                            )
                             delete_items(batch_ids)
                             delete_labels(batch_ids, keep_origins=True)
                             if early_ids:
@@ -10499,7 +10556,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
             )
 
-        for keys in batched(item_keys, _DELETE_ITEM_CHUNK_SIZE):
+        for keys in batched(item_keys, _item_key_batch_size(self._conv_engine.dialect.name)):
             run_write_transaction(
                 self._conv_session_immediate,
                 "discard_fork_item_chunk",
@@ -10521,15 +10578,16 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         :returns: How many items were deleted.
         """
+        limit = _item_key_batch_size(self._conv_engine.dialect.name)
         deleted = 0
         while True:
             removed = run_write_transaction(
                 self._conv_session_immediate,
                 operation_name,
-                lambda session: _delete_conversation_item_chunk(session, conversation_id),
+                lambda session: _delete_conversation_item_chunk(session, conversation_id, limit),
             )
             deleted += removed
-            if removed < _DELETE_ITEM_CHUNK_SIZE:
+            if removed < limit:
                 return deleted
 
     def _delete_session_journals(self, conversation_ids: list[str]) -> None:

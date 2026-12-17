@@ -4702,22 +4702,29 @@ def test_cleanup_failure_after_rows_still_notifies_deleted_batches(
     assert _remaining_rows(conversation_store, [root.id, child.id])["conversations"] == 0
 
 
-def test_item_key_deletes_fit_the_sqlite_bind_floor(tmp_path: Path) -> None:
-    """Draining and fork cleanup bind under 999 parameters at their default chunk sizes."""
+@pytest.mark.parametrize("max_binds", [100, 999])
+def test_item_key_deletes_fit_each_bind_ceiling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, max_binds: int
+) -> None:
+    """Draining and fork cleanup fit a 100- or 999-parameter ceiling at their default sizes."""
     import sqlite3
 
-    store = SqlAlchemyConversationStore(f"sqlite:///{tmp_path / 'floor.db'}")
+    import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
+
+    # A 100-parameter ceiling is what a D1 statement allows.
+    monkeypatch.setattr(store_mod, "_SQLITE_MAX_BOUND_PARAMETERS", max_binds)
+    store = SqlAlchemyConversationStore(f"sqlite:///{tmp_path / 'ceiling.db'}")
     source = store.create_conversation()
-    for start in range(0, 600, 20):
+    for start in range(0, 600, 5):
         store.append(
-            source.id, [_user_message(f"item {index}") for index in range(start, start + 20)]
+            source.id, [_user_message(f"item {index}") for index in range(start, start + 5)]
         )
+    capped: list[bool] = []
 
-    def cap_binds(dbapi_connection, _record) -> None:
-        dbapi_connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)
+    def cap_binds(dbapi_connection, _record, _proxy) -> None:
+        limit = max_binds if capped else 32766
+        dbapi_connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, limit)
 
-    event.listen(store._conv_engine, "connect", cap_binds)
-    store._conv_engine.dispose()
     search_inserts = 0
 
     def fail_second_copy_chunk(conn, cursor, statement, parameters, context, executemany):
@@ -4726,18 +4733,95 @@ def test_item_key_deletes_fit_the_sqlite_bind_floor(tmp_path: Path) -> None:
             search_inserts += 1
             # 500 copied rows take two search statements; the third starts chunk two.
             if search_inserts == 3:
+                capped.append(True)
                 raise RuntimeError("second chunk fails")
 
+    event.listen(store._conv_engine, "checkout", cap_binds)
     event.listen(store._conv_engine, "before_cursor_execute", fail_second_copy_chunk)
     fork_id = "fe" * 16
     try:
         with pytest.raises(RuntimeError, match="second chunk fails"):
             store.fork_conversation(source.id, conversation_id=fork_id)
+        assert _stored_positions(store, fork_id) == []
+        assert asyncio.run(store.delete_conversation(source.id)) is True
     finally:
+        event.remove(store._conv_engine, "checkout", cap_binds)
         event.remove(store._conv_engine, "before_cursor_execute", fail_second_copy_chunk)
-    assert _stored_positions(store, fork_id) == []
-    assert asyncio.run(store.delete_conversation(source.id)) is True
     assert _stored_positions(store, source.id) == []
+
+
+def test_fork_does_not_publish_while_its_source_is_being_deleted(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A delete that drains the source mid-copy makes the fork fail, not publish a part."""
+    import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
+
+    monkeypatch.setattr(store_mod, "_FORK_COPY_CHUNK_SIZE", 2)
+    source = conversation_store.create_conversation()
+    conversation_store.append(source.id, [_user_message(f"item {index}") for index in range(5)])
+    fork_id = "dc" * 16
+    chunk_inserted: list[bool] = []
+    interleaved: list[bool] = []
+
+    def note_chunk_insert(conn, cursor, statement, parameters, context, executemany) -> None:
+        sql = statement.lstrip()
+        if sql.startswith("INSERT INTO conversation_items "):
+            chunk_inserted.append(True)
+        # The delete stops before the source row goes, its items already drained.
+        if interleaved and sql.startswith("DELETE FROM conversations "):
+            raise RuntimeError("delete pauses before the row")
+
+    def delete_source_after_first_chunk(session: Session, transaction: object) -> None:
+        if chunk_inserted and not interleaved:
+            interleaved.append(True)
+            with pytest.raises(RuntimeError, match="delete pauses"):
+                asyncio.run(conversation_store.delete_conversation(source.id))
+
+    engine = conversation_store._conv_engine
+    event.listen(engine, "before_cursor_execute", note_chunk_insert)
+    event.listen(Session, "after_transaction_end", delete_source_after_first_chunk)
+    try:
+        with pytest.raises(LookupError):
+            conversation_store.fork_conversation(source.id, conversation_id=fork_id)
+    finally:
+        event.remove(engine, "before_cursor_execute", note_chunk_insert)
+        event.remove(Session, "after_transaction_end", delete_source_after_first_chunk)
+
+    assert interleaved
+    assert conversation_store.get_conversation(source.id) is not None
+    assert conversation_store.list_items(source.id).data == []
+    assert conversation_store.get_conversation(fork_id) is None
+    assert _stored_positions(conversation_store, fork_id) == []
+    assert asyncio.run(conversation_store.delete_conversation(source.id)) is True
+
+
+def test_subtree_search_cleanup_pages_the_index_by_rowid(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Search rows go in bounded rowid pages, and other conversations keep theirs."""
+    import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
+
+    if conversation_store._conv_engine.dialect.name != "sqlite":
+        pytest.skip("SQLite full-text index only")
+    monkeypatch.setattr(store_mod, "_SEARCH_ROWID_PAGE_SIZE", 2)
+    tree_ids = _conversation_tree(conversation_store)
+    other = conversation_store.create_conversation()
+    conversation_store.append(other.id, [_user_message(f"other {index}") for index in range(3)])
+
+    with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
+        assert asyncio.run(conversation_store.delete_conversation(tree_ids[0])) is True
+
+    search_sql = [" ".join(s.split()) for s in statements if "conversation_items_fts" in s]
+    pages = [s for s in search_sql if s.startswith("SELECT rowid")]
+    deletes = [s for s in search_sql if s.startswith("DELETE")]
+    # Fifteen search rows at two per page take eight page reads.
+    assert len(pages) == 8
+    assert all("LIMIT" in page for page in pages)
+    assert deletes and all("WHERE rowid IN" in statement for statement in deletes)
+    assert _search_rows(conversation_store, tree_ids) == 0
+    assert _search_rows(conversation_store, [other.id]) == 3
 
 
 def test_failed_root_row_delete_keeps_its_owner_and_project_for_a_retry(

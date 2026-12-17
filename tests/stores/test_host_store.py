@@ -195,8 +195,12 @@ async def test_session_delete_keeps_shared_sandbox_until_last_binding(
 
         def record_capture(_connection, _cursor, statement, _parameters, context, _many):
             plain = statement.replace('"', "").replace("`", "")
-            # Origin capture reads values; the label drain reads keys only.
-            if statement.startswith("SELECT") and "conversation_labels.value" in plain:
+            # Origin capture reads values for a batch; drains and point reads don't.
+            if (
+                statement.startswith("SELECT")
+                and "conversation_labels.value" in plain
+                and "conversation_labels.conversation_id IN" in plain
+            ):
                 capture_sizes.append(
                     sum(
                         name.startswith("conversation_id_")
