@@ -18,6 +18,9 @@ also carries the CHECKs ``sqlite_value_checks`` gives the model.
 
 DDL can commit before the revision stamp, so the upgrade creates only what is
 missing and the downgrade drops only what is there; either can be retried.
+A table or index that already exists must have this revision's definition: the
+upgrade fails on any other instead of stamping a schema that could not record
+logouts.
 
 Deployment: purely additive. Nothing reads or writes the table until an
 application release that records logouts ships, so this revision can be
@@ -39,6 +42,7 @@ from collections.abc import Sequence
 
 import sqlalchemy as sa
 from alembic import op
+from sqlalchemy.engine.interfaces import ReflectedColumn
 
 revision: str = "78e50b68412e"
 down_revision: str | None = "c41f7a92d5b6"
@@ -47,6 +51,7 @@ depends_on: str | Sequence[str] | None = None
 
 _TABLE = "browser_session_revocations"
 _EXPIRY_INDEX = "ix_browser_session_revocations_expires_at"
+_EXPIRY_INDEX_COLUMNS = ["workspace_id", "expires_at", "sid"]
 _SQLITE_FAMILY = frozenset({"sqlite", "cloudflare_d1"})
 _SQLITE_CHECKS = {
     "sid_bytes": "sid IS NULL OR length(CAST(sid AS BLOB)) <= 256",
@@ -57,10 +62,63 @@ _SQLITE_CHECKS = {
 }
 
 
+def _require(what: str, actual: object, expected: object) -> None:
+    if actual != expected:
+        raise RuntimeError(
+            f"Existing {what} is {actual!r}; expected {expected!r}. "
+            "Move it out of the way, then run the upgrade again."
+        )
+
+
+def _validate_table() -> None:
+    """Fail unless the existing table is the one this revision creates."""
+    bind = op.get_bind()
+    inspector = sa.inspect(bind)
+    # CockroachDB reflects its 64-bit INT8 columns as INTEGER.
+    bigint = (sa.INTEGER, sa.BIGINT) if bind.dialect.name == "cockroachdb" else sa.BIGINT
+
+    def definition(column: ReflectedColumn) -> tuple[object, ...]:
+        kind = column["type"]
+        return (
+            "BIGINT"
+            if isinstance(kind, bigint)
+            else f"VARCHAR({kind.length})"
+            if isinstance(kind, sa.VARCHAR)
+            else str(kind),
+            "NULL" if column["nullable"] else "NOT NULL",
+            column["default"] or column.get("computed") or column.get("identity"),
+        )
+
+    _require(
+        _TABLE,
+        {column["name"]: definition(column) for column in inspector.get_columns(_TABLE)},
+        {
+            "workspace_id": ("BIGINT", "NOT NULL", None),
+            "sid": ("VARCHAR(64)", "NOT NULL", None),
+            "user_id": ("VARCHAR(128)", "NOT NULL", None),
+            "revoked_at": ("BIGINT", "NOT NULL", None),
+            "expires_at": ("BIGINT", "NOT NULL", None),
+        },
+    )
+    _require(
+        f"{_TABLE} primary key",
+        inspector.get_pk_constraint(_TABLE)["constrained_columns"],
+        ["workspace_id", "sid"],
+    )
+    if bind.dialect.name in _SQLITE_FAMILY:
+        _require(
+            f"{_TABLE} checks",
+            {check["name"]: check["sqltext"] for check in inspector.get_check_constraints(_TABLE)},
+            {f"ck_{_TABLE}_{suffix}": sql for suffix, sql in _SQLITE_CHECKS.items()},
+        )
+
+
 def upgrade() -> None:
     """Create the ``browser_session_revocations`` table and its expiry index."""
     bind = op.get_bind()
-    if not sa.inspect(bind).has_table(_TABLE):
+    if sa.inspect(bind).has_table(_TABLE):
+        _validate_table()
+    else:
         checks = _SQLITE_CHECKS if bind.dialect.name in _SQLITE_FAMILY else {}
         op.create_table(
             _TABLE,
@@ -76,13 +134,15 @@ def upgrade() -> None:
             ),
         )
     # Checked on its own: MySQL commits the table before the index is built.
-    if not sa.inspect(bind).has_index(_TABLE, _EXPIRY_INDEX):
-        op.create_index(
-            _EXPIRY_INDEX,
-            _TABLE,
-            ["workspace_id", "expires_at", "sid"],
-            unique=False,
-        )
+    for index in sa.inspect(bind).get_indexes(_TABLE):
+        if index["name"] == _EXPIRY_INDEX:
+            _require(
+                _EXPIRY_INDEX,
+                (index["column_names"], bool(index["unique"])),
+                (_EXPIRY_INDEX_COLUMNS, False),
+            )
+            return
+    op.create_index(_EXPIRY_INDEX, _TABLE, _EXPIRY_INDEX_COLUMNS, unique=False)
 
 
 def downgrade() -> None:

@@ -3,7 +3,8 @@
 Verifies the table's shape (``workspace_id`` leading the primary key, the
 purge index, no foreign keys, no SQL defaults, 64-bit epoch columns) on the
 configured test database, that a downgrade drops it cleanly, and that each
-direction can be retried after its DDL committed without the revision stamp.
+direction can be retried after its DDL committed without the revision stamp,
+but never over a table or index of another definition.
 """
 
 from __future__ import annotations
@@ -236,3 +237,106 @@ def test_both_directions_retry_after_a_failed_or_lost_stamp(
         _migrate_on_one_connection(engine, target, downgrade=downgrade)
         assert _get_current_db_revision(engine) == target
         assert sa.inspect(engine).has_table(_TABLE) is not downgrade
+
+
+def _columns(**changed: str | None) -> str:
+    """The table's column list in SQL, with some columns redefined or left out."""
+    columns: dict[str, str | None] = {
+        "workspace_id": "BIGINT NOT NULL",
+        "sid": "VARCHAR(64) NOT NULL",
+        "user_id": "VARCHAR(128) NOT NULL",
+        "revoked_at": "BIGINT NOT NULL",
+        "expires_at": "BIGINT NOT NULL",
+        **changed,
+    }
+    return ", ".join(f"{name} {kind}" for name, kind in columns.items() if kind is not None)
+
+
+_KEY = ", PRIMARY KEY (workspace_id, sid)"
+
+
+@pytest.mark.parametrize(
+    ("body", "error"),
+    [
+        pytest.param(_columns(user_id=None, revoked_at=None) + _KEY, _TABLE, id="missing-columns"),
+        pytest.param(_columns(region="VARCHAR(8) NOT NULL") + _KEY, "'region'", id="extra-column"),
+        pytest.param(_columns(sid="VARCHAR(8) NOT NULL") + _KEY, "VARCHAR(8)", id="short-sid"),
+        pytest.param(_columns(expires_at="SMALLINT NOT NULL") + _KEY, "SMALLINT", id="narrow"),
+        pytest.param(_columns(expires_at="BIGINT") + _KEY, "'NULL'", id="nullable"),
+        pytest.param(
+            _columns(expires_at="BIGINT DEFAULT 0 NOT NULL") + _KEY, "expires_at", id="default"
+        ),
+        pytest.param(_columns() + ", PRIMARY KEY (sid)", "primary key", id="wrong-key"),
+    ],
+)
+def test_upgrade_refuses_a_table_of_another_definition(
+    restored_engine: Engine, body: str, error: str
+) -> None:
+    """A same-named table that could not hold logouts is reported, not stamped or changed."""
+    engine = restored_engine
+    _migrate_on_one_connection(engine, _PREVIOUS_HEAD, downgrade=True)
+    with engine.begin() as conn:
+        conn.execute(sa.text(f"CREATE TABLE {_TABLE} ({body})"))
+    try:
+        before = [str(column) for column in sa.inspect(engine).get_columns(_TABLE)]
+        with pytest.raises(RuntimeError, match=f"^Existing {_TABLE} ") as raised:
+            _migrate_on_one_connection(engine, _REVISION)
+        assert error in str(raised.value).partition("; expected ")[0]
+        assert _get_current_db_revision(engine) == _PREVIOUS_HEAD
+        assert [str(column) for column in sa.inspect(engine).get_columns(_TABLE)] == before
+        assert not sa.inspect(engine).has_index(_TABLE, _EXPIRY_INDEX)
+    finally:
+        with engine.begin() as conn:
+            conn.execute(sa.text(f"DROP TABLE {_TABLE}"))
+
+
+def test_upgrade_accepts_a_matching_table_only_with_its_sqlite_checks(
+    restored_engine: Engine,
+) -> None:
+    """The right columns are enough, except on SQLite, where only the CHECKs bound them."""
+    engine = restored_engine
+    _migrate_on_one_connection(engine, _PREVIOUS_HEAD, downgrade=True)
+    with engine.begin() as conn:
+        conn.execute(sa.text(f"CREATE TABLE {_TABLE} ({_columns()}{_KEY})"))
+    if engine.dialect.name == "sqlite":
+        with pytest.raises(RuntimeError, match=f"^Existing {_TABLE} checks is"):
+            _migrate_on_one_connection(engine, _REVISION)
+        assert _get_current_db_revision(engine) == _PREVIOUS_HEAD
+        with engine.begin() as conn:
+            conn.execute(sa.text(f"DROP TABLE {_TABLE}"))
+    else:
+        _migrate_on_one_connection(engine, _REVISION)
+        assert sa.inspect(engine).has_index(_TABLE, _EXPIRY_INDEX)
+
+
+@pytest.mark.parametrize(
+    ("columns", "unique"),
+    [(["sid"], False), (["expires_at", "workspace_id", "sid"], False), (None, True)],
+    ids=["other-columns", "other-order", "unique"],
+)
+def test_upgrade_refuses_an_index_of_another_definition(
+    restored_engine: Engine, columns: list[str] | None, unique: bool
+) -> None:
+    """An expiry index the purge could not use is reported, and the right one then accepted."""
+    engine = restored_engine
+    (expiry_index,) = SqlBrowserSessionRevocation.__table__.indexes
+    table = sa.Table(_TABLE, sa.MetaData(), autoload_with=engine)
+    names = columns or [column.name for column in expiry_index.columns]
+
+    def replace_index(index: sa.Index) -> None:
+        with engine.connect() as conn:
+            if is_cockroachdb(engine.dialect.name):
+                _prepare_crdb_schema_transaction(conn, _crdb_server_version(engine))
+            expiry_index.drop(conn)
+            index.create(conn)
+            conn.commit()
+
+    table.indexes.clear()
+    replace_index(sa.Index(_EXPIRY_INDEX, *(table.c[name] for name in names), unique=unique))
+    try:
+        _lose_stamp(engine, _PREVIOUS_HEAD)
+        with pytest.raises(RuntimeError, match=f"^Existing {_EXPIRY_INDEX} is"):
+            _migrate_on_one_connection(engine, _REVISION)
+        assert _get_current_db_revision(engine) == _PREVIOUS_HEAD
+    finally:
+        replace_index(expiry_index)
