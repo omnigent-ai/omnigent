@@ -13,6 +13,7 @@ import yaml
 from dev.repro_env.runtime import write_model_config
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from tests._helpers.native_session import create_native_session
+from tests._helpers.native_startup_evidence import native_startup_evidence
 from tests._helpers.polling import poll_until
 from tests._helpers.server_runner import server_runner
 from tests._helpers.session import bundle_files, post_session_bundle
@@ -53,6 +54,8 @@ def test_private_manager_launch_send_read_and_sharing(
             "OMNIGENT_DISABLE_CATALOG_LOOKUP": "1",
             "OMNIGENT_NO_UPDATE_CHECK": "1",
             "OMNIGENT_HARNESS_STDERR_ENABLED": "1",
+            # Codex logs its MCP startup handshake to stderr, into the runner log.
+            "RUST_LOG": "rmcp=trace,codex_rmcp_client=trace",
             "OMNIGENT_AUTH_PROVIDER": "header",
             "OMNIGENT_LOCAL_SINGLE_USER": "1",
         }
@@ -139,6 +142,13 @@ def test_private_manager_launch_send_read_and_sharing(
                     )
                     assert response.status_code == 202, response.text
 
+                def diagnosed(wait):
+                    try:
+                        wait()
+                    except AssertionError as exc:
+                        evidence = native_startup_evidence(tmp_path, stack)
+                        raise AssertionError(f"{exc}\n{evidence}") from exc
+
                 def wait_for_omnigent_tools(session, label):
                     # Codex can take a turn before its omnigent MCP tools are listed. The probe
                     # has no mock queue, so it cannot shadow later scripted matches.
@@ -213,8 +223,8 @@ def test_private_manager_launch_send_read_and_sharing(
                         created = response.json()
                     sessions.append(created["session_id"])
                 manager, worker = sessions
-                wait_for_omnigent_tools(manager, "MANAGER")
-                wait_for_omnigent_tools(worker, "WORKER")
+                diagnosed(lambda: wait_for_omnigent_tools(manager, "MANAGER"))
+                diagnosed(lambda: wait_for_omnigent_tools(worker, "WORKER"))
                 if not orchestration_enabled:
                     configure("BEFORE_SWITCH_TASK", [{"text": "BEFORE_SWITCH_RESULT"}])
                     configure(
@@ -364,7 +374,7 @@ def test_private_manager_launch_send_read_and_sharing(
                 assert created["labels"]["omnigent.created_by_session_id"] == manager
                 assert created["project_id"] == project_id
                 assert created["host_id"] == host_id
-                wait_text(created["id"], "NEW_WORKER_RESULT")
+                diagnosed(lambda: wait_text(created["id"], "NEW_WORKER_RESULT"))
                 grants = client.get(f"/v1/sessions/{created['id']}/permissions").json()[
                     "permissions"
                 ]

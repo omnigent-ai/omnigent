@@ -33,7 +33,8 @@ from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.onboarding.ambient import CLAUDE_CODE_MANAGED_SETTINGS_PATHS
 from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN
 from omnigent.server.routes.sessions import RUNNER_DISCONNECT_GRACE_S
-from tests._helpers.server_runner import ServerRunner, server_runner
+from tests._helpers.native_startup_evidence import native_startup_evidence
+from tests._helpers.server_runner import server_runner
 from tests._helpers.session import bundle_files, post_session_bundle
 from tests.e2e.conftest import get_mock_requests, set_fallback_mock_llm
 
@@ -92,30 +93,6 @@ def _wait_for_native_tools(
         return False
 
     _wait(ready, "native CLI to advertise its real MCP tools")
-
-
-def _native_startup_evidence(root: Path, stack: ServerRunner) -> str:
-    """Name the MCP bridge's last startup phase and the Codex log files on a readiness timeout."""
-    lines = []
-    for trace in sorted(
-        path for path in root.rglob("bridge-*.log") if path.parent.name == "mcp-bridge"
-    ):
-        trace_lines = trace.read_text(errors="replace").splitlines()
-        last = trace_lines[-1] if trace_lines else "<empty>"
-        lines.append(f"MCP bridge trace {trace.relative_to(root)} last line: {last}")
-    if not lines:
-        lines.append("No MCP bridge startup trace was written under the test root.")
-    codex_logs = sorted(
-        str(path.relative_to(root))
-        for directory in ("codex-config", "codex-state")
-        for path in (root / directory).rglob("*")
-        if path.suffix in {".log", ".sqlite"}
-    )
-    # Codex's stderr is captured into the runner log included in the tail below.
-    lines.append(
-        f"Codex log files: {codex_logs or 'none (Codex stderr is in the runner log below)'}"
-    )
-    return "\n".join([*lines, stack.log_tail()])
 
 
 class _Stream:
@@ -344,7 +321,7 @@ def test_native_parent_teardown_preserves_child_outcome(
         try:
             _wait_for_native_tools(client, parent_id, mock_url, dispatch_guard)
         except AssertionError as exc:
-            raise AssertionError(f"{exc}\n{_native_startup_evidence(tmp_path, stack)}") from exc
+            raise AssertionError(f"{exc}\n{native_startup_evidence(tmp_path, stack)}") from exc
         # Install after readiness; Codex approval reviews quote the child prompt.
         httpx.post(
             f"{mock_url}/mock/configure",
