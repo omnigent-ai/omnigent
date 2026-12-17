@@ -1,6 +1,6 @@
 // Which PR page a session's pull request tabs show. The new page reads only through the
-// workspace API, so it needs a route whose host serves the PR methods, or no answer at all, as
-// from an offline host, which the page explains. A host without them shows the classic page.
+// workspace API, so it needs a route whose host serves the PR methods, or an offline host, which
+// the page explains. Otherwise, as on a host without them, the classic page shows.
 
 import { useQuery } from "@tanstack/react-query";
 import { useSyncExternalStore } from "react";
@@ -9,6 +9,7 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
 import {
   enabledWorkspaceRoutes,
+  hostOffline,
   servingRoutes,
   workspaceMethodName,
   type Method,
@@ -47,6 +48,8 @@ export interface PullRequestPageDecision {
   route: PullRequestPageRoute | null;
   /** Whether some route answered; a decision none answered is checked again later. */
   answered: boolean;
+  /** Whether none answered because the session's host isn't connected. */
+  offline: boolean;
 }
 
 /** The first route, most direct first, whose host serves every method the page reads. */
@@ -66,6 +69,7 @@ export function pullRequestPageDecision(
         }
       : null,
     answered: answers.serving.length > 0,
+    offline: hostOffline(answers),
   };
 }
 
@@ -117,12 +121,12 @@ export function usePullRequestPageRoute(
 
 /**
  * Whether `sessionId`'s PR tabs show the new page: where its route serves the PR methods, or
- * where no route answered, as with an offline host. "loading" shows neither, so neither flashes.
+ * where its host is offline. "loading" shows neither, so neither flashes.
  */
 export function usePullRequestNewPage(sessionId: string): boolean | "loading" {
   const decision = usePullRequestPageDecision(sessionId);
   if (decision === "loading") return "loading";
-  return decision !== null && (decision.route !== null || !decision.answered);
+  return decision !== null && (decision.route !== null || decision.offline);
 }
 
 /** Whether the route `sessionId`'s new page reads through also serves `method`. */

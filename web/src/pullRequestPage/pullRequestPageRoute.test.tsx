@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, renderHook, waitFor } from "@testing-library/react";
+import { Code, ConnectError } from "@connectrpc/connect";
 import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -87,27 +88,36 @@ describe("pullRequestPageDecision", () => {
         serving: [serving("server", ["GetPullRequest", "ListPullRequestFiles"])],
         failures: [],
       }),
-    ).toEqual({ route: null, answered: true });
+    ).toEqual({ route: null, answered: true, offline: false });
   });
 
   it("marks a decision no route answered, so it's checked again", () => {
     expect(
       pullRequestPageDecision({ serving: [], failures: [new TypeError("fetch failed")] }),
-    ).toEqual({ route: null, answered: false });
+    ).toEqual({ route: null, answered: false, offline: false });
+  });
+
+  it.each([
+    ["isn't connected", Code.Unavailable, true],
+    ["refuses a confined session", Code.FailedPrecondition, false],
+    ["refuses the caller", Code.PermissionDenied, false],
+  ])("marks the host offline only where the server says it %s", (_label, code, offline) => {
+    const failures = [new TypeError("no local socket"), new ConnectError("no", code)];
+    expect(pullRequestPageDecision({ serving: [], failures })).toMatchObject({ offline });
   });
 });
 
 describe("usePullRequestNewPage", () => {
   it.each([
     [
-      "a host serving the PR methods",
-      { serving: [serving("server", PAGE_METHODS)], failures: [] },
+      "an offline host",
+      { serving: [], failures: [new ConnectError("not connected", Code.Unavailable)] },
       true,
     ],
     [
-      "an offline host, which no route answers for",
-      { serving: [], failures: [new TypeError("down")] },
-      true,
+      "a confined session's host",
+      { serving: [], failures: [new ConnectError("confined", Code.FailedPrecondition)] },
+      false,
     ],
     ["a host without the PR methods", { serving: [serving("server", [])], failures: [] }, false],
   ])("decides for %s", async (_label, answers, newPage) => {
