@@ -10596,10 +10596,16 @@ def test_append_with_stable_id_is_idempotent(
     assert [i.id for i in page.data if i.id == stable] == [stable]
 
 
+@pytest.mark.parametrize("reject_ambiguous", [False, True])
 def test_get_item_returns_the_persisted_item_or_none(
     conversation_store: SqlAlchemyConversationStore,
+    reject_ambiguous: bool,
 ) -> None:
     """``get_item`` is the point lookup the native mirror path uses to spot a retry."""
+    from sqlalchemy.exc import MultipleResultsFound
+
+    from omnigent.db.db_models import SqlConversationItem, current_workspace_id
+
     conv = conversation_store.create_conversation()
     stable = "cd" * 16
     item = NewConversationItem(
@@ -10608,23 +10614,48 @@ def test_get_item_returns_the_persisted_item_or_none(
         data=MessageData(role="user", content=[{"type": "input_text", "text": "hi"}]),
         stable_id=stable,
     )
-    assert conversation_store.get_item(conv.id, stable) is None
+    assert conversation_store.get_item(conv.id, stable, reject_ambiguous=reject_ambiguous) is None
 
     [persisted] = conversation_store.append(conv.id, [item])
 
-    found = conversation_store.get_item(conv.id, stable)
+    with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
+        found = conversation_store.get_item(conv.id, stable, reject_ambiguous=reject_ambiguous)
+    [item_read] = [sql for sql in statements if "FROM conversation_items" in sql]
+    if reject_ambiguous:
+        assert "ORDER BY conversation_items.created_at" in item_read and "LIMIT" in item_read
+    else:
+        assert "ORDER BY" not in item_read and "LIMIT" not in item_read
     assert found is not None
     assert found.id == persisted.id
     assert isinstance(found.data, MessageData)
     assert found.data.content == [{"type": "input_text", "text": "hi"}]
     other = conversation_store.create_conversation()
-    assert conversation_store.get_item(other.id, stable) is None
+    assert conversation_store.get_item(other.id, stable, reject_ambiguous=reject_ambiguous) is None
     boundary = conversation_store.transcript_boundary_after_item(conv.id, stable)
     assert boundary is not None
     conversation_store.append(conv.id, [item.model_copy(update={"stable_id": None})])
     assert conversation_store.transcript_boundary_after_item(conv.id, stable) == boundary
     assert conversation_store.transcript_boundary_after_item(other.id, stable) is None
     assert conversation_store.transcript_boundary_after_item(conv.id, "ef" * 16) is None
+    with conversation_store._conv_session("test_setup") as session:
+        row = session.get(
+            SqlConversationItem,
+            (
+                current_workspace_id(),
+                conv.id,
+                stable,
+                persisted.created_at,
+            ),
+        )
+        assert row is not None
+        values = {column.key: getattr(row, column.key) for column in row.__table__.columns}
+        values["created_at"] += 1
+        session.add(SqlConversationItem(**values))
+    if reject_ambiguous:
+        assert conversation_store.get_item(conv.id, stable, reject_ambiguous=True) is None
+    else:
+        with pytest.raises(MultipleResultsFound):
+            conversation_store.get_item(conv.id, stable)
 
 
 def test_append_without_stable_id_still_duplicates(

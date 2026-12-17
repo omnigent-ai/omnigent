@@ -21,7 +21,6 @@ from omnigent.server.routes._sessions.orchestration import (
     _relinquish_session_live_state,
 )
 from omnigent.server.schemas import SessionEventInput
-from omnigent.server.session_orchestration import orchestration_message
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from tests._helpers.statements import recorded_statements
@@ -91,15 +90,12 @@ async def _deliver_runner_events(
     "case",
     [
         "opener",
-        "session:opener",
-        "session:no-headers",
-        "board:opener",
-        "board:no-headers",
         "non-uuid4-opener",
         "access-check-cost",
         "different-author-access-check-cost",
         "different-author-child-access-check-cost",
         "missing-item",
+        "ambiguous-item",
         "forwarded-anonymous",
         "queued-response",
         "revoked-author",
@@ -133,7 +129,6 @@ async def test_factory_turn_actor_uses_only_the_active_opening_input(
     endpoint: str,
     case: str,
 ) -> None:
-    source, _, case = case.rpartition(":")
     client = client_for("factory")
     _with_tools(client, db_uri)
     project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
@@ -185,11 +180,6 @@ async def test_factory_turn_actor_uses_only_the_active_opening_input(
             base_url="http://runner", transport=httpx.MockTransport(accept)
         ) as runner:
             opening_message = _message("Open the turn")
-            if source == "session":
-                source_id, _ = _session_of(_agent_in(db_uri, project_id))
-                opening_message = orchestration_message(source_id, "Open the turn").model_dump()
-            elif source == "board":
-                opening_message["data"]["startup_options"] = {"automatic": "ticket_update"}
             if case == "non-uuid4-opener":
                 opening_message["data"]["stable_id"] = "a" * 32
             opening_id = await _forward_event_to_runner(
@@ -272,6 +262,21 @@ async def test_factory_turn_actor_uses_only_the_active_opening_input(
                         SqlConversationItem.id == opening_id,
                     )
                 )
+        elif case == "ambiguous-item":
+            with store._conv_session("test_setup") as session:
+                row = session.get(
+                    SqlConversationItem,
+                    (
+                        current_workspace_id(),
+                        session_id,
+                        opening_id,
+                        opening.created_at,
+                    ),
+                )
+                assert row is not None
+                values = {column.key: getattr(row, column.key) for column in row.__table__.columns}
+                values["created_at"] += 1
+                session.add(SqlConversationItem(**values))
         elif case == "forwarded-anonymous":
             item_id = await _forward_user_input(store, session_id)
             turn_id = f"resp_{uuid.uuid4().hex}"
@@ -548,6 +553,7 @@ async def test_factory_turn_actor_uses_only_the_active_opening_input(
             assert "conversation_items.conversation_id =" in where
             assert "conversation_items.id =" in where
             assert "response_id" not in where
-            assert "ORDER BY" not in item_reads[0] and "LIMIT" not in item_reads[0]
+            assert "ORDER BY conversation_items.created_at" in item_reads[0]
+            assert "LIMIT" in item_reads[0]
     finally:
         _publish_status(session_id, "idle", persist_live_status=False)

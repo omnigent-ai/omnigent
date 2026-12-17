@@ -1301,16 +1301,19 @@ class ConversationStore(ABC):
         ...
 
     @abstractmethod
-    def get_item(self, conversation_id: str, item_id: str) -> ConversationItem | None:
+    def get_item(
+        self, conversation_id: str, item_id: str, *, reject_ambiguous: bool = False
+    ) -> ConversationItem | None:
         """
         Fetch one persisted item by id, or ``None`` when absent.
 
-        A bounded point lookup on the item's key, never a scan. Lets the native
-        mirror path recognise a forwarder retry of an item it has already
-        persisted before it touches the pending-input queue.
+        Lets the native mirror path recognise a forwarder retry before it
+        touches the pending-input queue.
 
         :param conversation_id: The conversation to look in, e.g. ``"conv_abc123"``.
         :param item_id: The item id, e.g. a source-derived ``stable_id``.
+        :param reject_ambiguous: Read at most two candidates in primary-key order,
+            returning ``None`` unless exactly one matches.
         :returns: The item, or ``None``.
         """
         ...

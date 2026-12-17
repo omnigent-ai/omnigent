@@ -4404,24 +4404,31 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
             )
 
-    def get_item(self, conversation_id: str, item_id: str) -> ConversationItem | None:
+    def get_item(
+        self, conversation_id: str, item_id: str, *, reject_ambiguous: bool = False
+    ) -> ConversationItem | None:
         """
         Fetch one persisted item by id, or ``None`` when absent.
 
-        A point lookup on the ``(workspace_id, conversation_id, id)`` primary key.
-
         :param conversation_id: The conversation to look in, e.g. ``"conv_abc123"``.
         :param item_id: The item id, e.g. a source-derived ``stable_id``.
+        :param reject_ambiguous: Read at most two candidates in primary-key order,
+            returning ``None`` unless exactly one matches.
         :returns: The item, or ``None``.
         """
         with self._conv_session("get_item") as session:
-            row = session.execute(
-                select(SqlConversationItem).where(
-                    SqlConversationItem.workspace_id == current_workspace_id(),
-                    SqlConversationItem.conversation_id == conversation_id,
-                    SqlConversationItem.id == item_id,
-                )
-            ).scalar_one_or_none()
+            query = select(SqlConversationItem).where(
+                SqlConversationItem.workspace_id == current_workspace_id(),
+                SqlConversationItem.conversation_id == conversation_id,
+                SqlConversationItem.id == item_id,
+            )
+            if reject_ambiguous:
+                rows = session.scalars(
+                    query.order_by(SqlConversationItem.created_at).limit(2)
+                ).all()
+                row = rows[0] if len(rows) == 1 else None
+            else:
+                row = session.execute(query).scalar_one_or_none()
         if row is None:
             return None
         [data] = self._decode_item_data_batch([row.data])

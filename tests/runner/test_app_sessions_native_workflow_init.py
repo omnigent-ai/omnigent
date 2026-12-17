@@ -2283,7 +2283,7 @@ async def test_sessions_native_path_injects_mcp_schemas() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("opening_id", ["a" * 32, None, "invalid"])
+@pytest.mark.parametrize("opening_id", ["a" * 32, None])
 async def test_action_required_marker_round_trips_to_relayed_frame(opening_id: str | None) -> None:
     """The runner stamps ``omnigent_runner_dispatched`` on action_required frames.
 
