@@ -11,7 +11,8 @@ import pytest
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
-from omnigent.server.auth import LEVEL_MANAGE, LEVEL_READ
+from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+from omnigent.server.auth import LEVEL_MANAGE, LEVEL_READ, RESERVED_USER_LOCAL
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -287,6 +288,49 @@ async def test_deleting_a_project_returns_its_agents_to_their_owner(
         detail = await client.get(f"/v1/agents/{agent_id}", headers=HEADERS)
         assert detail.status_code == 200, detail.text
     assert SqlAlchemyConversationStore(db_uri).get_conversation(session.id) is not None
+
+    # A project without an owner, on a single-user local server: creation
+    # names the reserved local user, so deletion returns its agent there —
+    # not to nobody, where detachment would never find it.
+    local_client = client_for("factory", authenticated=False)
+    unowned = await local_client.post(
+        "/v1/projects",
+        json={"name": "Unowned", "config": {"agent_id": PROJECT_AGENT_ID, "workspace": "/work/p"}},
+    )
+    assert unowned.status_code == 200, unowned.text
+    unowned_id = unowned.json()["id"]
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        unowned_id, actor_user_id=None, changes={"enabled": True}
+    )
+    unowned_made = await local_client.post(
+        f"/v1/projects/{unowned_id}/identities", json={"name": "PM"}
+    )
+    assert unowned_made.status_code == 200, unowned_made.text
+    unowned_minted = unowned_made.json()["agent_id"]
+    assert unowned_minted is not None
+    # Creation scoped it under the local user, so that is who it belongs to.
+    unowned_store = SqlAlchemyAgentStore(db_uri)
+    assert unowned_minted in {
+        agent.id
+        for agent in unowned_store.list_project_agents(RESERVED_USER_LOCAL, unowned_id).data
+    }
+    # A session of the role's agent, running when the project goes.
+    unowned_session = SqlAlchemyConversationStore(db_uri).create_conversation(
+        agent_id=unowned_minted, project_id=unowned_id
+    )
+
+    unowned_deleted = await local_client.delete(f"/v1/projects/{unowned_id}")
+    assert unowned_deleted.status_code == 200, unowned_deleted.text
+
+    # Detached to the same person creation named, not left on the deleted
+    # project: usable by id, in the local user's own listing, with the
+    # session that ran it untouched.
+    returned = unowned_store.get_for_factory(unowned_minted)
+    assert returned is not None and returned.project_id is None
+    assert unowned_minted in {
+        agent.id for agent in unowned_store.list_user_agents(RESERVED_USER_LOCAL).data
+    }
+    assert SqlAlchemyConversationStore(db_uri).get_conversation(unowned_session.id) is not None
 
 
 async def test_an_edited_role_agent_stays_out_of_the_owners_own_list(

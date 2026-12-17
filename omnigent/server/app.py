@@ -3794,7 +3794,7 @@ def create_app(
         lambda: app.state.feature_flags.may_be_enabled(Feature.FACTORY)
     )
     if project_store is not None:
-        project_store.set_project_agent_detachment(agent_store.detach_project_agents)
+        project_store.set_project_agent_detachment(agent_store.detach_project_agents_for_deletion)
     # Factory's stores open lazily, only once a gated path asks for them.
     app.state.factory = (
         FactoryRuntime(

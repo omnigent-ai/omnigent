@@ -19,9 +19,11 @@ from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Literal, TypedDict, TypeVar
 
 if TYPE_CHECKING:
-    from omnigent.stores.project_store.access import ProjectAccessProvider
+    # The runner and the host import this module before any database exists, so
+    # the session type stays annotation-only, never an import.
+    from sqlalchemy.orm import Session
 
-from sqlalchemy.orm import Session
+    from omnigent.stores.project_store.access import ProjectAccessProvider
 
 from omnigent.entities import Project
 
@@ -74,11 +76,14 @@ class ProjectStore(ABC):
         del provider
 
     def set_project_agent_detachment(
-        self, detach: Callable[[Session, str | None, str], None]
+        self, detach: Callable[[Session, str | None, str], bool]
     ) -> None:
-        """Register the agent store's detach, so deleting a project makes its
-        agents their owner's personal ones inside the deletion transaction.
-        Stores that never delete Factory projects ignore it."""
+        """Register the agent store's bounded detach, so deleting a project
+        makes its agents their owner's personal ones — one batch per attempt,
+        committed, until none remain. The callable detaches inside the
+        deletion transaction and returns ``True`` when a full batch was
+        detached, so the deletion commits its progress and asks its caller to
+        retry. Stores that never delete Factory projects ignore it."""
         del detach
 
     @abstractmethod

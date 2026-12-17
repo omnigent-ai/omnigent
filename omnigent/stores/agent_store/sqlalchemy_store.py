@@ -39,6 +39,8 @@ _USER_AGENT_READ_CAP = 50
 # One detachment batch per statement, bounded like the identity cleanup a
 # project deletion runs beside it.
 _DETACH_BATCH = 200
+#: Bounded detachment attempts per delete, like project deletion's other drains.
+_DETACH_MAX_BATCHES = 50
 
 
 def _is_original(row: SqlAgent) -> bool:
@@ -600,59 +602,98 @@ class SqlAlchemyAgentStore(AgentStore):
         """*owner*'s agents in *project_id*, newest first, paged like personal ones."""
         return self._list_owned(owner, project_id, limit, after)
 
-    def detach_project_agents(self, session: Session, owner: str | None, project_id: str) -> None:
-        """Make *owner*'s agents in *project_id* personal, in the caller's transaction.
+    def detach_project_agents(
+        self, project_id: str, *, owner: str | None, max_batches: int = _DETACH_MAX_BATCHES
+    ) -> bool:
+        """Detach the project's agents, one bounded batch per transaction
+        (see :meth:`AgentStore.detach_project_agents`).
+
+        Each batch commits on its own, so a caller asked to retry continues
+        where the last one stopped instead of replaying every row. Without
+        the Factory gate no project agent can exist, so opening even one
+        transaction would be wasted work.
+        """
+        if self._factory_available is None or not self._factory_available():
+            return True
+
+        def write(session: Session) -> int:
+            return self._detach_project_agents_batch(session, owner, project_id)
+
+        for _ in range(max_batches):
+            if run_write_transaction(self._session_immediate, "detach_project_agents", write) < (
+                _DETACH_BATCH
+            ):
+                return True
+        return False
+
+    def detach_project_agents_for_deletion(
+        self, session: Session, owner: str | None, project_id: str
+    ) -> bool:
+        """Detach one bounded batch inside the caller's project-deletion
+        transaction (see :meth:`AgentStore.detach_project_agents_for_deletion`).
+        """
+        return self._detach_project_agents_batch(session, owner, project_id) >= _DETACH_BATCH
+
+    def _detach_project_agents_batch(
+        self, session: Session, owner: str | None, project_id: str
+    ) -> int:
+        """Make one bounded batch of *owner*'s agents in *project_id* personal,
+        in the caller's transaction, and return how many it detached.
 
         A project's lists and promotion die with the project, and its agents
         stay owned by the same person, so project deletion detaches them —
-        exactly what promotion does, batch by batch, touching no other column
-        and deleting no row: sessions and ids keep working. The caller holds
-        the project row's lock, and every insert of a project agent takes the
-        same lock, so an agent racing the deletion is either detached here or
-        its insert finds the project gone. Names the additive project column,
-        so it runs only under the Factory gate; without Factory no project
-        agent can exist, and the rows stay as they are.
+        exactly what promotion does, touching no other column and deleting
+        no row: sessions and ids keep working. Each read takes the oldest
+        rows still scoped to the project, ordered the way the owner-project
+        index reads them, so a batch never scans past its own limit. The
+        caller holds the project row's lock, and every insert of a project
+        agent takes the same lock, so an agent racing the deletion is either
+        detached here or its insert finds the project gone. Names the
+        additive project column, so it runs only under the Factory gate;
+        without Factory no project agent can exist, and the rows stay as
+        they are.
         """
         if self._factory_available is None or not self._factory_available():
-            return
+            return 0
         owned = (
             SqlAgent.created_by == owner if owner is not None else SqlAgent.created_by.is_(None)
         )
-        while True:
-            ids = builtins.list(
-                session.scalars(
-                    select(SqlAgent.id)
-                    .with_hint(
-                        SqlAgent,
-                        "FORCE INDEX (ix_agents_owner_project_created)",
-                        dialect_name="mysql",
-                    )
-                    .where(
-                        SqlAgent.workspace_id == current_workspace_id(),
-                        SqlAgent.kind == encode_agent_kind("user"),
-                        owned,
-                        SqlAgent.project_id == project_id,
-                    )
-                    .order_by(SqlAgent.id)
-                    .limit(_DETACH_BATCH)
-                )
-            )
-            if not ids:
-                return
-            session.execute(
-                update(SqlAgent)
-                .prefix_with(
-                    "/* queryName=omnigent.agent_store.detach_project_agents */",
-                    dialect="mysql",
+        ids = builtins.list(
+            session.scalars(
+                select(SqlAgent.id)
+                .with_hint(
+                    SqlAgent,
+                    "FORCE INDEX (ix_agents_owner_project_created)",
+                    dialect_name="mysql",
                 )
                 .where(
                     SqlAgent.workspace_id == current_workspace_id(),
-                    SqlAgent.id.in_(ids),
+                    SqlAgent.kind == encode_agent_kind("user"),
+                    owned,
+                    SqlAgent.project_id == project_id,
                 )
-                .values(project_id=None, updated_at=now_epoch())
+                # The index reads (created_at, id) after the fixed owner and
+                # project columns, so it serves the filter, the order and the
+                # limit without sorting the range it scans.
+                .order_by(SqlAgent.created_at, SqlAgent.id)
+                .limit(_DETACH_BATCH)
             )
-            if len(ids) < _DETACH_BATCH:
-                return
+        )
+        if not ids:
+            return 0
+        session.execute(
+            update(SqlAgent)
+            .prefix_with(
+                "/* queryName=omnigent.agent_store.detach_project_agents */",
+                dialect="mysql",
+            )
+            .where(
+                SqlAgent.workspace_id == current_workspace_id(),
+                SqlAgent.id.in_(ids),
+            )
+            .values(project_id=None, updated_at=now_epoch())
+        )
+        return len(ids)
 
     def promote_project_agent(
         self, agent_id: str, *, owner: str | None, project_id: str

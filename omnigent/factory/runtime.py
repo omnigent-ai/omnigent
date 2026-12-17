@@ -38,6 +38,7 @@ from omnigent.db.utils import get_or_create_engine, make_named_managed_session_m
 from omnigent.entities import Agent, Conversation, Project, ScheduledTask
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.agent_rules import (
+    agent_owner,
     find_agent,
     require_agent_keeps_approval,
     resolved_agent_id,
@@ -1929,13 +1930,19 @@ class FactoryRuntime:
             self._stop_beta_hooks = hooks.register(self)
 
     def prepare_project_deletion(self, project: Project) -> bool:
-        """Drain files, folders and file comments while the project still exists so
-        incomplete cleanup can retry."""
+        """Drain files, folders, file comments and the project's agents while
+        the project still exists so incomplete cleanup can retry."""
         if not self.tables_ready() or FACTORY_CONFIG_KEY not in project.config:
             return True
         if self.tickets.count_project_tickets(project.id, limit=1):
             return False
         if not self._delete_project_files(project.id):
+            return False
+        # Agents detach in bounded batches here, each in its own transaction,
+        # so deletion's final sweep usually finds none left.
+        if self.agent_store is not None and not self.agent_store.detach_project_agents(
+            project.id, owner=agent_owner(project)
+        ):
             return False
         return self._delete_project_file_review(project.id)
 
