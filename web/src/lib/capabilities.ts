@@ -89,7 +89,6 @@ export type FeatureKey =
   | "quick_pick_palette"
   | "floating_composer"
   | "workspace_sidebar_v2"
-  | "sidebar_saved_views"
   | "chrome_browser"
   | "spaces"
   | "pull_requests_v2"
@@ -512,6 +511,11 @@ export interface ServerInfo {
    * scheduler and the `automation_retries` release feature; absent on older servers (off).
    */
   scheduled_task_retries?: boolean;
+  /**
+   * True when scheduled tasks accept `policies`, which needs the `automation_policies`
+   * release feature; absent on older servers (off).
+   */
+  scheduled_task_policies?: boolean;
   /**
    * The `overlap_mode` values scheduled tasks accept. More than `allow` needs the database
    * scheduler and the `automation_overlap_mode` release feature; absent or empty on older
@@ -1013,6 +1017,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         chrome_browser_profile_setup: data.chrome_browser_profile_setup === true,
         scheduled_task_clone: data.scheduled_task_clone === true,
         scheduled_task_retries: data.scheduled_task_retries === true,
+        scheduled_task_policies: data.scheduled_task_policies === true,
         scheduled_task_overlap_modes: Array.isArray(data.scheduled_task_overlap_modes)
           ? data.scheduled_task_overlap_modes.filter(
               (mode): mode is string => typeof mode === "string",

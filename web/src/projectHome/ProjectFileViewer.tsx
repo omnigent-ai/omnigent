@@ -7,7 +7,6 @@ import {
   isViewerLinkActivation,
   projectFileScopeId,
 } from "./projectFileViewerScope";
-import { saveProjectFileDraft } from "./projectFileDrafts";
 import { useWorkspaceDraftOwner } from "@/lib/workspaceDraftOwner";
 import { useParams, useSearchParams, useRebasePath, useLocation } from "@/lib/routing";
 import { projectHomePath } from "./projectHomeNavigation";
@@ -46,9 +45,10 @@ import { classifyImage, mimeEssence } from "@/lib/imageSource";
 import { safeProjectLinkUrl } from "@/lib/projectLinkUrl";
 import {
   FileError,
+  ProjectFileDelete,
   ProjectLinkMenu,
   fileReadDenied,
-  refreshProjectFileLists,
+  refreshProjectFileReferences,
   type ProjectFileAction,
 } from "./ProjectFiles";
 import { ProjectLinkForm } from "./ProjectLinks";
@@ -91,6 +91,11 @@ interface ProjectFileViewerProps {
   initialAction?: ProjectFileAction;
 }
 const OPEN_PROJECT_FILE = "omnigent:open-project-file-viewer";
+const deletionListeners = new Set<(projectId: string, fileId: string) => void>();
+
+export function notifyProjectFileDeleted(projectId: string, fileId: string) {
+  for (const listener of deletionListeners) listener(projectId, fileId);
+}
 
 /** Existing Files and ticket entry points delegate to the page's one viewer when present. */
 export function ProjectFileViewer(props: ProjectFileViewerProps) {
@@ -679,36 +684,17 @@ function ProjectDocumentBody({
   const rebasePath = useRebasePath();
   const [manage, setManage] = useState(false);
   const [folder, setFolder] = useState(file.folder);
-  const [confirmDelete, setConfirmDelete] = useState(false);
   const canManage = canEditBoard(level) && !readRefused && !projectReadError;
-  useLayoutEffect(() => {
-    if (!canManage) {
-      setConfirmDelete(false);
-    }
-  }, [canManage]);
-  const deleteButton = useRef<HTMLButtonElement>(null);
   const [moveResult, setMoveResult] = useState<string | null>(null);
-  const mutation = useMutation({
+  const move = useMutation({
     mutationKey: [...factoryKeys.file(projectId, file.id), "write"],
     onMutate: () => setMoveResult(null),
-    mutationFn: async (action: "move" | "delete") => {
-      if (action === "move")
-        return moveProjectFile(projectId, file.id, normalizeFolderPath(folder));
-      await deleteProjectFile(projectId, file.id);
-      return null;
-    },
+    mutationFn: () => moveProjectFile(projectId, file.id, normalizeFolderPath(folder)),
     onSuccess: (result) => {
-      if (result) {
-        client.setQueryData(factoryKeys.file(projectId, file.id), result);
-        setFolder(result.folder);
-        setMoveResult(result.folder ? `Moved to ${result.folder}` : "Moved to root");
-      } else {
-        saveProjectFileDraft(projectId, file.id, null, owner);
-        onDeleted(file.id);
-      }
-      void refreshProjectFileLists(client, projectId);
-      if (file.ticket_id)
-        void client.invalidateQueries({ queryKey: factoryKeys.ticket(projectId, file.ticket_id) });
+      client.setQueryData(factoryKeys.file(projectId, file.id), result);
+      setFolder(result.folder);
+      setMoveResult(result.folder ? `Moved to ${result.folder}` : "Moved to root");
+      refreshProjectFileReferences(client, projectId, file);
     },
   });
   const link = projectFileViewerUrl(rebasePath, projectName, projectId, file.id);
@@ -792,22 +778,20 @@ function ProjectDocumentBody({
               value={folder}
               onChange={(e) => setFolder(e.target.value)}
               placeholder="Folder path (empty for root)"
-              disabled={mutation.isPending}
+              disabled={move.isPending}
             />
             <Button
-              disabled={mutation.isPending || normalizeFolderPath(folder) === file.folder}
-              onClick={() => mutation.mutate("move")}
+              disabled={move.isPending || normalizeFolderPath(folder) === file.folder}
+              onClick={() => move.mutate()}
             >
               Move
             </Button>
-            <Button
-              variant="destructive"
-              disabled={mutation.isPending}
-              ref={deleteButton}
-              onClick={() => setConfirmDelete(true)}
-            >
-              Delete file…
-            </Button>
+            <ProjectFileDelete
+              projectId={projectId}
+              file={file}
+              onDeleted={onDeleted}
+              disabled={move.isPending}
+            />
           </div>
         )}
         {moveResult && (
@@ -815,43 +799,7 @@ function ProjectDocumentBody({
             {moveResult}
           </p>
         )}
-        {mutation.error && mutation.variables === "move" && <FileError error={mutation.error} />}
-        <Dialog
-          open={confirmDelete && canManage}
-          onOpenChange={(open) => {
-            if (!mutation.isPending) setConfirmDelete(open);
-          }}
-        >
-          <DialogContent
-            showCloseButton={!mutation.isPending}
-            onCloseAutoFocus={(event) => {
-              event.preventDefault();
-              deleteButton.current?.focus();
-            }}
-          >
-            <DialogHeader>
-              <DialogTitle>Permanently delete this file?</DialogTitle>
-              <DialogDescription>
-                {file.filename} will be permanently deleted. This cannot be undone.
-              </DialogDescription>
-            </DialogHeader>
-            {mutation.error && mutation.variables === "delete" && (
-              <FileError error={mutation.error} />
-            )}
-            <Button disabled={mutation.isPending} onClick={() => setConfirmDelete(false)}>
-              Cancel
-            </Button>
-            <Button
-              variant="destructive"
-              disabled={mutation.isPending}
-              loading={mutation.isPending}
-              aria-label="Delete permanently"
-              onClick={() => mutation.mutate("delete")}
-            >
-              Delete permanently
-            </Button>
-          </DialogContent>
-        </Dialog>
+        {move.error && <FileError error={move.error} />}
       </ProjectFileScopeContext.Provider>
     </FileViewerContext.Provider>
   );
@@ -977,6 +925,16 @@ export function ProjectFileViewerHost({
     opener.current?.onClose();
     opener.current = null;
   }, [displayedId]);
+  useLayoutEffect(() => {
+    if (!displayedId || !retainedProjectId) return;
+    const onDeleted = (deletedProject: string, deletedId: string) => {
+      if (deletedProject === retainedProjectId && deletedId === displayedId) close();
+    };
+    deletionListeners.add(onDeleted);
+    return () => {
+      deletionListeners.delete(onDeleted);
+    };
+  }, [retainedProjectId, displayedId, close]);
   useLayoutEffect(() => {
     const closedId = closingId.current;
     if (displayedId !== null || closedId === null) return;
@@ -1170,9 +1128,7 @@ function FileBody({
         setFolder(result.folder);
       }
       if (edit.kind === "move") finishLinkAction();
-      void refreshProjectFileLists(client, projectId);
-      if (file.ticket_id)
-        void client.invalidateQueries({ queryKey: factoryKeys.ticket(projectId, file.ticket_id) });
+      refreshProjectFileReferences(client, projectId, file);
     },
     onError: (error) => {
       if (fileReadDenied(error)) void onReadDenied();
