@@ -1671,9 +1671,7 @@ def insert_fts_bulk(
 def _fts_multi_row_insert(row_count: int) -> TextClause:
     """One reusable FTS INSERT of *row_count* rows.
 
-    Building ``text()`` parses its bind names into new parameter objects, so a
-    fresh statement per chunk cost a long fork tens of milliseconds of GIL
-    time; a full chunk's statement is now built once per process.
+    Cached so each chunk size's bind names are parsed once per process.
     """
     placeholders = ", ".join(f"(:item_id_{i}, :cid_{i}, :st_{i})" for i in range(row_count))
     return text(

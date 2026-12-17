@@ -9044,11 +9044,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                     raise ValueError("copy_items=False excludes a history cutoff")
                 truncated = True
 
-            # Copy items ordered by position so the fork preserves
-            # the original chronological order. Plain column rows, not ORM
-            # entities: the copy only reads them, and a long history's
-            # entities and identity map are GC-tracked churn on a thread that
-            # holds the GIL.
+            # Copy items ordered by position so the fork preserves the
+            # original chronological order. Column rows avoid identity-map churn.
             items_query = (
                 select(*SqlConversationItem.__table__.columns)
                 .where(

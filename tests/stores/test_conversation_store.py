@@ -6534,6 +6534,7 @@ def test_fork_reuses_compiled_item_inserts(
     """
     import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
     from omnigent.db.db_models import SqlConversationItem
+    from omnigent.db.utils import _fts_multi_row_insert
 
     chunk_rows = store_mod._bulk_insert_max_rows(
         conversation_store._conv_engine.dialect.name,
@@ -6559,6 +6560,8 @@ def test_fork_reuses_compiled_item_inserts(
         if _is_item_insert(statement):
             compiled.append((statement.count("),") + 1, hook_ctx.compiled))
 
+    item_hits_before = store_mod._multi_row_item_insert.cache_info().hits
+    fts_hits_before = _fts_multi_row_insert.cache_info().hits
     event.listen(conversation_store._conv_engine, "before_cursor_execute", record_insert)
     try:
         forks = [conversation_store.fork_conversation(source.id) for _ in range(2)]
@@ -6568,6 +6571,11 @@ def test_fork_reuses_compiled_item_inserts(
     assert [rows for rows, _ in compiled] == [chunk_rows, chunk_rows, 1] * 2
     full_chunks = {id(statement) for rows, statement in compiled if rows == chunk_rows}
     assert len(full_chunks) == 1
+    # Six item statements over two row counts: at most one construction each.
+    assert store_mod._multi_row_item_insert.cache_info().hits - item_hits_before >= 4
+    if conversation_store._conv_engine.dialect.name == "sqlite":
+        # The FTS dual-write is a no-op off SQLite; the second fork reuses the first's statement.
+        assert _fts_multi_row_insert.cache_info().hits - fts_hits_before >= 1
     for fork in forks:
         copied = conversation_store.list_items(fork.id, limit=1000).data
         assert [item.data for item in copied] == [item.data for item in source_items]
