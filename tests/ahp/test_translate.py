@@ -386,5 +386,15 @@ def test_system_notes_are_not_shown_as_user_messages() -> None:
 
     turns, _, _ = build_turns([note, _user("msg_u1", "hi")], active=False)
 
-    assert turns[0]["message"]["origin"] == {"kind": "systemNotification"}
-    assert turns[1]["message"]["origin"] == {"kind": "user"}
+    assert turns[0]["message"] == {
+        "text": "Model changed to haiku",
+        "origin": {"kind": "systemNotification"},
+        "_meta": {"vscode.chat.systemInitiatedLabel": "Model changed to haiku"},
+    }
+    assert turns[1]["message"] == {"text": "hi", "origin": {"kind": "user"}}
+
+
+def test_an_empty_system_note_keeps_its_text() -> None:
+    turns, _, _ = build_turns([_user("msg_n1", "[System: ]")], active=False)
+
+    assert turns[0]["message"] == {"text": "[System: ]", "origin": {"kind": "systemNotification"}}

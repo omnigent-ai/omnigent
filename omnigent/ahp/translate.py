@@ -207,6 +207,11 @@ def reasoning_text(item: dict[str, Any]) -> str:
     return _content_text(item, ("reasoning_text", "text"))
 
 
+_SYSTEM_NOTE_PREFIX = "[System:"
+# VS Code reads this ``Message._meta`` key as the label for a system-initiated turn.
+SYSTEM_LABEL_META_KEY = "vscode.chat.systemInitiatedLabel"
+
+
 def user_message(text: str, kind: str = "user") -> dict[str, Any]:
     """Build an AHP ``Message``.
 
@@ -222,13 +227,19 @@ def message_from_user_item(text: str) -> dict[str, Any]:
 
     Omnigent writes notes such as ``[System: model changed to haiku]`` as
     user-role items so the agent sees them; the client shows them as system
-    notifications, not as something the user typed.
+    notifications reading ``Model changed to haiku``, not as something the
+    user typed.
 
     :param text: The item's text.
     :returns: The message dict.
     """
-    if text.startswith("[System:") and text.endswith("]"):
-        return user_message(text, "systemNotification")
+    if text.startswith(_SYSTEM_NOTE_PREFIX) and text.endswith("]"):
+        note = text[len(_SYSTEM_NOTE_PREFIX) : -1].strip()
+        note = note[:1].upper() + note[1:]
+        message = user_message(note or text, "systemNotification")
+        if note:
+            message["_meta"] = {SYSTEM_LABEL_META_KEY: note}
+        return message
     return user_message(text)
 
 
