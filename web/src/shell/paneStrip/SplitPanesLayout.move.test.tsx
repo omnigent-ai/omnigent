@@ -34,9 +34,10 @@ vi.mock("@/shell/paneDividerDrag", async (importOriginal) => {
   };
 });
 
-// Floating panes split a row into its title, the grip, and the rest; off, the whole row does both.
-const floating = vi.hoisted(() => ({ on: false }));
-vi.mock("../useFloatingPanes", () => ({ useFloatingPanes: () => floating.on }));
+// The tabs sidebar splits a row into its title, the grip, and the rest; without it, the whole
+// row does both.
+const tabsSidebar = vi.hoisted(() => ({ on: false }));
+vi.mock("../useTabsSidebar", () => ({ useTabsSidebar: () => tabsSidebar.on }));
 
 function setup({
   single = false,
@@ -45,7 +46,6 @@ function setup({
   outside = undefined as PaneDragOutside | undefined,
   toggleZoom = undefined as (() => void) | undefined,
   tabDropTarget = true,
-  tabDropPreview = true,
 } = {}) {
   const onMovePane = vi.fn();
   const refocusPane = vi.fn();
@@ -75,7 +75,6 @@ function setup({
         refocusPane={refocusPane}
         paneDragOutside={outside}
         tabDropTarget={tabDropTarget}
-        tabDropPreview={tabDropPreview}
       />
     </TooltipProvider>
   );
@@ -114,7 +113,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  floating.on = false;
+  tabsSidebar.on = false;
   resetAppPanes();
   cleanup();
   // A title bar a failed case left would shift every later case's rows.
@@ -299,7 +298,7 @@ describe("SplitPanesLayout: dragging a pane by its row", () => {
     }
   });
 
-  it("marks the rows of floating panes inset below the window's top, under its drag strip", () => {
+  it("marks the rows of panes inset below the window's top, under its drag strip", () => {
     const strip = underTitleBar(48, 9);
     setup();
     for (const key of ["a", "b"]) {
@@ -314,7 +313,7 @@ describe("SplitPanesLayout: dragging a pane by its row", () => {
     below.remove();
   });
 
-  it("keeps the traffic-light room in the top-left row of floating panes inset from the corner", () => {
+  it("keeps the traffic-light room in the top-left row of panes inset from the corner", () => {
     const strip = underTitleBar(48, 9, 9);
     const { rerender } = setup();
     const inset = (key: string) => row(key).querySelector("[data-pane-strip-window-inset]");
@@ -653,19 +652,6 @@ describe("SplitPanesLayout: off the split", () => {
     act(() => setPendingAppPaneDrop("c1", null));
     expect(dropShown()).toBeUndefined();
   });
-  it("stays the drop's target while hidden, leaving its preview to the chat shown over it", () => {
-    setup({ tabDropPreview: false });
-    expect(document.querySelector('[data-split-panes="c1"]')).not.toBeNull();
-    act(() =>
-      setPendingAppPaneDrop("c1", {
-        targetKey: "b",
-        side: "bottom",
-        area: { left: 50, top: 50, width: 50, height: 50 },
-      }),
-    );
-    expect(dropShown()).toBeUndefined();
-  });
-
   it("leaves a sidebar tab's drop to the main split, showing none in the sidebar's panes", () => {
     setup({ tabDropTarget: false });
     expect(document.querySelector("[data-split-panes]")).toBeNull();
@@ -680,11 +666,11 @@ describe("SplitPanesLayout: off the split", () => {
   });
 });
 
-describe("SplitPanesLayout: a floating pane's title grip", () => {
+describe("SplitPanesLayout: a pane's title grip with the tabs sidebar", () => {
   const held = (key: string) => row(key).hasAttribute("data-pane-strip-held");
 
   beforeEach(() => {
-    floating.on = true;
+    tabsSidebar.on = true;
   });
 
   it("lifts and drags the pane from a press on its title", () => {
@@ -796,14 +782,14 @@ describe("SplitPanesLayout: a floating pane's title grip", () => {
     expect(held("a")).toBe(false);
   });
 
-  it("keeps the whole row for moving and maximizing without floating panes, its title the grip shown", () => {
-    floating.on = false;
+  it("keeps the whole row for moving and maximizing without the tabs sidebar, its title the grip shown", () => {
+    tabsSidebar.on = false;
     const toggleZoom = vi.fn();
     const { onMovePane } = setup({ toggleZoom });
     // The title still shows as the grip, under the grab cursor.
     fireEvent.pointerMove(grip("a")!, { pointerId: 1, clientX: 20, clientY: 10 });
     expect(row("a").hasAttribute("data-pane-strip-over-grip")).toBe(true);
-    // Without floating panes a press beside the title also lifts and drags the pane.
+    // Without the tabs sidebar a press beside the title also lifts and drags the pane.
     press("a", 300);
     expect(held("a")).toBe(true);
     moveTo(300 + PANE_DRAG_THRESHOLD_PX + 1, 10);

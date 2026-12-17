@@ -84,7 +84,9 @@ function WorkflowDetail({ workflowId }: { workflowId: string }) {
   const automationsEnabled = useAutomationsEnabled();
   const now = useNow();
   const { data: workflow, isLoading, isError, error, refetch } = useWorkflow(workflowId);
-  const runs = useWorkflowRuns(workflowId);
+  const isDraft = workflow?.is_draft ?? workflow?.steps.length === 0;
+  // Load runs in parallel on a cold open, but stop polling when the page can't show them.
+  const runs = useWorkflowRuns(isDraft || isError ? "" : workflowId);
   const [deleteOpen, setDeleteOpen] = useState(false);
   // The request stays set while its dialog closes, as on the Workflows page.
   const [sessionRequest, setSessionRequest] = useState<WorkflowSessionRequest | null>(null);
@@ -197,7 +199,6 @@ function WorkflowDetail({ workflowId }: { workflowId: string }) {
   const hasChanges =
     !!proposedSteps?.length &&
     (stepSignature(proposedSteps) !== stepSignature(workflow.steps) || newDescription !== null);
-  const isDraft = workflow.is_draft ?? workflow.steps.length === 0;
   const canRun = !isDraft && !hasChanges;
   const canShare = !isViewer && workflowSharingAvailable(info);
   const shareDisabledReason = isSharingOff(info)
@@ -789,7 +790,7 @@ function WorkflowDescription({
         <p
           ref={bodyRef}
           className={cn(
-            "whitespace-pre-wrap text-sm text-foreground/90",
+            "whitespace-pre-wrap wrap-anywhere text-sm text-foreground/90",
             !expanded && "line-clamp-3",
           )}
           data-testid="workflow-detail-description"
@@ -815,7 +816,10 @@ function DescriptionOption({
     <>
       {/* Clear of the card's check mark. */}
       <span className="pr-6 text-xs font-medium text-muted-foreground">{label}</span>
-      <span className="whitespace-pre-wrap text-sm text-foreground/90" data-testid={testId}>
+      <span
+        className="whitespace-pre-wrap wrap-anywhere text-sm text-foreground/90"
+        data-testid={testId}
+      >
         {text}
       </span>
     </>

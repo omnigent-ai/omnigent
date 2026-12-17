@@ -97,7 +97,10 @@ def test_composer_pr_status_preview(
 
         composer = page.get_by_placeholder("Send a message…")
         composer.focus()
+        # The Session links button sits between the PR link and the message box.
         composer.press("Shift+Tab")
+        expect(page.get_by_test_id("composer-session-links")).to_be_focused()
+        page.keyboard.press("Shift+Tab")
         expect(indicator).to_be_focused()
         expect(preview).to_be_visible()
         description_id = indicator.get_attribute("aria-describedby")

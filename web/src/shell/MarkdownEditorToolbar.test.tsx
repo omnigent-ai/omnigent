@@ -35,7 +35,7 @@ import { ToolbarPlugin } from "./MarkdownEditorToolbar";
 import type { Editor } from "@tiptap/react";
 
 const MARKDOWN = "# saved doc";
-const editorStub = { getMarkdown: () => MARKDOWN } as unknown as Editor;
+const editorStub = { getMarkdown: () => MARKDOWN, storage: {} } as unknown as Editor;
 
 function renderToolbar(
   overrides: Partial<{

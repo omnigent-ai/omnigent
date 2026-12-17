@@ -4,9 +4,13 @@
 import { queryRetryDelay } from "./queryRetry";
 import type { ApiError } from "./sessionsApi";
 
-import { RATE_LIMITED_RETRIES_MAX, RATE_LIMITED_WAIT_MAX_MS } from "./throttleWindow";
+import {
+  RATE_LIMITED_FINAL_TRY_LEAD_MS,
+  RATE_LIMITED_WAIT_MAX_MS,
+  rateLimitedFinalTryAt,
+} from "./throttleWindow";
 
-export { RATE_LIMITED_RETRIES_MAX, RATE_LIMITED_WAIT_MAX_MS };
+export { RATE_LIMITED_FINAL_TRY_LEAD_MS, RATE_LIMITED_WAIT_MAX_MS };
 
 /** A rate-limited action's automatic retries so far, and when its first refusal came. */
 export interface RateLimitedRetries {
@@ -19,13 +23,15 @@ export interface RateLimitedRetries {
  *
  * Waits the longer of the growing jittered backoff and the `Retry-After` hint:
  * a hint alone (often 1 s) would retry at a fixed rate however long the limit
- * lasts.
+ * lasts. Only the time budget ends the retries. A wait that would end past it
+ * is cut to the budget's edge, for one last try, when the hint (or a second
+ * without one) still allows it.
  *
  * @param err - The 429.
  * @param prior - Earlier retries of this action, if any.
  * @param now - Clock, for tests.
  * @returns The retry time (epoch ms) and the updated count, or `null` once
- *   another wait would pass the retry or time budget.
+ *   even the last try would come past the time budget.
  */
 export function rateLimitedRetryAt(
   err: ApiError,
@@ -34,8 +40,11 @@ export function rateLimitedRetryAt(
 ): { at: number; retries: number; since: number } | null {
   const retries = prior?.retries ?? 0;
   const since = prior?.since ?? now;
-  if (retries >= RATE_LIMITED_RETRIES_MAX) return null;
   const delay = Math.max(queryRetryDelay(retries, null), queryRetryDelay(retries, err));
-  if (now + delay - since >= RATE_LIMITED_WAIT_MAX_MS) return null;
-  return { at: now + delay, retries: retries + 1, since };
+  if (now + delay - since < RATE_LIMITED_WAIT_MAX_MS) {
+    return { at: now + delay, retries: retries + 1, since };
+  }
+  // The next wait would end past the budget: one last try at its edge instead.
+  const at = rateLimitedFinalTryAt(since, err.retryAfterMs ?? 0, now);
+  return at === null ? null : { at, retries: retries + 1, since };
 }

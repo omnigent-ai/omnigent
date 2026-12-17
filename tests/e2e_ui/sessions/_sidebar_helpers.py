@@ -22,6 +22,23 @@ def wait_for_sidebar_collapse(page: Page) -> None:
     )
 
 
+def wait_for_sidebar_peek(page: Page) -> Locator:
+    """Wait for the peeking sidebar to open and finish its slide-in animation."""
+    aside = page.locator("aside.conversations-sidebar")
+    expect(aside).to_have_class(re.compile(r"\bis-peek\b"))
+    expect(aside).to_have_css("pointer-events", "auto")
+    aside.evaluate(
+        """async (el) => {
+            await new Promise((done) => requestAnimationFrame(done));
+            await Promise.allSettled(el.getAnimations().map((animation) => animation.finished));
+            await new Promise((done) =>
+                requestAnimationFrame(() => requestAnimationFrame(done))
+            );
+        }"""
+    )
+    return aside
+
+
 def sidebar_row(page: Page, session_id: str) -> Locator:
     """Locate the sidebar row (``<li>``) for *session_id* by its href."""
     return page.locator("li").filter(has=page.locator(f'a[href="/c/{session_id}"]'))
@@ -137,12 +154,8 @@ def choose_session_filter(page: Page, value: str) -> None:
         page.keyboard.press("Escape")
         return
     page.get_by_test_id("session-display-menu").click()
-    for owner in ("mine", "shared"):
-        option = page.get_by_test_id(f"session-owner-{owner}")
-        expect(option).to_be_visible()
-        checked = value == "all" or value == owner
-        if (option.get_attribute("aria-checked") == "true") != checked:
-            option.click()
-        expect(option).to_have_attribute("aria-checked", str(checked).lower())
+    option = page.get_by_test_id(f"session-owner-{value}")
+    option.click()
+    expect(option).to_have_attribute("aria-checked", "true")
     page.keyboard.press("Escape")
     page.keyboard.press("Escape")

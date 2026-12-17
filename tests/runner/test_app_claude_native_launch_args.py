@@ -21,9 +21,13 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import httpx
 import pytest
 
-from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
+from omnigent.harnesses.claude_native.bridge import (
+    _CLAUDE_HOOK_ENV_PINS,
+    claude_launch_permission_mode,
+)
 from omnigent.harnesses.claude_native.main import (
     ClaudeNativeUcodeConfig,
     build_native_claude_terminal_env,
@@ -90,6 +94,81 @@ from omnigent.runner.subagent_routing import AUTO_HARNESS_LABEL_KEY
             ["hello", "--mcp-config", "mcp.json"],
             ("hello", "--mcp-config", "mcp.json", "--model", "claude-opus-4-7"),
         ),
+        # Codex's "Ask for approval" selectors make Claude exit at startup.
+        (
+            None,
+            None,
+            [
+                "--sandbox",
+                "workspace-write",
+                "--ask-for-approval",
+                "on-request",
+                "-c",
+                'approvals_reviewer="user"',
+                "--verbose",
+            ],
+            ("--verbose",),
+        ),
+        (
+            None,
+            None,
+            ["--sandbox", "read-only", "--", "--sandbox=read-only"],
+            ("--", "--sandbox=read-only"),
+        ),
+        (
+            None,
+            "default-model",
+            ["--system-prompt", "--sandbox=read-only", "--sandbox", "read-only"],
+            ("--system-prompt", "--sandbox=read-only", "--model", "default-model"),
+        ),
+        (
+            None,
+            None,
+            ["--settings", "--sandbox=read-only", "--ask-for-approval=never"],
+            ("--settings", "--sandbox=read-only"),
+        ),
+        (
+            None,
+            None,
+            ["--system-prompt=--sandbox=read-only", "--sandbox=read-only", "--verbose"],
+            ("--system-prompt=--sandbox=read-only", "--verbose"),
+        ),
+        (
+            None,
+            None,
+            ['--settings={"key":"--sandbox=read-only"}', "--config=approval_policy=never"],
+            ('--settings={"key":"--sandbox=read-only"}',),
+        ),
+        (
+            None,
+            None,
+            ["--system-prompt", "--", "--sandbox=read-only", "--", "--sandbox=read-only"],
+            ("--system-prompt", "--", "--", "--sandbox=read-only"),
+        ),
+        (
+            None,
+            None,
+            ["--system-prompt", "--sandbox", "--ask-for-approval", "never"],
+            ("--system-prompt", "--sandbox"),
+        ),
+        (
+            None,
+            None,
+            ["--print", "--workload", "--sandbox=read-only", "--permission-mode", "plan"],
+            ("--print", "--workload", "--sandbox=read-only", "--permission-mode", "plan"),
+        ),
+        (
+            None,
+            None,
+            ["--workload=batch", "--sandbox=read-only", "--permission-mode", "plan"],
+            ("--workload=batch", "--permission-mode", "plan"),
+        ),
+        (
+            None,
+            None,
+            ["--print", "--append-subagent-system-prompt-file", "--sandbox=read-only"],
+            ("--print", "--append-subagent-system-prompt-file", "--sandbox=read-only"),
+        ),
     ],
     ids=[
         "effort-only",
@@ -103,6 +182,17 @@ from omnigent.runner.subagent_routing import AUTO_HARNESS_LABEL_KEY
         "empty-passthrough-still-adds-model",
         "unknown-effort-dropped",
         "leading-prompt-stays-first",
+        "codex-permission-args-dropped",
+        "positional-text-after-terminator-kept",
+        "selector-looking-prompt-kept",
+        "selector-looking-settings-kept",
+        "joined-prompt-kept-selector-dropped",
+        "joined-settings-kept-config-dropped",
+        "terminator-as-prompt-value",
+        "selector-token-as-prompt-value",
+        "selector-as-workload-value",
+        "joined-workload-followed-by-selector",
+        "selector-as-subagent-prompt-file",
     ],
 )
 def test_build_claude_native_base_args(
@@ -393,6 +483,153 @@ async def test_claude_prompt_in_history_stops_on_a_stalled_cursor(
         assert await _claude_prompt_in_history(client, "conv_legacy", "old prompt") is None
 
     assert requested_cursors == [None, "item_0"][:requests]
+
+
+def _session_items_transport(
+    history: list[dict[str, object]],
+    *,
+    honors_type_filter: bool,
+    page_requests: list[dict[str, str]],
+) -> httpx.MockTransport:
+    """
+    Serve a session's items with cursor and page semantics.
+
+    :param history: Items in chronological order, each with a unique ``id``.
+    :param honors_type_filter: ``False`` models a server that predates the ``type``
+        parameter: it ignores the parameter and returns every item.
+    :param page_requests: Receives the query parameters of every items request.
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/sessions/conv_long/items"
+        page_requests.append(dict(request.url.params))
+        wanted_type = request.url.params.get("type") if honors_type_filter else None
+        rows = [row for row in history if wanted_type is None or row["type"] == wanted_type]
+        after = request.url.params.get("after")
+        start = (
+            0
+            if after is None
+            else next(index for index, row in enumerate(rows) if row["id"] == after) + 1
+        )
+        limit = int(request.url.params["limit"])
+        page = rows[start : start + limit]
+        return httpx.Response(
+            200,
+            json={
+                "data": page,
+                "has_more": start + limit < len(rows),
+                "last_id": page[-1]["id"] if page else None,
+            },
+        )
+
+    return httpx.MockTransport(handler)
+
+
+def _tool_call_item(index: int) -> dict[str, object]:
+    return {"id": f"item_{index}", "type": "function_call", "name": "Bash", "arguments": "{}"}
+
+
+def _user_message_item(index: int, text: str) -> dict[str, object]:
+    return {
+        "id": f"item_{index}",
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": text}],
+    }
+
+
+def _assistant_message_item(index: int, text: str) -> dict[str, object]:
+    return {
+        "id": f"item_{index}",
+        "type": "message",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": text}],
+    }
+
+
+@pytest.mark.parametrize(
+    "honors_type_filter", [True, False], ids=["current-server", "legacy-server"]
+)
+async def test_claude_prompt_in_history_requests_message_items_and_matches_user_turns_only(
+    honors_type_filter: bool,
+) -> None:
+    """
+    The scan asks for message items on any server, and a mixed history still matches correctly.
+
+    The assistant copy of the prompt must not count as a user turn, and the user turn after
+    it must. A legacy server returns all four items, and the user-turn check still finds it.
+    """
+    import httpx
+
+    from omnigent.runner.native.orchestration import _claude_prompt_in_history
+
+    history = [
+        _tool_call_item(0),
+        _assistant_message_item(1, "old prompt"),
+        _tool_call_item(2),
+        _user_message_item(3, "old prompt"),
+    ]
+    page_requests: list[dict[str, str]] = []
+    transport = _session_items_transport(
+        history, honors_type_filter=honors_type_filter, page_requests=page_requests
+    )
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://runner") as client:
+        assert await _claude_prompt_in_history(client, "conv_long", "old prompt") is True
+
+    assert len(page_requests) == 1
+    assert page_requests[0]["type"] == "message"
+    assert page_requests[0]["order"] == "asc"
+
+
+@pytest.mark.parametrize(
+    ("honors_type_filter", "prompt", "expected", "expected_requests"),
+    [
+        (True, "turn 7497", True, 3),
+        (True, "never sent", False, 3),
+        (False, "turn 7497", True, 8),
+        (False, "never sent", False, 8),
+    ],
+    ids=[
+        "current-server-found-on-last-message-page",
+        "current-server-absent",
+        "legacy-server-found-on-last-page",
+        "legacy-server-absent",
+    ],
+)
+async def test_claude_prompt_in_history_pages_a_long_tool_call_history(
+    honors_type_filter: bool,
+    prompt: str,
+    expected: bool,
+    expected_requests: int,
+) -> None:
+    """
+    A 7,500-item history of which 2,500 are user messages.
+
+    A server that honors ``type`` pages only the messages (three pages); a legacy server that
+    ignores it pages every item (eight pages). The prompt is the last user message, so both
+    reach it.
+    """
+    import httpx
+
+    from omnigent.runner.native.orchestration import _claude_prompt_in_history
+
+    history: list[dict[str, object]] = []
+    for index in range(7500):
+        if index % 3 == 0:
+            history.append(_user_message_item(index, f"turn {index}"))
+        else:
+            history.append(_tool_call_item(index))
+    page_requests: list[dict[str, str]] = []
+    transport = _session_items_transport(
+        history, honors_type_filter=honors_type_filter, page_requests=page_requests
+    )
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://runner") as client:
+        assert await _claude_prompt_in_history(client, "conv_long", prompt) is expected
+
+    assert len(page_requests) == expected_requests
+    assert all(request["type"] == "message" for request in page_requests)
 
 
 def test_build_claude_native_base_args_carries_pinned_permission_mode_into_resume() -> None:
@@ -695,7 +932,9 @@ def test_auto_harness_launch_names_the_routed_spawn_tool_and_preapproves_it(
     """
     args = _augmented(bridge_dir, auto_harness=True)
 
-    note = args[args.index("--append-system-prompt") + 1]
+    assert args.count("--append-system-prompt-file") == 1
+    assert "--append-system-prompt" not in args
+    note = Path(args[args.index("--append-system-prompt-file") + 1]).read_text(encoding="utf-8")
     assert "mcp__omnigent__sys_session_create" in note
     assert "mcp__omnigent__sys_agent_list" in note
     # Bare spellings would send the model looking for a tool Claude does not
@@ -725,6 +964,7 @@ def test_pinned_harness_launch_argv_is_unchanged(bridge_dir: Path) -> None:
 
     assert _augmented(bridge_dir, auto_harness=False) == baseline
     assert "--append-system-prompt" not in baseline
+    assert "--append-system-prompt-file" not in baseline
     assert "--allowedTools" not in baseline
 
 
@@ -1552,7 +1792,10 @@ async def test_auto_launch_prepares_configured_caller_settings(
             settings = json.loads((private / "claude-caller-settings.json").read_text())
             observed.append(settings)
             if not stdin_enabled:
-                assert settings["env"] == caller_env
+                # The config-edit guard pins the hook launch environment on top
+                # of the caller's env; baseline selection must not override either.
+                hook_pins = {name: os.environ.get(name, "") for name in _CLAUDE_HOOK_ENV_PINS}
+                assert settings["env"] == {**caller_env, **hook_pins}
             if real_shell is not None:
                 if command == "claude" and stdin_enabled:
                     assert settings["env"]["OMNIGENT_CLAUDE_REAL_SHELL"] == str(caller_shell)

@@ -120,7 +120,8 @@ export interface OmnigentCollection<T extends JsonValue = JsonValue> {
   ) => Promise<OmnigentDocument<T>>;
   delete: (id: string, options: OmnigentConditionalOptions) => Promise<OmnigentDeletedDocument>;
   /**
-   * Polls the first page every `intervalMs` and calls `listener` with each snapshot, starting with
+   * Re-reads the first page when its collection changes, at least every five minutes, and calls `listener` with each
+   * snapshot (`intervalMs` is the polling cadence on hosts without change checks), starting with
    * `loading`, or with a `live` one marked `cached` when an earlier load read this page:
    * `collection.watch((snapshot) => render(snapshot.items), { intervalMs: 2000 })`.
    * It is not an async iterator.
@@ -169,9 +170,9 @@ export interface OmnigentSessionListPage {
 }
 
 /**
- * One of the bound Factory project's tickets, with the overview's fields only. `ownerKey` equals
- * another ticket's only when both have the same owner; it lasts until the space reloads, so do not
- * store it in records.
+ * One of a Factory project's tickets, with the overview's fields only. `ownerKey` equals another
+ * ticket's of the same project only when both have the same owner; keys from two projects say
+ * nothing about each other. It lasts until the space reloads, so do not store it in records.
  */
 export type OmnigentTicketItem = Readonly<SpaceTicket>;
 
@@ -203,9 +204,7 @@ export interface OmnigentPendingInputChipOptions {
   onClose?: (result: { answered: boolean }) => void;
 }
 
-export interface OmnigentTickets {
-  /** False unless the space is the Home of a Factory project and the viewer's revision has `tickets.read`. */
-  readonly canRead: boolean;
+export interface OmnigentProjectTickets {
   /** The project's stages with how many tickets each holds. A count the server capped has `more` set. */
   summary: (options?: OmnigentCallOptions) => Promise<OmnigentTicketSummary>;
   /** Newest first. `limit` is 1–50 (default 20); pass `nextCursor` as `cursor` for the next page. */
@@ -213,6 +212,22 @@ export interface OmnigentTickets {
     params?: { stageId?: string; limit?: number; cursor?: string },
     options?: OmnigentCallOptions,
   ) => Promise<OmnigentTicketListPage>;
+}
+
+export interface OmnigentTickets {
+  /** False unless the space is the Home of a Factory project and the viewer's revision has `tickets.read`. */
+  readonly canRead: boolean;
+  /** False unless the viewer's revision has `tickets.read` and the host can read a project the space names. */
+  readonly canReadProjects: boolean;
+  /** The project's stages with how many tickets each holds. A count the server capped has `more` set. */
+  summary: (options?: OmnigentCallOptions) => Promise<OmnigentTicketSummary>;
+  /** Newest first. `limit` is 1–50 (default 20); pass `nextCursor` as `cursor` for the next page. */
+  list: (
+    params?: { stageId?: string; limit?: number; cursor?: string },
+    options?: OmnigentCallOptions,
+  ) => Promise<OmnigentTicketListPage>;
+  /** Reads the tickets of the project with this ID. Throws synchronously for an invalid ID. */
+  forProject: (projectId: string) => OmnigentProjectTickets;
 }
 
 export interface OmnigentSessions {

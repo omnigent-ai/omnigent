@@ -28,6 +28,7 @@ import time
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from pathlib import Path
@@ -605,6 +606,17 @@ _RATE_LIMIT_BACKOFF_CAP_S = 60.0
 _RATE_LIMIT_HINT_JITTER = 0.2
 # Longest server hint honored, so a bad header can't park a host for hours.
 _RATE_LIMIT_MAX_HINT_S = 120.0
+# A skills request is answered within this long of reaching the host, inside the
+# server's 15 s relay wait; waiting for the discovery lock and a rate-limited bundle
+# read both count against it.
+_SKILLS_ANSWER_BUDGET_S = 12.0
+_SKILL_BUNDLE_READ_TIMEOUT_S = 10.0
+# Each bundle read keeps at least this long, so a request that waited still reads once.
+_SKILL_BUNDLE_MIN_READ_S = 1.0
+# When the skills request being answered must be done; set as the host takes it up.
+_skills_answer_deadline: ContextVar[float | None] = ContextVar(
+    "skills_answer_deadline", default=None
+)
 # A refused connection means nothing is listening yet (a restarting server) and
 # costs neither side anything, so it is retried on a short cadence instead of
 # the backoff ladder. The window covers a restart; past it the ladder applies.
@@ -715,6 +727,7 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # Discovery and invocation must read the same harness config directories.
         "CLAUDE_CONFIG_DIR",
         "CODEX_HOME",
+        "GENIE_HOME",
         # Forge CLI config selectors must agree across CLI, daemon, and runner.
         # Forward paths and hosts; bearer-token environment variables remain excluded.
         "GLAB_CONFIG_DIR",
@@ -801,6 +814,9 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # ``OMNIGENT_RUNNER_ENV_PASSTHROUGH=OMNIGENT_CLAUDE_SDK_NO_SANDBOX``).
         # Safe to propagate: not a secret.
         "OMNIGENT_CLAUDE_SDK_NO_SANDBOX",
+        # Opt-in routing of policy-gated claude-sdk shell through sys_os_shell, read in
+        # the runner. A plain boolean switch, not a secret.
+        "OMNIGENT_CLAUDE_SDK_GATED_SHELL_VIA_OS_TOOL_ENABLED",
         # Native-Claude launcher plugin selector: the entry-point NAME of a
         # launcher registered in the ``omnigent.claude_launcher`` group (e.g.
         # ``isaac``). Read by omnigent.claude_launcher.resolve_claude_launch in
@@ -896,6 +912,12 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         "OMNIGENT_HARNESS_IDLE_TIMEOUT_S",
         "OMNIGENT_NATIVE_PANE_IDLE_TIMEOUT_S",
         "OMNIGENT_RUNNER_HUMAN_WAIT_HOLD_S",
+        # Preserve the Claude config-edit guard switch in spawned runners.
+        "OMNIGENT_CLAUDE_CONFIG_EDIT_GUARD_ENABLED",
+        "OMNIGENT_GOOSE_APPROVAL_GUARD",
+        # Policy-server outage fallback the native policy hook reads in the
+        # runner (``deny`` fails closed). Governance knob, not a secret.
+        "OMNIGENT_POLICY_UNAVAILABLE_ACTION",
         # The refused-tunnel backoff base, so the host's runners follow the same schedule.
         TUNNEL_AUTH_RETRY_BASE_ENV_VAR,
         # Opaque request-routing headers (dev/test): a JSON header map folded by
@@ -922,10 +944,22 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         "OMNIGENT_PROXY_BEARER_SERVER_URL",
         # The outer sandbox hint must survive both daemon and runner filtering.
         "OMNIGENT_HOST_SANDBOX_BACKEND",
+        # linux_bwrap's relative-grant kill switch; the runner that resolves the
+        # sandbox policy must see a host-set value.
+        "OMNIGENT_BWRAP_SINGLE_GRANT_RESOLUTION_ENABLED",
+        # The workspace git reads' no-fetch opt-out, read by spawned runners.
+        "OMNIGENT_GIT_READS_ALLOW_FETCH",
+        # Opt-in that puts Git's own message back into workspace git failure
+        # details; the runner-side reads honor it too.
+        "OMNIGENT_GIT_READS_VERBOSE_ERRORS",
+        # Antigravity's hidepid refusal switch; the runner runs the agy
+        # launch check, so a host-set value must reach it.
+        "OMNIGENT_ANTIGRAVITY_REQUIRE_HIDEPID",
         # Executable selection must survive CLI -> daemon -> runner. The
         # passthrough list is only applied at the second boundary.
         "OMNIGENT_CLAUDE_PATH",
         "OMNIGENT_CODEX_PATH",
+        "OMNIGENT_GENIE_PATH",
         "OMNIGENT_PI_PATH",
         # Credential-env denylists must survive both daemon and runner hops.
         # This carries variable names only; their values still follow normal forwarding.
@@ -1502,7 +1536,8 @@ class HostProcess:
         from omnigent.host.chrome_browser_host import saved_profile_setup
 
         self._saved_chrome_profile_setup = saved_profile_setup(global_config_path())
-        self._chrome_profile_setup_save_lock = asyncio.Lock()
+        # One rewrite of config.yaml's host: section at a time; both Chrome settings live there.
+        self._host_config_save_lock = asyncio.Lock()
         from omnigent.onboarding.provider_config import load_config
 
         config = load_config()
@@ -4060,7 +4095,7 @@ class HostProcess:
         self._chrome_browser = chrome_browser
 
     def _new_chrome_browser(self, data_dir: Path) -> ChromeBrowserHost:
-        """The Chrome the Settings switch starts; tests swap in a fake."""
+        """The Chrome the Settings switch starts, unprepared; tests swap in a fake."""
         from omnigent.host.chrome_browser_host import ChromeBrowserHost
 
         return ChromeBrowserHost(data_dir)
@@ -4091,30 +4126,23 @@ class HostProcess:
         from omnigent.host.chrome_browser_host import (
             CHROME_NOT_INSTALLED,
             ChromeProfileInUseError,
-            configure_chrome_browser_host,
             find_chrome_binary,
+            uses_own_chrome,
         )
         from omnigent.process_logging import data_dir
 
+        if uses_own_chrome():
+            return _CHROME_BROWSER_EXTERNAL
         if await asyncio.to_thread(find_chrome_binary) is None:
             return CHROME_NOT_INSTALLED
+        chrome_browser = self._new_chrome_browser(data_dir())
         try:
-            # The same checks as at host start; a copy, as runners get the address at launch.
-            chrome_browser = await asyncio.to_thread(
-                configure_chrome_browser_host,
-                data_dir(),
-                config_path=self._chrome_browser_config_file(),
-                requested=True,
-                environ=dict(os.environ),
-                host_factory=self._new_chrome_browser,
-            )
+            await asyncio.to_thread(chrome_browser.prepare)
         except ChromeProfileInUseError as exc:
             return str(exc)
         except OSError as exc:
             _logger.exception("Could not prepare the host-owned Chrome")
             return f"The host couldn't start its Chrome: {exc}"
-        if chrome_browser is None:
-            return _CHROME_BROWSER_EXTERNAL
         self._attach_chrome_browser(chrome_browser)
         try:
             await self._run_chrome_browser()
@@ -4184,13 +4212,17 @@ class HostProcess:
 
         config_file = self._chrome_browser_config_file()
 
-        def result(status: str, error: str | None = None) -> HostChromeBrowserConfigResultFrame:
+        async def result(
+            status: str, error: str | None = None
+        ) -> HostChromeBrowserConfigResultFrame:
+            # Only the config.yaml read blocks; the rest is the host's own state.
+            saved = await asyncio.to_thread(chrome_browser_enabled, config_file)
             chrome_browser = self._chrome_browser
             return HostChromeBrowserConfigResultFrame(
                 request_id=frame.request_id,
                 status=status,
                 enabled=chrome_browser is not None,
-                saved=chrome_browser_enabled(config_file),
+                saved=saved,
                 requested_by_flag=self._chrome_browser_requested,
                 external=chrome_browser is None and configured_cdp_url() is not None,
                 error=error,
@@ -4198,39 +4230,36 @@ class HostProcess:
 
         # A read doesn't wait for a switch in progress, which may take a while to start Chrome.
         if not frame.save:
-            return await asyncio.to_thread(result, "ok")
+            return await result("ok")
         async with self._chrome_browser_switch_lock:
             if frame.enabled and self._chrome_browser is None:
                 error = await self._turn_chrome_browser_on()
                 if error is not None:
-                    return await asyncio.to_thread(result, "unavailable", error)
+                    return await result("unavailable", error)
             elif not frame.enabled and self._chrome_browser is not None:
                 setup, copier = self._chrome_profile_setup, self._chrome_sign_in_copier
                 if (setup is not None and setup.busy) or (copier is not None and copier.copying):
-                    return await asyncio.to_thread(
-                        result,
+                    return await result(
                         "busy",
                         "Browser setup, a reset or a sign-in copy is running. Try again when "
                         "it finishes.",
                     )
                 error = await self._turn_chrome_browser_off(must_record=True)
                 if error is not None:
-                    return await asyncio.to_thread(result, "failed", error)
-            # Shares the profile setup's lock: both rewrite the host: section of config.yaml.
-            async with self._chrome_profile_setup_save_lock:
+                    return await result("failed", error)
+            async with self._host_config_save_lock:
                 try:
                     await asyncio.to_thread(
                         save_chrome_browser_enabled, config_file, frame.enabled
                     )
                 except (OSError, yaml.YAMLError, ValueError):
                     _logger.warning("Could not save the Chrome browser setting")
-                    return await asyncio.to_thread(
-                        result,
+                    return await result(
                         "failed",
                         "The Chrome browser changed, but the host couldn't save it to its "
                         "config.yaml, so it won't last a restart.",
                     )
-            return await asyncio.to_thread(result, "ok")
+            return await result("ok")
 
     def _chrome_profile_setups(self) -> list[ChromeBrowserProfileSetup]:
         """The server's profile setup setting, the host's saved one, then its env's."""
@@ -4285,7 +4314,7 @@ class HostProcess:
                     error=profile_setup_error(exc),
                 )
             # One save at a time, so the file and the value runners get always agree.
-            async with self._chrome_profile_setup_save_lock:
+            async with self._host_config_save_lock:
                 try:
                     await asyncio.to_thread(save_profile_setup, global_config_path(), setting)
                 except (OSError, yaml.YAMLError, ValueError):
@@ -4701,8 +4730,13 @@ class HostProcess:
                 )
             else:
                 reader = self._workspace_reader(expanded)
-                with pr_resource.server_tracking(
-                    params.get("server_tracked"), params.get("default_pr_url")
+                with (
+                    pr_resource.server_tracking(
+                        params.get("server_tracked"), params.get("default_pr_url")
+                    ),
+                    pr_resource.github_read_budget_scope(
+                        params.get("github_read_budget"), params.get("github_etag_reads")
+                    ),
                 ):
                     payload = self._dispatch_fs_op(reader, frame.op, frame.session_id, params)
         except WorkspaceReaderError as exc:
@@ -4740,6 +4774,7 @@ class HostProcess:
         """Discover directory or session skills in a worker thread."""
         from pathlib import Path
 
+        started = time.monotonic()
         try:
             if not frame.path or "\x00" in frame.path:
                 raise ValueError("path must be an absolute or tilde-prefixed directory")
@@ -4769,6 +4804,7 @@ class HostProcess:
                 error=str(exc),
             )
 
+        deadline_token = _skills_answer_deadline.set(started + _SKILLS_ANSWER_BUDGET_S)
         try:
             warnings: list[str] = []
             skills = self._skill_discovery.discover(frame, root, warnings=warnings)
@@ -4800,12 +4836,21 @@ class HostProcess:
                     errno=exc.errno if isinstance(exc, OSError) else None,
                 ),
             )
+            if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429:
+                return HostSkillsResultFrame(
+                    request_id=frame.request_id,
+                    status="failed",
+                    error_code="rate_limited",
+                    error="the server is rate limiting this host; try again shortly",
+                )
             return HostSkillsResultFrame(
                 request_id=frame.request_id,
                 status="failed",
                 error_code="discovery_failed",
                 error="skill discovery failed; see the host log",
             )
+        finally:
+            _skills_answer_deadline.reset(deadline_token)
 
     def _handle_harness_startup(
         self, frame: HostHarnessStartupFrame
@@ -4930,20 +4975,43 @@ class HostProcess:
             ACCEPTED_TOOL_GROUPS_HEADER,
             NEGOTIATED_TOOL_GROUPS,
         )
+        from omnigent.util.http_retry import parse_retry_after, retry_wait_seconds
 
         path = quote(frame.session_id or "", safe="")
-        return httpx.get(
-            f"{self._server_url}/v1/sessions/{path}/agent/contents",
-            # This host parses every tool group, so it reads the bundle as written.
-            headers={
-                **self._build_connect_headers(),
-                ACCEPTED_TOOL_GROUPS_HEADER: ",".join(sorted(NEGOTIATED_TOOL_GROUPS)),
-            },
-            timeout=10.0,
-            # httpx's default context reads SSL_CERT_FILE eagerly and fails on a
-            # deleted bundle; verify like the host tunnel does instead.
-            verify=client_ssl_context(),
-        )
+
+        def read(timeout: float) -> httpx.Response:
+            return httpx.get(
+                f"{self._server_url}/v1/sessions/{path}/agent/contents",
+                # This host parses every tool group, so it reads the bundle as written.
+                headers={
+                    **self._build_connect_headers(),
+                    ACCEPTED_TOOL_GROUPS_HEADER: ",".join(sorted(NEGOTIATED_TOOL_GROUPS)),
+                },
+                timeout=timeout,
+                # httpx's default context reads SSL_CERT_FILE eagerly and fails on a
+                # deleted bundle; verify like the host tunnel does instead.
+                verify=client_ssl_context(),
+            )
+
+        # A rate limiter refuses before the server reads anything, so wait a short limit
+        # out, Retry-After first. Waits and reads all end by the request's deadline.
+        deadline = _skills_answer_deadline.get()
+        if deadline is None:
+            deadline = time.monotonic() + _SKILLS_ANSWER_BUDGET_S
+        backoff = _RATE_LIMIT_BACKOFF_BASE_S
+        while True:
+            left = deadline - time.monotonic()
+            timeout = min(_SKILL_BUNDLE_READ_TIMEOUT_S, max(left, _SKILL_BUNDLE_MIN_READ_S))
+            response = read(timeout)
+            if response.status_code != 429:
+                return response
+            # Wait only if a read still fits after the wait.
+            room = deadline - time.monotonic() - _SKILL_BUNDLE_MIN_READ_S
+            hint = parse_retry_after(response.headers.get("retry-after")) or 0.0
+            if room <= 0 or hint > room:
+                return response
+            time.sleep(min(retry_wait_seconds(response, backoff=backoff, max_hint=room), room))
+            backoff *= 2
 
     async def _prewarm_model_options(self) -> bool:
         """
@@ -5344,11 +5412,18 @@ class HostProcess:
                 error="workspace directory does not exist on host",
             )
         params = {**(frame.params or {}), "session_id": frame.session_id}
-        from omnigent.runner import pr_resource
+        from omnigent.runner import github_etag_reads, pr_resource
 
         try:
-            with pr_resource.server_tracking(
-                params.get("server_tracked"), params.get("default_pr_url")
+            with (
+                pr_resource.server_tracking(
+                    params.get("server_tracked"), params.get("default_pr_url")
+                ),
+                pr_resource.github_read_budget_scope(
+                    params.get("github_read_budget"), params.get("github_etag_reads")
+                ),
+                # A write may change a pull request in ways no ETag probe sees.
+                github_etag_reads.forgetting_after(),
             ):
                 payload = self._dispatch_fs_write_op(expanded, frame.op, params)
         except ValueError as exc:
@@ -7639,9 +7714,8 @@ def _serve_host_until_exit(
 
     chrome_browser_host: ChromeBrowserHost | None = None
     try:
-        # A copy: HostProcess gives runners Chrome's address at launch while Chrome is on.
         chrome_browser_host = configure_chrome_browser_host(
-            data_dir(), config_path=path, requested=chrome_browser, environ=dict(os.environ)
+            data_dir(), config_path=path, requested=chrome_browser
         )
     except ChromeProfileInUseError as exc:
         # Launching would kill the other host's Chrome and wipe its tab records.

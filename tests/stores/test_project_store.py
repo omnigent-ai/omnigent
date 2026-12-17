@@ -25,7 +25,7 @@ from omnigent.db.db_models import (
     SqlProjectTicketCounter,
 )
 from omnigent.db.query_context import current_query_name
-from omnigent.db.utils import create_small_pool_engine
+from omnigent.db.utils import create_small_pool_engine, run_write_transaction
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketStore
@@ -1284,7 +1284,8 @@ def test_order_enforces_compressed_blob_capacity(store: SqlAlchemyProjectStore) 
     from omnigent.server.schemas import ProjectOrderRequest
 
     ids = [_uid(f"large-order-{i}") for i in range(10000)]
-    with Session(store._engine) as session:
+
+    def seed_projects(session: Session) -> None:
         session.execute(
             insert(SqlProject),
             [
@@ -1292,7 +1293,8 @@ def test_order_enforces_compressed_blob_capacity(store: SqlAlchemyProjectStore) 
                 for id in ids
             ],
         )
-        session.commit()
+
+    run_write_transaction(store._session, "seed_large_project_order", seed_projects)
     request = ProjectOrderRequest(ordered_project_ids=ids)
     with (
         _bound_project_ids(store) as batches,

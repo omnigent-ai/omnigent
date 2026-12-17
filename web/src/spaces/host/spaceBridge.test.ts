@@ -1406,22 +1406,32 @@ describe("startSpaceBridge", () => {
     expect(visibilityEvents()).toHaveLength(2);
   });
 
-  it("refuses a hidden frame's calls without reaching the server, and serves it again once shown", async () => {
+  it("refuses a parked frame's calls without reaching the server, and serves it again once shown", async () => {
     const callRpc = vi.fn<CallRpc>().mockResolvedValue({ items: [], next_cursor: null });
     const { port, bridge } = start({ callRpc });
 
-    bridge.setHidden(true);
+    bridge.setParked(true);
     port.fromFrame(request("r1", "data.v1.list", { collection: "cards" }));
     expect(port.responseFor("r1")).toMatchObject({ ok: false, error: { code: "UNAVAILABLE" } });
     expect(callRpc).not.toHaveBeenCalled();
 
-    bridge.setHidden(false);
+    bridge.setParked(false);
     port.fromFrame(request("r2", "data.v1.list", { collection: "cards" }));
     await waitFor(() => expect(port.responseFor("r2")).toMatchObject({ ok: true }));
     expect(callRpc).toHaveBeenCalledTimes(1);
   });
 
-  it("lets a call the frame made before it was hidden finish", async () => {
+  it("serves a frame that is off screen but not parked, so its own reads and writes still work", async () => {
+    const callRpc = vi.fn<CallRpc>().mockResolvedValue({ items: [], next_cursor: null });
+    const { port, bridge } = start({ callRpc });
+
+    bridge.setHidden(true);
+    port.fromFrame(request("r1", "data.v1.list", { collection: "cards" }));
+    await waitFor(() => expect(port.responseFor("r1")).toMatchObject({ ok: true }));
+    expect(callRpc).toHaveBeenCalledTimes(1);
+  });
+
+  it("lets a call the frame made before it was parked finish", async () => {
     let finish: (page: { items: never[]; next_cursor: null }) => void = () => {};
     const callRpc = vi.fn<CallRpc>().mockImplementation(
       () =>
@@ -1432,7 +1442,7 @@ describe("startSpaceBridge", () => {
     const { port, bridge } = start({ callRpc });
     port.fromFrame(request("r1", "data.v1.list", { collection: "cards" }));
 
-    bridge.setHidden(true);
+    bridge.setParked(true);
     finish({ items: [], next_cursor: null });
 
     await waitFor(() => expect(port.responseFor("r1")).toMatchObject({ ok: true }));
@@ -1468,6 +1478,36 @@ describe("startSpaceBridge", () => {
     bridge.dispose();
     bridge.setTheme(theme);
     expect(themeEvents()).toHaveLength(2);
+  });
+
+  it("reports a watch's first page with its limit, and not one-shot or later reads", async () => {
+    const onWatchRead = vi.fn();
+    const callRpc = vi.fn<CallRpc>().mockResolvedValue({ items: [], next_cursor: null });
+    const { port } = start({ callRpc, onWatchRead });
+
+    port.fromFrame({
+      ...request("w1", "data.v1.list", { collection: "cards", limit: 25 }),
+      watch: true,
+    });
+    port.fromFrame(request("r1", "data.v1.list", { collection: "notes", limit: 10 }));
+    port.fromFrame({
+      ...request("w2", "data.v1.list", { collection: "cards", limit: 25, cursor: "c1" }),
+      watch: true,
+    });
+    await waitFor(() => expect(port.responseFor("w2")).toMatchObject({ ok: true }));
+
+    expect(onWatchRead).toHaveBeenCalledTimes(1);
+    expect(onWatchRead).toHaveBeenCalledWith("cards", 25);
+  });
+
+  it("delivers a push snapshot to the frame as its own event", () => {
+    const { port, bridge } = start();
+    bridge.deliverSnapshot({ cards: [{ id: "a", version: "1" }] });
+    expect(port.posted.at(-1)).toMatchObject({
+      kind: "event",
+      event: "space.snapshot",
+      collections: { cards: [{ id: "a", version: "1" }] },
+    });
   });
 
   describe("watch cache", () => {
@@ -1738,11 +1778,58 @@ describe("ticket reads", () => {
     expect(read).toHaveBeenCalledOnce();
   });
 
-  it("refuses a project parameter: the frame never names the project", async () => {
+  it("passes a named project to the reader, and leaves it out when none is named", async () => {
     const read = vi.fn<NonNullable<StartSpaceBridgeOptions["tickets"]>["read"]>(async () => page);
     const { port } = start({ context: BOUND_CONTEXT, tickets: { read } });
 
-    port.fromFrame(request("r1", "tickets.v1.list", { projectId: "project-2" }));
+    port.fromFrame(request("r1", "tickets.v1.list", { projectId: "project-2", limit: 5 }));
+    port.fromFrame(request("r2", "tickets.v1.summary", { projectId: "project-2" }));
+    port.fromFrame(request("r3", "tickets.v1.summary", {}));
+
+    await waitFor(() => expect(port.responseFor("r3")).toMatchObject({ ok: true }));
+    expect(read).toHaveBeenNthCalledWith(
+      1,
+      { kind: "list", limit: 5, projectId: "project-2" },
+      expect.any(AbortSignal),
+    );
+    expect(read).toHaveBeenNthCalledWith(
+      2,
+      { kind: "summary", projectId: "project-2" },
+      expect.any(AbortSignal),
+    );
+    expect(read).toHaveBeenNthCalledWith(3, { kind: "summary" }, expect.any(AbortSignal));
+  });
+
+  it("refuses a malformed or oversized project ID before reading", async () => {
+    const read = vi.fn<NonNullable<StartSpaceBridgeOptions["tickets"]>["read"]>(async () => page);
+    const { port } = start({ context: BOUND_CONTEXT, tickets: { read } });
+
+    // `.` and `..` are path segments: the lookup would leave the one-project route.
+    const malformed = ["", "project 1", "project/1", ".", "..", "x".repeat(129), 7];
+    malformed.forEach((projectId, index) =>
+      port.fromFrame(request(`r${index}`, "tickets.v1.list", { projectId })),
+    );
+
+    await waitFor(() =>
+      expect(port.responseFor(`r${malformed.length - 1}`)).toMatchObject({
+        ok: false,
+        error: { code: "INVALID_ARGUMENT" },
+      }),
+    );
+    malformed.forEach((_projectId, index) =>
+      expect(port.responseFor(`r${index}`)).toMatchObject({
+        ok: false,
+        error: { code: "INVALID_ARGUMENT" },
+      }),
+    );
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it("still refuses other unknown ticket parameters", async () => {
+    const read = vi.fn<NonNullable<StartSpaceBridgeOptions["tickets"]>["read"]>(async () => page);
+    const { port } = start({ context: BOUND_CONTEXT, tickets: { read } });
+
+    port.fromFrame(request("r1", "tickets.v1.summary", { stage: "open" }));
 
     await waitFor(() =>
       expect(port.responseFor("r1")).toMatchObject({

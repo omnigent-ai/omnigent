@@ -39,6 +39,7 @@ import {
   type TerminalClipboardPreference,
 } from "@/lib/terminalClipboardPreferences";
 import { subscribeCodeFont } from "@/lib/codeFontPreferences";
+import { resolveSessionHost } from "@/lib/identity";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { useDesktopHostId, useDesktopHostIdRead } from "@/lib/desktopHostId";
@@ -371,12 +372,16 @@ export function TerminalView({
     }
     const session = sessionRef.current;
     if (state.kind !== "connected" || !session || pastedCommandRef.current === draftKey) return;
-    return session.pasteCommand(draft, (error) => {
-      pastedCommandRef.current = draftKey;
-      setDraft(draftKey, null);
-      if (error) toast.error(error);
-      else session.focus();
-    });
+    return session.pasteCommand(
+      draft,
+      (error) => {
+        pastedCommandRef.current = draftKey;
+        setDraft(draftKey, null);
+        if (error) toast.error(error);
+        else session.focus();
+      },
+      { submit: true },
+    );
   }, [draft, draftKey, setDraft, active, readOnly, state.kind]);
   useEffect(() => {
     const session = sessionRef.current;
@@ -686,6 +691,14 @@ export function TerminalView({
         // every await.
         await Promise.resolve();
         if (superseded()) return;
+        // Wait for the session's host before the first dial, so a keyed dial does
+        // not reach the wrong replica and cost a 4400 round-trip. A keyless dial
+        // sends no key, so there is nothing to wait for.
+        if (!keylessRef.current) {
+          const hostResolve = resolveSessionHost(sessionId);
+          if (hostResolve !== null) await hostResolve;
+          if (superseded()) return;
+        }
         // Browser WebSockets carry the host ID in the query string so they
         // reach the replica holding the runner tunnel. A host proven keyless
         // dials unkeyed; a hostless session carries the client's own key.
