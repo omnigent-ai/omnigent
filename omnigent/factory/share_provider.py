@@ -39,8 +39,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, parse_id
 from omnigent.factory.project_settings import (
     SqlAlchemyFactorySettingsStore,
-    factory_settings,
-    factory_turned_on,
+    factory_enabled,
 )
 from omnigent.factory.seen import seen_key
 from omnigent.factory.ticket_store import DELETE_BATCH
@@ -108,6 +107,40 @@ def delete_project_shares_batch(session: Session, project_id: str) -> int:
     return len(users)
 
 
+def _delete_exact_project_shares_batch(session: Session, project_id: str) -> int:
+    """Remove grants and only their exact grantees' seen preferences in one batch."""
+    shares = list(
+        session.scalars(
+            select(SqlProjectShare)
+            .where(
+                SqlProjectShare.workspace_id == current_workspace_id(),
+                SqlProjectShare.project_id == project_id,
+            )
+            .limit(DELETE_BATCH)
+            .with_for_update()
+        )
+    )
+    if shares:
+        users = {share.user_id for share in shares}
+        key = seen_key(project_id)
+        preferences = session.scalars(
+            select(SqlPreference)
+            .where(
+                SqlPreference.workspace_id == current_workspace_id(),
+                SqlPreference.user_id.in_(users),
+                SqlPreference.key == key,
+            )
+            .limit(DELETE_BATCH)
+            .with_for_update()
+        )
+        for preference in preferences:
+            if preference.user_id in users and preference.key == key:
+                session.delete(preference)
+        for share in shares:
+            session.delete(share)
+    return len(shares)
+
+
 class SqlProjectShareProvider:
     """Per-user project grants, stored in ``project_shares``.
 
@@ -127,11 +160,49 @@ class SqlProjectShareProvider:
     def level(self, project: Project, user_id: str | None) -> int | None:
         if project.user_id == user_id:
             return LEVEL_MANAGE
-        if user_id is None or not factory_turned_on(self._settings.snapshot(project)):
+        if (
+            user_id is None
+            or not factory_enabled(project.config)
+            or not self._settings.lead_exists(project.id)
+        ):
+            return None
+        return self.cleanup_level(project, user_id)
+
+    def cleanup_level(self, project: Project, user_id: str | None) -> int | None:
+        """Read an existing grant for cleanup without opening encrypted role data."""
+        if project.user_id == user_id:
+            return LEVEL_MANAGE
+        if user_id is None:
             return None
         with self._session("select_project_share") as session:
-            row = session.get(SqlProjectShare, (current_workspace_id(), project.id, user_id))
-            return row.level if row is not None and row.level in GRANTABLE_LEVELS else None
+            return self._stored_level(session, project, user_id)
+
+    def level_in_transaction(
+        self, project: Project, user_id: str | None, *, session: Session
+    ) -> int | None:
+        """Check a locked project's opt-in and grant on the caller's write connection."""
+        if project.user_id == user_id:
+            return LEVEL_MANAGE
+        if (
+            user_id is None
+            or not factory_enabled(project.config)
+            or session.get(
+                SqlProjectIdentity, (current_workspace_id(), project.id, LEAD_IDENTITY_UUID)
+            )
+            is None
+        ):
+            return None
+        return self._stored_level(session, project, user_id)
+
+    @staticmethod
+    def _stored_level(session: Session, project: Project, user_id: str) -> int | None:
+        row = session.get(SqlProjectShare, (current_workspace_id(), project.id, user_id))
+        # MySQL may match another opaque identity under its default collation.
+        return (
+            row.level
+            if row is not None and row.user_id == user_id and row.level in GRANTABLE_LEVELS
+            else None
+        )
 
     def levels(self, project_ids: Sequence[str], user_id: str) -> dict[str, int]:
         ids = _batch(project_ids)
@@ -143,6 +214,7 @@ class SqlProjectShareProvider:
                 SqlProjectShare.level,
                 SqlProject.user_id,
                 SqlProject.config,
+                SqlProjectShare.user_id,
             )
             .join(SqlProject, self._project_of_share())
             .where(
@@ -152,7 +224,11 @@ class SqlProjectShareProvider:
             )
         )
         with self._session("select_project_share_levels") as session:
-            rows = session.execute(stmt).all()
+            rows = [
+                (project_id, level, owner_id, config)
+                for project_id, level, owner_id, config, grantee in session.execute(stmt)
+                if grantee == user_id
+            ]
         turned_on = self._settings.projects_turned_on(
             {project_id: decode_config(config) for project_id, _, _, config in rows}
         )
@@ -166,12 +242,13 @@ class SqlProjectShareProvider:
         """Projects shared with *user_id* by id, served by ``ix_project_shares_user``.
 
         A page can hold fewer than *limit* ids, since grants that don't apply are
-        skipped; keep reading while ``next_cursor`` is set.
+        skipped, including collation-only user matches. Keep reading while ``next_cursor`` is set.
         """
         limit = _page_limit(limit)
         stmt = select(
             SqlProjectShare.project_id,
             SqlProjectShare.level,
+            SqlProjectShare.user_id,
         ).where(
             SqlProjectShare.workspace_id == current_workspace_id(),
             SqlProjectShare.user_id == user_id,
@@ -185,17 +262,20 @@ class SqlProjectShareProvider:
         with self._session("list_projects_shared_with_user") as session:
             rows = session.execute(stmt).all()
             page = rows[:limit]
+            exact = [
+                (project_id, level) for project_id, level, grantee in page if grantee == user_id
+            ]
             projects = (
                 {
                     project_id: (owner_id, config)
                     for project_id, owner_id, config in session.execute(
                         select(SqlProject.id, SqlProject.user_id, SqlProject.config).where(
                             SqlProject.workspace_id == current_workspace_id(),
-                            SqlProject.id.in_([project_id for project_id, _ in page]),
+                            SqlProject.id.in_([project_id for project_id, _ in exact]),
                         )
                     )
                 }
-                if page
+                if exact
                 else {}
             )
         turned_on = self._settings.projects_turned_on(
@@ -204,7 +284,7 @@ class SqlProjectShareProvider:
         return Page(
             [
                 project_id
-                for project_id, stored in page
+                for project_id, stored in exact
                 if project_id in projects
                 and _granted(stored, projects[project_id][0], user_id, project_id in turned_on)
                 is not None
@@ -262,6 +342,10 @@ class SqlProjectShareProvider:
                     "The owner already has access to this project", code=ErrorCode.INVALID_INPUT
                 )
             share = session.get(SqlProjectShare, (current_workspace_id(), row.id, user_id))
+            if share is not None and share.user_id != user_id:
+                raise OmnigentError(
+                    "A different user ID already uses this share key", code=ErrorCode.CONFLICT
+                )
             if share is None:
                 session.add(
                     SqlProjectShare(
@@ -290,20 +374,17 @@ class SqlProjectShareProvider:
                 raise OmnigentError(
                     "The project owner's access can't be revoked", code=ErrorCode.INVALID_INPUT
                 )
-            session.execute(
-                delete(SqlProjectShare).where(
-                    SqlProjectShare.workspace_id == current_workspace_id(),
-                    SqlProjectShare.project_id == row.id,
-                    SqlProjectShare.user_id == user_id,
-                )
+            share = session.get(
+                SqlProjectShare, (current_workspace_id(), row.id, user_id), with_for_update=True
             )
-            session.execute(
-                delete(SqlPreference).where(
-                    SqlPreference.workspace_id == current_workspace_id(),
-                    SqlPreference.user_id == user_id,
-                    SqlPreference.key == seen_key(row.id),
-                )
+            if share is not None and share.user_id == user_id:
+                session.delete(share)
+            key = seen_key(row.id)
+            preference = session.get(
+                SqlPreference, (current_workspace_id(), user_id, key), with_for_update=True
             )
+            if preference is not None and preference.user_id == user_id and preference.key == key:
+                session.delete(preference)
 
         run_write_transaction(self._session_immediate, "revoke_project_share", write)
 
@@ -320,6 +401,7 @@ class SqlProjectShareProvider:
                 SqlProject.user_id,
                 SqlProject.config,
                 SqlProjectShare.level,
+                SqlProjectShare.user_id,
             )
             .join(
                 SqlProject,
@@ -341,14 +423,19 @@ class SqlProjectShareProvider:
         with self._session("select_project_session_levels") as session:
             rows = session.execute(stmt).all()
         turned_on = self._settings.projects_turned_on(
-            {project_id: decode_config(config) for _, project_id, _, config, _ in rows}
+            {project_id: decode_config(config) for _, project_id, _, config, _, _ in rows}
         )
         levels: dict[str, int] = {}
-        for session_id, project_id, owner_id, _config, stored in rows:
+        for session_id, project_id, owner_id, _config, stored, grantee in rows:
             if owner_id == user_id:
                 project_level = LEVEL_MANAGE if project_id in turned_on else None
             else:
-                project_level = _granted(stored, owner_id, user_id, project_id in turned_on)
+                project_level = _granted(
+                    stored if grantee == user_id else None,
+                    owner_id,
+                    user_id,
+                    project_id in turned_on,
+                )
             if (level := session_level_via_project(project_level)) is not None:
                 levels[session_id] = level
         return levels
@@ -358,10 +445,15 @@ class SqlProjectShareProvider:
 
     def on_project_deleted(self, project: Project) -> None:
         """Commit one batch of grant cleanup; ask the caller to retry a full batch."""
+        cleanup = (
+            _delete_exact_project_shares_batch
+            if factory_enabled(project.config)
+            else delete_project_shares_batch
+        )
         deleted = run_write_transaction(
             self._session_immediate,
             "delete_project_shares",
-            lambda session: delete_project_shares_batch(session, project.id),
+            lambda session: cleanup(session, project.id),
         )
         if deleted == DELETE_BATCH:
             raise OmnigentError(
@@ -399,8 +491,9 @@ class SqlProjectShareProvider:
         # Keep the Lead read in the locked transaction to avoid another pooled connection.
         if (
             share is None
+            or share.user_id != actor
             or share.level != LEVEL_MANAGE
-            or factory_settings(decode_config(row.config)).get("enabled") is not True
+            or not factory_enabled(decode_config(row.config))
             or session.get(
                 SqlProjectIdentity, (current_workspace_id(), project_id, LEAD_IDENTITY_UUID)
             )

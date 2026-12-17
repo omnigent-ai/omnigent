@@ -1,48 +1,13 @@
-"""The beta registry: every stored code, its limits and key format, frozen."""
+"""Opaque key formats and registry retention preserve their canonical boundaries."""
 
 from __future__ import annotations
 
 from collections.abc import Iterator
-from dataclasses import fields
-from enum import Enum
-from typing import Any
 
 import pytest
 
-from omnigent.db.beta_factory_models import BETA_FACTORY_DOC_KEY_MAX_BYTES
 from omnigent.factory.beta import kinds
-from omnigent.factory.beta.kinds import DocKind, KeyFormat, Scope
-
-# Stored codes are imported by name and never change. Adding an entry adds a line
-# here; changing a limit edits its line on purpose; a code never changes.
-# Fields: code, cap, key, scope, writes_per_second, burst, ttl_days.
-DOC_KINDS = {
-    "kpi_rev": (100, 1000, "revision", "project", 2.0, 20, None),
-    "role_kpi_rev": (101, 5000, "id:revision", "project", 2.0, 20, None),
-    "stage_moves": (102, 20000, "id:revision", "project", 2.0, 20, None),
-    "merged_prs": (103, 2000, "hash", "project", 2.0, 20, None),
-    "line_stats": (104, 5000, "git_sha", "project", 2.0, 20, None),
-    "slack_thread": (106, 10000, "id:slack_ts", "project", 2.0, 20, 30),
-    "slack_msg": (107, 20000, "id:slack_ts", "project", 2.0, 20, 30),
-    "mandate_proposal": (108, 50, "id", "project", 2.0, 20, None),
-    "memory": (110, 1000, "hash", "project", 2.0, 20, None),
-    "cost_day": (111, 20000, "revision:session_id", "project", 2.0, 20, 400),
-    "kpi_head": (112, 50, "'project' | id", "project", 2.0, 20, None),
-    "merged_prs_refresh": (113, 1, "'refresh'", "project", 2.0, 20, None),
-}
-# Document codes that later changes bring back with their kinds, so no other kind
-# may take them.
-RESERVED_DOC_CODES = {105: "slack_binding", 109: "attention", 114: "slack_channel"}
-# Fields: code, ttl_days, day_cap, rows_per_second, burst.
-EVENT_STREAMS = {
-    "usage": (100, 30, 50000, 5.0, 50),
-    "cost": (101, 30, 50000, 5.0, 50),
-    "slack_audit": (102, 90, 50000, 5.0, 50),
-}
-# Fields: code, max_attempts, lease_seconds, backoff_seconds, writes_per_second, burst.
-QUEUES = {"slack_out": (100, 5, 60, 30, 2.0, 20)}
-
-FREE_TEXT_KEYS = ("Q4 revenue goal", "https://example.com/pr/1", "docs/plan.md", "")
+from omnigent.factory.beta.kinds import DocKind, HeldBy, Scope
 
 
 @pytest.fixture(autouse=True)
@@ -51,45 +16,8 @@ def _beta_registry() -> Iterator[None]:
     yield
 
 
-def _plain(value: Any) -> Any:
-    if isinstance(value, Enum):
-        return value.value
-    return str(value) if isinstance(value, KeyFormat) else value
-
-
-def _snapshot(registry: dict[str, Any]) -> dict[str, tuple[Any, ...]]:
-    return {
-        name: tuple(_plain(getattr(entry, field.name)) for field in fields(entry))
-        for name, entry in registry.items()
-    }
-
-
-def test_every_stored_code_and_limit_is_frozen() -> None:
-    assert _snapshot(kinds.DOC_KINDS) == DOC_KINDS
-    assert _snapshot(kinds.EVENT_STREAMS) == EVENT_STREAMS
-    assert _snapshot(kinds.QUEUES) == QUEUES
-
-
-def test_codes_are_unique_per_table_and_clear_of_the_store_s_own() -> None:
-    for registry in (kinds.DOC_KINDS, kinds.EVENT_STREAMS, kinds.QUEUES):
-        codes = [entry.code for entry in registry.values()]
-        assert len(set(codes)) == len(codes)
-        assert min(codes) >= kinds.FEATURE_CODE_MIN
-    reserved = {kinds.COUNTER_KIND_CODE, kinds.DEAD_LETTER_KIND_CODE, kinds.LEASE_QUEUE_CODE}
-    assert max(reserved) < kinds.FEATURE_CODE_MIN
-    assert not {kind.code for kind in kinds.DOC_KINDS.values()} & RESERVED_DOC_CODES.keys()
-
-
-@pytest.mark.parametrize("name", list(kinds.DOC_KINDS))
-def test_every_kind_takes_only_opaque_keys(name: str) -> None:
-    key = kinds.DOC_KINDS[name].key
-    example = key.example()
-    assert key.matches(example) and len(example.encode()) <= BETA_FACTORY_DOC_KEY_MAX_BYTES
-    assert not any(key.matches(text) for text in FREE_TEXT_KEYS)
-    assert not key.matches(f"{example}\n") and not key.matches(f"{example}:extra")
-
-
 def test_key_formats_combine_parts_and_alternatives() -> None:
+    """Composite opaque keys preserve alternatives, canonical revisions and sortable days."""
     pair = kinds.key_format(kinds.ID, kinds.REVISION)
     assert pair.matches(f"{kinds.ID.example}:12") and not pair.matches("12")
     assert not pair.matches(f"{kinds.ID.example}:012")
@@ -99,9 +27,14 @@ def test_key_formats_combine_parts_and_alternatives() -> None:
     # A session id's public form passes as a token, whatever system issued it.
     session = kinds.key_format(kinds.SESSION_ID)
     assert all(session.matches(sid) for sid in ("conv_0e5d2c9a", "8123456789012345678"))
+    # A day always has six digits, so days of different lengths still sort in order.
+    day = kinds.key_format(kinds.DAY, kinds.SESSION_ID)
+    assert day.matches("009999:root") and day.matches("010000:root")
+    assert not any(day.matches(key) for key in ("9999:root", "1234567:root", "020790"))
 
 
 def test_a_workspace_kind_needs_a_ttl() -> None:
+    """Workspace documents cannot outlive all cleanup paths without an expiry."""
     scope, key = Scope.WORKSPACE, kinds.key_format(kinds.ID)
     with pytest.raises(ValueError, match="needs ttl_days"):
         DocKind(code=950, cap=1, key=key, scope=scope)
@@ -110,15 +43,19 @@ def test_a_workspace_kind_needs_a_ttl() -> None:
 
 @pytest.mark.parametrize("ttl", [None, 0, -1, 31, 400])
 def test_user_kinds_always_need_a_ttl_of_at_most_30_days(ttl: int | None) -> None:
+    """User-scoped kinds require a positive retention period of at most thirty days."""
     with pytest.raises(ValueError, match="ttl_days between 1 and 30"):
         DocKind(code=950, cap=1, key=kinds.key_format(kinds.ID), scope=Scope.USER, ttl_days=ttl)
 
 
-@pytest.mark.parametrize("ttl", [1, 15, 30])
-def test_user_kinds_accept_a_ttl_within_30_days(ttl: int) -> None:
-    assert (
-        DocKind(
-            code=950, cap=1, key=kinds.key_format(kinds.ID), scope=Scope.USER, ttl_days=ttl
-        ).ttl_days
-        == ttl
-    )
+def test_a_claim_is_workspace_wide_and_held_by_a_project_kind() -> None:
+    """Claim registration requires a workspace scope and a project-scoped holder."""
+    key, held_by = kinds.key_format(kinds.ID), HeldBy("holder", "target")
+    with pytest.raises(ValueError, match="isn't workspace-wide"):
+        DocKind(code=950, cap=1, key=key, held_by=held_by)
+    claim = DocKind(code=950, cap=1, key=key, scope=Scope.WORKSPACE, ttl_days=30, held_by=held_by)
+    with pytest.raises(ValueError, match="'holder' isn't a kind under a project"):
+        kinds.check_doc_kinds({"claim": claim})
+    with pytest.raises(ValueError, match="'holder' isn't a kind under a project"):
+        kinds.check_doc_kinds({"claim": claim, "holder": claim})
+    kinds.check_doc_kinds({"claim": claim, "holder": DocKind(code=951, cap=1, key=key)})

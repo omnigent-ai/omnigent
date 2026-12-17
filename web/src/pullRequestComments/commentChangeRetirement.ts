@@ -1,6 +1,6 @@
 // A comment edit or delete on its way to GitHub was sent through the session's host on the route
 // its page was decided on. If that route changes before GitHub answers, the answer is ignored and
-// the change retires into the held state Check Again settles: its text stays, and nothing more is
+// the change retires into the held state Check again settles: its text stays, and nothing more is
 // sent for that comment.
 
 import type { CommentChangeOperation } from "@/lib/pullRequestStateHolds";
@@ -15,7 +15,7 @@ export interface PendingCommentChange {
   requestId: string;
   prUrl: string;
   operation: CommentChangeOperation;
-  /** What the held state keeps, for Check Again. */
+  /** What the held state keeps, for Check again. */
   held: { sent?: string; expected?: string; check: CommentCheckTarget };
   /** The method the change went by, which its route must still serve. */
   hostMethod: Method;

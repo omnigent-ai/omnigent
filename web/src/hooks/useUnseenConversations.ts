@@ -7,10 +7,7 @@
 // on a pod that never saw the user's read-state PUT, so its
 // `viewer_last_seen` / `viewer_unread` fields can be null even for a
 // session the user has read. The local copy is therefore the durable
-// source; the server seed only ever *raises* a baseline (max-merge), which
-// also picks up newer reads from the user's other devices when the serving
-// replica happens to have them. Cross-device unread is best-effort by
-// design.
+// source; server values apply only with a newer revision (best-effort).
 //
 // A conversation is "unseen" when its server-side updated_at exceeds the
 // stored baseline. A conversation with no baseline anywhere seeds to its
@@ -18,12 +15,13 @@
 // automatic dot for a turn finishing after load always works, and a
 // null server seed can no longer permanently disable a row's dot.
 
-import { useEffect, useRef, useSyncExternalStore } from "react";
+import { useEffect, useLayoutEffect, useRef, useSyncExternalStore } from "react";
 
 import {
   readHoldNotificationsForBackgroundWork,
   subscribeHoldNotificationsForBackgroundWork,
 } from "@/lib/backgroundWorkNotifications";
+import { showActionFailed } from "@/lib/actionFailedToast";
 import { authenticatedFetch } from "@/lib/identity";
 
 // Bumped whenever the local mirror is written, so in-tab subscribers (the
@@ -44,10 +42,21 @@ if (typeof window !== "undefined") subscribeHoldNotificationsForBackgroundWork(n
 type LastSeenMap = Record<string, number>;
 
 // The browser-durable read-state, hydrated from localStorage at module
-// load, raised (never lowered) by the server seed, and updated
-// optimistically on each mutation before the best-effort PUT lands.
+// load, merged with newer server read-state, and updated optimistically on
+// each mutation before the best-effort PUT lands.
 let lastSeenMap: LastSeenMap = {};
 const explicitlyUnread = new Set<string>();
+// Server revision (epoch µs) of the newest read-state applied per
+// conversation, from the list or from this tab's own PUT response.
+let appliedRevision: LastSeenMap = {};
+// Conversations with a PUT in flight. Server values for these are deferred: they
+// can predate the local write that is still landing. A newer change aborts it.
+const pendingWrites = new Map<string, AbortController>();
+// Conversations changed again while their PUT was in flight, with the action to
+// name if the resend fails; resent once the PUT settles.
+const queuedWrites = new Map<string, string | undefined>();
+// The highest-revision list value deferred per conversation, replayed once its PUTs settle.
+const deferredSeeds = new Map<string, ReadStateSeed>();
 
 // localStorage persistence. Best-effort everywhere: storage can be
 // missing (SSR), full, or blocked — the in-memory mirror always works.
@@ -56,18 +65,21 @@ const STORAGE_KEY = "omnigent.readState.v1";
 // to the seed's read-as-of-load behavior.
 const STORAGE_MAX_ENTRIES = 1000;
 
+function hydrateNumberMap(source: unknown, target: LastSeenMap): void {
+  if (typeof source !== "object" || source === null) return;
+  for (const [id, value] of Object.entries(source)) {
+    if (typeof value === "number") target[id] = value;
+  }
+}
+
 function hydrateFromStorage(): void {
   try {
     const raw = globalThis.localStorage?.getItem(STORAGE_KEY);
     if (!raw) return;
     const parsed: unknown = JSON.parse(raw);
     if (typeof parsed !== "object" || parsed === null) return;
-    const lastSeen = (parsed as { lastSeen?: unknown }).lastSeen;
-    if (typeof lastSeen === "object" && lastSeen !== null) {
-      for (const [id, value] of Object.entries(lastSeen)) {
-        if (typeof value === "number") lastSeenMap[id] = value;
-      }
-    }
+    hydrateNumberMap((parsed as { lastSeen?: unknown }).lastSeen, lastSeenMap);
+    hydrateNumberMap((parsed as { revisions?: unknown }).revisions, appliedRevision);
     const unread = (parsed as { unread?: unknown }).unread;
     if (Array.isArray(unread)) {
       for (const id of unread) {
@@ -85,9 +97,15 @@ function persistToStorage(): void {
     if (entries.length > STORAGE_MAX_ENTRIES) {
       entries = entries.sort((a, b) => b[1] - a[1]).slice(0, STORAGE_MAX_ENTRIES);
     }
+    const keptIds = new Set(entries.map(([id]) => id));
+    const revisions = Object.entries(appliedRevision).filter(([id]) => keptIds.has(id));
     globalThis.localStorage?.setItem(
       STORAGE_KEY,
-      JSON.stringify({ lastSeen: Object.fromEntries(entries), unread: [...explicitlyUnread] }),
+      JSON.stringify({
+        lastSeen: Object.fromEntries(entries),
+        unread: [...explicitlyUnread],
+        revisions: Object.fromEntries(revisions),
+      }),
     );
   } catch {
     // Quota/blocked storage → in-memory state still serves this tab.
@@ -96,11 +114,9 @@ function persistToStorage(): void {
 
 hydrateFromStorage();
 
-// Sessions already seeded from the list. Seeding is once-per-session: the
-// first time a conversation is seen we copy its server `viewer_*` into the
-// mirror, then ignore later list values so an in-flight poll can't clobber a
-// local optimistic write. Cross-device changes after first load surface on a
-// reload (a deliberate Phase-1 scope: live merge is a follow-up).
+// Sessions already seeded from the list. Only the first seed max-merges a
+// server value that has no revision; later list values apply only when their
+// revision is newer, so a stale poll can't clobber a local optimistic write.
 const seeded = new Set<string>();
 
 // Until the first seed runs we don't know the server's baselines, so the
@@ -109,28 +125,83 @@ const seeded = new Set<string>();
 // and an early "seen" PUT would clobber an explicit unread the server is
 // about to hand us. Explicit user actions still apply.
 let hydrated = false;
+// The persistent shell observes navigation even while the chat view is unmounted.
+let conversationOpenedByNavigation: string | undefined;
 
 export function nowSeconds(): number {
   return Math.floor(Date.now() / 1000);
 }
 
 /**
- * Pushes the calling user's read-state for one conversation to the server.
- * Best-effort and fire-and-forget: a failed PUT leaves the optimistic local
- * mirror in place, which the next mutation or a reload reconciles. Skips the
- * call when there's no baseline to report (nothing meaningful to sync).
+ * Pushes one conversation's read-state, one PUT at a time so the server gets
+ * this tab's writes in order. Fire-and-forget: a failed PUT keeps the local
+ * mirror until a newer server value arrives.
  */
-async function syncReadState(conversationId: string): Promise<void> {
-  const lastSeen = lastSeenMap[conversationId];
-  if (lastSeen === undefined) return;
+async function syncReadState(conversationId: string, failedAction?: string): Promise<void> {
+  if (lastSeenMap[conversationId] === undefined) return;
+  const inFlight = pendingWrites.get(conversationId);
+  if (inFlight) {
+    // A rate-limited PUT retries its own body, so stop it; the latest state goes out next.
+    queuedWrites.set(conversationId, failedAction);
+    inFlight.abort();
+    return;
+  }
+  let action = failedAction;
+  for (;;) {
+    const sync = new AbortController();
+    pendingWrites.set(conversationId, sync);
+    // oxlint-disable-next-line no-await-in-loop
+    await putReadState(conversationId, sync.signal, action);
+    // Only resetReadStateForTests replaces this tab's entry while its PUT is out.
+    if (pendingWrites.get(conversationId) !== sync) return;
+    if (!queuedWrites.has(conversationId)) break;
+    action = queuedWrites.get(conversationId);
+    queuedWrites.delete(conversationId);
+  }
+  pendingWrites.delete(conversationId);
+  const deferred = deferredSeeds.get(conversationId);
+  deferredSeeds.delete(conversationId);
+  if (deferred) seedReadState([deferred]);
+}
+
+/** PUTs the current read-state and records the revision the server assigned. */
+async function putReadState(
+  conversationId: string,
+  signal: AbortSignal,
+  failedAction: string | undefined,
+): Promise<void> {
+  let response: Response;
   try {
-    await authenticatedFetch(`/v1/sessions/${encodeURIComponent(conversationId)}/read-state`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ last_seen: lastSeen, unread: explicitlyUnread.has(conversationId) }),
-    });
+    response = await authenticatedFetch(
+      `/v1/sessions/${encodeURIComponent(conversationId)}/read-state`,
+      {
+        method: "PUT",
+        retryRateLimited: true,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          last_seen: lastSeenMap[conversationId],
+          unread: explicitlyUnread.has(conversationId),
+        }),
+        signal,
+      },
+    );
+    if (!response.ok) {
+      if (failedAction && !signal.aborted) showActionFailed(failedAction, response);
+      return;
+    }
+  } catch (error) {
+    // Superseded: the newer write reports for itself. Network/auth errors keep local state.
+    if (failedAction && !signal.aborted) showActionFailed(failedAction, error);
+    return;
+  }
+  try {
+    const revision = Number(response.headers.get("X-Omnigent-Read-State-Revision"));
+    if (Number.isSafeInteger(revision) && revision > (appliedRevision[conversationId] ?? 0)) {
+      appliedRevision[conversationId] = revision;
+      persistToStorage();
+    }
   } catch {
-    // Network/auth errors must not break the UI; local state stays.
+    // Header access must not interrupt best-effort synchronization.
   }
 }
 
@@ -139,39 +210,92 @@ export interface ReadStateSeed {
   id: string;
   viewer_last_seen?: number | null;
   viewer_unread?: boolean;
+  viewer_read_state_revision?: number | null;
   updated_at?: number;
 }
 
 /**
- * Seeds the local mirror from the conversation list (the server's per-viewer
- * read path). Once-per-session: a conversation is merged the first time it
- * appears, then ignored, so an in-flight list poll can't clobber a local
- * optimistic write. The merge is max(localStorage baseline, server value) —
- * last-seen is monotonic, so taking the max is always safe and picks up a
- * newer read from another device when the serving replica has it. A session
- * with no baseline on either side seeds to its `updated_at` ("read as of
- * load"): pod-independent, so a replica that can't see the user's read-state
- * can never freeze a row's dot off. Flips {@link hydrated} on the first call
- * (even for an empty list) so the automatic mark-seen can resume.
+ * Applies a server read-state newer than the mirror's. A newer "Mark as
+ * unread" pins the server's baseline and flag; a newer read clears the flag
+ * and only raises the baseline, so it never lights a dot this device cleared.
+ *
+ * @returns Whether the visible read-state changed.
+ */
+function adoptServerReadState(
+  conversationId: string,
+  server: number | undefined,
+  unread: boolean,
+): boolean {
+  const local = lastSeenMap[conversationId];
+  let baseline = local;
+  if (server !== undefined) {
+    baseline = unread || local === undefined ? server : Math.max(local, server);
+  }
+  if (baseline !== undefined) lastSeenMap[conversationId] = baseline;
+  const wasUnread = explicitlyUnread.has(conversationId);
+  if (unread) explicitlyUnread.add(conversationId);
+  else explicitlyUnread.delete(conversationId);
+  return baseline !== local || wasUnread !== unread;
+}
+
+/**
+ * Max-merges a server read-state that carries no revision into the mirror on
+ * a conversation's first seed: last-seen is monotonic, so the higher baseline
+ * is safe to keep, and a server unread flag is added.
+ *
+ * @returns Whether the visible read-state changed.
+ */
+function mergeUnrevisionedReadState(conv: ReadStateSeed, server: number | undefined): boolean {
+  const local = lastSeenMap[conv.id];
+  const baseline =
+    local !== undefined && server !== undefined ? Math.max(local, server) : (local ?? server);
+  let changed = false;
+  if (baseline !== undefined && baseline !== local) {
+    lastSeenMap[conv.id] = baseline;
+    changed = true;
+  }
+  if (conv.viewer_unread && !explicitlyUnread.has(conv.id)) {
+    explicitlyUnread.add(conv.id);
+    changed = true;
+  }
+  return changed;
+}
+
+/**
+ * Adopts newer-revision server state, defers values during an in-flight PUT,
+ * and max-merges revisionless values on first seed only. A session with no
+ * baseline seeds to its `updated_at`; the first call flips {@link hydrated}.
  */
 export function seedReadState(conversations: readonly ReadStateSeed[]): void {
   let changed = false;
+  let revisionsChanged = false;
   for (const conv of conversations) {
-    if (seeded.has(conv.id)) continue;
-    seeded.add(conv.id);
-    const local = lastSeenMap[conv.id];
-    const server = typeof conv.viewer_last_seen === "number" ? conv.viewer_last_seen : undefined;
-    let baseline =
-      local !== undefined && server !== undefined ? Math.max(local, server) : (local ?? server);
-    if (baseline === undefined && typeof conv.updated_at === "number") {
-      baseline = conv.updated_at;
+    const revision = conv.viewer_read_state_revision;
+    if (pendingWrites.has(conv.id)) {
+      const heldRevision = deferredSeeds.get(conv.id)?.viewer_read_state_revision;
+      if (
+        typeof heldRevision !== "number" ||
+        (typeof revision === "number" && revision >= heldRevision)
+      ) {
+        deferredSeeds.set(conv.id, conv);
+      }
+      continue;
     }
-    if (baseline !== undefined && baseline !== local) {
-      lastSeenMap[conv.id] = baseline;
+    const firstSeed = !seeded.has(conv.id);
+    seeded.add(conv.id);
+    const server = typeof conv.viewer_last_seen === "number" ? conv.viewer_last_seen : undefined;
+    if (typeof revision === "number") {
+      const applied = appliedRevision[conv.id];
+      if (applied === undefined || revision > applied) {
+        appliedRevision[conv.id] = revision;
+        revisionsChanged = true;
+        if (adoptServerReadState(conv.id, server, conv.viewer_unread === true)) changed = true;
+      }
+    } else if (firstSeed && mergeUnrevisionedReadState(conv, server)) {
       changed = true;
     }
-    if (conv.viewer_unread && !explicitlyUnread.has(conv.id)) {
-      explicitlyUnread.add(conv.id);
+    if (firstSeed && lastSeenMap[conv.id] === undefined && typeof conv.updated_at === "number") {
+      lastSeenMap[conv.id] = conv.updated_at;
       changed = true;
     }
   }
@@ -179,10 +303,8 @@ export function seedReadState(conversations: readonly ReadStateSeed[]): void {
     hydrated = true;
     changed = true;
   }
-  if (changed) {
-    persistToStorage();
-    notifySubscribers();
-  }
+  if (changed || revisionsChanged) persistToStorage();
+  if (changed) notifySubscribers();
 }
 
 /**
@@ -191,9 +313,20 @@ export function seedReadState(conversations: readonly ReadStateSeed[]): void {
  * (possibly empty) list arrives we must NOT seed or flip `hydrated`, or the
  * transient empty list on a deep-link/reload would release the mark-seen
  * gate before the server's `viewer_*` read-state is known — clobbering a
- * cross-device unread (the very race the gate guards).
+ * cross-device unread (the very race the gate guards). The persistent shell
+ * passes its active conversation to distinguish navigation from a chat reload.
  */
-export function useSeedReadState(conversations: readonly ReadStateSeed[] | undefined): void {
+export function useSeedReadState(
+  conversations: readonly ReadStateSeed[] | undefined,
+  activeConversationId?: string,
+): void {
+  const previousConversationId = useRef(activeConversationId);
+  useLayoutEffect(() => {
+    if (previousConversationId.current !== activeConversationId) {
+      conversationOpenedByNavigation = activeConversationId;
+      previousConversationId.current = activeConversationId;
+    }
+  }, [activeConversationId]);
   useEffect(() => {
     if (conversations === undefined) return;
     seedReadState(conversations);
@@ -206,10 +339,16 @@ export function useSeedReadState(conversations: readonly ReadStateSeed[] | undef
  * Not used in production.
  */
 export function resetReadStateForTests(): void {
+  for (const sync of pendingWrites.values()) sync.abort();
   lastSeenMap = {};
   explicitlyUnread.clear();
+  appliedRevision = {};
+  pendingWrites.clear();
+  queuedWrites.clear();
+  deferredSeeds.clear();
   seeded.clear();
   hydrated = false;
+  conversationOpenedByNavigation = undefined;
   try {
     globalThis.localStorage?.removeItem(STORAGE_KEY);
   } catch {
@@ -324,7 +463,7 @@ export function markConversationUnread(conversationId: string, updatedAt: number
   lastSeenMap[conversationId] = updatedAt - 1;
   persistToStorage();
   notifySubscribers();
-  void syncReadState(conversationId);
+  void syncReadState(conversationId, "sync the unread mark");
 }
 
 /**
@@ -345,7 +484,7 @@ export function markConversationRead(conversationId: string, updatedAt: number):
   if (!hadOverride && !advanced) return;
   persistToStorage();
   notifySubscribers();
-  void syncReadState(conversationId);
+  void syncReadState(conversationId, "sync the read mark");
 }
 
 /**
@@ -365,20 +504,6 @@ export function useUnseenTick(enabled = true): number {
     version,
     version,
   );
-}
-
-function subscribeToReadState(onChange: () => void): () => void {
-  subscribers.add(onChange);
-  return () => subscribers.delete(onChange);
-}
-
-/**
- * Returns `read()`, re-evaluated on read-state mirror writes. Unlike
- * `useUnseenTick`, a write re-renders the caller only when the result changes,
- * so `read` must return a primitive or an otherwise stable value.
- */
-export function useReadStateSnapshot<T>(read: () => T): T {
-  return useSyncExternalStore(subscribeToReadState, read, read);
 }
 
 export function useConversationReadState(
@@ -467,18 +592,17 @@ export function useMarkConversationSeen(
   // the id alone: a poll bumping `updatedAt` while the thread stays
   // open must NOT re-clear an override the user just set on it.
   //
-  // The very first mount is skipped: an initial page load / reload while
-  // sitting on a thread must NOT clear the hydrated explicit-unread
-  // override (otherwise the dot you set silently vanishes on refresh).
-  // ChatPage stays mounted across in-app /c/:id navigations, so this ref
-  // only resets on a real reload — genuine reopens (the id changing while
-  // mounted) still clear, matching "reopen = read".
+  // Preserve unread on a real page load/reload, but not when navigating from
+  // another page mounts a fresh chat view. The shell distinguishes that open
+  // from a reload even when the previous page had no chat mounted.
   const isInitialMount = useRef(true);
   useEffect(() => {
     const wasInitial = isInitialMount.current;
     isInitialMount.current = false;
     if (!conversationId) return;
-    if (wasInitial) return;
+    if (wasInitial && conversationOpenedByNavigation !== conversationId) return;
+    if (conversationOpenedByNavigation === conversationId)
+      conversationOpenedByNavigation = undefined;
     clearUnreadOverride(conversationId);
   }, [conversationId]);
 

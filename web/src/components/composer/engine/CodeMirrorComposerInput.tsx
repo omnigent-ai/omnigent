@@ -49,6 +49,7 @@ import {
   stripQuoteMarks,
 } from "@/lib/replyDraftDocument";
 import { cn } from "@/lib/utils";
+import { useComposerPresentation } from "@/shell/composerPresentation";
 
 import type {
   ComposerEditorSurface,
@@ -60,6 +61,7 @@ import type {
   ComposerTokenAt,
 } from "./composerInput";
 import { killStops, readlineKeys } from "./codeMirrorReadline";
+import { byWordBinding } from "./codeMirrorWords";
 
 /** What the editor takes from the app, handed in by the loader. */
 export interface CodeMirrorComposerEnvironment {
@@ -495,11 +497,11 @@ function bindsControlOption(binding: KeyBinding): boolean {
  * CodeMirror's editing keys, minus two kinds. Enter would insert a newline before the composer
  * decides to send; an unclaimed Enter still inserts one through the browser's own input
  * handling. And no Control+Option chord, such as the macOS Emacs keymap's ⌃⌥H, is claimed.
+ * The word keys stop at word boundaries inside Chinese and Japanese text.
  */
-export const COMPOSER_EDITING_KEYMAP: readonly KeyBinding[] = [
-  ...historyKeymap,
-  ...standardKeymap,
-].filter((binding) => binding.key !== "Enter" && !bindsControlOption(binding));
+export const COMPOSER_EDITING_KEYMAP: readonly KeyBinding[] = [...historyKeymap, ...standardKeymap]
+  .filter((binding) => binding.key !== "Enter" && !bindsControlOption(binding))
+  .map(byWordBinding);
 
 /** Find, next and previous. Not Mod-d or Mod-Shift-l, which select occurrences. */
 export const COMPOSER_SEARCH_KEYMAP: readonly KeyBinding[] = searchKeymap.filter((binding) =>
@@ -751,6 +753,8 @@ function CodeMirrorComposer({
   const latest = useRef(props);
   const fieldsetDisabled = useFieldsetDisabled(hostRef);
   const disabled = props.disabled === true || fieldsetDisabled;
+  // Only the floating panel's prompt has its own find; elsewhere ⌘F stays the window's find bar.
+  const findable = useComposerPresentation().kind === "floating";
   useLayoutEffect(() => {
     latest.current = props;
   });
@@ -836,9 +840,13 @@ function CodeMirrorComposer({
           ),
           readlineKeys(environment.mac),
           keymap.of(COMPOSER_EDITING_KEYMAP),
-          search({ top: true, literal: true, createPanel: composerFindPanel }),
-          composerFindTheme,
-          keymap.of(COMPOSER_SEARCH_KEYMAP),
+          findable
+            ? [
+                search({ top: true, literal: true, createPanel: composerFindPanel }),
+                composerFindTheme,
+                keymap.of(COMPOSER_SEARCH_KEYMAP),
+              ]
+            : [],
           compartments.history.of(history()),
           EditorView.lineWrapping,
           EditorState.transactionFilter.of((transaction) =>
@@ -889,7 +897,7 @@ function CodeMirrorComposer({
       viewRef.current = null;
       surfaceRef.current = null;
     };
-  }, [compartments, environment]);
+  }, [compartments, environment, findable]);
   // React re-attaches the surface when the forwarded ref changes, as for a textarea.
   useImperativeHandle(forwardedRef, () => surfaceRef.current!, []);
 

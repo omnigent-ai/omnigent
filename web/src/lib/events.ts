@@ -247,6 +247,8 @@ export interface ElicitationRequest {
    * structured command details that let the UI render the approval
    * without dumping the full Codex JSON-RPC payload.
    */
+  /** Working directory the gated tool runs in, when the producer sent one (Claude prompts). */
+  cwd?: string | null;
   codexCommand?: {
     command: string;
     cwd: string | null;
@@ -1004,7 +1006,7 @@ export interface SessionSupersededEvent {
   /** The conversation id to redirect to. */
   targetConversationId: string;
   /** Why the session was superseded. */
-  reason: "clear" | "rewind";
+  reason: "clear" | "rewind" | "role_restart";
 }
 
 /**

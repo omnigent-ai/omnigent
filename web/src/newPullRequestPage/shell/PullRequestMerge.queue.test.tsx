@@ -1,6 +1,6 @@
-// The Merge section through the session's host: a queue's base offers Add to Merge Queue at the
-// shown head, a queued PR offers Remove from Queue, and a host without the queue merges. A merge
-// whose answer was lost offers Check Again, and nothing merges until a read answers.
+// The Merge section through the session's host: a queue's base offers Add to merge queue at the
+// shown head, a queued PR offers Remove from queue, and a host without the queue merges. A merge
+// whose answer was lost offers Check again, and nothing merges until a read answers.
 
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -116,11 +116,11 @@ function renderMerge(prUrl: string = PR_URL) {
   return client;
 }
 
-/** Press Add to Merge Queue, then confirm in the dialog it opens. */
+/** Press Add to merge queue, then confirm in the dialog it opens. */
 async function addAndConfirm() {
-  fireEvent.click(await screen.findByRole("button", { name: "Add to Merge Queue" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Add to merge queue" }));
   const dialog = await screen.findByRole("dialog");
-  fireEvent.click(within(dialog).getByRole("button", { name: "Add to Merge Queue" }));
+  fireEvent.click(within(dialog).getByRole("button", { name: "Add to merge queue" }));
   return dialog;
 }
 
@@ -149,7 +149,7 @@ describe("a base that merges through a queue, where the host serves it", () => {
     host.served = new Set(["getMergeOptions", ...QUEUE_METHODS]);
     answerReads(queueAnswer());
     renderMerge();
-    fireEvent.click(await screen.findByRole("button", { name: "Add to Merge Queue" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Add to merge queue" }));
     const dialog = await screen.findByRole("dialog");
     expect(within(dialog).getByText("Add pull request #7 to the merge queue?")).toBeInTheDocument();
     expect(dialog).toHaveTextContent(
@@ -172,7 +172,7 @@ describe("a base that merges through a queue, where the host serves it", () => {
           },
     );
     renderMerge();
-    fireEvent.click(await screen.findByRole("button", { name: "Add to Merge Queue" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Add to merge queue" }));
     expect(await screen.findByRole("dialog")).toHaveTextContent(
       "into main with the queue’s merge method once its checks pass.",
     );
@@ -205,8 +205,8 @@ describe("a base that merges through a queue, where the host serves it", () => {
     expect(
       await screen.findByText("In the merge queue · Position 1 · Waiting for checks"),
     ).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Remove from Queue" }));
-    expect(await screen.findByRole("button", { name: "Add to Merge Queue" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Remove from queue" }));
+    expect(await screen.findByRole("button", { name: "Add to merge queue" })).toBeInTheDocument();
     await expect(sent()).resolves.toEqual([["dequeuePullRequest", { prUrl: PR_URL }]]);
   });
 
@@ -223,7 +223,7 @@ describe("a base that merges through a queue, where the host serves it", () => {
       "This pull request is already in the merge queue.",
     );
     host.write.mockRejectedValueOnce(new PullRequestMaybeSentError(new TypeError("dropped")));
-    fireEvent.click(within(dialog).getByRole("button", { name: "Add to Merge Queue" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Add to merge queue" }));
     await waitFor(() =>
       expect(screen.getByRole("alert")).toHaveTextContent(
         "The app couldn’t tell whether GitHub added this pull request to the merge queue.",
@@ -235,7 +235,7 @@ describe("a base that merges through a queue, where the host serves it", () => {
     host.served = new Set(["getMergeOptions", ...QUEUE_METHODS]);
     answerReads(queueAnswer());
     const client = renderMerge();
-    await screen.findByRole("button", { name: "Add to Merge Queue" });
+    await screen.findByRole("button", { name: "Add to merge queue" });
     // The read that checks the add waits, then fails.
     const queueReads: { resolve: (answer: unknown) => void; reject: (error: Error) => void }[] = [];
     host.read.mockImplementation((_conversationId: string, method: string) =>
@@ -274,7 +274,7 @@ describe("a base that merges through a queue, where the host serves it", () => {
     host.served = new Set(["getMergeOptions", ...QUEUE_METHODS]);
     answerReads(queueAnswer());
     renderMerge();
-    await screen.findByRole("button", { name: "Add to Merge Queue" });
+    await screen.findByRole("button", { name: "Add to merge queue" });
     let loseAnswer: (error: Error) => void = () => {};
     host.write.mockImplementationOnce(
       () =>
@@ -298,7 +298,7 @@ describe("a base that merges through a queue, where the host serves it", () => {
     answerReads(queueAnswer({ queued: true, position: 3, state: "QUEUED" }));
     renderMerge();
     expect(await screen.findByText("In the merge queue · Position 3 · Queued")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Remove from Queue" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Remove from queue" })).toBeNull();
   });
 });
 
@@ -316,7 +316,7 @@ describe("the merge queue where the host doesn't serve it", () => {
     answerReads({ object: "session.github.merge_queue", pr_url: PR_URL, enabled: "yes" });
     renderMerge();
     expect(await screen.findByRole("button", { name: "Squash and merge" })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Add to Merge Queue" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Add to merge queue" })).toBeNull();
   });
 });
 
@@ -353,23 +353,23 @@ describe("a merge whose answer was lost", () => {
     return dialog;
   }
 
-  it("offers Check Again in the dialog, which keeps the hold until a read answers", async () => {
+  it("offers Check again in the dialog, which keeps the hold until a read answers", async () => {
     renderMerge();
     const dialog = await mergeAndLoseAnswer();
     expect(within(dialog).getByRole("button", { name: "Squash and merge" })).toBeDisabled();
 
-    fireEvent.click(within(dialog).getByRole("button", { name: "Check Again" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Check again" }));
     expect(
       await within(dialog).findByText(/Couldn’t read the pull request just now/),
     ).toBeInTheDocument();
     expect(unconfirmedStateChangeHolds(PR_URL, "pull_request_close")).toBe(true);
 
     readPullRequest = openPullRequest;
-    fireEvent.click(within(dialog).getByRole("button", { name: "Check Again" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Check again" }));
     await waitFor(() =>
       expect(unconfirmedStateChangeHolds(PR_URL, "pull_request_close")).toBe(false),
     );
-    expect(within(dialog).queryByRole("button", { name: "Check Again" })).toBeNull();
+    expect(within(dialog).queryByRole("button", { name: "Check again" })).toBeNull();
     expect(host.write).toHaveBeenCalledTimes(1);
   });
 
@@ -384,24 +384,24 @@ describe("a merge whose answer was lost", () => {
     );
   }
 
-  it("starts the next lost merge's Check Again fresh, after a page read settled the last", async () => {
+  it("starts the next lost merge's Check again fresh, after a page read settled the last", async () => {
     renderMerge();
     const dialog = await mergeAndLoseAnswer();
-    fireEvent.click(within(dialog).getByRole("button", { name: "Check Again" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Check again" }));
     await within(dialog).findByText(/Couldn’t read the pull request just now/);
 
-    // The page's own read settles the hold, without Check Again.
+    // The page's own read settles the hold, without Check again.
     await act(async () => {
       await readSettlingMerge(PR_URL, openPullRequest);
     });
-    expect(within(dialog).queryByRole("button", { name: "Check Again" })).toBeNull();
+    expect(within(dialog).queryByRole("button", { name: "Check again" })).toBeNull();
 
     await mergeAgainAndLoseAnswer(dialog);
-    expect(within(dialog).getByRole("button", { name: "Check Again" })).toBeEnabled();
+    expect(within(dialog).getByRole("button", { name: "Check again" })).toBeEnabled();
     expect(within(dialog).queryByText(/Couldn’t read the pull request just now/)).toBeNull();
   });
 
-  it("keeps a Check Again that answers after its hold settled off the next hold", async () => {
+  it("keeps a Check again that answers after its hold settled off the next hold", async () => {
     renderMerge();
     const dialog = await mergeAndLoseAnswer();
     let failRead: (error: Error) => void = () => {};
@@ -409,7 +409,7 @@ describe("a merge whose answer was lost", () => {
       new Promise((_resolve, reject) => {
         failRead = reject;
       });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Check Again" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Check again" }));
 
     // The page's read settles the hold, and the next merge's answer is lost, while that check runs.
     await act(async () => {
@@ -418,21 +418,21 @@ describe("a merge whose answer was lost", () => {
     await mergeAgainAndLoseAnswer(dialog);
     await act(async () => failRead(new Error("offline")));
 
-    expect(within(dialog).getByRole("button", { name: "Check Again" })).toBeEnabled();
+    expect(within(dialog).getByRole("button", { name: "Check again" })).toBeEnabled();
     expect(within(dialog).queryByText(/Couldn’t read the pull request just now/)).toBeNull();
   });
 
-  it("keeps Check Again in the Merge section once the dialog is closed", async () => {
+  it("keeps Check again in the Merge section once the dialog is closed", async () => {
     renderMerge();
     const dialog = await mergeAndLoseAnswer();
     fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 
     readPullRequest = openPullRequest;
-    fireEvent.click(screen.getByRole("button", { name: "Check Again" }));
+    fireEvent.click(screen.getByRole("button", { name: "Check again" }));
     await waitFor(() =>
       expect(unconfirmedStateChangeHolds(PR_URL, "pull_request_close")).toBe(false),
     );
-    expect(screen.queryByRole("button", { name: "Check Again" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Check again" })).toBeNull();
   });
 });

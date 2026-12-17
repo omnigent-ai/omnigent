@@ -83,6 +83,9 @@ reuse it when you retry, so the change applies once; a `create` without `id`
 gets an ID derived from it.
 
 - `CONFLICT`: the record changed since you read it. Read it again and retry.
+- `NOT_FOUND`: no live record has that ID. A bad `if_version` on such a record also gets `NOT_FOUND`.
+- `INVALID_ARGUMENT` about `if_version`: the token is malformed, or it belongs to another record. Take
+  it from the `version` field of this record as you read it.
 - `CONSTRAINT_VIOLATION`: the write would break a rule; `details.constraint`
   names it. Data that already breaks a rule can still be edited toward it.
 - `INVALID_ARGUMENT` with `details.path`: the value does not match its schema.
@@ -93,88 +96,39 @@ Do not edit or delete records unless the person asks or an action says so.
 
 ## Building or changing the space
 
-1. For an existing space, read the published revision with
-   `sys_space_revision_get` and change it.
-2. Upload a revision with `sys_space_revision_create`: `html`, `sdk_version`
-   `1`, `capabilities`, `collections`, and optionally `guide`, `constraints`
-   and `actions`. To change part of an existing revision, send
-   `base_revision_id` and `edits` instead of `html`; every field you leave out
-   is carried over from the base. An edit is `{old, new}`, where `old` must
-   appear exactly once (add surrounding text until it does), or
-   `{start, end, new}`, which replaces the text between two markers that each
-   appear once and keeps the markers. Edits apply in order; a failed one names
-   itself (`details.edit`, `details.reason`) and nothing is created. Prefer
-   edits for a large page: they are smaller and cannot change the rest by
-   accident. An uploaded revision is your draft: only you can read it, publish
-   it or build on it, and another editor's drafts are not found. Build on the
-   published revision or one of your own.
-3. Publish it with `sys_space_publish`, passing the space's current `version`
-   from `sys_space_get` as `if_version` (`null` for its first publication). A
-   stale version fails with `CONFLICT`: another editor published meanwhile, so
-   read the new revision and rebuild your change on it. Publishing keeps the
-   records.
-4. On a new space's first build, rename it once with `sys_space_rename` to a
-   short name for what you built (at most 120 characters); it starts as
-   "Untitled space", a template's name or words from the description. After
-   that, keep the name unless the person asks for a new one. Then tell the
-   person what you built and what they could ask for next.
+To make a new space, call `sys_space_create` and leave `session_id` out. The space then shows
+beside your session, and its actions and replies reach you. Pass `null` only when the person asks for a
+space that no session shows: its actions and replies then start a new session.
 
-For a new space, seed clearly labeled synthetic sample data so it works right
-away (from the page on first load, or with `sys_space_records`). Do not use
-real data unless the person gives it to you.
+First build, in order:
 
-### What a revision declares
+1. Call `sys_space_describe`. It says whether anything is published yet and, when it is, returns the
+   guide, the collections, the rules and the declared actions.
+2. Read `references/sdk.md`, `references/revisions.md` and `references/design.md` before writing the page.
+   Upload a revision with `sys_space_revision_create`: `html` (one self-contained page), `sdk_version` `1`,
+   `capabilities`, `collections`, and optionally `actions`, `guide`, `constraints`, `collection_scopes`,
+   `collection_defaults` and `automation`. `references/example-page.html` is a complete, working page to
+   start from: it puts `class="omni-page"` on `<body>` and uses the design kit (`omni-button`, `omni-row`,
+   `omni-error`, `omni-working`, tokens such as `var(--omni-text)`), so it follows the viewer's light or dark
+   scheme with no extra work. Its leading comment gives the capabilities, collection and action it needs.
+   To preview it locally, read `references/local-preview.md`.
+3. Publish with `sys_space_publish`. Pass `if_version` `null` only for a space's first publication. Once a
+   space is published, pass the `version` from `sys_space_get`: `null` fails with `CONFLICT` saying the space
+   is already published, and a stale version fails with `CONFLICT` too (another editor published meanwhile).
+   Read the new revision and rebuild your change on it. Publishing keeps the records.
+4. Seed clearly labeled synthetic sample data so the space works on first load, with `sys_space_records`.
+   Do not use real data unless the person gives it to you.
+5. On a new space's first build, rename it once with `sys_space_rename` to a short name for what you built
+   (at most 120 characters; it starts as "Untitled space" or a template's name). Then tell the person what
+   you built and what they could ask for next.
 
-- `capabilities`: only what the page uses, from `data.read`, `data.write` and
-  `sessions.read`. Actions need no capability, only an entry in `actions`.
-  Your own writes with `sys_space_records` also need the published revision to
-  declare `data.write`, even when the page itself only reads.
-- `collections`: collection name (`[a-z0-9][a-z0-9_-]*`, at most 16) to the
-  JSON Schema each record must match. Supported keywords: `type`,
-  `properties`, `required`, `additionalProperties`, `items`, `enum`,
-  `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `minLength`,
-  `maxLength`, `minItems`, `maxItems`, `minProperties`, `maxProperties`,
-  `title`, `description`, `default` and `$schema`. `format`, `pattern`, `$ref`
-  and combinators such as `oneOf` are refused; leave them out and keep the
-  other checks. A published collection's schema cannot change: add a new
-  collection instead.
-- `collection_scopes` (optional): `{name: "viewer"}` for collections where each
-  person keeps their own records (progress, notes, settings); others are
-  `"shared"`, one set everyone reads. Anyone who can view the space writes their
-  own viewer records, and no one else, the owner included, reads them; the page
-  and the SDK use them like any collection. A scope can't change once published.
-  Rules apply within one viewer's records, and a `reference` must stay within
-  one scope. Your own `sys_space_records` calls reach only your viewer records.
-- `collection_defaults` (optional): `{"<collection>": [{"id", "value"}]}`, the
-  records someone who uses the space as a template starts with (shared
-  collections only). They must match the schemas and keep the rules, and a
-  reference must point at another default. A template's live records are never
-  shared with its users: put what they should start with here.
-- `constraints`: rules across records, each with a `name`, a `kind` and an
-  optional `message` shown when a write breaks it:
-  - `max_records`: `collection`, `max`, optional `where` (`{field: value}`).
-  - `unique`: `collection`, `fields` (1–3 top-level fields).
-  - `reference`: `collection`, `field`, `target` (a collection), `on_delete`
-    `restrict`, `cascade` or `unset`.
-
-  Rules keep their state in one 30 KiB record: about 30 bytes plus the record
-  ID for each value a `unique` rule holds, and, while a write runs, that
-  write's record. So a `unique` rule's collection fits fewer records than its
-  limit when IDs are long, and one record in a ruled collection must stay well
-  under 30 KiB; past that a write fails as over capacity. Keep IDs short there.
-- `actions`: what a person can ask the space session for, each
-  `{"name", "description", "params"}`. `name` is like `run_card`;
-  `description` tells the agent what to do; `params` is an optional JSON Schema.
-- `guide`: Markdown for agents: what the collections mean, conventions and
-  common tasks.
-- `automation` (optional): `{"name", "prompt", "schedule"}`, the automation
-  the space's ⋯ menu offers under **Create automation**, for work that
-  should run on a schedule (refreshing data, a daily scan). The viewer reviews
-  and saves it. Write `prompt` for the agent that runs it, without naming the
-  space: Omnigent adds the space's name, ID and the space skill
-  instruction. `schedule` is an optional RRULE such as
-  `FREQ=WEEKLY;BYDAY=MO;BYHOUR=8;BYMINUTE=0`. Prefer this to an automation
-  button on the page.
+To change a published space, read its revision with `sys_space_revision_get` and change that. A derived
+revision sends `base_revision_id` with `edits` instead of `html`: every field you leave out is carried over
+from the base, including the page when there are no edits. An edit is `{old, new}`, where `old` must appear
+exactly once (add surrounding text until it does), or `{start, end, new}`, which replaces the text between
+two markers that each appear once and keeps the markers. Edits apply in order; a failed one names itself
+(`details.edit`, `details.reason`) and nothing is created. Prefer edits for a large page. An uploaded
+revision is your draft: only you can read, publish or build on it, and another editor's drafts are not found.
 
 ### Rules for the page
 
@@ -199,12 +153,14 @@ sessions once they allow it) must stay in the page.
 And:
 
 - Every data call goes to the server and can take a second or more. From the
-  click until the call returns, disable the control and show a pending state (an
-  added item appears as "Adding…" at once), then update the page from the
-  returned record. Show failures next to the item with a retry.
+  click until the call returns, disable the control with `aria-busy="true"` and show a pending state (an
+  added item appears as "Adding…" at once, in an `omni-working` row), then update the page from the
+  returned record. Show failures next to the item with a retry, in an `omni-error` line.
 - Pick up other people's changes with `collection.watch`, not tight polling.
 - A snapshot with `cached: true` is the page read on an earlier load, shown at once while
   a fresh read runs. Never create records because something is missing from it.
+- Show the last outcome on load: `client.agent.watch(render)` with no `actionIds` follows the
+  viewer's recent actions, so a reloaded page shows them again. See the example reference.
 - For an action, follow it with `client.agent.watch`. Keep a spinner only while
   its status is `pending`, `queued`, `running` or `needs_input`. `done`,
   `failed`, `cancelled`, `finished_unreported` and `interrupted` mean it ended,
@@ -220,252 +176,17 @@ And:
   every control that requests an action; the SDK disables them for people
   without that access and shows why.
 
-## SDK reference
+## Reference files
 
-`window.omnigent` is defined before the page's scripts run. Types below are
-TypeScript; every promise rejects with an `OmnigentError`.
+Read these with `read_skill_file` (`skill_name` `space`) when you need them:
 
-```ts
-window.omnigent.connect(options?: { timeoutMs?: number }): Promise<Client>
-window.omnigent.isOmnigentError(error: unknown): boolean
-
-interface Client {
-  context: {
-    app: { id: string; name: string };
-    revisionId: string;
-    viewer: { id: string; displayName: string | null }; // opaque, per space; name may be null
-    permissions: { writeData: boolean; publish: boolean };
-    preview: boolean; // template preview: data in memory, actions off
-  };
-  capabilities: string[];
-  hasCapability(capability: string): boolean;
-  can(requirement: "write" | "action"): boolean;
-  data: { collection(name: string): Collection };
-  agent: Agent;
-  navigation: Navigation;
-  sessions: Sessions; // needs the sessions.read capability
-  ui: {
-    colorScheme: "light" | "dark";
-    blockedReason(requirement: "write" | "action"): string | null;
-  };
-  dispose(): void;
-}
-
-// Every call also takes { signal?: AbortSignal; timeoutMs?: number } in its options.
-interface Collection {
-  get(id: string): Promise<Doc | null>;
-  list(page?: { limit?: number /* 1–100 */; cursor?: string }):
-    Promise<{ items: Doc[]; nextCursor: string | null }>;
-  create(value: Json, options?: { id?: string; idempotencyKey?: string }): Promise<Doc>;
-  replace(id: string, value: Json, options: { ifVersion: string; idempotencyKey?: string }):
-    Promise<Doc>; // the whole value, not a merge
-  delete(id: string, options: { ifVersion: string; idempotencyKey?: string }):
-    Promise<{ id: string; version: string; deleted: true }>;
-  // Polls the first page; calls listener with each snapshot, starting with "loading" or,
-  // when an earlier load read this page, a "live" one with cached: true.
-  watch(listener: (snapshot: {
-    status: "loading" | "live" | "reconnecting" | "stale";
-    items: Doc[]; nextCursor: string | null; updatedAt: string | null;
-    error: OmnigentError | null; cached?: boolean;
-  }) => void, options?: { intervalMs?: number /* ≥ 1000 */; limit?: number }):
-    { dispose(): void };
-}
-
-interface Doc {
-  id: string; value: Json; version: string; // pass version back as ifVersion
-  createdAt: string; updatedAt: string; // ISO 8601
-  createdBy: string; updatedBy: string;
-}
-
-interface Agent {
-  // Call from a click handler inside the page; needs Can edit access.
-  // Retry an unknown outcome with { idempotencyKey: error.operationId }: it answers from
-  // the first request instead of running the action twice.
-  request(action: string, params?: object, options?: { idempotencyKey?: string }):
-    Promise<{ actionId: string; delivery: "sent" | "starting" | "merged" }>;
-  progress(actionIds?: string[]): Promise<{ items: ActionProgress[] }>;
-  // The listener comes first and the IDs go in options. Each snapshot lists every
-  // watched action: find yours in snapshot.items by id. Not an async iterator.
-  watch(listener: (snapshot: {
-    status: "loading" | "live" | "reconnecting" | "stale";
-    items: ActionProgress[]; updatedAt: string | null; error: OmnigentError | null;
-  }) => void, options?: { actionIds?: string[]; intervalMs?: number }):
-    { dispose(): void; refresh(): void };
-}
-
-interface ActionProgress {
-  id: string; // the actionId from request
-  status: string; // pending, queued, running, needs_input, done, failed, cancelled,
-                  // finished_unreported, interrupted, not_found
-  reason: string | null; action: string | null; params: object | null;
-  summary: string | null; // the agent's Markdown summary
-  sessionId: string | null; sessionIds: string[];
-}
-
-// Each opens a page after a click inside the app; display "tab" (default) or "page", and
-// "panel" for newSession and openSession only. newAutomation opens the New automation
-// dialog over the space for the viewer to review and save, whatever display says.
-// openSession with "panel" shows the space beside that session; its actions still go to the
-// viewer's space session. A newSession prompt is a draft the viewer reads before sending (in
-// the composer, or in the Create session menu when the space fills the screen), so write it
-// for them to read.
-// The viewer's own sessions, newest first. The first call asks the viewer to allow it.
-interface Sessions {
-  readonly canList: boolean; // false without sessions.read
-  list(params?: { limit?: number /* 1–100 */; after?: string }): Promise<{
-    items: { id: string; title: string; status: string; harness?: string; agentName?: string;
-             createdAt: number | null; updatedAt: number | null; unread: boolean;
-             needsInput: boolean; backgroundWork: boolean }[];
-    nextCursor: string | null; // pass as `after` for the next page
-  }>;
-  // Sessions waiting for the viewer's answer (a question or a permission approval), the ones the
-  // Inbox lists. Only which session and what kind: never the question, its options or the answer.
-  pendingInput(): Promise<{ items: PendingInput[] }>;
-  // Calls `listener` now and on every change, including answers given in the session or the
-  // Inbox. `onError` hears a failed start, such as PERMISSION_DENIED; nothing retries it, so
-  // subscribe again to try again. Returns an unsubscribe.
-  onPendingInputChange(listener: (items: PendingInput[]) => void,
-                       onError?: (error: OmnigentError) => void): () => void;
-  // After a click in the space: Omnigent opens the session's own answer UI beside `anchor`, draws
-  // it and takes the answer itself; the space cannot answer. Resolves when it closes.
-  showPendingInput(sessionId: string, options: { anchor: Element }):
-    Promise<{ answered: boolean }>; // true once the session no longer waits
-}
-
-interface PendingInput {
-  sessionId: string;
-  kind: "question" | "permission" | "other";
-  count: number; // prompts waiting
-  since: number; // when the session last changed, the clock of `list`'s updatedAt
-}
-
-interface Navigation {
-  newSession(params?: { prompt?: string; display?: string }): Promise<{ opened: true }>;
-  openSession(sessionId: string, options?: { display?: string }): Promise<{ opened: true }>;
-  newAutomation(params: { name: string; prompt: string; schedule?: string; display?: string }):
-    Promise<{ opened: true }>;
-}
-
-interface OmnigentError extends Error {
-  code: string; // CONFLICT, CONSTRAINT_VIOLATION, NOT_FOUND, PERMISSION_DENIED,
-                // INVALID_ARGUMENT, UNAVAILABLE, REVISION_CHANGED, ...
-  retryable: boolean;
-  operationId?: string; // for a write or action request: pass it back as idempotencyKey
-  requestId?: string; // for logs; keep it out of messages
-}
-```
-
-`REVISION_CHANGED` means a new version was published; reload the page. For a
-write that failed with `UNAVAILABLE`, retry with `idempotencyKey` set to the
-error's `operationId`.
-
-## Example page
-
-A list with an add field and one action button that follows its action. Upload
-it with `capabilities` `["data.read", "data.write"]`, collection
-`{"ideas": {"type": "object", "required": ["title"], "additionalProperties":
-false, "properties": {"title": {"type": "string", "minLength": 1,
-"maxLength": 200}}}}` and action `{"name": "summarize", "description":
-"Summarize the ideas; put the summary on the action."}`.
-
-```html
-<!DOCTYPE html>
-<html>
-<head>
-<meta charset="utf-8">
-<style>
-  body { font: 14px system-ui, sans-serif; margin: 16px; }
-  .pending { opacity: 0.6; }
-  .error { color: #b00020; }
-</style>
-</head>
-<body>
-<h1>Ideas</h1>
-<input id="title" placeholder="New idea" data-omnigent-requires="write">
-<button type="button" id="add" data-omnigent-requires="write">Add</button>
-<p id="error" class="error" role="alert"></p>
-<ul id="list"></ul>
-<button type="button" id="summarize" data-omnigent-requires="action">Summarize</button>
-<p id="status" role="status"></p>
-<script>
-(async () => {
-  const $ = (id) => document.getElementById(id);
-  const OPEN = ["pending", "queued", "running", "needs_input"];
-  const client = await window.omnigent.connect();
-  const ideas = client.data.collection("ideas");
-  let docs = [];
-  const adding = [];
-
-  function render() {
-    const rows = docs.map((doc) => {
-      const li = document.createElement("li");
-      li.textContent = doc.value.title;
-      li.dataset.omnigentRef = "ideas/" + doc.id;
-      li.dataset.omnigentLabel = doc.value.title;
-      return li;
-    });
-    for (const title of adding) {
-      const li = document.createElement("li");
-      li.className = "pending";
-      li.textContent = title + " (Adding…)";
-      rows.push(li);
-    }
-    $("list").replaceChildren(...rows);
-  }
-
-  ideas.watch((snapshot) => {
-    if (snapshot.status === "live") {
-      docs = snapshot.items;
-      render();
-    }
-  });
-
-  async function add() {
-    const title = $("title").value.trim();
-    if (!title) return;
-    $("title").value = "";
-    adding.push(title);
-    render();
-    try {
-      const doc = await ideas.create({ title });
-      docs = [...docs.filter((item) => item.id !== doc.id), doc];
-      $("error").textContent = "";
-    } catch (error) {
-      $("error").textContent = "Could not add “" + title + "”: " + error.message;
-    } finally {
-      adding.splice(adding.indexOf(title), 1);
-      render();
-    }
-  }
-  $("add").addEventListener("click", add);
-  $("title").addEventListener("keydown", (event) => {
-    if (event.key === "Enter") add();
-  });
-
-  let following = null;
-  $("summarize").addEventListener("click", async () => {
-    $("summarize").disabled = true;
-    $("status").textContent = "Requesting…";
-    try {
-      const { actionId } = await client.agent.request("summarize", {});
-      if (following) following.dispose();
-      following = client.agent.watch((snapshot) => {
-        const progress = snapshot.items.find((item) => item.id === actionId);
-        if (!progress) return;
-        const open = OPEN.includes(progress.status);
-        $("summarize").disabled = open;
-        $("status").textContent = open
-          ? progress.status + "…"
-          : progress.status + (progress.summary ? ": " + progress.summary : "");
-        if (!open) following.dispose();
-      }, { actionIds: [actionId] });
-    } catch (error) {
-      $("status").textContent = "Could not request it: " + error.message;
-      $("summarize").disabled = false;
-    }
-  });
-})();
-</script>
-</body>
-</html>
-```
+- `references/sdk.md`: the `window.omnigent` SDK, its types and how each part behaves. Read it before
+  writing a page's script.
+- `references/revisions.md`: what a revision declares (capabilities, collections and their schema keywords,
+  scopes, defaults, constraints, actions, guide, automation).
+- `references/design.md`: the design kit's tokens (with the text each may carry), its classes, and the
+  pending, failed and disabled states.
+- `references/example-page.html`: a working page with a records list, an add field, an action button and
+  an on-load watch.
+- `references/templates.md`: making a template from a space: a new space made as a template, with a
+  generalized page, made-up sample data and no publishing by you. Read it when a person asks for one.

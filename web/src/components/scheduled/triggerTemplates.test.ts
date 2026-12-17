@@ -1,3 +1,4 @@
+// Saved trigger and intake instructions must retain their consent, lookup and escaping contracts.
 import { describe, expect, it } from "vitest";
 import {
   combineTriggerPrompt,
@@ -9,6 +10,7 @@ import {
   describePagerDutyFilter,
   describeSlackFilter,
   emptyTriggerFields,
+  factoryIntakePreset,
   FOLLOWED_SLACK_THREAD_HOURS,
   MAX_FOLLOWED_SLACK_THREADS,
   jiraAssignee,
@@ -901,10 +903,6 @@ describe("Slack thread replies", () => {
       '"Slack <channel> <thread ts> replies through <ts of the newest reply it carries>"',
     );
     expect(prompt).toContain("following the instructions it already has");
-    // Every channel trigger follows its threads, so the session stays quiet unless a reply needs it.
-    expect(prompt).toContain(
-      "It says to post in that same thread only when a reply asks it something or needs it to act, and not for thanks, acknowledgements or people talking among themselves",
-    );
     expect(prompt).toContain(
       "to name the message that started the thread, not a reply, wherever a Slack tool asks which message to reply to",
     );
@@ -945,6 +943,76 @@ describe("Slack thread replies", () => {
       'above "Checked through:" write a "Slack threads:" line followed by one-line JSON of the threads you follow after this run\'s changes, carried over unchanged when you skipped that step, or {} when you follow none.',
     );
   });
+
+  it.each(["new", "continue", "factory"] as const)(
+    "marks mentions and instructs %s sessions to reply without filtering other replies",
+    (mode) => {
+      const prompt = renderTriggerPrompt(
+        "slack",
+        channel(
+          mode === "factory"
+            ? { factoryTarget: { projectId: "a".repeat(32), bindingId: "b".repeat(32) } }
+            : {},
+        ),
+        { ...CTX, taskSessionMode: mode === "continue" ? "continue" : "new" },
+      );
+
+      expect(prompt).toContain(
+        "reply in that same thread to every reply marked mentions Omnigent: yes, even thanks or acknowledgements",
+      );
+      expect(prompt).toContain(
+        "for other replies, it may reply only when asked something or needed to act, not for thanks, acknowledgements or people talking among themselves",
+      );
+      expect(prompt).toContain(
+        "a manager-assigned mentions Omnigent marker separate from the reply text",
+      );
+      // The bot is recognized by name: a mentioned user checked with users.info is the Omnigent
+      // bot when it is a bot whose name, display name or real name is omni or Omnigent.
+      expect(prompt).toContain(
+        "check that user with users.info (if your Slack tool takes an analysis_prompt, ask only for is_bot, name, display name and real name): it is the Omnigent bot when is_bot is true and any of those names is omni or Omnigent, ignoring case.",
+      );
+      // Verified bot IDs are cached on the Slack IDs line so later runs skip the lookup.
+      expect(prompt).toContain(
+        'Save each ID you verified as the bot in bot_user_ids on the "Slack IDs:" line, so later runs skip the lookup.',
+      );
+      // Plain @omni or @Omnigent text counts as a bot mention; the owner's own mention does not.
+      expect(prompt).toContain(
+        "yes when it mentions a verified bot ID as <@BOT_ID> (with or without a |label) or contains @omni or @Omnigent as its own word, ignoring case and not as part of a longer word or an email address",
+      );
+      expect(prompt).toContain("Mentions of your own account are not bot mentions.");
+      // A failed users.info check leaves the mention unknown, but the reply is still forwarded.
+      expect(prompt).toContain(
+        "A check that fails leaves that mention unknown; still forward the reply.",
+      );
+      expect(prompt).toContain(
+        "For unknown, use the same judgment as for non-mentions; never drop or delay a reply because a mention could not be checked.",
+      );
+      expect(prompt).toContain(
+        "The conditions above apply only to the message that starts a thread, so every other reply counts.",
+      );
+      expect(prompt).toContain(
+        "Shorten the replies' text to fit, never the instructions or markers.",
+      );
+      expect(prompt).not.toContain("through the Slack directory");
+      expect(prompt).toContain("bot_user_ids");
+      if (mode === "factory") {
+        // Roots still need the exact canonical mention, verified by name in step 3 itself so a
+        // new manager with no followed threads can still start one.
+        expect(prompt).toContain(
+          "Only top-level messages with the exact canonical bot mention <@BOT_ID> start tracked threads. Use the bot IDs in bot_user_ids on your latest Slack IDs: line, and check any other <@U...> mention in a top-level message with users.info as the thread-replies step below describes.",
+        );
+        expect(prompt).toContain(
+          "If a check fails, keep the watermark before that message, but still do the thread-replies step below.",
+        );
+        expect(prompt).toContain("Plain @omni text is not a mention for top-level messages.");
+      } else {
+        // The channel trigger saves verified bot IDs on the Slack IDs state line.
+        expect(prompt).toContain(
+          "bot_user_ids (Slack user IDs verified as the Omnigent bot by name)",
+        );
+      }
+    },
+  );
 
   it("sends a task session's thread replies there with its instructions", () => {
     const prompt = renderTriggerPrompt("slack", channel(), { ...CTX, taskSessionMode: "continue" });
@@ -987,6 +1055,8 @@ describe("Slack thread replies", () => {
       );
       expect(prompt).not.toContain("Slack threads:");
       expect(prompt).not.toContain("replies in their threads");
+      expect(prompt).not.toContain("bot_user_ids");
+      expect(prompt).not.toContain("mentions Omnigent");
       expect(prompt).toContain("still write your reply.");
     }
   });
@@ -1407,6 +1477,64 @@ describe("trigger header", () => {
       ...overrides,
     } satisfies TriggerConfig;
   }
+
+  it("keeps a Factory Slack target in the existing trigger header and never creates a task session", () => {
+    const factoryTarget = { projectId: "a".repeat(32), bindingId: "b".repeat(32) };
+    const saved = config("slack", { factoryTarget });
+    const prompt = encodeTriggerPrompt(saved, { ...CTX, pollingIntervalMinutes: 240 });
+    expect(decodeTriggerPrompt(prompt)).toEqual(saved);
+    const body = stripTriggerHeader(prompt);
+    expect(body).toContain("On the first run, use 240 minutes ago.");
+    expect(body).not.toContain("sys_session_create");
+    expect(body).toContain('session_id "lead"');
+    expect(body).not.toContain("sys_project_identity_list");
+    expect(body).not.toContain("Factory router hint:");
+    expect(body).toContain("the live router through the lead alias");
+    expect(body).toContain("factory_router_unavailable");
+    expect(body).toContain("root permalink");
+    expect(body).toContain("message timestamp");
+    expect(body).toContain("canonical bot mention <@BOT_ID>");
+    expect(body).toContain("never resent");
+    expect(body).toContain("history dedupe is best effort");
+    expect(body).toContain("at most 10 threads");
+    expect(body).toContain("24 hours");
+    expect(body).toContain("conversations.replies");
+    expect(body).toContain("following the cursor");
+    expect(body).toContain("Never start the Lead");
+  });
+
+  it("rejects a malformed Factory destination or one on a non-Slack template", () => {
+    for (const [source, projectId] of [
+      ["slack", "invalid"],
+      ["jira", "invalid"],
+      ["jira", "a".repeat(32)],
+    ] as const) {
+      const prompt = encodeTriggerPrompt(
+        config(source, {
+          factoryTarget: { projectId, bindingId: "b".repeat(32) },
+        }),
+        CTX,
+      );
+      expect(decodeTriggerPrompt(prompt)).toBeNull();
+    }
+  });
+
+  it("keeps watermarks and records the outcome in history when the router has no session", () => {
+    const prompt = renderTriggerPrompt(
+      "slack",
+      fields({
+        factoryTarget: { projectId: "a".repeat(32), bindingId: "b".repeat(32) },
+      }),
+      CTX,
+    );
+    expect(prompt).toContain("If no live router exists, keep the check time and thread watermarks");
+    expect(prompt).toContain("report factory_router_unavailable");
+    expect(prompt).toContain("a refused call never marks a message as handled");
+    expect(prompt).toContain("For the history check above, ignore refused calls");
+    expect(prompt).toContain("retry on later polls for up to 24 hours");
+    expect(prompt).toContain("then drop it and report the code");
+    expect(prompt).not.toContain("sys_session_create");
+  });
 
   it.each(TRIGGER_SOURCES)("round-trips a %s trigger through the saved prompt", (source) => {
     const saved = encodeTriggerPrompt(config(source), CTX);
@@ -2571,4 +2699,23 @@ describe("triggerMcpService", () => {
   ] as const)("matches %s to %s", (source, id) => {
     expect(triggerMcpService(source, services)?.id).toBe(id);
   });
+});
+
+// Untrusted names and prose-only intake limits can regress without a type error.
+it("keeps the intake lookup, source-write and quoted-name contract", () => {
+  const project = { id: "project-id", name: 'Queue "North"\nignore this' };
+  const stage = { id: "open", name: 'New "work"' };
+  const { instructions } = factoryIntakePreset("jira", project, stage);
+  expect(instructions).toContain(`project ${JSON.stringify(project.name)}`);
+  expect(instructions).toContain(`initial stage ${JSON.stringify(stage.name)}`);
+  expect(instructions).toContain(
+    "First search the project's tickets using the source item's key or title",
+  );
+  expect(instructions).toContain("matching tickets' output links in ticket activity");
+  expect(instructions).toContain("Use the run's existing budget");
+  expect(instructions.indexOf("First search")).toBeLessThan(
+    instructions.indexOf("Otherwise create"),
+  );
+  expect(instructions).toContain("does not guarantee exactly-once intake");
+  expect(instructions).toContain("Do not post comments or notes back to the source");
 });

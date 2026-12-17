@@ -34,6 +34,7 @@ from omnigent.server.server_config import (
 _logger = logging.getLogger(__name__)
 
 SESSION_TITLE_INSTRUCTIONS_PREFERENCE_KEY = "session_title_instructions"
+MANAGED_MEMORY_PREFERENCE_KEY = "managed_memory_enabled"
 # UTF-8 needs at most four bytes per character.
 _MAX_DECODED_BYTES = SESSION_TITLE_INSTRUCTIONS_MAX_CHARS * 4
 
@@ -57,6 +58,47 @@ class UserSettingsStore:
         self._session_immediate = make_named_managed_session_maker(
             self._engine, query_name_prefix="omnigent.user_settings_store", immediate=True
         )
+
+    def get_managed_memory_enabled(self, *, user_id: str | None, strict: bool = False) -> bool:
+        """Return the workspace user's choice; an unset preference stays enabled."""
+        preference_user_id = RESERVED_USER_LOCAL if user_id is None else user_id
+        with self._session("read_managed_memory_enabled") as session:
+            raw = session.scalar(
+                select(type_coerce(SqlPreference.value, LargeBinary)).where(
+                    SqlPreference.workspace_id == current_workspace_id(),
+                    SqlPreference.user_id == preference_user_id,
+                    SqlPreference.key == MANAGED_MEMORY_PREFERENCE_KEY,
+                )
+            )
+        if raw is None:
+            return True
+        # Unexpected stored values must not silently re-enable memory.
+        try:
+            value = decode(raw, max_decoded_bytes=16)
+            if value not in ("true", "false"):
+                raise ValueError("Invalid managed memory preference")
+            return value == "true"
+        except (ValueError, zstandard.ZstdError):
+            _logger.warning("Stored managed memory preference is unreadable; disabling memory")
+            if strict:
+                raise
+            return False
+
+    def save_managed_memory_enabled(self, enabled: bool, *, user_id: str | None) -> bool:
+        """Persist the authenticated user's choice without changing session settings."""
+        preference_user_id = RESERVED_USER_LOCAL if user_id is None else user_id
+
+        def write(session: Session) -> None:
+            require_active_account(session, user_id)
+            upsert_preference_row(
+                session,
+                user_id=preference_user_id,
+                key=MANAGED_MEMORY_PREFERENCE_KEY,
+                value="true" if enabled else "false",
+            )
+
+        run_write_transaction(self._session_immediate, "save_managed_memory_enabled", write)
+        return enabled
 
     def get_session_title_instructions(self, *, user_id: str | None) -> str | None:
         """Return the user's saved title instructions, or ``None`` when unset or invalid."""
@@ -124,10 +166,20 @@ _stores: dict[str, UserSettingsStore] = {}
 _stores_lock = threading.Lock()
 
 
-def clear_store_cache(database_uri: str) -> None:
-    """Forget the cached store for a database being closed."""
+def cached_database_urls() -> set[str]:
+    """Return a snapshot of cached database URLs for test cleanup."""
     with _stores_lock:
-        _stores.pop(database_uri, None)
+        return set(_stores)
+
+
+def clear_store_cache(
+    database_uri: str, *, predicate: Callable[[object], bool] | None = None
+) -> None:
+    """Forget the matching store, optionally checking it before removing it."""
+    with _stores_lock:
+        store = _stores.get(database_uri)
+        if predicate is None or (store is not None and predicate(store)):
+            _stores.pop(database_uri, None)
 
 
 def open_user_settings_store(conversation_store: object) -> UserSettingsStore | None:

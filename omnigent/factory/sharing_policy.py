@@ -17,7 +17,10 @@ from collections.abc import Callable, Iterable, Sequence
 from types import SimpleNamespace
 from typing import Any
 
+from sqlalchemy.orm import Session
+
 from omnigent.entities import Project
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server import session_sharing
 from omnigent.server.auth import LEVEL_READ, SharingMode, workspace_sharing_blocked
 from omnigent.stores.conversation_store import ConversationStore
@@ -43,6 +46,29 @@ def factory_sharing_mode(state: Any) -> SharingMode:
     except Exception:
         _logger.warning("Couldn't read the sharing mode; project sharing is off", exc_info=True)
         return SharingMode.OFF
+
+
+def require_factory_sharing_allowed(state: Any, owner_id: str | None) -> None:
+    """Refuse a new project share or Slack link unless the deployment's pilot hook allows
+    *owner_id*. With no hook set, everyone is allowed; a hook that raises or doesn't return
+    ``True`` refuses.
+
+    :raises OmnigentError: ``FORBIDDEN`` when the owner is not allowed.
+    """
+    hook = getattr(state, "factory_sharing_allowed", None)
+    if hook is None:
+        return
+    try:
+        allowed = hook(owner_id) is True
+    except Exception:
+        _logger.warning(
+            "Couldn't read the Factory sharing pilot; sharing is refused", exc_info=True
+        )
+        allowed = False
+    if not allowed:
+        raise OmnigentError(
+            "Sharing isn't turned on for this project's owner", code=ErrorCode.FORBIDDEN
+        )
 
 
 def _capped(level: int, allowed: Iterable[int]) -> int | None:
@@ -101,6 +127,28 @@ class SharingPolicyProvider:
             return level
         return self._project_level(level, factory_sharing_mode(self._state))
 
+    def cleanup_level(self, project: Project, user_id: str | None) -> int | None:
+        """Keep administrative sharing caps when cleanup ignores feature rollout flags."""
+        reader = getattr(self.inner, "cleanup_level", self.inner.level)
+        level = reader(project, user_id)
+        if project.user_id == user_id:
+            return level
+        return self._project_level(level, factory_sharing_mode(self._state))
+
+    def level_in_transaction(
+        self, project: Project, user_id: str | None, *, session: Session
+    ) -> int | None:
+        """Retain the live sharing policy when a provider reuses a write transaction."""
+        reader = getattr(self.inner, "level_in_transaction", None)
+        level = (
+            reader(project, user_id, session=session)
+            if reader is not None
+            else self.inner.level(project, user_id)
+        )
+        if project.user_id == user_id:
+            return level
+        return self._project_level(level, factory_sharing_mode(self._state))
+
     def levels(self, project_ids: Sequence[str], user_id: str) -> dict[str, int]:
         mode = factory_sharing_mode(self._state)
         if mode == SharingMode.OFF:
@@ -120,6 +168,7 @@ class SharingPolicyProvider:
         return self.inner.grants(project, after=after, limit=limit)
 
     def grant(self, project: Project, user_id: str, level: int, *, actor: str) -> None:
+        require_factory_sharing_allowed(self._state, project.user_id)
         mode = factory_sharing_mode(self._state)
         if mode == SharingMode.OFF or self._caps_project_levels():
             # A project has no working directory; the directory rule applies to sessions.
@@ -149,7 +198,7 @@ class SharingPolicyProvider:
         }
         if mode == SharingMode.RESTRICTED_READ_ONLY and levels:
             found = (
-                self._conversations.get_conversations(list(levels))
+                self._conversations.get_conversations(list(levels), label_keys=())
                 if self._conversations is not None
                 else {}
             )
@@ -167,3 +216,8 @@ class SharingPolicyProvider:
 
     def on_project_deleted(self, project: Project) -> None:
         self.inner.on_project_deleted(project)
+
+    def cleanup_project_grants(self, project: Project, *, session: Session) -> bool:
+        """Forward cleanup without consulting access levels or rollout flags."""
+        cleanup = getattr(self.inner, "cleanup_project_grants", None)
+        return True if cleanup is None else cleanup(project, session=session)

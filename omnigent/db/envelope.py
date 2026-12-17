@@ -143,6 +143,8 @@ def _wrap(framed: bytes, *, domain: str) -> bytes:
         return bytes((ENVELOPE_FORMAT, _PLAINTEXT)) + framed
     try:
         return _ciphertext_envelope(cipher.encrypt(framed))
+    except EnvelopeWorkspaceError:
+        raise
     except Exception as exc:
         raise EnvelopeCipherUnavailableError("envelope encryption unavailable") from exc
 
@@ -195,6 +197,8 @@ def _unwrap(stored: bytes | memoryview, *, domain: str) -> bytes:
             raise TypeError("cipher returned a non-bytes frame")
         return framed
     except EnvelopeDecodeError:
+        raise
+    except EnvelopeWorkspaceError:
         raise
     except Exception as exc:
         raise EnvelopeCipherUnavailableError("envelope decryption unavailable") from exc
@@ -300,6 +304,8 @@ def seal_envelope_values(
                 if len(results) != len(indices):
                     raise ValueError("cipher result count mismatch")
                 encoded = [_ciphertext_envelope(item) for item in results]
+            except EnvelopeWorkspaceError:
+                raise
             except Exception as exc:
                 raise EnvelopeCipherUnavailableError(
                     "batch envelope encryption unavailable"
@@ -359,6 +365,8 @@ def open_envelope_values(
                 not isinstance(frame, bytes | EnvelopeDecodeError) for frame in frames
             ):
                 raise ValueError("invalid cipher batch result")
+        except EnvelopeWorkspaceError:
+            raise
         except Exception as exc:
             raise EnvelopeCipherUnavailableError("batch envelope decryption unavailable") from exc
         for (index, _), frame in zip(entries, frames, strict=True):

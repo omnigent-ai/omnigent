@@ -42,6 +42,7 @@ from omnigent.tools.builtins import (
     SysScheduledTaskListTool,
     SysScheduledTaskUpdateTool,
     SysSessionCloseTool,
+    SysSessionCompactTool,
     SysSessionCreateTool,
     SysSessionGetHistoryTool,
     SysSessionGetInfoTool,
@@ -53,6 +54,7 @@ from omnigent.tools.builtins import (
     SysSessionUpdateTool,
     SysTimerCancelTool,
     SysTimerSetTool,
+    SysTriggerSubscriptionUpdateTool,
     SysUserInboxListTool,
     SysUserInboxPostTool,
     UpdateCommentTool,
@@ -240,6 +242,7 @@ class ToolManager:
             SysScheduledTaskUpdateTool(),
             SysScheduledTaskDeleteTool(),
             SysReminderSetTool(),
+            SysTriggerSubscriptionUpdateTool(),
         ):
             self._tools[tool.name()] = tool
 
@@ -372,13 +375,18 @@ class ToolManager:
         Registers ``read_skill_file`` only when at least one skill
         has bundled resource files.
         """
+        from omnigent.spec.skill_sources import framework_skills
+
+        # The same registry the runner's execution uses, so a framework skill with
+        # references (e.g. space) gets its reader advertised and granted.
         load_tool = LoadSkillTool(
             self._spec.skills,
             agent_root=self._workdir,
             skills_filter=self._spec.skills_filter,
+            fallback_skills=framework_skills(self._spec),
         )
         self._tools[load_tool.name()] = load_tool
-        # Combine bundled + discovered skills for resource check.
+        # Combine bundled, discovered and framework skills for the resource check.
         all_skills = load_tool.skills
         if any_skill_has_resources(all_skills):
             read_tool = ReadSkillFileTool(all_skills)
@@ -576,6 +584,7 @@ class ToolManager:
         """Register framework-owned tools for the current session."""
         from omnigent.tools.builtins.ui import UiOpenFileTool
 
+        self._tools[SysSessionCompactTool.name()] = SysSessionCompactTool()
         self._tools[SysSessionRenameTool.name()] = SysSessionRenameTool()
         self._tools[UiOpenFileTool.name()] = UiOpenFileTool()
 
@@ -664,13 +673,24 @@ class ToolManager:
         ``/v1/sessions/{id}/resources/files`` routes, and uploads only read
         files inside the session workspace.
         """
-        if not self._spec.tool_groups.files:
+        from omnigent.mcp_selection import FACTORY_MCP_SERVICE
+
+        factory = any(
+            server.name == FACTORY_MCP_SERVICE and server.transport == "registry"
+            for server in self._spec.mcp_servers
+        )
+        if not self._spec.tool_groups.files and not factory:
             return
         from omnigent.tools.builtins.download_file import DownloadFileTool
         from omnigent.tools.builtins.list_files import ListFilesTool
         from omnigent.tools.builtins.upload_file import UploadFileTool
 
-        for tool in (UploadFileTool(), ListFilesTool(), DownloadFileTool()):
+        self._tools[UploadFileTool.name()] = UploadFileTool(
+            factory=factory, factory_only=not self._spec.tool_groups.files
+        )
+        if not self._spec.tool_groups.files:
+            return
+        for tool in (ListFilesTool(), DownloadFileTool()):
             self._tools[tool.name()] = tool
 
     def _register_browser_tools(self) -> None:

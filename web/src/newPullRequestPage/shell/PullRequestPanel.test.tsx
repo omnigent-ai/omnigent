@@ -26,6 +26,7 @@ import {
 import { toast } from "sonner";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import type * as CapabilitiesModule from "@/lib/capabilities";
 
 import type * as StackReadModule from "@/pullRequestPage/usePullRequestStack";
 import type * as StackDiffModule from "@/pullRequestPage/stackDiff/usePullRequestStackDiff";
@@ -37,6 +38,7 @@ import {
 } from "@/components/diff-review/DiffReviewBaseMenu";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { usePullRequestStackRead } from "@/pullRequestPage/usePullRequestStack";
+import { usePullRequestStackWarmup } from "@/pullRequestPage/usePullRequestStackWarmup";
 import { resetHostTransportRecovery } from "@/lib/hostTransportRecovery";
 import { observeSandboxResumes, resetHostReturns } from "@/store/hostReturns";
 import type * as UsePullRequestCommitsModule from "@/hooks/usePullRequestCommits";
@@ -153,6 +155,12 @@ const state = vi.hoisted(() => ({
 }));
 
 vi.mock("@/hooks/useViewerId", () => ({ useViewerId: () => "alice" }));
+// The server's `github_read_budget` flag; off unless a test turns it on, as before server info loads.
+const readBudget = vi.hoisted(() => ({ on: false }));
+vi.mock("@/lib/capabilities", async (importOriginal) => ({
+  ...(await importOriginal<typeof CapabilitiesModule>()),
+  githubReadBudgetEnabled: () => readBudget.on,
+}));
 
 // The commit list reads for real; it also notes where the page's secondary reads wait now.
 
@@ -167,6 +175,14 @@ vi.mock("@/hooks/usePullRequestCommits", async (importOriginal) => {
     },
   };
 });
+// The list's rows read nothing ahead here; usePullRequestRowReadAhead.test.tsx covers that.
+vi.mock("@/pullRequestList/usePullRequestRowReadAhead", () => ({
+  usePullRequestRowReadAhead: () => null,
+}));
+// Reading a stack ahead has its own suite; here it reads nothing, so each test counts its own reads.
+vi.mock("@/pullRequestPage/usePullRequestStackWarmup", () => ({
+  usePullRequestStackWarmup: vi.fn(() => () => null),
+}));
 vi.mock("@/newPullRequestPage/hooks/usePullRequests", async (importOriginal) => {
   const original = await importOriginal<typeof UsePullRequestsModule>();
   return {
@@ -176,7 +192,7 @@ vi.mock("@/newPullRequestPage/hooks/usePullRequests", async (importOriginal) => 
     pullRequestPatchRevision: original.pullRequestPatchRevision,
     pullRequestChangedFilesQueryOptions: original.pullRequestChangedFilesQueryOptions,
     pullRequestDiffQueryOptions: original.pullRequestDiffQueryOptions,
-    // Quote Reply writes the real draft the comment box reads.
+    // Quote reply writes the real draft the comment box reads.
     usePullRequestCommentQuote: original.usePullRequestCommentQuote,
     // Edit and Delete run through the real routing, which keeps them off without this Mac.
     usePullRequestCommentEditWrite: original.usePullRequestCommentEditWrite,
@@ -2396,6 +2412,37 @@ describe("PullRequestPanel", () => {
     expect(within(byReviewer).queryByText("Author")).toBeNull();
   });
 
+  it("shows a github.com commenter's picture, and initials elsewhere or for a bot", () => {
+    // jsdom never loads images; a finished one lets the avatar swap its initial for it.
+    vi.stubGlobal(
+      "Image",
+      class {
+        complete = true;
+        naturalWidth = 64;
+        addEventListener() {}
+        removeEventListener() {}
+      },
+    );
+    state.info!.data!.pr!.url = "https://github.com/acme/app/pull/6000";
+    state.info!.data!.pr!.comments = [
+      { author: "octocat", body: "Looks good", created_at: null, url: null },
+      { author: "renovate[bot]", body: "Rebased", created_at: null, url: null },
+    ];
+    const { unmount } = renderComments();
+    const [human, bot] = screen.getAllByRole("listitem");
+    expect(
+      within(human).getByTestId("pull-request-author-avatar").querySelector("img"),
+    ).toHaveAttribute("src", "https://avatars.githubusercontent.com/octocat?s=64");
+    expect(bot.querySelector("img")).toBeNull();
+    expect(within(bot).getByText("R")).toBeInTheDocument();
+    unmount();
+
+    state.info!.data!.pr!.url = "https://gitlab.example.com/acme/app/-/merge_requests/6000";
+    renderComments();
+    expect(screen.queryByTestId("pull-request-author-avatar")).toBeNull();
+    expect(screen.getAllByRole("listitem")[0]!.querySelector("img")).toBeNull();
+  });
+
   it("marks incomplete checks and comments without claiming they are empty", () => {
     state.info!.data!.pr!.checks = {
       passing: 0,
@@ -2685,6 +2732,66 @@ describe("PullRequestPanel", () => {
     }
   });
 
+  it.each([
+    ["not_found", "GitHub says this pull request doesn’t exist, or the account can’t see it."],
+    ["<b>x</b>", "GitHub couldn’t open this pull request."],
+  ])(
+    "shows the host's reason %s for a refused first read, with the account picker",
+    (reason, copy) => {
+      const info = state.info!.data!;
+      info.pr = null;
+      info.authenticated = false;
+      info.pr_read = "failed";
+      info.pr_read_reason = reason;
+      info.accounts = ["personal", "work"].map((login) => ({
+        login,
+        active: login === "personal",
+        state: "success",
+        host: "github.com",
+      }));
+      info.selected_account = "personal";
+      renderPanel();
+      const emptyState = screen.getByText("Couldn’t open this pull request").parentElement!;
+      expect(emptyState).toHaveTextContent(`${copy} Check again, or pick another account.`);
+      expect(emptyState).toContainElement(screen.getByRole("combobox", { name: "GitHub account" }));
+      expect(screen.queryByText(/may not have access/)).toBeNull();
+      expect(screen.queryByText("Couldn’t open this repository")).toBeNull();
+      expect(document.body.innerHTML).not.toContain("<b>x</b>");
+      expect(document.body).not.toHaveTextContent("<b>x</b>");
+    },
+  );
+
+  it.each([1, 2])(
+    "says GitHub is rate limiting a first read, with the account picker for %i accounts",
+    (count) => {
+      readBudget.on = true;
+      onTestFinished(() => {
+        readBudget.on = false;
+      });
+      const info = state.info!.data!;
+      info.pr = null;
+      info.authenticated = false;
+      info.pr_read = "no_answer";
+      info.pr_read_reason = "rate_limited";
+      info.rate_limited = { kind: "primary", host: "github.com" };
+      info.accounts = ["personal", "work"].slice(0, count).map((login) => ({
+        login,
+        active: login === "personal",
+        state: "success",
+        host: "github.com",
+      }));
+      info.selected_account = "personal";
+      renderPanel();
+      const emptyState = screen.getByText(
+        "GitHub is rate limiting the session’s host",
+      ).parentElement!;
+      expect(emptyState).toHaveTextContent("Pull requests load again shortly.");
+      const account = screen.queryByRole("combobox", { name: "GitHub account" });
+      if (count > 1) expect(emptyState).toContainElement(account);
+      else expect(account).toBeNull();
+    },
+  );
+
   it("hides the account selector when the provider can't switch accounts", () => {
     const info = state.info!.data!;
     info.repo = null;
@@ -2704,6 +2811,19 @@ describe("PullRequestPanel", () => {
     renderPanel();
     expect(screen.getByText("Couldn’t open this repository")).toBeInTheDocument();
     expect(screen.queryByText(/pick another account/i)).toBeNull();
+    expect(screen.queryByRole("combobox", { name: "GitHub account" })).toBeNull();
+  });
+
+  it("names a checkout with no remote instead of pointing at sign-in", () => {
+    const info = state.info!.data!;
+    info.repo = null;
+    info.pr = null;
+    info.authenticated = false;
+    info.reason = "no_remote";
+    renderPanel();
+    expect(screen.getByText("This checkout has no remote")).toBeInTheDocument();
+    expect(screen.getByText("git remote add origin <url>")).toBeInTheDocument();
+    expect(screen.queryByText(/sign/i)).toBeNull();
     expect(screen.queryByRole("combobox", { name: "GitHub account" })).toBeNull();
   });
 
@@ -3012,6 +3132,7 @@ describe("PullRequestPanel", () => {
       // The session's PR reads, its own and the shared records of its PRs, by one predicate.
       undefined,
       ["session-pull-requests", "conv_1"],
+      ["branch-pull-request", "conv_1"],
       // The desktop shell's account checks and commit lists; commit diffs never change.
       ["github-fast-track", "account_status"],
       ["github-fast-track", "pull_request_commits"],
@@ -3168,6 +3289,35 @@ describe("PullRequestPanel", () => {
 describe("on the new pull request page", () => {
   beforeEach(() => pageV2.set(true));
 
+  it("shows the diff size and file count from the PR's first read, before its files load", () => {
+    Object.assign(state.info!.data!.pr!, { additions: 120, deletions: 7, changed_files: 4 });
+    state.changes = { data: undefined, isLoading: true, error: null, isFetching: true };
+    renderPanel();
+    expect(screen.getByRole("tab", { name: /^Changes/ })).toHaveTextContent("4");
+    const overview = screen.getByRole("tabpanel", { name: "Overview" });
+    expect(within(overview).getByText("+120")).toBeVisible();
+    expect(within(overview).getByText("−7")).toBeVisible();
+  });
+
+  it("keeps GitHub's totals once the files load, and sums the files where a host has none", () => {
+    Object.assign(state.info!.data!.pr!, { additions: 120, deletions: 7, changed_files: 4 });
+    renderPanel();
+    // The two listed files sum to +4 −1; the PR's own totals win.
+    expect(screen.getByRole("tab", { name: /^Changes/ })).toHaveTextContent("4");
+    const overview = () => screen.getByRole("tabpanel", { name: "Overview" });
+    expect(within(overview()).getByText("+120")).toBeVisible();
+    expect(within(overview()).queryByText("+4")).toBeNull();
+    cleanup();
+
+    delete state.info!.data!.pr!.additions;
+    delete state.info!.data!.pr!.deletions;
+    delete state.info!.data!.pr!.changed_files;
+    renderPanel();
+    expect(screen.getByRole("tab", { name: /^Changes/ })).toHaveTextContent("2");
+    expect(within(overview()).getByText("+4")).toBeVisible();
+    expect(within(overview()).getByText("−1")).toBeVisible();
+  });
+
   it("opens the Link a PR field in the empty state's place, not the picker", async () => {
     const user = userEvent.setup();
     state.access = 2;
@@ -3210,6 +3360,60 @@ describe("on the new pull request page", () => {
     } as never;
     renderPanel();
     expect(screen.queryByRole("tab", { name: "Overview" })).toBeNull();
+  });
+
+  it("reads ahead only the stack's PRs this session links, which show in place", () => {
+    const read = state.info!;
+    const linked = read.data!.pr!.url;
+    const association = {
+      url: linked,
+      host: "github.com",
+      repository: "acme/app",
+      number: 6000,
+      relationship: "attached",
+    };
+    state.info = { ...read, data: { ...read.data, prs: [association] } } as never;
+    renderPanel();
+    const options = vi.mocked(usePullRequestStackWarmup).mock.lastCall?.[0];
+    expect(options?.readable(linked)).toBe(true);
+    expect(options?.readable("https://github.com/acme/app/pull/999")).toBe(false);
+  });
+
+  it("reads ahead a stack member linked after the stack showed, and stops for one unlinked", () => {
+    const read = state.info!;
+    const shownUrl = read.data!.pr!.url;
+    const member = "https://github.com/acme/app/pull/6001";
+    const association = (url: string, number: number) => ({
+      url,
+      host: "github.com",
+      repository: "acme/app",
+      number,
+      relationship: "attached",
+    });
+    const withLinks = (...links: ReturnType<typeof association>[]) => {
+      state.info = { ...read, data: { ...read.data, prs: links } } as never;
+    };
+    const readable = () => vi.mocked(usePullRequestStackWarmup).mock.lastCall![0].readable;
+    withLinks(association(shownUrl, 6000));
+    const { rerender } = renderPanel();
+    const before = readable();
+    expect(before(member)).toBe(false);
+    // A re-render with the same links keeps the rule, so the members aren't worked out again.
+    rerender(<PullRequestPanel conversationId="conv_1" />);
+    expect(readable()).toBe(before);
+
+    // The session links the member: the read ahead gets a new rule, and its members change.
+    withLinks(association(shownUrl, 6000), association(member, 6001));
+    rerender(<PullRequestPanel conversationId="conv_1" />);
+    const linked = readable();
+    expect(linked).not.toBe(before);
+    expect(linked(member)).toBe(true);
+
+    // And unlinks it again.
+    withLinks(association(shownUrl, 6000));
+    rerender(<PullRequestPanel conversationId="conv_1" />);
+    expect(readable()).not.toBe(linked);
+    expect(readable()(member)).toBe(false);
   });
 
   it("dates the PR's stack by when its details were read, not by a change patched in since", () => {
@@ -3255,7 +3459,7 @@ describe("on the new pull request page", () => {
       expect(screen.getAllByText("Could not load changed files.")).toHaveLength(1);
       expectNoFileList();
       expect(screen.getByRole("tabpanel", { name: /^Changes/ })).toContainElement(alert);
-      await userEvent.click(screen.getByRole("button", { name: "Try Again" }));
+      await userEvent.click(screen.getByRole("button", { name: "Try again" }));
       expect(refetchFiles).toHaveBeenCalled();
       expect(state.refetchDiff).toHaveBeenCalled();
     });
@@ -3454,7 +3658,7 @@ describe("on the new pull request page", () => {
         const activity = screen.getByRole("region", { name: "Activity" });
         fireEvent.click(
           await within(activity).findByRole("button", {
-            name: "Show old.py, Line 273, in Changes",
+            name: "Show old.py, Line 273, in changes",
           }),
         );
         expect(info).toHaveBeenCalledWith(
@@ -3538,7 +3742,7 @@ describe("on the new pull request page", () => {
         fireEvent.mouseDown(screen.getByRole("tab", { name: "Overview" }));
         const activity = screen.getByRole("region", { name: "Activity" });
         const show = await within(activity).findByRole("button", {
-          name: "Show added.py, Line 273, in Changes",
+          name: "Show added.py, Line 273, in changes",
         });
         // The kept files are the previous push's: they can't say the latest push lacks a file.
         expect(sharedReview.props).toMatchObject({ outdated: true });
@@ -3733,7 +3937,7 @@ describe("on the new pull request page", () => {
     const activity = screen.getByRole("region", { name: "Activity" });
     fireEvent.click(
       await within(activity).findByRole("button", {
-        name: "Show src/app.ts, Line 273, in Changes",
+        name: "Show src/app.ts, Line 273, in changes",
       }),
     );
     expect(await screen.findByTestId("shared-review")).toBeInTheDocument();
@@ -3863,7 +4067,11 @@ describe("on the new pull request page", () => {
     expect(screen.getByRole("tab", { name: "Changes 2" })).toBeVisible();
     expect(screen.getByRole("heading", { level: 1, name: "chore: dummy PR" })).toBeVisible();
     expect(screen.getByText("Opened by dev")).toBeVisible();
-    expect(screen.getByText("2 files")).toBeVisible();
+    // GitHub's order: the base, then the head it merges from, with a copy of its name a click away.
+    expect(screen.getByRole("group", { name: "Merges test/pr-view into main" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Copy branch name" })).toBeVisible();
+    // The file count is the Changes tab's pill, not repeated here.
+    expect(screen.queryByText("2 files")).toBeNull();
     expect(screen.getByText("+4")).toBeVisible();
     expect(screen.getByText("−1")).toBeVisible();
     expect(screen.getByText("e2e")).toBeInTheDocument();
@@ -4020,6 +4228,44 @@ describe("on the new pull request page", () => {
         expect(within(activity()).getByText(text)).toBeVisible();
       },
     );
+
+    /** Activity's Add a comment, which opens the pinned box. */
+    const activityAddComment = () =>
+      within(activity()).getByRole("button", { name: "Add a comment" });
+
+    it("offers Add a comment at the top of Activity, where a new comment will show", () => {
+      renderPanel();
+
+      const list = screen.getByRole("list", { name: "Activity" });
+      // Newest first, a new comment shows first, under the button.
+      expect(
+        activityAddComment().compareDocumentPosition(list) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+      // The page keeps one comment box: the pinned one.
+      expect(screen.getAllByRole("button", { name: "Add a comment…" })).toHaveLength(1);
+    });
+
+    it("puts Activity's Add a comment after the timeline once Oldest First is chosen", () => {
+      commentsOrderPreference.write("oldest");
+      renderPanel();
+
+      const list = screen.getByRole("list", { name: "Activity" });
+      expect(
+        activityAddComment().compareDocumentPosition(list) & Node.DOCUMENT_POSITION_PRECEDING,
+      ).toBeTruthy();
+    });
+
+    it("opens the pinned comment box from Activity's Add a comment, caret in it", async () => {
+      renderPanel();
+
+      fireEvent.click(activityAddComment());
+      const box = await screen.findByRole("textbox", { name: "New PR comment" });
+      await waitFor(() => expect(box).toHaveFocus());
+      // It's the pinned box that opened, outside Activity and the contents that scroll.
+      expect(activity().contains(box)).toBe(false);
+      const overview = screen.getByRole("tabpanel", { name: "Overview" });
+      expect(overview.firstElementChild!.contains(box)).toBe(false);
+    });
 
     it("pins the comment box under the Overview, outside the contents that scroll", async () => {
       renderPanel();
@@ -4432,6 +4678,54 @@ describe("on the new pull request page", () => {
     });
   });
 
+  it("keeps the PR and a half-written comment through a read that comes back without it", async () => {
+    state.realPrHooks = true;
+    const url = state.info!.data!.pr!.url;
+    const loaded = {
+      ...state.info!.data!,
+      selected_pr_url: url,
+      capabilities: {
+        account_switching: true,
+        base_remote_selection: true,
+        line_counts: true,
+        linked_pr_diff: true,
+        comment_posting: true,
+      },
+    };
+    // What the host answers once `gh pr view` fails, as when gh is rate limited: its account
+    // still checks out, but the repository didn't open.
+    const account = { login: "octocat", host: "github.com", active: true, state: "success" };
+    const unopened = { ...loaded, authenticated: false, accounts: [account], pr: null };
+    let answer: object = loaded;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => Promise.resolve(new Response(JSON.stringify(answer)))),
+    );
+    const { client } = renderPanel();
+    fireEvent.click(await screen.findByRole("button", { name: "Add a comment…" }));
+    const box = await screen.findByRole("textbox", { name: "New PR comment" });
+    fireEvent.change(box, { target: { value: "Looks good once CI passes" } });
+
+    answer = unopened;
+    await act(() => client.refetchQueries({ queryKey: ["pr-page-github-info", "conv_1"] }));
+
+    await waitFor(() =>
+      expect(
+        screen
+          .getAllByRole("alert")
+          .some((alert) =>
+            /^Couldn’t update this pull request: .+ Showing what was loaded before\.$/.test(
+              alert.textContent ?? "",
+            ),
+          ),
+      ).toBe(true),
+    );
+    expect(screen.queryByText("Couldn’t open this repository")).toBeNull();
+    // The same editor, never remounted: a restored copy would be a new node.
+    expect(screen.getByRole("textbox", { name: "New PR comment" })).toBe(box);
+    expect(box).toHaveValue("Looks good once CI passes");
+  });
+
   it("keeps a half-written comment when the page switches", async () => {
     state.info!.data!.selected_pr_url = "https://github.com/acme/app/pull/6000";
     state.info!.data!.capabilities = {
@@ -4776,6 +5070,26 @@ describe("derivePullRequestPanelState", () => {
     expect(derivePullRequestPanelState(q({ data: { ...ready, repo: null } })).kind).toBe(
       "repo-unresolved",
     );
+    expect(
+      derivePullRequestPanelState(
+        q({ data: { ...ready, repo: null, pr: null, authenticated: false, reason: "no_remote" } }),
+      ).kind,
+    ).toBe("no-remote");
+    // Installing the CLI can't help a checkout with no remote either.
+    expect(
+      derivePullRequestPanelState(
+        q({
+          data: {
+            ...ready,
+            gh_available: false,
+            authenticated: false,
+            repo: null,
+            pr: null,
+            reason: "no_remote",
+          },
+        }),
+      ).kind,
+    ).toBe("no-remote");
     const noPr = derivePullRequestPanelState(q({ data: { ...ready, pr: null } }));
     expect(noPr).toEqual({ kind: "no-pr", branch: "feat/x" });
     expect(derivePullRequestPanelState(q({ data: ready }))).toEqual({ kind: "ready" });
@@ -5418,7 +5732,10 @@ describe("session PR selection", () => {
       renderPanel();
 
       expect(await screen.findByText(message)).toBeInTheDocument();
-      expect(screen.getByText(/No open PR for/)).toBeInTheDocument();
+      expect(screen.getByText("No PR linked to this session")).toBeInTheDocument();
+      expect(screen.getByText(/Workspace checkout:/)).toHaveTextContent(
+        "Workspace checkout: test/pr-view",
+      );
       expect(screen.queryByRole("button", { name: /Link a PR/ })).toBeNull();
     },
   );
@@ -5805,7 +6122,7 @@ describe("pull request list", () => {
     ).toBeUndefined();
   });
 
-  it("opens a sub-agent's PR in a parent with no PRs of its own, with its details", async () => {
+  it("opens a sub-agent's PR in a parent with no PRs of its own to which sub-agent linked it", async () => {
     pageV2.set(true);
     const { prs, livePrFor } = linkThree();
     state.stored.conv_1 = [];
@@ -5823,9 +6140,12 @@ describe("pull request list", () => {
         truncated: false,
       });
     });
-    // The new page's details, with their sections, rather than the not-linked or empty state.
-    expect(await screen.findByRole("tab", { name: "Overview" })).toBeVisible();
-    expect(screen.getAllByText(String(livePrFor(OPEN)?.title)).length).toBeGreaterThan(0);
+    // This session's host won't read a PR it doesn't link: the panel names the sub-agent instead
+    // of the details, the not-linked state or the empty state.
+    const pointer = await screen.findByText("Child linked this pull request.");
+    expect(pointer.closest("[role='status']")).not.toBeNull();
+    expect(screen.queryByRole("tab", { name: "Overview" })).toBeNull();
+    expect(screen.queryByText(String(livePrFor(OPEN)?.title))).toBeNull();
     expect(screen.queryByText(/isn.t linked to this session/)).toBeNull();
     expect(screen.queryByRole("button", { name: "Link it" })).toBeNull();
   });
@@ -5962,7 +6282,7 @@ describe("pull request list", () => {
       return release;
     }
 
-    it("shows the loading state, then the details, when a sub-agent links it", async () => {
+    it("shows the loading state, then which sub-agent linked it, when only a sub-agent does", async () => {
       pageV2.set(true);
       const { prs, livePrFor } = linkThree();
       state.stored.conv_1 = prs.filter((pr) => pr.url !== OPEN);
@@ -5979,7 +6299,15 @@ describe("pull request list", () => {
         expect(screen.queryByText("Loading pull requests…")).not.toBeInTheDocument(),
       );
       expect(screen.queryByText(/isn.t linked to this session/)).toBeNull();
-      expect(screen.getAllByText(String(livePrFor(OPEN)?.title)).length).toBeGreaterThan(0);
+      // This session's host won't read a PR it doesn't link, so the panel points to the sub-agent.
+      const pointer = screen.getByRole("status");
+      expect(pointer).toHaveTextContent("auth linked this pull request.");
+      expect(within(pointer).getByRole("button", { name: "Open auth" })).toBeInTheDocument();
+      expect(within(pointer).getByRole("link", { name: "Open on GitHub" })).toHaveAttribute(
+        "href",
+        OPEN,
+      );
+      expect(screen.queryByText(String(livePrFor(OPEN)?.title))).toBeNull();
     });
 
     it("shows loading, then not linked, once the tree is known and no sub-agent links it", async () => {
@@ -6171,25 +6499,10 @@ describe("pull request list", () => {
       fireEvent.click(screen.getByRole("button", { name: /^acme\/app #1/ }));
       expect(mode.onOpenPullRequest).toHaveBeenCalledWith(OPEN, {
         background: false,
-        linkedCount: 3,
       });
       expect(reports.some((view) => view.showingDetails)).toBe(false);
       expect(screen.getByRole("list", { name: "Open" })).toBeVisible();
       expect(screen.queryByRole("tab", { name: "Summary" })).toBeNull();
-    });
-
-    it("counts the linked PRs the list shows, live ones included where the server stores none", () => {
-      const { prs, livePrFor } = linkThree();
-      // An older server keeps no list: the session's machine names its one PR.
-      state.storesPrs = false;
-      respondWith(prs.slice(0, 1), livePrFor);
-      const mode = overview();
-      renderInTab(LIST, mode);
-      fireEvent.click(screen.getByRole("button", { name: /^acme\/app #1/ }));
-      expect(mode.onOpenPullRequest).toHaveBeenCalledWith(OPEN, {
-        background: false,
-        linkedCount: 1,
-      });
     });
 
     it("publishes how many pull requests the overview lists for its tab's pill, as links change", async () => {
@@ -6232,25 +6545,21 @@ describe("pull request list", () => {
       fireEvent.click(row(), { metaKey: true });
       expect(mode.onOpenPullRequest).toHaveBeenLastCalledWith(OPEN, {
         background: true,
-        linkedCount: 3,
       });
       fireEvent.click(row(), { metaKey: true, shiftKey: true });
       expect(mode.onOpenPullRequest).toHaveBeenLastCalledWith(OPEN, {
         background: false,
         foreground: true,
-        linkedCount: 3,
       });
       fireEvent(row(), new MouseEvent("auxclick", { bubbles: true, button: 1 }));
       expect(mode.onOpenPullRequest).toHaveBeenLastCalledWith(OPEN, {
         background: true,
-        linkedCount: 3,
       });
       mode.onOpenPullRequest.mockClear();
       fireEvent.keyDown(row(), { key: "Enter", metaKey: true });
       expect(mode.onOpenPullRequest).toHaveBeenCalledTimes(1);
       expect(mode.onOpenPullRequest).toHaveBeenLastCalledWith(OPEN, {
         background: true,
-        linkedCount: 3,
       });
       // The overview itself stays the list throughout.
       expect(screen.getByRole("list", { name: "Open" })).toBeVisible();
@@ -6267,7 +6576,6 @@ describe("pull request list", () => {
         page.pressCommandEnter(row);
         expect(page.onOpenPullRequest).toHaveBeenCalledWith(OPEN, {
           background: true,
-          linkedCount: 3,
         });
         expect(page.submitApproval).not.toHaveBeenCalled();
         // Anywhere else, the chord still answers the prompt.
@@ -6289,7 +6597,6 @@ describe("pull request list", () => {
         page.pressCommandEnter(grid);
         expect(page.onOpenPullRequest).toHaveBeenLastCalledWith(OPEN, {
           background: true,
-          linkedCount: 3,
         });
         expect(page.submitApproval).not.toHaveBeenCalled();
 
@@ -6299,7 +6606,6 @@ describe("pull request list", () => {
         page.pressCommandEnter(filter);
         expect(page.onOpenPullRequest).toHaveBeenLastCalledWith(DRAFT, {
           background: true,
-          linkedCount: 3,
         });
         expect(page.submitApproval).not.toHaveBeenCalled();
 
@@ -6325,7 +6631,6 @@ describe("pull request list", () => {
         expect(page.onOpenPullRequest).toHaveBeenLastCalledWith(OPEN, {
           background: false,
           foreground: true,
-          linkedCount: 3,
         });
         page.onOpenPullRequest.mockClear();
         act(() => grid.focus());
@@ -6339,7 +6644,6 @@ describe("pull request list", () => {
         expect(page.onOpenPullRequest).toHaveBeenLastCalledWith(OPEN, {
           background: false,
           foreground: true,
-          linkedCount: 3,
         });
         page.restore();
       },
@@ -6393,7 +6697,6 @@ describe("pull request list", () => {
       await user.click(await screen.findByRole("menuitem", { name: "Open in new tab" }));
       expect(mode.onOpenPullRequest).toHaveBeenLastCalledWith(OPEN, {
         background: true,
-        linkedCount: 3,
       });
       const row = paletteGroup("pull-requests:conv_1")!.commands.find((command) =>
         command.label.endsWith("in a new tab"),
@@ -6431,10 +6734,8 @@ describe("pull request list", () => {
       expect(screen.getByText("chore: dummy PR")).toBeVisible();
       expect(screen.queryByRole("tab", { name: "Summary" })).toBeNull();
       fireEvent.click(screen.getByRole("button", { name: /^(?!Actions for).*#6000/ }));
-      // The branch's PR is the only one the list shows, so opening it folds the list too.
       expect(mode.onOpenPullRequest).toHaveBeenCalledWith("https://example.com/pr/6000", {
         background: false,
-        linkedCount: 1,
       });
     });
 
@@ -6604,9 +6905,9 @@ describe("pull request list", () => {
       fireEvent.click(back[0]!);
       expect(onShowAllPullRequests).toHaveBeenCalledTimes(1);
       // Linking another pull request belongs to the list and the overview, not this one's header,
-      // whose menu refreshes this pull request alone.
-      expect(screen.getByRole("button", { name: "Pull Request Actions" })).toBeEnabled();
-      expect(screen.queryByRole("button", { name: "Refresh Pull Request" })).toBeNull();
+      // whose own button refreshes this pull request alone.
+      expect(screen.getByRole("button", { name: "Pull request actions" })).toBeEnabled();
+      expect(screen.getByRole("button", { name: "Refresh pull request" })).toBeEnabled();
       expect(screen.queryByRole("button", { name: /^Link a PR/ })).toBeNull();
     });
 
@@ -6696,10 +6997,10 @@ describe("pull request list", () => {
         Object.values(usePaletteCommandsStore.getState().groups)
           .flatMap((group) => group.commands)
           .find((command) => /^Remove .* from this session$/.test(command.label));
-      // The header keeps Remove in its Pull Request Actions menu, with no standalone button.
+      // The header keeps Remove in its Pull request actions menu, with no standalone button.
       expect(screen.queryByRole("button", { name: "Remove from this session" })).toBeNull();
       const removeItem = () => {
-        const actions = screen.queryByRole("button", { name: "Pull Request Actions" });
+        const actions = screen.queryByRole("button", { name: "Pull request actions" });
         if (!actions || actions.hasAttribute("disabled")) return null;
         fireEvent.keyDown(actions, { key: "Enter" });
         const item = screen.queryByRole("menuitem", { name: "Remove from this session" });
@@ -7020,7 +7321,7 @@ describe("pull request list", () => {
     });
     expect(await screen.findByRole("menuitem", { name: /^GitHub link/ })).toBeVisible();
     fireEvent.keyDown(menu, { key: "Escape" });
-    expect(!!screen.queryByRole("button", { name: "Remove All" })).toBe(managesSessionLinks);
+    expect(!!screen.queryByRole("button", { name: "Remove all" })).toBe(managesSessionLinks);
     const removals = Object.values(usePaletteCommandsStore.getState().groups)
       .flatMap((group) => group.commands)
       .filter((command) => /from this session|^Unlink /.test(command.label));
@@ -7040,15 +7341,15 @@ describe("pull request list", () => {
     }
     const bar = screen.getByRole("toolbar", { name: "Selected pull requests" });
     expect(within(bar).getByRole("button", { name: /^Remove/ })).toBeVisible();
-    await user.click(within(bar).getByRole("button", { name: "More Actions" }));
-    expect(await screen.findByRole("menuitem", { name: "Copy Links" })).toBeVisible();
-    expect(screen.getByRole("menuitem", { name: "Copy Branch Names" })).toBeVisible();
+    await user.click(within(bar).getByRole("button", { name: "More actions" }));
+    expect(await screen.findByRole("menuitem", { name: "Copy links" })).toBeVisible();
+    expect(screen.getByRole("menuitem", { name: "Copy branch names" })).toBeVisible();
     expect(
       Object.values(usePaletteCommandsStore.getState().groups)
         .flatMap((group) => group.commands)
         .map((command) => command.label),
-    ).toEqual(expect.arrayContaining(["Copy Links to 2 Pull Requests"]));
-    await user.click(screen.getByRole("menuitem", { name: "Copy Links" }));
+    ).toEqual(expect.arrayContaining(["Copy links to 2 pull requests"]));
+    await user.click(screen.getByRole("menuitem", { name: "Copy links" }));
     expect(await navigator.clipboard.readText()).toBe(`${OPEN}\n${MERGED}`);
   });
 
@@ -7755,7 +8056,6 @@ describe("pull request list", () => {
         page.pressCommandEnter(row);
         expect(page.onOpenPullRequest).toHaveBeenCalledWith(OPEN, {
           background: true,
-          linkedCount: 3,
         });
         expect(page.submitApproval).not.toHaveBeenCalled();
         page.pressCommandEnter(document.body);
@@ -8321,8 +8621,8 @@ describe("pull request list", () => {
     }
 
     it.each([
-      ["Edit Labels…", "Filter labels"],
-      ["Request Review…", "Filter reviewers"],
+      ["Edit labels…", "Filter labels"],
+      ["Request review…", "Filter reviewers"],
     ])("%s on the list's row opens its picker in the PR beside it", async (label, picker) => {
       renderBeside();
       fireEvent.contextMenu(await screen.findByRole("row", { name: /Retry uploads/ }));
@@ -8330,12 +8630,12 @@ describe("pull request list", () => {
       expect(await screen.findByRole("combobox", { name: picker })).toBeVisible();
     });
 
-    it("Edit Labels on ⌘K opens the picker in the PR beside the list", async () => {
+    it("Edit labels on ⌘K opens the picker in the PR beside the list", async () => {
       renderBeside();
       await screen.findByRole("row", { name: /Retry uploads/ });
       const command = Object.values(usePaletteCommandsStore.getState().groups)
         .flatMap((group) => group.commands)
-        .find((candidate) => candidate.label === "Edit Labels on #1 Retry uploads…");
+        .find((candidate) => candidate.label === "Edit labels on #1 Retry uploads…");
       act(() => command!.run());
       expect(await screen.findByRole("combobox", { name: "Filter labels" })).toBeVisible();
     });
@@ -9242,7 +9542,7 @@ describe("Commits tab", () => {
       expect(diff.choose).toHaveBeenCalledWith("all");
     });
 
-    it("offer Try Again in the menu by the file count after a chosen comparison failed", async () => {
+    it("offer Try again in the menu by the file count after a chosen comparison failed", async () => {
       const diff = await stackedChanges({ kind: "all", fallback: "failed" });
       await screen.findByTestId("shared-review");
       expect(screen.queryByTestId("pull-request-stack-diff-bar")).toBeNull();
@@ -9289,7 +9589,7 @@ describe("Commits tab", () => {
       },
     );
 
-    it("keep a failed comparison's reason and Try Again where all changes have no files", async () => {
+    it("keep a failed comparison's reason and Try again where all changes have no files", async () => {
       state.changes = {
         data: { available: true, data: [] },
         isLoading: false,
@@ -9760,8 +10060,11 @@ describe("pull requests while the session's machine comes back", () => {
     });
   });
 
-  /** Let reads, retries and renders run for `ms`. */
-  const wait = (ms = 0) => act(() => vi.advanceTimersByTimeAsync(ms));
+  /** Let reads and retries run, then flush their queued notifications. */
+  const wait = async (ms = 0) => {
+    await act(() => vi.advanceTimersByTimeAsync(ms));
+    await act(() => vi.advanceTimersByTimeAsync(1));
+  };
   const blamesAccess = () => screen.queryByText(/can’t see|may not have access/);
 
   it("walks a resumed machine from asleep to its pull request without blaming access", async () => {
@@ -9893,6 +10196,83 @@ describe("pull requests while the session's machine comes back", () => {
     expect(screen.getByText("Checking GitHub timed out")).toBeVisible();
     expect(screen.queryByText(/sign-in/i)).toBeNull();
   });
+});
+
+describe("going back to the account that worked after GitHub refuses the next one", () => {
+  it.each([
+    ["refuses its sign-in", { pr_read: "failed", pr_read_reason: "bad_credentials" }],
+    ["rate limits it", { pr_read: "no_answer", pr_read_reason: "rate_limited" }],
+  ])(
+    "picks the first account again where GitHub %s",
+    async (_case, refusal) => {
+      state.realPrHooks = true;
+      state.storesPrs = false;
+      const actual = await vi.importActual<typeof UsePullRequestsModule>(
+        "@/newPullRequestPage/hooks/usePullRequests",
+      );
+      vi.mocked(usePullRequestInfo).mockImplementation(actual.usePullRequestInfo);
+      const loaded = state.info!.data!;
+      const auth = (selected: string) => ({
+        authenticated: true,
+        hint: null,
+        cli: { name: "gh", available: true },
+        accounts: ["personal", "work"].map((login) => ({
+          login,
+          active: login === "personal",
+          state: "success",
+          host: "github.com",
+        })),
+        selected_account: selected,
+      });
+      const capabilities = { ...loaded.capabilities, account_switching: true };
+      // The first account reads the PR; the second gets only GitHub's refusal.
+      const answerFor = (account: string) =>
+        account === "personal"
+          ? { ...loaded, auth: auth(account), capabilities }
+          : { ...loaded, pr: null, repo: null, auth: auth(account), capabilities, ...refusal };
+      let selected = "personal";
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const path = new URL(String(input), "http://localhost").pathname;
+          if (path.endsWith("/preferences")) {
+            selected = (JSON.parse(String(init?.body)) as { account: string }).account;
+            return new Response(JSON.stringify(answerFor(selected)));
+          }
+          if (path.endsWith("/resources/github")) {
+            return new Response(JSON.stringify(answerFor(selected)));
+          }
+          return new Response("{}", { status: 404 });
+        }),
+      );
+      const { client } = renderPanel();
+      const showsThePullRequest = () =>
+        waitFor(() => expect(document.body).toHaveTextContent(loaded.pr!.title), {
+          timeout: 5_000,
+        });
+      await showsThePullRequest();
+
+      // Switched to the second account: the choice's reply is that account's read, as
+      // useSetPullRequestPreference writes it; the page's next reads are that account's too.
+      selected = "work";
+      act(() => {
+        client.setQueryData(["pr-page-github-info", "conv_1"], answerFor(selected));
+      });
+      const picker = await screen.findByRole(
+        "combobox",
+        { name: "GitHub account" },
+        { timeout: 5_000 },
+      );
+      expect(document.body).not.toHaveTextContent(loaded.pr!.title);
+      expect(document.body).toHaveTextContent("Or pick another account.");
+
+      fireEvent.click(picker);
+      fireEvent.click(await screen.findByRole("option", { name: /^personal/ }));
+      await showsThePullRequest();
+      expect(selected).toBe("personal");
+    },
+    20_000,
+  );
 });
 
 describe("switching the merge account from a PR still loading its own read", () => {

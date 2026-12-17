@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from omnigent.inner.executor import NativeTurnAcceptance
 from omnigent.inner.os_env import OSEnvironment
@@ -128,3 +129,17 @@ def make_test_terminal_instance(
         os_env=os_env,
         running=running,
     )
+
+
+def gh_argument_hosts(argv: list[str]) -> set[str]:
+    """The hosts a ``gh`` argv names, compared whole: ``--hostname`` and ``-h`` values,
+    ``HOST/OWNER/REPO`` selectors and URLs, all lower-cased."""
+    hosts: set[str] = set()
+    for previous, argument in zip(["", *argv], argv, strict=False):
+        if previous in {"--hostname", "-h"}:
+            hosts.add(argument.lower())
+        elif "://" in argument:
+            hosts.add((urlsplit(argument).hostname or "").lower())
+        elif argument.count("/") == 2 and not argument.startswith(("/", "{", "repos/")):
+            hosts.add(argument.split("/", 1)[0].lower())
+    return hosts

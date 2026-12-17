@@ -34,7 +34,7 @@ export const REVIEW_VERDICTS: readonly ReviewVerdict[] = [
   },
   {
     event: "REQUEST_CHANGES",
-    title: "Request Changes",
+    title: "Request changes",
     detail: "Ask for changes that must be addressed before merging.",
   },
 ];
@@ -159,7 +159,7 @@ export type ReviewSubmitStatus =
       message: string;
       checking: boolean;
       /**
-       * The last Check Again couldn't read, didn't find the review, found several that could be
+       * The last Check again couldn't read, didn't find the review, found several that could be
        * it, as after a reload cut the send off, or saw only the account's state for a review with
        * a summary, which the host doesn't tie to a review.
        */

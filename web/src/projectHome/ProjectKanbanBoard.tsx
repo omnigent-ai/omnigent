@@ -6,7 +6,6 @@ import {
   Fragment,
   useContext,
   useEffect,
-  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -26,6 +25,7 @@ import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import {
   CheckIcon,
   CircleAlertIcon,
+  CornerDownRightIcon,
   FolderGit2Icon,
   GitBranchIcon,
   LaptopIcon,
@@ -38,7 +38,6 @@ import {
   SendHorizontalIcon,
   type LucideIcon,
 } from "lucide-react";
-import { RunningDot } from "@/components/RunningDot";
 import { SessionStateBadge } from "@/components/SessionStateBadge";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -48,7 +47,6 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Spinner } from "@/components/ui/spinner";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   useMoveToProject,
@@ -70,7 +68,8 @@ import {
 import { useViewerId } from "@/hooks/useViewerId";
 import { isSingleUserMode } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
-import { fetchLastAssistantMessage, leadingSentences } from "@/lib/lastAssistantText";
+import { fetchPreviousAssistantMessage, leadingSentences } from "@/lib/lastAssistantText";
+import { useProjectKanbanNestedCardsPreference } from "@/lib/projectKanbanPreferences";
 import { Link } from "@/lib/routing";
 import { hasSessionDraft, useSessionDraftIds } from "@/lib/sessionDrafts";
 import { isSessionStoppable } from "@/lib/sessionStop";
@@ -102,13 +101,11 @@ import {
   takeArrivals,
   type KanbanCard,
 } from "./projectKanban";
+import { LaneTabs } from "./LaneTabs";
 
 // A drag that ends over its own card still fires a click; ignore it this long.
 const DRAG_CLICK_SUPPRESS_MS = 250;
 const RESPONSE_PREVIEW_SENTENCES = 2;
-// Room left between a lane tab scrolled into view and the strip's edge, matching its padding.
-const LANE_TAB_EDGE_PX = 16;
-
 // Lane title tags, tinted after the sidebar's status markers.
 const COLUMN_TAG_CLASS: Record<StatusBucket, string> = {
   Draft: "bg-muted text-muted-foreground",
@@ -218,7 +215,8 @@ export function ProjectKanbanBoard({
       ),
     [query.data, loaded, projectId, projectName, viewerId],
   );
-  const columns = kanbanColumns(rows, columnOf);
+  const nestedCards = useProjectKanbanNestedCardsPreference();
+  const columns = kanbanColumns(rows, columnOf, { nestedCards });
   const arrivedIds = useArrivedIds(rows, query.isSuccess);
   const { data: hosts } = useHosts({ includeSandbox: true });
   const hostsById = useMemo(
@@ -346,59 +344,19 @@ export function KanbanLaneTabs({
   const [lane, setLane] = useState<StatusBucket>(
     () => KANBAN_COLUMNS.find((column) => (cardCounts.get(column) ?? 0) > 0) ?? KANBAN_COLUMNS[0],
   );
-  const stripRef = useRef<HTMLDivElement>(null);
-  // Scroll the selected tab into view, on load included, clear of the strip's edge.
-  useLayoutEffect(() => {
-    const strip = stripRef.current;
-    const tab = strip?.querySelector<HTMLElement>('[role="tab"][data-state="active"]');
-    if (!strip || !tab) return;
-    const stripBox = strip.getBoundingClientRect();
-    const tabBox = tab.getBoundingClientRect();
-    if (tabBox.left < stripBox.left) {
-      strip.scrollLeft -= stripBox.left - tabBox.left + LANE_TAB_EDGE_PX;
-    } else if (tabBox.right > stripBox.right) {
-      strip.scrollLeft += tabBox.right - stripBox.right + LANE_TAB_EDGE_PX;
-    }
-  }, [lane]);
   return (
-    <Tabs
+    <LaneTabs
+      lanes={KANBAN_COLUMNS.map((column) => ({
+        id: column,
+        label: column,
+        count: cardCounts.get(column),
+      }))}
       value={lane}
       onValueChange={(value) => setLane(value as StatusBucket)}
+      renderLane={(column) => renderLane(column as StatusBucket)}
       componentId="project_kanban.lane_tabs"
-      className="min-h-0 flex-1 flex-col gap-0"
-    >
-      <div
-        ref={stripRef}
-        className="no-scrollbar shrink-0 overflow-x-auto overflow-y-hidden border-b border-border"
-      >
-        <TabsList
-          variant="line"
-          aria-label="Lanes"
-          className="h-10 w-max min-w-full justify-start gap-5 rounded-none px-4 py-0"
-        >
-          {KANBAN_COLUMNS.map((column) => (
-            // The scrolling strip would spill the shared underline (drawn below the tab) and
-            // clip a focus ring, so the active or focused tab draws its own bottom border.
-            <TabsTrigger
-              key={column}
-              value={column}
-              data-testid={`kanban-lane-tab-${column}`}
-              className="h-full flex-none rounded-none border-0 border-b-2 border-transparent px-0 after:hidden focus-visible:border-foreground focus-visible:ring-0 focus-visible:outline-none data-[state=active]:border-foreground data-[state=active]:text-foreground dark:data-[state=active]:text-foreground"
-            >
-              {column}
-              <Badge className="border-transparent bg-muted text-muted-foreground tabular-nums">
-                {cardCounts.get(column)}
-              </Badge>
-            </TabsTrigger>
-          ))}
-        </TabsList>
-      </div>
-      {KANBAN_COLUMNS.map((column) => (
-        <TabsContent key={column} value={column} className="flex min-h-0 flex-col">
-          {renderLane(column)}
-        </TabsContent>
-      ))}
-    </Tabs>
+      testIdPrefix="kanban-lane-tab-"
+    />
   );
 }
 
@@ -676,14 +634,25 @@ function KanbanCardMenu({
  * per finished turn; a running turn keeps showing the previous response.
  */
 function useLastResponsePreview(conversation: Conversation): string | undefined {
+  // Keep the reply already shown when a refetch fails or finds none.
+  const lastShownRef = useRef<string | null>(null);
+  // Completion can leave updated_at untouched (whole-second timestamps), so
+  // the running flag keys the refetch that picks up the turn's final reply.
+  const running = conversation.status === "running";
   const { data } = useQuery({
-    queryKey: ["kanban-last-response", conversation.id, conversation.updated_at],
-    queryFn: async () => (await fetchLastAssistantMessage(conversation.id)) ?? null,
-    enabled: conversation.status !== "running",
+    queryKey: ["kanban-last-response", conversation.id, conversation.updated_at, running],
+    queryFn: async () => (await fetchPreviousAssistantMessage(conversation.id)) ?? null,
     staleTime: Infinity,
     placeholderData: keepPreviousData,
   });
-  return data ? leadingSentences(data, RESPONSE_PREVIEW_SENTENCES) : undefined;
+  // Retain only what this card observed: a late response for a superseded key
+  // reaches the cache but never this observer's data, so it can neither be
+  // displayed nor kept as the fallback.
+  useEffect(() => {
+    if (data !== undefined && data !== null) lastShownRef.current = data;
+  }, [data]);
+  const retained = data ?? lastShownRef.current;
+  return retained ? leadingSentences(retained, RESPONSE_PREVIEW_SENTENCES) : undefined;
 }
 
 export function KanbanCardBody({
@@ -708,8 +677,6 @@ export function KanbanCardBody({
     getSessionState(conversation),
     showsUnreadFor(conversation, isUnseen(conversation)),
   );
-  // Background work alone keeps the badge and the last reply, not the working spinner.
-  const working = state?.kind === "running" && !state.background;
   const nestedCount = members.length - 1;
   const responsePreview = useLastResponsePreview(conversation);
   const show = useOptionalSidebarShow();
@@ -750,6 +717,18 @@ export function KanbanCardBody({
   if (nestedCount > 0) {
     metaParts.push({ key: "nested", icon: ListChevronsUpDownIcon, value: `${nestedCount} nested` });
   }
+  if (card.familyHeadLabel !== undefined) {
+    metaParts.push({
+      key: "family-head",
+      icon: CornerDownRightIcon,
+      value: (
+        <span title={`Nested in ${card.familyHeadLabel}`}>
+          <span className="sr-only">Nested in </span>
+          {card.familyHeadLabel}
+        </span>
+      ),
+    });
+  }
   const attentionLabel = nestedAttentionLabel(card);
   if (attentionLabel !== null) {
     metaParts.push({
@@ -782,7 +761,7 @@ export function KanbanCardBody({
         <span className="min-w-0 flex-1 truncate font-medium">
           {conversationDisplayLabel(conversation)}
         </span>
-        {state && !working && !(hideAwaitingTag && state.kind === "awaiting") && (
+        {state && !(hideAwaitingTag && state.kind === "awaiting") && (
           <span
             className={cn(
               "flex shrink-0",
@@ -796,21 +775,10 @@ export function KanbanCardBody({
       </div>
       {/* Always two lines tall, so every card keeps one shape. */}
       <div className="h-[2lh] text-sm text-muted-foreground">
-        {working ? (
-          <span
-            role="status"
-            aria-label="Working"
-            data-testid="kanban-card-working"
-            className="flex h-full items-center"
-          >
-            <RunningDot className="size-4" />
-          </span>
-        ) : (
-          responsePreview && (
-            <p data-testid="kanban-card-response" className="line-clamp-2">
-              {responsePreview}
-            </p>
-          )
+        {responsePreview && (
+          <p data-testid="kanban-card-response" className="line-clamp-2">
+            {responsePreview}
+          </p>
         )}
       </div>
       <div

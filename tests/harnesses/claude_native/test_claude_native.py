@@ -1073,6 +1073,102 @@ def test_ucode_config_refreshes_live_models_and_builds_picker_options(
         },
     ]
 
+    # The fable filter works on a copy, so the remembered discovery keeps every family.
+    (remembered,) = [catalog for _, catalog in claude_native._live_claude_discovery.values()]
+    assert "fable" in remembered.families
+
+    # Opting in to fable between picker resolutions shows it from the reused discovery.
+    from omnigent.onboarding.provider_config import ProviderEntry
+
+    workspace_state.fable_enabled = True
+    entry = ProviderEntry(name="test", kind="databricks", profile="test-profile")
+    with claude_native.reusing_live_claude_discovery(300.0):
+        shown = claude_native._native_claude_config_from_entry(entry)
+    assert len(calls) == 2
+    assert shown is not None
+    assert shown.env["ANTHROPIC_DEFAULT_FABLE_MODEL"] == "system.ai.claude-fable-5"
+    assert "system.ai.claude-fable-5" in shown.routable_models
+
+
+def test_live_claude_catalog_reuses_a_recent_discovery_only_where_allowed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Resolutions discover live; the picker's scope reuses a recent success, never a failure."""
+    monkeypatch.setattr(
+        "omnigent.runtime.credentials.databricks.resolve_databricks_workspace",
+        lambda profile: SimpleNamespace(host="https://example.com", token="token"),
+    )
+    answers: list[DatabricksClaudeCatalog | Exception] = [
+        DatabricksClaudeCatalog(
+            families={"opus": "catalog-opus-a"}, model_ids=("catalog-opus-a",)
+        ),
+        DatabricksClaudeCatalog(
+            families={"opus": "catalog-opus-b"}, model_ids=("catalog-opus-b",)
+        ),
+        OSError("model listing unavailable"),
+    ]
+
+    def _discover(host: str, token: str) -> DatabricksClaudeCatalog:
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(
+        "omnigent.models.databricks_model_discovery.discover_databricks_claude_catalog",
+        _discover,
+    )
+    key = ("test-profile", "https://example.com")
+
+    first = claude_native._live_claude_catalog(*key)
+    with claude_native.reusing_live_claude_discovery(300.0):
+        assert claude_native._live_claude_catalog(*key) is first
+    assert len(answers) == 2
+
+    # Outside the picker's scope every resolution discovers, refreshing what it reuses.
+    newer = claude_native._live_claude_catalog(*key)
+    assert newer.families == {"opus": "catalog-opus-b"}
+    with claude_native.reusing_live_claude_discovery(300.0):
+        assert claude_native._live_claude_catalog(*key) is newer
+
+    remembered_at, _ = claude_native._live_claude_discovery[key]
+    claude_native._live_claude_discovery[key] = (remembered_at - 301.0, newer)
+    with claude_native.reusing_live_claude_discovery(300.0), pytest.raises(OSError):
+        claude_native._live_claude_catalog(*key)
+    assert claude_native._live_claude_discovery[key] == (remembered_at - 301.0, newer)
+
+
+def test_live_claude_catalog_keeps_each_profile_and_workspace_apart(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A reused discovery never answers for another profile's workspace."""
+    hosts = {"profile-a": "https://a.example.com", "profile-b": "https://b.example.com"}
+    monkeypatch.setattr(
+        "omnigent.runtime.credentials.databricks.resolve_databricks_workspace",
+        lambda profile: SimpleNamespace(host=hosts[profile], token=f"token-{profile}"),
+    )
+    discovered: list[str] = []
+
+    def _discover(host: str, token: str) -> DatabricksClaudeCatalog:
+        discovered.append(host)
+        model = f"catalog-opus-{host.removeprefix('https://')[0]}"
+        return DatabricksClaudeCatalog(families={"opus": model}, model_ids=(model,))
+
+    monkeypatch.setattr(
+        "omnigent.models.databricks_model_discovery.discover_databricks_claude_catalog",
+        _discover,
+    )
+
+    with claude_native.reusing_live_claude_discovery(300.0):
+        first_a = claude_native._live_claude_catalog("profile-a", hosts["profile-a"])
+        first_b = claude_native._live_claude_catalog("profile-b", hosts["profile-b"])
+        again_a = claude_native._live_claude_catalog("profile-a", hosts["profile-a"])
+
+    assert first_a.families == {"opus": "catalog-opus-a"}
+    assert first_b.families == {"opus": "catalog-opus-b"}
+    assert again_a is first_a
+    assert discovered == [hosts["profile-a"], hosts["profile-b"]]
+
 
 def test_claude_native_static_model_options_list_nothing(
     monkeypatch: pytest.MonkeyPatch,
@@ -1406,6 +1502,71 @@ def test_ucode_config_retains_live_fable_when_opted_in(
 
     assert config is not None
     assert config.env["ANTHROPIC_DEFAULT_FABLE_MODEL"] == "system.ai.claude-fable-5"
+
+    # Opting out, then back in, between picker resolutions shows Fable again.
+    from omnigent.onboarding.provider_config import ProviderEntry
+
+    entry = ProviderEntry(name="test", kind="databricks", profile="test-profile")
+    workspace_state.fable_enabled = False
+    with _picker_scope():
+        hidden = claude_native._native_claude_config_from_entry(entry)
+    workspace_state.fable_enabled = True
+    with _picker_scope():
+        shown = claude_native._native_claude_config_from_entry(entry)
+
+    assert hidden is not None and shown is not None
+    assert "ANTHROPIC_DEFAULT_FABLE_MODEL" not in hidden.env
+    assert "system.ai.claude-fable-5" not in hidden.routable_models
+    assert shown.env["ANTHROPIC_DEFAULT_FABLE_MODEL"] == "system.ai.claude-fable-5"
+    assert "system.ai.claude-fable-5" in shown.routable_models
+
+
+def _picker_scope() -> contextlib.AbstractContextManager[object]:
+    """The host picker's discovery-reuse scope, or a plain resolution before it existed."""
+    scope = getattr(claude_native, "reusing_live_claude_discovery", None)
+    return scope(300.0) if scope is not None else contextlib.nullcontext()
+
+
+def test_picker_resolutions_keep_each_profiles_workspace_models_apart(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A picker resolution answers with its own profile's current workspace models."""
+    from omnigent.onboarding.provider_config import ProviderEntry
+
+    # The staged workspace state, with working per-workspace listings in place of
+    # its failing discovery.
+    _stage_cached_models_fallback(monkeypatch)
+    hosts = {"profile-a": "https://a.example.com", "profile-b": "https://b.example.com"}
+    monkeypatch.setattr(
+        "omnigent.onboarding.databricks_config.get_workspace_url_for_profile", hosts.get
+    )
+    monkeypatch.setattr(
+        "omnigent.runtime.credentials.databricks.resolve_databricks_workspace",
+        lambda profile: SimpleNamespace(host=hosts[profile], token=f"token-{profile}"),
+    )
+
+    def _discover(host: str, token: str) -> DatabricksClaudeCatalog:
+        model = f"system.ai.claude-opus-{host.removeprefix('https://').split('.')[0]}"
+        return DatabricksClaudeCatalog(families={"opus": model}, model_ids=(model,))
+
+    monkeypatch.setattr(
+        "omnigent.models.databricks_model_discovery.discover_databricks_claude_catalog",
+        _discover,
+    )
+
+    def _opus(profile: str) -> str:
+        entry = ProviderEntry(name=profile, kind="databricks", profile=profile)
+        config = claude_native._native_claude_config_from_entry(entry)
+        assert config is not None
+        return config.env["ANTHROPIC_DEFAULT_OPUS_MODEL"]
+
+    with _picker_scope():
+        assert _opus("profile-a") == "system.ai.claude-opus-a"
+        assert _opus("profile-b") == "system.ai.claude-opus-b"
+        assert _opus("profile-a") == "system.ai.claude-opus-a"
+        # The same profile signed in to another workspace gets that workspace's models.
+        hosts["profile-a"] = "https://c.example.com"
+        assert _opus("profile-a") == "system.ai.claude-opus-c"
 
 
 def test_ucode_config_uses_cached_models_when_live_refresh_fails(
@@ -4480,6 +4641,120 @@ async def test_attach_with_reconnect_retries_after_websocket_exception(
         f"expected 3 attach calls (2 fail + 1 succeed), got {len(attach.calls)}; "
         "the reconnect loop is not retrying after a transient WS error"
     )
+
+
+def _runner_not_connected() -> ConnectionClosedError:
+    """The close the terminal-attach route sends while the session's runner is offline."""
+    return ConnectionClosedError(Close(1013, "session runner is not connected"), None)
+
+
+@pytest.mark.asyncio
+async def test_attach_with_reconnect_backs_off_to_a_minute_while_the_runner_is_offline(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Repeated 1013 closes wait longer each time, up to a minute, and are reported once.
+
+    The loop used to redial every 5 s and print a reconnect line each time, for as long as
+    a CLI stayed open against an offline runner.
+    """
+    sleeps: list[float] = []
+
+    async def record_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr(claude_native, "_sleep", record_sleep)
+    attach = _ScriptedAttach(script=[*(_runner_not_connected() for _ in range(9)), True])
+
+    await claude_native._attach_with_reconnect(
+        attach=attach,
+        attach_url="wss://example.com/attach",
+        headers={},
+        recover=lambda: _noop_async(),
+    )
+
+    steps = [0.5, 1, 2, 4, 8, 16, 32, 60, 60]
+    assert len(sleeps) == len(steps), sleeps
+    # Jittered over half to all of each step, so waiting CLIs don't redial together.
+    jittered = zip(sleeps, steps, strict=True)
+    assert all(step / 2 <= slept < step for slept, step in jittered), sleeps
+    err = capsys.readouterr().err
+    assert err.count("Claude session unavailable (session runner is not connected)") == 1, err
+    assert "reconnecting..." not in err
+
+
+@pytest.mark.asyncio
+async def test_attach_with_reconnect_starts_over_after_a_healthy_attach(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Once an attach has stayed up, the next offline runner waits briefly again."""
+    now = [0.0]
+    sleeps: list[float] = []
+
+    async def record_sleep(delay: float) -> None:
+        sleeps.append(delay)
+        now[0] += delay
+
+    async def attach(attach_url: str, *, headers: dict[str, str]) -> bool:
+        calls.append(attach_url)
+        if len(calls) == 5:
+            return True
+        if len(calls) == 4:
+            now[0] += 600  # the runner came back, and this attach stayed up ten minutes
+        raise _runner_not_connected()
+
+    calls: list[str] = []
+    monkeypatch.setattr(claude_native, "_sleep", record_sleep)
+    monkeypatch.setattr(claude_native, "_attach_clock", lambda: now[0])
+
+    await claude_native._attach_with_reconnect(
+        attach=attach,
+        attach_url="wss://example.com/attach",
+        headers={},
+        recover=lambda: _noop_async(),
+    )
+
+    assert len(sleeps) == 4, sleeps
+    assert 0.25 <= sleeps[0] <= 0.5 and 0.5 <= sleeps[1] <= 1 and 1 <= sleeps[2] <= 2, sleeps
+    assert 0.25 <= sleeps[3] <= 0.5, sleeps
+    # One notice per offline spell.
+    assert capsys.readouterr().err.count("session unavailable") == 2
+
+
+@pytest.mark.asyncio
+async def test_attach_with_reconnect_keeps_the_backoff_after_a_slow_failed_handshake(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A handshake that times out after 10 s attached nothing, so the backoff isn't reset."""
+    now = [0.0]
+    sleeps: list[float] = []
+
+    async def record_sleep(delay: float) -> None:
+        sleeps.append(delay)
+        now[0] += delay
+
+    async def attach(attach_url: str, *, headers: dict[str, str]) -> bool:
+        calls.append(attach_url)
+        if len(calls) == 5:
+            return True
+        if len(calls) == 4:
+            now[0] += 10
+            raise TimeoutError("timed out during opening handshake")
+        raise _runner_not_connected()
+
+    calls: list[str] = []
+    monkeypatch.setattr(claude_native, "_sleep", record_sleep)
+    monkeypatch.setattr(claude_native, "_attach_clock", lambda: now[0])
+
+    await claude_native._attach_with_reconnect(
+        attach=attach,
+        attach_url="wss://example.com/attach",
+        headers={},
+        recover=lambda: _noop_async(),
+    )
+
+    # Three refusals left the next step at 4 s; the failed handshake waits that, not 0.5 s.
+    assert len(sleeps) == 4, sleeps
+    assert sleeps[3] == 4, sleeps
 
 
 @pytest.mark.asyncio
@@ -10409,6 +10684,56 @@ def test_provider_config_for_native_claude_attributes_a_unity_gateway(
         "Databricks-Custom-Coding-Agent: claude-code",
         "Databricks-Custom-Client-Surfaces: omnigent-desktop",
     ]
+
+
+@pytest.mark.parametrize(
+    ("window", "inherited", "expected"),
+    [(None, None, None), (250_000, None, "250000"), (250_000, "90000", None)],
+)
+def test_auto_compact_window_yields_to_an_explicit_launch_env(
+    window: int | None,
+    inherited: str | None,
+    expected: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A role's window applies unless the launch env sets one; no window keeps Claude's own."""
+    monkeypatch.delenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW", raising=False)
+    if inherited is not None:
+        monkeypatch.setenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW", inherited)
+    window_kwargs = {} if window is None else {"auto_compact_window": window}
+    terminal_env = claude_native.build_native_claude_terminal_env(None, **window_kwargs)
+    assert terminal_env.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW") == expected
+
+
+def test_a_legacy_window_label_without_the_identity_binding_sets_no_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An ordinary session's copied window label never reaches Claude's environment."""
+    from omnigent.stores.conversation_store import (
+        AUTO_COMPACT_WINDOW_LABEL_KEY,
+        auto_compact_window_from_labels,
+    )
+
+    monkeypatch.delenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW", raising=False)
+    legacy = {AUTO_COMPACT_WINDOW_LABEL_KEY: "120000"}
+    window = auto_compact_window_from_labels(legacy)
+    terminal_env = claude_native.build_native_claude_terminal_env(None, auto_compact_window=window)
+    assert "CLAUDE_CODE_AUTO_COMPACT_WINDOW" not in terminal_env
+
+
+def test_the_terminal_ensure_request_window_reaches_the_claude_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A recreated terminal gets the window the server sent with its ensure, if valid."""
+    from omnigent.runner.resource_routes import _requested_auto_compact_window
+
+    monkeypatch.delenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW", raising=False)
+    terminal_env = claude_native.build_native_claude_terminal_env(
+        None, auto_compact_window=_requested_auto_compact_window({"auto_compact_window": 120_000})
+    )
+    assert terminal_env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "120000"
+    assert _requested_auto_compact_window({"auto_compact_window": 999}) is None
+    assert _requested_auto_compact_window({"auto_compact_window": True}) is None
 
 
 def test_bedrock_config_for_native_claude_static_key(monkeypatch: pytest.MonkeyPatch) -> None:

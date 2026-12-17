@@ -11,6 +11,9 @@ import {
   workingInParallelGuide,
 } from "./templateKit";
 
+// The most bytes one issue, task or queue record may take; the page refuses a save above it.
+export const BUG_RECORD_BUDGET_BYTES = 7 * 1024;
+
 // Pace collection watches to reduce steady-state bridge load.
 export const BUG_BURNDOWN_POLLING = {
   intervalMs: { queues: 3000, suggestions: 6000, issues: 6000, tasks: 6000 },
@@ -248,7 +251,7 @@ main { padding: 16px 18px 40px; max-width: 1180px; margin: 0 auto; }
 .sugg.tried { opacity: 0.85; }
 .group-title { margin: 22px 0 10px; font-size: 13px; color: var(--text-2); text-transform: uppercase; letter-spacing: 0.05em; }
 .stepper { display: flex; gap: 0; margin: 12px 0 16px; }
-.step { flex: 1; padding: 8px 10px; border-bottom: 3px solid var(--border); color: var(--muted); font-size: 13px; }
+.step { flex: 1; padding: 8px 10px; border-bottom: 3px solid var(--border); color: var(--text-2); font-size: 13px; }
 .step.done { border-color: var(--accent); color: var(--text-2); }
 .step.current { border-color: var(--accent); color: var(--text); font-weight: 600; }
 .step.failed { border-color: var(--crit); color: var(--crit-ink); font-weight: 600; }
@@ -315,7 +318,7 @@ const PAGE_SCRIPT = `
   const pagination = (() => { ${SPACE_KIT_HELPERS} return { watchEveryPage, mergeKnown }; })();
   ${SPACE_INTERACTION_HELPERS}
   // The 200-entry unique index and pending metadata share the 30 KiB guard.
-  const BUG_RECORD_BUDGET = 7 * 1024;
+  const BUG_RECORD_BUDGET = ${BUG_RECORD_BUDGET_BYTES};
   ${SPACE_TASK_HELPERS}
   ${SPACE_BINDING_HELPERS}
   function append(node, children) { for (const child of children) { if (child === null || child === undefined || child === false) continue; if (Array.isArray(child)) append(node, child); else node.append(typeof child === "object" && child.nodeType ? child : document.createTextNode(String(child))); } }
@@ -429,10 +432,28 @@ const PAGE_SCRIPT = `
   const revision = (key, doc) => key === "eval" ? null : doc && doc.value.plan ? doc.value.plan.revision ?? null : null;
   const binding = (key, doc) => recordBinding(doc, revision(key, doc));
   const sameBinding = (key, original, doc) => sameRecordBinding(original, doc, revision(key, doc));
+  // Stopped only when this page's newest check has finished AND a read of the queue started after
+  // that finish still shows it evaluating. A verdict saved meanwhile is loaded and shown instead.
+  const stopChecks = new Map();
+  function checkStopped(queue) {
+    const last = tools.latestAction(["evaluate_queue"], (action) => !action.params || !action.params.queue_id || action.params.queue_id === queue.id);
+    if (!last || OPEN.includes(last.status)) return false;
+    const key = queue.id + ":" + last.id;
+    if (!stopChecks.has(key)) {
+      stopChecks.set(key, "pending");
+      cols.queues.get(queue.id).then((fresh) => {
+        if (fresh && fresh.value.stage === "evaluating") stopChecks.set(key, "stopped");
+        else { stopChecks.set(key, "moved"); if (fresh) setLocal("queues", fresh); }
+        scheduleRender();
+      }, () => { stopChecks.delete(key); setTimeout(scheduleRender, 1000); });
+    }
+    return stopChecks.get(key) === "stopped";
+  }
   function preStartRetryBlock(key, original) {
     const doc = current();
     if (original && !sameBinding(key, original, doc)) return "The target or plan changed.";
-    const allowed = key === "eval" ? ["new", "not_feasible"] : ["planned"];
+    if (key === "eval" && doc && doc.value.stage === "evaluating" && !checkStopped(doc)) return "The check is still running, or its status is not known yet.";
+    const allowed = key === "eval" ? ["new", "not_feasible", "evaluating"] : ["planned"];
     const evaluationRecovery = key === "eval" && unresolved.has(key) && doc && doc.value.stage === "planned";
     if (!doc || (!allowed.includes(doc.value.stage) && !evaluationRecovery)) return "The queue moved past this step.";
     if (["eval", "rev", "go"].some((other) => other !== key && busy.has(other))) return "Another request is being sent.";
@@ -456,7 +477,8 @@ const PAGE_SCRIPT = `
     const bound = pre ? original || binding(key, current()) : null;
     if (pre && (!sameBinding(key, bound, current()) || protectedBusy())) return Promise.resolve(null);
     if (pre) {
-      const doc = current(), allowed = key === "eval" ? ["new", "not_feasible"] : ["planned"];
+      const doc = current(), allowed = key === "eval" ? ["new", "not_feasible", "evaluating"] : ["planned"];
+      if (key === "eval" && doc.value.stage === "evaluating" && !checkStopped(doc)) { errs.set(key, { message: "The check is still running, or its status is not known yet." }); scheduleRender(); return Promise.resolve(null); }
       if (!allowed.includes(doc.value.stage) || (["go", "rev"].includes(key) && (!doc.value.plan || !isNum(doc.value.plan.revision) || doc.value.plan.revision < 1))) { errs.set(key, { message: "Review the current plan before continuing." }); scheduleRender(); return Promise.resolve(null); }
     }
     return tools.act(key, name, params, undefined, after, false, bound);
@@ -499,7 +521,7 @@ const PAGE_SCRIPT = `
     const node = h(attrs && attrs.multiline ? "textarea" : "input", Object.assign({}, attrs, { id: fieldId, value: drafts[draftKey] || "" }));
     node.addEventListener("input", () => { drafts[draftKey] = node.value; }); return node;
   }
-  function errLine(key) { const e = errs.get(key); if (!e) return null; const blocked = e.retry && ["eval", "rev", "go"].includes(key) ? preStartRetryBlock(key, e.binding) : ""; const permission = ["scan", "eval", "rev", "go", "control", "refresh"].includes(key) ? "action" : "write"; return h("p", { class: "error", role: "alert" }, e.message, e.retry ? h("button", { type: "button", class: "link", "data-omnigent-requires": permission, disabled: !!blocked, onclick: e.retry }, "Retry") : null, blocked ? " " + blocked : null); }
+  function errLine(key) { const e = errs.get(key); if (!e) return null; if (e.neutral) return h("p", { class: "sub small-text", role: "status" }, e.message); const blocked = e.retry && ["eval", "rev", "go"].includes(key) ? preStartRetryBlock(key, e.binding) : ""; const permission = ["scan", "eval", "rev", "go", "control", "refresh"].includes(key) ? "action" : "write"; return h("p", { class: "error", role: "alert" }, e.message, e.retry ? h("button", { type: "button", class: "link", "data-omnigent-requires": permission, disabled: !!blocked, onclick: e.retry }, "Retry") : null, blocked ? " " + blocked : null); }
   function detailsBox(key, title, content) { const node = h("details", { class: "card" }, h("summary", {}, title), content); node.open = !!ui.open[key]; node.addEventListener("toggle", () => { ui.open[key] = node.open; }); return node; }
   const refAttrs = (doc, label) => ui.demo ? {} : { "data-omnigent-ref": "tasks/" + doc.id, "data-omnigent-label": label };
   const openSessionBtn = (sessionId) => sessionId && !ui.demo ? h("button", { type: "button", class: "small", onclick: () => client.navigation.openSession(sessionId, { display: "tab" }).catch(() => {}) }, "Open session") : null;
@@ -507,7 +529,7 @@ const PAGE_SCRIPT = `
   const mine = (name, c) => [...store()[name].values()].filter((doc) => c && doc.value.queue_id === c.id);
   // A waiting task's session asks the person; Answer shows that session's own question there.
   const pendingInput = createPendingInput(client, errs, scheduleRender, msg);
-  const waiting = (task) => NEEDS.includes(task.value.status) && taskIssueActive(task, store());
+  const waiting = (task) => pendingInput.taskWaits(task, NEEDS.includes(task.value.status)) && taskIssueActive(task, store());
   const { needsPanel, tasksCard } = createTaskCards({ h, ui, refAttrs, badge, TASK, NEEDS, md, errLine, getTasks: (c) => mine("tasks", c), getRelated: (task) => task.value.issue_id && store().issues.get(task.value.issue_id), waiting, rel, openSessionBtn, detailsBox, pending: pendingInput });
   async function addFeedback(c, text, kind, draftId) {
     return saveTextEntry({ text, draftId, drafts, canWrite: client.can("write"), run, key: "feedback", errorPrefix: "Sent, but saving feedback failed: ", save: async () => {
@@ -556,7 +578,7 @@ const PAGE_SCRIPT = `
   }
   function discardControl(c, pending) {
     const blocked = pending || busy.has("discard") || !!pendingCreate || !client.can("write");
-    return ui.confirm === "discard" ? confirmInline(h, () => { ui.confirm = null; }, scheduleRender, "Discard this queue?", "Discard", () => discard(c), blocked) : h("button", { type: "button", "data-omnigent-requires": "write", disabled: blocked, onclick: () => { ui.confirm = "discard"; scheduleRender(); } }, "Pick a different queue");
+    return ui.confirm === "discard" ? confirmInline(h, () => { ui.confirm = null; }, scheduleRender, "Delete this queue?", "Delete", () => discard(c), blocked) : h("button", { type: "button", "data-omnigent-requires": "write", disabled: blocked, onclick: () => { ui.confirm = "discard"; scheduleRender(); } }, "Delete this queue");
   }
   function feasibilityCard(value) {
     const f = value.feasibility; if (!f) return null;
@@ -613,9 +635,9 @@ const PAGE_SCRIPT = `
     const label = labels[name] || "Action";
     if (OPEN.includes(action.status)) return h("div", { class: "row sub small-text", role: "status" }, h("span", { class: "spinner", "aria-hidden": "true" }), label + " in progress");
     if (action.status === "done" && !action.summary && !action.reason) return null;
+    const reasonText = actionReasonText(action);
     return h("section", { class: "card stack", role: "status" },
-      h("div", { class: action.status === "done" ? "sub small-text" : "error" }, label + (action.status === "done" ? " finished" : " ended: " + String(action.status || "unknown").replace(/_/g, " "))),
-      action.reason ? h("p", { class: "sub small-text" }, action.reason) : null,
+      h("div", { class: action.status === "done" ? "sub small-text" : "error" }, label + (action.status === "done" ? " finished" : reasonText ? ": " + reasonText : " ended: " + String(action.status || "unknown").replace(/_/g, " "))),
       action.summary ? md(action.summary, "small-text") : null);
   }
   function render() {
@@ -645,7 +667,7 @@ const PAGE_SCRIPT = `
       const v = c.value, pre = ["new", "evaluating", "planned", "not_feasible"].includes(v.stage), pending = protectedBusy();
       out.push(h("div", { class: "row" }, stageBadge(v.stage, STAGE), h("span", { class: "muted small-text" }, v.source === "suggested" ? "Suggested from your sessions" : "Your queue"), v.updated_at ? h("span", { class: "muted small-text" }, "· updated " + rel(v.updated_at)) : null), h("h2", { style: "margin-top:6px" }, v.title));
       if (v.description) out.push(h("p", { class: "sub" }, v.description));
-      out.push(stepper(v.stage));
+      if (pre) out.push(stepper(v.stage));
       if (pre && v.status_note) out.push(h("p", { class: "sub" }, v.status_note));
       if (v.owner_space_id && v.owner_space_id !== client.context.app.id) out.push(h("div", { class: "notice" }, "Copied from another space. Resume continues the queue here."));
       const needs = mine("tasks", c).filter(waiting);
@@ -653,6 +675,8 @@ const PAGE_SCRIPT = `
       if (pre) {
         if (v.stage === "new" || v.stage === "not_feasible") out.push(h("section", { class: "card stack" }, h("h3", {}, "Check the queue"), h("p", {}, "Check tracker access, repository, test command, and a sample issue before planning."), field("context", { multiline: true, placeholder: "Repository, query, test command, or context (optional)", "data-omnigent-requires": "action" }), h("button", { type: "button", class: "primary", "data-omnigent-requires": "action", disabled: pending, onclick: () => request("eval", "evaluate_queue", Object.assign({ queue_id: c.id }, (drafts.context || "").trim() ? { context: drafts.context.trim() } : {}), undefined, binding("eval", c)) }, "Evaluate")));
         if (v.stage === "planned") out.push(h("section", { class: "card stack attn-soft attn-target" }, h("div", { class: "row", style: "justify-content:space-between" }, h("h3", {}, "Plan" + (v.plan && isNum(v.plan.revision) ? " · revision " + v.plan.revision : "")), badge("Waiting for your go", "warn")), (!v.plan || !isNum(v.plan.revision) || v.plan.revision < 1) ? h("p", { class: "error" }, "This plan needs a revision before it can be approved or revised. Ask the agent to update it.") : null, h("p", { class: "t" }, v.plan && v.plan.summary || "Review the plan before starting."), v.plan && v.plan.markdown ? md(v.plan.markdown) : null, v.plan && isNum(v.plan.interval_s) ? h("p", {}, "Schedule: " + cadence(v.plan.interval_s)) : null, h("h4", {}, "Your call"), field("feedback", { multiline: true, placeholder: "Feedback, or leave blank and press Go", "data-omnigent-requires": "action" }), h("div", { class: "row" }, h("button", { type: "button", class: "primary", "data-omnigent-requires": "action", disabled: pending || !v.plan || !isNum(v.plan.revision) || v.plan.revision < 1, onclick: () => { const text = (drafts.feedback || "").trim(); const params = { queue_id: c.id }; if (v.plan && isNum(v.plan.revision)) params.plan_revision = v.plan.revision; if (text) params.note = text; return request("go", "start_queue", params, () => addFeedback(c, text || "Go", "go", "feedback"), binding("go", c)); } }, "Go: start the burndown"), h("button", { type: "button", "data-omnigent-requires": "action", disabled: pending || !v.plan || !isNum(v.plan.revision) || v.plan.revision < 1, onclick: () => { const text = (drafts.feedback || "").trim(); if (!text) { errs.set("rev", { message: "Enter feedback before revising the plan." }); scheduleRender(); return; } return request("rev", "revise_plan", { queue_id: c.id, plan_revision: v.plan && v.plan.revision, feedback: text }, () => addFeedback(c, text, "feedback", "feedback"), binding("rev", c)); } }, "Revise plan"), discardControl(c, pending))));
+        if (v.stage === "evaluating" && !pending && !checkStopped(c)) out.push(h("p", { class: "sub small-text", role: "status" }, "The check is still running, or its status is not known yet."));
+        if (v.stage === "evaluating" && !pending && checkStopped(c)) out.push(h("section", { class: "card stack attn-soft" }, h("h3", {}, "The check did not finish"), h("p", {}, "No check is running, and this queue has no verdict yet. Check again, with anything the agent missed."), field("context", { multiline: true, placeholder: "Repository, query, test command, or context (optional)", "data-omnigent-requires": "action" }), h("button", { type: "button", class: "primary", "data-omnigent-requires": "action", onclick: () => request("eval", "evaluate_queue", Object.assign({ queue_id: c.id }, (drafts.context || "").trim() ? { context: drafts.context.trim() } : {}), undefined, binding("eval", c)) }, "Check again")));
         if (["new", "not_feasible"].includes(v.stage)) out.push(discardControl(c, pending));
         out.push(errLine("discard"));
       } else {
@@ -678,7 +702,7 @@ const PAGE_SCRIPT = `
 })();
 `;
 
-export const BUG_BURNDOWN_HTML = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Bug burndown</title><style>${STYLE}</style></head><body><div class="topbar"><h1 class="row" style="gap:6px"><svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 9h8v5a4 4 0 0 1-8 0V9Zm1-3 1 3m5-3-1 3M5 10h3m8 0h3M5 15h3m8 0h3M12 9v9" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>Bug burndown</h1><span id="crumb" class="crumb">Reproduce bugs and bring fixes to review</span><span class="spacer"></span><span id="conn" class="sub" role="status"></span><span id="needs-top"></span></div><main id="main"><p>Connecting…</p></main><script>${PAGE_SCRIPT}</script></body></html>`;
+export const BUG_BURNDOWN_HTML = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Bug burndown</title><style>${STYLE}</style></head><body><div class="topbar"><h1 class="row" style="gap:6px"><svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 9h8v5a4 4 0 0 1-8 0V9Zm1-3 1 3m5-3-1 3M5 10h3m8 0h3M5 15h3m8 0h3M12 9v9" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>Bug burndown</h1><span id="crumb" class="crumb">Reproduce bugs and bring fixes to review</span><span class="spacer"></span><span id="conn" class="sub" role="status"></span><span id="needs-top"></span></div><main id="main"><p>Connecting…</p></main><script>${PAGE_SCRIPT}</script></body></html>`;
 
 const FINISHED_ISSUE_ANSWER_GUARD =
   "When an answer comes for a task with issue_id, re-read that issue before acting on it; if it is missing or its stage is done or skipped, do no work and mark the task skipped with a short reason. Queue-level tasks without issue_id stay answerable.";
@@ -699,13 +723,21 @@ export const BUG_BURNDOWN_GUIDE = [
   "",
   "Scan recent session titles and short histories; write up to five distinct repository and label/filter pairs to `suggestions`, each with `title`, `description`, `query` (repository and filter), and `status: open`, plus evidence. Ask for missing information instead of guessing. For the selected queue check that the issue tracker is readable using connected tools and MCP servers, the repository is available, its test command runs, and a sample matching issue has enough detail to attempt reproduction. Running the existing test command in a disposable local environment is allowed; make no tracked or shared changes. Record structured `feasibility.check_details` entries with `label`, `status` (pass, warn or fail) and a concise `note`; retain `checks` for legacy text-only checks. If a required check fails set stage `not_feasible`, explain blockers and ask for input; otherwise save `query` and feasibility and draft a plan with query, priority order, parallelism, cadence (default 86400 seconds, minimum 120), test command and what counts as a behavior change. Bump plan.revision and set `planned`. Accept feedback before Go.",
   "",
+  "## When an action fails",
+  "",
+  "If an action cannot finish, report `failed` with the reason as its summary and leave the queue in a state the page can act on. The page shows the summary, and offers Check again or a different queue when no verdict was written, so a session that ends mid-way does not leave the person stuck.",
+  "",
+  "- `evaluate_queue`: restore the stage it had before (`new`, or `not_feasible` for a re-check) and set `status_note` to the reason. Leave an earlier `plan` as it was.",
+  "- `revise_plan`: leave the plan and its revision unchanged. The person's feedback stays in the queue's feedback, so they can send it again.",
+  "- `start_queue`: if the burndown was not started, leave stage `planned` and omit `owner_session_id` and `owner_space_id` if you wrote them. If it is running, keep stage `draining`, set `status_note` to what failed, and let the timers wake the loop.",
+  "",
   "## Ownership, copies and timers",
   "",
   "Before Go, while the queue is new, evaluating, planned or not_feasible with no owner, the receiving space session asks pre-start questions itself; it updates evaluation or plan with the answer, bumps a changed plan revision and moves the task on without starting work. On Go conditionally claim owner_session_id and owner_space_id together and set stage `draining`; verify sys_session_get_info. Only the owning space session may control the queue or own its timers. Verify the loop is its direct child; refuse another owner without messaging or cancelling its timers.",
   "",
-  "If owner_space_id is set and differs from this space, adopt the copy without messaging the source loop or cancelling its timers. Clear queue_timer_id and stall_timer_id without sys_timer_cancel. Clear copied task session IDs with if_version, return running tasks to todo, and block in-flight work, asking in this space's session whether to continue locally or leave it to the original. Conditionally claim the copy for this session and space, setting draining to paused; on conflict reread and refuse if another session claimed it. A missing owner_space_id alone does not prove a copy. Resume creates this space's loop and timers; Pause or Stop needs no source loop.",
+  "If owner_space_id is set and differs from this space, adopt the copy without messaging the source loop or cancelling its timers. Omit queue_timer_id and stall_timer_id from the record without sys_timer_cancel. Clear copied task session IDs with if_version, return running tasks to todo, and block in-flight work, asking in this space's session whether to continue locally or leave it to the original. Conditionally claim the copy for this session and space, setting draining to paused; on conflict reread and refuse if another session claimed it. A missing owner_space_id alone does not prove a copy. Resume creates this space's loop and timers; Pause or Stop needs no source loop.",
   "",
-  "The space session owns both repeating timers. On Go or Resume set sys_timer_set with seconds equal to the approved plan interval_s and repeat true, save its timer_id as queue_timer_id, and set the separate hourly stall timer below. A timer wakes this space session, which sends the loop a request to check for matching issues, avoiding overlapping checks. If sys_timer_set is unavailable, the result says durable false, this is not a top-level session, or the interval is below 120 seconds, record the limitation in status_note and ask the person how to schedule; never claim a durable schedule. Pause and Stop cancel only this session's timers and clear their IDs. Do not add a second schedule via automation.",
+  "The space session owns both repeating timers. On Go or Resume set sys_timer_set with seconds equal to the approved plan interval_s and repeat true, save its timer_id as queue_timer_id, and set the separate hourly stall timer below. A timer wakes this space session, which sends the loop a request to check for matching issues, avoiding overlapping checks. If sys_timer_set is unavailable, the result says durable false, this is not a top-level session, or the interval is below 120 seconds, record the limitation in status_note and ask the person how to schedule; never claim a durable schedule. Pause and Stop cancel only this session's timers and omit their IDs from the record. Do not add a second schedule via automation.",
   "",
   "## Loop and approval",
   "",
@@ -713,7 +745,7 @@ export const BUG_BURNDOWN_GUIDE = [
   "",
   "For each issue reproduce locally, record concise reproduction notes, write a failing regression test and record its path, then implement and verify the fix. When reproduction fails, set cannot_reproduce and set its task needs_input and ask in the session, offering more detail, skip, or close as not reproducible. Closing or commenting on an issue is outward-facing: draft the exact text and wait for approval before posting; never close without explicit approval. If a fix changes behavior according to the plan, set behavior_change and create a needs_approval task for the proposed approach before implementing it. Do not claim a failing test was observed without running it.",
   "",
-  "A fix may be pushed and a PR opened without another approval. Record its link and drive review, feedback and CI to merge-ready; opening a PR is not completion. Ask the person to approve each merge and only proceed on an explicit approval. Merging, deploying, reverts, quarantines, feature-flag ramps, and any change to shared, staging or production systems require a separate needs_approval task. Go approves the plan, not those later actions. Verify completion and update the issue record; do not assert a merge or close without evidence.",
+  "A fix may be pushed to its branch. Opening its pull request needs the person's explicit approval first: ask with a needs_approval task and open the PR only after a yes. Once it is open, record its link and drive review, feedback and CI to merge-ready; opening a PR is not completion. Ask the person to approve each merge and only proceed on an explicit approval. Merging, deploying, reverts, quarantines, feature-flag ramps, and any change to shared, staging or production systems require a separate needs_approval task. Go approves the plan, not those later actions. Verify completion and update the issue record; do not assert a merge or close without evidence.",
   "",
   ...waitingOnPersonGuide({
     additionalWaitingClause: "; a planned queue also waits for Go",
@@ -840,7 +872,7 @@ export const BUG_BURNDOWN_REVISION: CreateSpaceRevisionRequest = {
     {
       name: "start_queue",
       description:
-        "The person said Go. Refuse if params.queue_id or plan_revision does not match the current queue and plan, or if its stage is no longer planned; after a conditional-write conflict reread and repeat these checks. Verify ownership or adopt a copy as the guide says. Conditionally claim owner_session_id and owner_space_id, set draining, create this session's child loop and set this session's queue and hourly stall timers. Go does not approve merges, outward issue comments or behavior changes. Pushing and opening PRs are allowed. Ignore request_id.",
+        "The person said Go. Refuse if params.queue_id or plan_revision does not match the current queue and plan, or if its stage is no longer planned; after a conditional-write conflict reread and repeat these checks. Verify ownership or adopt a copy as the guide says. Conditionally claim owner_session_id and owner_space_id, set draining, create this session's child loop and set this session's queue and hourly stall timers. Go does not approve merges, outward issue comments, behavior changes or pull requests; each pull request needs its own approval. Pushing a fix branch is allowed. Ignore request_id.",
       params: {
         type: "object",
         additionalProperties: false,

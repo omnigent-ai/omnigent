@@ -31,6 +31,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useFlyoutBoundary } from "@/hooks/useFlyoutBoundary";
 import { cn } from "@/lib/utils";
 import { ComposerConfigSections, type ComposerConfigSection } from "./ComposerConfigSections";
 
@@ -233,10 +234,7 @@ export function HarnessPicker({
   const previewFocus = useRef<HTMLElement | null>(null);
   const previewActive = useRef(previewOnly);
   previewActive.current = previewOnly;
-  // The Workspace rail can show the embedded browser, a native view drawn over all HTML,
-  // so flyouts flip within the trigger's pane instead of opening over the rail.
-  const [triggerNode, setTriggerNode] = useState<HTMLElement | null>(null);
-  const flyoutBoundary = triggerNode?.closest<HTMLElement>("[data-flyout-boundary]") ?? undefined;
+  const [setTriggerNode, flyoutBoundary] = useFlyoutBoundary();
   // Programmatic focus can retain :focus-visible during pointer-only interaction.
   const [pointerInteraction, setPointerInteraction] = useState(false);
   const [hasMenuInteraction, setHasMenuInteraction] = useState(false);

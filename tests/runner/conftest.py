@@ -208,6 +208,9 @@ class _FakeMcpManager:
         return f"called {tool_name}"
 
 
+_snapshot_json_dumps = json.dumps
+
+
 class _ScriptedHarnessClient:
     """Records every POST body; streams a scripted SSE response on request."""
 
@@ -226,6 +229,9 @@ class _ScriptedHarnessClient:
         :returns: None.
         """
         self.posted_bodies: list[dict[str, Any]] = []
+        # Bodies alias the live history list, so snapshot each POST's exact
+        # JSON at post time for assertions about individual turns.
+        self.posted_snapshots: list[str] = []
         self._sse_frames = sse_frames
         self._stream_finished = stream_finished
         self.patched_events: list[dict[str, Any]] = []
@@ -234,6 +240,7 @@ class _ScriptedHarnessClient:
         """Capture body + return a context manager streaming scripted frames."""
         del method, url, timeout
         self.posted_bodies.append(json)
+        self.posted_snapshots.append(_snapshot_json_dumps(json))
         scripted = self._sse_frames
         stream_finished = self._stream_finished
 
@@ -461,6 +468,7 @@ class _McpToolsListServerClient(NullServerClient):
         """
         self._tool_name = tool_name
         self.call_tool_invocations: list[tuple[str, dict[str, Any]]] = []
+        self.call_tool_headers: list[dict[str, str]] = []
 
     async def post(self, url: str, **kwargs: Any) -> NullServerClient._Response:
         """Handle MCP endpoint requests and delegate others to null parent.
@@ -501,6 +509,7 @@ class _McpToolsListServerClient(NullServerClient):
                 tool_name = params.get("name", "")
                 arguments = params.get("arguments", {})
                 self.call_tool_invocations.append((tool_name, arguments))
+                self.call_tool_headers.append(kwargs.get("headers", {}))
 
                 class _ToolsCallResponse(NullServerClient._Response):
                     def __init__(self, tn: str) -> None:

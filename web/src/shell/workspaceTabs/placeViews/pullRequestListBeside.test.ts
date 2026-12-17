@@ -2,10 +2,9 @@ import { act, renderHook } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
-  listShownOnOpen,
   onlyLinkedPullRequest,
   pullRequestListChosen,
-  pullRequestOpening,
+  pullRequestListShownNow,
   resetPullRequestListBesideForTests,
   sessionPullRequestsTarget,
   showSessionPullRequests,
@@ -17,7 +16,8 @@ const OTHER = "https://github.com/o/r/pull/13";
 
 beforeEach(() => resetPullRequestListBesideForTests());
 
-const shown = (sessionId = "conv_1") => renderHook(() => usePullRequestListShown(sessionId)).result;
+const shown = (sessionId = "conv_1", tabId = "tab_1") =>
+  renderHook(() => usePullRequestListShown(sessionId, tabId)).result;
 
 describe("the one linked pull request", () => {
   it("is the session's only PR, and none with none or several", () => {
@@ -26,7 +26,7 @@ describe("the one linked pull request", () => {
     expect(onlyLinkedPullRequest([PR, OTHER])).toBeNull();
   });
 
-  it("opens on its own beside the list, while several open the list itself", () => {
+  it("opens on its own with the list folded beside it, while several open the list itself", () => {
     expect(sessionPullRequestsTarget([PR])).toEqual({
       kind: "pull",
       url: PR,
@@ -50,78 +50,74 @@ describe("the one linked pull request", () => {
   });
 });
 
-describe("listShownOnOpen", () => {
-  it.each([
-    [1, undefined, false],
-    [2, undefined, true],
-    [3, undefined, true],
-    // An unknown count keeps today's list.
-    [undefined, undefined, true],
-    // An earlier open doesn't decide the next one; the person's choice does.
-    [2, { shown: false, chosen: false }, true],
-    [1, { shown: true, chosen: false }, false],
-    [1, { shown: true, chosen: true }, true],
-    [2, { shown: false, chosen: true }, false],
-  ])("with %s linked and %o: shown %s", (count, current, expected) => {
-    expect(listShownOnOpen(count, current)).toBe(expected);
-  });
-});
-
-describe("the session's list beside its pull request", () => {
-  it("is shown until an open folds it for the only PR", () => {
+describe("a tab's list beside its pull request", () => {
+  it("is folded until the person shows it in that tab", () => {
     const result = shown();
-    expect(result.current).toBe(true);
-    act(() => pullRequestOpening("conv_1", 1));
     expect(result.current).toBe(false);
-    // Another session's list is its own.
-    expect(shown("conv_2").current).toBe(true);
+    act(() => pullRequestListChosen("conv_1", "tab_1", true));
+    expect(result.current).toBe(true);
+    expect(pullRequestListShownNow("conv_1", "tab_1")).toBe(true);
+    act(() => pullRequestListChosen("conv_1", "tab_1", false));
+    expect(result.current).toBe(false);
   });
 
-  it("never unfolds on its own when a second PR is linked; the next open decides", () => {
-    const result = shown();
-    act(() => pullRequestOpening("conv_1", 1));
-    // Linking reads nothing here: the list stays folded until a PR opens again.
-    expect(result.current).toBe(false);
-    act(() => pullRequestOpening("conv_1", 2));
-    expect(result.current).toBe(true);
+  it("is each tab's own, in each session", () => {
+    act(() => pullRequestListChosen("conv_1", "tab_1", true));
+    expect(shown("conv_1", "tab_2").current).toBe(false);
+    expect(shown("conv_2", "tab_1").current).toBe(false);
+    expect(pullRequestListShownNow("conv_1", "tab_2")).toBe(false);
   });
 
-  it("keeps the person's choice through later opens, either way", () => {
-    const result = shown();
-    act(() => pullRequestOpening("conv_1", 1));
-    act(() => pullRequestListChosen("conv_1", true));
-    act(() => pullRequestOpening("conv_1", 1));
-    expect(result.current).toBe(true);
-    act(() => pullRequestListChosen("conv_1", false));
-    act(() => pullRequestOpening("conv_1", 3));
-    expect(result.current).toBe(false);
+  it("follows a reader's new tab or session at once, and ignores its former one", () => {
+    const reader = (initialProps: { sessionId: string; tabId: string }) =>
+      renderHook(({ sessionId, tabId }) => usePullRequestListShown(sessionId, tabId), {
+        initialProps,
+      });
+    const byTab = reader({ sessionId: "conv_1", tabId: "tab_1" });
+    const bySession = reader({ sessionId: "conv_1", tabId: "tab_1" });
+    act(() => pullRequestListChosen("conv_1", "tab_2", true));
+    act(() => pullRequestListChosen("conv_2", "tab_1", true));
+    expect(byTab.result.current).toBe(false);
+    expect(bySession.result.current).toBe(false);
+
+    byTab.rerender({ sessionId: "conv_1", tabId: "tab_2" });
+    bySession.rerender({ sessionId: "conv_2", tabId: "tab_1" });
+    expect(byTab.result.current).toBe(true);
+    expect(bySession.result.current).toBe(true);
+
+    // Their own keys' writes reach them; a write to the key they both left reaches neither.
+    act(() => pullRequestListChosen("conv_1", "tab_2", false));
+    expect(byTab.result.current).toBe(false);
+    expect(bySession.result.current).toBe(true);
+    act(() => pullRequestListChosen("conv_2", "tab_1", false));
+    expect(bySession.result.current).toBe(false);
+    act(() => pullRequestListChosen("conv_1", "tab_1", true));
+    expect(byTab.result.current).toBe(false);
+    expect(bySession.result.current).toBe(false);
   });
 });
 
 describe("showSessionPullRequests", () => {
-  it("opens the only PR on Overview with the list folded", () => {
+  it("opens the only PR on Overview, leaving each tab's list as it is", () => {
     const show = vi.fn();
-    const result = shown();
+    act(() => pullRequestListChosen("conv_1", "tab_1", true));
     act(() => showSessionPullRequests(show, "conv_1", [PR], { classic: "open" }));
     expect(show).toHaveBeenCalledWith(
       { kind: "pull", url: PR, list: true, overview: true },
       { classic: "open" },
     );
-    expect(result.current).toBe(false);
+    expect(shown().current).toBe(true);
+    expect(shown("conv_1", "tab_2").current).toBe(false);
   });
 
-  it("opens all of several, leaving the list as it is", () => {
+  it("opens all of several", () => {
     const show = vi.fn();
-    const result = shown();
-    act(() => pullRequestOpening("conv_1", 1));
     act(() => showSessionPullRequests(show, "conv_1", [PR, OTHER], { classic: "open" }));
     expect(show).toHaveBeenCalledWith({ kind: "overview" }, { classic: "open" });
-    expect(result.current).toBe(false);
   });
 
-  it("opens the list for a sub-agent's only PR, leaving the list as it is", () => {
+  it("opens the list for a sub-agent's only PR", () => {
     const show = vi.fn();
-    const result = shown();
     act(() =>
       showSessionPullRequests(
         show,
@@ -132,7 +128,6 @@ describe("showSessionPullRequests", () => {
       ),
     );
     expect(show).toHaveBeenCalledWith({ kind: "overview" }, { classic: "open" });
-    expect(result.current).toBe(true);
   });
 
   it("opens the overview without a session to remember for", () => {

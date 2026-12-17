@@ -82,6 +82,9 @@ import type { TaskAction } from "@/lib/workflow";
 import { PlanRunButton } from "@/shell/PlanRunButton";
 import { useSessionTasksActions } from "@/store/sessionTasksActions";
 
+/** About a second of frames for a requested task's row to appear before giving up. */
+const TASK_TO_SHOW_FRAMES = 60;
+
 const NO_ENTRIES: JournalEntry[] = [];
 
 // React Flow loads only once a plan opens on its graph.
@@ -1242,26 +1245,38 @@ export function TasksPanel({
   const scrollRef = useRef<HTMLDivElement>(null);
   const [stuck, setStuck] = useState(false);
   const [flashStep, setFlashStep] = useState<string | null>(null);
-  const jumpToStep = useCallback((stepId: string) => {
+  const jumpToStep = useCallback((stepId: string): boolean => {
     const rows = scrollRef.current?.querySelectorAll<HTMLElement>("[data-step-id]") ?? [];
     const row = [...rows].find((element) => element.dataset.stepId === stepId);
-    if (!row) return;
+    if (!row?.isConnected) return false;
     const reduceMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
     row.scrollIntoView({ block: "center", behavior: reduceMotion ? "auto" : "smooth" });
     setFlashStep(stepId);
+    return true;
   }, []);
   useEffect(() => {
     if (!flashStep) return;
     const timer = window.setTimeout(() => setFlashStep(null), 1400);
     return () => window.clearTimeout(timer);
   }, [flashStep]);
-  // A click on a task's chat marker asks for its row once the tab shows.
+  // A click on a task's chat marker asks for its row once the tab shows. The request stays
+  // until a row on the page shows it: the rail may still be opening, or remount this panel.
   const taskToShow = useSessionTasksActions((state) => state.taskToShow);
   useEffect(() => {
     if (!active || !showPlan || taskToShow?.conversationId !== conversationId) return;
-    useSessionTasksActions.setState({ taskToShow: null });
-    // The rail or drawer may still be opening; its rows mount by the next frame.
-    requestAnimationFrame(() => jumpToStep(taskToShow.stepId));
+    let frame = 0;
+    let attempts = 0;
+    const attempt = () => {
+      if (!jumpToStep(taskToShow.stepId) && ++attempts < TASK_TO_SHOW_FRAMES) {
+        frame = requestAnimationFrame(attempt);
+        return;
+      }
+      useSessionTasksActions.setState((state) =>
+        state.taskToShow === taskToShow ? { taskToShow: null } : state,
+      );
+    };
+    frame = requestAnimationFrame(attempt);
+    return () => cancelAnimationFrame(frame);
   }, [active, showPlan, taskToShow, conversationId, jumpToStep]);
   const [graphOpen, setGraphOpen] = useState(false);
   // The panel stays mounted across sessions, so a switch closes the graph rather than hiding it.

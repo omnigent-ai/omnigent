@@ -15,6 +15,7 @@ session.fork | Fork current session | group=general | chords=- | keys=- | aria=-
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=mod+key:Enter | keys=⌘ ↵ | aria=Meta+Enter | editor=Mod-Enter | matches=true
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+shift+key:Enter | keys=⌘ ⇧ ↵ | aria=Meta+Shift+Enter | editor=Mod-Shift-Enter | matches=true
+composer.interruptAndSend | Interrupt the agent and send now | group=chats | chords=mod+alt+key:Enter | keys=⌘ ⌥ ↵ | aria=Meta+Alt+Enter | editor=Mod-Alt-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=⌥ ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
@@ -23,7 +24,6 @@ approval.accept | Accept approval prompt | group=chats | chords=mod+key:Enter+ex
 approval.decline | Decline approval prompt | group=chats | chords=key:Escape+exact+altgr | keys=Esc | aria=Escape | editor=Escape | matches=true
 question.next | Next question, or submit all answers | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 question.pickOption | Pick a question option by number | group=chats | chords=key:1 key:2 key:3 key:4 key:5 key:6 key:7 key:8 key:9 | keys=1 | aria=1 | editor=1 2 3 4 5 6 7 8 9 | matches=true true true true true true true true true
-question.cancel | Cancel pending question | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
 model.picker | Open model picker | group=chats | chords=ctrl+shift+code:KeyM | keys=⌃ ⇧ M | aria=Control+Shift+M | editor=Ctrl-Shift-m | matches=true
 model.cycle | Cycle model | group=chats | chords=ctrl+alt+code:KeyM | keys=⌃ ⌥ M | aria=Control+Alt+M | editor=Ctrl-Alt-m | matches=true
 effort.cycle | Cycle reasoning effort | group=chats | chords=ctrl+alt+code:KeyE | keys=⌃ ⌥ E | aria=Control+Alt+E | editor=Ctrl-Alt-e | matches=true
@@ -31,6 +31,7 @@ composer.cyclePermissionMode | Cycle permission mode (in session) | group=chats 
 composer.focus | Focus chat input | group=chats | chords=ctrl+shift+code:KeyL | keys=⌃ ⇧ L | aria=Control+Shift+L | editor=Ctrl-Shift-l | matches=true
 dictation.toggle | Toggle voice dictation | group=chats | chords=mod+alt+code:KeyV | keys=⌘ ⌥ V | aria=Meta+Alt+V | editor=Mod-Alt-v | matches=true
 response.stop | Stop response | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
+response.runInBackground | Run task in background | group=chats | chords=ctrl+key:b | keys=⌃ B | aria=Control+B | editor=Ctrl-b | matches=true
 message.previous | Go to previous message | group=chats | chords=mod+alt+key:ArrowUp+exact+altgr mod+alt+shift+key:ArrowUp+exact+altgr | keys=⌘ ⌥ ↑ | aria=Meta+Alt+ArrowUp | editor=Mod-Alt-ArrowUp Mod-Alt-Shift-ArrowUp | matches=true true
 message.next | Go to next message | group=chats | chords=mod+alt+key:ArrowDown+exact+altgr mod+alt+shift+key:ArrowDown+exact+altgr | keys=⌘ ⌥ ↓ | aria=Meta+Alt+ArrowDown | editor=Mod-Alt-ArrowDown Mod-Alt-Shift-ArrowDown | matches=true true
 session.next | Next session | group=navigation | chords=ctrl+key:Tab+exact ctrl+alt+shift+key:ArrowDown+exact | keys=⌃ Tab | aria=Control+Tab | editor=Ctrl-Tab Ctrl-Alt-Shift-ArrowDown | matches=true true
@@ -127,22 +128,23 @@ session.fork | search=session.fork
 app.quit | search=app.quit
 composer.send | search=approval.accept,composer.send
 composer.sendWithQueue | search=composer.sendWithQueue
+composer.interruptAndSend | search=composer.interruptAndSend
 composer.newLine | search=composer.newLine,question.next
 composer.newLineWithAlt | search=composer.newLine
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
 composer.nextPrompt | search=composer.nextPrompt,slash.previous
 approval.accept | search=approval.accept,composer.send
-approval.decline | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+approval.decline | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
 question.next | search=composer.newLine,question.next
 question.pickOption | search=-
-question.cancel | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
 model.picker | search=model.picker
 model.cycle | search=model.cycle
 effort.cycle | search=effort.cycle
 composer.cyclePermissionMode | search=composer.cyclePermissionMode
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
-response.stop | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+response.stop | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
+response.runInBackground | search=response.runInBackground
 message.previous | search=- -
 message.next | search=- -
 session.next | search=session.next,sessions.recent session.next
@@ -165,7 +167,7 @@ tab.next | search=tab.next
 tab.reopen | search=tab.reopen
 browser.reload | search=browser.reload
 browser.focusAddressBar | search=browser.focusAddressBar
-fileViewer.exitFullScreen | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+fileViewer.exitFullScreen | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
 pane.previous | search=pane.previous
 pane.next | search=pane.next
 terminal.splitRight | search=terminal.splitRight
@@ -173,7 +175,7 @@ terminal.splitDown | search=terminal.splitDown
 slash.previous | search=composer.previousPrompt,slash.previous
 slash.next | search=composer.nextPrompt,slash.previous
 slash.apply | search=slash.apply
-slash.dismiss | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+slash.dismiss | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
 # mac native menu enter-sends
 session.new | Start a new session | group=general | chords=mod+key:n | keys=⌘ N | aria=Meta+N | editor=Mod-n | matches=true
 session.addSibling | Add nested agent | group=general | chords=mod+alt+code:KeyA | keys=⌘ ⌥ A | aria=Meta+Alt+A | editor=Mod-Alt-a | matches=true
@@ -191,6 +193,7 @@ session.fork | Fork current session | group=general | chords=- | keys=- | aria=-
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+key:Enter | keys=⌘ ↵ | aria=Meta+Enter | editor=Mod-Enter | matches=true
+composer.interruptAndSend | Interrupt the agent and send now | group=chats | chords=mod+alt+key:Enter | keys=⌘ ⌥ ↵ | aria=Meta+Alt+Enter | editor=Mod-Alt-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=shift+key:Enter | keys=⇧ ↵ | aria=Shift+Enter | editor=Shift-Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=⌥ ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
@@ -199,7 +202,6 @@ approval.accept | Accept approval prompt | group=chats | chords=mod+key:Enter+ex
 approval.decline | Decline approval prompt | group=chats | chords=key:Escape+exact+altgr | keys=Esc | aria=Escape | editor=Escape | matches=true
 question.next | Next question, or submit all answers | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 question.pickOption | Pick a question option by number | group=chats | chords=key:1 key:2 key:3 key:4 key:5 key:6 key:7 key:8 key:9 | keys=1 | aria=1 | editor=1 2 3 4 5 6 7 8 9 | matches=true true true true true true true true true
-question.cancel | Cancel pending question | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
 model.picker | Open model picker | group=chats | chords=ctrl+shift+code:KeyM | keys=⌃ ⇧ M | aria=Control+Shift+M | editor=Ctrl-Shift-m | matches=true
 model.cycle | Cycle model | group=chats | chords=ctrl+alt+code:KeyM | keys=⌃ ⌥ M | aria=Control+Alt+M | editor=Ctrl-Alt-m | matches=true
 effort.cycle | Cycle reasoning effort | group=chats | chords=ctrl+alt+code:KeyE | keys=⌃ ⌥ E | aria=Control+Alt+E | editor=Ctrl-Alt-e | matches=true
@@ -207,6 +209,7 @@ composer.cyclePermissionMode | Cycle permission mode (in session) | group=chats 
 composer.focus | Focus chat input | group=chats | chords=ctrl+shift+code:KeyL | keys=⌃ ⇧ L | aria=Control+Shift+L | editor=Ctrl-Shift-l | matches=true
 dictation.toggle | Toggle voice dictation | group=chats | chords=mod+alt+code:KeyV | keys=⌘ ⌥ V | aria=Meta+Alt+V | editor=Mod-Alt-v | matches=true
 response.stop | Stop response | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
+response.runInBackground | Run task in background | group=chats | chords=ctrl+key:b | keys=⌃ B | aria=Control+B | editor=Ctrl-b | matches=true
 message.previous | Go to previous message | group=chats | chords=mod+alt+key:ArrowUp+exact+altgr mod+alt+shift+key:ArrowUp+exact+altgr | keys=⌘ ⌥ ↑ | aria=Meta+Alt+ArrowUp | editor=Mod-Alt-ArrowUp Mod-Alt-Shift-ArrowUp | matches=true true
 message.next | Go to next message | group=chats | chords=mod+alt+key:ArrowDown+exact+altgr mod+alt+shift+key:ArrowDown+exact+altgr | keys=⌘ ⌥ ↓ | aria=Meta+Alt+ArrowDown | editor=Mod-Alt-ArrowDown Mod-Alt-Shift-ArrowDown | matches=true true
 session.next | Next session | group=navigation | chords=ctrl+key:Tab+exact ctrl+alt+shift+key:ArrowDown+exact | keys=⌃ Tab | aria=Control+Tab | editor=Ctrl-Tab Ctrl-Alt-Shift-ArrowDown | matches=true true
@@ -303,22 +306,23 @@ session.fork | search=session.fork
 app.quit | search=app.quit
 composer.send | search=composer.send,question.next
 composer.sendWithQueue | search=approval.accept,composer.sendWithQueue
+composer.interruptAndSend | search=composer.interruptAndSend
 composer.newLine | search=composer.newLine
 composer.newLineWithAlt | search=composer.newLine
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
 composer.nextPrompt | search=composer.nextPrompt,slash.previous
 approval.accept | search=approval.accept,composer.sendWithQueue
-approval.decline | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+approval.decline | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
 question.next | search=composer.send,question.next
 question.pickOption | search=-
-question.cancel | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
 model.picker | search=model.picker
 model.cycle | search=model.cycle
 effort.cycle | search=effort.cycle
 composer.cyclePermissionMode | search=composer.cyclePermissionMode
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
-response.stop | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+response.stop | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
+response.runInBackground | search=response.runInBackground
 message.previous | search=- -
 message.next | search=- -
 session.next | search=session.next,sessions.recent session.next
@@ -341,7 +345,7 @@ tab.next | search=tab.next
 tab.reopen | search=tab.reopen
 browser.reload | search=browser.reload
 browser.focusAddressBar | search=browser.focusAddressBar
-fileViewer.exitFullScreen | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+fileViewer.exitFullScreen | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
 pane.previous | search=pane.previous
 pane.next | search=pane.next
 terminal.splitRight | search=terminal.splitRight
@@ -349,7 +353,7 @@ terminal.splitDown | search=terminal.splitDown
 slash.previous | search=composer.previousPrompt,slash.previous
 slash.next | search=composer.nextPrompt,slash.previous
 slash.apply | search=slash.apply
-slash.dismiss | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+slash.dismiss | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
 # mac native no-menu mod-enter-sends
 session.new | Start a new session | group=general | chords=mod+key:n | keys=⌘ N | aria=Meta+N | editor=Mod-n | matches=true
 session.addSibling | Add nested agent | group=general | chords=mod+alt+code:KeyA | keys=⌘ ⌥ A | aria=Meta+Alt+A | editor=Mod-Alt-a | matches=true
@@ -367,6 +371,7 @@ session.fork | Fork current session | group=general | chords=mod+alt+code:KeyF |
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=mod+key:Enter | keys=⌘ ↵ | aria=Meta+Enter | editor=Mod-Enter | matches=true
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+shift+key:Enter | keys=⌘ ⇧ ↵ | aria=Meta+Shift+Enter | editor=Mod-Shift-Enter | matches=true
+composer.interruptAndSend | Interrupt the agent and send now | group=chats | chords=mod+alt+key:Enter | keys=⌘ ⌥ ↵ | aria=Meta+Alt+Enter | editor=Mod-Alt-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=⌥ ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
@@ -375,7 +380,6 @@ approval.accept | Accept approval prompt | group=chats | chords=mod+key:Enter+ex
 approval.decline | Decline approval prompt | group=chats | chords=key:Escape+exact+altgr | keys=Esc | aria=Escape | editor=Escape | matches=true
 question.next | Next question, or submit all answers | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 question.pickOption | Pick a question option by number | group=chats | chords=key:1 key:2 key:3 key:4 key:5 key:6 key:7 key:8 key:9 | keys=1 | aria=1 | editor=1 2 3 4 5 6 7 8 9 | matches=true true true true true true true true true
-question.cancel | Cancel pending question | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
 model.picker | Open model picker | group=chats | chords=ctrl+shift+code:KeyM | keys=⌃ ⇧ M | aria=Control+Shift+M | editor=Ctrl-Shift-m | matches=true
 model.cycle | Cycle model | group=chats | chords=ctrl+alt+code:KeyM | keys=⌃ ⌥ M | aria=Control+Alt+M | editor=Ctrl-Alt-m | matches=true
 effort.cycle | Cycle reasoning effort | group=chats | chords=ctrl+alt+code:KeyE | keys=⌃ ⌥ E | aria=Control+Alt+E | editor=Ctrl-Alt-e | matches=true
@@ -383,6 +387,7 @@ composer.cyclePermissionMode | Cycle permission mode (in session) | group=chats 
 composer.focus | Focus chat input | group=chats | chords=ctrl+shift+code:KeyL | keys=⌃ ⇧ L | aria=Control+Shift+L | editor=Ctrl-Shift-l | matches=true
 dictation.toggle | Toggle voice dictation | group=chats | chords=mod+alt+code:KeyV | keys=⌘ ⌥ V | aria=Meta+Alt+V | editor=Mod-Alt-v | matches=true
 response.stop | Stop response | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
+response.runInBackground | Run task in background | group=chats | chords=ctrl+key:b | keys=⌃ B | aria=Control+B | editor=Ctrl-b | matches=true
 message.previous | Go to previous message | group=chats | chords=mod+alt+key:ArrowUp+exact+altgr mod+alt+shift+key:ArrowUp+exact+altgr | keys=⌘ ⌥ ↑ | aria=Meta+Alt+ArrowUp | editor=Mod-Alt-ArrowUp Mod-Alt-Shift-ArrowUp | matches=true true
 message.next | Go to next message | group=chats | chords=mod+alt+key:ArrowDown+exact+altgr mod+alt+shift+key:ArrowDown+exact+altgr | keys=⌘ ⌥ ↓ | aria=Meta+Alt+ArrowDown | editor=Mod-Alt-ArrowDown Mod-Alt-Shift-ArrowDown | matches=true true
 session.next | Next session | group=navigation | chords=ctrl+key:Tab+exact ctrl+alt+shift+key:ArrowDown+exact | keys=⌃ Tab | aria=Control+Tab | editor=Ctrl-Tab Ctrl-Alt-Shift-ArrowDown | matches=true true
@@ -479,22 +484,23 @@ session.fork | search=session.fork
 app.quit | search=-
 composer.send | search=approval.accept,composer.send
 composer.sendWithQueue | search=composer.sendWithQueue
+composer.interruptAndSend | search=composer.interruptAndSend
 composer.newLine | search=composer.newLine,question.next
 composer.newLineWithAlt | search=composer.newLine
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
 composer.nextPrompt | search=composer.nextPrompt,slash.previous
 approval.accept | search=approval.accept,composer.send
-approval.decline | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+approval.decline | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
 question.next | search=composer.newLine,question.next
 question.pickOption | search=-
-question.cancel | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
 model.picker | search=model.picker
 model.cycle | search=model.cycle
 effort.cycle | search=effort.cycle
 composer.cyclePermissionMode | search=composer.cyclePermissionMode
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
-response.stop | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+response.stop | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
+response.runInBackground | search=response.runInBackground
 message.previous | search=- -
 message.next | search=- -
 session.next | search=session.next,sessions.recent session.next
@@ -517,7 +523,7 @@ tab.next | search=-
 tab.reopen | search=-
 browser.reload | search=-
 browser.focusAddressBar | search=-
-fileViewer.exitFullScreen | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+fileViewer.exitFullScreen | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
 pane.previous | search=pane.previous
 pane.next | search=pane.next
 terminal.splitRight | search=terminal.splitRight
@@ -525,7 +531,7 @@ terminal.splitDown | search=terminal.splitDown
 slash.previous | search=composer.previousPrompt,slash.previous
 slash.next | search=composer.nextPrompt,slash.previous
 slash.apply | search=slash.apply
-slash.dismiss | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+slash.dismiss | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
 # mac native no-menu enter-sends
 session.new | Start a new session | group=general | chords=mod+key:n | keys=⌘ N | aria=Meta+N | editor=Mod-n | matches=true
 session.addSibling | Add nested agent | group=general | chords=mod+alt+code:KeyA | keys=⌘ ⌥ A | aria=Meta+Alt+A | editor=Mod-Alt-a | matches=true
@@ -543,6 +549,7 @@ session.fork | Fork current session | group=general | chords=mod+alt+code:KeyF |
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+key:Enter | keys=⌘ ↵ | aria=Meta+Enter | editor=Mod-Enter | matches=true
+composer.interruptAndSend | Interrupt the agent and send now | group=chats | chords=mod+alt+key:Enter | keys=⌘ ⌥ ↵ | aria=Meta+Alt+Enter | editor=Mod-Alt-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=shift+key:Enter | keys=⇧ ↵ | aria=Shift+Enter | editor=Shift-Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=⌥ ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
@@ -551,7 +558,6 @@ approval.accept | Accept approval prompt | group=chats | chords=mod+key:Enter+ex
 approval.decline | Decline approval prompt | group=chats | chords=key:Escape+exact+altgr | keys=Esc | aria=Escape | editor=Escape | matches=true
 question.next | Next question, or submit all answers | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 question.pickOption | Pick a question option by number | group=chats | chords=key:1 key:2 key:3 key:4 key:5 key:6 key:7 key:8 key:9 | keys=1 | aria=1 | editor=1 2 3 4 5 6 7 8 9 | matches=true true true true true true true true true
-question.cancel | Cancel pending question | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
 model.picker | Open model picker | group=chats | chords=ctrl+shift+code:KeyM | keys=⌃ ⇧ M | aria=Control+Shift+M | editor=Ctrl-Shift-m | matches=true
 model.cycle | Cycle model | group=chats | chords=ctrl+alt+code:KeyM | keys=⌃ ⌥ M | aria=Control+Alt+M | editor=Ctrl-Alt-m | matches=true
 effort.cycle | Cycle reasoning effort | group=chats | chords=ctrl+alt+code:KeyE | keys=⌃ ⌥ E | aria=Control+Alt+E | editor=Ctrl-Alt-e | matches=true
@@ -559,6 +565,7 @@ composer.cyclePermissionMode | Cycle permission mode (in session) | group=chats 
 composer.focus | Focus chat input | group=chats | chords=ctrl+shift+code:KeyL | keys=⌃ ⇧ L | aria=Control+Shift+L | editor=Ctrl-Shift-l | matches=true
 dictation.toggle | Toggle voice dictation | group=chats | chords=mod+alt+code:KeyV | keys=⌘ ⌥ V | aria=Meta+Alt+V | editor=Mod-Alt-v | matches=true
 response.stop | Stop response | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
+response.runInBackground | Run task in background | group=chats | chords=ctrl+key:b | keys=⌃ B | aria=Control+B | editor=Ctrl-b | matches=true
 message.previous | Go to previous message | group=chats | chords=mod+alt+key:ArrowUp+exact+altgr mod+alt+shift+key:ArrowUp+exact+altgr | keys=⌘ ⌥ ↑ | aria=Meta+Alt+ArrowUp | editor=Mod-Alt-ArrowUp Mod-Alt-Shift-ArrowUp | matches=true true
 message.next | Go to next message | group=chats | chords=mod+alt+key:ArrowDown+exact+altgr mod+alt+shift+key:ArrowDown+exact+altgr | keys=⌘ ⌥ ↓ | aria=Meta+Alt+ArrowDown | editor=Mod-Alt-ArrowDown Mod-Alt-Shift-ArrowDown | matches=true true
 session.next | Next session | group=navigation | chords=ctrl+key:Tab+exact ctrl+alt+shift+key:ArrowDown+exact | keys=⌃ Tab | aria=Control+Tab | editor=Ctrl-Tab Ctrl-Alt-Shift-ArrowDown | matches=true true
@@ -655,22 +662,23 @@ session.fork | search=session.fork
 app.quit | search=-
 composer.send | search=composer.send,question.next
 composer.sendWithQueue | search=approval.accept,composer.sendWithQueue
+composer.interruptAndSend | search=composer.interruptAndSend
 composer.newLine | search=composer.newLine
 composer.newLineWithAlt | search=composer.newLine
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
 composer.nextPrompt | search=composer.nextPrompt,slash.previous
 approval.accept | search=approval.accept,composer.sendWithQueue
-approval.decline | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+approval.decline | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
 question.next | search=composer.send,question.next
 question.pickOption | search=-
-question.cancel | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
 model.picker | search=model.picker
 model.cycle | search=model.cycle
 effort.cycle | search=effort.cycle
 composer.cyclePermissionMode | search=composer.cyclePermissionMode
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
-response.stop | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+response.stop | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
+response.runInBackground | search=response.runInBackground
 message.previous | search=- -
 message.next | search=- -
 session.next | search=session.next,sessions.recent session.next
@@ -693,7 +701,7 @@ tab.next | search=-
 tab.reopen | search=-
 browser.reload | search=-
 browser.focusAddressBar | search=-
-fileViewer.exitFullScreen | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+fileViewer.exitFullScreen | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
 pane.previous | search=pane.previous
 pane.next | search=pane.next
 terminal.splitRight | search=terminal.splitRight
@@ -701,7 +709,7 @@ terminal.splitDown | search=terminal.splitDown
 slash.previous | search=composer.previousPrompt,slash.previous
 slash.next | search=composer.nextPrompt,slash.previous
 slash.apply | search=slash.apply
-slash.dismiss | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+slash.dismiss | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
 # mac browser menu mod-enter-sends
 session.new | Start a new session | group=general | chords=mod+shift+key:o | keys=⌘ ⇧ O | aria=Meta+Shift+O | editor=Mod-Shift-o | matches=true
 session.addSibling | Add nested agent | group=general | chords=mod+alt+code:KeyA | keys=⌘ ⌥ A | aria=Meta+Alt+A | editor=Mod-Alt-a | matches=true
@@ -719,6 +727,7 @@ session.fork | Fork current session | group=general | chords=- | keys=- | aria=-
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=mod+key:Enter | keys=⌘ ↵ | aria=Meta+Enter | editor=Mod-Enter | matches=true
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+shift+key:Enter | keys=⌘ ⇧ ↵ | aria=Meta+Shift+Enter | editor=Mod-Shift-Enter | matches=true
+composer.interruptAndSend | Interrupt the agent and send now | group=chats | chords=mod+alt+key:Enter | keys=⌘ ⌥ ↵ | aria=Meta+Alt+Enter | editor=Mod-Alt-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=⌥ ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
@@ -727,7 +736,6 @@ approval.accept | Accept approval prompt | group=chats | chords=mod+key:Enter+ex
 approval.decline | Decline approval prompt | group=chats | chords=key:Escape+exact+altgr | keys=Esc | aria=Escape | editor=Escape | matches=true
 question.next | Next question, or submit all answers | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 question.pickOption | Pick a question option by number | group=chats | chords=key:1 key:2 key:3 key:4 key:5 key:6 key:7 key:8 key:9 | keys=1 | aria=1 | editor=1 2 3 4 5 6 7 8 9 | matches=true true true true true true true true true
-question.cancel | Cancel pending question | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
 model.picker | Open model picker | group=chats | chords=ctrl+shift+code:KeyM | keys=⌃ ⇧ M | aria=Control+Shift+M | editor=Ctrl-Shift-m | matches=true
 model.cycle | Cycle model | group=chats | chords=ctrl+alt+code:KeyM | keys=⌃ ⌥ M | aria=Control+Alt+M | editor=Ctrl-Alt-m | matches=true
 effort.cycle | Cycle reasoning effort | group=chats | chords=ctrl+alt+code:KeyE | keys=⌃ ⌥ E | aria=Control+Alt+E | editor=Ctrl-Alt-e | matches=true
@@ -735,6 +743,7 @@ composer.cyclePermissionMode | Cycle permission mode (in session) | group=chats 
 composer.focus | Focus chat input | group=chats | chords=ctrl+shift+code:KeyL | keys=⌃ ⇧ L | aria=Control+Shift+L | editor=Ctrl-Shift-l | matches=true
 dictation.toggle | Toggle voice dictation | group=chats | chords=mod+alt+code:KeyV | keys=⌘ ⌥ V | aria=Meta+Alt+V | editor=Mod-Alt-v | matches=true
 response.stop | Stop response | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
+response.runInBackground | Run task in background | group=chats | chords=ctrl+key:b | keys=⌃ B | aria=Control+B | editor=Ctrl-b | matches=true
 message.previous | Go to previous message | group=chats | chords=mod+alt+key:ArrowUp+exact+altgr mod+alt+shift+key:ArrowUp+exact+altgr | keys=⌘ ⌥ ↑ | aria=Meta+Alt+ArrowUp | editor=Mod-Alt-ArrowUp Mod-Alt-Shift-ArrowUp | matches=true true
 message.next | Go to next message | group=chats | chords=mod+alt+key:ArrowDown+exact+altgr mod+alt+shift+key:ArrowDown+exact+altgr | keys=⌘ ⌥ ↓ | aria=Meta+Alt+ArrowDown | editor=Mod-Alt-ArrowDown Mod-Alt-Shift-ArrowDown | matches=true true
 session.next | Next session | group=navigation | chords=ctrl+alt+shift+key:ArrowDown+exact ctrl+key:Tab+exact | keys=⌃ ⌥ ⇧ ↓ | aria=Control+Alt+Shift+ArrowDown | editor=Ctrl-Alt-Shift-ArrowDown Ctrl-Tab | matches=true true
@@ -831,22 +840,23 @@ session.fork | search=session.fork
 app.quit | search=app.quit
 composer.send | search=approval.accept,composer.send
 composer.sendWithQueue | search=composer.sendWithQueue
+composer.interruptAndSend | search=composer.interruptAndSend
 composer.newLine | search=composer.newLine,question.next
 composer.newLineWithAlt | search=composer.newLine
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
 composer.nextPrompt | search=composer.nextPrompt,slash.previous
 approval.accept | search=approval.accept,composer.send
-approval.decline | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+approval.decline | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
 question.next | search=composer.newLine,question.next
 question.pickOption | search=-
-question.cancel | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
 model.picker | search=model.picker
 model.cycle | search=model.cycle
 effort.cycle | search=effort.cycle
 composer.cyclePermissionMode | search=composer.cyclePermissionMode
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
-response.stop | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+response.stop | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
+response.runInBackground | search=response.runInBackground
 message.previous | search=- -
 message.next | search=- -
 session.next | search=session.next session.next,sessions.recent
@@ -869,7 +879,7 @@ tab.next | search=tab.next
 tab.reopen | search=tab.reopen
 browser.reload | search=browser.reload
 browser.focusAddressBar | search=browser.focusAddressBar
-fileViewer.exitFullScreen | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+fileViewer.exitFullScreen | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
 pane.previous | search=pane.previous
 pane.next | search=pane.next
 terminal.splitRight | search=terminal.splitRight
@@ -877,7 +887,7 @@ terminal.splitDown | search=terminal.splitDown
 slash.previous | search=composer.previousPrompt,slash.previous
 slash.next | search=composer.nextPrompt,slash.previous
 slash.apply | search=slash.apply
-slash.dismiss | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+slash.dismiss | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
 # mac browser menu enter-sends
 session.new | Start a new session | group=general | chords=mod+shift+key:o | keys=⌘ ⇧ O | aria=Meta+Shift+O | editor=Mod-Shift-o | matches=true
 session.addSibling | Add nested agent | group=general | chords=mod+alt+code:KeyA | keys=⌘ ⌥ A | aria=Meta+Alt+A | editor=Mod-Alt-a | matches=true
@@ -895,6 +905,7 @@ session.fork | Fork current session | group=general | chords=- | keys=- | aria=-
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+key:Enter | keys=⌘ ↵ | aria=Meta+Enter | editor=Mod-Enter | matches=true
+composer.interruptAndSend | Interrupt the agent and send now | group=chats | chords=mod+alt+key:Enter | keys=⌘ ⌥ ↵ | aria=Meta+Alt+Enter | editor=Mod-Alt-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=shift+key:Enter | keys=⇧ ↵ | aria=Shift+Enter | editor=Shift-Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=⌥ ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
@@ -903,7 +914,6 @@ approval.accept | Accept approval prompt | group=chats | chords=mod+key:Enter+ex
 approval.decline | Decline approval prompt | group=chats | chords=key:Escape+exact+altgr | keys=Esc | aria=Escape | editor=Escape | matches=true
 question.next | Next question, or submit all answers | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 question.pickOption | Pick a question option by number | group=chats | chords=key:1 key:2 key:3 key:4 key:5 key:6 key:7 key:8 key:9 | keys=1 | aria=1 | editor=1 2 3 4 5 6 7 8 9 | matches=true true true true true true true true true
-question.cancel | Cancel pending question | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
 model.picker | Open model picker | group=chats | chords=ctrl+shift+code:KeyM | keys=⌃ ⇧ M | aria=Control+Shift+M | editor=Ctrl-Shift-m | matches=true
 model.cycle | Cycle model | group=chats | chords=ctrl+alt+code:KeyM | keys=⌃ ⌥ M | aria=Control+Alt+M | editor=Ctrl-Alt-m | matches=true
 effort.cycle | Cycle reasoning effort | group=chats | chords=ctrl+alt+code:KeyE | keys=⌃ ⌥ E | aria=Control+Alt+E | editor=Ctrl-Alt-e | matches=true
@@ -911,6 +921,7 @@ composer.cyclePermissionMode | Cycle permission mode (in session) | group=chats 
 composer.focus | Focus chat input | group=chats | chords=ctrl+shift+code:KeyL | keys=⌃ ⇧ L | aria=Control+Shift+L | editor=Ctrl-Shift-l | matches=true
 dictation.toggle | Toggle voice dictation | group=chats | chords=mod+alt+code:KeyV | keys=⌘ ⌥ V | aria=Meta+Alt+V | editor=Mod-Alt-v | matches=true
 response.stop | Stop response | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
+response.runInBackground | Run task in background | group=chats | chords=ctrl+key:b | keys=⌃ B | aria=Control+B | editor=Ctrl-b | matches=true
 message.previous | Go to previous message | group=chats | chords=mod+alt+key:ArrowUp+exact+altgr mod+alt+shift+key:ArrowUp+exact+altgr | keys=⌘ ⌥ ↑ | aria=Meta+Alt+ArrowUp | editor=Mod-Alt-ArrowUp Mod-Alt-Shift-ArrowUp | matches=true true
 message.next | Go to next message | group=chats | chords=mod+alt+key:ArrowDown+exact+altgr mod+alt+shift+key:ArrowDown+exact+altgr | keys=⌘ ⌥ ↓ | aria=Meta+Alt+ArrowDown | editor=Mod-Alt-ArrowDown Mod-Alt-Shift-ArrowDown | matches=true true
 session.next | Next session | group=navigation | chords=ctrl+alt+shift+key:ArrowDown+exact ctrl+key:Tab+exact | keys=⌃ ⌥ ⇧ ↓ | aria=Control+Alt+Shift+ArrowDown | editor=Ctrl-Alt-Shift-ArrowDown Ctrl-Tab | matches=true true
@@ -1007,22 +1018,23 @@ session.fork | search=session.fork
 app.quit | search=app.quit
 composer.send | search=composer.send,question.next
 composer.sendWithQueue | search=approval.accept,composer.sendWithQueue
+composer.interruptAndSend | search=composer.interruptAndSend
 composer.newLine | search=composer.newLine
 composer.newLineWithAlt | search=composer.newLine
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
 composer.nextPrompt | search=composer.nextPrompt,slash.previous
 approval.accept | search=approval.accept,composer.sendWithQueue
-approval.decline | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+approval.decline | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
 question.next | search=composer.send,question.next
 question.pickOption | search=-
-question.cancel | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
 model.picker | search=model.picker
 model.cycle | search=model.cycle
 effort.cycle | search=effort.cycle
 composer.cyclePermissionMode | search=composer.cyclePermissionMode
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
-response.stop | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+response.stop | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
+response.runInBackground | search=response.runInBackground
 message.previous | search=- -
 message.next | search=- -
 session.next | search=session.next session.next,sessions.recent
@@ -1045,7 +1057,7 @@ tab.next | search=tab.next
 tab.reopen | search=tab.reopen
 browser.reload | search=browser.reload
 browser.focusAddressBar | search=browser.focusAddressBar
-fileViewer.exitFullScreen | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+fileViewer.exitFullScreen | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
 pane.previous | search=pane.previous
 pane.next | search=pane.next
 terminal.splitRight | search=terminal.splitRight
@@ -1053,7 +1065,7 @@ terminal.splitDown | search=terminal.splitDown
 slash.previous | search=composer.previousPrompt,slash.previous
 slash.next | search=composer.nextPrompt,slash.previous
 slash.apply | search=slash.apply
-slash.dismiss | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+slash.dismiss | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
 # mac browser no-menu mod-enter-sends
 session.new | Start a new session | group=general | chords=mod+shift+key:o | keys=⌘ ⇧ O | aria=Meta+Shift+O | editor=Mod-Shift-o | matches=true
 session.addSibling | Add nested agent | group=general | chords=mod+alt+code:KeyA | keys=⌘ ⌥ A | aria=Meta+Alt+A | editor=Mod-Alt-a | matches=true
@@ -1071,6 +1083,7 @@ session.fork | Fork current session | group=general | chords=mod+alt+code:KeyF |
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=mod+key:Enter | keys=⌘ ↵ | aria=Meta+Enter | editor=Mod-Enter | matches=true
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+shift+key:Enter | keys=⌘ ⇧ ↵ | aria=Meta+Shift+Enter | editor=Mod-Shift-Enter | matches=true
+composer.interruptAndSend | Interrupt the agent and send now | group=chats | chords=mod+alt+key:Enter | keys=⌘ ⌥ ↵ | aria=Meta+Alt+Enter | editor=Mod-Alt-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=⌥ ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
@@ -1079,7 +1092,6 @@ approval.accept | Accept approval prompt | group=chats | chords=mod+key:Enter+ex
 approval.decline | Decline approval prompt | group=chats | chords=key:Escape+exact+altgr | keys=Esc | aria=Escape | editor=Escape | matches=true
 question.next | Next question, or submit all answers | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 question.pickOption | Pick a question option by number | group=chats | chords=key:1 key:2 key:3 key:4 key:5 key:6 key:7 key:8 key:9 | keys=1 | aria=1 | editor=1 2 3 4 5 6 7 8 9 | matches=true true true true true true true true true
-question.cancel | Cancel pending question | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
 model.picker | Open model picker | group=chats | chords=ctrl+shift+code:KeyM | keys=⌃ ⇧ M | aria=Control+Shift+M | editor=Ctrl-Shift-m | matches=true
 model.cycle | Cycle model | group=chats | chords=ctrl+alt+code:KeyM | keys=⌃ ⌥ M | aria=Control+Alt+M | editor=Ctrl-Alt-m | matches=true
 effort.cycle | Cycle reasoning effort | group=chats | chords=ctrl+alt+code:KeyE | keys=⌃ ⌥ E | aria=Control+Alt+E | editor=Ctrl-Alt-e | matches=true
@@ -1087,6 +1099,7 @@ composer.cyclePermissionMode | Cycle permission mode (in session) | group=chats 
 composer.focus | Focus chat input | group=chats | chords=ctrl+shift+code:KeyL | keys=⌃ ⇧ L | aria=Control+Shift+L | editor=Ctrl-Shift-l | matches=true
 dictation.toggle | Toggle voice dictation | group=chats | chords=mod+alt+code:KeyV | keys=⌘ ⌥ V | aria=Meta+Alt+V | editor=Mod-Alt-v | matches=true
 response.stop | Stop response | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
+response.runInBackground | Run task in background | group=chats | chords=ctrl+key:b | keys=⌃ B | aria=Control+B | editor=Ctrl-b | matches=true
 message.previous | Go to previous message | group=chats | chords=mod+alt+key:ArrowUp+exact+altgr mod+alt+shift+key:ArrowUp+exact+altgr | keys=⌘ ⌥ ↑ | aria=Meta+Alt+ArrowUp | editor=Mod-Alt-ArrowUp Mod-Alt-Shift-ArrowUp | matches=true true
 message.next | Go to next message | group=chats | chords=mod+alt+key:ArrowDown+exact+altgr mod+alt+shift+key:ArrowDown+exact+altgr | keys=⌘ ⌥ ↓ | aria=Meta+Alt+ArrowDown | editor=Mod-Alt-ArrowDown Mod-Alt-Shift-ArrowDown | matches=true true
 session.next | Next session | group=navigation | chords=ctrl+alt+shift+key:ArrowDown+exact ctrl+key:Tab+exact | keys=⌃ ⌥ ⇧ ↓ | aria=Control+Alt+Shift+ArrowDown | editor=Ctrl-Alt-Shift-ArrowDown Ctrl-Tab | matches=true true
@@ -1183,22 +1196,23 @@ session.fork | search=session.fork
 app.quit | search=-
 composer.send | search=approval.accept,composer.send
 composer.sendWithQueue | search=composer.sendWithQueue
+composer.interruptAndSend | search=composer.interruptAndSend
 composer.newLine | search=composer.newLine,question.next
 composer.newLineWithAlt | search=composer.newLine
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
 composer.nextPrompt | search=composer.nextPrompt,slash.previous
 approval.accept | search=approval.accept,composer.send
-approval.decline | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+approval.decline | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
 question.next | search=composer.newLine,question.next
 question.pickOption | search=-
-question.cancel | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
 model.picker | search=model.picker
 model.cycle | search=model.cycle
 effort.cycle | search=effort.cycle
 composer.cyclePermissionMode | search=composer.cyclePermissionMode
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
-response.stop | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+response.stop | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
+response.runInBackground | search=response.runInBackground
 message.previous | search=- -
 message.next | search=- -
 session.next | search=session.next session.next,sessions.recent
@@ -1221,7 +1235,7 @@ tab.next | search=-
 tab.reopen | search=-
 browser.reload | search=-
 browser.focusAddressBar | search=-
-fileViewer.exitFullScreen | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+fileViewer.exitFullScreen | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
 pane.previous | search=pane.previous
 pane.next | search=pane.next
 terminal.splitRight | search=terminal.splitRight
@@ -1229,7 +1243,7 @@ terminal.splitDown | search=terminal.splitDown
 slash.previous | search=composer.previousPrompt,slash.previous
 slash.next | search=composer.nextPrompt,slash.previous
 slash.apply | search=slash.apply
-slash.dismiss | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+slash.dismiss | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
 # mac browser no-menu enter-sends
 session.new | Start a new session | group=general | chords=mod+shift+key:o | keys=⌘ ⇧ O | aria=Meta+Shift+O | editor=Mod-Shift-o | matches=true
 session.addSibling | Add nested agent | group=general | chords=mod+alt+code:KeyA | keys=⌘ ⌥ A | aria=Meta+Alt+A | editor=Mod-Alt-a | matches=true
@@ -1247,6 +1261,7 @@ session.fork | Fork current session | group=general | chords=mod+alt+code:KeyF |
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+key:Enter | keys=⌘ ↵ | aria=Meta+Enter | editor=Mod-Enter | matches=true
+composer.interruptAndSend | Interrupt the agent and send now | group=chats | chords=mod+alt+key:Enter | keys=⌘ ⌥ ↵ | aria=Meta+Alt+Enter | editor=Mod-Alt-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=shift+key:Enter | keys=⇧ ↵ | aria=Shift+Enter | editor=Shift-Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=⌥ ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
@@ -1255,7 +1270,6 @@ approval.accept | Accept approval prompt | group=chats | chords=mod+key:Enter+ex
 approval.decline | Decline approval prompt | group=chats | chords=key:Escape+exact+altgr | keys=Esc | aria=Escape | editor=Escape | matches=true
 question.next | Next question, or submit all answers | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 question.pickOption | Pick a question option by number | group=chats | chords=key:1 key:2 key:3 key:4 key:5 key:6 key:7 key:8 key:9 | keys=1 | aria=1 | editor=1 2 3 4 5 6 7 8 9 | matches=true true true true true true true true true
-question.cancel | Cancel pending question | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
 model.picker | Open model picker | group=chats | chords=ctrl+shift+code:KeyM | keys=⌃ ⇧ M | aria=Control+Shift+M | editor=Ctrl-Shift-m | matches=true
 model.cycle | Cycle model | group=chats | chords=ctrl+alt+code:KeyM | keys=⌃ ⌥ M | aria=Control+Alt+M | editor=Ctrl-Alt-m | matches=true
 effort.cycle | Cycle reasoning effort | group=chats | chords=ctrl+alt+code:KeyE | keys=⌃ ⌥ E | aria=Control+Alt+E | editor=Ctrl-Alt-e | matches=true
@@ -1263,6 +1277,7 @@ composer.cyclePermissionMode | Cycle permission mode (in session) | group=chats 
 composer.focus | Focus chat input | group=chats | chords=ctrl+shift+code:KeyL | keys=⌃ ⇧ L | aria=Control+Shift+L | editor=Ctrl-Shift-l | matches=true
 dictation.toggle | Toggle voice dictation | group=chats | chords=mod+alt+code:KeyV | keys=⌘ ⌥ V | aria=Meta+Alt+V | editor=Mod-Alt-v | matches=true
 response.stop | Stop response | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
+response.runInBackground | Run task in background | group=chats | chords=ctrl+key:b | keys=⌃ B | aria=Control+B | editor=Ctrl-b | matches=true
 message.previous | Go to previous message | group=chats | chords=mod+alt+key:ArrowUp+exact+altgr mod+alt+shift+key:ArrowUp+exact+altgr | keys=⌘ ⌥ ↑ | aria=Meta+Alt+ArrowUp | editor=Mod-Alt-ArrowUp Mod-Alt-Shift-ArrowUp | matches=true true
 message.next | Go to next message | group=chats | chords=mod+alt+key:ArrowDown+exact+altgr mod+alt+shift+key:ArrowDown+exact+altgr | keys=⌘ ⌥ ↓ | aria=Meta+Alt+ArrowDown | editor=Mod-Alt-ArrowDown Mod-Alt-Shift-ArrowDown | matches=true true
 session.next | Next session | group=navigation | chords=ctrl+alt+shift+key:ArrowDown+exact ctrl+key:Tab+exact | keys=⌃ ⌥ ⇧ ↓ | aria=Control+Alt+Shift+ArrowDown | editor=Ctrl-Alt-Shift-ArrowDown Ctrl-Tab | matches=true true
@@ -1359,22 +1374,23 @@ session.fork | search=session.fork
 app.quit | search=-
 composer.send | search=composer.send,question.next
 composer.sendWithQueue | search=approval.accept,composer.sendWithQueue
+composer.interruptAndSend | search=composer.interruptAndSend
 composer.newLine | search=composer.newLine
 composer.newLineWithAlt | search=composer.newLine
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
 composer.nextPrompt | search=composer.nextPrompt,slash.previous
 approval.accept | search=approval.accept,composer.sendWithQueue
-approval.decline | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+approval.decline | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
 question.next | search=composer.send,question.next
 question.pickOption | search=-
-question.cancel | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
 model.picker | search=model.picker
 model.cycle | search=model.cycle
 effort.cycle | search=effort.cycle
 composer.cyclePermissionMode | search=composer.cyclePermissionMode
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
-response.stop | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+response.stop | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
+response.runInBackground | search=response.runInBackground
 message.previous | search=- -
 message.next | search=- -
 session.next | search=session.next session.next,sessions.recent
@@ -1397,7 +1413,7 @@ tab.next | search=-
 tab.reopen | search=-
 browser.reload | search=-
 browser.focusAddressBar | search=-
-fileViewer.exitFullScreen | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+fileViewer.exitFullScreen | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
 pane.previous | search=pane.previous
 pane.next | search=pane.next
 terminal.splitRight | search=terminal.splitRight
@@ -1405,7 +1421,7 @@ terminal.splitDown | search=terminal.splitDown
 slash.previous | search=composer.previousPrompt,slash.previous
 slash.next | search=composer.nextPrompt,slash.previous
 slash.apply | search=slash.apply
-slash.dismiss | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+slash.dismiss | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
 # other native menu mod-enter-sends
 session.new | Start a new session | group=general | chords=mod+key:n | keys=Ctrl N | aria=Control+N | editor=Mod-n | matches=true
 session.addSibling | Add nested agent | group=general | chords=mod+alt+code:KeyA | keys=Ctrl Alt A | aria=Control+Alt+A | editor=Mod-Alt-a | matches=true
@@ -1423,6 +1439,7 @@ session.fork | Fork current session | group=general | chords=- | keys=- | aria=-
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=mod+key:Enter | keys=Ctrl ↵ | aria=Control+Enter | editor=Mod-Enter | matches=true
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+shift+key:Enter | keys=Ctrl ⇧ ↵ | aria=Control+Shift+Enter | editor=Mod-Shift-Enter | matches=true
+composer.interruptAndSend | Interrupt the agent and send now | group=chats | chords=mod+alt+key:Enter | keys=Ctrl Alt ↵ | aria=Control+Alt+Enter | editor=Mod-Alt-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=Alt ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
@@ -1431,7 +1448,6 @@ approval.accept | Accept approval prompt | group=chats | chords=mod+key:Enter+ex
 approval.decline | Decline approval prompt | group=chats | chords=key:Escape+exact+altgr | keys=Esc | aria=Escape | editor=Escape | matches=true
 question.next | Next question, or submit all answers | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 question.pickOption | Pick a question option by number | group=chats | chords=key:1 key:2 key:3 key:4 key:5 key:6 key:7 key:8 key:9 | keys=1 | aria=1 | editor=1 2 3 4 5 6 7 8 9 | matches=true true true true true true true true true
-question.cancel | Cancel pending question | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
 model.picker | Open model picker | group=chats | chords=ctrl+shift+code:KeyM | keys=Ctrl ⇧ M | aria=Control+Shift+M | editor=Ctrl-Shift-m | matches=true
 model.cycle | Cycle model | group=chats | chords=ctrl+alt+code:KeyM | keys=Ctrl Alt M | aria=Control+Alt+M | editor=Ctrl-Alt-m | matches=true
 effort.cycle | Cycle reasoning effort | group=chats | chords=ctrl+alt+code:KeyE | keys=Ctrl Alt E | aria=Control+Alt+E | editor=Ctrl-Alt-e | matches=true
@@ -1439,6 +1455,7 @@ composer.cyclePermissionMode | Cycle permission mode (in session) | group=chats 
 composer.focus | Focus chat input | group=chats | chords=ctrl+shift+code:KeyL | keys=Ctrl ⇧ L | aria=Control+Shift+L | editor=Ctrl-Shift-l | matches=true
 dictation.toggle | Toggle voice dictation | group=chats | chords=mod+alt+code:KeyV | keys=Ctrl Alt V | aria=Control+Alt+V | editor=Mod-Alt-v | matches=true
 response.stop | Stop response | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
+response.runInBackground | Run task in background | group=chats | chords=ctrl+key:b | keys=Ctrl B | aria=Control+B | editor=Ctrl-b | matches=true
 message.previous | Go to previous message | group=chats | chords=mod+alt+key:ArrowUp+exact | keys=Ctrl Alt ↑ | aria=Control+Alt+ArrowUp | editor=Mod-Alt-ArrowUp | matches=true
 message.next | Go to next message | group=chats | chords=mod+alt+key:ArrowDown+exact | keys=Ctrl Alt ↓ | aria=Control+Alt+ArrowDown | editor=Mod-Alt-ArrowDown | matches=true
 session.next | Next session | group=navigation | chords=ctrl+key:Tab+exact ctrl+alt+shift+key:ArrowDown+exact | keys=Ctrl Tab | aria=Control+Tab | editor=Ctrl-Tab Ctrl-Alt-Shift-ArrowDown | matches=true true
@@ -1535,22 +1552,23 @@ session.fork | search=session.fork
 app.quit | search=app.quit
 composer.send | search=approval.accept,composer.send
 composer.sendWithQueue | search=composer.sendWithQueue
+composer.interruptAndSend | search=composer.interruptAndSend
 composer.newLine | search=composer.newLine,question.next
 composer.newLineWithAlt | search=composer.newLine
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
 composer.nextPrompt | search=composer.nextPrompt,slash.previous
 approval.accept | search=approval.accept,composer.send
-approval.decline | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+approval.decline | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
 question.next | search=composer.newLine,question.next
 question.pickOption | search=-
-question.cancel | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
 model.picker | search=model.picker
 model.cycle | search=model.cycle
 effort.cycle | search=effort.cycle
 composer.cyclePermissionMode | search=composer.cyclePermissionMode
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
-response.stop | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+response.stop | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
+response.runInBackground | search=response.runInBackground,sidebar.left
 message.previous | search=-
 message.next | search=-
 session.next | search=session.next,sessions.recent session.next
@@ -1562,7 +1580,7 @@ session.number | search=session.number session.number session.number session.num
 session.recent | search=-
 session.recentReverse | search=-
 view.mode | search=view.mode
-sidebar.left | search=sidebar.left
+sidebar.left | search=response.runInBackground,sidebar.left
 sidebar.right | search=sidebar.right
 workspace.searchContents | search=workspace.searchContents
 workspace.tab | search=workspace.tab workspace.tab workspace.tab workspace.tab workspace.tab workspace.tab workspace.tab workspace.tab workspace.tab
@@ -1573,7 +1591,7 @@ tab.next | search=tab.next
 tab.reopen | search=tab.reopen
 browser.reload | search=browser.reload
 browser.focusAddressBar | search=browser.focusAddressBar
-fileViewer.exitFullScreen | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+fileViewer.exitFullScreen | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
 pane.previous | search=pane.previous
 pane.next | search=pane.next
 terminal.splitRight | search=terminal.splitRight
@@ -1581,7 +1599,7 @@ terminal.splitDown | search=terminal.splitDown
 slash.previous | search=composer.previousPrompt,slash.previous
 slash.next | search=composer.nextPrompt,slash.previous
 slash.apply | search=slash.apply
-slash.dismiss | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+slash.dismiss | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
 # other native menu enter-sends
 session.new | Start a new session | group=general | chords=mod+key:n | keys=Ctrl N | aria=Control+N | editor=Mod-n | matches=true
 session.addSibling | Add nested agent | group=general | chords=mod+alt+code:KeyA | keys=Ctrl Alt A | aria=Control+Alt+A | editor=Mod-Alt-a | matches=true
@@ -1599,6 +1617,7 @@ session.fork | Fork current session | group=general | chords=- | keys=- | aria=-
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+key:Enter | keys=Ctrl ↵ | aria=Control+Enter | editor=Mod-Enter | matches=true
+composer.interruptAndSend | Interrupt the agent and send now | group=chats | chords=mod+alt+key:Enter | keys=Ctrl Alt ↵ | aria=Control+Alt+Enter | editor=Mod-Alt-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=shift+key:Enter | keys=⇧ ↵ | aria=Shift+Enter | editor=Shift-Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=Alt ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
@@ -1607,7 +1626,6 @@ approval.accept | Accept approval prompt | group=chats | chords=mod+key:Enter+ex
 approval.decline | Decline approval prompt | group=chats | chords=key:Escape+exact+altgr | keys=Esc | aria=Escape | editor=Escape | matches=true
 question.next | Next question, or submit all answers | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 question.pickOption | Pick a question option by number | group=chats | chords=key:1 key:2 key:3 key:4 key:5 key:6 key:7 key:8 key:9 | keys=1 | aria=1 | editor=1 2 3 4 5 6 7 8 9 | matches=true true true true true true true true true
-question.cancel | Cancel pending question | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
 model.picker | Open model picker | group=chats | chords=ctrl+shift+code:KeyM | keys=Ctrl ⇧ M | aria=Control+Shift+M | editor=Ctrl-Shift-m | matches=true
 model.cycle | Cycle model | group=chats | chords=ctrl+alt+code:KeyM | keys=Ctrl Alt M | aria=Control+Alt+M | editor=Ctrl-Alt-m | matches=true
 effort.cycle | Cycle reasoning effort | group=chats | chords=ctrl+alt+code:KeyE | keys=Ctrl Alt E | aria=Control+Alt+E | editor=Ctrl-Alt-e | matches=true
@@ -1615,6 +1633,7 @@ composer.cyclePermissionMode | Cycle permission mode (in session) | group=chats 
 composer.focus | Focus chat input | group=chats | chords=ctrl+shift+code:KeyL | keys=Ctrl ⇧ L | aria=Control+Shift+L | editor=Ctrl-Shift-l | matches=true
 dictation.toggle | Toggle voice dictation | group=chats | chords=mod+alt+code:KeyV | keys=Ctrl Alt V | aria=Control+Alt+V | editor=Mod-Alt-v | matches=true
 response.stop | Stop response | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
+response.runInBackground | Run task in background | group=chats | chords=ctrl+key:b | keys=Ctrl B | aria=Control+B | editor=Ctrl-b | matches=true
 message.previous | Go to previous message | group=chats | chords=mod+alt+key:ArrowUp+exact | keys=Ctrl Alt ↑ | aria=Control+Alt+ArrowUp | editor=Mod-Alt-ArrowUp | matches=true
 message.next | Go to next message | group=chats | chords=mod+alt+key:ArrowDown+exact | keys=Ctrl Alt ↓ | aria=Control+Alt+ArrowDown | editor=Mod-Alt-ArrowDown | matches=true
 session.next | Next session | group=navigation | chords=ctrl+key:Tab+exact ctrl+alt+shift+key:ArrowDown+exact | keys=Ctrl Tab | aria=Control+Tab | editor=Ctrl-Tab Ctrl-Alt-Shift-ArrowDown | matches=true true
@@ -1711,22 +1730,23 @@ session.fork | search=session.fork
 app.quit | search=app.quit
 composer.send | search=composer.send,question.next
 composer.sendWithQueue | search=approval.accept,composer.sendWithQueue
+composer.interruptAndSend | search=composer.interruptAndSend
 composer.newLine | search=composer.newLine
 composer.newLineWithAlt | search=composer.newLine
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
 composer.nextPrompt | search=composer.nextPrompt,slash.previous
 approval.accept | search=approval.accept,composer.sendWithQueue
-approval.decline | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+approval.decline | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
 question.next | search=composer.send,question.next
 question.pickOption | search=-
-question.cancel | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
 model.picker | search=model.picker
 model.cycle | search=model.cycle
 effort.cycle | search=effort.cycle
 composer.cyclePermissionMode | search=composer.cyclePermissionMode
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
-response.stop | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+response.stop | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
+response.runInBackground | search=response.runInBackground,sidebar.left
 message.previous | search=-
 message.next | search=-
 session.next | search=session.next,sessions.recent session.next
@@ -1738,7 +1758,7 @@ session.number | search=session.number session.number session.number session.num
 session.recent | search=-
 session.recentReverse | search=-
 view.mode | search=view.mode
-sidebar.left | search=sidebar.left
+sidebar.left | search=response.runInBackground,sidebar.left
 sidebar.right | search=sidebar.right
 workspace.searchContents | search=workspace.searchContents
 workspace.tab | search=workspace.tab workspace.tab workspace.tab workspace.tab workspace.tab workspace.tab workspace.tab workspace.tab workspace.tab
@@ -1749,7 +1769,7 @@ tab.next | search=tab.next
 tab.reopen | search=tab.reopen
 browser.reload | search=browser.reload
 browser.focusAddressBar | search=browser.focusAddressBar
-fileViewer.exitFullScreen | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+fileViewer.exitFullScreen | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
 pane.previous | search=pane.previous
 pane.next | search=pane.next
 terminal.splitRight | search=terminal.splitRight
@@ -1757,7 +1777,7 @@ terminal.splitDown | search=terminal.splitDown
 slash.previous | search=composer.previousPrompt,slash.previous
 slash.next | search=composer.nextPrompt,slash.previous
 slash.apply | search=slash.apply
-slash.dismiss | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+slash.dismiss | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
 # other native no-menu mod-enter-sends
 session.new | Start a new session | group=general | chords=mod+key:n | keys=Ctrl N | aria=Control+N | editor=Mod-n | matches=true
 session.addSibling | Add nested agent | group=general | chords=mod+alt+code:KeyA | keys=Ctrl Alt A | aria=Control+Alt+A | editor=Mod-Alt-a | matches=true
@@ -1775,6 +1795,7 @@ session.fork | Fork current session | group=general | chords=- | keys=- | aria=-
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=mod+key:Enter | keys=Ctrl ↵ | aria=Control+Enter | editor=Mod-Enter | matches=true
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+shift+key:Enter | keys=Ctrl ⇧ ↵ | aria=Control+Shift+Enter | editor=Mod-Shift-Enter | matches=true
+composer.interruptAndSend | Interrupt the agent and send now | group=chats | chords=mod+alt+key:Enter | keys=Ctrl Alt ↵ | aria=Control+Alt+Enter | editor=Mod-Alt-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=Alt ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
@@ -1783,7 +1804,6 @@ approval.accept | Accept approval prompt | group=chats | chords=mod+key:Enter+ex
 approval.decline | Decline approval prompt | group=chats | chords=key:Escape+exact+altgr | keys=Esc | aria=Escape | editor=Escape | matches=true
 question.next | Next question, or submit all answers | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 question.pickOption | Pick a question option by number | group=chats | chords=key:1 key:2 key:3 key:4 key:5 key:6 key:7 key:8 key:9 | keys=1 | aria=1 | editor=1 2 3 4 5 6 7 8 9 | matches=true true true true true true true true true
-question.cancel | Cancel pending question | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
 model.picker | Open model picker | group=chats | chords=ctrl+shift+code:KeyM | keys=Ctrl ⇧ M | aria=Control+Shift+M | editor=Ctrl-Shift-m | matches=true
 model.cycle | Cycle model | group=chats | chords=ctrl+alt+code:KeyM | keys=Ctrl Alt M | aria=Control+Alt+M | editor=Ctrl-Alt-m | matches=true
 effort.cycle | Cycle reasoning effort | group=chats | chords=ctrl+alt+code:KeyE | keys=Ctrl Alt E | aria=Control+Alt+E | editor=Ctrl-Alt-e | matches=true
@@ -1791,6 +1811,7 @@ composer.cyclePermissionMode | Cycle permission mode (in session) | group=chats 
 composer.focus | Focus chat input | group=chats | chords=ctrl+shift+code:KeyL | keys=Ctrl ⇧ L | aria=Control+Shift+L | editor=Ctrl-Shift-l | matches=true
 dictation.toggle | Toggle voice dictation | group=chats | chords=mod+alt+code:KeyV | keys=Ctrl Alt V | aria=Control+Alt+V | editor=Mod-Alt-v | matches=true
 response.stop | Stop response | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
+response.runInBackground | Run task in background | group=chats | chords=ctrl+key:b | keys=Ctrl B | aria=Control+B | editor=Ctrl-b | matches=true
 message.previous | Go to previous message | group=chats | chords=mod+alt+key:ArrowUp+exact | keys=Ctrl Alt ↑ | aria=Control+Alt+ArrowUp | editor=Mod-Alt-ArrowUp | matches=true
 message.next | Go to next message | group=chats | chords=mod+alt+key:ArrowDown+exact | keys=Ctrl Alt ↓ | aria=Control+Alt+ArrowDown | editor=Mod-Alt-ArrowDown | matches=true
 session.next | Next session | group=navigation | chords=ctrl+key:Tab+exact ctrl+alt+shift+key:ArrowDown+exact | keys=Ctrl Tab | aria=Control+Tab | editor=Ctrl-Tab Ctrl-Alt-Shift-ArrowDown | matches=true true
@@ -1887,22 +1908,23 @@ session.fork | search=-
 app.quit | search=-
 composer.send | search=approval.accept,composer.send
 composer.sendWithQueue | search=composer.sendWithQueue
+composer.interruptAndSend | search=composer.interruptAndSend
 composer.newLine | search=composer.newLine,question.next
 composer.newLineWithAlt | search=composer.newLine
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
 composer.nextPrompt | search=composer.nextPrompt,slash.previous
 approval.accept | search=approval.accept,composer.send
-approval.decline | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+approval.decline | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
 question.next | search=composer.newLine,question.next
 question.pickOption | search=-
-question.cancel | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
 model.picker | search=model.picker
 model.cycle | search=model.cycle
 effort.cycle | search=effort.cycle
 composer.cyclePermissionMode | search=composer.cyclePermissionMode
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
-response.stop | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+response.stop | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
+response.runInBackground | search=response.runInBackground,sidebar.left
 message.previous | search=-
 message.next | search=-
 session.next | search=session.next,sessions.recent session.next
@@ -1914,7 +1936,7 @@ session.number | search=session.number session.number session.number session.num
 session.recent | search=-
 session.recentReverse | search=-
 view.mode | search=view.mode
-sidebar.left | search=sidebar.left
+sidebar.left | search=response.runInBackground,sidebar.left
 sidebar.right | search=sidebar.right
 workspace.searchContents | search=workspace.searchContents
 workspace.tab | search=workspace.tab workspace.tab workspace.tab workspace.tab workspace.tab workspace.tab workspace.tab workspace.tab workspace.tab
@@ -1925,7 +1947,7 @@ tab.next | search=-
 tab.reopen | search=-
 browser.reload | search=-
 browser.focusAddressBar | search=-
-fileViewer.exitFullScreen | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+fileViewer.exitFullScreen | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
 pane.previous | search=pane.previous
 pane.next | search=pane.next
 terminal.splitRight | search=terminal.splitRight
@@ -1933,7 +1955,7 @@ terminal.splitDown | search=terminal.splitDown
 slash.previous | search=composer.previousPrompt,slash.previous
 slash.next | search=composer.nextPrompt,slash.previous
 slash.apply | search=slash.apply
-slash.dismiss | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+slash.dismiss | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
 # other native no-menu enter-sends
 session.new | Start a new session | group=general | chords=mod+key:n | keys=Ctrl N | aria=Control+N | editor=Mod-n | matches=true
 session.addSibling | Add nested agent | group=general | chords=mod+alt+code:KeyA | keys=Ctrl Alt A | aria=Control+Alt+A | editor=Mod-Alt-a | matches=true
@@ -1951,6 +1973,7 @@ session.fork | Fork current session | group=general | chords=- | keys=- | aria=-
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+key:Enter | keys=Ctrl ↵ | aria=Control+Enter | editor=Mod-Enter | matches=true
+composer.interruptAndSend | Interrupt the agent and send now | group=chats | chords=mod+alt+key:Enter | keys=Ctrl Alt ↵ | aria=Control+Alt+Enter | editor=Mod-Alt-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=shift+key:Enter | keys=⇧ ↵ | aria=Shift+Enter | editor=Shift-Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=Alt ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
@@ -1959,7 +1982,6 @@ approval.accept | Accept approval prompt | group=chats | chords=mod+key:Enter+ex
 approval.decline | Decline approval prompt | group=chats | chords=key:Escape+exact+altgr | keys=Esc | aria=Escape | editor=Escape | matches=true
 question.next | Next question, or submit all answers | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 question.pickOption | Pick a question option by number | group=chats | chords=key:1 key:2 key:3 key:4 key:5 key:6 key:7 key:8 key:9 | keys=1 | aria=1 | editor=1 2 3 4 5 6 7 8 9 | matches=true true true true true true true true true
-question.cancel | Cancel pending question | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
 model.picker | Open model picker | group=chats | chords=ctrl+shift+code:KeyM | keys=Ctrl ⇧ M | aria=Control+Shift+M | editor=Ctrl-Shift-m | matches=true
 model.cycle | Cycle model | group=chats | chords=ctrl+alt+code:KeyM | keys=Ctrl Alt M | aria=Control+Alt+M | editor=Ctrl-Alt-m | matches=true
 effort.cycle | Cycle reasoning effort | group=chats | chords=ctrl+alt+code:KeyE | keys=Ctrl Alt E | aria=Control+Alt+E | editor=Ctrl-Alt-e | matches=true
@@ -1967,6 +1989,7 @@ composer.cyclePermissionMode | Cycle permission mode (in session) | group=chats 
 composer.focus | Focus chat input | group=chats | chords=ctrl+shift+code:KeyL | keys=Ctrl ⇧ L | aria=Control+Shift+L | editor=Ctrl-Shift-l | matches=true
 dictation.toggle | Toggle voice dictation | group=chats | chords=mod+alt+code:KeyV | keys=Ctrl Alt V | aria=Control+Alt+V | editor=Mod-Alt-v | matches=true
 response.stop | Stop response | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
+response.runInBackground | Run task in background | group=chats | chords=ctrl+key:b | keys=Ctrl B | aria=Control+B | editor=Ctrl-b | matches=true
 message.previous | Go to previous message | group=chats | chords=mod+alt+key:ArrowUp+exact | keys=Ctrl Alt ↑ | aria=Control+Alt+ArrowUp | editor=Mod-Alt-ArrowUp | matches=true
 message.next | Go to next message | group=chats | chords=mod+alt+key:ArrowDown+exact | keys=Ctrl Alt ↓ | aria=Control+Alt+ArrowDown | editor=Mod-Alt-ArrowDown | matches=true
 session.next | Next session | group=navigation | chords=ctrl+key:Tab+exact ctrl+alt+shift+key:ArrowDown+exact | keys=Ctrl Tab | aria=Control+Tab | editor=Ctrl-Tab Ctrl-Alt-Shift-ArrowDown | matches=true true
@@ -2063,22 +2086,23 @@ session.fork | search=-
 app.quit | search=-
 composer.send | search=composer.send,question.next
 composer.sendWithQueue | search=approval.accept,composer.sendWithQueue
+composer.interruptAndSend | search=composer.interruptAndSend
 composer.newLine | search=composer.newLine
 composer.newLineWithAlt | search=composer.newLine
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
 composer.nextPrompt | search=composer.nextPrompt,slash.previous
 approval.accept | search=approval.accept,composer.sendWithQueue
-approval.decline | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+approval.decline | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
 question.next | search=composer.send,question.next
 question.pickOption | search=-
-question.cancel | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
 model.picker | search=model.picker
 model.cycle | search=model.cycle
 effort.cycle | search=effort.cycle
 composer.cyclePermissionMode | search=composer.cyclePermissionMode
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
-response.stop | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+response.stop | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
+response.runInBackground | search=response.runInBackground,sidebar.left
 message.previous | search=-
 message.next | search=-
 session.next | search=session.next,sessions.recent session.next
@@ -2090,7 +2114,7 @@ session.number | search=session.number session.number session.number session.num
 session.recent | search=-
 session.recentReverse | search=-
 view.mode | search=view.mode
-sidebar.left | search=sidebar.left
+sidebar.left | search=response.runInBackground,sidebar.left
 sidebar.right | search=sidebar.right
 workspace.searchContents | search=workspace.searchContents
 workspace.tab | search=workspace.tab workspace.tab workspace.tab workspace.tab workspace.tab workspace.tab workspace.tab workspace.tab workspace.tab
@@ -2101,7 +2125,7 @@ tab.next | search=-
 tab.reopen | search=-
 browser.reload | search=-
 browser.focusAddressBar | search=-
-fileViewer.exitFullScreen | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+fileViewer.exitFullScreen | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
 pane.previous | search=pane.previous
 pane.next | search=pane.next
 terminal.splitRight | search=terminal.splitRight
@@ -2109,7 +2133,7 @@ terminal.splitDown | search=terminal.splitDown
 slash.previous | search=composer.previousPrompt,slash.previous
 slash.next | search=composer.nextPrompt,slash.previous
 slash.apply | search=slash.apply
-slash.dismiss | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+slash.dismiss | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
 # other browser menu mod-enter-sends
 session.new | Start a new session | group=general | chords=mod+shift+key:o | keys=Ctrl ⇧ O | aria=Control+Shift+O | editor=Mod-Shift-o | matches=true
 session.addSibling | Add nested agent | group=general | chords=mod+alt+code:KeyA | keys=Ctrl Alt A | aria=Control+Alt+A | editor=Mod-Alt-a | matches=true
@@ -2127,6 +2151,7 @@ session.fork | Fork current session | group=general | chords=- | keys=- | aria=-
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=mod+key:Enter | keys=Ctrl ↵ | aria=Control+Enter | editor=Mod-Enter | matches=true
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+shift+key:Enter | keys=Ctrl ⇧ ↵ | aria=Control+Shift+Enter | editor=Mod-Shift-Enter | matches=true
+composer.interruptAndSend | Interrupt the agent and send now | group=chats | chords=mod+alt+key:Enter | keys=Ctrl Alt ↵ | aria=Control+Alt+Enter | editor=Mod-Alt-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=Alt ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
@@ -2135,7 +2160,6 @@ approval.accept | Accept approval prompt | group=chats | chords=mod+key:Enter+ex
 approval.decline | Decline approval prompt | group=chats | chords=key:Escape+exact+altgr | keys=Esc | aria=Escape | editor=Escape | matches=true
 question.next | Next question, or submit all answers | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 question.pickOption | Pick a question option by number | group=chats | chords=key:1 key:2 key:3 key:4 key:5 key:6 key:7 key:8 key:9 | keys=1 | aria=1 | editor=1 2 3 4 5 6 7 8 9 | matches=true true true true true true true true true
-question.cancel | Cancel pending question | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
 model.picker | Open model picker | group=chats | chords=ctrl+shift+code:KeyM | keys=Ctrl ⇧ M | aria=Control+Shift+M | editor=Ctrl-Shift-m | matches=true
 model.cycle | Cycle model | group=chats | chords=ctrl+alt+code:KeyM | keys=Ctrl Alt M | aria=Control+Alt+M | editor=Ctrl-Alt-m | matches=true
 effort.cycle | Cycle reasoning effort | group=chats | chords=ctrl+alt+code:KeyE | keys=Ctrl Alt E | aria=Control+Alt+E | editor=Ctrl-Alt-e | matches=true
@@ -2143,6 +2167,7 @@ composer.cyclePermissionMode | Cycle permission mode (in session) | group=chats 
 composer.focus | Focus chat input | group=chats | chords=ctrl+shift+code:KeyL | keys=Ctrl ⇧ L | aria=Control+Shift+L | editor=Ctrl-Shift-l | matches=true
 dictation.toggle | Toggle voice dictation | group=chats | chords=mod+alt+code:KeyV | keys=Ctrl Alt V | aria=Control+Alt+V | editor=Mod-Alt-v | matches=true
 response.stop | Stop response | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
+response.runInBackground | Run task in background | group=chats | chords=ctrl+key:b | keys=Ctrl B | aria=Control+B | editor=Ctrl-b | matches=true
 message.previous | Go to previous message | group=chats | chords=mod+alt+key:ArrowUp+exact | keys=Ctrl Alt ↑ | aria=Control+Alt+ArrowUp | editor=Mod-Alt-ArrowUp | matches=true
 message.next | Go to next message | group=chats | chords=mod+alt+key:ArrowDown+exact | keys=Ctrl Alt ↓ | aria=Control+Alt+ArrowDown | editor=Mod-Alt-ArrowDown | matches=true
 session.next | Next session | group=navigation | chords=ctrl+alt+shift+key:ArrowDown+exact ctrl+key:Tab+exact | keys=Ctrl Alt ⇧ ↓ | aria=Control+Alt+Shift+ArrowDown | editor=Ctrl-Alt-Shift-ArrowDown Ctrl-Tab | matches=true true
@@ -2239,22 +2264,23 @@ session.fork | search=session.fork
 app.quit | search=app.quit
 composer.send | search=approval.accept,composer.send
 composer.sendWithQueue | search=composer.sendWithQueue
+composer.interruptAndSend | search=composer.interruptAndSend
 composer.newLine | search=composer.newLine,question.next
 composer.newLineWithAlt | search=composer.newLine
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
 composer.nextPrompt | search=composer.nextPrompt,slash.previous
 approval.accept | search=approval.accept,composer.send
-approval.decline | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+approval.decline | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
 question.next | search=composer.newLine,question.next
 question.pickOption | search=-
-question.cancel | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
 model.picker | search=model.picker
 model.cycle | search=model.cycle
 effort.cycle | search=effort.cycle
 composer.cyclePermissionMode | search=composer.cyclePermissionMode
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
-response.stop | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+response.stop | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
+response.runInBackground | search=response.runInBackground
 message.previous | search=-
 message.next | search=-
 session.next | search=session.next session.next,sessions.recent
@@ -2277,7 +2303,7 @@ tab.next | search=tab.next
 tab.reopen | search=tab.reopen
 browser.reload | search=browser.reload
 browser.focusAddressBar | search=browser.focusAddressBar
-fileViewer.exitFullScreen | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+fileViewer.exitFullScreen | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
 pane.previous | search=pane.previous
 pane.next | search=pane.next
 terminal.splitRight | search=terminal.splitRight
@@ -2285,7 +2311,7 @@ terminal.splitDown | search=terminal.splitDown
 slash.previous | search=composer.previousPrompt,slash.previous
 slash.next | search=composer.nextPrompt,slash.previous
 slash.apply | search=slash.apply
-slash.dismiss | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+slash.dismiss | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
 # other browser menu enter-sends
 session.new | Start a new session | group=general | chords=mod+shift+key:o | keys=Ctrl ⇧ O | aria=Control+Shift+O | editor=Mod-Shift-o | matches=true
 session.addSibling | Add nested agent | group=general | chords=mod+alt+code:KeyA | keys=Ctrl Alt A | aria=Control+Alt+A | editor=Mod-Alt-a | matches=true
@@ -2303,6 +2329,7 @@ session.fork | Fork current session | group=general | chords=- | keys=- | aria=-
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+key:Enter | keys=Ctrl ↵ | aria=Control+Enter | editor=Mod-Enter | matches=true
+composer.interruptAndSend | Interrupt the agent and send now | group=chats | chords=mod+alt+key:Enter | keys=Ctrl Alt ↵ | aria=Control+Alt+Enter | editor=Mod-Alt-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=shift+key:Enter | keys=⇧ ↵ | aria=Shift+Enter | editor=Shift-Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=Alt ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
@@ -2311,7 +2338,6 @@ approval.accept | Accept approval prompt | group=chats | chords=mod+key:Enter+ex
 approval.decline | Decline approval prompt | group=chats | chords=key:Escape+exact+altgr | keys=Esc | aria=Escape | editor=Escape | matches=true
 question.next | Next question, or submit all answers | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 question.pickOption | Pick a question option by number | group=chats | chords=key:1 key:2 key:3 key:4 key:5 key:6 key:7 key:8 key:9 | keys=1 | aria=1 | editor=1 2 3 4 5 6 7 8 9 | matches=true true true true true true true true true
-question.cancel | Cancel pending question | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
 model.picker | Open model picker | group=chats | chords=ctrl+shift+code:KeyM | keys=Ctrl ⇧ M | aria=Control+Shift+M | editor=Ctrl-Shift-m | matches=true
 model.cycle | Cycle model | group=chats | chords=ctrl+alt+code:KeyM | keys=Ctrl Alt M | aria=Control+Alt+M | editor=Ctrl-Alt-m | matches=true
 effort.cycle | Cycle reasoning effort | group=chats | chords=ctrl+alt+code:KeyE | keys=Ctrl Alt E | aria=Control+Alt+E | editor=Ctrl-Alt-e | matches=true
@@ -2319,6 +2345,7 @@ composer.cyclePermissionMode | Cycle permission mode (in session) | group=chats 
 composer.focus | Focus chat input | group=chats | chords=ctrl+shift+code:KeyL | keys=Ctrl ⇧ L | aria=Control+Shift+L | editor=Ctrl-Shift-l | matches=true
 dictation.toggle | Toggle voice dictation | group=chats | chords=mod+alt+code:KeyV | keys=Ctrl Alt V | aria=Control+Alt+V | editor=Mod-Alt-v | matches=true
 response.stop | Stop response | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
+response.runInBackground | Run task in background | group=chats | chords=ctrl+key:b | keys=Ctrl B | aria=Control+B | editor=Ctrl-b | matches=true
 message.previous | Go to previous message | group=chats | chords=mod+alt+key:ArrowUp+exact | keys=Ctrl Alt ↑ | aria=Control+Alt+ArrowUp | editor=Mod-Alt-ArrowUp | matches=true
 message.next | Go to next message | group=chats | chords=mod+alt+key:ArrowDown+exact | keys=Ctrl Alt ↓ | aria=Control+Alt+ArrowDown | editor=Mod-Alt-ArrowDown | matches=true
 session.next | Next session | group=navigation | chords=ctrl+alt+shift+key:ArrowDown+exact ctrl+key:Tab+exact | keys=Ctrl Alt ⇧ ↓ | aria=Control+Alt+Shift+ArrowDown | editor=Ctrl-Alt-Shift-ArrowDown Ctrl-Tab | matches=true true
@@ -2415,22 +2442,23 @@ session.fork | search=session.fork
 app.quit | search=app.quit
 composer.send | search=composer.send,question.next
 composer.sendWithQueue | search=approval.accept,composer.sendWithQueue
+composer.interruptAndSend | search=composer.interruptAndSend
 composer.newLine | search=composer.newLine
 composer.newLineWithAlt | search=composer.newLine
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
 composer.nextPrompt | search=composer.nextPrompt,slash.previous
 approval.accept | search=approval.accept,composer.sendWithQueue
-approval.decline | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+approval.decline | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
 question.next | search=composer.send,question.next
 question.pickOption | search=-
-question.cancel | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
 model.picker | search=model.picker
 model.cycle | search=model.cycle
 effort.cycle | search=effort.cycle
 composer.cyclePermissionMode | search=composer.cyclePermissionMode
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
-response.stop | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+response.stop | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
+response.runInBackground | search=response.runInBackground
 message.previous | search=-
 message.next | search=-
 session.next | search=session.next session.next,sessions.recent
@@ -2453,7 +2481,7 @@ tab.next | search=tab.next
 tab.reopen | search=tab.reopen
 browser.reload | search=browser.reload
 browser.focusAddressBar | search=browser.focusAddressBar
-fileViewer.exitFullScreen | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+fileViewer.exitFullScreen | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
 pane.previous | search=pane.previous
 pane.next | search=pane.next
 terminal.splitRight | search=terminal.splitRight
@@ -2461,7 +2489,7 @@ terminal.splitDown | search=terminal.splitDown
 slash.previous | search=composer.previousPrompt,slash.previous
 slash.next | search=composer.nextPrompt,slash.previous
 slash.apply | search=slash.apply
-slash.dismiss | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+slash.dismiss | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
 # other browser no-menu mod-enter-sends
 session.new | Start a new session | group=general | chords=mod+shift+key:o | keys=Ctrl ⇧ O | aria=Control+Shift+O | editor=Mod-Shift-o | matches=true
 session.addSibling | Add nested agent | group=general | chords=mod+alt+code:KeyA | keys=Ctrl Alt A | aria=Control+Alt+A | editor=Mod-Alt-a | matches=true
@@ -2479,6 +2507,7 @@ session.fork | Fork current session | group=general | chords=- | keys=- | aria=-
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=mod+key:Enter | keys=Ctrl ↵ | aria=Control+Enter | editor=Mod-Enter | matches=true
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+shift+key:Enter | keys=Ctrl ⇧ ↵ | aria=Control+Shift+Enter | editor=Mod-Shift-Enter | matches=true
+composer.interruptAndSend | Interrupt the agent and send now | group=chats | chords=mod+alt+key:Enter | keys=Ctrl Alt ↵ | aria=Control+Alt+Enter | editor=Mod-Alt-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=Alt ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
@@ -2487,7 +2516,6 @@ approval.accept | Accept approval prompt | group=chats | chords=mod+key:Enter+ex
 approval.decline | Decline approval prompt | group=chats | chords=key:Escape+exact+altgr | keys=Esc | aria=Escape | editor=Escape | matches=true
 question.next | Next question, or submit all answers | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 question.pickOption | Pick a question option by number | group=chats | chords=key:1 key:2 key:3 key:4 key:5 key:6 key:7 key:8 key:9 | keys=1 | aria=1 | editor=1 2 3 4 5 6 7 8 9 | matches=true true true true true true true true true
-question.cancel | Cancel pending question | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
 model.picker | Open model picker | group=chats | chords=ctrl+shift+code:KeyM | keys=Ctrl ⇧ M | aria=Control+Shift+M | editor=Ctrl-Shift-m | matches=true
 model.cycle | Cycle model | group=chats | chords=ctrl+alt+code:KeyM | keys=Ctrl Alt M | aria=Control+Alt+M | editor=Ctrl-Alt-m | matches=true
 effort.cycle | Cycle reasoning effort | group=chats | chords=ctrl+alt+code:KeyE | keys=Ctrl Alt E | aria=Control+Alt+E | editor=Ctrl-Alt-e | matches=true
@@ -2495,6 +2523,7 @@ composer.cyclePermissionMode | Cycle permission mode (in session) | group=chats 
 composer.focus | Focus chat input | group=chats | chords=ctrl+shift+code:KeyL | keys=Ctrl ⇧ L | aria=Control+Shift+L | editor=Ctrl-Shift-l | matches=true
 dictation.toggle | Toggle voice dictation | group=chats | chords=mod+alt+code:KeyV | keys=Ctrl Alt V | aria=Control+Alt+V | editor=Mod-Alt-v | matches=true
 response.stop | Stop response | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
+response.runInBackground | Run task in background | group=chats | chords=ctrl+key:b | keys=Ctrl B | aria=Control+B | editor=Ctrl-b | matches=true
 message.previous | Go to previous message | group=chats | chords=mod+alt+key:ArrowUp+exact | keys=Ctrl Alt ↑ | aria=Control+Alt+ArrowUp | editor=Mod-Alt-ArrowUp | matches=true
 message.next | Go to next message | group=chats | chords=mod+alt+key:ArrowDown+exact | keys=Ctrl Alt ↓ | aria=Control+Alt+ArrowDown | editor=Mod-Alt-ArrowDown | matches=true
 session.next | Next session | group=navigation | chords=ctrl+alt+shift+key:ArrowDown+exact ctrl+key:Tab+exact | keys=Ctrl Alt ⇧ ↓ | aria=Control+Alt+Shift+ArrowDown | editor=Ctrl-Alt-Shift-ArrowDown Ctrl-Tab | matches=true true
@@ -2591,22 +2620,23 @@ session.fork | search=-
 app.quit | search=-
 composer.send | search=approval.accept,composer.send
 composer.sendWithQueue | search=composer.sendWithQueue
+composer.interruptAndSend | search=composer.interruptAndSend
 composer.newLine | search=composer.newLine,question.next
 composer.newLineWithAlt | search=composer.newLine
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
 composer.nextPrompt | search=composer.nextPrompt,slash.previous
 approval.accept | search=approval.accept,composer.send
-approval.decline | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+approval.decline | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
 question.next | search=composer.newLine,question.next
 question.pickOption | search=-
-question.cancel | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
 model.picker | search=model.picker
 model.cycle | search=model.cycle
 effort.cycle | search=effort.cycle
 composer.cyclePermissionMode | search=composer.cyclePermissionMode
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
-response.stop | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+response.stop | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
+response.runInBackground | search=response.runInBackground
 message.previous | search=-
 message.next | search=-
 session.next | search=session.next session.next,sessions.recent
@@ -2629,7 +2659,7 @@ tab.next | search=-
 tab.reopen | search=-
 browser.reload | search=-
 browser.focusAddressBar | search=-
-fileViewer.exitFullScreen | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+fileViewer.exitFullScreen | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
 pane.previous | search=pane.previous
 pane.next | search=pane.next
 terminal.splitRight | search=terminal.splitRight
@@ -2637,7 +2667,7 @@ terminal.splitDown | search=terminal.splitDown
 slash.previous | search=composer.previousPrompt,slash.previous
 slash.next | search=composer.nextPrompt,slash.previous
 slash.apply | search=slash.apply
-slash.dismiss | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+slash.dismiss | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
 # other browser no-menu enter-sends
 session.new | Start a new session | group=general | chords=mod+shift+key:o | keys=Ctrl ⇧ O | aria=Control+Shift+O | editor=Mod-Shift-o | matches=true
 session.addSibling | Add nested agent | group=general | chords=mod+alt+code:KeyA | keys=Ctrl Alt A | aria=Control+Alt+A | editor=Mod-Alt-a | matches=true
@@ -2655,6 +2685,7 @@ session.fork | Fork current session | group=general | chords=- | keys=- | aria=-
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+key:Enter | keys=Ctrl ↵ | aria=Control+Enter | editor=Mod-Enter | matches=true
+composer.interruptAndSend | Interrupt the agent and send now | group=chats | chords=mod+alt+key:Enter | keys=Ctrl Alt ↵ | aria=Control+Alt+Enter | editor=Mod-Alt-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=shift+key:Enter | keys=⇧ ↵ | aria=Shift+Enter | editor=Shift-Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=Alt ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
@@ -2663,7 +2694,6 @@ approval.accept | Accept approval prompt | group=chats | chords=mod+key:Enter+ex
 approval.decline | Decline approval prompt | group=chats | chords=key:Escape+exact+altgr | keys=Esc | aria=Escape | editor=Escape | matches=true
 question.next | Next question, or submit all answers | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 question.pickOption | Pick a question option by number | group=chats | chords=key:1 key:2 key:3 key:4 key:5 key:6 key:7 key:8 key:9 | keys=1 | aria=1 | editor=1 2 3 4 5 6 7 8 9 | matches=true true true true true true true true true
-question.cancel | Cancel pending question | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
 model.picker | Open model picker | group=chats | chords=ctrl+shift+code:KeyM | keys=Ctrl ⇧ M | aria=Control+Shift+M | editor=Ctrl-Shift-m | matches=true
 model.cycle | Cycle model | group=chats | chords=ctrl+alt+code:KeyM | keys=Ctrl Alt M | aria=Control+Alt+M | editor=Ctrl-Alt-m | matches=true
 effort.cycle | Cycle reasoning effort | group=chats | chords=ctrl+alt+code:KeyE | keys=Ctrl Alt E | aria=Control+Alt+E | editor=Ctrl-Alt-e | matches=true
@@ -2671,6 +2701,7 @@ composer.cyclePermissionMode | Cycle permission mode (in session) | group=chats 
 composer.focus | Focus chat input | group=chats | chords=ctrl+shift+code:KeyL | keys=Ctrl ⇧ L | aria=Control+Shift+L | editor=Ctrl-Shift-l | matches=true
 dictation.toggle | Toggle voice dictation | group=chats | chords=mod+alt+code:KeyV | keys=Ctrl Alt V | aria=Control+Alt+V | editor=Mod-Alt-v | matches=true
 response.stop | Stop response | group=chats | chords=key:Escape | keys=Esc | aria=Escape | editor=Escape | matches=true
+response.runInBackground | Run task in background | group=chats | chords=ctrl+key:b | keys=Ctrl B | aria=Control+B | editor=Ctrl-b | matches=true
 message.previous | Go to previous message | group=chats | chords=mod+alt+key:ArrowUp+exact | keys=Ctrl Alt ↑ | aria=Control+Alt+ArrowUp | editor=Mod-Alt-ArrowUp | matches=true
 message.next | Go to next message | group=chats | chords=mod+alt+key:ArrowDown+exact | keys=Ctrl Alt ↓ | aria=Control+Alt+ArrowDown | editor=Mod-Alt-ArrowDown | matches=true
 session.next | Next session | group=navigation | chords=ctrl+alt+shift+key:ArrowDown+exact ctrl+key:Tab+exact | keys=Ctrl Alt ⇧ ↓ | aria=Control+Alt+Shift+ArrowDown | editor=Ctrl-Alt-Shift-ArrowDown Ctrl-Tab | matches=true true
@@ -2767,22 +2798,23 @@ session.fork | search=-
 app.quit | search=-
 composer.send | search=composer.send,question.next
 composer.sendWithQueue | search=approval.accept,composer.sendWithQueue
+composer.interruptAndSend | search=composer.interruptAndSend
 composer.newLine | search=composer.newLine
 composer.newLineWithAlt | search=composer.newLine
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
 composer.nextPrompt | search=composer.nextPrompt,slash.previous
 approval.accept | search=approval.accept,composer.sendWithQueue
-approval.decline | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+approval.decline | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
 question.next | search=composer.send,question.next
 question.pickOption | search=-
-question.cancel | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
 model.picker | search=model.picker
 model.cycle | search=model.cycle
 effort.cycle | search=effort.cycle
 composer.cyclePermissionMode | search=composer.cyclePermissionMode
 composer.focus | search=composer.focus
 dictation.toggle | search=dictation.toggle
-response.stop | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+response.stop | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
+response.runInBackground | search=response.runInBackground
 message.previous | search=-
 message.next | search=-
 session.next | search=session.next session.next,sessions.recent
@@ -2805,7 +2837,7 @@ tab.next | search=-
 tab.reopen | search=-
 browser.reload | search=-
 browser.focusAddressBar | search=-
-fileViewer.exitFullScreen | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+fileViewer.exitFullScreen | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss
 pane.previous | search=pane.previous
 pane.next | search=pane.next
 terminal.splitRight | search=terminal.splitRight
@@ -2813,4 +2845,4 @@ terminal.splitDown | search=terminal.splitDown
 slash.previous | search=composer.previousPrompt,slash.previous
 slash.next | search=composer.nextPrompt,slash.previous
 slash.apply | search=slash.apply
-slash.dismiss | search=approval.decline,fileViewer.exitFullScreen,question.cancel,response.stop,slash.dismiss
+slash.dismiss | search=approval.decline,fileViewer.exitFullScreen,response.stop,slash.dismiss

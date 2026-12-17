@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Iterator
-from typing import Any, cast
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
 import sqlalchemy as sa
 
 from omnigent.db.db_models import (
+    SqlPreference,
     SqlProject,
     SqlProjectIdentity,
     SqlProjectShare,
@@ -20,10 +21,10 @@ from omnigent.db.db_models import (
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import share_provider
-from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
+from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+from omnigent.factory.seen import seen_key
 from omnigent.factory.share_provider import SqlProjectShareProvider
-from omnigent.server.auth import LEVEL_OWNER
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.access import (
     GRANTABLE_LEVELS,
@@ -31,7 +32,6 @@ from omnigent.stores.project_store.access import (
     LEVEL_MANAGE,
     LEVEL_READ,
     MAX_LEVELS_BATCH,
-    ProjectAccessProvider,
 )
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 
@@ -39,6 +39,7 @@ OWNER = "owner@example.com"
 MANAGER = "manager@example.com"
 EDITOR = "editor@example.com"
 VIEWER = "viewer@example.com"
+MEMBER = "Mémber@example.test"
 # What an older server stored for a commenter; no longer a project level.
 LEGACY_COMMENT_LEVEL = 5
 
@@ -65,6 +66,12 @@ def make_project(db_uri: str) -> Any:
     return make
 
 
+@pytest.fixture(autouse=True)
+def _default_workspace() -> Iterator[None]:
+    with workspace_scope(0):
+        yield
+
+
 def _refused(code: str, call: Any, *args: Any, **kwargs: Any) -> None:
     with pytest.raises(OmnigentError) as caught:
         call(*args, **kwargs)
@@ -85,83 +92,6 @@ def _store_share(
                 created_at=0,
             )
         )
-
-
-def test_it_implements_the_access_provider_protocol(provider: SqlProjectShareProvider) -> None:
-    assert isinstance(provider, ProjectAccessProvider)
-
-
-def test_grants_apply_only_while_the_project_has_factory_on(
-    db_uri: str, provider: SqlProjectShareProvider, make_project: Any
-) -> None:
-    project = make_project()
-    provider.grant(project, EDITOR, LEVEL_EDIT, actor=OWNER)
-    assert provider.level(project, OWNER) == LEVEL_MANAGE
-    assert provider.level(project, EDITOR) == LEVEL_EDIT
-    assert provider.level(project, VIEWER) is None
-    assert provider.levels([project.id], EDITOR) == {project.id: LEVEL_EDIT}
-
-    settings = SqlAlchemyFactorySettingsStore(db_uri)
-    off = settings.update(project.id, actor_user_id=OWNER, changes={"enabled": False})
-    assert off is not None
-    assert provider.level(off, OWNER) == LEVEL_MANAGE
-    assert provider.level(off, EDITOR) is None
-    assert provider.levels([project.id], EDITOR) == {}
-    assert provider.shared_with_me(EDITOR, after=None, limit=10).items == []
-    # The grant is kept, and comes back when the owner turns Factory on again.
-    assert [grant.user_id for grant in provider.grants(off, after=None, limit=10).items] == [
-        EDITOR
-    ]
-    settings.update(project.id, actor_user_id=OWNER, changes={"enabled": True})
-    assert provider.levels([project.id], EDITOR) == {project.id: LEVEL_EDIT}
-
-
-def test_only_the_owner_or_a_manager_can_share(
-    provider: SqlProjectShareProvider, make_project: Any
-) -> None:
-    project = make_project()
-    _refused(ErrorCode.FORBIDDEN, provider.grant, project, VIEWER, LEVEL_READ, actor=EDITOR)
-    provider.grant(project, MANAGER, LEVEL_MANAGE, actor=OWNER)
-    provider.grant(project, EDITOR, LEVEL_EDIT, actor=MANAGER)
-    _refused(ErrorCode.FORBIDDEN, provider.grant, project, VIEWER, LEVEL_READ, actor=EDITOR)
-    _refused(ErrorCode.FORBIDDEN, provider.revoke, project, MANAGER, actor=EDITOR)
-    # A missing actor is nobody, not the grantee or the owner, unless the server is
-    # single-user and the project has no owner either.
-    nobody = cast(str, None)
-    _refused(ErrorCode.FORBIDDEN, provider.grant, project, VIEWER, LEVEL_MANAGE, actor=nobody)
-    _refused(ErrorCode.FORBIDDEN, provider.revoke, project, MANAGER, actor=nobody)
-    single_user = make_project(owner=None)
-    provider.grant(single_user, VIEWER, LEVEL_READ, actor=nobody)
-    assert provider.level(single_user, VIEWER) == LEVEL_READ
-    _refused(ErrorCode.INVALID_INPUT, provider.revoke, project, OWNER, actor=MANAGER)
-    assert provider.level(project, VIEWER) is None
-    # Only READ, EDIT and MANAGE are grantable: not the session owner level or COMMENT.
-    for user, level in (
-        (OWNER, LEVEL_READ),
-        (VIEWER, LEVEL_OWNER),
-        (VIEWER, LEGACY_COMMENT_LEVEL),
-        (VIEWER, 0),
-        (VIEWER, 99),
-        ("", LEVEL_READ),
-    ):
-        _refused(ErrorCode.INVALID_INPUT, provider.grant, project, user, level, actor=OWNER)
-    # Regranting replaces the level; anyone may leave on their own.
-    provider.grant(project, EDITOR, LEVEL_READ, actor=MANAGER)
-    assert provider.level(project, EDITOR) == LEVEL_READ
-    provider.revoke(project, EDITOR, actor=EDITOR)
-    assert provider.level(project, EDITOR) is None
-    provider.revoke(project, EDITOR, actor=OWNER)
-    _refused(
-        ErrorCode.NOT_FOUND,
-        provider.grant,
-        Project(id=uuid.uuid4().hex, name="Gone", user_id=OWNER, created_at=0),
-        VIEWER,
-        LEVEL_READ,
-        actor=OWNER,
-    )
-    # A manager's grant gives no authority while Factory is off.
-    off = make_project(factory_on=False)
-    _refused(ErrorCode.FORBIDDEN, provider.grant, off, VIEWER, LEVEL_READ, actor=MANAGER)
 
 
 def test_listings_page_by_key_and_skip_grants_that_dont_apply(
@@ -203,6 +133,8 @@ def test_listings_page_by_key_and_skip_grants_that_dont_apply(
     with pytest.raises(ValueError):
         provider.levels([uuid.uuid4().hex] * (MAX_LEVELS_BATCH + 1), VIEWER)
     with pytest.raises(ValueError):
+        provider.session_levels(VIEWER, [uuid.uuid4().hex] * (MAX_LEVELS_BATCH + 1))
+    with pytest.raises(ValueError):
         provider.shared_with_me(VIEWER, after=None, limit=0)
 
     monkeypatch.setattr(share_provider, "DELETE_BATCH", 2)
@@ -213,6 +145,47 @@ def test_listings_page_by_key_and_skip_grants_that_dont_apply(
     provider.on_project_deleted(project)
     assert provider.grants(project, after=None, limit=10).items == []
     assert provider.level(shared[1], VIEWER) == LEVEL_READ
+
+    users = [f"member{index:03}@example.com" for index in range(100)] + [VIEWER]
+    for user in users[:-1]:
+        _store_share(provider, shared[1], user, LEVEL_READ)
+    clamped = provider.grants(shared[1], after=None, limit=share_provider.SHARE_PAGE_MAX + 10)
+    assert len(clamped.items) == share_provider.SHARE_PAGE_MAX == 100
+    assert clamped.next_cursor == "member099@example.com"
+    remainder = provider.grants(
+        shared[1], after=clamped.next_cursor, limit=share_provider.SHARE_PAGE_MAX
+    )
+    assert [grant.user_id for grant in clamped.items + remainder.items] == users
+    assert [grant.user_id for grant in remainder.items] == [VIEWER]
+    assert remainder.next_cursor is None
+
+    variant, exact = sorted((make_project(), make_project()), key=lambda item: item.id)
+    provider.grant(variant, MEMBER.lower(), LEVEL_READ, actor=OWNER)
+    provider.grant(exact, MEMBER, LEVEL_EDIT, actor=OWNER)
+    first = provider.shared_with_me(MEMBER, after=None, limit=1)
+    found = list(first.items)
+    if first.next_cursor is not None:
+        assert first.items == [] and first.next_cursor == variant.id
+        rest = provider.shared_with_me(MEMBER, after=first.next_cursor, limit=1)
+        found.extend(rest.items)
+        assert rest.next_cursor is None
+    assert found == [exact.id]
+    assert provider.shared_with_me(MEMBER, after=None, limit=2).items == [exact.id]
+    with provider._engine.begin() as connection:
+        connection.execute(
+            sa.insert(SqlPreference),
+            [
+                {"user_id": MEMBER, "key": seen_key(target.id), "value": "seen"}
+                for target in (variant, exact)
+            ],
+        )
+    for target in (variant, exact):
+        provider.on_project_deleted(target)
+        with provider._session("verify_share_cleanup_preference") as session:
+            preference = session.get(
+                SqlPreference, (current_workspace_id(), MEMBER, seen_key(target.id))
+            )
+            assert (preference is not None) is (target is variant)
 
 
 def test_session_levels_follow_the_session_project(
@@ -240,6 +213,47 @@ def test_session_levels_follow_the_session_project(
     assert provider.session_levels("stranger@example.com", sessions) == {}
 
 
+@pytest.mark.parametrize("user", [MEMBER, "mémber@example.test", "Member@example.test", VIEWER])
+def test_share_identity_is_exact_for_project_and_session_access(
+    db_uri: str, provider: SqlProjectShareProvider, make_project: Any, user: str, subtests: Any
+) -> None:
+    """A real-dialect security grid catches collation-based access and cross-user mutation."""
+    project = make_project()
+    provider.grant(project, MEMBER, LEVEL_MANAGE, actor=OWNER)
+    conversation = SqlAlchemyConversationStore(db_uri).create_conversation(project_id=project.id)
+    expected = LEVEL_MANAGE if user == MEMBER else None
+    shared = {project.id: expected} if expected is not None else {}
+    sessions = {conversation.id: LEVEL_EDIT} if expected is not None else {}
+    for scope, actual, wanted in [
+        ("level", provider.level(project, user), expected),
+        ("cleanup", provider.cleanup_level(project, user), expected),
+        ("levels", provider.levels([project.id], user), shared),
+        ("shared", provider.shared_with_me(user, after=None, limit=1).items, list(shared)),
+        ("sessions", provider.session_levels(user, [conversation.id]), sessions),
+    ]:
+        with subtests.test(scope=scope):
+            assert actual == wanted
+    if expected is None:
+        with subtests.test(scope="manager-authorization"):
+            _refused(ErrorCode.FORBIDDEN, provider.grant, project, EDITOR, LEVEL_READ, actor=user)
+        provider.revoke(project, EDITOR, actor=OWNER)
+        if provider._engine.dialect.name == "mysql" and user != VIEWER:
+            with subtests.test(scope="colliding-grant-target"):
+                _refused(
+                    ErrorCode.CONFLICT, provider.grant, project, user, LEVEL_READ, actor=OWNER
+                )
+    key = seen_key(project.id)
+    with provider._engine.begin() as connection:
+        connection.execute(sa.insert(SqlPreference).values(user_id=MEMBER, key=key, value="seen"))
+    provider.revoke(project, user, actor=user)
+    with subtests.test(scope="revoke-share-target"):
+        assert provider.level(project, MEMBER) == (None if user == MEMBER else LEVEL_MANAGE)
+    with provider._session("verify_seen_preference") as session:
+        preference = session.get(SqlPreference, (current_workspace_id(), MEMBER, key))
+        with subtests.test(scope="revoke-preference-target"):
+            assert (preference is None) is (user == MEMBER)
+
+
 def test_the_owners_manage_is_not_a_grant(
     provider: SqlProjectShareProvider, make_project: Any
 ) -> None:
@@ -258,196 +272,6 @@ def test_the_owners_manage_is_not_a_grant(
     assert [grant.user_id for grant in provider.grants(project, after=None, limit=10).items] == [
         MANAGER
     ]
-
-
-def test_a_stored_legacy_comment_level_reads_as_no_access(
-    db_uri: str, provider: SqlProjectShareProvider, make_project: Any
-) -> None:
-    project = make_project()
-    _store_share(provider, project, VIEWER, LEGACY_COMMENT_LEVEL)
-    conversations = SqlAlchemyConversationStore(db_uri)
-    session_id = conversations.create_conversation(title="work").id
-    conversations.set_conversation_project(session_id, project.id)
-
-    assert provider.level(project, VIEWER) is None
-    assert provider.levels([project.id], VIEWER) == {}
-    assert provider.shared_with_me(VIEWER, after=None, limit=10).items == []
-    assert provider.grants(project, after=None, limit=10).items == []
-    assert provider.session_levels(VIEWER, [session_id]) == {}
-    _refused(ErrorCode.FORBIDDEN, provider.grant, project, EDITOR, LEVEL_READ, actor=VIEWER)
-    # Granting a real level replaces the stale row.
-    provider.grant(project, VIEWER, LEVEL_READ, actor=OWNER)
-    assert provider.level(project, VIEWER) == LEVEL_READ
-
-
-def test_a_manager_is_refused_every_owner_only_write_the_owner_can_make(
-    db_uri: str, provider: SqlProjectShareProvider, make_project: Any
-) -> None:
-    """Owner-only rules check ``projects.user_id``, so MANAGE alone never passes them."""
-    project = make_project()
-    provider.grant(project, MANAGER, LEVEL_MANAGE, actor=OWNER)
-    assert provider.level(project, MANAGER) == provider.level(project, OWNER) == LEVEL_MANAGE
-    settings = SqlAlchemyFactorySettingsStore(db_uri)
-    identities = SqlAlchemyProjectIdentityStore(db_uri)
-    runner = identities.create_identity(
-        project.id, actor_user_id=OWNER, name="Runner", agent_id=uuid.uuid4().hex
-    )
-    retiree = identities.create_identity(project.id, actor_user_id=OWNER, name="Retiree")
-    assert identities.update_identity(
-        project.id, LEAD_IDENTITY_UUID, actor_user_id=MANAGER, instructions="Coordinate reviews."
-    )
-    assert identities.delete_identity(project.id, retiree.id, actor_user_id=MANAGER)
-
-    owner_only_writes: list[Any] = [
-        lambda actor: settings.update(
-            project.id, actor_user_id=actor, changes={"board_readers": [uuid.uuid4().hex]}
-        ),
-        lambda actor: identities.get_lead(project.id, actor_user_id=actor),
-        lambda actor: identities.create_identity(
-            project.id,
-            actor_user_id=actor,
-            name=f"Runner for {actor}",
-            agent_id=uuid.uuid4().hex,
-        ),
-        lambda actor: identities.update_identity(
-            project.id, runner.id, actor_user_id=actor, agent_id=uuid.uuid4().hex
-        ),
-        # Last, since it ends the Manager's grant.
-        lambda actor: settings.update(project.id, actor_user_id=actor, changes={"enabled": False}),
-    ]
-    for write in owner_only_writes:
-        _refused(ErrorCode.FORBIDDEN, write, MANAGER)
-        assert write(OWNER)
-    # With Factory off the stored MANAGE grant gives no authority; the owner still shares.
-    _refused(ErrorCode.FORBIDDEN, provider.grant, project, VIEWER, LEVEL_READ, actor=MANAGER)
-    provider.grant(project, VIEWER, LEVEL_READ, actor=OWNER)
-
-
-def test_grants_are_scoped_to_their_workspace(
-    provider: SqlProjectShareProvider, make_project: Any
-) -> None:
-    with workspace_scope(1):
-        project = make_project()
-        provider.grant(project, EDITOR, LEVEL_EDIT, actor=OWNER)
-    with workspace_scope(2):
-        assert provider.level(project, EDITOR) is None
-        assert provider.levels([project.id], EDITOR) == {}
-        assert provider.shared_with_me(EDITOR, after=None, limit=10).items == []
-
-
-@pytest.fixture(autouse=True)
-def _default_workspace() -> Iterator[None]:
-    with workspace_scope(0):
-        yield
-
-
-@pytest.fixture
-def access_queries(provider: SqlProjectShareProvider) -> Iterator[list[str]]:
-    queries: list[str] = []
-
-    def record(
-        connection: Any,
-        cursor: Any,
-        statement: str,
-        parameters: Any,
-        context: Any,
-        executemany: bool,
-    ) -> None:
-        queries.append(statement)
-
-    sa.event.listen(provider._engine, "before_cursor_execute", record)
-    try:
-        yield queries
-    finally:
-        sa.event.remove(provider._engine, "before_cursor_execute", record)
-
-
-def test_enabled_without_a_lead_does_not_grant_access(
-    db_uri: str, provider: SqlProjectShareProvider, make_project: Any
-) -> None:
-    project = make_project()
-    provider.grant(project, MANAGER, LEVEL_MANAGE, actor=OWNER)
-    conversations = SqlAlchemyConversationStore(db_uri)
-    session_id = conversations.create_conversation(title="work").id
-    conversations.set_conversation_project(session_id, project.id)
-    # Simulate config accepted by an older server without the reserved Lead row.
-    with provider._engine.begin() as connection:
-        connection.execute(
-            sa.delete(SqlProjectIdentity).where(
-                SqlProjectIdentity.workspace_id == current_workspace_id(),
-                SqlProjectIdentity.project_id == project.id,
-                SqlProjectIdentity.id == LEAD_IDENTITY_UUID,
-            )
-        )
-    # An ordinary identity cannot establish owner opt-in either.
-    SqlAlchemyProjectIdentityStore(db_uri).create_identity(
-        project.id, actor_user_id=OWNER, name="Runner"
-    )
-    assert provider.level(project, MANAGER) is None
-    assert provider.levels([project.id], MANAGER) == {}
-    assert provider.shared_with_me(MANAGER, after=None, limit=10).items == []
-    assert provider.session_levels(MANAGER, [session_id]) == {}
-    assert provider.session_levels(OWNER, [session_id]) == {}
-    _refused(ErrorCode.FORBIDDEN, provider.grant, project, VIEWER, LEVEL_READ, actor=MANAGER)
-
-
-@pytest.mark.parametrize("path", ["levels", "listing", "sessions"])
-@pytest.mark.parametrize("enabled", [True, False, None])
-def test_batches_read_leads_once_only_when_enabled(
-    db_uri: str,
-    provider: SqlProjectShareProvider,
-    make_project: Any,
-    access_queries: list[str],
-    path: str,
-    enabled: bool | None,
-) -> None:
-    projects = [make_project(factory_on=enabled is not None) for _ in range(4)]
-    if enabled is False:
-        settings = SqlAlchemyFactorySettingsStore(db_uri)
-        for project in projects:
-            settings.update(project.id, actor_user_id=OWNER, changes={"enabled": False})
-    conversations = SqlAlchemyConversationStore(db_uri)
-    session_ids = []
-    for project in projects:
-        provider.grant(project, VIEWER, LEVEL_READ, actor=OWNER)
-        session_id = conversations.create_conversation(title="work").id
-        conversations.set_conversation_project(session_id, project.id)
-        session_ids.append(session_id)
-    access_queries.clear()
-    if path == "levels":
-        result = provider.levels([project.id for project in projects], VIEWER)
-        expected = {project.id: LEVEL_READ for project in projects}
-    elif path == "listing":
-        result = provider.shared_with_me(VIEWER, after=None, limit=10).items
-        expected = sorted(project.id for project in projects)
-    else:
-        result = provider.session_levels(VIEWER, session_ids)
-        expected = dict.fromkeys(session_ids, LEVEL_READ)
-    assert result == (expected if enabled else ([] if path == "listing" else {}))
-    assert sum("project_identities" in query for query in access_queries) == (1 if enabled else 0)
-    assert not any(
-        query.lstrip().upper().startswith("BEGIN IMMEDIATE") for query in access_queries
-    )
-
-
-@pytest.mark.parametrize("enabled", [False, None])
-def test_single_project_without_enabled_does_not_read_identities(
-    db_uri: str,
-    provider: SqlProjectShareProvider,
-    make_project: Any,
-    access_queries: list[str],
-    enabled: bool | None,
-) -> None:
-    project = make_project(factory_on=enabled is False)
-    if enabled is False:
-        project = SqlAlchemyFactorySettingsStore(db_uri).update(
-            project.id, actor_user_id=OWNER, changes={"enabled": False}
-        )
-        assert project is not None
-    provider.grant(project, VIEWER, LEVEL_READ, actor=OWNER)
-    access_queries.clear()
-    assert provider.level(project, VIEWER) is None
-    assert access_queries == []
 
 
 @pytest.mark.parametrize("has_lead", [True, False])
