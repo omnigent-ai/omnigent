@@ -3651,3 +3651,104 @@ async def test_mcp_launch_gate_and_hidden_info(db_uri, runtime_init, tmp_path, m
         "off": (None, None),
         "on": (enabled, enabled),
     }[mode]
+
+
+@pytest.mark.asyncio
+async def test_lifespan_shutdown_ships_debug_log_rows_waiting_for_a_batch(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The app's own shutdown, on its own, sends debug-log rows still waiting for a batch.
+
+    A launcher that serves the app with a bare ``uvicorn.run`` never marks the shutdown,
+    and uvicorn re-raises SIGTERM once this lifespan ends, which skips the sink's drain.
+    """
+    import threading
+
+    from omnigent import debug_logging
+
+    monkeypatch.setattr(debug_logging, "_linger_ended", False)
+    # Far longer than the wait below: only the shutdown can send the row in time.
+    monkeypatch.setattr(debug_logging, "_BATCH_LINGER_S", 30.0)
+    sent: list[str] = []
+    delivered = threading.Event()
+
+    def send(batch: list[debug_logging.DebugLogRow]) -> None:
+        sent.extend(str(row["message"]) for row in batch)
+        delivered.set()
+
+    sink = debug_logging.DebugLogHandler("server", send)
+    record = logging.LogRecord("omnigent.test", logging.INFO, __file__, 1, "row", (), None)
+    try:
+        async with app.router.lifespan_context(app):
+            sink.emit(record)
+            await asyncio.sleep(0.1)
+            assert sent == [], "the row should still be waiting for a batch"
+        assert await asyncio.to_thread(delivered.wait, 5.0)
+    finally:
+        sink.close(timeout=5.0)
+
+    assert sent == ["row"]
+
+
+@pytest.mark.asyncio
+async def test_lifespan_shutdown_ends_the_debug_log_linger_off_the_event_loop(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The lifespan shutdown ends the linger in a worker thread, not on the loop."""
+    import threading
+
+    callers: list[int] = []
+    monkeypatch.setattr(
+        server_app, "end_debug_log_linger", lambda: callers.append(threading.get_ident())
+    )
+    async with app.router.lifespan_context(app):
+        loop_thread = threading.get_ident()
+    assert len(callers) == 1, callers
+    assert callers[0] != loop_thread, "end_debug_log_linger ran on the event loop"
+
+
+@pytest.mark.asyncio
+async def test_lifespan_shutdown_waits_for_a_debug_log_upload_in_flight(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The app's shutdown ends only after its debug-log rows have been uploaded.
+
+    Under a bare ``uvicorn.run``, SIGTERM is re-raised once this lifespan ends; the
+    uploader is a daemon thread, so an upload still in flight then would be lost.
+    """
+    import time
+
+    from omnigent import debug_logging
+
+    monkeypatch.setattr(debug_logging, "_linger_ended", False)
+    sent: list[str] = []
+
+    def slow_send(batch: list[debug_logging.DebugLogRow]) -> None:
+        time.sleep(0.5)
+        sent.extend(str(row["message"]) for row in batch)
+
+    sink = debug_logging.DebugLogHandler("server", slow_send)
+    record = logging.LogRecord("omnigent.test", logging.INFO, __file__, 1, "row", (), None)
+    try:
+        async with app.router.lifespan_context(app):
+            sink.emit(record)
+        assert sent == ["row"], "the lifespan ended before the upload finished"
+    finally:
+        sink.close(timeout=5.0)
+
+
+@pytest.mark.asyncio
+async def test_lifespan_shutdown_flushes_debug_log_uploads_off_the_event_loop(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The lifespan's final debug-log flush runs in a worker thread, not on the loop."""
+    import threading
+
+    callers: list[int] = []
+    monkeypatch.setattr(
+        server_app, "flush_debug_log_uploads", lambda: callers.append(threading.get_ident())
+    )
+    async with app.router.lifespan_context(app):
+        loop_thread = threading.get_ident()
+    assert len(callers) == 1, callers
+    assert callers[0] != loop_thread, "flush_debug_log_uploads ran on the event loop"
