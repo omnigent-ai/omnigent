@@ -26,7 +26,6 @@ import json
 import logging
 import math
 import os
-import re
 import stat
 import tempfile
 import time
@@ -35,6 +34,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlencode, urlsplit
 
+from starlette.routing import compile_path
+
+from omnigent.planes.routes import PROJECT_ROUTE_HANDLERS
 from omnigent.process_logging import data_dir
 from omnigent.util.server_url import ServerUrl, is_workspace_hosted_url
 
@@ -749,17 +751,22 @@ def _databricks_extra_headers() -> dict[str, str]:
     return {str(key): str(value) for key, value in parsed.items()}
 
 
-# Project CRUD and collection routes retain the session plane's routing key.
-_FACTORY_ROUTE = re.compile(
-    r"/v1/projects/([^/]+)/(?:agents|board-reads|factory|files|identities|kpis|"
-    r"memory|read-state|slack|telemetry|tickets|tickets:delete-all)(?:/|$)"
+_PROJECT_ROUTES = tuple(
+    (method, compile_path(template)[0]) for method, template in PROJECT_ROUTE_HANDLERS
 )
 
 
-def project_routing_key(url: httpx.URL) -> str | None:
-    """Return the project ID only for a project-scoped Factory request."""
-    match = _FACTORY_ROUTE.search(url.path)
-    return match[1] if match else None
+def project_routing_key(url: httpx.URL, method: str) -> str | None:
+    """Return the project ID for requests currently served by the project plane."""
+    path = url.path
+    start = path.find("/v1/")
+    if start < 0 or not path.startswith("/v1/projects/", start):
+        return None
+    route = path[start:]
+    for verb, pattern in _PROJECT_ROUTES:
+        if verb == method and (match := pattern.fullmatch(route)):
+            return match["project_id"]
+    return None
 
 
 def databricks_request_headers(

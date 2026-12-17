@@ -982,6 +982,23 @@ describe("authenticatedFetch", () => {
         new Headers((init as RequestInit).headers).get("X-Databricks-Omnigent-Slice-Key"),
       );
       expect(keys).toEqual(["host_modal", "host_modal", "host_modal", "host_modal", "host_task"]);
+
+      const project = "/v1/projects/proj_1";
+      const requests = [
+        ["GET", "/factory", "proj_1"],
+        ["POST", "/tickets/ticket_1/comments", "proj_1"],
+        ["PATCH", "/factory/session-defaults", "host_modal"],
+        ["PUT", "/factory/identities/role_1/placement", "host_modal"],
+        ["POST", "/identities/role_1/session", "host_modal"],
+      ];
+      await Promise.all(
+        requests.map(([method, path]) => authenticatedFetch(project + path, { method })),
+      );
+      for (const [, path, expected] of requests) {
+        const init = fetchMock.mock.calls.find(([url]) => url === project + path)?.[1];
+        const headers = new Headers(init?.headers);
+        expect(headers.get("X-Databricks-Omnigent-Slice-Key"), path).toBe(expected);
+      }
     });
 
     it("keys a session sub-path with an unknown host by the client key", async () => {

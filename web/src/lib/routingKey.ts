@@ -2,33 +2,32 @@
 // route by workspace id onto one replica; this spreads clients across replicas. Stored in
 // localStorage (persistent in the desktop and mobile apps too), so a client stays on one replica.
 
+import projectRoutes from "./projectRoutes.json" with { type: "json" };
 import { randomUUID } from "./randomUUID.ts";
 
 /** Request header carrying the slice key; WebSockets and media URLs use `omnigent_slice_key`. */
 export const SLICE_KEY_HEADER = "X-Databricks-Omnigent-Slice-Key";
 export const SLICE_KEY_PARAM = "omnigent_slice_key";
 
-// Project CRUD and collection routes retain the session plane's routing key.
-const FACTORY_ROUTES = new Set([
-  "agents",
-  "board-reads",
-  "factory",
-  "files",
-  "identities",
-  "kpis",
-  "memory",
-  "read-state",
-  "slack",
-  "telemetry",
-  "tickets",
-  "tickets:delete-all",
-]);
+// The route inventory test checks these templates against PROJECT_SERVED_NOW.
+const PROJECT_ROUTES = projectRoutes.map(([method, template]) => ({
+  method,
+  pattern: new RegExp("^" + template.replace(/\{\w+\}/g, "([^/]+)") + "$"),
+}));
 
-/** Return the project ID only for a project-scoped Factory request. */
-export function projectRoutingKey(url: string): string | null {
+/** Return the project ID for requests currently served by the project plane. */
+export function projectRoutingKey(url: string, method = "GET"): string | null {
   const path = url.split(/[?#]/, 1)[0];
-  const match = path.match(/\/v1\/projects\/([^/]+)\/([^/]+)/);
-  return match && FACTORY_ROUTES.has(match[2]) ? decodeURIComponent(match[1]) : null;
+  const start = path.indexOf("/v1/");
+  if (start < 0 || !path.startsWith("/v1/projects/", start)) return null;
+  const route = path.slice(start);
+  const verb = method.toUpperCase();
+  for (const candidate of PROJECT_ROUTES) {
+    if (candidate.method !== verb) continue;
+    const match = route.match(candidate.pattern);
+    if (match) return decodeURIComponent(match[1]);
+  }
+  return null;
 }
 
 const STORAGE_KEY = "omnigent:routing-key";

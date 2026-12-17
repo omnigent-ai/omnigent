@@ -240,7 +240,7 @@ class SessionRoutingTransport(httpx.AsyncBaseTransport):
         if parts is None:
             # Auth supplies the default host key. Leave unsharded requests unkeyed.
             if OMNIGENT_SLICE_KEY_HEADER in request.headers:
-                project_id = project_routing_key(request.url)
+                project_id = project_routing_key(request.url, request.method)
                 if project_id is not None:
                     request.headers[OMNIGENT_SLICE_KEY_HEADER] = project_id
             return await route_manager_setup(request, self._send)
