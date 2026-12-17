@@ -269,10 +269,10 @@ def test_child_result_survives_an_owner_limit_refused_wake_and_is_delivered_once
         ],
         key=parent_model,
     )
-    # The child holds its reply so the refusal is in place before the child finishes.
+    # The child holds its reply, so the refusal is in place before the child finishes.
     configure_mock_llm(
         mock_llm_server_url,
-        [{"text": _CHILD_RESULT, "delay": 5}],
+        [{"text": _CHILD_RESULT, "delay": 20}],
         key=child_model,
     )
 
@@ -282,7 +282,6 @@ def test_child_result_survives_an_owner_limit_refused_wake_and_is_delivered_once
         agent_name=parent_name,
         runner_id=live_runner_id,
     )
-    proxy.hold(parent_id)
     dispatch_id = send_user_message_to_session(
         http_client,
         session_id=parent_id,
@@ -294,6 +293,10 @@ def test_child_result_survives_an_owner_limit_refused_wake_and_is_delivered_once
         response_id=dispatch_id,
         timeout=180,
     )
+    # Held only once the dispatch turn is over: the proxy refuses every runner POST to the
+    # parent's events, and the turn's own bookkeeping needs those to succeed. The child is
+    # still running (its reply is delayed), so its wake is the one that gets refused.
+    proxy.hold(parent_id)
 
     # The child finishes and its wake is refused with the owner-limit 409.
     poll_until(lambda: bool(proxy.refused(parent_id)), timeout_s=120)

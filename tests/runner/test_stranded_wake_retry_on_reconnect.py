@@ -248,6 +248,28 @@ class _LimitRefusalServerClient(_OutageServerClient):
         )
 
 
+@pytest.fixture
+def paced_rounds(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """Record every retry sleep; a paced round lets its re-drive run before the next checks.
+
+    Per-POST backoffs record without yielding. A paced round yields a few turns, so the
+    re-drive it scheduled has run its POST chain before the following round looks.
+
+    :param monkeypatch: pytest monkeypatch fixture.
+    :returns: The sleeps requested, in order.
+    """
+    sleeps: list[float] = []
+
+    async def _record(seconds: float) -> None:
+        sleeps.append(seconds)
+        if seconds in _STRANDED_WAKE_RETRY_DELAYS_S:
+            for _ in range(20):
+                await asyncio.sleep(0)
+
+    monkeypatch.setattr("omnigent.runner.subagent_work._wake_retry_sleep", _record)
+    return sleeps
+
+
 async def _settle(turns: int = 200) -> None:
     """Yield to the event loop enough for background wake tasks to run to a wait point.
 
@@ -321,7 +343,7 @@ def _new_limit_test_app(parent_id: str) -> tuple[Any, _LimitRefusalServerClient,
 
 @pytest.mark.asyncio
 async def test_reconnect_makes_one_attempt_for_a_limit_refused_parent(
-    _no_wake_backoff: list[float],
+    paced_rounds: list[float],
 ) -> None:
     """A parent refused for its owner's sandbox limit gets one re-attempt per reconnect.
 
@@ -351,6 +373,10 @@ async def test_reconnect_makes_one_attempt_for_a_limit_refused_parent(
                 f"{len(server_client.failed_posts)} refused wake POSTs."
             )
             assert not server_client.delivered_posts
+            # The paced rounds did run, and each skipped the limit-refused parent.
+            assert [d for d in paced_rounds if d in _STRANDED_WAKE_RETRY_DELAYS_S] == list(
+                _STRANDED_WAKE_RETRY_DELAYS_S
+            ), paced_rounds
     finally:
         subagent_work.unregister_subagent_work(child_id)
         subagent_work._session_inboxes_ref.pop(parent_id, None)
@@ -358,18 +384,11 @@ async def test_reconnect_makes_one_attempt_for_a_limit_refused_parent(
 
 @pytest.mark.asyncio
 async def test_reconnect_keeps_the_paced_schedule_for_a_503_stranded_wake(
-    monkeypatch: pytest.MonkeyPatch,
+    paced_rounds: list[float],
 ) -> None:
     """A stranded wake refused with a 503 keeps the 2/5/10/30 s re-drive rounds."""
 
-    sleeps: list[float] = []
-
-    async def _paced_sleep(seconds: float) -> None:
-        # Yield after recording so each round's in-flight re-drive lands before the next check.
-        sleeps.append(seconds)
-        await _settle(50)
-
-    monkeypatch.setattr("omnigent.runner.subagent_work._wake_retry_sleep", _paced_sleep)
+    sleeps = paced_rounds
     parent_id = "3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f80"
     child_id = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6"
     session_inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
@@ -404,7 +423,7 @@ async def test_reconnect_keeps_the_paced_schedule_for_a_503_stranded_wake(
 
 @pytest.mark.asyncio
 async def test_limit_refused_parent_gets_its_result_once_after_the_limit_frees(
-    _no_wake_backoff: list[float],
+    paced_rounds: list[float],
 ) -> None:
     """Once the owner frees a sandbox, the next reconnect re-drive delivers the result once."""
 
