@@ -425,6 +425,53 @@ class _SubAgentMetadataUnavailableError(OmnigentError):
         return 503
 
 
+class _SubAgentScopedSpecCache(dict[str, Any]):
+    """A per-session spec cache that never serves another sub-agent's spec.
+
+    Every reader goes through ``get``, ``[]`` or ``in``. Once a session names
+    a sub-agent, an entry not selected for that name, e.g. a parent cached
+    during a metadata outage, is evicted rather than returned. The check is
+    in memory only.
+    """
+
+    def __init__(
+        self,
+        sub_agent_name: Callable[[str], str | None],
+        selected_for: Callable[[str, object, str], bool],
+        evict: Callable[[str], None],
+    ) -> None:
+        """
+        :param sub_agent_name: The name a session currently carries, if any.
+        :param selected_for: Whether an entry was selected for that name.
+        :param evict: Drops a session's cached specs and what derives from them.
+        """
+        super().__init__()
+        self._sub_agent_name = sub_agent_name
+        self._selected_for = selected_for
+        self._evict = evict
+
+    def _serves(self, session_id: str) -> bool:
+        if not dict.__contains__(self, session_id):
+            return False
+        name = self._sub_agent_name(session_id)
+        entry = dict.__getitem__(self, session_id)
+        if not name or entry is None or self._selected_for(session_id, entry, name):
+            return True
+        self._evict(session_id)
+        return False
+
+    def get(self, key: str, default: Any = None) -> Any:  # type: ignore[override]
+        return dict.__getitem__(self, key) if self._serves(key) else default
+
+    def __getitem__(self, key: str) -> Any:
+        if not self._serves(key):
+            raise KeyError(key)
+        return dict.__getitem__(self, key)
+
+    def __contains__(self, key: object) -> bool:
+        return isinstance(key, str) and self._serves(key)
+
+
 def _refusal_checked_spec_resolver(
     fetch: SpecResolver,
     refusals: Mapping[str, object],
@@ -1761,7 +1808,12 @@ def create_runner_app(
         _rt_globals._terminal_registry = terminal_registry
 
     _version_cache: dict[str, int] = {}  # conversation_id → last seen agent_version
-    _session_root_spec_cache: dict[str, _SpecEntry] = {}  # session_id → unresolved root spec
+    # session_id → unresolved root spec; never the selection for a named sub-agent.
+    _session_root_spec_cache: dict[str, _SpecEntry] = _SubAgentScopedSpecCache(
+        lambda session_id: _session_sub_agent_names.get(session_id),
+        lambda _session_id, _entry, _name: False,
+        lambda session_id: _evict_session_spec(session_id),
+    )
     _resp_to_conv: dict[str, str] = {}  # harness response_id → conversation_id
     _live_response_id: dict[str, str] = {}
     _live_mcp_turns: dict[str, McpTurnContext] = {}
@@ -1770,7 +1822,12 @@ def create_runner_app(
     _session_start_cache: dict[str, float] = {}  # session_id → registered start time
     # Sessions this process has initialized, so a re-init can tell it already had the runtime.
     _initialized_runtimes: set[str] = set()
-    _session_spec_cache: dict[str, _SpecEntry | None] = {}  # session_id → session AgentSpec
+    # session_id → session AgentSpec, scoped to the sub-agent the session names.
+    _session_spec_cache: dict[str, _SpecEntry | None] = _SubAgentScopedSpecCache(
+        lambda session_id: _session_sub_agent_names.get(session_id),
+        lambda session_id, entry, name: _cached_entry_selected_for(session_id, entry, name),
+        lambda session_id: _evict_session_spec(session_id),
+    )
     # session_id → the harness the session actually runs, when it differs from
     # the spec's. Smart Routing pins a routed child's harness on the
     # conversation and forwards it as ``harness_override``; without this record
@@ -1789,6 +1846,14 @@ def create_runner_app(
         selected = _session_spec_sub_agent.get(session_id)
         return selected is not None and selected[0] is entry and selected[1] == sub_agent_name
 
+    def _evict_session_spec(session_id: str) -> None:
+        """Drop a session's cached specs and the state derived from them."""
+        dict.pop(_session_spec_cache, session_id, None)
+        dict.pop(_session_root_spec_cache, session_id, None)
+        _session_spec_start_harness.pop(session_id, None)
+        _session_spec_sub_agent.pop(session_id, None)
+        _session_skills_cache.pop(session_id, None)
+
     def _gated_session_spec_entry(
         session_id: str, harness: str | None = None
     ) -> _SpecEntry | None:
@@ -1806,20 +1871,6 @@ def create_runner_app(
             else _session_harness_name(session_id, spec=spec)
         )
         return entry if provenance[1] == selected else None
-
-    def _selected_session_spec_entry(
-        session_id: str, harness: str | None = None
-    ) -> _SpecEntry | None:
-        """The gated cached spec, unless it was selected for another sub-agent name.
-
-        A parent cached before the child's name was known (e.g. during a
-        metadata outage) must not serve that child. In-memory lookups only.
-        """
-        entry = _gated_session_spec_entry(session_id, harness)
-        name = _session_sub_agent_names.get(session_id)
-        if entry is not None and name and not _cached_entry_selected_for(session_id, entry, name):
-            return None
-        return entry
 
     # session_id → effective revision of the bundle and MCP selections
     _session_agent_revisions: dict[str, str] = {}
@@ -3161,8 +3212,9 @@ def create_runner_app(
         if (
             workdir is None
             or spec_workdir_discard is None
-            or parent_entry is _session_spec_cache.get(session_id)
-            or parent_entry is _session_root_spec_cache.get(session_id)
+            # Raw reads: an entry still cached, even one about to be evicted, keeps its files.
+            or parent_entry is dict.get(_session_spec_cache, session_id)
+            or parent_entry is dict.get(_session_root_spec_cache, session_id)
         ):
             return
         await spec_workdir_discard(session_id, Path(workdir))
@@ -3209,9 +3261,7 @@ def create_runner_app(
             )
         error = _sub_agent_unresolved_error(session_id, sub_agent_name, parent_entry)
         # A parent cached for this session before the refusal must not serve it.
-        _session_spec_cache.pop(session_id, None)
-        _session_spec_start_harness.pop(session_id, None)
-        _session_spec_sub_agent.pop(session_id, None)
+        _evict_session_spec(session_id)
         if _session_cache_generation_is_current(session_id, generation):
             _session_sub_agent_refusals[session_id] = _SubAgentRefusal(
                 sub_agent_name=sub_agent_name,
@@ -7728,7 +7778,7 @@ def create_runner_app(
                     ),
                     sub_agent_name=_sub_agent_name,
                     cwd=await _session_runtime_cwd(conv_id),
-                    effective_spec_entry=_selected_session_spec_entry(conv_id, harness_name),
+                    effective_spec_entry=_gated_session_spec_entry(conv_id, harness_name),
                     on_unresolved_sub_agent=functools.partial(
                         _reject_unresolved_sub_agent, generation=spec_cache_generation
                     ),
@@ -10101,7 +10151,7 @@ def create_runner_app(
             _session_workspace_cache[session_id] = snapshot.workspace
 
     async def _resolve_session_spec_entry(session_id: str) -> _SpecEntry | None:
-        if (cached_entry := _selected_session_spec_entry(session_id)) is not None:
+        if (cached_entry := _gated_session_spec_entry(session_id)) is not None:
             return cached_entry
         if spec_resolver is None:
             _session_spec_cache[session_id] = None
@@ -10111,7 +10161,7 @@ def create_runner_app(
         lock = _session_spec_locks.setdefault(session_id, asyncio.Lock())
         generation = _session_cache_generation(session_id)
         async with lock:
-            if (cached_entry := _selected_session_spec_entry(session_id)) is not None:
+            if (cached_entry := _gated_session_spec_entry(session_id)) is not None:
                 return cached_entry
             snapshot = await _session_snapshot(session_id)
             if not snapshot.ok:

@@ -14,6 +14,7 @@ import pytest
 from omnigent.entities import Conversation
 from omnigent.runner import create_runner_app
 from omnigent.runner._entry import _AgentSpecCache, _session_spec_resolver, _SessionSpecWorkdirs
+from omnigent.runner.mcp_manager import McpSchemasResult
 from omnigent.runner.session_init_protocol import build_runner_session_init_payload
 from omnigent.spec.types import AgentSpec, ExecutorSpec
 from omnigent.terminals import TerminalRegistry
@@ -331,6 +332,21 @@ async def test_redeclaring_the_child_lets_session_init_recover() -> None:
     assert resolver_calls == 2
 
 
+class _NoMcpServers:
+    """MCP manager for a bundle that declares no MCP servers."""
+
+    async def schemas_for(self, spec: AgentSpec) -> McpSchemasResult:
+        del spec
+        return McpSchemasResult(schemas=[], tool_names=set(), failures={})
+
+
+async def _mcp_tools_list(client: httpx.AsyncClient) -> httpx.Response:
+    """List the session's MCP tools, as a harness does before its tool calls."""
+    return await client.post(
+        f"/v1/sessions/{SESSION_ID}/mcp/execute", json={"method": "tools/list"}
+    )
+
+
 DECLARED_NAME = "worker"
 PARENT_WITH_CHILD_BUNDLE = bundle_files(
     {
@@ -395,11 +411,14 @@ async def test_healthy_sub_agent_reuses_its_cached_spec(
             spec_workdir_cleanup=workdirs.release,
             spec_workdir_discard=workdirs.discard,
             server_client=server,
+            mcp_manager=_NoMcpServers(),  # type: ignore[arg-type]
         )
         async with _runner_client(app) as client:
             for _ in range(3):
                 read = await client.get(f"/v1/sessions/{SESSION_ID}/resources")
                 assert read.status_code == 200, read.text
+                listed = await _mcp_tools_list(client)
+                assert listed.status_code == 200, listed.text
     assert downloads == 1
 
 
@@ -410,9 +429,10 @@ async def test_parent_cached_during_an_outage_never_serves_the_refused_child(
     """Once a child is refused, a parent cached before its name was known serves nothing.
 
     A metadata outage hides ``sub_agent_name``, so the first turn caches the
-    parent. After recovery the next turn refuses the child. Terminal ensure
-    and resource reads must then refuse too, rather than reuse the parent,
-    and do so without downloading the bundle again.
+    parent. After recovery the next turn refuses the child. Terminal ensure,
+    resource reads, skills and MCP tool listing must then refuse too, rather
+    than reuse the parent or its skills, and do so without downloading the
+    bundle again.
     """
     requests: Counter[str] = Counter()
     metadata_up = False
@@ -460,10 +480,16 @@ async def test_parent_cached_during_an_outage_never_serves_the_refused_child(
             spec_workdir_discard=workdirs.discard,
             server_client=server,
             terminal_registry=TerminalRegistry(),
+            mcp_manager=_NoMcpServers(),  # type: ignore[arg-type]
         )
         async with _runner_client(app) as client:
-            # The outage hides the child's name, so this turn runs as the parent.
+            # The outage hides the child's name, so this turn runs as the parent,
+            # and the parent's skills get cached for the session.
             assert await _turn_outcome(app, client, pm, "rev-1") == "claude-sdk"
+            skill = await client.post(
+                f"/v1/sessions/{SESSION_ID}/skills/resolve", json={"name": "absent"}
+            )
+            assert skill.status_code == 404, skill.text
             metadata_up = True
             assert await _turn_outcome(app, client, pm, "rev-1") == "failed:sub_agent_unresolved"
             spawned = len(pm.get_client_calls)
@@ -477,5 +503,14 @@ async def test_parent_cached_during_an_outage_never_serves_the_refused_child(
             assert ensure.json()["error"]["code"] == "sub_agent_unresolved"
             read = await client.get(f"/v1/sessions/{SESSION_ID}/resources")
             assert read.status_code == 410, read.text
+            skill = await client.post(
+                f"/v1/sessions/{SESSION_ID}/skills/resolve", json={"name": "absent"}
+            )
+            assert skill.status_code == 410, f"skills came from the cached parent: {skill.text}"
+            for _ in range(2):
+                before_call = requests.copy()
+                listed = await _mcp_tools_list(client)
+                assert listed.status_code == 410, listed.text
+                assert requests["session"] - before_call["session"] <= 1
             assert requests["contents"] == before["contents"], "the bundle was fetched again"
     assert len(pm.get_client_calls) == spawned, "a refused child started a harness"
