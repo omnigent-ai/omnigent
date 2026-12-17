@@ -41,6 +41,9 @@ class BenchProfile:
     :param cli_binary: The CLI binary the inner executor requires on PATH,
         e.g. ``"codex"``. ``None`` for pure-Python harnesses. Used to skip
         the live layer when the binary is absent.
+    :param required_module: Optional Python module that must be importable
+        for the harness to run (e.g. ``"copilot"``). ``None`` when no
+        optional SDK extra is required.
     :param transport: Transport class name selecting a driver in
         :mod:`tests.harness_bench.driver`, e.g. ``"sdk-inproc"``. A
         harness on an unknown transport degrades its transport-dependent
@@ -60,6 +63,7 @@ class BenchProfile:
     env_prefix: str
     marker: str
     cli_binary: str | None = None
+    required_module: str | None = None
     transport: str = "sdk-inproc"
     owner: str = ""
     auth: str = ""
