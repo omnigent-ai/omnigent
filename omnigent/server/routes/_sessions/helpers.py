@@ -12654,7 +12654,8 @@ def _reject_server_reserved_label_seed(
     failure_keys = [
         key
         for key in labels
-        if key.startswith((FAILURE_STREAK_LABEL_PREFIX, _LAST_TASK_ERROR_LABEL_PREFIX))
+        # Case-folded: a case-insensitive key collation treats another spelling as the same key.
+        if key.lower().startswith((FAILURE_STREAK_LABEL_PREFIX, _LAST_TASK_ERROR_LABEL_PREFIX))
     ]
     if failure_keys:
         if not at_creation:
