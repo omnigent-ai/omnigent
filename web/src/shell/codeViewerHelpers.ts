@@ -4,7 +4,10 @@
 import type { Element as HastElement, ElementContent, Root } from "hast";
 import type { BundledLanguage } from "shiki";
 import type { ResolvedThemeMode } from "@/components/theme/themeMode";
+import { isVegaLitePath } from "@/components/charts/vegaLiteSpec";
 import { isVideoFile } from "@/lib/video";
+
+import { isDataTablePath, isSpreadsheetPath } from "./dataTable";
 
 // ---------------------------------------------------------------------------
 // Shared selection type
@@ -353,6 +356,42 @@ export function getModelFormat(path: string, contentType?: string | null): Model
  */
 export function isModelFile(path: string, contentType?: string | null): boolean {
   return getModelFormat(path, contentType) !== null;
+}
+
+/** Options for the preview predicates; Vega-Lite charts preview only while `vega_lite_charts` is on. */
+export interface RichPreviewOptions {
+  chartsEnabled: boolean;
+}
+
+/** HTML, notebooks, delimited tables and Vega-Lite charts: a preview with a Preview/Source toggle. */
+export function hasPreviewSourceToggle(
+  path: string,
+  { chartsEnabled }: RichPreviewOptions,
+): boolean {
+  return (
+    detectLang(path) === "html" ||
+    isNotebookPath(path) ||
+    isDataTablePath(path) ||
+    (chartsEnabled && isVegaLitePath(path))
+  );
+}
+
+/** Whether the app's file viewer shows `path` as something other than plain source text. */
+export function hasRichPreview(
+  path: string,
+  contentType: string | null | undefined,
+  options: RichPreviewOptions,
+): boolean {
+  return (
+    detectLang(path) === "markdown" ||
+    hasPreviewSourceToggle(path, options) ||
+    isImageFile(path, contentType) ||
+    isPdfFile(path, contentType) ||
+    isVideoFile(path, contentType) ||
+    isModelFile(path, contentType) ||
+    isSpreadsheetPath(path) ||
+    isBinaryPath(path)
+  );
 }
 
 /**

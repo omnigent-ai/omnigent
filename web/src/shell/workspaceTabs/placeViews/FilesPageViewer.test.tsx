@@ -20,7 +20,7 @@ import { readFileViewPreferences, writeStickyScroll } from "@/lib/fileViewPrefer
 import type { FileViewer } from "@/shell/FileViewer";
 import { useFileFinderStore } from "@/store/fileFinder";
 
-import { type FilesPageLeaveGuard, FilesPageViewer, showsInFileViewer } from "./FilesPageViewer";
+import { type FilesPageLeaveGuard, FilesPageViewer } from "./FilesPageViewer";
 
 const captured = vi.hoisted(() => ({
   editor: null as ComponentProps<typeof CodeMirrorFileEditor> | null,
@@ -136,16 +136,6 @@ afterEach(() => {
   // The finder store is app-wide; reset it even when a test fails part-way.
   useFileFinderStore.getState().setAvailableSession(null);
   useFileFinderStore.setState({ request: null });
-});
-
-describe("showsInFileViewer", () => {
-  it("sends Markdown, images, PDFs, 3D models and binary files to the app's viewer, and other text to the editor", () => {
-    expect(showsInFileViewer("logo.png", null)).toBe(true);
-    expect(showsInFileViewer("guide.pdf", null)).toBe(true);
-    expect(showsInFileViewer("part.stl", null)).toBe(true);
-    expect(showsInFileViewer("README.md", null)).toBe(true);
-    expect(showsInFileViewer("src/a.ts", null)).toBe(false);
-  });
 });
 
 describe("FilesPageViewer", () => {
@@ -376,6 +366,21 @@ describe("FilesPageViewer", () => {
     expect(screen.getByTestId("file-viewer")).toHaveTextContent("data.txt");
     expect(screen.queryByTestId("editor")).toBeNull();
   });
+
+  it.each([
+    ["site/index.html", "<h1>Hi</h1>"],
+    ["analysis.ipynb", '{"cells":[]}'],
+    ["data/rows.csv", "a,b\n1,2"],
+  ])(
+    "opens %s, which is text, in the app's preview with the tab's leave question",
+    (path, content) => {
+      const registerLeaveGuard = vi.fn(() => () => {});
+      renderViewer(path, { data: file(path, content) }, { registerLeaveGuard });
+      expect(screen.getByTestId("file-viewer")).toHaveTextContent(path);
+      expect(screen.queryByTestId("editor")).toBeNull();
+      expect(captured.viewer).toMatchObject({ path, registerLeaveGuard });
+    },
+  );
 
   it("opens Markdown in the app's rich preview, which asks the tab's leave question for its edits", () => {
     const registerLeaveGuard = vi.fn(() => () => {});

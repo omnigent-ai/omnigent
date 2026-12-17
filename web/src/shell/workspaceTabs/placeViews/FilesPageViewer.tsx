@@ -1,5 +1,5 @@
-// A file in a workspace Files tab: text in the CodeMirror editor, which saves as it goes,
-// and Markdown (rich preview and edit), images, PDFs, 3D models and binaries in the app's viewer.
+// A file in a workspace Files tab: text in the CodeMirror editor, which saves as it goes, and
+// every kind the app's viewer previews (Markdown, HTML, notebooks, tables, media) in that viewer.
 
 import { FileDiffIcon } from "lucide-react";
 import {
@@ -12,7 +12,6 @@ import {
   useState,
 } from "react";
 
-import { isVegaLitePath } from "@/components/charts/vegaLiteSpec";
 import { SandboxResumeNoticeView } from "@/components/SandboxResumeNotice";
 import { Button } from "@/components/ui/button";
 import {
@@ -38,15 +37,7 @@ import { isOwnerLevel } from "@/lib/permissionsApi";
 import { cn } from "@/lib/utils";
 import { CodeMirrorFileEditor } from "@/shell/codeMirror/CodeMirrorFileEditor";
 import { classifyAndRemapComments } from "@/shell/commentAnchoring";
-import {
-  type ActiveSelection,
-  type SaveStatus,
-  detectLang,
-  isBinaryPath,
-  isImageFile,
-  isModelFile,
-  isPdfFile,
-} from "@/shell/codeViewerHelpers";
+import { type ActiveSelection, type SaveStatus, hasRichPreview } from "@/shell/codeViewerHelpers";
 import { workspaceFolderName } from "@/shell/breadcrumbPaths";
 import { FileBreadcrumbs } from "@/shell/FileBreadcrumbs";
 import { FileViewer } from "@/shell/FileViewer";
@@ -88,17 +79,6 @@ export interface FilesPageViewerProps {
   onOpenComment?: (commentId: string) => void;
 }
 
-/** Whether the app's own viewer shows `path` rather than the text editor. */
-export function showsInFileViewer(path: string, contentType: string | null | undefined): boolean {
-  return (
-    detectLang(path) === "markdown" ||
-    isImageFile(path, contentType) ||
-    isPdfFile(path, contentType) ||
-    isModelFile(path, contentType) ||
-    isBinaryPath(path)
-  );
-}
-
 export function FilesPageViewer({
   conversationId,
   path,
@@ -132,12 +112,10 @@ export function FilesPageViewer({
   const sandbox = useSandboxResume(conversationId);
   const contentType = file.data?.content_type;
   const chartsEnabled = isFeatureEnabled(useServerInfo(), "vega_lite_charts");
-  // Rich previews show in the app's viewer, which then draws the toolbar row.
+  // Rich previews show in the app's viewer, as in the classic panel; it then draws the toolbar row.
   const rich =
     file.data != null &&
-    (commentId !== undefined ||
-      showsInFileViewer(path, contentType) ||
-      (chartsEnabled && isVegaLitePath(path)));
+    (commentId !== undefined || hasRichPreview(path, contentType, { chartsEnabled }));
   const viewerProps: AppViewerProps = {
     linkedCommentId: commentId,
     conversationId,
