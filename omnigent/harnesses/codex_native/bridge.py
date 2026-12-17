@@ -68,6 +68,8 @@ _STATE_LOCK_FILE = "state.lock"
 _STARTUP_ERROR_FILE = "startup_error.json"
 _STARTUP_TIMEOUT_FILE = "startup_timeout.json"
 _EGRESS_CERTIFICATE_FILE = "egress_certificate_failure.json"
+# The app-server whose loaded thread Codex refuses under changed provider requirements.
+_PROVIDER_POLICY_CHANGED_FILE = "provider_policy_changed.json"
 # Applied model/effort that config.toml failed to record, for every reader of it.
 _UNMIRRORED_SETTINGS_FILE = "unmirrored_settings.json"
 _UNMIRRORED_SETTINGS_LOCK_FILE = "unmirrored_settings.lock"
@@ -1212,6 +1214,7 @@ def clear_bridge_state(bridge_dir: Path) -> None:
             _STARTUP_TIMEOUT_FILE,
             _MCP_STARTUP_FILE,
             _EGRESS_CERTIFICATE_FILE,
+            _PROVIDER_POLICY_CHANGED_FILE,
         ):
             try:
                 (bridge_dir / name).unlink()
@@ -1431,6 +1434,49 @@ def record_app_server_stopped(bridge_dir: Path) -> None:
         code=failure.code,
         title=failure.title,
         remediation=failure.remediation,
+    )
+
+
+def record_provider_policy_changed(bridge_dir: Path, socket_path: str) -> None:
+    """
+    Record that the app-server at *socket_path* refuses input to its loaded thread.
+
+    Codex keeps the provider settings a thread loaded with and refuses its input
+    once managed provider requirements change. A new app-server resumes the
+    thread under the current requirements, so the next terminal ensure replaces
+    this one. :func:`clear_bridge_state` removes the record.
+
+    :param bridge_dir: Native Codex bridge directory.
+    :param socket_path: Transport of the refusing app-server, e.g.
+        ``"ws://127.0.0.1:9876"``.
+    :returns: None.
+    """
+    try:
+        with _bridge_state_lock(bridge_dir):
+            _replace_bridge_record(
+                bridge_dir, _PROVIDER_POLICY_CHANGED_FILE, {"socket_path": socket_path}
+            )
+    except OSError:
+        _logger.warning(
+            "Could not record a Codex provider policy refusal in %s", bridge_dir, exc_info=True
+        )
+
+
+def provider_policy_changed(bridge_dir: Path) -> bool:
+    """
+    Return whether the bridge's current app-server refused its thread's input.
+
+    :param bridge_dir: Native Codex bridge directory.
+    :returns: ``True`` when :func:`record_provider_policy_changed` recorded the
+        app-server the bridge state still points at.
+    """
+    try:
+        raw = json.loads((bridge_dir / _PROVIDER_POLICY_CHANGED_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    state = read_bridge_state(bridge_dir)
+    return (
+        isinstance(raw, dict) and state is not None and raw.get("socket_path") == state.socket_path
     )
 
 

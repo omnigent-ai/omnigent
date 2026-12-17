@@ -5067,17 +5067,21 @@ async def test_codex_discover_thread_and_forward_ends_a_still_starting_record_on
 
 
 @pytest.mark.parametrize(
-    ("role", "backend_alive", "startup_error", "expected"),
+    ("role", "backend_alive", "startup_error", "policy_refusal", "expected"),
     [
         # A healthy runner-owned pane is reused as before.
-        ("codex-native", True, False, True),
-        ("codex-native", False, False, True),
+        ("codex-native", True, False, None, True),
+        ("codex-native", False, False, None, True),
         # Backend alive but startup still pending (e.g. a sign-in prompt): reuse.
-        ("codex-native", True, True, True),
+        ("codex-native", True, True, None, True),
         # Backend gone after a recorded startup failure: replace on the next ensure.
-        ("codex-native", False, True, False),
+        ("codex-native", False, True, None, False),
+        # The live backend refused input under changed provider requirements: replace.
+        ("codex-native", True, False, "current", False),
+        # A refusal recorded against an earlier backend does not count.
+        ("codex-native", True, False, "replaced", True),
         # A generic terminal that merely shares the id is never the native TUI.
-        ("generic", True, False, False),
+        ("generic", True, False, None, False),
     ],
 )
 @pytest.mark.parametrize("rotated", [False, True], ids=["session-dir", "label-dir"])
@@ -5087,6 +5091,7 @@ def test_codex_terminal_reuse_requires_a_live_backend_after_a_startup_failure(
     role: str,
     backend_alive: bool,
     startup_error: bool,
+    policy_refusal: str | None,
     expected: bool,
     rotated: bool,
 ) -> None:
@@ -5121,6 +5126,20 @@ def test_codex_terminal_reuse_requires_a_live_backend_after_a_startup_failure(
     if startup_error:
         codex_native_bridge.write_bridge_startup_error(
             bridge_dir, "Codex stopped before it could start.", code="codex_thread_not_started"
+        )
+    if policy_refusal is not None:
+        codex_native_bridge.write_bridge_state(
+            bridge_dir,
+            codex_native_bridge.CodexNativeBridgeState(
+                session_id=session_id,
+                socket_path="ws://127.0.0.1:9876",
+                thread_id="thread_current",
+                codex_home=str(bridge_dir / "codex-home"),
+            ),
+        )
+        codex_native_bridge.record_provider_policy_changed(
+            bridge_dir,
+            "ws://127.0.0.1:9876" if policy_refusal == "current" else "ws://127.0.0.1:9875",
         )
 
     class _Registry:

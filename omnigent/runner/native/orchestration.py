@@ -5769,6 +5769,7 @@ async def _auto_create_codex_terminal(
         clear_bridge_state,
         codex_home_for_bridge_dir,
         prepare_bridge_dir,
+        provider_policy_changed,
         read_bridge_state,
         socket_path_for_bridge_dir,
         write_bridge_startup_timeout,
@@ -5804,6 +5805,7 @@ async def _auto_create_codex_terminal(
         and bridge_state.thread_id == launch_config.external_session_id
         and bridge_state.socket_path == app_server.listen_url
         and bridge_state.codex_home == str(app_server.codex_home)
+        and not provider_policy_changed(bridge_dir)
     ):
         # The TUI is auxiliary: replacing it must not restart an active turn,
         # reinitialize MCP, or cancel transcript forwarding. The skill links still
@@ -8836,8 +8838,10 @@ def _is_runner_owned_codex_terminal(
     would fail fast on the saved startup error until the terminal is recreated.
     Reporting it as not owned makes the ensure close it and launch again,
     which also clears the saved error. A pane whose backend is alive (for
-    example one still waiting on a sign-in prompt) stays reusable. The saved
-    error is read from the bridge directory the session's last launch used.
+    example one still waiting on a sign-in prompt) stays reusable unless that
+    backend refused its thread's input under changed provider requirements.
+    The saved records are read from the bridge directory the session's last
+    launch used.
 
     :param resource_registry: Runner resource registry that owns private
         terminal role markers.
@@ -8845,18 +8849,24 @@ def _is_runner_owned_codex_terminal(
     :returns: ``True`` when the resource is marked as Codex native and can
         still carry chat turns.
     """
-    from omnigent.harnesses.codex_native.bridge import read_bridge_startup_error
+    from omnigent.harnesses.codex_native.bridge import (
+        provider_policy_changed,
+        read_bridge_startup_error,
+    )
 
     if (
         resource_registry.terminal_resource_role(resource.session_id, resource.id)
         != CODEX_NATIVE_TERMINAL_ROLE
     ):
         return False
+    bridge_dir = codex_native_bridge_dir(resource.session_id)
+    if provider_policy_changed(bridge_dir):
+        return False
     app_server = _AUTO_CODEX_APP_SERVERS.get(resource.session_id)
     if app_server is not None:
         process = getattr(app_server, "proc", None)
         return process is None or process.returncode is None
-    return read_bridge_startup_error(codex_native_bridge_dir(resource.session_id)) is None
+    return read_bridge_startup_error(bridge_dir) is None
 
 
 def _is_runner_owned_antigravity_terminal(

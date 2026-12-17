@@ -27,6 +27,7 @@ from omnigent.harnesses.codex_native.bridge import (
     clear_active_turn_id_if_matches,
     clear_bridge_startup_error,
     end_startup_pending,
+    provider_policy_changed,
     read_bridge_state,
     read_codex_config_effort,
     read_codex_config_model,
@@ -843,7 +844,18 @@ _PROJECT_CONFIG_REFUSAL = (
                 "requiredModelProvider": "gateway",
             },
             "provider not allowed",
-            "codex_provider_changed",
+            "codex_provider_policy_changed",
+        ),
+        (
+            -32600,
+            {
+                "type": "modelProviderPolicyConflict",
+                "modelProvider": "gateway",
+                "requiredModelProvider": "gateway",
+            },
+            "This chat's model provider settings no longer match your organization's "
+            "requirements.",
+            "codex_provider_policy_changed",
         ),
         (-32600, {"type": "modelProviderMismatch"}, "provider unavailable", None),
         (
@@ -878,6 +890,7 @@ _PROJECT_CONFIG_REFUSAL = (
         "mismatch",
         "missing-provider",
         "policy-conflict",
+        "policy-settings-conflict",
         "missing-detail",
         "unrelated-type",
         "internal-error",
@@ -951,6 +964,9 @@ def test_configuration_refusal_retains_input_without_changing_routing(
         if failure_code == "codex_provider_changed":
             assert "provider" in failure.remediation
             assert "restart" in failure.remediation.lower()
+        elif failure_code == "codex_provider_policy_changed":
+            assert "requirements changed" in failure.message
+            assert failure.remediation.startswith("Send your message again")
         else:
             assert ".codex" in failure.remediation
             assert "directory" in failure.remediation
@@ -964,6 +980,8 @@ def test_configuration_refusal_retains_input_without_changing_routing(
         else "turn/start"
     ]
     assert read_bridge_state(tmp_path) == before
+    # Only a new app-server resumes the thread under the changed requirements.
+    assert provider_policy_changed(tmp_path) is (failure_code == "codex_provider_policy_changed")
 
 
 @pytest.mark.parametrize(

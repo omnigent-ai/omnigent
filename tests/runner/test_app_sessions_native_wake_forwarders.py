@@ -988,6 +988,8 @@ async def test_auto_create_claude_terminal_recreate_cancels_prior_forwarder(
         "launch_cancelled",
         "rotated",
         "rotated_exited",
+        "provider_policy_changed",
+        "rotated_provider_policy_changed",
     ],
 )
 @pytest.mark.asyncio
@@ -1211,7 +1213,11 @@ async def test_auto_create_codex_terminal_recovers_without_restarting_healthy_se
         bridge_dir = codex_native_bridge.bridge_dir_for_bridge_id(session_id)
         bridge_state = codex_native_bridge.read_bridge_state(bridge_dir)
         assert bridge_state is not None
-        rotated = recovery_state in {"rotated", "rotated_exited"}
+        rotated = recovery_state in {
+            "rotated",
+            "rotated_exited",
+            "rotated_provider_policy_changed",
+        }
         recovered_session_id = rotated_session_id if rotated else session_id
         if recovery_state in {"exited", "rotated_exited"}:
             original_server.proc.returncode = 1
@@ -1230,6 +1236,10 @@ async def test_auto_create_codex_terminal_recovers_without_restarting_healthy_se
                     codex_home=bridge_state.codex_home,
                     cwd=bridge_state.cwd,
                 ),
+            )
+        if recovery_state.endswith("provider_policy_changed"):
+            codex_native_bridge.record_provider_policy_changed(
+                bridge_dir, bridge_state.socket_path
             )
         recovered_bridge_state = codex_native_bridge.read_bridge_state(bridge_dir)
 
@@ -1280,6 +1290,10 @@ async def test_auto_create_codex_terminal_recovers_without_restarting_healthy_se
         assert registered is live_runs[0].task
         # Still running: a done survivor would leave the session unmirrored.
         assert not registered.done()
+        if recovery_state.endswith("provider_policy_changed"):
+            # The replacement launch drops the refusing backend's record.
+            codex_native_bridge.write_bridge_state(bridge_dir, bridge_state)
+            assert not codex_native_bridge.provider_policy_changed(bridge_dir)
     finally:
         for registered_session_id in (session_id, rotated_session_id):
             runner_app_mod._AUTO_FORWARDER_TASKS.pop(registered_session_id, None)

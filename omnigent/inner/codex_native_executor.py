@@ -29,6 +29,7 @@ from omnigent.harnesses.codex_native.app_server import (
     codex_resume_required_model_provider,
     codex_resume_unconfigured_model_provider,
     input_too_large_limits,
+    is_codex_provider_policy_conflict,
     is_compaction_steer_refusal,
     is_project_hooks_config_refusal,
     is_server_draining_error,
@@ -60,6 +61,7 @@ from omnigent.harnesses.codex_native.bridge import (
     read_unmirrored_codex_settings,
     reconcile_shell_command_state,
     record_acknowledged_turn_id,
+    record_provider_policy_changed,
 )
 from omnigent.harnesses.codex_native.shell_input import (
     native_shell_command_is_authorized,
@@ -139,6 +141,14 @@ _CODEX_PROVIDER_CHANGED_FAILURE = CodexStartupFailure(
     title="Codex provider configuration changed",
     remediation="Select and configure the intended provider, restart the session terminal, "
     "then retry this message.",
+)
+_CODEX_PROVIDER_POLICY_CHANGED_FAILURE = CodexStartupFailure(
+    message="Codex rejected this message because your organization's model provider "
+    "requirements changed after this session's Codex started.",
+    code="codex_provider_policy_changed",
+    title="Codex provider requirements changed",
+    remediation="Send your message again to resume this conversation in a new Codex process "
+    "with the current requirements. If Codex rejects it again, start a new session.",
 )
 _CODEX_PROJECT_CONFIG_INVALID_FAILURE = CodexStartupFailure(
     message="Codex could not read this project's hooks configuration, so this message "
@@ -1507,6 +1517,11 @@ class CodexNativeExecutor(Executor):
                             startup_failure = exc.failure
                             undelivered = True
                             preserve_session = exc.preserve_session
+                        elif is_codex_provider_policy_conflict(exc):
+                            startup_failure = _CODEX_PROVIDER_POLICY_CHANGED_FAILURE
+                            undelivered = True
+                            preserve_session = True
+                            record_provider_policy_changed(self._bridge_dir, state.socket_path)
                         elif (
                             codex_resume_required_model_provider(exc) is not None
                             or codex_resume_unconfigured_model_provider(exc) is not None

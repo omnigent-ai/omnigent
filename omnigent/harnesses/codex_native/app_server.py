@@ -1234,6 +1234,23 @@ def codex_resume_required_model_provider(exc: BaseException) -> str | None:
     return required if isinstance(required, str) and required else None
 
 
+def is_codex_provider_policy_conflict(exc: BaseException) -> bool:
+    """
+    Identify Codex refusing a thread because managed provider requirements changed.
+
+    A loaded thread keeps the provider settings it loaded with, so after managed
+    provider requirements change Codex refuses its input, even under the same
+    provider name, until a new app-server resumes it.
+
+    :param exc: The exception raised by an input or resume request.
+    :returns: ``True`` for codex's ``-32600`` ``modelProviderPolicyConflict``.
+    """
+    if not isinstance(exc, CodexAppServerResponseError) or exc.code != _CODEX_INVALID_REQUEST_CODE:
+        return False
+    data = exc.error.get("data") if isinstance(exc.error, dict) else None
+    return isinstance(data, dict) and data.get("type") == "modelProviderPolicyConflict"
+
+
 def codex_resume_unconfigured_model_provider(exc: BaseException) -> str | None:
     """
     Return the thread's provider when ``thread/resume`` refuses it as unconfigured.
@@ -5840,9 +5857,11 @@ async def preload_codex_thread_for_resume(
                 current_provider = model_provider or await _codex_effective_model_provider(
                     client, effective_cwd
                 )
-                if current_provider == unconfigured_provider:
-                    current_provider = None
-            if current_provider is None:
+            data = exc.error.get("data") if isinstance(exc.error, dict) else None
+            if current_provider is None or (
+                isinstance(data, dict) and data.get("modelProvider") == current_provider
+            ):
+                # Restamping the provider the refusal already names cannot satisfy Codex.
                 raise
             _logger.warning(
                 "Codex resumes thread %s only under provider %r (requested %r); restamping %s",
