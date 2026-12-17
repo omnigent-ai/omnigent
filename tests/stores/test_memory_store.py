@@ -8,13 +8,15 @@ import pytest
 import sqlalchemy as sa
 from sqlalchemy.orm import Session
 
-from omnigent.db.db_models import MEMORY_CONTENT_MAX_STORED_BYTES, SqlMemory
+from omnigent.db.db_models import MEMORY_CONTENT_MAX_STORED_BYTES, SqlMemory, workspace_scope
 from omnigent.db.utils import get_or_create_engine
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.stores.memory_store import MemoryStore
 from omnigent.stores.memory_store.sqlalchemy_store import SqlAlchemyMemoryStore
+from tests._helpers.statements import is_write_statement, recorded_statements
 from tests.stores.memory_store_conformance import (
     ALICE,
+    BOB,
     MemoryStoreConformance,
     largest_hard_to_compress_content,
 )
@@ -28,6 +30,75 @@ def store(db_uri: str) -> MemoryStore:
 
 class TestSqlAlchemyMemoryStore(MemoryStoreConformance):
     """The shared backend contract against SQLAlchemy."""
+
+    def test_delete_many_scopes_one_write_and_reports_in_order(
+        self, store: MemoryStore, db_uri: str
+    ) -> None:
+        with workspace_scope(2):
+            store.write(ALICE, "/a", "other workspace")
+        with workspace_scope(1):
+            store.write(BOB, "/a", "other actor")
+            for path in ("/a", "/a/child", "/b"):
+                store.write(ALICE, path, "x")
+
+            with recorded_statements(db_uri) as statements:
+                results = store.delete_many(ALICE, ["/b", "/missing", "invalid", "/a", "/b"])
+
+            assert results == [
+                ("/b", "deleted"),
+                ("/missing", "missing"),
+                ("invalid", "failed"),
+                ("/a", "deleted"),
+                ("/b", "missing"),
+            ]
+            if get_or_create_engine(db_uri).dialect.delete_returning:
+                assert sum(map(is_write_statement, statements)) == 1
+            assert [entry.path for entry in store.list(ALICE).entries] == ["/a/child"]
+            assert store.get(BOB, "/a") is not None
+        with workspace_scope(2):
+            assert store.get(ALICE, "/a") is not None
+
+    def test_delete_many_isolates_a_rejected_row(self, store: MemoryStore, db_uri: str) -> None:
+        engine = get_or_create_engine(db_uri)
+        if engine.dialect.name != "sqlite":
+            pytest.skip("uses a SQLite trigger to reject one deletion")
+        for path in ("/a", "/blocked", "/b"):
+            store.write(ALICE, path, "x")
+        with engine.begin() as connection:
+            connection.exec_driver_sql(
+                "CREATE TRIGGER reject_delete BEFORE DELETE ON memories "
+                "WHEN OLD.path = '/blocked' BEGIN SELECT RAISE(ABORT, 'blocked'); END"
+            )
+
+        assert store.delete_many(ALICE, ["/a", "/blocked", "/b"]) == [
+            ("/a", "deleted"),
+            ("/blocked", "failed"),
+            ("/b", "deleted"),
+        ]
+        assert [entry.path for entry in store.list(ALICE).entries] == ["/blocked"]
+
+    def test_delete_many_does_not_replay_an_uncertain_commit(
+        self, store: MemoryStore, db_uri: str
+    ) -> None:
+        engine = get_or_create_engine(db_uri)
+        if not engine.dialect.delete_returning:
+            pytest.skip("requires a batch transaction")
+        store.write(ALICE, "/a", "x")
+        store.write(ALICE, "/b", "y")
+
+        def fail_commit(_connection: sa.Connection) -> None:
+            raise sa.exc.OperationalError("COMMIT", None, OSError("connection lost"))
+
+        sa.event.listen(engine, "commit", fail_commit, once=True)
+        try:
+            with recorded_statements(db_uri) as statements:
+                assert store.delete_many(ALICE, ["/a", "/b"]) == [
+                    ("/a", "failed"),
+                    ("/b", "failed"),
+                ]
+        finally:
+            sa.event.remove(engine, "commit", fail_commit)
+        assert sum(map(is_write_statement, statements)) == 1
 
     def test_lists_in_path_order_across_pages(self, store: MemoryStore) -> None:
         for path in ("/b", "/a/z", "/a", "/c", "/a/b"):

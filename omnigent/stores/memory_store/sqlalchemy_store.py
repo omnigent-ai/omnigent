@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from typing import cast
+import builtins
+from typing import Literal, cast
 
 from sqlalchemy import CursorResult, delete, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DataError, IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, defer
 
 from omnigent.db.db_models import SqlMemory, current_workspace_id
@@ -18,6 +19,7 @@ from omnigent.db.utils import (
     run_write_transaction,
     schema_options,
 )
+from omnigent.errors import OmnigentError
 from omnigent.stores.memory_store import (
     DEFAULT_PAGE_SIZE,
     MAX_PAGE_SIZE,
@@ -181,3 +183,53 @@ class SqlAlchemyMemoryStore(MemoryStore):
             return result.rowcount > 0
 
         return run_write_transaction(self._write_session, "delete_memory", write)
+
+    def delete_many(
+        self, actor: MemoryActor, paths: builtins.list[str]
+    ) -> builtins.list[tuple[str, Literal["deleted", "missing", "failed"]]]:
+        if not self._engine.dialect.delete_returning:
+            return super().delete_many(actor, paths)
+        try:
+            validate_actor(actor)
+        except OmnigentError:
+            return [(path, "failed") for path in paths]
+
+        # RETURNING is unordered. Only the first occurrence of a path can delete it.
+        first_index: dict[str, int] = {}
+        results: builtins.list[tuple[str, Literal["deleted", "missing", "failed"]]] = []
+        for index, path in enumerate(paths):
+            try:
+                validate_path(path)
+            except OmnigentError:
+                results.append((path, "failed"))
+                continue
+            first_index.setdefault(path, index)
+            results.append((path, "missing"))
+        if not first_index:
+            return results
+
+        statement = (
+            delete(SqlMemory)
+            .where(
+                SqlMemory.workspace_id == current_workspace_id(),
+                SqlMemory.actor_type == encode_memory_actor_type(actor.type),
+                SqlMemory.actor_id == actor.id,
+                SqlMemory.path.in_(first_index.keys()),
+            )
+            .returning(SqlMemory.path)
+        )
+
+        def write(session: Session) -> set[str]:
+            return set(session.scalars(statement))
+
+        try:
+            deleted = run_write_transaction(self._write_session, "delete_memories", write)
+        except (IntegrityError, DataError):
+            # A rejected row rolled back the batch. Isolate it with individual deletes.
+            return super().delete_many(actor, paths)
+        except SQLAlchemyError:
+            # Don't replay a deletion when the commit outcome is unknown.
+            return [(path, "failed") for path in paths]
+        for path in deleted:
+            results[first_index[path]] = (path, "deleted")
+        return results
