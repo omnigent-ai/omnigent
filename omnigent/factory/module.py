@@ -12,7 +12,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Annotated, Any
 
-from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, Query, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
 
 from omnigent.entities import Project
@@ -40,7 +40,7 @@ from omnigent.factory.stages import (
     review_stage,
     stage_settings_fingerprint,
 )
-from omnigent.factory.work_rules import WorkRules, project_work_rules
+from omnigent.factory.work_rules import WorkRules, project_work_rules, work_rules_fingerprint
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, canonical_grantee_id
 from omnigent.server.project_text_refresh import refresh_after_project_text_edit
 from omnigent.server.routes._auth_helpers import require_user
@@ -136,6 +136,7 @@ def settings_view(
     if error := rules.error:
         view["work_rules_error"] = error
     if caller.is_owner:
+        view["work_rules_fingerprint"] = work_rules_fingerprint(settings)
         view["board_readers"] = list(settings.get("board_readers") or [])
         home_space_id = settings.get(HOME_SPACE_SETTING)
         view["home_space_id"] = home_space_id if isinstance(home_space_id, str) else None
@@ -196,10 +197,17 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
     ]
 
     @router.get("/projects/{project_id}/factory")
-    async def get_factory_settings(request: Request, caller: reader) -> dict[str, Any]:
-        """The project's Factory settings."""
+    async def get_factory_settings(
+        request: Request, response: Response, caller: reader
+    ) -> dict[str, Any]:
+        """The project's Factory settings with a work rules ETag for the owner."""
         factory = factory_for(request, caller.project.user_id)
-        return await asyncio.to_thread(_settings_response, factory, caller.project, caller)
+        settings = await asyncio.to_thread(_settings_response, factory, caller.project, caller)
+        if fingerprint := settings.get("work_rules_fingerprint"):
+            response.headers["ETag"] = f'"{fingerprint}"'
+            response.headers["Cache-Control"] = "no-store"
+            response.headers["Access-Control-Expose-Headers"] = "ETag"
+        return settings
 
     @router.get("/projects/{project_id}/factory/connections")
     async def get_project_connections(request: Request, caller: reader) -> dict[str, Any]:
@@ -295,7 +303,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
         request: Request, body: FactorySettingsChange, caller: person
     ) -> dict[str, Any]:
         """Change the mandate or helper limit (Manager or owner), or board readers, review stage,
-        home space or work rules (owner), in person."""
+        home space or work rules (owner), in person. If-Match checks the work rules ETag."""
         changes = body.model_dump(exclude_unset=True)
         factory = factory_for(request, caller.project.user_id)
         if not changes:
@@ -306,6 +314,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
             actor_user_id=caller.user_id,
             actor_level=caller.level,
             changes=changes,
+            expected_config=request.headers.get("if-match"),
         )
         if project is None:
             raise not_found()

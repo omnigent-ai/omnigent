@@ -114,9 +114,10 @@ export function FactoryWorkRulesEditor({
     index: number;
     kind: Kind;
     original: FactoryWorkRules;
+    fingerprint: string | undefined;
   } | null>(null);
   const save = useMutation({
-    mutationFn: (next: FactoryWorkRules) => updateWorkRules(projectId, next),
+    mutationFn: (next: FactoryWorkRules) => updateWorkRules(projectId, next, draft?.fingerprint),
     onSuccess: async (settings) => {
       const queryKey = factoryKeys.settings(projectId);
       await client.cancelQueries({ queryKey, exact: true });
@@ -126,9 +127,9 @@ export function FactoryWorkRulesEditor({
     },
   });
 
-  function select(original: FactoryWorkRules, index: number) {
+  function select(original: FactoryWorkRules, index: number, fingerprint: string | undefined) {
     if (save.isError) save.reset();
-    setDraft({ index, original, kind: original.kinds[index] ?? { id: "", name: "" } });
+    setDraft({ index, original, fingerprint, kind: original.kinds[index] ?? { id: "", name: "" } });
   }
 
   async function openEditor() {
@@ -141,7 +142,7 @@ export function FactoryWorkRulesEditor({
         staleTime: 0,
       });
       if (settings.work_rules?.format === 1 && !settings.work_rules_error)
-        select(settings.work_rules, 0);
+        select(settings.work_rules, 0, settings.work_rules_fingerprint);
       setLoadState("idle");
     } catch {
       setLoadState("error");
@@ -178,7 +179,7 @@ export function FactoryWorkRulesEditor({
       </div>
     );
 
-  const { kind, index, original } = draft;
+  const { kind, index, original, fingerprint } = draft;
   const saved = original.kinds[index];
   const changed = JSON.stringify(kind) !== JSON.stringify(saved);
   const stale = JSON.stringify(original) !== JSON.stringify(rules);
@@ -190,7 +191,7 @@ export function FactoryWorkRulesEditor({
 
   function edit(change: Partial<Kind>) {
     if (save.isError) save.reset();
-    setDraft({ index, original, kind: { ...kind, ...change } });
+    setDraft({ index, original, fingerprint, kind: { ...kind, ...change } });
   }
   return (
     <fieldset disabled={save.isPending} className="min-w-0 space-y-4 border-t py-3">
@@ -201,7 +202,7 @@ export function FactoryWorkRulesEditor({
           className={selectStyle}
           value={index}
           disabled={changed || stale}
-          onChange={(event) => select(original, Number(event.target.value))}
+          onChange={(event) => select(original, Number(event.target.value), fingerprint)}
         >
           {original.kinds.map((item, position) => (
             <option key={item.id} value={position}>

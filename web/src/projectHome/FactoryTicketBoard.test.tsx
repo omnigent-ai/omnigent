@@ -217,6 +217,7 @@ function serve({
     path: string,
     body: unknown,
     url: URL,
+    headers: Headers,
   ) => Reply | undefined | Promise<Reply | undefined>;
 }): Recorded[] {
   const recorded: Recorded[] = [];
@@ -236,9 +237,14 @@ function serve({
     max_concurrent_helpers: 10,
   };
   const list = (data: unknown[]) => ({ object: "list", data, next_cursor: null });
-  async function answer(method: string, url: URL, body: unknown): Promise<Reply> {
+  async function answer(
+    method: string,
+    url: URL,
+    body: unknown,
+    headers?: HeadersInit,
+  ): Promise<Reply> {
     const path = url.pathname;
-    const fromOverride = await override?.(method, path, body, url);
+    const fromOverride = await override?.(method, path, body, url, new Headers(headers));
     if (fromOverride) return fromOverride;
     if (path === "/v1/me") return [200, { user_id: "owner@example.com" }];
     const project = `/v1/projects/${PROJECT_ID}`;
@@ -329,7 +335,7 @@ function serve({
             ? init.body
             : undefined;
       recorded.push({ method, path: `${url.pathname}${url.search}`, body });
-      const [status, reply, headers] = await answer(method, url, body);
+      const [status, reply, headers] = await answer(method, url, body, init?.headers);
       if (reply instanceof Response) return reply;
       return new Response(JSON.stringify(reply), {
         status,
@@ -13127,18 +13133,36 @@ describe("Rules contents", () => {
     const bug = { id: "bug", name: "Bug" };
     const defaults = { format: 1, kinds: [feature, bug], extra: "keep" };
     let saved: FactoryWorkRules | undefined;
+    let revision = 0;
+    const preconditions: (string | null)[] = [];
     let refuse = true;
     const recorded = serve({
       owned: true,
       level: LEVEL_MANAGE,
       betaAvailable: true,
-      extraSettings: () => ({ work_rules: saved ?? defaults }),
-      override(method, path, body) {
+      extraSettings: () => ({
+        work_rules: saved ?? defaults,
+        work_rules_fingerprint: String(revision),
+      }),
+      override(method, path, body, _url, headers) {
         if (path === project)
           return [200, { config: { factory: { enabled: true, work_rules: saved } } }];
         if (method === "PATCH" && path === `${project}/factory/settings`) {
+          const ifMatch = headers.get("If-Match");
+          preconditions.push(ifMatch);
           if (refuse) return [422, { detail: [{ msg: "Shorten the instructions" }] }];
+          if (ifMatch !== null && ifMatch !== `"${revision}"`)
+            return [
+              409,
+              {
+                error: {
+                  code: "conflict",
+                  message: "Work rules changed elsewhere. Reload before saving.",
+                },
+              },
+            ];
           saved = (body as { work_rules: FactoryWorkRules }).work_rules;
+          revision++;
           return [
             200,
             {
@@ -13148,6 +13172,7 @@ describe("Rules contents", () => {
               stages: { stages: [] },
               mandate: "",
               work_rules: saved,
+              work_rules_fingerprint: String(revision),
             },
           ];
         }
@@ -13179,12 +13204,14 @@ describe("Rules contents", () => {
     fireEvent.click(rules().getByRole("checkbox", { name: "Owner-only filing" }));
     change("Kind name", "Enhancement");
     change("Start guidance", "Plan first");
-    click("Save work rules");
-    expect(await rules().findByRole("alert")).toHaveTextContent("Shorten the instructions");
-    expect(rules().getByLabelText("Start guidance")).toHaveValue("Plan first");
     const otherClient = renderHome(true, entry);
     await waitFor(() => expect(regions()).toHaveLength(2));
     const otherTab = within(regions()[1]);
+    fireEvent.click(otherTab.getByRole("button", { name: "Edit work rules" }));
+    fireEvent.change(await otherTab.findByLabelText("Ticket kind"), { target: { value: "1" } });
+    click("Save work rules");
+    expect(await rules().findByRole("alert")).toHaveTextContent("Shorten the instructions");
+    expect(rules().getByLabelText("Start guidance")).toHaveValue("Plan first");
     refuse = false;
     change("Start guidance", "Plan");
     click("Save work rules");
@@ -13203,6 +13230,14 @@ describe("Rules contents", () => {
     expect(otherClient.getQueryData(factoryKeys.settings(PROJECT_ID))).toMatchObject({
       work_rules: defaults,
     });
+    fireEvent.change(otherTab.getByLabelText("Kind name"), { target: { value: "Defect" } });
+    fireEvent.click(otherTab.getByRole("button", { name: "Save work rules" }));
+    expect(await otherTab.findByRole("alert")).toHaveTextContent(
+      "Not saved: Work rules changed elsewhere. Reload before saving.",
+    );
+    expect(otherTab.getByLabelText("Kind name")).toHaveValue("Defect");
+    expect(saved).toEqual({ ...defaults, kinds: [updated, bug] });
+    fireEvent.click(otherTab.getByRole("button", { name: "Cancel" }));
     fireEvent.click(otherTab.getByRole("button", { name: "Edit work rules" }));
     fireEvent.change(await otherTab.findByLabelText("Ticket kind"), { target: { value: "1" } });
     fireEvent.change(otherTab.getByLabelText("Start guidance"), { target: { value: "Reproduce" } });
@@ -13229,7 +13264,8 @@ describe("Rules contents", () => {
     change("Non-owner landing", "allowed");
     click("Save work rules");
     await rules().findByRole("heading", { name: /Incident/ });
-    expect(writes()[3]).toEqual({
+    expect(preconditions).toEqual(['"0"', '"0"', '"0"', '"1"', '"2"']);
+    expect(writes()[4]).toEqual({
       work_rules: {
         ...defaults,
         kinds: [

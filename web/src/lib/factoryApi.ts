@@ -72,6 +72,7 @@ export interface FactorySettings {
   review_stage?: string | null;
   permission_level: number;
   work_rules?: FactoryWorkRules | null;
+  work_rules_fingerprint?: string;
   /** Invalid stored configuration; omitted by older servers and when rules are valid. */
   work_rules_error?: string;
   /** Returned only to the project owner; absence does not mean no readers. */
@@ -968,10 +969,14 @@ export async function setFactoryKpis(
 export async function updateWorkRules(
   projectId: string,
   rules: FactoryWorkRules,
+  fingerprint: string | undefined,
 ): Promise<FactorySettings> {
   const res = await authenticatedFetch(projectPath(projectId, "/factory/settings"), {
     method: "PATCH",
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      ...(fingerprint ? { "If-Match": `"${fingerprint}"` } : {}),
+    },
     body: JSON.stringify({ work_rules: rules }),
     // Replaying the entire registry later could overwrite a newer edit.
     retryRateLimited: false,
