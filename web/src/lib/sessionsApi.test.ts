@@ -75,7 +75,9 @@ function mockNdjsonResponse(lines: string[]): Response {
 
 // An NDJSON body whose reader rejects (fetch's mid-body "network error"
 // TypeError) after the given lines, or — with `rejectWith: null` — closes
-// mid-line, as a proxy cutting the connection would leave it.
+// mid-line, as a proxy cutting the connection would leave it. `partialTail` is
+// enqueued after the lines and before the rejection; it may be a complete
+// object that just lacks its newline.
 function mockBrokenNdjsonResponse(
   lines: string[],
   { partialTail = "", rejectWith = new TypeError("network error") as Error | null } = {},
@@ -2970,6 +2972,72 @@ describe("importLocalSessions", () => {
 
     expect(result.error?.code).toBe("stream_interrupted");
     expect(result.error?.message).toContain("dropped after 1 session.");
+    expect(result.complete).toBe(false);
+  });
+
+  it("keeps a complete session delivered without its newline before a read error", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockBrokenNdjsonResponse(
+        [JSON.stringify({ event: "session", session_id: "c1", title: "One" })],
+        {
+          partialTail: JSON.stringify({ event: "session", session_id: "c2", title: "Two" }),
+        },
+      ),
+    );
+
+    const seen: string[] = [];
+    const result = await importLocalSessions("host_1", "all", 25, (s) => seen.push(s.id));
+
+    expect(seen).toEqual(["c1", "c2"]);
+    expect(result.sessions).toEqual([
+      { id: "c1", title: "One" },
+      { id: "c2", title: "Two" },
+    ]);
+    expect(result.error?.code).toBe("stream_interrupted");
+    expect(result.error?.message).toContain("dropped after 2 sessions");
+  });
+
+  it("keeps a complete done delivered without its newline before a read error", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockBrokenNdjsonResponse(
+        [JSON.stringify({ event: "session", session_id: "c1", title: "One" })],
+        {
+          partialTail: JSON.stringify({
+            event: "done",
+            imported: 1,
+            already_imported: 0,
+            failed: 0,
+          }),
+        },
+      ),
+    );
+
+    const result = await importLocalSessions("host_1", "all", 25);
+
+    expect(result.imported).toBe(1);
+    expect(result.complete).toBe(true);
+    expect(result.error).toBeNull();
+  });
+
+  it("keeps a complete error delivered without its newline before a read error", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockBrokenNdjsonResponse([], {
+        partialTail: JSON.stringify({
+          event: "error",
+          message: "Imported 4 of 9 before the time limit.",
+          code: "time_limit_reached",
+          retryable: true,
+        }),
+      }),
+    );
+
+    const result = await importLocalSessions("host_1", "all", 25);
+
+    expect(result.error).toMatchObject({
+      code: "time_limit_reached",
+      message: "Imported 4 of 9 before the time limit.",
+      retryable: true,
+    });
     expect(result.complete).toBe(false);
   });
 

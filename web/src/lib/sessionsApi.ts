@@ -1042,7 +1042,6 @@ export async function importLocalSessions(
   const reader = res.body.getReader();
   const decoder = new TextDecoder("utf-8");
   let buf = "";
-  let readFailed = false;
   try {
     for (;;) {
       let chunk: ReadableStreamReadResult<Uint8Array>;
@@ -1051,10 +1050,8 @@ export async function importLocalSessions(
         // eslint-disable-next-line no-await-in-loop
         chunk = await reader.read();
       } catch {
-        // The body broke mid-read (network drop, proxy cut, tab sleep).
-        // Whatever arrived so far is kept; the missing `done` below turns
-        // this into `stream_interrupted`.
-        readFailed = true;
+        // The body broke mid-read (network drop, proxy cut, tab sleep). What
+        // arrived is kept below; a missing `done` then reads as `stream_interrupted`.
         break;
       }
       if (chunk.done) break;
@@ -1067,8 +1064,9 @@ export async function importLocalSessions(
         idx = buf.indexOf("\n");
       }
     }
-    // A partial last line (cut mid-JSON) fails to parse and is dropped.
-    const tail = readFailed ? "" : (buf + decoder.decode()).trim();
+    // A last line without its newline is parsed too: a complete object survives a
+    // read error, and a line cut mid-JSON fails to parse and is dropped.
+    const tail = (buf + decoder.decode()).trim();
     if (tail) handleLine(tail);
   } finally {
     reader.cancel().catch(() => {});
