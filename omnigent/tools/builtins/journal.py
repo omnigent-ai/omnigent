@@ -194,8 +194,8 @@ def _steps_schema(description: str) -> dict[str, Any]:
         # The server enforces its configured limit, which a runner can't read.
         "maxItems": PLAN_MAX_STEPS_CEILING,
         "description": (
-            f"{description} At most {PLAN_MAX_STEPS} steps unless the server is "
-            "configured for more."
+            f"{description} At most {PLAN_MAX_STEPS} steps by default; the server's "
+            f"limit can be set from 1 to {PLAN_MAX_STEPS_CEILING}."
         ),
         "items": {
             "type": "object",

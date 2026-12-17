@@ -964,7 +964,7 @@ def test_the_step_schema_advertises_the_ceiling_and_the_default() -> None:
     for schema in steps:
         assert schema["maxItems"] == PLAN_MAX_STEPS_CEILING
         assert schema["description"].endswith(
-            "At most 100 steps unless the server is configured for more."
+            "At most 100 steps by default; the server's limit can be set from 1 to 500."
         )
 
 

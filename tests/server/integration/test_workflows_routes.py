@@ -518,6 +518,18 @@ async def test_the_servers_step_limit_setting_lets_a_long_workflow_save_and_run(
     plans = (await client.get(journal, params={"kind": "plan"}, headers=_headers())).json()["data"]
     assert [len(plan["content"]["steps"]) for plan in plans] == [150]
 
+    # After the operator lowers the limit, a new run of the saved workflow must fit it.
+    monkeypatch.setenv(PLAN_MAX_STEPS_ENV, "100")
+    listed = (await client.get("/v1/sessions", headers=_headers())).json()["data"]
+    too_long = await client.post(
+        "/v1/sessions",
+        json={"agent_id": agent["id"], "workflow_id": saved.json()["id"]},
+        headers=_headers(),
+    )
+    assert too_long.status_code == 400, too_long.text
+    assert "a plan has at most 100 steps" in too_long.text
+    assert (await client.get("/v1/sessions", headers=_headers())).json()["data"] == listed
+
 
 async def test_writes_report_conflicts_bad_input_and_missing_workflows(
     client: httpx.AsyncClient,
