@@ -1483,3 +1483,72 @@ def test_approval_epoch_encoding_failure_keeps_the_locked_config_unchanged(monke
     with pytest.raises(OmnigentError, match="generation is unavailable"):
         advance_approval_authority_generation(row)
     assert row.config == before
+
+
+def test_access_removal_fences_all_grants_at_capacity_and_preserves_unknown_policy(
+    monkeypatch,
+) -> None:
+    from omnigent.factory import work_rules
+    from omnigent.factory.project_settings import advance_approval_authority_generation
+    from omnigent.stores.project_store.sqlalchemy_store import decode_config
+
+    document = work_rules.default_work_rules().document()
+    document.update(
+        format=2,
+        approvals=[],
+        requirements=[],
+        authority_generation=9,
+        save_revision=1,
+        semantic_revision=1,
+        policy_lineage="a" * 32,
+    )
+    for kind in document["kinds"]:
+        for profile in kind["land"].values():
+            if profile is not None:
+                profile.pop("requires")
+    canonical = work_rules.validate_work_rules(document).document()
+    row = SqlProject(
+        id=uuid.uuid4().hex,
+        user_id=OWNER,
+        name="Revocation at capacity",
+        config=encode_config({"factory": {"work_rules": canonical}, "keep": "unrelated"}),
+    )
+    monkeypatch.setattr(
+        work_rules, "WORK_RULES_MAX_STORED", len(json.dumps(canonical, separators=(",", ":")))
+    )
+    advance_approval_authority_generation(row, removing_access=True)
+    changed = factory_settings(decode_config(row.config))["work_rules"]
+    assert changed["authority_generation"] == 9
+    assert changed["policy_lineage"] != canonical["policy_lineage"]
+    assert work_rules.validate_work_rules(changed).authority_generation == 9
+    assert decode_config(row.config)["keep"] == "unrelated"
+    previous = changed["policy_lineage"]
+    previous_length = len(row.config)
+    advance_approval_authority_generation(row, removing_access=True)
+    assert len(row.config) == previous_length
+    assert factory_settings(decode_config(row.config))["work_rules"]["policy_lineage"] != previous
+
+    raw = {"format": 3, "policy_lineage": "b" * 32, "future": {"must": "survive"}}
+    row.config = encode_config({"factory": {"work_rules": raw}})
+    advance_approval_authority_generation(row, removing_access=True)
+    preserved = factory_settings(decode_config(row.config))["work_rules"]
+    assert preserved["format"] == 3 and preserved["future"] == raw["future"]
+    assert preserved["policy_lineage"] != raw["policy_lineage"]
+    before = row.config
+    with pytest.raises(OmnigentError, match="generation is unavailable"):
+        advance_approval_authority_generation(row)
+    assert row.config == before
+
+
+def test_removal_keeps_nonobject_policy_unavailable_without_rewriting_it() -> None:
+    from omnigent.factory.project_settings import advance_approval_authority_generation
+
+    row = SqlProject(
+        id=uuid.uuid4().hex,
+        user_id=OWNER,
+        name="Unreadable policy",
+        config=encode_config({"factory": {"work_rules": []}}),
+    )
+    before = row.config
+    advance_approval_authority_generation(row, removing_access=True)
+    assert row.config == before

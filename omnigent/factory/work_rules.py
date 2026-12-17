@@ -204,7 +204,13 @@ class ApprovalKind(_Rule):
 
 
 class ApprovalWorkRules(_Rule):
-    """The complete explicit approval policy; historic names have no built-in meaning."""
+    """Explicit policy; historic names have no built-in meaning.
+
+    Every format and grant consumer must preserve/check the server-owned 32-hex
+    policy_lineage as well as monotonic revisions. Access removal at capacity may
+    rotate lineage without increasing a counter. Unknown-format maintenance keeps
+    this field and all unknown fields; supported repair must never revive history.
+    """
 
     format: Literal[2]
     kinds: list[ApprovalKind] = Field(min_length=1, max_length=WORK_RULES_MAX_KINDS)
