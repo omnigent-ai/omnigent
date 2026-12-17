@@ -5732,7 +5732,10 @@ describe("session PR selection", () => {
       renderPanel();
 
       expect(await screen.findByText(message)).toBeInTheDocument();
-      expect(screen.getByText(/No open PR for/)).toBeInTheDocument();
+      expect(screen.getByText("No PR linked to this session")).toBeInTheDocument();
+      expect(screen.getByText(/Workspace checkout:/)).toHaveTextContent(
+        "Workspace checkout: test/pr-view",
+      );
       expect(screen.queryByRole("button", { name: /Link a PR/ })).toBeNull();
     },
   );
