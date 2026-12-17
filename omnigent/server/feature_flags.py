@@ -101,6 +101,7 @@ class Feature(StrEnum):
     GITHUB_READ_BUDGET = "github_read_budget"
     GITHUB_ETAG_READS = "github_etag_reads"
     HOST_SAVED_INPUT_SCAN = "host_saved_input_scan"
+    LIVENESS_WRITE_COALESCING = "liveness_write_coalescing"
     SERVING_CAPACITY = "serving_capacity"
     SAVED_MESSAGE_DELIVERY = "saved_message_delivery"
     TRANSIENT_ERROR_RETRIES = "transient_error_retries"
@@ -149,6 +150,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.32.0",
         frontend_visible=False,
         default_enabled=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.LIVENESS_WRITE_COALESCING,
+        description=(
+            "Write runner liveness stamps and host heartbeats every other ping instead "
+            "of every ping, retrying a failed write once"
+        ),
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
+        default_enabled=False,
     ),
     FeatureDefinition(
         feature=Feature.SERVING_CAPACITY,

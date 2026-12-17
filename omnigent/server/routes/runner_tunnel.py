@@ -59,6 +59,7 @@ from omnigent.runner.transports.ws_tunnel.registry import (
 )
 from omnigent.server import managed_host_keepalive, session_live_state, shutdown_state
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
+from omnigent.server.feature_flags import DeploymentGate, Feature, deployment_gate_enabled
 from omnigent.server.host_registry import RunnerExitReports
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.tunnel_handshake import receive_tunnel_hello
@@ -241,6 +242,7 @@ def create_runner_tunnel_router(
     resolve_managed_runner_owner: Callable[[str], str | None] | None = None,
     admit_managed_runner: Callable[[str], bool] | None = None,
     mint_managed_runner_token: Callable[[str, int], str | None] | None = None,
+    coalesce_liveness_writes: DeploymentGate = False,
 ) -> APIRouter:
     """Build the router hosting the ``/runners/{id}/tunnel`` WS endpoint.
 
@@ -283,6 +285,7 @@ def create_runner_tunnel_router(
         peer is then rejected, the prior behavior).
     :param mint_managed_runner_token: Accounts-mode issuer that validates the
         saved runner authority and mints under the account lock.
+    :param coalesce_liveness_writes: Live ``liveness_write_coalescing`` gate.
     :returns: A FastAPI router with the tunnel endpoint.
     """
     router = APIRouter()
@@ -679,7 +682,7 @@ def create_runner_tunnel_router(
                     name=f"tunnel-sender:{runner_id}",
                 )
                 ping_task = asyncio.create_task(
-                    _ping_loop(ws, session, runner_id, registry),
+                    _ping_loop(ws, session, runner_id, registry, coalesce_liveness_writes),
                     name=f"tunnel-ping:{runner_id}",
                 )
                 keepalive_task = asyncio.create_task(
@@ -1118,11 +1121,41 @@ def _touch_keepalive(runner_id: str) -> bool:
         return False
 
 
+async def _wait_for_next_ping(
+    refresher: session_live_state.RunnerLivenessRefresher,
+    session: RunnerSession,
+    registry: TunnelRegistry,
+) -> None:
+    """
+    Sleep one ping interval, retrying a failed liveness refresh as soon as it fails.
+
+    A write still in flight at the deadline stays pending on *refresher*, so the
+    next interval keeps watching it.
+
+    :param refresher: This connection's liveness refresher.
+    :param session: Session-generation guard; a stale session stops retries.
+    :param registry: Tunnel registry shared with the transport.
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + PING_INTERVAL_S
+    while (pending := refresher.pending) is not None:
+        remaining_s = deadline - loop.time()
+        if remaining_s <= 0:
+            break
+        # ``asyncio.wait`` never cancels the queued write when it times out.
+        done, _ = await asyncio.wait({asyncio.wrap_future(pending)}, timeout=remaining_s)
+        if not done or registry.seconds_since_last_frame(session) is None:
+            break
+        refresher.settle()
+    await asyncio.sleep(max(0.0, deadline - loop.time()))
+
+
 async def _ping_loop(
     ws: WebSocket,
     session: RunnerSession,
     runner_id: str,
     registry: TunnelRegistry,
+    coalesce_liveness_writes: DeploymentGate = False,
 ) -> None:
     """Send pings every PING_INTERVAL_S; declare dead after misses.
 
@@ -1131,12 +1164,13 @@ async def _ping_loop(
     before refreshing, and a short sandbox window cannot wait 30s for it.
 
     Each tick that the runner is still alive also re-stamps
-    ``runner_last_seen`` (``session_live_state.touch_runner_liveness``)
-    so replicas that don't hold this tunnel keep deriving
-    ``runner_online`` from a fresh row instead of their own empty
-    registry. This runs from the per-connection ping loop — inside the
-    tunnel handler's ``workspace_scope`` — rather than a central lifespan
-    sweep, which would run context-free (default workspace) over a
+    ``runner_last_seen`` so replicas that don't hold this tunnel keep
+    deriving ``runner_online`` from a fresh row instead of their own empty
+    registry. With ``liveness_write_coalescing`` on, the stamp goes through
+    ``session_live_state.RunnerLivenessRefresher`` and
+    :func:`_wait_for_next_ping`. This runs from the per-connection ping loop
+    — inside the tunnel handler's ``workspace_scope`` — rather than a central
+    lifespan sweep, which would run context-free (default workspace) over a
     workspace-blind registry and stamp no rows on a multi-tenant replica.
     Mirrors the host tunnel's ``host_store.heartbeat`` refresh.
 
@@ -1146,9 +1180,12 @@ async def _ping_loop(
     :param runner_id: Runner id for logging and registry lookup,
         e.g. ``"runner_0123456789abcdef"``.
     :param registry: Tunnel registry shared with the transport.
+    :param coalesce_liveness_writes: Live ``liveness_write_coalescing`` gate,
+        read on every ping.
     :returns: None when the session goes stale or the runner is
         declared dead.
     """
+    refresher: session_live_state.RunnerLivenessRefresher | None = None
     if not managed_host_keepalive.is_enabled():
         await asyncio.sleep(PING_INTERVAL_S)
     while True:
@@ -1193,9 +1230,14 @@ async def _ping_loop(
             return
         # Still within the liveness window — refresh the row so the
         # freshness gate keeps the runner in the online set cross-replica.
-        # Best-effort and deduplicated inside the chokepoint; the enqueue
-        # inherits this handler's workspace scope via copy_context.
-        session_live_state.touch_runner_liveness([runner_id])
+        # Best-effort; the enqueue inherits this handler's workspace scope.
+        if deployment_gate_enabled(coalesce_liveness_writes, Feature.LIVENESS_WRITE_COALESCING):
+            if refresher is None:
+                refresher = session_live_state.RunnerLivenessRefresher(runner_id)
+            refresher.refresh()
+        else:
+            refresher = None
+            session_live_state.touch_runner_liveness([runner_id])
         try:
             ping_ts = int(time.time() * 1000)
             await registry.send_text(
@@ -1205,4 +1247,7 @@ async def _ping_loop(
             )
         except Exception:  # noqa: BLE001 -- any send failure ends the ping loop cleanly.
             return
-        await asyncio.sleep(PING_INTERVAL_S)
+        if refresher is None:
+            await asyncio.sleep(PING_INTERVAL_S)
+        else:
+            await _wait_for_next_ping(refresher, session, registry)

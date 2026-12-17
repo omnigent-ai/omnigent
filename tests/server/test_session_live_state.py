@@ -15,9 +15,10 @@ short polling deadline — the same shape as the host-tunnel route tests'
 
 from __future__ import annotations
 
+import asyncio
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from itertools import pairwise
 from pathlib import Path
 from types import SimpleNamespace
@@ -69,6 +70,7 @@ class _RecordingStore:
         self.background_writes: list[tuple[str, bool]] = []
         self.blocked_writes: list[tuple[str, str | None]] = []
         self.touches: list[list[str]] = []
+        self.fail_next_touch = False
         self.clears: list[tuple[str, int | None]] = []
         self.labels: dict[str, dict[str, str]] = {}
         self.children: dict[str, list[str]] = {}
@@ -133,6 +135,9 @@ class _RecordingStore:
 
     def touch_runner_liveness(self, runner_ids: list[str], now: int) -> None:
         del now
+        if self.fail_next_touch:
+            self.fail_next_touch = False
+            raise RuntimeError("liveness write failed")
         self.touches.append(runner_ids)
 
     def clear_runner_liveness(self, runner_id: str, not_after: int | None = None) -> None:
@@ -642,6 +647,311 @@ def test_touch_records_stamp_and_clear_forwards_it_as_not_after(
 
     # The clear call itself never erases the process's own record of it.
     assert session_live_state.last_liveness_stamp("runner_c") == stamp
+
+
+class _FakeClock:
+    """Stand-in for the ``time`` module inside ``session_live_state``."""
+
+    def __init__(self, wall: float = 1_000_000.0) -> None:
+        self.wall = wall
+        self.mono = 0.0
+
+    def advance(self, seconds: float) -> None:
+        self.wall += seconds
+        self.mono += seconds
+
+    def time(self) -> float:
+        return self.wall
+
+    def monotonic(self) -> float:
+        return self.mono
+
+
+@pytest.fixture()
+def fake_clock(monkeypatch: pytest.MonkeyPatch) -> _FakeClock:
+    """Drive the module's wall and monotonic clocks by hand."""
+    clock = _FakeClock()
+    monkeypatch.setattr(session_live_state, "time", clock)
+    return clock
+
+
+def _drain_live_state_writes() -> None:
+    """Wait for every queued write; the single worker runs them in order."""
+    session_live_state.submit("drain", lambda: None).result(timeout=10)
+
+
+def test_runner_liveness_refresh_skips_writes_within_the_refresh_interval(
+    recording_store: _RecordingStore, fake_clock: _FakeClock
+) -> None:
+    """Ping-loop refreshes write once per interval; connect stamps always write."""
+    interval = session_live_state.RUNNER_LIVENESS_REFRESH_S
+    session_live_state.touch_runner_liveness(["runner_a"])
+    fake_clock.advance(interval - 1)
+    session_live_state.refresh_runner_liveness("runner_a")
+    _drain_live_state_writes()
+    assert recording_store.touches == [["runner_a"]]
+
+    fake_clock.advance(1)
+    session_live_state.refresh_runner_liveness("runner_a")
+    session_live_state.refresh_runner_liveness("runner_a")
+    # Another runner has its own gate.
+    session_live_state.refresh_runner_liveness("runner_b")
+    # A connect or handoff stamp right after a refresh still writes.
+    session_live_state.touch_runner_liveness(["runner_a"])
+    _drain_live_state_writes()
+
+    assert recording_store.touches == [["runner_a"], ["runner_a"], ["runner_b"], ["runner_a"]]
+
+
+async def test_reconnect_stamp_always_writes_and_restarts_the_refresh_interval(
+    recording_store: _RecordingStore, fake_clock: _FakeClock
+) -> None:
+    """A reconnect stamps even right after a refresh, and the next ping skips."""
+    session_live_state.refresh_runner_liveness("runner_a")
+    _drain_live_state_writes()
+    await session_live_state.stamp_runner_liveness("runner_a")
+    fake_clock.advance(1)
+    session_live_state.refresh_runner_liveness("runner_a")
+    _drain_live_state_writes()
+
+    assert recording_store.touches == [["runner_a"], ["runner_a"]]
+
+
+def _runner_last_seen(store: SqlAlchemyConversationStore, conversation_id: str) -> int | None:
+    return store.get_session_connectivity([conversation_id])[conversation_id].runner_last_seen
+
+
+class _LivenessWriteFaults:
+    """Fails or holds ``runner_last_seen`` stamps at the SQL layer, below the store."""
+
+    def __init__(self) -> None:
+        self.attempts = 0
+        self.fail_next = 0
+        # While set, a stamp waits here until the event is set.
+        self.hold: threading.Event | None = None
+        self.on_attempt: Callable[[], None] | None = None
+
+    def __call__(self, _conn: object, _cursor: object, statement: str, *_args: object) -> None:
+        sql = " ".join(statement.upper().split())
+        if not sql.startswith("UPDATE") or "SET RUNNER_LAST_SEEN" not in sql:
+            return
+        self.attempts += 1
+        if self.on_attempt is not None:
+            self.on_attempt()
+        if self.hold is not None:
+            assert self.hold.wait(timeout=10), "held liveness write was never released"
+        if self.fail_next:
+            self.fail_next -= 1
+            raise RuntimeError("liveness write failed")
+
+
+@pytest.fixture()
+def liveness_store(
+    db_uri: str,
+) -> Iterator[tuple[SqlAlchemyConversationStore, str, _LivenessWriteFaults]]:
+    """A real store with one session bound to ``runner_live``, wired into the module."""
+    import sqlalchemy as sa
+
+    from omnigent.db.utils import get_or_create_engine
+
+    store = SqlAlchemyConversationStore(db_uri)
+    conversation = store.create_conversation(title="live")
+    assert store.set_runner_id(conversation.id, "runner_live")
+    faults = _LivenessWriteFaults()
+    engine = get_or_create_engine(db_uri)
+    sa.event.listen(engine, "before_cursor_execute", faults)
+    session_live_state.configure(store)
+    try:
+        yield store, conversation.id, faults
+    finally:
+        session_live_state.configure(None)
+        sa.event.remove(engine, "before_cursor_execute", faults)
+
+
+def _settle_each_write(refresher: session_live_state.RunnerLivenessRefresher) -> None:
+    """Record every write's outcome as soon as it lands, as the ping loop does."""
+    while (pending := refresher.pending) is not None:
+        pending.result(timeout=10)
+        refresher.settle()
+
+
+def test_failed_or_cleared_liveness_write_is_restored_on_the_next_refresh(
+    liveness_store: tuple[SqlAlchemyConversationStore, str, _LivenessWriteFaults],
+    fake_clock: _FakeClock,
+) -> None:
+    """After a failed write or a clear, the next refresh persists a fresh stamp at once."""
+    from omnigent.stores.conversation_store import runner_seen_is_fresh
+
+    store, conversation_id, faults = liveness_store
+    faults.fail_next = 1
+    session_live_state.refresh_runner_liveness("runner_live")
+    _drain_live_state_writes()
+    assert _runner_last_seen(store, conversation_id) is None
+
+    fake_clock.advance(1)
+    session_live_state.refresh_runner_liveness("runner_live")
+    _drain_live_state_writes()
+    assert _runner_last_seen(store, conversation_id) == int(fake_clock.wall)
+
+    session_live_state.clear_runner_liveness("runner_live")
+    _drain_live_state_writes()
+    assert _runner_last_seen(store, conversation_id) is None
+    fake_clock.advance(1)
+    session_live_state.refresh_runner_liveness("runner_live")
+    _drain_live_state_writes()
+    stamp = _runner_last_seen(store, conversation_id)
+    assert runner_seen_is_fresh(stamp, now=int(fake_clock.wall))
+
+
+@pytest.mark.parametrize("ping_delay_s", [0.0, 2.0], ids=["on-time", "late-pings"])
+@pytest.mark.parametrize(
+    ("failures", "failure_s"),
+    [(0, 0.0), (1, 0.0), (1, 14.0), (100, 0.0)],
+    ids=["no-failure", "one-failure", "one-slow-failure", "outage"],
+)
+def test_live_runner_is_never_stale_between_coalesced_refreshes(
+    liveness_store: tuple[SqlAlchemyConversationStore, str, _LivenessWriteFaults],
+    fake_clock: _FakeClock,
+    ping_delay_s: float,
+    failures: int,
+    failure_s: float,
+) -> None:
+    """A live runner's stamp stays fresh after one failed write, without extra load.
+
+    Follows the ping loop: one refresh per ping, and a retry as soon as a write's
+    failure is seen. From ping 2, the next ``failures`` stamps fail at the SQL
+    layer, each taking ``failure_s`` seconds. Freshness is checked at every ping and
+    every write attempt, the oldest points the persisted stamp reaches.
+    """
+    from omnigent.server.routes.runner_tunnel import PING_INTERVAL_S
+    from omnigent.stores.conversation_store import runner_seen_is_fresh
+
+    store, conversation_id, faults = liveness_store
+    stale_at: list[float] = []
+
+    def check_fresh() -> None:
+        stamp = _runner_last_seen(store, conversation_id)
+        if not runner_seen_is_fresh(stamp, now=int(fake_clock.wall)):
+            stale_at.append(fake_clock.wall)
+
+    def on_attempt() -> None:
+        check_fresh()
+        if faults.fail_next:
+            fake_clock.advance(failure_s)
+            check_fresh()
+
+    session_live_state.touch_runner_liveness(["runner_live"])
+    _drain_live_state_writes()
+    faults.attempts = 0
+    faults.on_attempt = on_attempt
+    refresher = session_live_state.RunnerLivenessRefresher("runner_live")
+    pings = 20
+    for ping in range(1, pings + 1):
+        fake_clock.advance(PING_INTERVAL_S + ping_delay_s)
+        if ping == 2:
+            faults.fail_next = failures
+        check_fresh()
+        refresher.refresh()
+        _settle_each_write(refresher)
+
+    # Even in an outage, one attempt per ping plus a single early retry.
+    assert faults.attempts <= pings + 1
+    if failures < 100:
+        assert stale_at == []
+    if failures == 0:
+        assert faults.attempts < 15, "refreshes were not coalesced"
+
+
+class _LiveRegistry:
+    """Tunnel registry stand-in whose session stays live."""
+
+    def seconds_since_last_frame(self, _session: object) -> float | None:
+        return 0.0
+
+
+@pytest.mark.parametrize("outcome", ["late-failure", "late-success"])
+async def test_a_write_still_in_flight_at_the_next_ping_keeps_its_retry_handling(
+    liveness_store: tuple[SqlAlchemyConversationStore, str, _LivenessWriteFaults],
+    fake_clock: _FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: str,
+) -> None:
+    """A refresh that outlives its ping interval is still watched by the next one.
+
+    A late failure is retried as soon as it lands, and a late success re-arms the
+    retry a failure streak had used up.
+    """
+    import omnigent.server.routes.runner_tunnel as tunnel_mod
+    from omnigent.stores.conversation_store import runner_seen_is_fresh
+
+    # Long enough for a write that isn't held to land within one interval.
+    monkeypatch.setattr(tunnel_mod, "PING_INTERVAL_S", 0.5)
+    store, conversation_id, faults = liveness_store
+    registry = _LiveRegistry()
+    refresher = session_live_state.RunnerLivenessRefresher("runner_live")
+    refresh_s = session_live_state.RUNNER_LIVENESS_REFRESH_S
+
+    async def ping() -> None:
+        fake_clock.advance(refresh_s)
+        refresher.refresh()
+        await tunnel_mod._wait_for_next_ping(refresher, object(), registry)  # type: ignore[arg-type]
+
+    if outcome == "late-success":
+        # A write and its retry both fail, using up this streak's retry.
+        faults.fail_next = 2
+        await ping()
+        assert faults.attempts == 2 and refresher.pending is None
+
+    attempts_before = faults.attempts
+    faults.hold = threading.Event()
+    faults.fail_next = 1 if outcome == "late-failure" else 0
+    await ping()
+    in_flight = refresher.pending
+    assert in_flight is not None and not in_flight.done()
+
+    # The next ping queues nothing behind the write still in flight.
+    fake_clock.advance(refresh_s)
+    refresher.refresh()
+    assert refresher.pending is in_flight
+    hold = faults.hold
+    faults.hold = None
+    asyncio.get_running_loop().call_later(0.05, hold.set)
+    await tunnel_mod._wait_for_next_ping(refresher, object(), registry)  # type: ignore[arg-type]
+
+    if outcome == "late-failure":
+        # The failure was retried within that same interval.
+        assert faults.attempts == attempts_before + 2
+    else:
+        # The late success re-armed the retry: the next failure is retried at once.
+        assert faults.attempts == attempts_before + 1
+        faults.fail_next = 1
+        await ping()
+        assert faults.attempts == attempts_before + 3
+    assert refresher.pending is None
+    stamp = _runner_last_seen(store, conversation_id)
+    assert runner_seen_is_fresh(stamp, now=int(fake_clock.wall))
+
+
+def test_refresher_retries_a_failure_once_until_a_write_succeeds(
+    recording_store: _RecordingStore,
+) -> None:
+    """A failure streak gets one early retry; a success re-arms it."""
+    refresher = session_live_state.RunnerLivenessRefresher("runner_a")
+    recording_store.fail_next_touch = True
+    refresher.refresh()
+    first = refresher.pending
+    assert first is not None and first.result(timeout=10) is None
+    refresher.settle()
+    retry = refresher.pending
+    assert retry is not None and retry is not first
+    recording_store.fail_next_touch = True
+    assert retry.result(timeout=10) is None
+    refresher.settle()
+    # The streak's retry is used up.
+    assert refresher.pending is None
+    refresher.refresh()
+    _settle_each_write(refresher)
+    assert recording_store.touches == [["runner_a"]]
 
 
 def test_unconfigured_module_is_a_no_op() -> None:
