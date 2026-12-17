@@ -1,3 +1,4 @@
+// Guards sharing of pending submissions across viewers for the same project file draft revision.
 import { describe, expect, it, vi } from "vitest";
 import { getProjectFileDraftSubmission, submitProjectFileDraft } from "./projectFileDrafts";
 

@@ -1879,16 +1879,13 @@ describe("project comment draft lifetimes", () => {
     fill("File comment", "First");
     const storageKey = `omnigent:review-drafts:v1:project-file-comments:${encodeURIComponent(JSON.stringify([OWNER, "project", "file"]))}`;
     const nativeWrite = Storage.prototype.setItem;
+    const refuseWrite = function (this: Storage, entryKey: string, value: string) {
+      if (entryKey === storageKey) throw new Error("Storage write refused");
+      nativeWrite.call(this, entryKey, value);
+    };
     const writeFailure =
       lifetime === "unwritable"
-        ? vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (
-            this: Storage,
-            entryKey,
-            value,
-          ) {
-            if (entryKey === storageKey) throw new Error("Storage write refused");
-            nativeWrite.call(this, entryKey, value);
-          })
+        ? vi.spyOn(Storage.prototype, "setItem").mockImplementation(refuseWrite)
         : null;
     if (lifetime === "unwritable") {
       click("Edit comment");
@@ -2022,6 +2019,19 @@ describe("project comment draft lifetimes", () => {
           anchor_content: "Release",
         }),
       );
+    }
+    if (lifetime === "unwritable") {
+      fill("Edit file comment", "Saved before quota");
+      const quota = vi.spyOn(Storage.prototype, "setItem").mockImplementation(refuseWrite);
+      fill("File comment", "Over quota");
+      cleanup();
+      quota.mockRestore();
+      vi.resetModules();
+      const refreshed = await import("./projectFileDrafts");
+      expect(refreshed.readProjectFileDraft("project", "file", OWNER)).toMatchObject({
+        body: "",
+        edits: { [comment.id]: "Saved before quota" },
+      });
     }
     if (lifetime === "unreadable" || lifetime === "unwritable")
       saveProjectFileDraft("project", "file", null, OWNER);

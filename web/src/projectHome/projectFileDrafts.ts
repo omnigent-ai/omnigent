@@ -99,10 +99,32 @@ export function saveProjectFileDraft(
   const outcome = drafts.save(id, value);
   memoryDrafts.set(id, value);
   if (outcome === "saved") unstoredDrafts.delete(id);
-  else {
-    unstoredDrafts.add(id);
-    drafts.save(id, null);
+  else unstoredDrafts.add(id);
+  return outcome;
+}
+
+function retainedDraft(draft: ProjectFileDraft) {
+  return draft.body || Object.keys(draft.edits).length ? draft : null;
+}
+
+function applyDraftUpdate(current: ProjectFileDraft, patch: Partial<ProjectFileDraft>) {
+  const next = { ...current, ...patch };
+  if (
+    next.body !== current.body ||
+    JSON.stringify(next.selection) !== JSON.stringify(current.selection)
+  ) {
+    next.revision = randomUUID();
   }
+  if (next.edits !== current.edits) {
+    next.editRevisions = { ...current.editRevisions };
+    for (const id of new Set([...Object.keys(current.edits), ...Object.keys(next.edits)])) {
+      if (next.edits[id] === undefined) {
+        const { [id]: _removed, ...remaining } = next.editRevisions;
+        next.editRevisions = remaining;
+      } else if (next.edits[id] !== current.edits[id]) next.editRevisions[id] = randomUUID();
+    }
+  }
+  return next;
 }
 
 /** Update one unsent form without erasing another form on the same document. */
@@ -131,27 +153,25 @@ export function updateProjectFileDraft(
     ...existing,
   };
   if (mode === "acknowledge" && !existing) return current;
-  const next = { ...current, ...(typeof value === "function" ? value(current) : value) };
-  if (
-    next.body !== current.body ||
-    JSON.stringify(next.selection) !== JSON.stringify(current.selection)
-  ) {
-    next.revision = randomUUID();
-  }
-  if (next.edits !== current.edits) {
-    next.editRevisions = { ...current.editRevisions };
-    for (const id of new Set([...Object.keys(current.edits), ...Object.keys(next.edits)])) {
-      if (next.edits[id] === undefined) {
-        const { [id]: _removed, ...remaining } = next.editRevisions;
-        next.editRevisions = remaining;
-      } else if (next.edits[id] !== current.edits[id]) next.editRevisions[id] = randomUUID();
-    }
-  }
-  const retained = next.body || Object.keys(next.edits).length ? next : null;
+  const patch = typeof value === "function" ? value(current) : value;
+  if (mode === "acknowledge" && !Object.keys(patch).length) return current;
+  const next = applyDraftUpdate(current, patch);
+  const retained = retainedDraft(next);
   if (readFailed) {
     memoryDrafts.set(draftKey, retained);
     unstoredDrafts.add(draftKey);
-  } else saveProjectFileDraft(projectId, fileId, retained, owner);
+    return next;
+  }
+  const outcome = saveProjectFileDraft(projectId, fileId, retained, owner);
+  if (mode === "acknowledge" && outcome === "failed" && typeof value === "function") {
+    // Unsaved text may exceed quota. Recheck the submitted revision against the last save.
+    const persisted = drafts.loadAll().find((draft) => draft.key === draftKey)?.value;
+    if (!persisted) return next;
+    const acknowledgement = value(persisted);
+    if (Object.keys(acknowledgement).length) {
+      drafts.save(draftKey, retainedDraft(applyDraftUpdate(persisted, acknowledgement)));
+    }
+  }
   return next;
 }
 
