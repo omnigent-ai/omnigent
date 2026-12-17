@@ -311,7 +311,9 @@ async def test_the_server_registers_the_provider_for_its_lifetime(
     )
     launch = await _launch_text(conversation.id)
     provider_less = await _launch_text("conv_never_initialized")
-    noted = with_update_channel_note(expected, conversation.id)
+    noted = with_update_channel_note(
+        expected, str(runner_instructions.session_instructions_nonce(conversation.id))
+    )
     assert launch == (f"{provider_less}\n\n{noted}" if enabled else provider_less)
 
 

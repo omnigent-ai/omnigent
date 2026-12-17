@@ -4004,12 +4004,11 @@ async def _persist_external_conversation_item_unlocked(
             and router is not None
             and router.runner_has_capability(conv.runner_id, CAP_PROJECT_INSTRUCTION_NOTICE)
         )
-        text_normalizer = normalize_person_text if notice_runner else None
-        # Normalized off the loop; entries queued meanwhile are filled on first match.
-        echo_forms = (
-            await asyncio.to_thread(pending_inputs.prepare_echo, session_id, text, text_normalizer)
-            if text_normalizer is not None
-            else None
+        # Both sides are always compared defused: normalizing is idempotent, so the match
+        # holds whether or not the runner that defused the echo is still registered here.
+        text_normalizer = normalize_person_text
+        echo_forms = await asyncio.to_thread(
+            pending_inputs.prepare_echo, session_id, text, text_normalizer
         )
         matched = pending_inputs.resolve_matching_text(
             session_id,

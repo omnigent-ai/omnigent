@@ -1847,6 +1847,7 @@ async def test_claude_launch_gets_factory_text_without_the_prompt_block_note(
     session_id = "conv_claude_factory"
     monkeypatch.setattr(session_instructions, "_latest", {})
     monkeypatch.setattr(session_instructions, "_notice_servers", set())
+    monkeypatch.setattr(session_instructions, "_launch_nonce", {})
     session_instructions.remember_notice_server(session_id, True)
     mandate = notice.FACTORY_PROJECT_NOTICE_HEADING + "\nShip weekly."
     session_instructions.remember_session_instructions(session_id, mandate)
@@ -1860,7 +1861,8 @@ async def test_claude_launch_gets_factory_text_without_the_prompt_block_note(
     args = registry.launch_required_terminal.await_args.kwargs["spec"].args
     launch = Path(args[args.index("--append-system-prompt-file") + 1]).read_text()
     assert "Ship weekly." in launch
-    assert notice.session_nonce(session_id) not in launch
+    assert session_instructions.session_instructions_nonce(session_id) is None
+    assert "nonce=" not in launch
 
 
 @pytest.mark.parametrize("portable_skill", [True, False], ids=["portable-skill", "no-skills"])

@@ -40,6 +40,8 @@ def test_person_cannot_open_a_notice(tag: str, shape: str) -> None:
     assert json.dumps(content) == original
     neutral_text = notice.normalize_person_text(text)
     assert notice.strip_instructions_update(neutral_text) == (neutral_text, None)
+    # Idempotent, so a raw queued input and its defused echo compare equal.
+    assert notice.normalize_person_text(neutral_text) == neutral_text
 
 
 @pytest.mark.parametrize(

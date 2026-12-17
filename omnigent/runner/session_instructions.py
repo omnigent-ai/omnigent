@@ -17,6 +17,7 @@ next change, or at the session's next launch.
 from __future__ import annotations
 
 import itertools
+import secrets
 import threading
 from pathlib import Path
 
@@ -41,7 +42,9 @@ _prompt_channel: set[str] = set()
 # keyed by session, and the latest init for a session wins.
 _notice_servers: set[str] = set()
 # The session whose id named a transferred Claude process's launch nonce.
-_nonce_session: dict[str, str] = {}
+# Each prompt-channel launch's nonce, in memory only: a relaunch names a new one, so blocks
+# kept in a resumed history stop matching, and after a runner restart no block is sent.
+_launch_nonce: dict[str, str] = {}
 
 
 def remember_session_instructions(session_id: str, text: str | None) -> None:
@@ -77,7 +80,7 @@ def forget_session_instructions(session_id: str) -> None:
     _pending.pop(session_id, None)
     _prompt_channel.discard(session_id)
     _notice_servers.discard(session_id)
-    _nonce_session.pop(session_id, None)
+    _launch_nonce.pop(session_id, None)
 
 
 def remember_notice_server(session_id: str, supported: bool) -> None:
@@ -107,7 +110,7 @@ def remember_given_instructions(session_id: str, text: str | None) -> None:
 def remember_launched_instructions(session_id: str, text: str | None, *, prompt: bool) -> None:
     """Record a launch's text, and whether its process reads updates from the prompt."""
     remember_given_instructions(session_id, text)
-    _nonce_session.pop(session_id, None)
+    _launch_nonce.pop(session_id, None)
     if prompt:
         _prompt_channel.add(session_id)
     else:
@@ -120,8 +123,11 @@ def launch_session_instructions(session_id: str, *, prompt_channel: bool = True)
     """
     text = latest_session_instructions(session_id)
     supported = prompt_channel and session_id in _notice_servers
-    noted = with_update_channel_note(text, session_id) if supported else text
+    nonce = session_nonce(session_id, secrets.token_hex(16)) if supported else None
+    noted = with_update_channel_note(text, nonce) if nonce else text
     remember_launched_instructions(session_id, text, prompt=noted != text)
+    if nonce is not None and noted != text:
+        _launch_nonce[session_id] = nonce
     return noted
 
 
@@ -130,16 +136,19 @@ def uses_prompt_channel(session_id: str) -> bool:
     return session_id in _prompt_channel
 
 
-def session_instructions_nonce(session_id: str) -> str:
-    """The nonce the session's process was told at launch."""
-    return session_nonce(_nonce_session.get(session_id, session_id))
+def session_instructions_nonce(session_id: str) -> str | None:
+    """The nonce the session's process was told at launch, if this runner launched it."""
+    return _launch_nonce.get(session_id)
 
 
 def transfer_session_instructions(source_session_id: str, target_session_id: str) -> None:
     """Carry the launch record when the same Claude process changes sessions."""
     if target_session_id not in _latest and source_session_id in _latest:
         _latest[target_session_id] = _latest[source_session_id]
-    _nonce_session[target_session_id] = _nonce_session.get(source_session_id, source_session_id)
+    if source_session_id in _launch_nonce:
+        _launch_nonce[target_session_id] = _launch_nonce[source_session_id]
+    else:
+        _launch_nonce.pop(target_session_id, None)
     if source_session_id in _notice_servers:
         _notice_servers.add(target_session_id)
     if source_session_id in _prompt_channel:

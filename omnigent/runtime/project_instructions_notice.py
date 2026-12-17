@@ -124,23 +124,23 @@ def _install_key(data_dir: Path) -> bytes:
     return key
 
 
-def session_nonce(session_id: str, data_dir: Path | None = None) -> str:
-    """Derive a session's private nonce, the same after a runner restart."""
+def session_nonce(session_id: str, launch: str, data_dir: Path | None = None) -> str:
+    """Derive a nonce private to one launch of a session; *launch* is that launch's random id."""
     if data_dir is None:
         from omnigent.process_logging import data_dir as default_data_dir
 
         data_dir = default_data_dir()
-    return hmac.new(_install_key(data_dir), session_id.encode(), hashlib.sha256).hexdigest()[:32]
+    message = f"{session_id}\0{launch}".encode()
+    return hmac.new(_install_key(data_dir), message, hashlib.sha256).hexdigest()[:32]
 
 
-def with_update_channel_note(text: str | None, session_id: str) -> str | None:
-    """Append the note naming this session's nonce when a launch carries Factory project text.
+def with_update_channel_note(text: str | None, nonce: str) -> str | None:
+    """Append the note naming the launch's nonce when a launch carries Factory project text.
 
     Other launch text, such as a fork environment's, is returned unchanged.
     """
     if not text or _FACTORY_TEXT.search(text) is None:
         return text or None
-    nonce = session_nonce(session_id)
     note = (
         "Omnigent may later send this session's current project instructions through its "
         "hidden per-turn or SessionStart context, or at the start of a user message inside "

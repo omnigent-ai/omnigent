@@ -40,7 +40,7 @@ def echo(text: str) -> SessionEventInput:
 @pytest.fixture
 async def stack(app: Any, db_uri: str, tmp_path: Any, monkeypatch: Any) -> Any:
     isolate_native_bridge_roots(tmp_path / "bridges", monkeypatch)
-    for state in ("_latest", "_given", "_pending", "_nonce_session"):
+    for state in ("_latest", "_given", "_pending", "_launch_nonce"):
         monkeypatch.setattr(instructions, state, {})
     for state in ("_prompt_channel", "_notice_servers"):
         monkeypatch.setattr(instructions, state, set())
@@ -115,9 +115,9 @@ async def run_turn(
 async def launch_and_edit(client: Any, session_id: str, mandate: str) -> None:
     instructions.remember_notice_server(session_id, True)
     instructions.remember_session_instructions(session_id, FACTORY + "Old mandate.")
-    assert notice.session_nonce(session_id) in await _native_startup_instructions(
-        None, None, session_id
-    )
+    launch = await _native_startup_instructions(None, None, session_id)
+    nonce = instructions.session_instructions_nonce(session_id)
+    assert nonce and nonce in launch
     refreshed = await client.post(
         f"/v1/sessions/{session_id}/instructions",
         json={"session_instructions": FACTORY + mandate},
@@ -143,7 +143,7 @@ async def test_update_rides_the_next_text_turn_and_leaves_the_echo(stack: Any) -
     pending_id = pending_inputs.record(session_id, person, stable_id="b" * 32)
     token = dispatched_token(session_id, pending_id)
     forwarded = (await run_turn(client, terminal, session_id, person, token))[0]["text"]
-    nonce = notice.session_nonce(session_id)
+    nonce = instructions.session_instructions_nonce(session_id)
     assert forwarded.startswith(f'<omnigent-project-instructions nonce="{nonce}"')
     assert notice.strip_instructions_update(forwarded) == ("Ship it.", token)
     assert instructions.session_instructions_update(session_id) is None
@@ -172,6 +172,12 @@ async def test_update_survives_a_cancel_then_revert(stack: Any) -> None:
     forwarded = (await run_turn(client, terminal, session_id, person, token))[0]["text"]
     assert "Old mandate." in forwarded and notice.strip_instructions_update(forwarded)[1] == token
     assert instructions.session_instructions_update(session_id) is None
+    # A relaunch names a new nonce, so a delivered block kept in resumed history is stale.
+    old_nonce = instructions.session_instructions_nonce(session_id)
+    relaunch = await _native_startup_instructions(None, None, session_id)
+    new_nonce = instructions.session_instructions_nonce(session_id)
+    assert old_nonce and new_nonce and old_nonce != new_nonce
+    assert old_nonce in forwarded and old_nonce not in relaunch and new_nonce in relaunch
 
 
 @pytest.mark.parametrize(
@@ -194,7 +200,8 @@ async def test_no_block_unless_noted_and_stripped(
     instructions.remember_session_instructions(session_id, launched)
     launch = await _native_startup_instructions(None, None, session_id)
     noted = launched.startswith(FACTORY) and new_server
-    assert (notice.session_nonce(session_id) in launch) == noted
+    nonce = instructions.session_instructions_nonce(session_id)
+    assert (nonce is not None and nonce in launch) == noted
     instructions.remember_session_instructions(session_id, FACTORY + "New mandate.")
     person = [{"type": "input_text", "text": PERSON}]
     pending_id = pending_inputs.record(session_id, person) if queued else None
@@ -221,6 +228,8 @@ DEFUSED = notice.normalize_person_text(PERSON)
         pytest.param(False, None, "{dead}\n\nShip it.", None, False, id="no-capability-dead"),
         # The runner left this replica after dispatch (e.g. a direct echo after a reconnect).
         pytest.param(None, None, BLOCK, "Ship it.", True, id="capability-lost"),
+        # Its unenveloped, defused echo still matches only its own input.
+        pytest.param(None, None, DEFUSED, DEFUSED, True, id="capability-lost-unkeyed"),
         # A harness-changed echo stays unsettled, but its nonce never reaches the transcript.
         pytest.param(True, None, "{block}\n\nShip it!", "Ship it!", False, id="drifted"),
         pytest.param(True, "queued", BLOCK, "Ship it.", True, id="queued-twin"),
@@ -304,8 +313,7 @@ async def test_a_dead_tokens_block_is_still_stripped(
         token = "e" * 32
     if other:
         other_id = pending_inputs.record(session_id, [{"type": "input_text", "text": other}])
-    nonce = notice.session_nonce(session_id)
-    text = notice.instructions_update_block("New mandate.", nonce, token) + "\n\nShip it."
+    text = notice.instructions_update_block("New mandate.", "d" * 32, token) + "\n\nShip it."
     for _ in range(2 if end == "late-duplicate" else 1):
         item_id = await _persist_external_conversation_item(
             session_id, conversation, echo(text), store, enabled=False

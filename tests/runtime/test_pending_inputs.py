@@ -26,7 +26,9 @@ route tests; this file tests the module in isolation.
 from __future__ import annotations
 
 import logging
+import threading
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
@@ -363,16 +365,44 @@ def test_resolve_matching_text_normalizes_each_queued_entry_once() -> None:
 
     def normalizer(text: str) -> str:
         normalized.append(text)
-        return text
+        return text.lower()
 
-    for text in ("one", "two", "three"):
-        pending_inputs.record("conv_a", [_text_block(text)])
-    for text in ("one", "two", "three", "four"):
+    ids = [
+        pending_inputs.record("conv_a", [_text_block(text)]) for text in ("One", "Two", "Three")
+    ]
+    matches = [
         pending_inputs.resolve_matching_text(
             "conv_a", text, hold=True, report_ambiguity=True, text_normalizer=normalizer
-        )
+        ).matched
+        for text in ("ONE", "two", "three", "four")
+    ]
 
-    assert sorted(normalized) == sorted(["one", "two", "three"] * 2 + ["four"])
+    assert sorted(normalized) == sorted(["One", "Two", "Three", "ONE", "two", "three", "four"])
+    assert [match.pending_id if match else None for match in matches] == [*ids, None]
+    # Each match is held for its persist, so none is left for a later echo.
+    assert pending_inputs.pending_ids("conv_a") == []
+    assert [entry["pending_id"] for entry in pending_inputs.snapshot_for("conv_a")] == ids
+
+
+def test_an_entry_queued_while_its_echo_is_prepared_is_left_for_later() -> None:
+    """Inputs queue before dispatch, so one queued after the echo arrived isn't its source."""
+    threads: list[threading.Thread] = []
+
+    def normalizer(text: str) -> str:
+        threads.append(threading.current_thread())
+        return text
+
+    older = pending_inputs.record("conv_a", [_text_block("Older.")])
+    with ThreadPoolExecutor(1) as pool:
+        forms = pool.submit(pending_inputs.prepare_echo, "conv_a", "Ship it.", normalizer).result()
+    late = pending_inputs.record("conv_a", [_text_block("Ship it.")])
+    matched = pending_inputs.resolve_matching_text(
+        "conv_a", "Ship it.", hold=True, text_normalizer=normalizer, echo_forms=forms
+    )
+
+    assert matched.matched is None
+    assert pending_inputs.pending_ids("conv_a") == [older, late]
+    assert threads and threading.current_thread() not in threads
 
 
 def test_resolve_matching_text_leaves_entries_when_no_text_matches() -> None:

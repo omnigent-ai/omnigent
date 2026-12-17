@@ -8222,12 +8222,16 @@ def create_runner_app(
                 if instructions_update and not hidden:
                     # The server names this input's echo token only when it can strip the block.
                     token = body.get(PROJECT_INSTRUCTION_NOTICE_TURN_KEY)
-                    if noted and isinstance(token, str) and re.fullmatch(r"[0-9a-f]{32}", token):
+                    nonce = session_instructions_nonce(conv_id)
+                    if (
+                        noted
+                        and nonce is not None
+                        and isinstance(token, str)
+                        and re.fullmatch(r"[0-9a-f]{32}", token)
+                    ):
                         prompt_content = with_instructions_update(
                             event_body.get("content"),
-                            instructions_update_block(
-                                instructions_update, session_instructions_nonce(conv_id), token
-                            ),
+                            instructions_update_block(instructions_update, nonce, token),
                         )
                     if prompt_content is None or prompt_content is event_body.get("content"):
                         # Pending until a text-only turn whose echo the server strips.

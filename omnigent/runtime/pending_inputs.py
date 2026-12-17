@@ -1053,6 +1053,7 @@ class EchoForms:
 
     needle: str
     marker_needles: dict[int, str]
+    prepared: frozenset[str]
 
 
 def prepare_echo(
@@ -1067,7 +1068,8 @@ def prepare_echo(
         return _collapse_whitespace(text_normalizer(value))
 
     with _lock:
-        queued = list((_pending.get(conversation_id) or {}).values())
+        queued_by_id = dict(_pending.get(conversation_id) or {})
+        queued = list(queued_by_id.values())
         missing = [entry for entry in queued if text_normalizer not in entry.comparable_texts]
         counts = {_attachment_count(entry.content) for entry in queued} - {0}
     for entry in missing:
@@ -1075,7 +1077,7 @@ def prepare_echo(
         with _lock:
             entry.comparable_texts.setdefault(text_normalizer, form)
     markers = {count: comparable(_strip_generated_markers(text, count)) for count in counts}
-    return EchoForms(comparable(text), markers)
+    return EchoForms(comparable(text), markers, frozenset(queued_by_id))
 
 
 def resolve_matching_text(
@@ -1138,8 +1140,7 @@ def resolve_matching_text(
         return _collapse_whitespace(text_normalizer(value) if text_normalizer else value)
 
     def entry_text(entry: _Entry) -> str:
-        # An entry queued after prepare_echo is normalized here, under _lock, bounded by the
-        # 10 MiB session-event body cap (MAX_SESSION_EVENT_REQUEST_BYTES).
+        # With echo_forms, every candidate was filled off the loop by prepare_echo.
         if (cached := entry.comparable_texts.get(text_normalizer)) is None:
             cached = comparable_text(_content_text(entry.content))
             entry.comparable_texts[text_normalizer] = cached
@@ -1163,6 +1164,10 @@ def resolve_matching_text(
         if entries is None:
             return MatchedDrain(matched=None, skipped=[])
         candidates = list(entries.items() if shell_command else _active_entries(entries, now))
+        if echo_forms is not None:
+            # An input is queued before its dispatch, so one queued after its echo arrived
+            # can't be its source; skipping it keeps its normalization off the loop.
+            candidates = [(pid, entry) for pid, entry in candidates if pid in echo_forms.prepared]
         if notice_token is not None:
             candidates = [
                 (pid, entry) for pid, entry in candidates if entry.notice_token == notice_token
