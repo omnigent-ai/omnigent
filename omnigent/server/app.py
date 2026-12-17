@@ -7039,6 +7039,10 @@ def create_app(
                 return None
         return _runner_owner_from_bound_sessions(conversation_store, runner_id)
 
+    def _liveness_write_coalescing_enabled() -> bool:
+        # Read on every ping, so the flag turns on and off without a restart.
+        return app.state.feature_flags.enabled(Feature.LIVENESS_WRITE_COALESCING)
+
     # WS tunnel endpoint for runners (RUNNER.md §2-3).
     app.include_router(
         create_runner_tunnel_router(
@@ -7055,6 +7059,7 @@ def create_app(
             mint_managed_runner_token=(
                 _mint_managed_runner_token if runner_account_store is not None else None
             ),
+            coalesce_liveness_writes=_liveness_write_coalescing_enabled,
         ),
         prefix="/v1",
         tags=["runners"],
@@ -7107,6 +7112,7 @@ def create_app(
                     if resolved_feature_flags.enabled(Feature.CHROME_BROWSER)
                     else None
                 ),
+                coalesce_liveness_writes=_liveness_write_coalescing_enabled,
             ),
             prefix="/v1",
             tags=["hosts"],

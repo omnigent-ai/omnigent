@@ -143,6 +143,7 @@ def _tunnel_route_app(
     auth_provider: AuthProvider | None = None,
     resolve_managed_runner_owner: Callable[[str], str | None] | None = None,
     admit_managed_runner: Callable[[str], bool] | None = None,
+    coalesce_liveness_writes: Callable[[], bool] | bool = False,
 ) -> TunnelRouteApp:
     """Create a minimal app containing only the runner tunnel route.
 
@@ -154,6 +155,7 @@ def _tunnel_route_app(
     :param resolve_managed_runner_owner: Optional ``runner_id -> owner``
         resolver for server-managed sandbox runners (binding-token auth,
         no user session). ``None`` disables the managed-runner lookup.
+    :param coalesce_liveness_writes: The route's ``liveness_write_coalescing`` gate.
     :returns: The FastAPI app and registry owned by its route.
     """
     registry = TunnelRegistry()
@@ -166,6 +168,7 @@ def _tunnel_route_app(
             auth_provider=auth_provider,
             resolve_managed_runner_owner=resolve_managed_runner_owner,
             admit_managed_runner=admit_managed_runner,
+            coalesce_liveness_writes=coalesce_liveness_writes,
         ),
         prefix="/v1",
     )
@@ -2276,15 +2279,13 @@ async def test_mint_token_endpoint_header_mode_unsupported_returns_400() -> None
 async def test_ping_loop_restamps_runner_liveness(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The per-connection ping loop re-stamps ``runner_last_seen``.
+    """The ping loop re-stamps ``runner_last_seen`` on every ping while coalescing is off.
 
-    Runner liveness is refreshed from the tunnel's own ping loop (not a
-    central lifespan sweep) so the write runs inside the handler's
-    ``workspace_scope`` — the same reason the host tunnel heartbeats from
-    its ping loop. Here we shrink the ping interval and lift the miss
-    threshold (so the loop never declares the runner dead), wire a
-    recording live-state store, and assert the loop stamps this runner's
-    id within a couple of intervals.
+    Liveness is refreshed from the tunnel's own ping loop (not a central lifespan
+    sweep) so the write runs inside the handler's ``workspace_scope``. The
+    ``liveness_write_coalescing`` gate is read on every ping: turning it on mid
+    connection stops the per-ping writes inside the refresh interval, and turning it
+    off resumes them, with no reconnect.
 
     :returns: None.
     """
@@ -2296,31 +2297,102 @@ async def test_ping_loop_restamps_runner_liveness(
     monkeypatch.setattr(tunnel_mod, "PING_MISS_THRESHOLD", 100_000)
 
     touches: list[list[str]] = []
+    coalescing = False
 
     class _RecordingStore:
         def touch_runner_liveness(self, runner_ids: list[str], now: int) -> None:
             del now
             touches.append(runner_ids)
 
+    async def after_pings(count: int) -> int:
+        """Wait for *count* pings to reach the runner, then for their stamps to land."""
+        received = 0
+        while received < count:
+            output = await communicator.receive_output(timeout=budget(1.0))
+            if output.get("text") and isinstance(decode_frame(output["text"]), PingFrame):
+                received += 1
+        # A ping's stamp is queued before the ping is sent; the single writer drains in order.
+        await asyncio.to_thread(session_live_state.submit("drain", lambda: None).result, 10)
+        return len(touches)
+
     session_live_state.configure(_RecordingStore())  # type: ignore[arg-type]
-    route_app = _tunnel_route_app()
+    route_app = _tunnel_route_app(coalesce_liveness_writes=lambda: coalescing)
     communicator = await _connect_route(route_app.app, _TUNNEL_PATH)
     try:
         await _send_hello(communicator, route_app.registry)
-        # The loop should re-stamp within a couple of shortened intervals.
-        # A recorded touch means the executor already applied the write
-        # (the recording store appends inside the store call), so the poll
-        # loop breaking is itself the completion signal — no drain needed.
-        deadline = asyncio.get_event_loop().time() + 2.0
-        while not touches and asyncio.get_event_loop().time() < deadline:
-            await asyncio.sleep(0.02)
-        assert touches, "ping loop never re-stamped runner liveness"
+        # Off: the connect stamp, then one write per ping.
+        assert await after_pings(3) >= 1 + 3
+
+        coalescing = True
+        # The first ping after the switch may have read the gate before it.
+        before = await after_pings(1)
+        # Ten pings, all inside the real refresh interval of the last write.
+        assert await after_pings(10) == before
+
+        coalescing = False
+        resumed_from = await after_pings(1)
+        assert await after_pings(3) == resumed_from + 3
         assert all(ids == [_RUNNER_ID] for ids in touches)
     finally:
         await communicator.send_input({"type": "websocket.disconnect", "code": 1000})
         with contextlib.suppress(asyncio.TimeoutError):
             await communicator.wait(timeout=budget(1.0))
         session_live_state.configure(None)
+
+
+@pytest.mark.parametrize("case", ["retry", "stale-session", "outlives-interval"])
+async def test_wait_for_next_ping_settles_writes_as_they_land(
+    monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """The wait settles each write as it lands, and keeps one that outlives the interval.
+
+    A failure settled mid-interval queues its retry, which is waited on too. A stale
+    session stops settling. A write still in flight at the deadline stays pending
+    for the next interval. The wait always lasts one ping interval.
+    """
+    from concurrent.futures import Future
+
+    import omnigent.server.routes.runner_tunnel as tunnel_mod
+
+    monkeypatch.setattr(tunnel_mod, "PING_INTERVAL_S", 0.2)
+    loop = asyncio.get_running_loop()
+    first: Future[bool | None] = Future()
+    retry: Future[bool | None] = Future()
+    if case != "outlives-interval":
+        loop.call_later(0.02, first.set_result, None)
+
+    class _Refresher:
+        def __init__(self) -> None:
+            self.pending: Future[bool | None] | None = first
+            self.settled: list[bool | None] = []
+
+        def settle(self) -> None:
+            assert self.pending is not None and self.pending.done()
+            self.settled.append(self.pending.result())
+            if self.pending is first:
+                loop.call_later(0.02, retry.set_result, True)
+                self.pending = retry
+            else:
+                self.pending = None
+
+    class _Registry:
+        def seconds_since_last_frame(self, session: object) -> float | None:
+            return None if case == "stale-session" else 0.0
+
+    refresher = _Refresher()
+    started = loop.time()
+    await tunnel_mod._wait_for_next_ping(
+        refresher,  # type: ignore[arg-type]
+        object(),  # type: ignore[arg-type]
+        _Registry(),  # type: ignore[arg-type]
+    )
+    assert loop.time() - started >= 0.19
+    if case == "retry":
+        assert refresher.settled == [None, True] and refresher.pending is None
+    elif case == "stale-session":
+        assert refresher.settled == [] and refresher.pending is first
+    else:
+        assert refresher.settled == [] and refresher.pending is first and not first.done()
 
 
 @pytest.mark.parametrize("retire_during_timeout", [False, True], ids=["timeout", "retire-race"])

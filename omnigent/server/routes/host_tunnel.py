@@ -104,7 +104,13 @@ from omnigent.runner.transports.ws_tunnel.frames import (
     encode_frame,
 )
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
-from omnigent.server.feature_flags import HarnessInstallGate, harness_install_enabled
+from omnigent.server.feature_flags import (
+    DeploymentGate,
+    Feature,
+    HarnessInstallGate,
+    deployment_gate_enabled,
+    harness_install_enabled,
+)
 from omnigent.server.host_registry import (
     HostConnection,
     HostRegistry,
@@ -113,7 +119,7 @@ from omnigent.server.host_registry import (
     update_harness_accounts,
 )
 from omnigent.server.tunnel_handshake import receive_tunnel_hello
-from omnigent.stores.host_store import HostNameConflictError, HostStore
+from omnigent.stores.host_store import HOST_LIVENESS_TTL_S, HostNameConflictError, HostStore
 
 if TYPE_CHECKING:
     from omnigent.runner.chrome_browser_profile import ChromeBrowserProfileSetup
@@ -125,6 +131,9 @@ SUPPORTED_FRAME_PROTOCOL_MAJOR = 1
 PING_INTERVAL_S = 30.0
 PING_MISS_THRESHOLD = 3
 _HEARTBEAT_FAILURE_LOG_INTERVAL_S = 60.0
+# Persist a routine heartbeat at most this often: every other ping, so a live
+# host's last-seen stays about two pings old, well inside the TTL.
+HOST_HEARTBEAT_REFRESH_S = HOST_LIVENESS_TTL_S // 2
 # Per phase: persistence/workers, diagnostics and notification total at most 15s.
 _DISCONNECT_CLEANUP_TIMEOUT_S = 5.0
 _HARNESS_ACCOUNT_PROBE_TIMEOUT_S = 30.0
@@ -189,6 +198,7 @@ def create_host_tunnel_router(
     harness_install: HarnessInstallGate = False,
     sandbox_config: ManagedSandboxDeployment | None = None,
     chrome_profile_setup: ChromeBrowserProfileSetup | None = None,
+    coalesce_liveness_writes: DeploymentGate = False,
 ) -> APIRouter:
     """Build the router hosting the ``/hosts/{id}/tunnel`` WS endpoint.
 
@@ -239,6 +249,7 @@ def create_host_tunnel_router(
     :param chrome_profile_setup: The Chrome browser profile setup sent once on
         connect to hosts advertising ``CAP_CHROME_PROFILE_SETUP``. ``None``
         sends nothing, so hosts fall back to their own environment.
+    :param coalesce_liveness_writes: Live ``liveness_write_coalescing`` gate.
     :returns: A FastAPI router with the host tunnel endpoint.
     """
     from omnigent.server.auth import local_single_user_enabled
@@ -594,6 +605,7 @@ def create_host_tunnel_router(
                         connection_id=frame.connection_id,
                         managed_token=managed_token,
                         token_ttl_s=managed_token_ttl_s,
+                        coalesce_writes=coalesce_liveness_writes,
                     ),
                     name=f"host-heartbeat:{host_id}",
                 )
@@ -1544,18 +1556,38 @@ async def _heartbeat_loop(
     connection_id: str | None = None,
     managed_token: str | None = None,
     token_ttl_s: int | None = None,
+    coalesce_writes: DeploymentGate = False,
 ) -> None:
-    """Persist liveness off the ping loop; renew tokens halfway through their TTL."""
+    """Persist liveness off the ping loop; renew tokens halfway through their TTL.
+
+    With the live ``liveness_write_coalescing`` gate on, a routine heartbeat
+    within :data:`HOST_HEARTBEAT_REFRESH_S` of the last successful one is
+    skipped, and a failed write is retried once at once, re-armed by the next
+    success. A due token renewal always writes.
+    """
     failure_count = 0
     last_failure_log_at = 0.0
     next_token_renewal_at = 0.0
+    last_heartbeat_at: float | None = None
+    retry_armed = True
+    retry_now = False
     heartbeat_cancelled = threading.Event()
     while True:
-        await requested.wait()
+        if not retry_now:
+            await requested.wait()
+        retry_now = False
         requested.clear()
         started_at = time.monotonic()
         renewal_started_at = monotonic()
         renewal_ttl_s = token_ttl_s if renewal_started_at >= next_token_renewal_at else None
+        coalescing = deployment_gate_enabled(coalesce_writes, Feature.LIVENESS_WRITE_COALESCING)
+        if (
+            coalescing
+            and renewal_ttl_s is None
+            and last_heartbeat_at is not None
+            and renewal_started_at - last_heartbeat_at < HOST_HEARTBEAT_REFRESH_S
+        ):
+            continue
         try:
             # A late managed heartbeat must still match its live credential.
             if managed_token is not None:
@@ -1597,8 +1629,13 @@ async def _heartbeat_loop(
                     ),
                 )
                 last_failure_log_at = now
+            if coalescing:
+                # A skipped ping before this failure would leave the next one on the TTL.
+                retry_now, retry_armed = retry_armed, False
             continue
 
+        last_heartbeat_at = renewal_started_at
+        retry_armed = True
         if renewal_ttl_s is not None:
             next_token_renewal_at = renewal_started_at + renewal_ttl_s / 2
         if failure_count:

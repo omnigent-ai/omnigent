@@ -1868,10 +1868,138 @@ async def test_managed_token_authenticates_as_record_owner(
     assert host.sandbox_id == "sb-tunnel-1"
 
 
-async def test_managed_heartbeat_renews_only_when_due_and_retries_failure(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("coalescing", [False, True], ids=["flag-off", "flag-on"])
+@pytest.mark.parametrize("ping_delay_s", [0.0, 2.0], ids=["on-time", "late-pings"])
+@pytest.mark.parametrize(
+    ("failures", "failure_s"),
+    [(0, 0.0), (1, 0.0), (1, 14.0), (100, 0.0)],
+    ids=["no-failure", "one-failure", "one-slow-failure", "outage"],
+)
+async def test_heartbeat_coalesces_routine_writes_but_keeps_a_live_host_fresh(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    coalescing: bool,
+    ping_delay_s: float,
+    failures: int,
+    failure_s: float,
 ) -> None:
-    """Routine heartbeats skip renewal, and a failed renewal remains due."""
+    """Coalesced heartbeats keep a live host fresh after one failed write, without extra load.
+
+    Requests arrive on each ping. From ping 5, the next ``failures`` writes fail,
+    each taking ``failure_s`` seconds. Freshness is checked at every request and
+    every write attempt, the oldest points the persisted heartbeat reaches. With
+    ``liveness_write_coalescing`` off, every request writes and nothing retries early.
+    """
+    import omnigent.server.routes.host_tunnel as tunnel_mod
+    from omnigent.stores.host_store import HOST_LIVENESS_TTL_S
+
+    clock = 0.0
+    monkeypatch.setattr(tunnel_mod, "monotonic", lambda: clock)
+
+    async def run_inline(
+        func: Callable[..., object], /, *args: object, **kwargs: object
+    ) -> object:
+        return func(*args, **kwargs)
+
+    # Inline writes let each request's outcome settle before the clock moves on.
+    monkeypatch.setattr(tunnel_mod.asyncio, "to_thread", run_inline)
+    writes: list[float] = []
+    attempts = 0
+    stale_at: list[float] = []
+    failing = False
+    remaining_failures = failures
+
+    def check_fresh() -> None:
+        if writes and clock - writes[-1] >= HOST_LIVENESS_TTL_S:
+            stale_at.append(clock)
+
+    def heartbeat(host_id: str) -> None:
+        nonlocal attempts, clock, remaining_failures
+        assert host_id == _HOST_ID
+        attempts += 1
+        check_fresh()
+        if failing and remaining_failures:
+            remaining_failures -= 1
+            clock += failure_s
+            check_fresh()
+            raise RuntimeError("temporary heartbeat failure")
+        writes.append(clock)
+
+    store = HostStore(db_uri)
+    monkeypatch.setattr(store, "heartbeat", heartbeat)
+    requested = asyncio.Event()
+    task = asyncio.create_task(
+        tunnel_mod._heartbeat_loop(
+            requested, host_id=_HOST_ID, host_store=store, coalesce_writes=lambda: coalescing
+        )
+    )
+    interval = tunnel_mod.PING_INTERVAL_S + ping_delay_s
+    pings = 20
+    try:
+        for ping in range(1, pings + 1):
+            clock = interval * ping
+            failing = ping >= 5
+            check_fresh()
+            requested.set()
+            for _ in range(100):
+                if not requested.is_set():
+                    break
+                await asyncio.sleep(0)
+            assert not requested.is_set(), "heartbeat loop stopped consuming requests"
+            await asyncio.sleep(0)
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+    if not coalescing:
+        assert attempts == pings
+    # Even in an outage, attempts stay within one per ping plus a single early retry.
+    assert attempts <= pings + 1
+    if failures < 100:
+        assert stale_at == [], (writes, stale_at)
+    if coalescing and failures == 0:
+        assert attempts < 15, "routine heartbeats were not coalesced"
+
+
+# Each step: clock, whether the write fails, the TTL it renews (``"skip"``: no write),
+# and whether a ping requests it (``False``: the loop's own retry of the failure before).
+_MANAGED_HEARTBEATS_FLAG_OFF = [
+    (100, False, 600, True),
+    (100, False, None, True),
+    (399, False, None, True),
+    (400, True, 600, True),
+    (400, False, 600, True),
+    (699, False, None, True),
+    (700, False, 600, True),
+]
+_MANAGED_HEARTBEATS_FLAG_ON = [
+    (100, False, 600, True),
+    (120, False, "skip", True),
+    (150, False, None, True),
+    (380, False, None, True),
+    # Renewal is due 20 s after the last heartbeat: it bypasses the refresh window.
+    (400, True, 600, True),
+    (400, False, 600, False),
+    (420, False, "skip", True),
+    (699, False, None, True),
+    (700, False, 600, True),
+]
+
+
+@pytest.mark.parametrize(
+    "steps",
+    [_MANAGED_HEARTBEATS_FLAG_OFF, _MANAGED_HEARTBEATS_FLAG_ON],
+    ids=["flag-off", "flag-on"],
+)
+async def test_managed_heartbeat_renews_only_when_due_and_retries_failure(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, steps: list[tuple[int, bool, object, bool]]
+) -> None:
+    """Routine heartbeats skip renewal, and a failed renewal remains due.
+
+    With ``liveness_write_coalescing`` on, routine heartbeats inside the refresh
+    window are skipped, a due renewal still writes, and a failed one retries at once.
+    """
     import omnigent.server.routes.host_tunnel as tunnel_mod
 
     clock = 100.0
@@ -1891,32 +2019,41 @@ async def test_managed_heartbeat_renews_only_when_due_and_retries_failure(
         observed_at: int,
         cancelled: Callable[[], bool],
     ) -> None:
+        nonlocal fail
         assert host_id == _HOST_ID
         assert observed_at == int(clock)
         assert not cancelled()
         try:
             if fail:
+                fail = False
                 raise RuntimeError("temporary renewal failure")
         finally:
             loop.call_soon_threadsafe(completed.put_nowait, (managed_token, token_ttl_s))
 
     monkeypatch.setattr(store, "heartbeat", heartbeat)
+    coalescing = steps is _MANAGED_HEARTBEATS_FLAG_ON
     task = asyncio.create_task(
         tunnel_mod._heartbeat_loop(
-            requested, host_id=_HOST_ID, host_store=store, managed_token="token", token_ttl_s=600
+            requested,
+            host_id=_HOST_ID,
+            host_store=store,
+            managed_token="token",
+            token_ttl_s=600,
+            coalesce_writes=coalescing,
         )
     )
     try:
-        for clock, fail, expected_ttl in [
-            (100, False, 600),
-            (100, False, None),
-            (399, False, None),
-            (400, True, 600),
-            (400, False, 600),
-            (699, False, None),
-            (700, False, 600),
-        ]:
-            requested.set()
+        for clock, fail, expected_ttl, request in steps:
+            if request:
+                requested.set()
+            if expected_ttl == "skip":
+                for _ in range(100):
+                    if not requested.is_set():
+                        break
+                    await asyncio.sleep(0)
+                await asyncio.sleep(0.05)
+                assert completed.empty(), "a heartbeat inside the refresh window was written"
+                continue
             assert await asyncio.wait_for(completed.get(), timeout=budget(1.0)) == (
                 "token",
                 expected_ttl,
