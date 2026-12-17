@@ -277,6 +277,35 @@ describe("isSystemUserContent", () => {
     expect(isSystemUserContent(text("what's the weather?"))).toBe(false);
   });
 
+  it("stops reading a multipart prompt once ordinary text rules out a marker", () => {
+    let tailReads = 0;
+    const content: MessageContentBlock[] = [
+      ...text(" \n"),
+      ...text("  Explain this notice: "),
+      {
+        type: "input_text",
+        get text() {
+          tailReads += 1;
+          return "[System: timer t1 fired]";
+        },
+      },
+    ];
+    expect(isSystemUserContent(content)).toBe(false);
+    expect(tailReads).toBe(0);
+  });
+
+  it("recognizes a split header after blank blocks and a split attachment label", () => {
+    const content: MessageContentBlock[] = [
+      ...text(" \n"),
+      { type: "output_text", text: "ignored" },
+      ...text("  [Att"),
+      ...text("ached file: notes.txt] [Sys"),
+      ...text("tem: timer t1 fired]\nnote"),
+    ];
+    expect(isSystemUserContent(content)).toBe(true);
+    expect(isSystemUserContent([...content, { type: "input_file", file_id: "f1" }])).toBe(false);
+  });
+
   it("still sees the marker after stripping an [Attached: …] prefix", () => {
     // The bubble render strips attachment markers before showing text, so the
     // predicate must too — otherwise the leading marker would hide the header.

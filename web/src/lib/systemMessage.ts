@@ -253,15 +253,19 @@ export function withoutAttachedMarkers(text: string): string {
  * :returns: ``true`` for a system marker, ``false`` for a real user message.
  */
 export function isSystemUserContent(content: MessageContentBlock[]): boolean {
-  const hasAttachments = content.some((c) => c.type === "input_image" || c.type === "input_file");
-  if (hasAttachments) return false;
-  const text = withoutAttachedMarkers(
-    content
-      .filter(isTextBlock)
-      .map((c) => c.text)
-      .join(""),
-  );
-  return parseSystemMessage(text) !== null;
+  let text = "";
+  for (const block of content) {
+    if (block.type === "input_image" || block.type === "input_file") return false;
+    if (!isTextBlock(block)) continue;
+    if (text === "") {
+      // Every system header and every removable attachment label starts with "[".
+      text = block.text.trimStart();
+      if (text && !text.startsWith("[")) return false;
+    } else {
+      text += block.text;
+    }
+  }
+  return text !== "" && parseSystemMessage(withoutAttachedMarkers(text)) !== null;
 }
 
 /**
