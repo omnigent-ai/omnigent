@@ -100,6 +100,7 @@ def _optional_spec_failure(error: Exception) -> bool:
     status = getattr(getattr(error, "response", None), "status_code", None)
     if isinstance(error, OSError) and isinstance(status, int):
         return status >= 500 or status in (408, 429)
+    # Generic ValueError can mean invalid artifact/cache configuration, not bundle content.
     return isinstance(
         error,
         (
@@ -109,7 +110,6 @@ def _optional_spec_failure(error: Exception) -> bool:
             EOFError,
             yaml.YAMLError,
             KeyError,
-            ValueError,
             ImportError,
             OSError,
         ),

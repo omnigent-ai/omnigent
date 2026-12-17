@@ -969,6 +969,9 @@ async def test_follow_up_input_source_requires_a_known_ordered_harness(
         "volume_invalid",
         "database",
         "cipher",
+        "invalid_artifact_key",
+        "unsafe_cache_path",
+        "invalid_bundle",
     ],
 )
 async def test_cold_artifact_failure_only_falls_back_for_availability(
@@ -989,6 +992,7 @@ async def test_cold_artifact_failure_only_falls_back_for_availability(
     from omnigent.factory.ticket_store import EventActor, TicketChange
     from omnigent.runtime.agent_cache import AgentCache
     from tests._helpers.factory_followups import saved_ticket_digest
+    from tests._helpers.session import bundle_files
 
     app, client = client_for("factory")
     factory = app.state.factory
@@ -1035,35 +1039,53 @@ async def test_cold_artifact_failure_only_falls_back_for_availability(
         "database": OperationalError("query", {}, RuntimeError("offline")),
         "cipher": EnvelopeCipherUnavailableError("offline"),
     }
-    error = errors[failure]
+    error = errors.get(failure)
     reads = []
 
     def unavailable(key):
         reads.append(key)
+        assert error is not None
         raise error
 
     # A fresh cache exercises the real load_spec -> artifact get boundary.
-    monkeypatch.setattr(
-        factory, "agent_cache", AgentCache(factory.artifact_store, tmp_path / "cold-cache")
-    )
-    monkeypatch.setattr(factory.artifact_store, "get", unavailable)
+    cache_dir = tmp_path / "cold-cache"
+    monkeypatch.setattr(factory, "agent_cache", AgentCache(factory.artifact_store, cache_dir))
+    if failure == "invalid_artifact_key":
+        factory.agent_store.update(agent["id"], bundle_location="")
+    elif failure == "invalid_bundle":
+        factory.artifact_store.put(
+            "invalid-spec", bundle_files({"config.yaml": b"spec_version: 99\nname: invalid\n"})
+        )
+        factory.agent_store.update(agent["id"], bundle_location="invalid-spec")
+    elif failure == "unsafe_cache_path":
+        cache_dir.mkdir()
+        outside = tmp_path / "outside-cache"
+        outside.mkdir()
+        (cache_dir / agent["id"]).symlink_to(outside, target_is_directory=True)
+    else:
+        monkeypatch.setattr(factory.artifact_store, "get", unavailable)
     arguments = {
         "title": "Follow-up",
         "source_ticket_id": source["id"],
         "source_event_id": event.id,
     }
-    if failure.endswith("unavailable"):
+    if failure.endswith("unavailable") or failure == "invalid_bundle":
         result = tickets.create_ticket(factory, caller, **arguments)
         assert result["requested_by"] == result["owner_id"] == caller.user_id
         created = factory.tickets.list_events(project_id, result["id"], limit=1).items[0]
         assert created.actor == caller.actor
         assert created.payload["follow_up_for"] == "caller"
     else:
-        with pytest.raises(type(error)) as raised:
+        with pytest.raises(type(error) if error is not None else ValueError) as raised:
             tickets.create_ticket(factory, caller, **arguments)
-        assert raised.value is error
+        if error is not None:
+            assert raised.value is error
+        else:
+            assert str(raised.value).startswith(
+                "invalid artifact key" if failure == "invalid_artifact_key" else "unsafe agent id"
+            )
         assert len(factory.tickets.list_tickets(project_id).items) == 1
-    assert len(reads) == 1
+    assert len(reads) == int(error is not None)
 
 
 @pytest.mark.asyncio
