@@ -1024,7 +1024,8 @@ def _leave_family(session: Session, family_id: str, member_ids: list[str]) -> No
     )
 
 
-# With bounded reads on: ids bound per ``IN (...)`` read, so a long id list is read in batches.
+# With bounded reads on: index keys one ``IN (...)`` read may look up, counting every
+# combination when a statement filters several IN lists on one index.
 _ID_READ_BATCH_SIZE = 500
 
 
@@ -1035,13 +1036,15 @@ def _read_in_id_batches(
     *,
     bounded: bool,
     extra_binds: int = 0,
+    keys_per_id: int = 1,
 ) -> list[Any]:
     """
     Run *read_batch* over *ids*: once with all of them, or in bounded batches.
 
     With *bounded* off this is the legacy single statement over *ids* as given.
-    With it on, unique ids are read in batches of at most
-    :data:`_ID_READ_BATCH_SIZE`, shrunk to fit the dialect's bind ceiling.
+    With it on, unique ids are read in batches whose index lookups (ids times
+    *keys_per_id*) stay within :data:`_ID_READ_BATCH_SIZE`, shrunk to fit the
+    dialect's bind ceiling.
 
     :param session: The session *read_batch* executes on.
     :param ids: Ids to read, e.g. ``["conv_a", "conv_b"]``.
@@ -1049,6 +1052,8 @@ def _read_in_id_batches(
     :param bounded: Whether bounded reads are on for this call.
     :param extra_binds: Binds each statement adds beyond the workspace and a
         few fixed values, e.g. the number of label keys.
+    :param keys_per_id: Values of a second ``IN`` list on the same index, e.g.
+        ``2`` for two label keys, so each id costs that many lookups.
     :returns: Every batch's rows, concatenated in batch order.
     """
     if not bounded:
@@ -1060,7 +1065,10 @@ def _read_in_id_batches(
     )
     batch_size = max(
         1,
-        min(_ID_READ_BATCH_SIZE, max_parameters - _ARM_STATEMENT_RESERVED_BINDS - extra_binds),
+        min(
+            _ID_READ_BATCH_SIZE // max(1, keys_per_id),
+            max_parameters - _ARM_STATEMENT_RESERVED_BINDS - extra_binds,
+        ),
     )
     rows: list[Any] = []
     for batch in batched(dict.fromkeys(ids), batch_size):
@@ -1096,24 +1104,38 @@ def _fetch_labels_bulk(
     if not conversation_ids or keys == ():
         return {}
 
-    def read_batch(batch: list[str]) -> Sequence[Any]:
-        params: dict[str, Any] = {
-            "workspace_id": current_workspace_id(),
-            "conversation_ids": batch,
-        }
-        statement = _SELECT_BULK_LABELS
-        if keys is not None:
-            statement = _SELECT_BULK_LABELS_WITH_KEYS
-            params["keys"] = list(keys)
-        return session.execute(statement, params).all()
+    def read(key_batch: list[str] | None) -> Callable[[list[str]], Sequence[Any]]:
+        def read_batch(batch: list[str]) -> Sequence[Any]:
+            params: dict[str, Any] = {
+                "workspace_id": current_workspace_id(),
+                "conversation_ids": batch,
+            }
+            statement = _SELECT_BULK_LABELS
+            if key_batch is not None:
+                statement = _SELECT_BULK_LABELS_WITH_KEYS
+                params["keys"] = key_batch
+            return session.execute(statement, params).all()
 
-    rows = _read_in_id_batches(
-        session,
-        conversation_ids,
-        read_batch,
-        bounded=bounded,
-        extra_binds=len(keys) if keys else 0,
-    )
+        return read_batch
+
+    if keys is None or not bounded:
+        rows = _read_in_id_batches(
+            session, conversation_ids, read(None if keys is None else list(keys)), bounded=bounded
+        )
+    else:
+        # Each (conversation_id, key) pair is one primary-key lookup, so long key lists
+        # split too, keeping ids times keys per statement within the batch budget.
+        keys_per_statement = min(len(keys), _ID_READ_BATCH_SIZE, _D1_MAX_BOUND_PARAMETERS // 2)
+        rows = []
+        for key_batch in batched(keys, keys_per_statement):
+            rows += _read_in_id_batches(
+                session,
+                conversation_ids,
+                read(list(key_batch)),
+                bounded=True,
+                extra_binds=len(key_batch),
+                keys_per_id=len(key_batch),
+            )
     out: dict[str, dict[str, str]] = {}
     for conv_id, key, value in rows:
         # Recovery pages opt into the expiry count; ordinary reads keep it private.
@@ -2356,6 +2378,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 ).all(),
                 bounded=bounded,
                 extra_binds=2,
+                keys_per_id=2,
             )
         needs_workspace_ids = {
             row.conversation_id for row in label_rows if row.key == FORK_SOURCE_LABEL_KEY

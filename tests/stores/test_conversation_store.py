@@ -731,15 +731,19 @@ def test_get_conversations_bulk(
     assert EXPIRED_AUTOMATIC_LABEL not in explicit[b.id].labels
 
 
-@pytest.mark.parametrize(("bounded", "most_ids_per_statement"), [(False, 6), (True, 2)])
+@pytest.mark.parametrize("bounded", [False, True])
 def test_bulk_id_reads_split_long_id_lists_without_changing_results(
     conversation_store: SqlAlchemyConversationStore,
     monkeypatch: pytest.MonkeyPatch,
     bounded: bool,
-    most_ids_per_statement: int,
 ) -> None:
-    """With bounded reads on, every bulk by-id read binds at most the batch size of
-    ids per statement; off, each is one statement over every id. Results match."""
+    """With bounded reads on, every bulk by-id read looks up at most the batch size of
+    index keys per statement, counting ids times label keys; off, each is one
+    statement over every id. Results match."""
+    from omnigent.session_import.models import IMPORT_SOURCE_LABEL_KEY
+    from omnigent.stores.conversation_store import FORK_SOURCE_LABEL_KEY
+    from omnigent.stores.sandbox_profile_store import PROFILE_LABEL_KEYS, SandboxProfileStore
+
     conversations = [
         conversation_store.create_conversation(title=f"bulk {index}") for index in range(5)
     ]
@@ -750,6 +754,28 @@ def test_bulk_id_reads_split_long_id_lists_without_changing_results(
             conversation_id,
             {"omnigent.ui": "terminal", SCHEDULED_TASK_RUN_LABEL_KEY: f"run_{index}"},
         )
+    # Marker and profile labels, so the keyed label reads return rows.
+    conversation_store.set_labels(ids[1], {FORK_SOURCE_LABEL_KEY: ids[0]})
+    conversation_store.set_labels(ids[2], {IMPORT_SOURCE_LABEL_KEY: "transcript"})
+    SandboxProfileStore(conversation_store).bind_session(
+        ids[3],
+        {
+            "provider": "example",
+            "id": "build",
+            "revision": "v1",
+            "name": "Build",
+            "description": "Build profile",
+            "user_id": "alice",
+            "workspace_id": 0,
+        },
+    )
+    label_keys = {
+        "omnigent.ui",
+        SCHEDULED_TASK_RUN_LABEL_KEY,
+        FORK_SOURCE_LABEL_KEY,
+        IMPORT_SOURCE_LABEL_KEY,
+        *PROFILE_LABEL_KEYS,
+    }
     requested = [*ids, ids[0], "5eca720dc2bc6cdc3a99028d7bd0f917"]
 
     readers: list[Callable[[], Any]] = [
@@ -765,25 +791,24 @@ def test_bulk_id_reads_split_long_id_lists_without_changing_results(
     unbatched = [read() for read in readers]
     conversation_store.bounded_reads_enabled = lambda: bounded
     monkeypatch.setattr(sqlalchemy_store_module, "_ID_READ_BATCH_SIZE", 2)
-    ids_per_statement: list[int] = []
+    # (distinct ids, distinct label keys) bound by each statement.
+    bound_per_statement: list[tuple[int, int]] = []
 
     def count_bound_ids(_conn: Any, _cursor: Any, _sql: str, parameters: Any, *_: Any) -> None:
         values = parameters.values() if isinstance(parameters, dict) else parameters
         # Ids bind as 16 bytes, UUIDs or 32-character hex, depending on the dialect.
         # psycopg wraps bytes in Binary, which keeps the value on ``obj``.
         values = [getattr(value, "obj", value) for value in values]
-        # Distinct ids: the legacy profile-label read binds the caller's duplicates as given.
-        ids_per_statement.append(
-            len(
-                {
-                    bytes(value) if isinstance(value, memoryview) else value
-                    for value in values
-                    if (isinstance(value, bytes | memoryview) and len(value) == 16)
-                    or (isinstance(value, str) and len(value) == 32)
-                    or isinstance(value, uuid.UUID)
-                }
-            )
-        )
+        bound_ids = {
+            bytes(value) if isinstance(value, memoryview) else value
+            for value in values
+            if (isinstance(value, bytes | memoryview) and len(value) == 16)
+            or (isinstance(value, str) and len(value) == 32)
+            or isinstance(value, uuid.UUID)
+        }
+        bound_keys = {value for value in values if isinstance(value, str) and value in label_keys}
+        # The legacy profile-label read binds the caller's duplicates as given.
+        bound_per_statement.append((len(bound_ids), len(bound_keys)))
 
     engines = {conversation_store._engine, conversation_store._conv_engine}
     for engine in engines:
@@ -791,11 +816,18 @@ def test_bulk_id_reads_split_long_id_lists_without_changing_results(
     batched_reads = []
     try:
         for read in readers:
-            ids_per_statement.clear()
+            bound_per_statement.clear()
             batched_reads.append(read())
-            # 6 unique ids: at most 2 per statement on, all 6 in one statement off.
-            assert ids_per_statement, read
-            assert max(ids_per_statement) == most_ids_per_statement, ids_per_statement
+            assert bound_per_statement, read
+            if bounded:
+                # Each id-key pair is one index lookup: at most 2 per statement.
+                assert all(
+                    id_count * max(1, key_count) <= 2
+                    for id_count, key_count in bound_per_statement
+                ), bound_per_statement
+            else:
+                # Off: one statement per table over all 6 distinct ids.
+                assert max(id_count for id_count, _ in bound_per_statement) == 6
     finally:
         for engine in engines:
             event.remove(engine, "before_cursor_execute", count_bound_ids)
@@ -982,6 +1014,15 @@ def test_list_latest_message_items_for_conversations(
     assert _texts(conv_b.id) == ["bravo new", "bravo middle"]
     assert result[conv_empty.id] == []
     assert result["5eca720dc2bc6cdc3a99028d7bd0f917"] == []
+    # With bounded reads on, one multi-arm statement returns the same items in order.
+    conversation_store.bounded_reads_enabled = lambda: True
+    bounded = conversation_store.list_latest_message_items_for_conversations(
+        [conv_a.id, conv_b.id, conv_empty.id, "5eca720dc2bc6cdc3a99028d7bd0f917"],
+        per_conversation_limit=2,
+    )
+    assert {key: [item.id for item in items] for key, items in bounded.items()} == {
+        key: [item.id for item in items] for key, items in result.items()
+    }
 
 
 def test_latest_message_items_query_omits_search_text(
@@ -4306,6 +4347,16 @@ def test_list_child_conversation_ids_by_parent_groups_direct_subagents(
     assert nested.id not in result[parent_a.id]
     nested_result = conversation_store.list_child_conversation_ids_by_parent([child_a1.id])
     assert nested_result[child_a1.id] == [nested.id]
+    # With bounded reads on, one multi-arm statement groups the same way.
+    conversation_store.bounded_reads_enabled = lambda: True
+    capped = conversation_store.list_child_conversation_ids_by_parent(
+        [parent_a.id, parent_b.id, "5eca720dc2bc6cdc3a99028d7bd0f917", parent_a.id],
+        limit_per_parent=100,
+    )
+    assert {parent_id: sorted(child_ids) for parent_id, child_ids in capped.items()} == {
+        parent_id: sorted(child_ids) for parent_id, child_ids in result.items()
+    }
+    conversation_store.bounded_reads_enabled = None
 
     pages: list[tuple[str, int]] = []
     while True:
@@ -4404,7 +4455,7 @@ def test_child_conversation_ids_by_parent_reads_newest_children_per_parent(
             sqlalchemy_store_module._NEWEST_CHILDREN_BINDS_PER_ARM,
         ),
         (
-            lambda ids: sqlalchemy_store_module._latest_message_items_query(ids, 10),
+            lambda ids: sqlalchemy_store_module._newest_message_items_query(ids, 10),
             sqlalchemy_store_module._LATEST_MESSAGES_BINDS_PER_ARM,
         ),
     ],
@@ -5254,6 +5305,15 @@ def test_runner_conversations_read_in_bounded_pages(
     reads = binding_reads(statements)
     assert len(reads) == 3, reads
     assert all("LIMIT" in statement.upper() for statement in reads)
+
+    # Turned off after the first page: the walk reads the whole set once instead.
+    gate_answers = iter([True, False])
+    conversation_store.bounded_reads_enabled = lambda: next(gate_answers, False)
+    with recorded_statements(engines=[conversation_store._engine]) as statements:
+        interrupted = conversation_store.list_all_conversations_by_runner_id("runner_paged")
+    assert sorted(row.id for row in interrupted) == bound_ids[2:]
+    reads = binding_reads(statements)
+    assert ["LIMIT" in statement.upper() for statement in reads] == [True, False], reads
 
 
 def test_list_conversations_by_runner_id_hydrates_labels(

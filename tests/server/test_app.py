@@ -1217,7 +1217,7 @@ def test_create_app_sends_the_env_chrome_profile_setup_only_while_the_feature_is
 
 
 def test_create_app_reads_bounded_conversation_reads_live(db_uri: str, tmp_path: Path) -> None:
-    """The store's bounded-reads gate is off by default and follows the live flags."""
+    """The store's bounded reads are off by default and follow the live flags."""
     from omnigent.server.app import create_app
     from omnigent.server.feature_flags import resolve_feature_flags
     from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
@@ -1235,13 +1235,19 @@ def test_create_app_reads_bounded_conversation_reads_live(db_uri: str, tmp_path:
         feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": ""}),
     )
 
-    assert conversations._bounded_reads() is False
+    def runner_read_is_capped() -> bool:
+        with recorded_statements(engines=[conversations._engine]) as statements:
+            conversations.list_conversations_by_runner_id("runner_unbound")
+        [read] = [sql for sql in statements if "omnigent_conversation_metadata" in sql]
+        return "LIMIT" in read.upper()
+
+    assert runner_read_is_capped() is False
     app.state.feature_flags = resolve_feature_flags(
         {"OMNIGENT_FEATURES": "bounded_conversation_reads"}
     )
-    assert conversations._bounded_reads() is True
+    assert runner_read_is_capped() is True
     app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
-    assert conversations._bounded_reads() is False
+    assert runner_read_is_capped() is False
 
 
 @pytest.mark.asyncio
