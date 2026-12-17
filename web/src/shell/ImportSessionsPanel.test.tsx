@@ -975,6 +975,32 @@ describe("ImportSessionsPanel import outcomes", () => {
     expect(screen.queryByTestId("import-error")).toBeNull();
     expect(screen.queryByTestId("import-retry")).toBeNull();
   });
+
+  it("names a retry of a retryable whole-import error by its visible caption", async () => {
+    withOnlineHost();
+    importLocalSessionsMock.mockResolvedValueOnce(
+      result({
+        imported: 1,
+        complete: false,
+        error: importError({
+          code: "time_limit_reached",
+          message: "Imported 1 before the time limit. Import again to continue.",
+          retryable: true,
+        }),
+      }),
+    );
+    importLocalSessionsMock.mockResolvedValueOnce(result({ imported: 2 }));
+    renderPanel();
+    fireEvent.click(screen.getByTestId("import-submit"));
+
+    fireEvent.click(await screen.findByRole("button", { name: "Import again" }));
+
+    await waitFor(() =>
+      expect(screen.getByTestId("import-result")).toHaveTextContent("Imported 2"),
+    );
+    expect(importLocalSessionsMock).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole("button", { name: "Retry failed" })).toBeNull();
+  });
 });
 
 describe("ImportSessionsPanel skipped (empty) sessions", () => {

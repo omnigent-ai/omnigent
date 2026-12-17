@@ -324,6 +324,8 @@ export function ImportSessionsPanel() {
       : error?.retryable
         ? "Import again"
         : null;
+  // Without a retryable failure the button re-runs the whole import, so its name says so.
+  const retryNamesWholeImport = retryableFailures === 0;
   const summary = result !== null ? importSummary(result) : null;
   const alreadyImported = result !== null ? alreadyImportedText(result.alreadyImported) : null;
   const noHostsOnline = onlineHosts.length === 0;
@@ -422,7 +424,11 @@ export function ImportSessionsPanel() {
       {retryLabel !== null && !importing && !noHostsOnline && (
         <div>
           <Button
-            {...settingsControlProps(IMPORT_RUN_ENTRY, "retry")}
+            {...settingsControlProps(
+              IMPORT_RUN_ENTRY,
+              "retry",
+              retryNamesWholeImport ? { alternative: "again" } : undefined,
+            )}
             variant="outline"
             size="sm"
             data-testid="import-retry"
