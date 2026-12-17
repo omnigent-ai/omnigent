@@ -975,12 +975,9 @@ async function fetchWithIdentity(
   let derivedHostId: string | null = null;
   // Sent without a key because its host's tunnels connected without one.
   let unkeyed = false;
-  // Names no host (lists, probes, discovery writes). It is keyed by the modal
-  // host, and a wrong_replica reply to it is returned as-is.
+  // Factory routes use the project key. Other hostless requests use the modal host.
+  // A wrong_replica reply to either is returned as-is.
   let hostless = false;
-  // Keep explicit manager setup retries addressed to the host that requested them.
-  const projectId = projectRoutingKey(url);
-  if (projectId && !headers.has(SLICE_KEY_HEADER)) headers.set(SLICE_KEY_HEADER, projectId);
   const callerKeyed = headers.has(SLICE_KEY_HEADER);
   if (!callerKeyed && isHostRoutingEnabled()) {
     const scope = hostScopeForUrl(url);
@@ -1007,7 +1004,7 @@ async function fetchWithIdentity(
     } else if (derivedHostId) {
       unkeyed = true;
     } else if (hostless) {
-      headers.set(SLICE_KEY_HEADER, updatesRoutingKey());
+      headers.set(SLICE_KEY_HEADER, projectRoutingKey(url) ?? updatesRoutingKey());
     } else if (!headers.has(SLICE_KEY_HEADER)) {
       headers.set(SLICE_KEY_HEADER, clientRoutingKey());
     }

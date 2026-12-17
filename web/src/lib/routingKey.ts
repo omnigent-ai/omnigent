@@ -8,14 +8,27 @@ import { randomUUID } from "./randomUUID.ts";
 export const SLICE_KEY_HEADER = "X-Databricks-Omnigent-Slice-Key";
 export const SLICE_KEY_PARAM = "omnigent_slice_key";
 
-/** A project owns its slice independently of the host running a session. */
+// Project CRUD and collection routes retain the session plane's routing key.
+const FACTORY_ROUTES = new Set([
+  "agents",
+  "board-reads",
+  "factory",
+  "files",
+  "identities",
+  "kpis",
+  "memory",
+  "read-state",
+  "slack",
+  "telemetry",
+  "tickets",
+  "tickets:delete-all",
+]);
+
+/** Return the project ID only for a project-scoped Factory request. */
 export function projectRoutingKey(url: string): string | null {
   const path = url.split(/[?#]/, 1)[0];
-  const match = path.match(/\/v1\/projects\/([^/]+)/);
-  if (!match) return null;
-  const projectId = decodeURIComponent(match[1]);
-  // /projects/order is the user's ordering across projects.
-  return projectId === "order" ? null : projectId;
+  const match = path.match(/\/v1\/projects\/([^/]+)\/([^/]+)/);
+  return match && FACTORY_ROUTES.has(match[2]) ? decodeURIComponent(match[1]) : null;
 }
 
 const STORAGE_KEY = "omnigent:routing-key";

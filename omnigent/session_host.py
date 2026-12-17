@@ -12,7 +12,7 @@ from omnigent.cli_auth import (
     OMNIGENT_SLICE_KEY_HEADER,
     UNKEYED_REQUEST_EXTENSION,
     databricks_request_headers,
-    project_routing_headers,
+    project_routing_key,
 )
 from omnigent.factory.slack_manager_routing import route_manager_setup
 from omnigent.util.uuid import uuid_to_bytes
@@ -238,10 +238,11 @@ class SessionRoutingTransport(httpx.AsyncBaseTransport):
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         parts = _split_session_path(request)
         if parts is None:
-            # Apply after auth refresh, which can restore the runner's default host key.
-            project_id = request.url.path.partition("/v1/projects/")[2].partition("/")[0]
-            if project_id and project_id != "order":
-                request.headers.update(project_routing_headers(project_id))
+            # Auth supplies the default host key. Leave unsharded requests unkeyed.
+            if OMNIGENT_SLICE_KEY_HEADER in request.headers:
+                project_id = project_routing_key(request.url)
+                if project_id is not None:
+                    request.headers[OMNIGENT_SLICE_KEY_HEADER] = project_id
             return await route_manager_setup(request, self._send)
         if not _resends_from_its_files(request.stream):
             # Read the body once so a retry can resend it; only session routes need that.

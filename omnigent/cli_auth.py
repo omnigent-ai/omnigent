@@ -26,6 +26,7 @@ import json
 import logging
 import math
 import os
+import re
 import stat
 import tempfile
 import time
@@ -748,9 +749,17 @@ def _databricks_extra_headers() -> dict[str, str]:
     return {str(key): str(value) for key, value in parsed.items()}
 
 
-def project_routing_headers(project_id: str) -> dict[str, str]:
-    """Route a project request independently of the client's default host."""
-    return {OMNIGENT_SLICE_KEY_HEADER: project_id}
+# Project CRUD and collection routes retain the session plane's routing key.
+_FACTORY_ROUTE = re.compile(
+    r"/v1/projects/([^/]+)/(?:agents|board-reads|factory|files|identities|kpis|"
+    r"memory|read-state|slack|telemetry|tickets|tickets:delete-all)(?:/|$)"
+)
+
+
+def project_routing_key(url: httpx.URL) -> str | None:
+    """Return the project ID only for a project-scoped Factory request."""
+    match = _FACTORY_ROUTE.search(url.path)
+    return match[1] if match else None
 
 
 def databricks_request_headers(

@@ -908,6 +908,8 @@ describe("authenticatedFetch", () => {
 
     it.each([
       "/v1/sessions?limit=50",
+      "/v1/sessions?project_id=proj_1",
+      "/v1/projects/proj_1",
       "/health?session_ids=a",
       "/v1/sessions/projects",
       "/v1/sessions/orchestrated",
@@ -938,7 +940,8 @@ describe("authenticatedFetch", () => {
       expect(resolve).not.toHaveBeenCalled();
     });
 
-    it("keys Factory settings by project even without host routing", async () => {
+    it("keys Factory settings by project in a workspace", async () => {
+      vi.stubEnv("VITE_DATABRICKS_WORKSPACE", "true");
       const { getFactorySettings } = await import("./factoryApi");
       fetchMock.mockResolvedValueOnce(mockJsonResponse({}));
       await getFactorySettings("proj_1");
@@ -946,7 +949,7 @@ describe("authenticatedFetch", () => {
       expect(headers.get("X-Databricks-Omnigent-Slice-Key")).toBe("proj_1");
     });
 
-    it("prefers the project key over the modal host for project writes", async () => {
+    it("keys project reads and discovery-publishing writes by the modal host", async () => {
       vi.doUnmock("./sessionHost");
       const { resolveModalHost, setSessionHost } = await import("./sessionHost");
       setSessionHost("session-a", "host_modal");
@@ -960,6 +963,8 @@ describe("authenticatedFetch", () => {
       const { authenticatedFetch } = await import("./identity");
       fetchMock.mockResolvedValue(mockJsonResponse({}));
 
+      // These writes publish projects_changed / session_added on their replica,
+      // which only the updates stream keyed by the same modal host receives.
       await authenticatedFetch("/v1/sessions/projects");
       await authenticatedFetch("/v1/projects/proj_1", {
         method: "PATCH",
@@ -976,7 +981,7 @@ describe("authenticatedFetch", () => {
       const keys = fetchMock.mock.calls.map(([, init]) =>
         new Headers((init as RequestInit).headers).get("X-Databricks-Omnigent-Slice-Key"),
       );
-      expect(keys).toEqual(["host_modal", "proj_1", "host_modal", "host_modal", "host_task"]);
+      expect(keys).toEqual(["host_modal", "host_modal", "host_modal", "host_modal", "host_task"]);
     });
 
     it("keys a session sub-path with an unknown host by the client key", async () => {
