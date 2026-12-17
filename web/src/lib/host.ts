@@ -216,13 +216,13 @@ export interface OmnigentHostConfig {
    */
   cliServerUrlSuffix?: string;
   /**
-   * Optional embed-only replacement for the whole "connect a host" command
-   * (e.g. `"mycli omni host --background"`). Some deployments
-   * hand users a wrapper CLI that already targets their server and runs
-   * first-use login itself, so the generic `omni host --server <url>` snippet
-   * would point them at an entry point they don't have. When omitted
-   * (standalone/OSS, or a workspace with no wrapper), the UI keeps building
-   * `omni host --server <url>` from {@link getCliServerUrl} itself.
+   * Optional embed-only command prefix for the "connect a host" snippet (e.g.
+   * `"mycli omni"`). Some deployments hand users a wrapper CLI that already
+   * targets their server and runs first-use login itself, so the generic
+   * `omnigent host --server <url>` snippet would point them at an entry point
+   * they don't have. The UI appends `--server <url>` to this prefix. When
+   * omitted (standalone/OSS, or a workspace with no wrapper), the UI builds
+   * `omnigent host --server <url>` from {@link getCliServerUrl} itself.
    */
   connectHostCommand?: string;
   /**
