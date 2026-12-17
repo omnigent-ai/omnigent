@@ -32,9 +32,10 @@ from omnigent.server.feature_flags import database_sized_executor_enabled
 _T = TypeVar("_T")
 
 SERVER_THREADPOOL_MAX_WORKERS_ENV_VAR = "OMNIGENT_SERVER_THREADPOOL_MAX_WORKERS"
-# Python's own cap for the lazily created executor, kept on top of the
-# connection budget for jobs that hold no connection, so threads waiting on the
-# database never take the last thread that file or network work needs.
+# Python's own cap for the lazily created executor, added on top of the
+# connection budget as headroom for jobs that hold no connection (files,
+# network, CPU). It is not reserved: database jobs share the sized pool and can
+# occupy these threads while they wait for a connection.
 _NON_DATABASE_THREADS = 32
 # The default server pool budget (200 + 20), used when the pool settings leave
 # the connection count unbounded.
