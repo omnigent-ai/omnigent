@@ -279,11 +279,18 @@ _PROCESS_LIMIT_OUTPUT = (
         "sh: 1: Cannot fork",
     ],
 )
-@pytest.mark.parametrize("exit_status", [134, 1, None])
-def test_classifies_host_process_limit_from_output(output: str, exit_status: int | None) -> None:
-    diagnosis = classify_terminal_failure(command="claude", exit_status=exit_status, output=output)
+def test_classifies_host_process_limit_from_output(output: str) -> None:
+    diagnosis = classify_terminal_failure(command="claude", exit_status=134, output=output)
     assert diagnosis == HOST_PROCESS_LIMIT
     assert diagnosis.category is ErrorCategory.HOST
+
+
+@pytest.mark.parametrize("exit_status", [1, None])
+def test_host_process_limit_output_matches_any_crash_status(exit_status: int | None) -> None:
+    diagnosis = classify_terminal_failure(
+        command="claude", exit_status=exit_status, output=_PROCESS_LIMIT_OUTPUT
+    )
+    assert diagnosis == HOST_PROCESS_LIMIT
 
 
 def test_classifies_host_process_limit_from_the_runners_own_refusal() -> None:

@@ -2566,8 +2566,10 @@ class SessionResourceRegistry:
         ).lower()
         from omnigent.inner.terminal import process_start_refused_recently
 
-        process_start_refused = process_start_refused_recently()
-        lifecycle_context["host_process_start_refused"] = str(process_start_refused).lower()
+        host_process_start_refused = process_start_refused_recently()
+        lifecycle_context["host_process_start_refused"] = str(host_process_start_refused).lower()
+        # An outside close explains the exit; a host-wide refusal would mislabel it.
+        process_start_refused = host_process_start_refused and not closed_outside_omnigent
         exit_signal = _terminal_exit_signal(instance)
 
         superseded_by: TerminalInstance | None = None
