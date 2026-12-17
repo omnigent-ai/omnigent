@@ -3790,12 +3790,8 @@ def create_app(
     # "might be enabled" answer, which would run the listing's orphan
     # recovery for owners Factory is off for. Recovery rides the same gate,
     # since only a filtered listing can hide an agent whose project is
-    # already gone. Detachment itself is gated by schema, in the store: a
-    # project deleted while Factory is off still returns its agents, while a
-    # database without the column never hears its name.
+    # already gone.
     agent_store.set_factory_available(factory_enabled_for)
-    if project_store is not None:
-        project_store.set_project_agent_detachment(agent_store.detach_project_agents_for_deletion)
     # Factory's stores open lazily, only once a gated path asks for them.
     app.state.factory = (
         FactoryRuntime(

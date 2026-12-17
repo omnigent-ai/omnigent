@@ -693,11 +693,18 @@ class SqlAlchemyAgentStore(AgentStore):
         (see :meth:`AgentStore.detach_project_agents`).
 
         Each batch commits on its own, so a caller asked to retry continues
-        where the last one stopped instead of replaying every row. Where the
-        database has no project column no project agent can exist, so opening
-        even one transaction would be wasted work.
+        where the last one stopped instead of replaying every row. This is
+        the one gate for detachment's agent work: the schema must have the
+        project column, and Factory must be live for *owner* — the same
+        owner-resolved flag the personal listing filters by — so a server
+        with Factory off runs no detachment statement at all; whatever it
+        leaves, the listing's recovery returns once Factory is on again.
         """
-        if not self._project_column_ready:
+        if (
+            not self._project_column_ready
+            or self._factory_available is None
+            or not self._factory_available(owner)
+        ):
             return True
 
         def write(session: Session) -> int:
@@ -709,14 +716,6 @@ class SqlAlchemyAgentStore(AgentStore):
             ):
                 return True
         return False
-
-    def detach_project_agents_for_deletion(
-        self, session: Session, owner: str | None, project_id: str
-    ) -> bool:
-        """Detach one bounded batch inside the caller's project-deletion
-        transaction (see :meth:`AgentStore.detach_project_agents_for_deletion`).
-        """
-        return self._detach_project_agents_batch(session, owner, project_id) >= _DETACH_BATCH
 
     def _detach_project_agents_batch(
         self, session: Session, owner: str | None, project_id: str

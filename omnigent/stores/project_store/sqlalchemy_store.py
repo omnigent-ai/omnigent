@@ -49,7 +49,7 @@ from omnigent.db.utils import (
 )
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.server.auth import RESERVED_USER_LOCAL, canonical_owner
+from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.stores.project_store import FACTORY_CONFIG_KEY, ProjectOrderPreference, ProjectStore
 from omnigent.stores.project_store.access import MAX_LEVELS_BATCH, ProjectAccessProvider
 from omnigent.stores.project_store.factory_seal import (
@@ -524,10 +524,6 @@ class SqlAlchemyProjectStore(ProjectStore):
         self._factory_tables_ready = factory_tables_ready or (lambda: True)
         self._sql_grants_ready = sql_grants_ready
         self._ticket_numbers_ready = ticket_numbers_ready
-        # The agent store's bounded project-agent detach, registered by the
-        # server and run inside project deletion; stores that hold no project
-        # agents (and unregistered ones) detach nothing.
-        self._detach_project_agents: Callable[[Session, str | None, str], bool] | None = None
         self._ticket_numbers_ready_cache: bool | None = None
         self._ticket_numbers_retry_at = 0.0
         self._ticket_numbers_last_error = False
@@ -549,14 +545,6 @@ class SqlAlchemyProjectStore(ProjectStore):
 
     def set_access_provider(self, provider: ProjectAccessProvider) -> None:
         self._access_provider = provider
-
-    def set_project_agent_detachment(
-        self, detach: Callable[[Session, str | None, str], bool]
-    ) -> None:
-        """Register the agent store's bounded detach, so deleting a project
-        makes its agents their owner's personal ones, one committed batch at
-        a time, until none remain (see the base class)."""
-        self._detach_project_agents = detach
 
     def factory_tables_ready(self) -> bool:
         """Return the current readiness, or this deletion's saved decision."""
@@ -901,16 +889,6 @@ class SqlAlchemyProjectStore(ProjectStore):
                         "Project identity cleanup is incomplete; try deleting it again",
                         code=ErrorCode.CONFLICT,
                     )
-                # The project's lists and promotion die with it, so its agents
-                # become their owner's personal ones here — the same person
-                # creation names them by — one bounded batch per attempt, so
-                # progress commits and a retry continues where this stopped,
-                # under the same lock their inserts take.
-                if self._detach_project_agents is not None and self._detach_project_agents(
-                    session, canonical_owner(row.user_id), project_id
-                ):
-                    # Commit this batch before asking the caller to retry deletion.
-                    return None
                 # Grants may remain from before the registered provider changed.
                 if (
                     self.sql_grants_ready()
@@ -942,7 +920,7 @@ class SqlAlchemyProjectStore(ProjectStore):
             deleted = run_write_transaction(self._session_immediate, "delete_project", write)
         if deleted is None:
             raise OmnigentError(
-                "Project cleanup is incomplete; try deleting it again",
+                "Project share cleanup is incomplete; try deleting it again",
                 code=ErrorCode.CONFLICT,
             )
         return deleted

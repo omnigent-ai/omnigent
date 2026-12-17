@@ -21,7 +21,6 @@ from omnigent.errors import OmnigentError, StaleCursorError
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.stores.agent_store import AgentStore
 from omnigent.stores.agent_store.sqlalchemy_store import (
-    _DETACH_BATCH,
     _RECOVERY_CURSORS,
     _USER_AGENT_READ_CAP,
     SqlAlchemyAgentStore,
@@ -1051,6 +1050,41 @@ def _project(db_uri: str, owner: str | None = _OWNER) -> str:
     return SqlAlchemyProjectStore(db_uri).create(uuid.uuid4().hex, uuid.uuid4().hex, owner).id
 
 
+def _share_left_behind(db_uri: str, project_id: str) -> None:
+    """More shares than share cleanup's one batch, so a deletion that reaches
+    its final transaction has to come back and try again."""
+    from omnigent.db.db_models import SqlProjectShare
+    from omnigent.db.utils import get_or_create_engine
+
+    engine = get_or_create_engine(db_uri)
+    with engine.begin() as connection:
+        connection.execute(
+            sa.insert(SqlProjectShare).values(
+                [
+                    {
+                        "project_id": project_id,
+                        "user_id": f"crowd-{i}",
+                        "level": 1,
+                        "created_at": 1,
+                    }
+                    for i in range(201)
+                ]
+            )
+        )
+
+
+def _clear_shares(db_uri: str, project_id: str) -> None:
+    """Take the shares away, so the retrying deletion can finish."""
+    from omnigent.db.db_models import SqlProjectShare
+    from omnigent.db.utils import get_or_create_engine
+
+    engine = get_or_create_engine(db_uri)
+    with engine.begin() as connection:
+        connection.execute(
+            sa.delete(SqlProjectShare).where(SqlProjectShare.project_id == project_id)
+        )
+
+
 def _turn_on_factory(db_uri: str, project_id: str, *, owner: str | None = _OWNER) -> None:
     """Enable Factory on the project, as its owner's first enable does."""
     from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
@@ -1168,72 +1202,92 @@ def test_a_flood_of_project_agents_spends_no_personal_page(
     ]
 
 
-def test_deleting_a_project_detaches_its_agents_in_batches(
+def test_a_deletion_that_fails_leaves_its_agents_project_scoped(
     agent_store: SqlAlchemyAgentStore, clock: None, db_uri: str
 ) -> None:
-    """Deleting a project makes its agents their owner's personal ones — one
-    bounded, committed batch per transaction, so a refused delete still keeps
-    its progress — touching no other column and deleting no row."""
+    """A deletion that cannot finish leaves a live project's agents exactly
+    where they were — project-scoped, out of the owner's personal list — and
+    spends no statement on agents at all."""
     agent_store.set_factory_available(lambda owner: True)  # as the server registers it
     projects = SqlAlchemyProjectStore(db_uri)
-    projects.set_project_agent_detachment(agent_store.detach_project_agents_for_deletion)
+    project = _project(db_uri)
+    _turn_on_factory(db_uri, project)
+    kept = _in_project(agent_store, "role-agent", project)
+    _share_left_behind(db_uri, project)  # share cleanup cannot finish: the delete retries
+
+    with recorded_statements(db_uri) as captured:
+        with pytest.raises(OmnigentError, match="share cleanup is incomplete"):
+            projects.delete(project, user_id=_OWNER)
+
+    # No agent statement at all: detachment never ran while the project lived.
+    assert not [statement for statement in captured if "agents" in statement.lower()]
+    # And the agents are exactly where they were.
+    scoped = agent_store.get_for_factory(kept.id)
+    assert scoped is not None and scoped.project_id == project
+    personal = {agent.id for agent in agent_store.list_user_agents(_OWNER).data}
+    assert kept.id not in personal
+
+    # The deletion that does finish returns them afterwards, bounded: the
+    # post-commit detach runs one batch per call, never inside the deletion.
+    _clear_shares(db_uri, project)
+    assert projects.delete(project, user_id=_OWNER) is True
+    assert agent_store.detach_project_agents(project, owner=_OWNER, max_batches=1) is True
+    returned = agent_store.get_for_factory(kept.id)
+    assert returned is not None and returned.project_id is None
+    assert kept.id in {agent.id for agent in agent_store.list_user_agents(_OWNER).data}
+
+
+def test_a_committed_deletion_returns_many_agents_in_bounded_batches(
+    agent_store: SqlAlchemyAgentStore, clock: None, db_uri: str
+) -> None:
+    """A committed deletion's agents come back to their owner one bounded
+    batch at a time — the post-commit detach one batch per call, then the
+    listing's recovery walking in whatever a bounded run leaves — touching no
+    other column and deleting no row. An owner-less project on a single-user
+    local server names the reserved local owner, not nobody."""
+    agent_store.set_factory_available(lambda owner: True)  # as the server registers it
     project = _project(db_uri)
     _turn_on_factory(db_uri, project)
     ordinary = _user_agent(agent_store, "ordinary")
-    # More project agents than one detachment batch, so the delete cannot
-    # finish in one transaction.
+    # More project agents than one detachment batch.
     project_agents = [_in_project(agent_store, f"role {i}", project) for i in range(250)]
 
-    # The first deletion detaches only its batch — the oldest rows — commits
-    # that progress, and refuses to finish while more remain.
-    with pytest.raises(OmnigentError, match="cleanup is incomplete"):
-        projects.delete(project, user_id=_OWNER)
-    assert [agent.id for agent in agent_store.list_project_agents(_OWNER, project).data] == [
-        agent.id for agent in reversed(project_agents[_DETACH_BATCH:])
-    ]
+    # The deletion commits; the post-commit detach runs its one bounded batch.
+    assert SqlAlchemyProjectStore(db_uri).delete(project, user_id=_OWNER) is True
+    assert agent_store.detach_project_agents(project, owner=_OWNER, max_batches=1) is False
 
-    # A retry continues where the committed batch stopped: the fifty left fit
-    # one sweep, and the project goes.
-    assert projects.delete(project, user_id=_OWNER) is True
-
-    # Every one of them is their owner's own personal agent now, usable by id
-    # and listed — the whole set, across the listing's pages.
+    # The batch committed, and the listing's recovery walks the rest in: the
+    # owner finds every one, across the listing's pages, within a bounded
+    # number of them.
+    _RECOVERY_CURSORS.clear()
     listed: set[str] = set()
-    after: str | None = None
-    while True:
-        page = agent_store.list_user_agents(_OWNER, limit=50, after=after)
-        listed |= {agent.id for agent in page.data}
-        if not page.has_more:
+    for _ in range(3):
+        after: str | None = None
+        while True:
+            page = agent_store.list_user_agents(_OWNER, limit=50, after=after)
+            listed |= {agent.id for agent in page.data}
+            if not page.has_more:
+                break
+            after = page.last_id
+        if {agent.id for agent in project_agents} <= listed:
             break
-        after = page.last_id
     assert listed == {ordinary.id} | {agent.id for agent in project_agents}
     for agent in project_agents[:3]:
         fetched = agent_store.get_for_factory(agent.id)
         assert fetched is not None and fetched.project_id is None
     assert agent_store.list_project_agents(_OWNER, project).data == []
 
-    # The drain a deletion runs first batches the same way: capped, it stops
-    # partway, committed, leaving the rest for the next attempt.
-    late_project = _project(db_uri)
-    _turn_on_factory(db_uri, late_project)
-    late = [_in_project(agent_store, f"late {i}", late_project) for i in range(250)]
-    assert not agent_store.detach_project_agents(late_project, owner=_OWNER, max_batches=1)
-    assert [agent.id for agent in agent_store.list_project_agents(_OWNER, late_project).data] == [
-        agent.id for agent in reversed(late[_DETACH_BATCH:])
-    ]
-    assert agent_store.detach_project_agents(late_project, owner=_OWNER)
-    assert agent_store.list_project_agents(_OWNER, late_project).data == []
-    for agent in late[:3]:
-        fetched = agent_store.get_for_factory(agent.id)
-        assert fetched is not None and fetched.project_id is None
-
-    # A project without an owner, on a single-user local server: the sweep
-    # inside deletion detaches to the reserved local owner creation names,
-    # where a raw owner-less lookup would match none of them.
+    # A project without an owner, on a single-user local server: the detach
+    # names the reserved local owner creation does, where a raw owner-less
+    # lookup would match none of them.
     unowned = _project(db_uri, owner=None)
     _turn_on_factory(db_uri, unowned, owner=None)
     local_agent = _in_project(agent_store, "local role", unowned, owner=RESERVED_USER_LOCAL)
-    assert projects.delete(unowned, user_id=None) is True
+    assert SqlAlchemyProjectStore(db_uri).delete(unowned, user_id=None) is True
+    assert (
+        agent_store.detach_project_agents(unowned, owner=RESERVED_USER_LOCAL, max_batches=1)
+        is True
+    )
     fetched = agent_store.get_for_factory(local_agent.id)
     assert fetched is not None and fetched.project_id is None
     assert local_agent.id in {
@@ -1241,31 +1295,38 @@ def test_deleting_a_project_detaches_its_agents_in_batches(
     }
 
 
-def test_a_deletion_detaches_even_with_the_factory_flag_off(
+def test_a_deletion_runs_no_agent_work_while_the_factory_flag_is_off(
     agent_store: SqlAlchemyAgentStore, clock: None, db_uri: str
 ) -> None:
-    """A project deleted while Factory is off still returns its agents, so
-    enabling Factory later cannot strand them on a project that is gone."""
-    ungated = SqlAlchemyAgentStore(db_uri)
-    projects = SqlAlchemyProjectStore(db_uri)
-    projects.set_project_agent_detachment(ungated.detach_project_agents_for_deletion)
+    """With Factory off for the owner, a deletion spends no statement on
+    agents at all — detachment gates itself on the owner's live flag — and
+    the agents stay discoverable once Factory is on again: the listing's
+    recovery returns them to their owner."""
+    _RECOVERY_CURSORS.clear()
+    agent_store.set_factory_available(lambda owner: owner != _OWNER)  # off for this owner
     project = _project(db_uri)
     _turn_on_factory(db_uri, project)
-    kept = _in_project(ungated, "role-agent", project)
+    kept = _in_project(agent_store, "role-agent", project)
 
-    # No Factory gate is registered: only the schema, which has the column.
-    assert projects.delete(project, user_id=_OWNER) is True
+    with recorded_statements(db_uri) as captured:
+        assert SqlAlchemyProjectStore(db_uri).delete(project, user_id=_OWNER) is True
+        # The post-commit detach, as the deletion route runs it: gated, it
+        # spends nothing.
+        agent_store.detach_project_agents(project, owner=_OWNER, max_batches=1)
 
-    # The agent is its owner's own again, and the flag-off listing reads it,
-    # as it always did — with the flag off there is no filter to hide behind.
-    detached = ungated.get_for_factory(kept.id)
-    assert detached is not None and detached.project_id is None
-    assert kept.id in {agent.id for agent in ungated.list_user_agents(_OWNER).data}
-    # Factory enabled later: the listing now filters project agents, and the
-    # detached agent — no longer one — stays discoverable through it.
-    ungated.set_factory_available(lambda owner: True)
-    page = ungated.list_user_agents(_OWNER)
-    assert kept.id in {agent.id for agent in page.data}
+    assert not [statement for statement in captured if "agents" in statement.lower()]
+    stranded = agent_store.get_for_factory(kept.id)
+    assert stranded is not None and stranded.project_id == project
+
+    # The flag-off listing reads the agent as it always did, and Factory on
+    # again recovers it from the deleted project through the listing.
+    assert kept.id in {agent.id for agent in agent_store.list_user_agents(_OWNER).data}
+    agent_store.set_factory_available(lambda owner: True)
+    for _ in range(3):
+        agent_store.list_user_agents(_OWNER)
+        if agent_store.get_for_factory(kept.id).project_id is None:
+            break
+    assert kept.id in {agent.id for agent in agent_store.list_user_agents(_OWNER).data}
 
 
 def test_a_listing_returns_agents_orphaned_by_another_replica(

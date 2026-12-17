@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 import yaml
+from sqlalchemy.exc import IntegrityError
 
 from omnigent.db.db_models import current_workspace_id
 from omnigent.entities import Agent, Project
@@ -262,14 +263,29 @@ def mint_role_agent(factory: RoleAgentSource, project: Project, identity_id: str
     prepared = _prepare_from(factory, project, source, agent_id)
     if prepared is None:
         return None
-    return factory.agent_store.create_project_agent(
-        prepared.agent_id,
-        prepared.name,
-        prepared.bundle_location,
-        owner=prepared.owner,
-        project_id=project.id,
-        description=prepared.description,
-    )
+    try:
+        return factory.agent_store.create_project_agent(
+            prepared.agent_id,
+            prepared.name,
+            prepared.bundle_location,
+            owner=prepared.owner,
+            project_id=project.id,
+            description=prepared.description,
+        )
+    except IntegrityError:
+        # A concurrent mint of the same role and default won the insert. The
+        # winner is the copy this one was making: reload it, check it really
+        # is — this project's, its owner's, a user agent — and return it; a
+        # concurrent winner is not an unavailable default.
+        winner = factory.agent_store.get_for_factory(agent_id)
+        if (
+            winner is not None
+            and winner.kind == "user"
+            and winner.project_id == project.id
+            and winner.created_by == prepared.owner
+        ):
+            return winner
+        raise
 
 
 def minted_role_agent_id(

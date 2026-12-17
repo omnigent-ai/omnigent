@@ -11,11 +11,16 @@ from typing import Any
 
 import pytest
 
+from omnigent.db.db_models import current_workspace_id
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import identities, project_agents
 from omnigent.factory.access import FactoryCaller
-from omnigent.factory.identity_store import IDENTITY_MAX_COUNT, LEAD_IDENTITY_UUID
-from omnigent.factory.role_agents import mint_lead_agent
+from omnigent.factory.identity_store import (
+    IDENTITY_MAX_COUNT,
+    LEAD_IDENTITY_UUID,
+    identity_key,
+)
+from omnigent.factory.role_agents import mint_lead_agent, role_agent_id
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.runtime.agent_cache import AgentCache
@@ -362,6 +367,85 @@ def test_a_fork_of_a_role_agent_is_the_owners_own_once_promoted(board: Any) -> N
     assert promoted["project_id"] is None
     personal = {item.id for item in agents.list_user_agents(OWNER).data}
     assert forked.id in personal
+
+
+class _PausingInserts:
+    """An agent store whose first project-agent insert waits for a release,
+    between a mint's existence check and its insert."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+        self._paused_once = threading.Event()
+        self.waiting = threading.Event()
+        self.gate = threading.Event()
+
+    def create_project_agent(self, *args: Any, **kwargs: Any):
+        if not self._paused_once.is_set():
+            # Only the first insert pauses; the racer passes straight through.
+            self._paused_once.set()
+            self.waiting.set()
+            assert self.gate.wait(timeout=30), "nothing released the paused insert"
+        return self._inner.create_project_agent(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+def test_concurrent_resets_share_the_one_copy(board: Any) -> None:
+    """Two resets racing from no copy of the current default both end with the
+    role on that copy: the loser of the insert reloads the winner's row, not
+    plain inheritance."""
+    factory, project_id, agents, artifacts, default = board
+    owner = _caller(factory, project_id)
+    chosen_id = uuid.uuid4().hex
+    artifacts.put(f"{chosen_id}/bundle", bundle_files({"config.yaml": _SPEC}))
+    agents.create_user_agent(chosen_id, "chosen", f"{chosen_id}/bundle", owner=OWNER)
+    # The role is created with its choice, so no copy of the current default
+    # has ever been minted for it: both resets must mint one.
+    role = identities.create_identity(factory, owner, name="QA", agent_id=chosen_id)
+    assert role is not None and role["agent_id"] == chosen_id
+    derived = role_agent_id(current_workspace_id(), project_id, identity_key(role["id"]), default)
+    assert agents.get(derived) is None
+
+    pausing = _PausingInserts(agents)
+    factory.agent_store = pausing
+    resets: dict[str, str | None] = {}
+
+    def reset(mark: str) -> None:
+        try:
+            cleared = identities.update_identity(factory, owner, role["id"], agent_id=None)
+            resets[mark] = cleared["agent_id"] if cleared else None
+        except Exception as exc:
+            resets[mark] = f"error: {exc}"
+
+    first = threading.Thread(target=reset, args=("first",))
+    first.start()
+    # The first reset is paused between its existence check and its insert.
+    assert pausing.waiting.wait(timeout=30)
+    second = threading.Thread(target=reset, args=("second",))
+    second.start()
+    second.join(timeout=30)
+    assert not second.is_alive()
+    # The second reset minted the copy and pointed the role at it.
+    assert resets["second"] is not None and resets["second"] != chosen_id
+    pausing.gate.set()
+    first.join(timeout=30)
+    assert not first.is_alive()
+
+    # Both resets ended with the role on the one copy, and it is the role's
+    # own: exactly one row, project-scoped, reading as the default.
+    assert resets["first"] is not None and resets["first"] == resets["second"]
+    stored = factory.identities.get_identity(project_id, role["id"])
+    assert stored is not None and stored.agent_id == resets["second"]
+    copies = [
+        agent
+        for agent in agents.list_project_agents(OWNER, project_id).data
+        if agent.id == resets["second"]
+    ]
+    assert len(copies) == 1 and copies[0].id == derived
+    from omnigent.factory.identities import agent_is_role_copy
+
+    assert agent_is_role_copy(factory.project(project_id), stored) is True
 
 
 class _PausableArtifacts:

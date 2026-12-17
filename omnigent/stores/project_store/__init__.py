@@ -19,10 +19,6 @@ from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Literal, TypedDict, TypeVar
 
 if TYPE_CHECKING:
-    # The runner and the host import this module before any database exists, so
-    # the session type stays annotation-only, never an import.
-    from sqlalchemy.orm import Session
-
     from omnigent.stores.project_store.access import ProjectAccessProvider
 
 from omnigent.entities import Project
@@ -74,17 +70,6 @@ class ProjectStore(ABC):
     def set_access_provider(self, provider: ProjectAccessProvider) -> None:
         """Bind the server's provider for stores that clean up grants during deletion."""
         del provider
-
-    def set_project_agent_detachment(
-        self, detach: Callable[[Session, str | None, str], bool]
-    ) -> None:
-        """Register the agent store's bounded detach, so deleting a project
-        makes its agents their owner's personal ones — one batch per attempt,
-        committed, until none remain. The callable detaches inside the
-        deletion transaction and returns ``True`` when a full batch was
-        detached, so the deletion commits its progress and asks its caller to
-        retry. Stores that never delete Factory projects ignore it."""
-        del detach
 
     @abstractmethod
     def create(

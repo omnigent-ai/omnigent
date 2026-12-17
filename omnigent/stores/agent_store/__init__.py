@@ -5,14 +5,9 @@ from __future__ import annotations
 import builtins
 from abc import ABC, abstractmethod
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from omnigent.entities import Agent, PagedList
-
-if TYPE_CHECKING:
-    # The runner and the host import this module before any database exists, so
-    # the session type stays annotation-only, never an import.
-    from sqlalchemy.orm import Session
 
 _UNSET: Any = object()
 
@@ -312,16 +307,6 @@ class AgentStore(ABC):
         hold project agents are always done."""
         del project_id, owner, max_batches
         return True
-
-    def detach_project_agents_for_deletion(
-        self, session: Session, owner: str | None, project_id: str
-    ) -> bool:
-        """Detach one bounded batch inside the caller's project-deletion
-        transaction, so its progress commits even when the deletion must be
-        retried. ``True`` when a full batch was detached and more may remain.
-        Stores that never hold project agents detach nothing."""
-        del session, owner, project_id
-        return False
 
     def list_user_agents(
         self,
