@@ -310,6 +310,21 @@ async def test_owner_can_repair_incompatible_role_launch_settings(
     assert session.terminal_launch_args == ["--permission-mode", "acceptEdits"]
     assert await conversations.delete_conversation(session_id)
 
+    # Switching harnesses can leave the role without a default mode.
+    cursor = {"harness": "cursor-native"}
+    switched = await client.patch(url, json={"session_overrides": cursor}, headers=AS_ALICE)
+    assert switched.status_code == 200, switched.text
+    assert switched.json()["effective_permission_mode"] is None
+    assert "ask" in switched.json()["available_permission_modes"]
+    blocked = await client.post(f"{url}/session", headers=AS_ALICE)
+    assert blocked.status_code == 400 and "no explicit approval-asking default" in blocked.text
+    saved = await client.patch(
+        url, json={"session_overrides": {**cursor, "permission_mode": "ask"}}, headers=AS_ALICE
+    )
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["effective_permission_mode"] == "ask"
+    assert (await client.get(url, headers=AS_ALICE)).json()["saved_permission_mode"] == "ask"
+
     # Older servers could persist this combination.
     SqlAlchemyProjectIdentityStore(db_uri).update_identity(
         project_id, role_id, actor_user_id=ALICE, agent_id=sdk_id, session_overrides=overrides

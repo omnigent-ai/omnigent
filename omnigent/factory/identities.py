@@ -59,7 +59,11 @@ from omnigent.factory.role_agents import (
     prepare_role_agent,
     role_agent_id,
 )
-from omnigent.factory.role_launch import role_create_permission_args, role_permission_args
+from omnigent.factory.role_launch import (
+    MissingRolePermissionDefault,
+    role_create_permission_args,
+    role_permission_args,
+)
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.session_overlay import with_project_defaults
 from omnigent.factory.ticket_store import parse_id
@@ -311,7 +315,10 @@ class _RoleAgents:
                 args = None
                 if mode is None and _spec_harness(spec) == harness:
                     args = _derive_terminal_launch_args_from_spec(spec, headless_defaults=False)
-                args = args or role_permission_args(harness, mode)
+                try:
+                    args = args or role_permission_args(harness, mode)
+                except MissingRolePermissionDefault:
+                    return view
             view["effective_permission_mode"] = next(
                 (key for key, flags in modes.items() if flags == args), None
             )

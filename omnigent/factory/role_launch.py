@@ -24,6 +24,10 @@ ROLE_LAUNCH_FLAGS: frozenset[str] = frozenset()
 _DEFAULT_MODES = {"claude-native": "default", "codex-native": "approve-for-me"}
 
 
+class MissingRolePermissionDefault(OmnigentError):
+    """The harness needs an explicit mode to keep role approvals enabled."""
+
+
 def role_requires_approval(labels: Mapping[str, Any]) -> bool:
     """Whether a role or its descendant must preserve approval prompts."""
     return PROJECT_IDENTITY_LABEL_KEY in labels or ROLE_APPROVAL_REQUIRED_LABEL_KEY in labels
@@ -70,9 +74,12 @@ def role_permission_args(harness: str | None, mode: str | None) -> list[str] | N
     if not harness or not harness.endswith("-native"):
         return None
     selected = _DEFAULT_MODES.get(harness) if mode in (None, "default", "normal") else mode
+    if selected is None:
+        raise MissingRolePermissionDefault(
+            f"A Factory role can't start: {harness!r} has no explicit approval-asking default",
+            code=ErrorCode.INVALID_INPUT,
+        )
     try:
-        if selected is None:
-            raise ValueError(f"{harness!r} has no explicit approval-asking default")
         args = created_session_launch_args(harness, selected)
         if not args:
             raise ValueError(f"{harness!r} has no explicit flag for mode {selected!r}")

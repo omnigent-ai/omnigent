@@ -4306,6 +4306,8 @@ async def test_default_agent_checks_modes_until_suppressed(
         "truncated",
         "cold",
         "cold-native",
+        "cursor-native",
+        "devin-native",
         "transient",
         "cache-recovery",
         "derive-error",
@@ -4326,24 +4328,30 @@ async def test_a_role_whose_agent_bundle_is_unreadable_refuses_a_changed_mode(
     client = client_for("factory")
     cache = client._transport.app.state.factory.agent_cache
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
-    # The agent row exists, but its stored bundle is absent or not a tarball.
+    explicit_modes = {
+        "cursor-native": {"ask", "plan", "auto-review"},
+        "devin-native": {"accept-edits", "smart"},
+    }.get(bundle)
     cold = bundle in {"cold", "cold-native"}
     transient = bundle in {"transient", "cache-recovery"}
-    inherited_mode = cold or bundle in {"derive-error", "cache-recovery"}
+    cached = explicit_modes is not None or bundle == "derive-error"
+    inherited_mode = cold or cached or bundle == "cache-recovery"
     SqlAlchemyAgentStore(db_uri).create(
         BROKEN_AGENT_ID,
         CODEX_NATIVE_AGENT_NAME if bundle == "cold-native" else "broken-agent",
         f"{BROKEN_AGENT_ID}/bundle",
     )
-    if cold or transient or bundle == "derive-error":
+    if cold or transient or cached:
+        harness = bundle if explicit_modes else "codex-native"
         LocalArtifactStore(str(tmp_path / "artifacts")).put(
             f"{BROKEN_AGENT_ID}/bundle",
-            bundle_files({"config.yaml": _spec("broken-agent", "harness: codex-native")}),
+            bundle_files({"config.yaml": _spec("broken-agent", f"harness: {harness}")}),
         )
+    if cached:
+        cache.load_spec(BROKEN_AGENT_ID, f"{BROKEN_AGENT_ID}/bundle")
     if bundle == "derive-error":
         from omnigent.factory import identities
 
-        cache.load_spec(BROKEN_AGENT_ID, f"{BROKEN_AGENT_ID}/bundle")
         monkeypatch.setattr(
             identities,
             "_derive_terminal_launch_args_from_spec",
@@ -4395,8 +4403,12 @@ async def test_a_role_whose_agent_bundle_is_unreadable_refuses_a_changed_mode(
     )
     [role] = [item for item in listed.json()["data"] if item["id"] == identity_id]
     assert role["saved_permission_mode"] == (None if inherited_mode else "plan")
-    assert role["effective_harness"] == ("codex-native" if bundle == "cold-native" else None)
     assert role["effective_permission_mode"] is None
+    if explicit_modes:
+        assert role["effective_harness"] == bundle
+        assert set(role["available_permission_modes"]) == explicit_modes
+        return
+    assert role["effective_harness"] == ("codex-native" if bundle == "cold-native" else None)
     if bundle == "derive-error":
         assert role["available_permission_modes"] == []
         assert any(
