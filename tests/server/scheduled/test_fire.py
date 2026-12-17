@@ -1632,7 +1632,7 @@ async def test_no_reasoning_effort_when_spec_has_none() -> None:
             "assistant",
             "claude-native",
             None,
-            "claude-code-native-ui",
+            None,
             "codex-native",
             "omnigent",
             id="ordinary-project",
@@ -1641,7 +1641,7 @@ async def test_no_reasoning_effort_when_spec_has_none() -> None:
             "assistant",
             "claude-native",
             None,
-            "claude-code-native-ui",
+            None,
             "codex-native",
             "agents_sdk",
             id="invalid-project-override",
@@ -1652,16 +1652,11 @@ async def test_native_wrapper_task_stamps_terminal_first_labels(
     name: str,
     harness: str,
     mode: str | None,
-    wrapper: str,
+    wrapper: str | None,
     project_harness: str | None,
     executor_type: str | None,
 ) -> None:
-    """A native-CLI (Pi) automation session gets the terminal-first labels.
-
-    Interactive New Chat stamps ``omnigent.ui = terminal`` + the wrapper label
-    so the web UI shows the Chat/Terminal switcher; the fire path must stamp the
-    same labels or the session renders Chat-only with no way to its terminal.
-    """
+    """Native sessions get terminal UI, and only registered wrappers get a wrapper label."""
     conv_store = FakeConversationStore()
     store = FakeScheduledTaskStore(
         rows={
@@ -1690,10 +1685,10 @@ async def test_native_wrapper_task_stamps_terminal_first_labels(
     await on_fire(0, "task_1")
     await _drain()
 
-    assert conv_store.label_writes["conv_1"] == {
-        "omnigent.ui": "terminal",
-        "omnigent.wrapper": wrapper,
-    }
+    expected_labels = {"omnigent.ui": "terminal"}
+    if wrapper is not None:
+        expected_labels["omnigent.wrapper"] = wrapper
+    assert conv_store.label_writes["conv_1"] == expected_labels
     assert conv_store.created[0].get("harness_override") is None
     if mode is not None:
         assert conv_store.created[0]["terminal_launch_args"] == [

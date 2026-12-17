@@ -196,7 +196,7 @@ def role_spec_launch_args(
         require_role_launch_flags,
         role_permission_args,
     )
-    from omnigent.server.routes._sessions.helpers import _spec_harness
+    from omnigent.server.launch_resolver import _spec_harness
 
     require_spec_keeps_approval(spec, whose)
     require_role_labels(labels)

@@ -80,6 +80,7 @@ from fastapi import HTTPException
 from sqlalchemy.exc import IntegrityError
 from starlette.datastructures import Headers
 
+from omnigent._wrapper_labels import UI_MODE_LABEL_KEY, UI_MODE_TERMINAL_VALUE
 from omnigent.db.account_authority import account_authority_scope, account_checks_enabled
 from omnigent.db.db_models import workspace_scope
 from omnigent.debug_logging import set_current_session_id
@@ -2483,7 +2484,7 @@ async def _presentation_labels(
     """Resolve the terminal-first presentation labels for a fired session.
 
     The interactive New Chat path stamps ``omnigent.ui = "terminal"`` (plus the
-    matching ``omnigent.wrapper`` for native CLIs) at create time so the web
+    matching ``omnigent.wrapper`` for registered wrappers) at create time so the web
     UI's Chat/Terminal switcher is available; the fire path bypasses that path
     and must stamp the same labels itself, or an automation-created session on a
     terminal harness renders Chat-only with no way to reach its live terminal.
@@ -2507,12 +2508,13 @@ async def _presentation_labels(
     try:
         if agent is None:
             return {}
+        wrapper = native_coding_agent_for_agent_name(agent.name)
         native_agent = native_coding_agent_for_harness(harness)
-        if native_agent is None:
+        if wrapper is not None:
             # Legacy SDK-backed wrappers still own native startup input.
-            native_agent = native_coding_agent_for_agent_name(agent.name)
+            return (native_agent or wrapper).presentation_labels
         if native_agent is not None:
-            return dict(native_agent.presentation_labels)
+            return {UI_MODE_LABEL_KEY: UI_MODE_TERMINAL_VALUE}
         # Non-native SDK session: it only gets a REPL terminal when a runner
         # hosts it, so a task with no resolved host stays Chat-only. Resolving
         # the harness for that branch needs the cache.

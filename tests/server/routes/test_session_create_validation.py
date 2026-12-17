@@ -247,7 +247,17 @@ async def test_an_agents_owner_can_always_use_it(
     assert result.id == agent_id
 
 
-@pytest.mark.parametrize("damage", ["invalid-spec", "corrupt-archive"])
+@pytest.mark.parametrize(
+    ("damage", "options", "expected_status"),
+    [
+        pytest.param("invalid-spec", {}, 400, id="invalid-spec"),
+        pytest.param("corrupt-archive", {}, None, id="corrupt-archive"),
+        pytest.param("invalid-key", {}, 201, id="invalid-key"),
+        pytest.param(
+            "invalid-key", {"model_override": "test-model"}, 400, id="invalid-key-model-override"
+        ),
+    ],
+)
 async def test_hostless_create_rejects_an_owners_invalid_bundle(
     auth_client: httpx.AsyncClient,
     agent_store: SqlAlchemyAgentStore,
@@ -255,29 +265,41 @@ async def test_hostless_create_rejects_an_owners_invalid_bundle(
     db_uri: str,
     tmp_path: Path,
     damage: str,
+    options: dict[str, str],
+    expected_status: int | None,
 ) -> None:
     owner = "alice@example.com"
     agent_id = generate_agent_id()
-    location = f"{agent_id}/bundle"
-    bundle = (
-        bundle_files({"config.yaml": b"name: broken\n"})
-        if damage == "invalid-spec"
-        else b"not a tarball"
-    )
-    LocalArtifactStore(str(tmp_path / "artifacts")).put(location, bundle)
+    if damage == "invalid-key":
+        location = "../bad"
+    else:
+        location = f"{agent_id}/bundle"
+        bundle = (
+            bundle_files({"config.yaml": b"name: broken\n"})
+            if damage == "invalid-spec"
+            else b"not a tarball"
+        )
+        LocalArtifactStore(str(tmp_path / "artifacts")).put(location, bundle)
     agent_store.create_user_agent(agent_id, "broken", location, owner=owner)
 
     create = auth_client.post(
-        "/v1/sessions", json={"agent_id": agent_id}, headers={"X-Forwarded-Email": owner}
+        "/v1/sessions",
+        json={"agent_id": agent_id, **options},
+        headers={"X-Forwarded-Email": owner},
     )
     with recorded_statements(db_uri) as statements:
-        if damage == "invalid-spec":
-            response = await create
-            assert response.status_code == 400, response.text
-            assert "spec_version" in response.text
-        else:
+        if damage == "corrupt-archive":
             with pytest.raises(ExtractionError, match="invalid tarball"):
                 await create
+        else:
+            response = await create
+            assert response.status_code == expected_status, response.text
+            if expected_status == 201:
+                return
+            if damage == "invalid-spec":
+                assert "spec_version" in response.text
+            else:
+                assert "Cannot load the agent to validate" in response.text
     # A later snapshot failure can undo an insert, hiding a late rejection.
     assert not any("INSERT INTO conversations " in statement for statement in statements)
     assert not conv_store.list_conversations(limit=1, include_archived=True).data
