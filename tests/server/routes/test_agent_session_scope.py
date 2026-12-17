@@ -16,6 +16,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
+from omnigent.planes.routes import iter_effective_routes, original_route
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.server.agent_session_scope import AgentSessionScope
 from omnigent.server.auth import LEVEL_OWNER
@@ -666,25 +667,33 @@ def test_every_route_naming_a_session_carries_the_scope(multi_user_app: FastAPI)
     from fastapi.routing import APIWebSocketRoute
     from starlette.routing import Mount
 
-    def routes(items: list[Any], prefix: str = "") -> Any:
+    def routes(items: Any, prefix: str = "") -> Any:
         for route in items:
-            if isinstance(route, Mount):
-                yield from routes(route.routes, prefix + route.path)
+            if isinstance(original_route(route), Mount):
+                # The view's path carries every include prefix; the unwrapped
+                # mount's own path does not (see iter_effective_routes).
+                yield from routes(original_route(route).routes, prefix + route.path)
             else:
-                yield prefix + getattr(route, "path", ""), route
+                yield prefix + route.path, route
 
+    # Flatten fastapi 0.162's included-router markers (see iter_effective_routes);
+    # each yielded route still exposes its prefix-applied path and, unwrapped,
+    # the original route for the class checks below.
     named = [
         (path, route)
-        for path, route in routes(multi_user_app.routes)
+        for path, route in routes(iter_effective_routes(multi_user_app.routes))
         if "{session_id}" in path or "{source_id}" in path
     ]
     assert len(named) > 100
-    assert any(isinstance(route, APIWebSocketRoute) for _, route in named)
+    assert any(isinstance(original_route(route), APIWebSocketRoute) for _, route in named)
     unscoped = [
         path
         for path, route in named
         if not any(
             getattr(dependency.call, "__name__", "") == "refuse_other_project_session"
+            # Read the dependant from the route view: included routes carry
+            # their include-time dependencies there (fastapi 0.162), not on the
+            # original route object.
             for dependency in getattr(getattr(route, "dependant", None), "dependencies", [])
         )
     ]

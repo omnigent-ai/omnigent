@@ -935,18 +935,18 @@ describe("MessageResponse shell drafts", () => {
       </ShellCommandContext.Provider>
     );
     const { rerender } = render(response(false));
-    expect(screen.queryByRole("button", { name: "Open in a new shell" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Run in a new shell" })).toBeNull();
 
     rerender(response(true));
-    const button = await screen.findByRole("button", { name: "Open in a new shell" });
+    const button = await screen.findByRole("button", { name: "Run in a new shell" });
     expect(button.textContent).toBe("");
-    expect(button).toHaveAttribute("title", "Open in a new shell");
+    expect(button).toHaveAttribute("title", "Run in a new shell");
     fireEvent.click(button);
     expect(open).toHaveBeenCalledExactlyOnceWith(command, "bash");
     expect(screen.getByRole("button", { name: "Copy Code" })).toBeInTheDocument();
 
     rerender(response(true, "python"));
-    expect(screen.queryByRole("button", { name: "Open in a new shell" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Run in a new shell" })).toBeNull();
   });
 
   it("disables the action for streaming, incomplete, empty, or unavailable shell drafts", async () => {
@@ -966,7 +966,7 @@ describe("MessageResponse shell drafts", () => {
           </MessageResponse>
         </ShellCommandContext.Provider>,
       );
-      const button = await screen.findByRole("button", { name: "Open in a new shell" });
+      const button = await screen.findByRole("button", { name: "Run in a new shell" });
       expect(button).toBeDisabled();
       fireEvent.click(button);
     }

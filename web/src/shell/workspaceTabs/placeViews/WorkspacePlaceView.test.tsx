@@ -18,7 +18,10 @@ import {
   useActiveFileRevealRequests,
 } from "@/shell/fileTree/revealActiveFile";
 import { showTreeRoot } from "@/shell/fileTree/treeRoot";
-import { rememberBrowseLocation } from "@/shell/filesPane/browseLocations";
+import {
+  rememberBrowseLocation,
+  rememberedBrowseLocation,
+} from "@/shell/filesPane/browseLocations";
 import type * as SessionPullRequestsModule from "@/hooks/useSessionPullRequests";
 import type * as WorkspaceChangedFilesModule from "@/hooks/useWorkspaceChangedFiles";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
@@ -62,13 +65,10 @@ vi.mock("./FilesPageViewer", () => ({
     );
   },
 }));
-// The session's PR page route; null (classic) unless a test gives one.
-const pageRoute = vi.hoisted(() => ({
-  value: null as { route: "direct" | "server"; key: string } | null | "loading",
-  asked: 0,
-}));
+// Whether the session's PR tabs show the new page; classic unless a test says so.
+const pageRoute = vi.hoisted(() => ({ value: false as boolean | "loading", asked: 0 }));
 vi.mock("@/pullRequestPage/pullRequestPageRoute", () => ({
-  usePullRequestPageRoute: () => {
+  usePullRequestNewPage: () => {
     pageRoute.asked += 1;
     return pageRoute.value;
   },
@@ -234,7 +234,7 @@ const pressToggleChord = (target: Element | Window = window) =>
 
 beforeEach(() => {
   pageWidth.value = null;
-  pageRoute.value = null;
+  pageRoute.value = false;
   pageRoute.asked = 0;
   pullRequestsV2.on = false;
   sessionPrs.urls = undefined;
@@ -360,6 +360,30 @@ describe("Files tab", () => {
     const fileTab = renderView({ kind: "files", path: "b.ts" }, { filesTab: false });
     captured.viewer!.onClose();
     expect(fileTab.onOpen).toHaveBeenCalledWith({ place: { kind: "files" } }, { opener: "user" });
+  });
+
+  it("shows every file from the path's /, rooting the tree back only once the list shows", async () => {
+    rememberBrowseLocation("conv_1", "/work/repo/src");
+    const files = renderView({ kind: "files", path: "src/a.ts" });
+    // The reader keeps their unsaved edits: the file and the tree's folder stay.
+    files.onNavigate.mockResolvedValueOnce(false);
+    await act(() => captured.viewer!.onShowAllFiles!());
+    expect(files.onNavigate).toHaveBeenCalledWith({ kind: "files" }, { replace: false });
+    expect(rememberedBrowseLocation("conv_1")).toBe("/work/repo/src");
+    files.onNavigate.mockResolvedValueOnce(true);
+    await act(() => captured.viewer!.onShowAllFiles!());
+    expect(rememberedBrowseLocation("conv_1")).toBeNull();
+    cleanup();
+    // A file tab opens the Files tab, whose own unsaved edits may keep it on its file.
+    rememberBrowseLocation("conv_1", "/work/repo/src");
+    const fileTab = renderView({ kind: "files", path: "b.ts" }, { filesTab: false });
+    fileTab.onOpen.mockResolvedValueOnce(false);
+    await act(() => captured.viewer!.onShowAllFiles!());
+    expect(fileTab.onOpen).toHaveBeenCalledWith({ place: { kind: "files" } }, { opener: "user" });
+    expect(rememberedBrowseLocation("conv_1")).toBe("/work/repo/src");
+    fileTab.onOpen.mockResolvedValueOnce(true);
+    await act(() => captured.viewer!.onShowAllFiles!());
+    expect(rememberedBrowseLocation("conv_1")).toBeNull();
   });
 
   it("hides and shows the tree from the viewer's toolbar, and remembers it on this device", async () => {
@@ -584,7 +608,7 @@ describe("which pull request page a tab shows", () => {
     ["the session's pull requests", { kind: "pulls" } as const],
     ["one pull request", PULL],
   ])("shows the new page for %s where the session's route serves it", async (_label, place) => {
-    pageRoute.value = { route: "server", key: "server:conv_1" };
+    pageRoute.value = true;
     renderView(place);
     expect(await screen.findByTestId("new-pull-request-place")).toBeInTheDocument();
     expect(newPage.props).toMatchObject({ conversationId: "conv_1", place, active: true });
@@ -608,11 +632,8 @@ describe("which pull request page a tab shows", () => {
     "shows the classic page for %s with Pull Requests v2 off, without asking for a route",
     (_label, place, classic) => {
       pullRequestsV2.on = false;
-      for (const route of [
-        { route: "server", key: "server:conv_1" } as const,
-        "loading" as const,
-      ]) {
-        pageRoute.value = route;
+      for (const decided of [true, "loading"] as const) {
+        pageRoute.value = decided;
         renderView(place);
         expect(screen.getByTestId(classic)).toBeInTheDocument();
         expect(screen.queryByTestId("new-pull-request-place")).toBeNull();
@@ -643,17 +664,20 @@ describe("the Pull Requests app with the session's only pull request", () => {
   });
 
   it.each([
-    ["the classic panel, without a route", null],
-    ["the new page, where the route serves it", { route: "server", key: "server:conv_1" } as const],
-  ])("opens its details in place, as the classic panel does, in %s", async (_label, route) => {
-    pageRoute.value = route;
-    sessionPrs.urls = [ONLY];
-    const { onNavigate } = renderView({ kind: "pulls" });
-    await waitFor(() => expect(onNavigate).toHaveBeenCalledWith(opened, { replace: true }));
-    expect(onNavigate).toHaveBeenCalledTimes(1);
-    // The list never showed before the move.
-    expect(screen.queryByTestId("pull-request-list")).toBeNull();
-  });
+    ["the classic panel, without a route", false],
+    ["the new page, where the route serves it", true],
+  ])(
+    "opens its details in place, as the classic panel does, in %s",
+    async (_label, showsNewPage) => {
+      pageRoute.value = showsNewPage;
+      sessionPrs.urls = [ONLY];
+      const { onNavigate } = renderView({ kind: "pulls" });
+      await waitFor(() => expect(onNavigate).toHaveBeenCalledWith(opened, { replace: true }));
+      expect(onNavigate).toHaveBeenCalledTimes(1);
+      // The list never showed before the move.
+      expect(screen.queryByTestId("pull-request-list")).toBeNull();
+    },
+  );
 
   it("holds the list until the session's PRs answer, then shows it for two", async () => {
     const { onNavigate } = renderView({ kind: "pulls" });

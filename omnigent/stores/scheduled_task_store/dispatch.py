@@ -129,18 +129,19 @@ class ScheduledTaskDispatchStore(Protocol):
         next_run_at: int,
         host_id: str | None,
         running_since: int | None,
+        error_code: str = "previous_run_active",
     ) -> ScheduledTaskRun | None:
         """Advance an unchanged task past its due occurrence, recording it as ``skipped``.
 
         For a task whose ``overlap_mode`` is ``skip`` while its previous run is still
-        going: the run gets ``error_code`` ``previous_run_active``, and a retry still
-        waiting is superseded as a claim would. With *running_since*, the write first
-        checks again, under the task lock, that :meth:`has_unfinished_run` still
-        holds. It records nothing if that run ended meanwhile, or if only stale
-        runs it cannot read past are in the way, which it fails. Pass ``None`` when
-        the session the task continues is what is busy. Returns None then, and if
-        the task changed since it was listed; an occurrence that already has a run
-        only advances.
+        going: the run gets ``error_code`` ``previous_run_active``, or *error_code* when
+        another reason to skip applies, and a retry still waiting is superseded as a
+        claim would. With *running_since*, the write first checks again, under the task
+        lock, that :meth:`has_unfinished_run` still holds. It records nothing if that run
+        ended meanwhile, or if only stale runs it cannot read past are in the way, which
+        it fails. Pass ``None`` when the session the task continues is what is busy.
+        Returns None then, and if the task changed since it was listed; an occurrence
+        that already has a run only advances.
         """
         ...
 
