@@ -194,6 +194,7 @@ async def test_plane_route_mounting(
     SqlAlchemyFactorySettingsStore(db_uri).update(
         project.id, actor_user_id=ALICE, changes={"enabled": True}
     )
+    seeded = SqlAlchemyConversationStore(db_uri).create_conversation(title="Plane sample")
     app = plane_app(plane)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
@@ -201,6 +202,9 @@ async def test_plane_route_mounting(
         health = await client.get("/health")
         assert health.status_code == 200 and health.json() == {"status": "ok"}
         factory = await client.get(FACTORY_PATH.format(project_id=project.id), headers=AS_ALICE)
+        # Session plane: the dropped get_factory_settings read 404s while the
+        # retained update on the same path still answers — that GET is the
+        # session plane's dropped-route sample.
         assert factory.status_code == (200 if plane == "project" else 404), factory.text
         if plane == "session":
             updated = await client.put(
@@ -212,6 +216,11 @@ async def test_plane_route_mounting(
             assert updated.json()["enabled"] is False
         sessions = await client.get("/v1/sessions", headers=AS_ALICE)
         assert sessions.status_code == (404 if plane == "project" else 200), sessions.text
+        if plane == "project":
+            # The project plane's dropped-route sample: a session read that is
+            # not in the served-now set 404s over HTTP, not just in the list.
+            session_read = await client.get(f"/v1/sessions/{seeded.id}", headers=AS_ALICE)
+            assert session_read.status_code == 404, session_read.text
     routes = {(path, method) for path, methods, _ in _routes(app) for method in methods}
     recorded = record_route_planes(app.routes)
     if plane == "project":

@@ -36,7 +36,7 @@ from starlette._utils import get_route_path
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.responses import Response
-from starlette.routing import Match, Mount, Route
+from starlette.routing import Match, Route
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from omnigent._platform import resolve_repo_symlink
@@ -1455,16 +1455,29 @@ def _matched_route_path(request: Request) -> str | None:
     prefix; the prefix-applied view rides the request as the effective route
     context (``scope["fastapi"]["effective_route_context"]``, set by fastapi's
     ``_IncludedRouter._handle_selected``). Older fastapi flattened includes, so
-    there ``scope["route"].path`` already carries the prefix.
+    there ``scope["route"].path`` already carries the prefix. Any route exposing
+    a path template counts — websocket routes included — so error audits name
+    them rather than ``<unmatched>``.
     """
     route = request.scope.get("route")
-    if not isinstance(route, Route | Mount):
+    route_path = getattr(route, "path", None)
+    if not isinstance(route_path, str):
         return None
     fastapi_scope = request.scope.get("fastapi")
     effective = (
         fastapi_scope.get("effective_route_context") if isinstance(fastapi_scope, dict) else None
     )
-    return getattr(effective, "path", None) or route.path
+    if getattr(effective, "original_route", None) is route:
+        # Trust the prefix-applied view only when it describes this very route;
+        # read it the way fastapi's own dispatch does (routing.py:1859-1861):
+        # the context's starlette copy first (plain routes and mounts under an
+        # include carry their template only there), then its own fields.
+        return (
+            getattr(getattr(effective, "starlette_route", None), "path_format", None)
+            or getattr(effective, "path_format", None)
+            or route_path
+        )
+    return route_path
 
 
 def request_route_template_for_metrics(request: Request) -> str:
@@ -1482,6 +1495,37 @@ def request_route_template_for_metrics(request: Request) -> str:
     return _matched_route_path(request) or _UNMATCHED_ROUTE_TEMPLATE
 
 
+def _effective_route_views(app: FastAPI) -> tuple[Any, ...]:
+    """The app's routes flattened to prefix-applied views, cached between mutations.
+
+    Rebuilding fastapi 0.162's flattened view on every request dominated the
+    audit middleware's matching cost, so the tuple is cached on ``app.state``.
+    The key combines fastapi's routes-version — which every fastapi-native
+    mutation bumps (``add_api_route``, ``include_router``, ...; fastapi
+    routing.py:2691, 2700, 2789, 3076, 3160) — with an epoch that direct
+    ``routes`` edits bump explicitly (``_bump_route_views_epoch``), because
+    in-place list edits change no version, and pruning can even leave the
+    nested version sums unchanged (see ``retain_routes``).
+    """
+    router = app.router
+    version = getattr(router, "_get_routes_version", None)
+    key = (
+        getattr(app.state, "_route_views_epoch", 0),
+        version() if callable(version) else None,
+    )
+    cached = getattr(app.state, "_effective_route_views", None)
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    views = tuple(iter_effective_routes(router.routes))
+    app.state._effective_route_views = (key, views)
+    return views
+
+
+def _bump_route_views_epoch(app: FastAPI) -> None:
+    """Invalidate the cached effective-route views after a direct route edit."""
+    app.state._route_views_epoch = getattr(app.state, "_route_views_epoch", 0) + 1
+
+
 def _resolve_audit_route(request: Request) -> tuple[str, str, str | None]:
     """Resolve ``(operation, route_template, session_id)`` before routing.
 
@@ -1496,7 +1540,7 @@ def _resolve_audit_route(request: Request) -> tuple[str, str, str | None]:
     """
     route_path = get_route_path(request.scope)
     standard_route_types = (Route, APIRoute)
-    for route in iter_effective_routes(request.app.router.routes):
+    for route in _effective_route_views(request.app):
         try:
             # Standard misses need neither a child scope nor another routed-path read.
             # Custom route types retain their own matching behavior. Included
@@ -7461,11 +7505,10 @@ def create_app(
                 app.router.routes,
                 lambda route: route_identity(route) != FACTORY_SETTINGS_ROUTE,
             )
-        # The in-place route edits above don't bump fastapi's routes-version
-        # for the app router itself (retain_routes bumps the included ones).
-        mark_changed = getattr(app.router, "_mark_routes_changed", None)
-        if callable(mark_changed):
-            mark_changed()
+        # The direct route edits above bump no fastapi routes-version (and
+        # pruning can even leave the nested version sums unchanged), so the
+        # audit middleware's cached route views are invalidated explicitly.
+        _bump_route_views_epoch(app)
 
     if plane == "session":
 
@@ -7482,6 +7525,8 @@ def create_app(
                 include_in_schema=False,
             ),
         )
+        # Another direct list edit the audit route cache must not miss.
+        _bump_route_views_epoch(app)
 
     install_stream_event_schemas(app)
     register_component_models(app, SESSION_CREATE_BODY_MODELS)

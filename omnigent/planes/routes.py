@@ -7,9 +7,10 @@ These rules record ownership without changing which routes each process serves.
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from starlette.routing import BaseRoute, Mount, WebSocketRoute
 
@@ -83,10 +84,17 @@ def retain_routes(routes: list[BaseRoute], keep: Callable[[Any], bool]) -> None:
     ``keep`` sees each route the way dispatch does: top-level routes as they
     are, included ones as the prefix-applied views of ``iter_effective_routes``
     (markers nest, so each view's path carries every include prefix between
-    this list and the endpoint). Pruning edits the original routers the markers
-    serve — a pruned-empty original drops its marker — so the retained list
-    serves exactly the routes ``keep`` accepts, like the flat-list filtering
-    older fastapi allowed at the same spots.
+    this list and the endpoint). Subtrees that lose routes are re-served from
+    list-isolated clones behind fresh markers, so the retained list serves
+    exactly the routes ``keep`` accepts — like the flat-list filtering older
+    fastapi allowed at the same spots — without two hazards of editing the
+    original routers in place: module-level routers (``DEBUG_ROUTERS``,
+    shared fixtures) would lose routes for every later app in this process,
+    and a marker's cached candidates — keyed on a SUM of nested router
+    versions that pruning can leave unchanged (fastapi routing.py:1660-1683,
+    2645-2656) — would keep dispatching the dropped routes. fastapi itself
+    constructs fresh markers exactly this way when it flattens a parent
+    (fastapi routing.py:1675-1679).
     """
     retained: list[BaseRoute] = []
     for route in routes:
@@ -94,40 +102,55 @@ def retain_routes(routes: list[BaseRoute], keep: Callable[[Any], bool]) -> None:
         if included is not None and hasattr(included, "routes"):
             # Judge every descendant by its view from this list, where the
             # path is complete; a nested marker would present shorter ones.
-            kept_ids = {
-                id(original_route(view)) for view in iter_effective_routes([route]) if keep(view)
-            }
-            _retain_originals(included.routes, kept_ids)
-            # fastapi caches each marker's flattened view keyed on the original
-            # router's routes-version, which in-place edits do not bump.
-            mark_changed = getattr(included, "_mark_routes_changed", None)
-            if callable(mark_changed):
-                mark_changed()
-            if included.routes:
+            views = list(iter_effective_routes([route]))
+            kept_ids = {id(original_route(view)) for view in views if keep(view)}
+            if len(kept_ids) == len(views):
+                # Nothing dropped: leave the marker and its caches untouched.
                 retained.append(route)
+                continue
+            clone = _pruned_clone(included, kept_ids)
+            if clone is not None:
+                retained.append(_fresh_marker(route, clone))
             continue
         if keep(route):
             retained.append(route)
     routes[:] = retained
 
 
-def _retain_originals(routes: list[BaseRoute], kept_ids: set[int]) -> None:
-    """Keep only the routes whose original object ``kept_ids`` names, pruning markers."""
+def _fresh_marker(marker: Any, original_router: Any) -> Any:
+    """A fresh include marker of ``marker``'s kind, serving ``original_router``.
+
+    Constructed the way fastapi itself builds child branches when it flattens
+    a parent (fastapi routing.py:1675-1679). A fresh instance starts with empty
+    candidate caches, so no view from before a prune can survive one.
+    """
+    constructor = cast(Any, type(marker))
+    return constructor(original_router=original_router, include_context=marker.include_context)
+
+
+def _pruned_clone(router: Any, kept_ids: set[int]) -> Any | None:
+    """A router serving only ``kept_ids``, through fresh lists and markers.
+
+    The clone shares the immutable route objects but owns fresh route lists
+    and include markers, so serving from it reaches neither the original
+    router (see ``retain_routes``) nor any marker cache predating the prune.
+    Returns ``None`` when nothing survives the prune.
+    """
+    clone = copy.copy(router)
     retained: list[BaseRoute] = []
-    for route in routes:
+    for route in clone.routes:
         included = getattr(route, "original_router", None)
         if included is not None and hasattr(included, "routes"):
-            _retain_originals(included.routes, kept_ids)
-            # Same cache invalidation as in retain_routes, for nested markers.
-            mark_changed = getattr(included, "_mark_routes_changed", None)
-            if callable(mark_changed):
-                mark_changed()
-            if included.routes:
-                retained.append(route)
+            nested = _pruned_clone(included, kept_ids)
+            if nested is not None:
+                retained.append(_fresh_marker(route, nested))
             continue
         if id(route) in kept_ids:
             retained.append(route)
-    routes[:] = retained
+    if not retained:
+        return None
+    clone.routes = retained
+    return clone
 
 
 def route_identity(route: BaseRoute) -> str:

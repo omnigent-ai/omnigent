@@ -670,9 +670,9 @@ def test_every_route_naming_a_session_carries_the_scope(multi_user_app: FastAPI)
     def routes(items: Any, prefix: str = "") -> Any:
         for route in items:
             if isinstance(original_route(route), Mount):
-                yield from routes(
-                    original_route(route).routes, prefix + original_route(route).path
-                )
+                # The view's path carries every include prefix; the unwrapped
+                # mount's own path does not (see iter_effective_routes).
+                yield from routes(original_route(route).routes, prefix + route.path)
             else:
                 yield prefix + route.path, route
 
