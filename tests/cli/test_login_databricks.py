@@ -684,7 +684,9 @@ def test_login_accounts_mode_not_hijacked_by_databricks_detection(
     fake = _FakeHttpx(responses=[_response(401, body={"login_url": "/login"})])
     _patch_login_env(monkeypatch, fake_httpx=fake)
     accounts_calls: list[str] = []
-    monkeypatch.setattr(cli_mod, "_accounts_login", accounts_calls.append)
+    monkeypatch.setattr(
+        cli_mod, "_accounts_login", lambda server, **_kw: accounts_calls.append(server)
+    )
 
     result = CliRunner().invoke(cli_group, ["login", "http://localhost:8000"])
 
@@ -929,7 +931,7 @@ def test_login_accounts_mode_sets_default_server(
     """
     fake = _FakeHttpx(responses=[_response(401, body={"login_url": "/login"})])
     _patch_login_env(monkeypatch, fake_httpx=fake)
-    monkeypatch.setattr("omnigent.cli._accounts_login", lambda server: None)
+    monkeypatch.setattr("omnigent.cli._accounts_login", lambda server, **_kw: None)
 
     result = CliRunner().invoke(cli_group, ["login", "http://omni.internal:6767"])
 

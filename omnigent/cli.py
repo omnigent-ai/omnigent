@@ -15302,7 +15302,19 @@ def _remember_default_server(server: str) -> None:
 
 @cli.command("login")
 @click.argument("server_url")
-def login(server_url: str) -> None:
+@click.option(
+    "--username",
+    envvar="OMNIGENT_LOGIN_USERNAME",
+    default=None,
+    help="Accounts mode: sign in as this user instead of prompting for the username.",
+)
+@click.option(
+    "--password-stdin",
+    is_flag=True,
+    default=False,
+    help="Accounts mode: read the password from stdin instead of prompting for it.",
+)
+def login(server_url: str, username: str | None, password_stdin: bool) -> None:
     """Authenticate with a remote Omnigent server.
 
     Probes the server's auth mode and runs the matching flow:
@@ -15335,11 +15347,27 @@ def login(server_url: str) -> None:
       omnigent login example.cloud.databricks.com/omnigent  # https:// assumed
       omnigent          # connects to the server just logged in to
 
+    Accounts mode can also sign in without a terminal, for a host that runs
+    in a container or under a service manager. Give the username with
+    ``--username`` (or ``OMNIGENT_LOGIN_USERNAME``) and the password on stdin
+    with ``--password-stdin`` (or in ``OMNIGENT_LOGIN_PASSWORD``). There is
+    no option that takes the password itself, because command-line
+    arguments are visible to other processes.
+
+    \b
+    Example:
+      printf '%s' "$PASSWORD" | omnigent login --username alice --password-stdin http://omnigent:8000
+
     :param server_url: The remote server URL, e.g.
         ``"http://localhost:6767"``. A missing scheme defaults to
         ``https://`` (``http://`` for loopback hosts), and the workspace
         web-UI URL (``<ws>/omnigent``) is accepted alongside the bare
         workspace root.
+    :param username: Accounts-mode username, e.g. ``"alice"``. ``None``
+        prompts for it, unless a password was supplied without a prompt,
+        in which case the bootstrap username ``"admin"`` is used.
+    :param password_stdin: When ``True``, read the accounts-mode password
+        from stdin instead of prompting for it.
     """
     import httpx as _httpx
 
@@ -15399,7 +15427,7 @@ def login(server_url: str) -> None:
         return
 
     if detected_login_url == "/login":
-        _accounts_login(server)
+        _accounts_login(server, username=username, password_stdin=password_stdin)
         _remember_default_server(server)
         return
 
@@ -15578,11 +15606,23 @@ def _proxy_interference_hint(base_url: str) -> str:
     )
 
 
-def _accounts_login(server: str) -> None:
+_LOGIN_PASSWORD_ENV_VAR = "OMNIGENT_LOGIN_PASSWORD"
+
+
+def _accounts_login(
+    server: str, *, username: str | None = None, password_stdin: bool = False
+) -> None:
     """Run the accounts-mode login flow: prompt + POST /auth/login.
 
     No browser, no polling — accounts auth is username + password,
     we just collect them, send them, and store the returned JWT.
+
+    The password comes from stdin when ``password_stdin`` is set, else
+    from ``OMNIGENT_LOGIN_PASSWORD`` when that is non-empty, else from
+    the prompt. With either of the first two nothing is prompted for, so
+    a host in a container or under a service manager can sign in
+    without a terminal. The password is never taken as an argument:
+    arguments show in the process list.
 
     Three failure paths surface as ClickExceptions so the click
     error formatter renders them consistently with the rest of
@@ -15599,16 +15639,37 @@ def _accounts_login(server: str) -> None:
     :func:`omnigent.cli_auth.store_token`. From there both
     ``omnigent run`` and ``omnigent host`` pick it up
     automatically when they call ``--server <url>``.
+
+    :param server: The server's API base URL, e.g.
+        ``"http://localhost:6767"``.
+    :param username: The username to sign in as, e.g. ``"alice"``.
+        ``None`` prompts for it, or uses ``"admin"`` when the password
+        was supplied without a prompt.
+    :param password_stdin: When ``True``, read the password from stdin
+        (everything up to the first line break) instead of prompting.
     """
     import httpx as _httpx
 
     from omnigent.cli_auth import store_token
 
     click.echo(f"Signing in to {server} (accounts auth).")
+    password: str | None = None
+    if password_stdin:
+        # One line, like `docker login --password-stdin`: both
+        # `printf '%s' "$PW"` and `echo "$PW"` work.
+        password = sys.stdin.readline().rstrip("\r\n")
+        if not password:
+            raise click.ClickException(
+                "--password-stdin was given but no password was read from stdin."
+            )
+    else:
+        password = os.environ.get(_LOGIN_PASSWORD_ENV_VAR) or None
     # `admin` is the bootstrap username; prefill to match what
     # the web LoginPage does.
-    username = click.prompt("Username", default="admin")
-    password = click.prompt("Password", hide_input=True)
+    if username is None:
+        username = "admin" if password is not None else click.prompt("Username", default="admin")
+    if password is None:
+        password = click.prompt("Password", hide_input=True)
 
     try:
         resp = _httpx.post(

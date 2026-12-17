@@ -283,6 +283,21 @@ or a workspace API path) all work with the same command; for Databricks it
 runs `databricks auth login` against the right workspace for you (requires
 the `databricks` extra).
 
+### Sign in without a terminal
+
+With built-in accounts, `login` prompts for the username and password. A host
+that runs in a container or under a service manager has no terminal to answer
+the prompts, so both can be supplied instead:
+
+```bash
+printf '%s' "$PASSWORD" | omnigent login --username alice --password-stdin https://your-host
+```
+
+`OMNIGENT_LOGIN_USERNAME` and `OMNIGENT_LOGIN_PASSWORD` do the same without
+stdin. No option takes the password itself, because command-line arguments are
+visible to other processes. Then start the host with
+`omnigent host https://your-host --non-interactive`.
+
 ### OIDC login client upgrades
 
 OIDC ticket login requires PKCE and explicit browser approval. This is a
