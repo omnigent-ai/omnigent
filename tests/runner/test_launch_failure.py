@@ -321,6 +321,29 @@ def test_pane_text_wins_over_the_runners_host_wide_refusal() -> None:
 
 
 @pytest.mark.parametrize(
+    ("exit_status", "output", "title"),
+    [
+        (
+            127,
+            "bash: claude: command not found\nresource temporarily unavailable",
+            "Agent command not found",
+        ),
+        (
+            1,
+            "EAGAIN while reading the config\nNot logged in · Please run /login",
+            "Agent isn't signed in",
+        ),
+    ],
+)
+def test_specific_pane_error_wins_over_an_earlier_process_limit_message(
+    exit_status: int, output: str, title: str
+) -> None:
+    diagnosis = classify_terminal_failure(command="claude", exit_status=exit_status, output=output)
+    assert diagnosis is not None
+    assert diagnosis.title == title
+
+
+@pytest.mark.parametrize(
     ("exit_status", "exit_signal", "title"),
     [
         (137, None, "The agent CLI was killed"),

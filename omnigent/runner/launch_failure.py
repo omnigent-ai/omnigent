@@ -256,11 +256,6 @@ _TERMINAL_EXIT_MATCHERS: tuple[_TerminalMatcher, ...] = (
         ),
     ),
     _TerminalMatcher(
-        "host_process_limit",
-        lambda s: s.crashed and s.output_contains_any(_PROCESS_LIMIT_MARKERS),
-        HOST_PROCESS_LIMIT,
-    ),
-    _TerminalMatcher(
         "missing_binary",
         lambda s: s.exit_code == 127 or s.output_contains_any(_MISSING_MARKERS),
         FailureDiagnosis(
@@ -318,6 +313,13 @@ _TERMINAL_EXIT_MATCHERS: tuple[_TerminalMatcher, ...] = (
                 "you used to install it, then send your message again."
             ),
         ),
+    ),
+    # Broad substrings that can appear in any pane, so they come after the specific
+    # launch, authentication and argument rules above.
+    _TerminalMatcher(
+        "host_process_limit",
+        lambda s: s.crashed and s.output_contains_any(_PROCESS_LIMIT_MARKERS),
+        HOST_PROCESS_LIMIT,
     ),
     # The pane text did not say why, but the runner was refused new processes on
     # this host just before the exit. After the output-based rules: their text is

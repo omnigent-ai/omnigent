@@ -31,7 +31,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import resource
 import shutil
 import sys
 import tempfile
@@ -48,6 +47,9 @@ from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec, TerminalEnvSpe
 from omnigent.runner import create_runner_app
 from omnigent.runner.resource_registry import SessionResourceRegistry
 from omnigent.terminals import TerminalRegistry
+
+# The stdlib resource module is POSIX-only; skip the whole module where it is absent.
+resource = pytest.importorskip("resource", reason="requires POSIX process limits")
 
 pytestmark = [
     pytest.mark.skipif(shutil.which("tmux") is None, reason="requires tmux on PATH"),
@@ -163,7 +165,6 @@ def work() -> Any:
 @pytest.fixture(autouse=True)
 def _fast_watcher(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(terminal_mod, "_IDLE_POLL_INTERVAL_SECONDS", 0.05)
-    monkeypatch.setattr(terminal_mod, "_process_start_refused_at", None, raising=False)
 
 
 @pytest.mark.asyncio
