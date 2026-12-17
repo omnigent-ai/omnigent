@@ -85,7 +85,10 @@ implements them separately, so a fix for one harness does not reach the others.
   an Omnigent session behind it. With `OMNIGENT_SESSION_ENV_PASSTHROUGH=NAME,...`
   the named shell variables reach only the new runner that command launches; a
   reused live runner keeps its launch values, and a later server-driven restart
-  starts without them.
+  starts without them. `omnigent claude --project NAME` and
+  `omnigent codex --project NAME` file the new session in the user's project of
+  that name, creating it if needed, and keep the launch directory. `--project`
+  is refused with `--resume`, `--session` and `--smart-routing`.
 - `gateway-attribution`: Unity Gateway requests name the coding agent and the
   interface that created its session: desktop app, web UI, mobile, or CLI.
 - `gemini-gateways`: configure native Gemini URL/key or Databricks profile routing,
