@@ -39,6 +39,7 @@ import sqlalchemy as sa
 from alembic import op
 
 from omnigent.db.db_models import Uuid16
+from omnigent.db.dialects import is_cloudflare_d1, is_sqlite_family
 
 revision: str = "b6331f2646e7"
 down_revision: str | None = "84d572255c16"
@@ -95,8 +96,10 @@ def upgrade() -> None:
 def downgrade() -> None:
     """Drop the owner/project index and ``agents.project_id``."""
     bind = op.get_bind()
-    if bind.dialect.name == "sqlite" and not getattr(
-        bind.connection.driver_connection, "in_transaction", False
+    if (
+        is_sqlite_family(bind)
+        and not is_cloudflare_d1(bind)
+        and not getattr(bind.connection.driver_connection, "in_transaction", False)
     ):
         # Keep batch replacement and the version stamp in one physical transaction.
         bind.exec_driver_sql("BEGIN")

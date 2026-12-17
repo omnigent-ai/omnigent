@@ -22,6 +22,8 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects import mysql
 
+from omnigent.db.dialects import is_cloudflare_d1, is_sqlite_family
+
 revision: str = "84d572255c16"
 down_revision: str | None = "130b0e8d0e13"
 branch_labels: str | Sequence[str] | None = None
@@ -41,7 +43,7 @@ def upgrade() -> None:
     """Append the nullable agent reference without rewriting existing rows."""
     if _has_column():
         return
-    if op.get_bind().dialect.name in {"sqlite", "cloudflare_d1"}:
+    if is_sqlite_family(op.get_bind()):
         op.execute(
             f"ALTER TABLE {_TABLE} ADD COLUMN {_COLUMN} BLOB "
             "CONSTRAINT ck_project_identities_agent_id_uuid "
@@ -60,12 +62,14 @@ def downgrade() -> None:
     """Remove only the agent reference, preserving the identity rows."""
     if _has_column():
         bind = op.get_bind()
-        if bind.dialect.name == "sqlite" and not getattr(
-            bind.connection.driver_connection, "in_transaction", False
+        if (
+            is_sqlite_family(bind)
+            and not is_cloudflare_d1(bind)
+            and not getattr(bind.connection.driver_connection, "in_transaction", False)
         ):
             # Keep the batch table creation and version stamp in the same transaction.
             bind.exec_driver_sql("BEGIN")
         with op.batch_alter_table(_TABLE) as batch_op:
-            if op.get_bind().dialect.name in {"sqlite", "cloudflare_d1"}:
+            if is_sqlite_family(op.get_bind()):
                 batch_op.drop_constraint("ck_project_identities_agent_id_uuid", type_="check")
             batch_op.drop_column(_COLUMN)
