@@ -482,12 +482,13 @@ async def test_connection_test_preserves_safe_upstream_diagnosis(registry, monke
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("token", ["a" * 4080, "é" * 1000])
-async def test_kms_rejects_oversized_serialized_bearer_before_encrypt(db_uri, token):
+async def test_kms_envelope_accepts_bearer_over_4096_bytes(db_uri, token):
     from unittest.mock import Mock
 
     from omnigent.stores.credential_store.secret_cipher import KmsSecretCipher
 
     kms = Mock()
+    kms.encrypt.return_value = {"CiphertextBlob": b"test-cipher"}
     store = CredentialStore(db_uri, KmsSecretCipher("test-key", client=kms))
     registry = McpRegistry(McpRegistryConfig(services=[service()]), store)
     app = FastAPI()
@@ -500,11 +501,11 @@ async def test_kms_rejects_oversized_serialized_bearer_before_encrypt(db_uri, to
             headers={"x-test-user": "alice"},
             json={"token": token},
         )
-    assert response.status_code == 400, response.text
-    assert "4096 serialized bytes" in response.text and "Vault" in response.text
+    assert response.status_code == 200, response.text
     assert token not in response.text
-    kms.encrypt.assert_not_called()
-    assert store.get("alice", "mcp:tracker") is None
+    # Envelope encryption: KMS only wraps the 32-byte data key.
+    assert len(kms.encrypt.call_args.kwargs["Plaintext"]) == 32
+    assert store.get("alice", "mcp:tracker") is not None
 
 
 @pytest.mark.asyncio
@@ -538,8 +539,14 @@ async def test_oauth_size_error_is_a_connection_error(db_uri, monkeypatch, backe
     from omnigent.stores.credential_store.secret_cipher import KmsSecretCipher
 
     kms = Mock()
-    kms.encrypt.return_value = {"CiphertextBlob": b"test-cipher"}
-    kms.decrypt.return_value = {"Plaintext": b'{"nonce": "nonce", "verifier": "verifier"}'}
+    _wrapped: dict[str, bytes] = {}
+
+    def _encrypt(**kwargs):
+        _wrapped["key"] = kwargs["Plaintext"]
+        return {"CiphertextBlob": b"test-cipher"}
+
+    kms.encrypt.side_effect = _encrypt
+    kms.decrypt.side_effect = lambda **kwargs: {"Plaintext": _wrapped["key"]}
     cipher = KmsSecretCipher("test-key", client=kms) if backend == "kms" else _FakeCipher()
     store = CredentialStore(db_uri, cipher)
     store.upsert(
@@ -572,14 +579,18 @@ async def test_oauth_size_error_is_a_connection_error(db_uri, monkeypatch, backe
             }
         ),
     )
-    with pytest.raises(
-        ConnectionError, match="4096 serialized bytes" if backend == "kms" else "65535 bytes"
-    ):
+    if backend == "kms":
+        # Envelope encryption lifts the old 4096-byte KMS cap; the grant stores.
         await McpOAuthHooks(registry, entry).complete(
             "alice", "code", {"nonce": "nonce", "service": "tracker"}
         )
-    kms.encrypt.assert_not_called()
-    assert store.get("alice", "mcp:tracker") is None
+        assert store.get("alice", "mcp:tracker") is not None
+    else:
+        with pytest.raises(ConnectionError, match="65535 bytes"):
+            await McpOAuthHooks(registry, entry).complete(
+                "alice", "code", {"nonce": "nonce", "service": "tracker"}
+            )
+        assert store.get("alice", "mcp:tracker") is None
 
 
 @pytest.mark.asyncio
@@ -649,20 +660,19 @@ async def test_backend_value_errors_do_not_expose_details(oauth_app, monkeypatch
     assert marker not in response.text + caplog.text
 
 
-def test_kms_size_boundary_counts_utf8_bytes():
+def test_kms_envelope_encryption_handles_secrets_over_4096_bytes():
     from unittest.mock import Mock
 
-    from omnigent.stores.credential_store.secret_cipher import KmsSecretCipher, SecretTooLargeError
+    from omnigent.stores.credential_store.secret_cipher import KmsSecretCipher
 
     kms = Mock()
     kms.encrypt.return_value = {"CiphertextBlob": b"cipher"}
     cipher = KmsSecretCipher("test-key", client=kms)
-    cipher.encrypt("é" * 2048, context={"user_id": "alice"})
-    assert len(kms.encrypt.call_args.kwargs["Plaintext"]) == 4096
-    kms.encrypt.reset_mock()
-    with pytest.raises(SecretTooLargeError):
-        cipher.encrypt("é" * 2049, context={"user_id": "alice"})
-    kms.encrypt.assert_not_called()
+    # Envelope encryption: KMS only wraps the 32-byte data key, so secrets
+    # well over the 4096-byte KMS Encrypt limit encrypt fine.
+    ciphertext = cipher.encrypt("é" * 4096, context={"user_id": "alice"})
+    assert ciphertext.startswith("osenv1:")
+    assert len(kms.encrypt.call_args.kwargs["Plaintext"]) == 32
 
 
 @pytest.mark.asyncio

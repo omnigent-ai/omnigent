@@ -77,11 +77,14 @@ path. The store depends on this port, not on a concrete backend, so the KMS
 implementation can be swapped for GCP/Azure KMS or Vault Transit without a
 schema change.
 
-`KmsSecretCipher` is the implementation: `encrypt` is one `kms:Encrypt` call
-under the configured key with `context` as the KMS encryption context; the
-returned ciphertext blob is stored base64. Blobs are small (a token JSON
-object), well under the 4 KB `Encrypt` limit, so no envelope/data-key layer is
-needed. `decrypt` is `kms:Decrypt` with the same context.
+Both ciphers use envelope encryption (`osenv1:` format): a per-secret
+random 32-byte data key encrypts the blob locally with AES-256-GCM (row
+identity as AAD), and only the data key is wrapped by KMS `Encrypt` (with
+`context` as the encryption context) or Vault Transit (derived context).
+Plaintext therefore never reaches KMS/Transit and secrets over the 4 KB
+KMS `Encrypt` limit (e.g. harness-login OAuth blobs) work. Legacy direct
+ciphertexts still decrypt; pre-envelope code soft-fails new rows to
+"reconnect".
 
 `build_secret_cipher()` is the single seam where a deployment selects the
 backend; it reads the **store-level** key `OMNIGENT_CREDENTIAL_KMS_KEY_ID` (id,
@@ -255,10 +258,8 @@ stamp instead of the MCP proxy.
 
 ### Open questions
 
-- **Envelope vs direct:** direct `Encrypt`/`Decrypt` is fine while blobs stay
-  under 4 KB. If a provider's secret grows, switch that cipher to envelope
-  (`GenerateDataKey` + local AES, wrapped key stored alongside) behind the same
-  port — a per-`(context, process)` KMS call instead of per vend.
+- **Envelope vs direct:** resolved — envelope encryption shipped (above)
+  when harness-login blobs exceeded 4 KB.
 - **Encryption-context IAM condition:** whether to constrain the server's key
   policy with a `kms:EncryptionContext:*` condition (tighter, but couples the
   policy to the identity shape) or keep it key-scoped (simpler).

@@ -5386,6 +5386,17 @@ def server(
 
     mcp_registry = build_mcp_registry_from_env(db_uri)
 
+    # Per-user harness logins (#18240): subscription provider entries in
+    # deployment config enable them; default-off feature flag gates use.
+    from omnigent.server.harness_logins import build_harness_logins
+
+    _sandbox_cfg = cfg.get("sandbox") if isinstance(cfg.get("sandbox"), dict) else {}
+    harness_logins = build_harness_logins(
+        server_config or cfg,
+        storage_location=db_uri,
+        host_config=_sandbox_cfg.get("host_config"),
+    )
+
     # Accounts mode ergonomics: when accounts mode is selected
     # (OMNIGENT_AUTH_ENABLED=1 without OIDC config, or an explicit
     # OMNIGENT_AUTH_PROVIDER=accounts), supply sensible defaults
@@ -5469,6 +5480,7 @@ def server(
         mcp_registry=mcp_registry,
         databricks_config=databricks_config,
         databricks_store=databricks_store,
+        harness_logins=harness_logins,
         server_config=server_config,
     )
 

@@ -2608,6 +2608,7 @@ def create_app(
     github_store: Any | None = None,  # GithubConnectionStore — GitHub App integration
     databricks_config: Any | None = None,  # DatabricksConfig — Databricks Connect
     databricks_store: Any | None = None,  # DatabricksConnectionStore — Databricks Connect
+    harness_logins: dict[str, tuple[Any, Any]] | None = None,  # cli -> (HarnessLoginConfig, store)
     mcp_registry: Any | None = None,
     mcp_gateway_backend: McpGatewayBackend | None = None,
     sharing_mode: SharingMode | Callable[[], SharingMode] | None = None,
@@ -4047,7 +4048,15 @@ def create_app(
     _connection_inputs = {
         "github": (github_config, github_store),
         "databricks": (databricks_config, databricks_store),
+        **(harness_logins or {}),
     }
+    # Harness logins are default-off; the check is live (read per request /
+    # per vend from app.state) so toggling needs no restart of the wiring.
+    for _harness_config, _harness_store in (harness_logins or {}).values():
+        if _harness_config is not None:
+            _harness_config.enabled = lambda: app.state.feature_flags.enabled(
+                Feature.HARNESS_LOGINS
+            )
     for _provider in connection_providers():
         _cfg, _store = _connection_inputs.get(_provider.name, (None, None))
         _on = _cfg is not None and _store is not None
@@ -5202,7 +5211,7 @@ def create_app(
         # and its connection store are present.
         enabled_connections = [
             provider
-            for provider in ("github", "databricks")
+            for provider in ("github", "databricks", "codex", "claude", "antigravity", "copilot")
             if getattr(app.state, f"{provider}_config", None) is not None
             and getattr(app.state, f"{provider}_store", None) is not None
         ]
