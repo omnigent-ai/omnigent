@@ -59,7 +59,12 @@ from omnigent.factory.role_agents import (
     prepare_role_agent,
     role_agent_id,
 )
-from omnigent.factory.role_launch import role_create_permission_args, role_permission_args
+from omnigent.factory.role_launch import (
+    MissingRolePermissionDefault,
+    UnsupportedRolePermissionMode,
+    role_create_permission_args,
+    role_permission_args,
+)
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.session_overlay import uses_sandbox_placement, with_project_defaults
 from omnigent.factory.ticket_store import parse_id
@@ -77,6 +82,7 @@ from omnigent.server.launch_resolver import (
     resolve_launch_harness,
 )
 from omnigent.spec import AgentSpec
+from omnigent.stores.host_store import Host
 
 _logger = logging.getLogger(__name__)
 
@@ -91,11 +97,49 @@ class _RoleAgents:
     def __init__(self, factory: FactoryRuntime, project: Project, request: Request | None):
         self.factory = factory
         self.project = project
+        self.host_store = getattr(request.app.state, "host_store", None) if request else None
+        self.hosts: dict[str, Host] | None = None
         self.request = request
         self.agents: dict[str, Agent | None] = {}
         self.by_name: dict[str, Agent | None] = {}
         self.defaults: dict[str | None, Agent | None] = {}
         self.specs: dict[str, AgentSpec | None] = {}
+
+    def prefetch(self, identities: Sequence[ProjectIdentity]) -> None:
+        """Load the page's launch choices together, including misses."""
+        store = self.factory.agent_store
+        if not identities or store is None:
+            return
+        requested = {identity.agent_id for identity in identities if identity.agent_id}
+        project_agent = self.project.config.get("agent_id")
+        if isinstance(project_agent, str):
+            requested.add(project_agent)
+        canonical = {key: parse_id(key) for key in requested}
+        agent_ids = {agent_id for agent_id in canonical.values() if agent_id}
+        agents = store.get_many(list(agent_ids), include_project=True)
+        for key, agent_id in canonical.items():
+            self.agents[key] = agents.get(agent_id) if agent_id else None
+        for agent in agents.values():
+            if agent.operator_authored:
+                self.by_name[agent.name] = agent
+
+        # Only roles without a role or project agent need the host's default.
+        if not project_agent and self.host_store is not None:
+            host_ids: set[str] = set()
+            for identity in identities:
+                if identity.agent_id:
+                    continue
+                host_id = self._launch_settings(identity.session_overrides).get("host_id")
+                if isinstance(host_id, str) and (parsed := parse_id(host_id)):
+                    host_ids.add(parsed)
+            self.hosts = self.host_store.get_hosts(host_ids)
+
+    def _launch_settings(self, overrides: Mapping[str, Any]) -> dict[str, Any]:
+        return with_project_defaults(
+            overrides,
+            self.project.config,
+            managed=uses_sandbox_placement(overrides, self.project.config),
+        )
 
     def get(self, agent_id: str) -> Agent | None:
         if agent_id not in self.agents:
@@ -125,14 +169,16 @@ class _RoleAgents:
         if host_id is not None and not isinstance(host_id, str):
             return None
         if host_id not in self.defaults:
-            hosts = getattr(self.request.app.state, "host_store", None) if self.request else None
             host = None
-            if hosts is not None and host_id:
-                from omnigent.server.routes._host_launch import resolve_host_owner
+            if self.host_store is not None and host_id:
+                from omnigent.server.routes._host_launch import require_host_owner
 
                 try:
-                    host = resolve_host_owner(
-                        user_id=self.project.user_id, host_id=host_id, host_store=hosts
+                    host = require_host_owner(
+                        self.hosts.get(parse_id(host_id) or "")
+                        if self.hosts is not None
+                        else self.host_store.get_host(host_id),
+                        user_id=self.project.user_id,
                     )
                 except HTTPException:
                     self.defaults[host_id] = None
@@ -232,11 +278,7 @@ class _RoleAgents:
         *,
         memory_only: bool = False,
     ) -> tuple[str | None, AgentSpec | None]:
-        settings = with_project_defaults(
-            overrides,
-            self.project.config,
-            managed=uses_sandbox_placement(overrides, self.project.config),
-        )
+        settings = self._launch_settings(overrides)
         agent = self.resolve(agent_id, settings)
         if agent is None:
             raise OmnigentError(
@@ -327,7 +369,7 @@ class _RoleAgents:
                     args = _derive_terminal_launch_args_from_spec(spec, headless_defaults=False)
                 try:
                     args = args or role_permission_args(harness, mode)
-                except OmnigentError:
+                except (MissingRolePermissionDefault, UnsupportedRolePermissionMode):
                     # An unusable inherited mode still leaves safe explicit choices.
                     return view
             view["effective_permission_mode"] = next(
@@ -482,6 +524,7 @@ def list_identities(
     project = caller.project
     agents = _RoleAgents(factory, project, launch_request)
     page = factory.identities.list_identities(project.id, after=after, limit=limit)
+    agents.prefetch(page.items)
     complete = after is None and page.next_cursor is None
     all_identities = (
         page.items if complete else factory.identities.list_identities(project.id).items

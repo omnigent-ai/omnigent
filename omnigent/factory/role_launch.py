@@ -28,6 +28,10 @@ class MissingRolePermissionDefault(OmnigentError):
     """The harness needs an explicit mode to keep role approvals enabled."""
 
 
+class UnsupportedRolePermissionMode(OmnigentError):
+    """The harness cannot express this role mode with explicit permission flags."""
+
+
 def role_requires_approval(labels: Mapping[str, Any]) -> bool:
     """Whether a role or its descendant must preserve approval prompts."""
     return PROJECT_IDENTITY_LABEL_KEY in labels or ROLE_APPROVAL_REQUIRED_LABEL_KEY in labels
@@ -84,7 +88,7 @@ def role_permission_args(harness: str | None, mode: str | None) -> list[str] | N
         if not args:
             raise ValueError(f"{harness!r} has no explicit flag for mode {selected!r}")
     except ValueError as exc:
-        raise OmnigentError(
+        raise UnsupportedRolePermissionMode(
             f"A Factory role can't start: {exc}", code=ErrorCode.INVALID_INPUT
         ) from exc
     return args

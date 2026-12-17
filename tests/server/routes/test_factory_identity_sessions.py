@@ -5708,6 +5708,10 @@ async def test_role_default_agent_matches_the_target_hosts_harnesses(
             assert "agent" in placement.json()["unavailable"]
     started = await _start(client, project_id, identity_id)
     if codex_available:
+        if placement_source == "override":
+            SqlAlchemyProjectIdentityStore(db_uri).create_identity(
+                project_id, actor_user_id=ALICE, name="Writer"
+            )
         with recorded_statements(db_uri) as statements:
             listing = await client.get(f"/v1/projects/{project_id}/identities", headers=HEADERS)
         [role] = [item for item in listing.json()["data"] if item["id"] == identity_id]
@@ -5716,6 +5720,10 @@ async def test_role_default_agent_matches_the_target_hosts_harnesses(
             mode if local or managed else "approve-for-me"
         )
         assert len([sql for sql in statements if "FROM agents" in sql]) <= 2
+        if placement_source == "override":
+            [writer] = [item for item in listing.json()["data"] if item["name"] == "Writer"]
+            assert writer["effective_harness"] == "claude-native"
+            assert len([sql for sql in statements if "FROM hosts" in sql]) == 1
         assert started.status_code == 200, started.text
         session = app.state.factory.conversation_store.get_conversation(
             started.json()["session_id"]

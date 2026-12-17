@@ -1135,17 +1135,18 @@ async def test_a_manager_is_refused_each_launch_override_the_owner_sets(
     assert cleared.status_code == 200 and cleared.json()["owner_set"] == []
 
 
-async def test_listing_roles_sharing_an_agent_reads_it_once(
-    board: Any, db_uri: str, tmp_path: Path
+@pytest.mark.parametrize("own_copies", [False, True], ids=["shared", "copies"])
+async def test_listing_roles_reads_agents_once(
+    board: Any, db_uri: str, tmp_path: Path, own_copies: bool
 ) -> None:
-    """Permission display reads the shared agent once. Copy detection adds no reads."""
+    """The Lead inherits the project agent. Each role chooses it or gets its own copy."""
     client, _app, project_id = board
     agent_id = _server_agent(db_uri, tmp_path)
-    # The Lead inherits the same agent the two roles explicitly choose.
     SqlAlchemyProjectStore(db_uri).update(project_id, user_id=ALICE, config={"agent_id": agent_id})
+    selection = {} if own_copies else {"agent_id": agent_id}
     for name in ("First", "Second"):
         created = await client.post(
-            _url(project_id), json={"name": name, "agent_id": agent_id}, headers=AS_ALICE
+            _url(project_id), json={"name": name, **selection}, headers=AS_ALICE
         )
         assert created.status_code == 200, created.text
 
@@ -1153,11 +1154,16 @@ async def test_listing_roles_sharing_an_agent_reads_it_once(
         listed = await client.get(_url(project_id), headers=AS_ALICE)
 
     assert listed.status_code == 200, listed.text
-    roles = listed.json()["data"]
-    assert {"First", "Second"} <= {role["name"] for role in roles}
-    assert all(role["effective_harness"] == "claude-native" for role in roles)
-    assert all(not role["agent_is_role_copy"] for role in roles)
+    lead, *roles = listed.json()["data"]
+    assert lead["is_lead"]
+    assert {role["name"] for role in roles} == {"First", "Second"}
+    assert all(role["agent_is_role_copy"] is own_copies for role in roles)
+    assert len({role["agent_id"] for role in roles}) == (2 if own_copies else 1)
     assert len([statement for statement in captured if "FROM agents" in statement]) == 1
+    assert not any("conversations.agent_id =" in sql for sql in captured)
+    assert all(role["effective_harness"] == "claude-native" for role in roles)
+    # Starting the copies leaves the Lead's project agent cold.
+    assert lead["effective_harness"] == (None if own_copies else "claude-native")
 
 
 async def test_only_the_owner_and_the_owners_agents_see_owner_only_settings(

@@ -1161,6 +1161,10 @@ def test_with_factory_a_personal_listing_keeps_project_agents_out_by_scope(
     second = _in_project(agent_store, "second", project)
     _in_project(agent_store, "elsewhere", other_project)
     role_agent = _in_project(agent_store, "role-agent", project)
+    assert agent_store.get_many([role_agent.id])[role_agent.id].project_id is None
+    scoped = agent_store.get_many([role_agent.id, personal.id], include_project=True)
+    assert scoped[role_agent.id].project_id == project
+    assert scoped[personal.id].project_id is None
 
     # The project listing pages as before; the personal one holds only the
     # owner's own agents.
