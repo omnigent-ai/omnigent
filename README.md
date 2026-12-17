@@ -376,6 +376,16 @@ See the [native agy gateway guide](docs/native-agy-gateways.md) for compatibilit
 requirements, model and authentication behavior, troubleshooting, and smoke
 steps. These settings configure native agy; the Antigravity Python SDK retains
 its separate key/Vertex setup.
+
+To use agy in the chat view without its terminal UI, run the `antigravity-acp`
+harness (agy 1.5.2 or newer). It drives `agy acp` and uses the same Gemini
+credential as native agy, including a Databricks profile. Without one, sign in
+once with `agy acp --login`.
+
+```bash
+omnigent run --harness antigravity-acp --model gemini-4-neon-high
+```
+
 `omnigent opencode` requires OpenCode 2.0.x (`npm i -g @opencode/cli@2.0.32`).
 Its free models need no sign-in; run `opencode auth login` to add your own
 providers. See the [OpenCode harness guide](docs/opencode-native.md).
