@@ -345,6 +345,8 @@ import { RewindPicker } from "@/components/RewindPicker";
 import { isFeatureEnabled, type ServerInfo } from "@/lib/capabilities";
 import { ChatPaneBody } from "@/shell/ChatPaneBody";
 import { MainTerminalSurface } from "@/shell/MainTerminalSurface";
+import { usePendingAppPaneDrop } from "@/shell/appPanes";
+import { PaneDropPreview } from "@/shell/PaneDropPreview";
 import { useChatInPanes } from "@/shell/panesViewGate";
 import { UNTITLED_CONVERSATION_LABEL } from "@/shell/sidebarNav";
 import { NewChatLandingScreen } from "@/shell/NewChatDialog";
@@ -1716,6 +1718,8 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
     marked: chatMarked,
   } = useChatInPanes(conversationId, !showTerminal);
   useMessageDeepLinkChatView(conversationId);
+  // A lone chat covers the hidden panes, so a tab dragged over it shows its drop spot here.
+  const chatTabDrop = usePendingAppPaneDrop(!showTerminal && !chatInPanes ? conversationId : null);
 
   // All hook calls below must run on every render regardless of
   // `showTerminal` — Rules of Hooks. The single return at the bottom
@@ -1993,6 +1997,7 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
   return (
     <ChatPullRequestReferenceScope sessionId={isTempConvId(conversationId) ? null : conversationId}>
       {terminalSurfaces}
+      {chatTabDrop ? <PaneDropPreview drop={chatTabDrop} /> : null}
       {!showTerminal && (
         <ChatPaneBody sessionId={conversationId ?? ""} host={chatPaneHost} marked={chatMarked}>
           {/* The scrolling transcript column owns every streaming-hot store
