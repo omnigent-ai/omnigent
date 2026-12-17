@@ -77,8 +77,7 @@ the header menu), and each place is a separate entry point.
   removes all choices for this server and reloads. In the old palette, search
   **Enable feature preview: new QuickPick command palette** to opt in.
   An amber header flag shows active overrides and opens the picker.
-  **Workspace sidebar v2** brings sharp pane corners; floating panes are their
-  own server flag, and **Pane corners** floats them on a device. On touch devices, and for
+  On touch devices, and for
   **Pull Requests v2** without sidebar v2, with Spaces on, or with the server's
   workspace API off, the picker says why the page won't show.
   **Terminal theme colors** (`terminal_theme_colors`) gives terminal panes, split
@@ -137,13 +136,6 @@ the header menu), and each place is a separate entry point.
   sleeps or failed to wake (`web/src/pages/InboxPage.test.tsx`,
   `web/src/shell/markAllReadPaletteCommand.test.tsx`,
   `web/src/shell/resumeSandboxCommand.test.tsx`).
-- `palette-pane-corners`: where floating panes can show (`workspace_sidebar_v2` or
-  `floating_panes` on, and not a touch device), the QuickPick palette lists the
-  **Pane corners** setting. **Automatic** follows the server's `floating_panes`
-  policy and names what it gives now; **Floating panes** and **Sharp corners**
-  override it on this device, and a reload keeps the choice. Settings →
-  Appearance offers the same choice (`web/src/shell/settingsCommands.test.ts`,
-  `tests/e2e_ui/sessions/test_floating_panes.py`).
 - `workspace-full-screen`: with the tabs sidebar (`workspace_sidebar_v2`), ⇧⌘F
   (Ctrl+Shift+F off the Mac) and the ⌘K row **Make the workspace full screen** /
   **Exit workspace full screen** toggle the workspace sidebar's full screen. From
@@ -222,8 +214,9 @@ the header menu), and each place is a separate entry point.
   role) and follows the normal composer send-key setting: Enter posts by default,
   Shift+Enter adds a line, and the alternate setting uses Ctrl/Cmd+Enter to post.
   Mobile Enter adds a line. Ctrl/Cmd+Enter in the New ticket description still
-  files the ticket, and the question's **Reply in your own words** goes to the comment box. Unsent
-  comments and new tickets stay as drafts in this browser window for the
+  files the ticket. To focus the comment box, choose **Reply** on a question
+  without suggested replies or **Or reply in your own words** below the suggestions.
+  Unsent comments and new tickets stay as drafts in this browser window for the
   signed-in person, and a ticket's or project's go once
   the viewer is refused it. Viewers can read; Editors and Managers can create,
   edit, label, assign and move tickets, and the server still refuses protected
@@ -281,6 +274,10 @@ the header menu), and each place is a separate entry point.
   role's **Remove** button to keep an ordered list of up to five reviewers.
   Any selected reviewer can approve changes; tickets entering review go to the
   first listed role. Additional reviewers must be roles created by a person.
+  On a project whose Factory was first turned on since the Lead could, the Lead's
+  own session can also choose them, once, with its `reviewer_set` tool, as
+  `/setup-project` does. Any choice of reviewers, or deleting a reviewing role, ends
+  that, and on older projects the owner chooses them here.
   Removing one preserves the remaining order. With an automatic review stage,
   removing all shows **No reviewer set** because automatic handoffs need an
   explicit role; a project without that stage shows **Project owner only**.
@@ -296,11 +293,11 @@ the header menu), and each place is a separate entry point.
   default. The owner can also enable or disable the board in Project settings
   (`web/src/shell/NewProjectButton.test.tsx`,
   `web/src/projectHome/FactoryTeamDialog.test.tsx`).
-  For every automatic review project, Project settings shows **Reviewer setup**
-  with the configured reviewers or **No reviewer set**. When one is missing, it
-  offers **Choose an existing role**; selecting one writes immediately through
-  the existing reviewer setting.
-  While a review project has no reviewer, the owner, who alone sets reviewers,
+  For every automatic review project, **Rules → Agent teams → Routing** starts
+  with **Reviewer setup**: the configured reviewers or **No reviewer set**. When
+  one is missing, it offers the owner **Choose an existing role**; selecting one
+  writes immediately through the existing reviewer setting.
+  While a review project has no reviewer, the owner, who sets reviewers,
   sees a dot on the rail's **Team** tab (on phones, on the header's ⋯ menu and
   its **Team** item). For that, Board opening reads the project's roles, for the
   owner only. The Team tool then starts with a **No reviewer set** notice whose
@@ -341,10 +338,10 @@ the header menu), and each place is a separate entry point.
   in-page chat panel and shows its pressed state, reusing the panel's URL state.
   It's hidden without an active Lead session.
   `web/src/projectHome/FactoryProjectToolsRail.test.tsx` covers it.
-  A board link with `lead=open`, which a new Factory project's page gets, opens the
-  same chat once a fresh roster read names the Lead's session. It waits while the
-  Lead's session starts, and a panel the viewer opens meanwhile cancels it. A Lead
-  with no session opens Team instead, with a toast giving the start's reason
+  With project pages on, a Lead start that fails or is still pending after one
+  retry falls back to the board with `?lead=open`. The Lead panel opens once the
+  roster shows a session, unless the viewer opens another panel first. A failed
+  start with no session opens Team and shows the reason in a toast
   (`web/src/projectHome/FactoryTicketBoard.test.tsx`, "Factory team session panel").
   **Files**, on the same rail (`?tool=files`), opens a closable panel beside the
   board, with a loaded-file count, Upload, a New menu (Folder… and Link…) and
@@ -360,7 +357,10 @@ the header menu), and each place is a separate entry point.
   upload, move, delete and review them. HTML and SVG offer download only.
   Markdown uses hardened Factory prose: remote images are blocked and raw HTML
   stays text. **View mode → Source** exposes literal Markdown for text selection and
-  comments. Ticket → Attachments → **Upload file** accepts the server-supported
+  comments. Unsent new-comment and comment-edit drafts stay in this window, scoped
+  to the person, project and file, and survive reopen, refresh, mode changes and
+  temporary read refusals. A successful permanent deletion clears them.
+  Ticket → Attachments → **Upload file** accepts the server-supported
   image, PDF, text and code extensions. Large files stay download-only instead
   of allocating a browser preview.
   Older ticket servers without file routes keep usable tickets and show a
@@ -446,6 +446,12 @@ the header menu), and each place is a separate entry point.
   desktop panel and mobile drawer. Generic side chats allow selection before or
   after the first message. Native Codex controls appear after child creation and
   require a runner that supports side-chat settings.
+- `side-chat-rename`: a side-chat tab can be renamed in place; a blank name
+  restores its "Side chat N" label, and other tabs keep their numbers. Names are
+  saved in the browser for the signed-in account, apart from the workspace store;
+  other accounts in the same browser don't see them, and they do not follow the
+  chat to other devices. They survive reload and tab creation, including an edit
+  still open when the chat is created. Sub-agent tabs are not renamed.
 - `side-chat-quotes`: Ask in side chat adds selected parent text to the visible,
   writable side chat; Reply on side-chat text quotes it in that chat. Both preserve
   interleaved comments and existing attachments; removing a quote keeps its comments.
@@ -464,6 +470,11 @@ the header menu), and each place is a separate entry point.
   including for the session being viewed. Its dot appears once the turn is
   idle; approval and error indicators can take precedence. A row showing the
   unread dot offers Mark as read instead. Bulk selection also offers these actions.
+  Reading a session or marking it read or unread usually reaches the user's other
+  open clients on their next session-list update, without a reload (best-effort
+  while read state lives in server memory). Opening an explicitly-unread session
+  from Inbox or another page clears its unread state on both clients; reloading
+  that session without navigating away keeps it unread.
   Unread sessions are not listed in the Inbox and add nothing to its sidebar
   badge; their approvals and questions still are and do
   (`tests/e2e_ui/approvals/test_inbox_unread.py`).
@@ -500,9 +511,12 @@ the header menu), and each place is a separate entry point.
   creating the project. If setup cannot be confirmed, it keeps the created project
   for retry, including when the open dialog is reopened from ⌘K. Turning the switch
   off creates the project without a Factory request
-  (`web/src/shell/NewProjectButton.test.tsx`). With project pages on, the sidebar
-  then opens a new Factory project's page with its Lead's chat beside the board;
-  other projects only expand (`web/src/shell/Sidebar.newProject.test.tsx`).
+  (`web/src/shell/NewProjectButton.test.tsx`). Both the sidebar and canvas dialogs
+  open a new Factory project's full-page Lead chat. The sidebar only expands
+  other projects (`web/src/shell/Sidebar.newProject.test.tsx`). Turning on Factory
+  in settings opens the chat only if the project still needs setup and there are
+  no unsaved edits. The empty Lead chat offers **Explain how Factories work**
+  and, with beta on, **Help me set up my team**.
 - `project-rename`: the project menu opens a dialog with the name selected;
   typing replaces it without losing characters as the menu closes.
   Double-clicking the folder's name renames it inline instead, like a session
@@ -914,6 +928,9 @@ the header menu), and each place is a separate entry point.
   them. If the proposals fail to load, the alert's **Try again** reads them again
   and lists them. Proposals still listed after an Accept are marked as predating
   it and can't be accepted (`web/src/projectHome/FactoryMandateDialog.test.tsx`).
+  When a session proposes again, the server resolves its earlier waiting proposal as
+  replaced, so only the newest is listed and counted, and the owner has nothing to
+  dismiss. One an older server still lists as replaced is left out too.
   While proposals wait, the owner and Managers see their count on the menu's
   **Edit mandate** and on Rules → Mandate's **Edit mandate**, and a dot on ⋯; the
   count re-reads every minute and clears as each one is accepted or dismissed.
@@ -923,14 +940,25 @@ the header menu), and each place is a separate entry point.
   project, shows it rendered with **What changed** (not for a first mandate), and
   lets the owner and Managers **Accept**, **Edit** then **Save as mandate**, or
   **Dismiss**; others read it. It reads Waiting for review, Replaced by a newer
-  proposal (Dismiss only), Accepted, Accepted with edits (pointing to Edit mandate),
-  Dismissed, or No longer waiting; once resolved its text folds under **Proposed
-  text**. An edit closed because the proposal was replaced or resolved elsewhere
-  offers **Copy your edits**. Outcomes are kept 30 days. An invalid block, or an
+  proposal, Accepted, Accepted with edits (pointing to Edit mandate), Dismissed, or
+  No longer waiting; once resolved, replaced included, it offers no actions and its
+  text folds under **Proposed text**. An edit closed because the proposal was
+  replaced or resolved elsewhere offers **Copy your edits**. Outcomes are kept 30
+  days. An invalid block, or an
   id unknown to the project, stays a code block, and the `mandate_propose` call
   stays a tool row
   (`web/src/components/blocks/MandateProposalCard.test.tsx`). Resolving it in either
-  place updates both.
+  place updates both, and coming back to the chat re-reads it, at most every 30
+  seconds, so another viewer's outcome or a newer proposal shows.
+  When the Lead finishes setting up the project, its reply can carry a `factory-team`
+  block (`{"title"?, "roles": [{"id", "summary"}]}`, same module) that its chat draws as
+  a team card: a row per role with its current name, avatar, harness badge and the
+  block's one-line summary, which wraps in full. A row opens the role's chat in the
+  project's side panel, and the owner and Managers also get **Edit**, which opens the
+  role in Rules → Agent teams. A retired role or one without a session says so on its
+  name's line. An invalid block, a role not on the session's project's team, an
+  unreadable team or a project without beta stays a code block
+  (`web/src/components/blocks/FactoryTeamCard.test.tsx`).
   Lane headers show each stage's color, icon and, on hover, its instructions. Editors
   drag a card to another lane to move it (the ticket's Stage picker stays the
   keyboard way). **Collapse** shrinks a lane to a strip, remembered per project;
@@ -943,7 +971,8 @@ the header menu), and each place is a separate entry point.
   (`web/src/projectHome/FactoryTicketBoard.test.tsx`).
   Choose **Files** to create folders, upload and open a document, download it,
   move it by folder path, or confirm permanent deletion. Select text or PDF
-  text to comment; resolve, reopen or reply beside the preview. Removing a
+  text to comment; resolve, reopen or reply beside the preview. Toggle Comments,
+  reopen the file or refresh to check unsent new comments and edits. Removing a
   folder placeholder keeps its files and returns to its parent. Tickets and
   the new-session composer opened from Files return to that folder on close;
   choosing **Files** dismisses the composer. Ticket attachments use the same
@@ -960,6 +989,12 @@ the header menu), and each place is a separate entry point.
   floating new-session composer with its toolbar **Close** control or Escape;
   dismissal returns to the board without starting a session. Phones use the
   existing full-screen composer.
+  Personal project boards show one card per session family by default, in its
+  most urgent member's lane with an "N nested" note. Turn on **Cards for nested
+  sessions** in Settings → General → Projects (per device, off by default) to
+  give each nested session its own card in its own lane, naming its family head;
+  open boards regroup at once (`web/src/projectHome/projectKanban.test.ts`,
+  `tests/e2e_ui/sessions/test_project_kanban_nested_cards.py`).
 
 - For an opted-in Factory project with automations on, choose **Automations** in the
   board's tool rail (`?tool=automations`), or on a phone open the project's ⋯ menu and
@@ -1309,7 +1344,7 @@ Projects header holds Grouping, Owner, Ordering, Property visibility and a separ
 Status, Harness, Created or Updated grouping, Projects is hidden and the funnel sits in the same spot on the
 first group's header. The Select sessions button sits beside it and selects
 project, Shared and Sessions rows together; the Sessions header keeps only New
-session. Owner defaults to Me, which lists only owned projects; a picked Owner is remembered. While someone else's shared Factory project is open, the Projects list shows it temporarily with its owner's name and a trailing people icon button. Its tooltip and accessible name are Show projects shared with you; clicking it selects and remembers both Me and Others without opening the project. Others shows shared projects and sessions, and selecting both lists all accessible work. Owned folders keep their own management actions; shared projects are read-only links. Hovering a row opens
+session. Owner defaults to Me, which lists only owned projects; a picked Owner is remembered. While someone else's shared Factory project is open, the Projects list shows it temporarily with its owner's name and a trailing Show shared pill styled like Needs response. Its tooltip and accessible name are Show projects shared with me; clicking it selects and remembers both Me and Others without opening the project. Others shows shared projects and sessions, and selecting both lists all accessible work. Owned folders keep their own management actions; shared projects are read-only links. Hovering a row opens
 its tooltip; the repo and PR rows load from the session's GitHub info only once
 the tooltip opens, and fall back to the PR the server stored for the session
 when the live lookup has none, with its age once that state is over five
@@ -1508,6 +1543,11 @@ chat with its tab's close button or its tab menu's Close; the parent and sibling
 chats keep running. Close other tabs and Close all tabs, in the tab menu or the
 rail's panel picker (⌄), stop every side chat they close, while sub-agent tabs
 they close are only hidden.
+Rename a side chat by double-clicking its tab or choosing **Rename** in its tab
+menu in the Workspace rail. In the mobile drawer, double-tap a tab or use the
+selected tab's Rename button. Enter or clicking away saves; Escape cancels. Enter
+and Escape return focus to the tab. Rename is offered once the account is known.
+The tabs sidebar (`workspace_sidebar_v2`) keeps numbered labels.
 On another device, open the same parent: saved side chats appear in the existing
 Workspace tab strip or mobile Side chats drawer. Discovery fetches up to 20 chats
 without changing the active panel or tab. Tabs closed on this device stay closed
@@ -1778,6 +1818,9 @@ feature overrides cannot enable unavailable ticket routes.
 - **`unread`, sidebar row menu:**
   `tests/e2e_ui/sessions/test_sidebar_mark_unread.py::test_mark_unread_lights_the_dot_and_persists_across_reload`,
   `tests/e2e_ui/sessions/test_sidebar_mark_unread.py::test_unread_dot_survives_reload_from_localStorage_when_server_seed_is_empty`.
+  Cross-client sync:
+  `tests/e2e_ui/sessions/test_sidebar_mark_unread.py::test_reading_on_one_client_clears_the_dot_on_another_open_client`,
+  `tests/e2e_ui/sessions/test_sidebar_mark_unread.py::test_marking_unread_on_one_client_lights_the_dot_on_another_open_client`.
   The header-menu rename test above lists Mark as unread; manually choose it
   and expect the row's dot. The row dropdown's Mark as read action has coverage
   in `web/src/shell/Sidebar.readStateActions.test.tsx`. Right-click read-state
@@ -2038,6 +2081,28 @@ feature overrides cannot enable unavailable ticket routes.
   covers a parent whose live reported model differs from its saved web selection:
   an untouched child follow-up retains the live model. It also checks that model
   reset aliases fail without changing the saved model or effort.
+- **`side-chat-rename`, desktop rail and mobile drawer:**
+  `web/src/shell/WorkspacePanel.test.tsx` renames through rail double-click, the
+  rail tab menu, the drawer's double-click handler and its Rename button, then
+  checks focus after Enter, Escape and blur, per-account names, and editor
+  cancellation on account changes. Delayed HTTP fork responses cover editors
+  surviving child creation and deduplication onto named or unnamed tabs, including
+  a background pending tab and cancellation after rekey. Untouched editors preserve
+  existing or concurrently updated names on Enter or blur; edited drafts save to
+  the real child. The drawer case dispatches a synthetic `dblclick`; it does not
+  prove real touch delivery, so check a
+  double-tap on a phone. `web/src/hooks/useSideChats.test.tsx` checks blank
+  names, same-mount identity changes, an older client's store rewrite,
+  pending-tab creation (including onto an already-open tab, named or not),
+  another window clearing, closing or renaming tabs, and delayed creation across
+  identity changes or navigation. Storage-failure cases cover both partial-write
+  directions, fully failed writes, later destination closure and successful retry.
+  A changed session-name snapshot, including a sibling rename, discards an unsaved
+  rekey-name fallback; names in another parent session do not affect it. Selection
+  alone does not rewrite the name store. `web/src/lib/sideChatNames.test.ts` checks
+  the stored format. To see it in the
+  app, start two side chats, rename one by double-click and the other from its
+  tab menu, reload, and expect both names.
 - **`side-chat-quotes`, desktop Ask in side chat and Reply:**
   `tests/e2e_ui/chat/test_side_chat_entrypoints.py::test_ask_in_side_chat_opens_a_quoted_side_chat_tab`
   checks pending/live tab reuse, interleaved comments, pasted images, and replies

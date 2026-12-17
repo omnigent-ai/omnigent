@@ -1114,6 +1114,43 @@ def test_configuring_triggers_while_off_makes_no_worker(db_uri: str) -> None:
     assert session_triggers._worker is None
 
 
+def test_ticket_writes_record_themselves_only_without_a_ticket_listener(db_uri: str) -> None:
+    # With the listener recording writes, a request recording them too would double each run.
+    from types import SimpleNamespace
+
+    stores = _Stores(db_uri)
+    listeners: list[Any] = []
+    # Only the listener subscription is read; a full runtime needs Factory's stores.
+    runtime: Any = SimpleNamespace(
+        on_ticket_events=lambda listener: listeners.append(listener) or (lambda: None)
+    )
+    try:
+        session_triggers.configure(
+            stores.tasks, stores.conversations, stores.permissions, factory_runtime=runtime
+        )
+        assert listeners and not session_triggers.records_ticket_writes()
+        session_triggers.configure(
+            stores.tasks,
+            stores.conversations,
+            stores.permissions,
+            factory_runtime=runtime,
+            listen_for_tickets=False,
+        )
+        assert session_triggers.records_ticket_writes()
+        session_triggers.configure(
+            stores.tasks,
+            stores.conversations,
+            stores.permissions,
+            factory_runtime=runtime,
+            is_enabled=lambda: False,
+            listen_for_tickets=False,
+        )
+        assert not session_triggers.records_ticket_writes()
+    finally:
+        session_triggers.configure(None)
+    assert not session_triggers.records_ticket_writes()
+
+
 def test_an_oversized_raw_collection_is_refused_before_its_items_are_validated() -> None:
     from pydantic import ValidationError
 
@@ -1416,3 +1453,19 @@ def test_a_task_whose_events_go_out_alone_keeps_the_lower_cap(
     assert len([run for run in runs if run.status == "scheduled"]) == recorded
     skips = [run.error_code for run in runs if run.status == "skipped"]
     assert skips == ([] if recorded == 11 else ["rate_limited"])
+
+
+def test_the_recorders_grouping_is_independent_of_the_scheduler_wake(stores: _Stores) -> None:
+    # The project recorder sizes its cap to the build's grouped executor, while a session
+    # scheduler that doesn't group keeps the ungrouped cap, whatever the recorder says.
+    task = stores.task(events=["ticket.created"])
+    session_triggers.configure(
+        stores.tasks, stores.conversations, stores.permissions, groups_events=True
+    )
+    assert session_triggers.max_event_runs_per_minute(task) == 60
+    session_triggers.configure(stores.tasks, stores.conversations, stores.permissions)
+    session_triggers.install_scheduler_wake(lambda: None, groups_events=False)
+    try:
+        assert session_triggers.max_event_runs_per_minute(task) == 10
+    finally:
+        session_triggers.install_scheduler_wake(None)

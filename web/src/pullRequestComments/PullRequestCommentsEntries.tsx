@@ -17,12 +17,8 @@ import { PullRequestReviewBody } from "@/newPullRequestPage/shell/PullRequestRev
 import type { ReviewThreadContext } from "@/newPullRequestPage/shell/PullRequestReviewThread";
 import { PENDING_DESCRIPTION, PENDING_LABEL } from "@/pullRequestReviews/pendingReview";
 import { usePendingReply } from "@/pullRequestReviews/usePendingComposer";
-import {
-  compactAge,
-  fullDate,
-  githubAvatarUrl,
-  initials,
-} from "@/pullRequestList/pullRequestListPageModel";
+import { githubAvatarUrl } from "@/lib/githubAvatar";
+import { compactAge, fullDate, initials } from "@/pullRequestList/pullRequestListPageModel";
 import {
   type PullRequestCommentActions,
   PullRequestCommentMenu,

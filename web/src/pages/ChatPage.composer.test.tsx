@@ -1416,6 +1416,33 @@ describe("Composer send shortcut", () => {
     },
   );
 
+  it.each([
+    [false, "metaKey"],
+    [true, "ctrlKey"],
+  ] as const)(
+    "asks to interrupt and send with Mod+Alt+Enter (alternate send: %s, modifier: %s)",
+    (alternate, modifier) => {
+      localStorage.setItem(COMPOSER_SEND_SHORTCUT_STORAGE_KEY, String(alternate));
+      const onSend = vi.fn();
+      renderWithTooltips(
+        <Composer {...composerProps({ isWorking: true, onSend, status: "streaming" })} />,
+      );
+      fireEvent.change(textarea(), { target: { value: "stop, do this instead" } });
+      fireEvent.keyDown(textarea(), { key: "Enter", [modifier]: true, altKey: true });
+
+      expect(onSend).toHaveBeenCalledExactlyOnceWith(
+        "stop, do this instead",
+        undefined,
+        undefined,
+        {
+          queue: false,
+          interrupt: true,
+        },
+      );
+      expect(textarea()).toHaveValue("");
+    },
+  );
+
   it("leaves the queue alone with Mod+Enter while the session's agent resolves", () => {
     writeAlwaysSteer(false);
     const error = vi.spyOn(toast, "error");
@@ -12193,28 +12220,35 @@ describe("Composer /model list in the CodeMirror editor", () => {
       applied: "sonnet",
     },
     {
-      name: "Enter with a prefix filter and no highlight submits the typed text",
+      name: "a prefix filter highlights the first row and Enter picks it",
       draft: "/model son",
       picks: [],
-      highlighted: null,
-      applied: "son",
-    },
-    {
-      name: "ArrowDown then Enter picks the highlighted row",
-      draft: "/model son",
-      picks: ["ArrowDown"],
       highlighted: "sonnet",
       applied: "sonnet",
+    },
+    {
+      name: "ArrowDown then Enter picks the next row",
+      draft: "/model son",
+      picks: ["ArrowDown"],
+      highlighted: "sonnet_5",
+      applied: "sonnet_5",
+    },
+    {
+      name: "Esc then Enter submits an unlisted prefix as typed",
+      draft: "/model son",
+      picks: ["Escape"],
+      highlighted: null,
+      applied: "son",
     },
   ])("$name", async ({ draft, picks, highlighted, applied }) => {
     const onSend = vi.fn();
     const { editor, setModel } = await renderModelComposer({ onSend });
     type(editor, draft);
     await screen.findByTestId("slash-model-menu");
+    for (const key of picks) fireEvent.keyDown(editor, { key });
     if (highlighted === null) {
       expect(activeModelRow()).toBeNull();
     } else {
-      for (const key of picks) fireEvent.keyDown(editor, { key });
       const row = screen.getByTestId(`slash-model-option-${highlighted}`);
       expect(activeModelRow()).toBe(row);
       expect(editor.getAttribute("aria-activedescendant")).toBe(row.id);
@@ -12230,7 +12264,6 @@ describe("Composer /model list in the CodeMirror editor", () => {
     if (target === null) throw new Error("composer input missing");
     type(editor, "/model son");
     await screen.findByTestId("slash-model-menu");
-    fireEvent.keyDown(editor, { key: "ArrowDown" });
     fireEvent.keyDown(editor, { key: "Tab" });
     expect(target.value).toBe("/model sonnet");
     expect(target.selectionStart).toBe("/model sonnet".length);
@@ -12310,7 +12343,6 @@ describe("Composer /model list in the CodeMirror editor", () => {
     const { editor, setModel } = await renderModelComposer({ onSend, unreachable: true });
     type(editor, "/model son");
     await screen.findByTestId("slash-model-menu");
-    fireEvent.keyDown(editor, { key: "ArrowDown" });
     fireEvent.keyDown(editor, { key: "Enter" });
 
     // The send is blocked, not run: the draft keeps the chosen text ready to resend.

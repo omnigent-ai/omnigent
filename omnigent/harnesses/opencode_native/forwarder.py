@@ -1162,18 +1162,7 @@ class OpenCodeNativeForwarder:
         """
         if not self._usage_by_message and self._session_totals is None:
             return
-        cum_cost = 0.0
-        cum_in = cum_out = cum_cache = 0
-        latest: _AssistantUsage | None = None
-        for entry in self._usage_by_message.values():
-            cum_cost += entry["cost"]
-            tokens = entry["tokens"]
-            cum_in += _int_or_zero(tokens.get("input"))
-            cum_out += _int_or_zero(tokens.get("output"))
-            cache = tokens.get("cache")
-            if isinstance(cache, Mapping):
-                cum_cache += _int_or_zero(cache.get("read"))
-            latest = entry
+        latest = next(reversed(self._usage_by_message.values()), None)
         if self._session_totals is not None:
             totals = self._session_totals["tokens"]
             cum_cost = self._session_totals["cost"]
@@ -1183,6 +1172,17 @@ class OpenCodeNativeForwarder:
             cum_cache = (
                 _int_or_zero(totals_cache.get("read")) if isinstance(totals_cache, Mapping) else 0
             )
+        else:
+            cum_cost = 0.0
+            cum_in = cum_out = cum_cache = 0
+            for entry in self._usage_by_message.values():
+                cum_cost += entry["cost"]
+                tokens = entry["tokens"]
+                cum_in += _int_or_zero(tokens.get("input"))
+                cum_out += _int_or_zero(tokens.get("output"))
+                cache = tokens.get("cache")
+                if isinstance(cache, Mapping):
+                    cum_cache += _int_or_zero(cache.get("read"))
         data: _JsonObject = {
             "cumulative_cost_usd": round(cum_cost, 6),
             "cumulative_input_tokens": cum_in,

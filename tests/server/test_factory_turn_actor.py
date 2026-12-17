@@ -95,6 +95,7 @@ async def _deliver_runner_events(
         "different-author-access-check-cost",
         "different-author-child-access-check-cost",
         "missing-item",
+        "ambiguous-item",
         "forwarded-anonymous",
         "queued-response",
         "revoked-author",
@@ -261,6 +262,21 @@ async def test_factory_turn_actor_uses_only_the_active_opening_input(
                         SqlConversationItem.id == opening_id,
                     )
                 )
+        elif case == "ambiguous-item":
+            with store._conv_session("test_setup") as session:
+                row = session.get(
+                    SqlConversationItem,
+                    (
+                        current_workspace_id(),
+                        session_id,
+                        opening_id,
+                        opening.created_at,
+                    ),
+                )
+                assert row is not None
+                values = {column.key: getattr(row, column.key) for column in row.__table__.columns}
+                values["created_at"] += 1
+                session.add(SqlConversationItem(**values))
         elif case == "forwarded-anonymous":
             item_id = await _forward_user_input(store, session_id)
             turn_id = f"resp_{uuid.uuid4().hex}"
@@ -291,18 +307,19 @@ async def test_factory_turn_actor_uses_only_the_active_opening_input(
             )
         elif case == "foreign-session":
             foreign = store.create_conversation()
-            [item] = store.append(
+            item_id = await _forward_user_input(store, foreign.id, created_by=ALICE)
+            turn_id = f"resp_{uuid.uuid4().hex}"
+            await _deliver_runner_events(
+                store,
                 foreign.id,
                 [
-                    NewConversationItem(
-                        type="message",
-                        response_id=turn_id,
-                        created_by=ALICE,
-                        data=MessageData(role="user", content=[]),
-                    )
+                    {
+                        "type": "response.in_progress",
+                        "response": {"id": turn_id},
+                        "persisted_item_id": item_id,
+                    }
                 ],
             )
-            item_id = item.id
         elif case == "wrong-response":
             turn_id = "different-response"
         elif case == "old-turn":
@@ -342,7 +359,7 @@ async def test_factory_turn_actor_uses_only_the_active_opening_input(
             )
         elif case == "unknown-item":
             item_id = uuid.uuid4().hex
-        if case in {"foreign-session", "output", "anonymous", "empty-author", "unknown-item"}:
+        if case in {"output", "anonymous", "empty-author", "unknown-item"}:
             turn_id = f"resp_{uuid.uuid4().hex}"
             await _deliver_runner_events(
                 store,
@@ -412,6 +429,7 @@ async def test_factory_turn_actor_uses_only_the_active_opening_input(
             "X-Omnigent-Session-Id": session_id,
             "X-Omnigent-Turn-Id": turn_id,
             "X-Omnigent-Turn-Item-Id": item_id,
+            "X-Omnigent-Turn-Actor": "carol@example.com",
         }
         if case in {"missing-turn-header", "no-headers"}:
             headers.pop("X-Omnigent-Turn-Id")
@@ -469,7 +487,9 @@ async def test_factory_turn_actor_uses_only_the_active_opening_input(
             ticket = json.loads(result["content"][0]["text"])
             failed, events = await _call(client, agent, "ticket_events", ticket_id=ticket["id"])
             assert not failed, events
-            assert events["data"][0]["user_id"] == (
+            credited_actor = events["data"][0]["user_id"]
+            assert credited_actor != headers["X-Omnigent-Turn-Actor"]
+            assert credited_actor == (
                 opener_author
                 if case
                 in {
@@ -533,6 +553,7 @@ async def test_factory_turn_actor_uses_only_the_active_opening_input(
             assert "conversation_items.conversation_id =" in where
             assert "conversation_items.id =" in where
             assert "response_id" not in where
-            assert "ORDER BY" not in item_reads[0] and "LIMIT" not in item_reads[0]
+            assert "ORDER BY conversation_items.created_at" in item_reads[0]
+            assert "LIMIT" in item_reads[0]
     finally:
         _publish_status(session_id, "idle", persist_live_status=False)

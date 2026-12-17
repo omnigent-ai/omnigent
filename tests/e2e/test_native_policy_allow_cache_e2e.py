@@ -106,7 +106,13 @@ def test_policy_added_mid_session_applies_once_allow_window_ends(
         clock.mkdir()
         (clock / "date").write_text(f"#!/bin/sh\necho {expiry + 1}\n", encoding="utf-8")
         (clock / "date").chmod(0o755)
-        denied = json.loads(_run_policy_hook(command, path=f"{clock}{os.pathsep}{path}"))
+        # The hook command pins the PATH it was built with, so the date shim
+        # reaches the command only by being on the PATH at build time.
+        with monkeypatch.context() as shim:
+            shim.setenv("PATH", f"{clock}{os.pathsep}{os.environ['PATH']}")
+            after_window = build_hook_settings(bridge_dir, ap_server_url=url)
+        command_after = after_window["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+        denied = json.loads(_run_policy_hook(command_after, path=path))
         assert denied["hookSpecificOutput"]["permissionDecision"] == "deny"
         assert "Exceeded 0 tool calls" in denied["hookSpecificOutput"]["permissionDecisionReason"]
 

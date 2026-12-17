@@ -6,6 +6,7 @@ import * as capabilities from "@/lib/capabilities";
 import type * as IdentityModule from "@/lib/identity";
 import { sideChatSettingsMutationKey } from "@/lib/sideChat";
 import { RATE_LIMITED_WAIT_MAX_MS } from "@/lib/rateLimitedRetry";
+import { HOST_HOLD_RECHECK_MS } from "@/lib/hostHeldSends";
 
 import { withUncommittedUserBubbles } from "@/components/chat/chatBubbleParts";
 import { childSessionsQueryKey, type ChildSessionInfo } from "@/hooks/useChildSessions";
@@ -97,6 +98,7 @@ import {
   releaseConversation,
   restoredSendDraftUnchanged,
   returnPendingInitialPrompt,
+  SANDBOX_HOLD_RETRY_MS,
   SESSION_READ_TIMEOUT_MS,
   setPendingInitialPrompt,
   SSE_MAX_STREAM_AGE_MS,
@@ -104,9 +106,11 @@ import {
   startStreamPump,
   takeFailedSendDraft,
   useChatStore,
+  type ChatState,
   type ConversationState,
   type FrameScheduler,
   type PendingUserMessage,
+  type QueuedMessage,
 } from "./chatStore";
 import { conversationRegistry } from "./conversationRegistry";
 import { markSessionCreated, resetInteractionTelemetryForTests } from "./interactionTelemetry";
@@ -15092,6 +15096,159 @@ describe("chatStore — client-side message queue", () => {
     expect(sendSpy).toHaveBeenCalledTimes(2);
   });
 
+  describe("interruptAndSendQueuedMessage", () => {
+    function seedRunningTurnWithQueue(answerInterrupt: () => Promise<Response>) {
+      const sendSpy = vi.fn().mockResolvedValue(undefined);
+      const interrupts: unknown[] = [];
+      fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url === "/v1/sessions/conv_abc/events" && init?.method === "POST") {
+          interrupts.push(JSON.parse(String(init.body)));
+          return answerInterrupt();
+        }
+        return defaultFetchHandler(input, init);
+      });
+      useChatStore.setState({
+        conversationId: "conv_abc",
+        boundAgentId: "agent_xyz",
+        status: "idle",
+        sessionStatus: "running",
+        send: sendSpy,
+        queuedMessages: [
+          { queueId: "q_1", text: "keep researching", conversationId: "conv_abc" },
+          { queueId: "o_1", text: "other chat", conversationId: "conv_other" },
+          { queueId: "q_2", text: "no, don't do that", conversationId: "conv_abc" },
+        ],
+      });
+      return { sendSpy, interrupts };
+    }
+
+    it("stops the running turn, then sends the chosen message ahead of the queue", async () => {
+      let answer: (response: Response) => void = () => {};
+      const { sendSpy, interrupts } = seedRunningTurnWithQueue(
+        () =>
+          new Promise<Response>((resolve) => {
+            answer = resolve;
+          }),
+      );
+
+      useChatStore.getState().interruptAndSendQueuedMessage("q_2");
+      // It heads its conversation's queue; nothing is sent until the turn stops.
+      expect(useChatStore.getState().queuedMessages.map((m) => m.queueId)).toEqual([
+        "q_2",
+        "o_1",
+        "q_1",
+      ]);
+      expect(useChatStore.getState().stopRequested).toBe(true);
+      expect(interrupts).toEqual([{ type: "interrupt", data: {} }]);
+      useChatStore.getState().maybeFlushQueuedHead();
+      expect(sendSpy).not.toHaveBeenCalled();
+
+      answer(mockResponse({ queued: false }));
+      await vi.waitFor(() => expect(useChatStore.getState().sessionStatus).toBe("idle"));
+      // The composer's idle flush (ChatPage's effect) sends the head first.
+      useChatStore.getState().maybeFlushQueuedHead();
+      expect(sendSpy).toHaveBeenCalledTimes(1);
+      expect(sendSpy.mock.calls[0]!.slice(0, 2)).toEqual(["no, don't do that", "agent_xyz"]);
+      expect(useChatStore.getState().queuedMessages.map((m) => m.queueId)).toEqual(["o_1", "q_1"]);
+    });
+
+    it("leaves the message at the head of the queue when the stop is refused", async () => {
+      const toastError = vi.spyOn(toast, "error").mockReturnValue("stop-refused");
+      onTestFinished(() => toastError.mockRestore());
+      const { sendSpy } = seedRunningTurnWithQueue(async () =>
+        mockResponse({ error: { code: "conflict", message: "busy" } }, { ok: false, status: 409 }),
+      );
+
+      useChatStore.getState().interruptAndSendQueuedMessage("q_2");
+      expect(useChatStore.getState().stopRequested).toBe(true);
+      await vi.waitFor(() => expect(toastError).toHaveBeenCalledOnce());
+      expect(useChatStore.getState().stopRequested).toBe(false);
+      // The agent keeps working, so the message waits, first in line, for the turn to end.
+      expect(useChatStore.getState().sessionStatus).toBe("running");
+      expect(sendSpy).not.toHaveBeenCalled();
+      expect(useChatStore.getState().queuedMessages[0]!.queueId).toBe("q_2");
+    });
+
+    it("sends right away when no turn is running", () => {
+      const { sendSpy, interrupts } = seedRunningTurnWithQueue(async () => mockResponse({}));
+      useChatStore.setState({ sessionStatus: "waiting" });
+
+      useChatStore.getState().interruptAndSendQueuedMessage("q_2");
+      // Background work alone isn't a turn to stop; the message goes now.
+      expect(interrupts).toEqual([]);
+      expect(useChatStore.getState().stopRequested).toBe(false);
+      expect(sendSpy.mock.calls.map((c) => c[0])).toEqual(["no, don't do that"]);
+    });
+
+    const held = (patch: Partial<QueuedMessage>) => (s: ChatState) => ({
+      queuedMessages: s.queuedMessages.map((m) => (m.queueId === "q_1" ? { ...m, ...patch } : m)),
+    });
+    it.each<[string, (s: ChatState) => Partial<ChatState>]>([
+      ["a queued message waits for its host", held({ waitingForHost: true })],
+      [
+        "a queued message waits out a rate limit",
+        held({ rateLimit: { retries: 1, order: 0, resendAt: Date.now() + 60_000 } }),
+      ],
+      [
+        "an earlier message a rate limit refused waits for its Retry",
+        held({ requiresRetry: true, rateLimit: { retries: 0, order: 0, resendAt: null } }),
+      ],
+      [
+        "the first message is still held for startup",
+        () => ({
+          status: "streaming",
+          pendingUserMessages: [
+            {
+              tempId: "pend_held",
+              content: [{ type: "input_text", text: "held" }],
+              initialDraft: { text: "held", files: [] },
+              createdAtS: 0,
+            },
+          ],
+        }),
+      ],
+      ["a stop is already on its way", () => ({ stopRequested: true })],
+      [
+        "the message itself needs its Retry",
+        (s) => ({
+          queuedMessages: s.queuedMessages.map((m) =>
+            m.queueId === "q_2" ? { ...m, requiresRetry: true } : m,
+          ),
+        }),
+      ],
+    ])("leaves the turn running and the queue as it was when %s", (_case, hold) => {
+      const { sendSpy, interrupts } = seedRunningTurnWithQueue(async () => mockResponse({}));
+      useChatStore.setState(hold);
+      const before = useChatStore.getState().queuedMessages;
+
+      useChatStore.getState().interruptAndSendQueuedMessage("q_2");
+      // Stopping now would send nothing: the held queue couldn't drain.
+      expect(interrupts).toEqual([]);
+      expect(sendSpy).not.toHaveBeenCalled();
+      expect(useChatStore.getState().queuedMessages).toEqual(before);
+    });
+
+    it("gets no queue id for a message the idle flush already sent", () => {
+      const { sendSpy } = seedRunningTurnWithQueue(async () => mockResponse({}));
+      useChatStore.setState({ sessionStatus: "idle", queuedMessages: [] });
+      expect(useChatStore.getState().enqueueMessage("right away")).toBeNull();
+      expect(sendSpy.mock.calls.map((c) => c[0])).toEqual(["right away"]);
+      useChatStore.setState({ sessionStatus: "running" });
+      expect(useChatStore.getState().enqueueMessage("later")).toEqual(expect.any(String));
+    });
+
+    it("ignores a message queued for another conversation", () => {
+      const { sendSpy, interrupts } = seedRunningTurnWithQueue(async () => mockResponse({}));
+      const before = useChatStore.getState().queuedMessages;
+      useChatStore.getState().interruptAndSendQueuedMessage("o_1");
+      expect(interrupts).toEqual([]);
+      expect(sendSpy).not.toHaveBeenCalled();
+      expect(useChatStore.getState().queuedMessages).toEqual(before);
+      expect(useChatStore.getState().sessionStatus).toBe("running");
+    });
+  });
+
   it("steerAllQueuedMessages leaves the queue intact without an agent", () => {
     const sendSpy = vi.fn();
     const queuedMessages = [{ queueId: "q_1", text: "keep me", conversationId: "conv_abc" }];
@@ -15721,26 +15878,423 @@ describe("chatStore — background cross-session flush", () => {
     expect(useChatStore.getState().queuedMessages.map((m) => m.text)).toEqual(["bg-second"]);
   });
 
-  it("does not flush a non-active conversation while one of its messages waits for the host", async () => {
-    seedConversationsCache([conv("conv_active", "running"), conv("conv_bg", "idle")]);
+  /** A sidebar row whose host reads `hostOnline` (`undefined` leaves it unknown). */
+  const hostRow = (id: string, hostOnline: boolean | null | undefined): Conversation => ({
+    ...conv(id, "idle"),
+    ...(hostOnline === undefined ? {} : { host_online: hostOnline }),
+  });
+  /** The background /events POSTs: their stable id and hold header. */
+  const backgroundPosts = (): { stableId: string; hold: string | null }[] =>
+    fetchMock.mock.calls
+      .filter(
+        ([u, init]) =>
+          typeof u === "string" &&
+          /\/v1\/sessions\/conv_bg\/events$/.test(u) &&
+          (init as RequestInit | undefined)?.method === "POST",
+      )
+      .map(([, init]) => ({
+        stableId: JSON.parse((init as RequestInit).body as string).data.stable_id,
+        hold: new Headers((init as RequestInit).headers).get("x-omnigent-hold-when-host-offline"),
+      }));
+
+  it.each(["host", "sandbox"])(
+    "releases background %s holds in order only once the host is known to be back",
+    async (hold) => {
+      const sandbox = hold === "sandbox" ? { sandboxStartDeadline: Date.now() + 60_000 } : {};
+      useChatStore.setState({
+        conversationId: "conv_active",
+        queuedMessages: [
+          { queueId: "q_1", text: "before", stableId: "s1", conversationId: "conv_bg" },
+          {
+            queueId: "q_2",
+            text: "held",
+            stableId: "s2",
+            conversationId: "conv_bg",
+            waitingForHost: true,
+            ...sandbox,
+          },
+          {
+            queueId: "q_3",
+            text: "also held",
+            stableId: "s3",
+            conversationId: "conv_bg",
+            waitingForHost: true,
+            ...sandbox,
+          },
+          { queueId: "q_4", text: "after", stableId: "s4", conversationId: "conv_bg" },
+        ],
+      });
+      for (const hostOnline of [false, undefined, null]) {
+        seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", hostOnline)]);
+        useChatStore.getState().flushBackgroundQueues();
+        // eslint-disable-next-line no-await-in-loop -- check each liveness observation before the next.
+        await tick();
+        expect(backgroundPosts()).toEqual([]);
+        expect(useChatStore.getState().queuedMessages.map((m) => m.stableId)).toEqual([
+          "s1",
+          "s2",
+          "s3",
+          "s4",
+        ]);
+      }
+
+      seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", true)]);
+      for (let i = 0; i < 5; i += 1) {
+        useChatStore.getState().flushBackgroundQueues();
+        useChatStore.getState().flushBackgroundQueues();
+        // eslint-disable-next-line no-await-in-loop -- each POST settles before the next flush.
+        await tick();
+      }
+
+      expect(backgroundPosts()).toEqual([
+        { stableId: "s1", hold: "on" },
+        { stableId: "s2", hold: "on" },
+        { stableId: "s3", hold: "on" },
+        { stableId: "s4", hold: "on" },
+      ]);
+      expect(useChatStore.getState().queuedMessages).toEqual([]);
+    },
+  );
+
+  it("sends a held background message after the recheck when its host read online all along", async () => {
+    const now = vi.spyOn(Date, "now");
+    onTestFinished(() => now.mockRestore());
+    const start = Date.now();
+    now.mockReturnValue(start);
+    seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", true)]);
     useChatStore.setState({
       conversationId: "conv_active",
       queuedMessages: [
-        { queueId: "q_1", text: "before", conversationId: "conv_bg" },
-        { queueId: "q_2", text: "held", conversationId: "conv_bg", waitingForHost: true },
-        { queueId: "q_3", text: "after", conversationId: "conv_bg" },
+        {
+          queueId: "q_1",
+          text: "held",
+          stableId: "s1",
+          conversationId: "conv_bg",
+          waitingForHost: true,
+        },
       ],
     });
 
     useChatStore.getState().flushBackgroundQueues();
     await tick();
+    now.mockReturnValue(start + HOST_HOLD_RECHECK_MS - 1);
+    useChatStore.getState().flushBackgroundQueues();
+    await tick();
+    expect(backgroundPosts()).toEqual([]);
 
-    expect(eventPosts()).toEqual([]);
-    expect(useChatStore.getState().queuedMessages.map((m) => m.text)).toEqual([
-      "before",
-      "held",
-      "after",
+    now.mockReturnValue(start + HOST_HOLD_RECHECK_MS);
+    useChatStore.getState().flushBackgroundQueues();
+    await tick();
+    expect(backgroundPosts()).toEqual([{ stableId: "s1", hold: "on" }]);
+  });
+
+  it("holds a background send its still-offline host refuses again, under the same stable id", async () => {
+    const now = vi.spyOn(Date, "now");
+    onTestFinished(() => now.mockRestore());
+    const start = Date.now();
+    now.mockReturnValue(start);
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      if (/\/v1\/sessions\/conv_bg\/events$/.test(String(input)) && init?.method === "POST") {
+        return mockResponse(
+          { error: { code: "host_offline", message: "The host for this session is offline." } },
+          { ok: false, status: 503 },
+        );
+      }
+      return defaultFetchHandler(input, init);
+    });
+    conversationRegistry.acquire("conv_bg");
+    seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", false)]);
+    useChatStore.setState({
+      conversationId: "conv_active",
+      queuedMessages: [
+        {
+          queueId: "q_1",
+          text: "one",
+          stableId: "s1",
+          conversationId: "conv_bg",
+          waitingForHost: true,
+        },
+        { queueId: "q_2", text: "two", stableId: "s2", conversationId: "conv_bg" },
+      ],
+    });
+    useChatStore.getState().flushBackgroundQueues();
+    // The sidebar reads the host online, but its connection is still down.
+    seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", true)]);
+    useChatStore.getState().flushBackgroundQueues();
+    await tick();
+    await tick();
+
+    expect(backgroundPosts()).toEqual([{ stableId: "s1", hold: "on" }]);
+    expect(
+      useChatStore.getState().queuedMessages.map((m) => [m.stableId, m.waitingForHost === true]),
+    ).toEqual([
+      ["s1", true],
+      ["s2", false],
     ]);
+    const notices = conversationRegistry
+      .peek("conv_bg")!
+      .getState()
+      .blocks.filter((b) => b.type === "error");
+    expect(notices).toMatchObject([
+      {
+        code: "host_offline",
+        level: "info",
+        title: "Waiting for host",
+        message: "The host for this session is offline.",
+      },
+    ]);
+
+    // Every later trigger before the recheck leaves it held: no requeue loop.
+    for (let i = 0; i < 5; i += 1) {
+      now.mockReturnValue(start + i * 10_000);
+      useChatStore.getState().flushBackgroundQueues();
+      // eslint-disable-next-line no-await-in-loop -- each trigger settles before the next.
+      await tick();
+    }
+    expect(backgroundPosts()).toHaveLength(1);
+  });
+
+  it("sends a refused background send once its host is back, if seen offline during the POST", async () => {
+    vi.useFakeTimers();
+    let refuse: (() => void) | null = null;
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      if (/\/v1\/sessions\/conv_bg\/events$/.test(String(input)) && init?.method === "POST") {
+        if (refuse !== null) return defaultFetchHandler(input, init);
+        return new Promise<Response>((resolve) => {
+          refuse = () =>
+            resolve(
+              mockResponse(
+                {
+                  error: { code: "host_offline", message: "The host for this session is offline." },
+                },
+                { ok: false, status: 503 },
+              ),
+            );
+        });
+      }
+      return defaultFetchHandler(input, init);
+    });
+    seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", false)]);
+    useChatStore.setState({
+      conversationId: "conv_active",
+      queuedMessages: [
+        {
+          queueId: "q_1",
+          text: "one",
+          stableId: "s1",
+          conversationId: "conv_bg",
+          waitingForHost: true,
+        },
+        { queueId: "q_2", text: "two", stableId: "s2", conversationId: "conv_bg" },
+      ],
+    });
+    useChatStore.getState().flushBackgroundQueues();
+    seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", true)]);
+    useChatStore.getState().flushBackgroundQueues();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(backgroundPosts()).toHaveLength(1);
+
+    // The host drops while s1's POST is in flight, which then is refused.
+    seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", false)]);
+    useChatStore.getState().flushBackgroundQueues();
+    refuse!();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(useChatStore.getState().queuedMessages[0]?.waitingForHost).toBe(true);
+
+    seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", true)]);
+    useChatStore.getState().flushBackgroundQueues();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(backgroundPosts()).toEqual([
+      { stableId: "s1", hold: "on" },
+      { stableId: "s1", hold: "on" },
+    ]);
+  });
+
+  it("retries a refused background send on its own after the recheck, with no other flush", async () => {
+    vi.useFakeTimers();
+    let refusals = 1;
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      if (
+        refusals > 0 &&
+        /\/v1\/sessions\/conv_bg\/events$/.test(String(input)) &&
+        init?.method === "POST"
+      ) {
+        refusals -= 1;
+        return mockResponse(
+          { error: { code: "host_offline", message: "The host for this session is offline." } },
+          { ok: false, status: 503 },
+        );
+      }
+      return defaultFetchHandler(input, init);
+    });
+    seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", false)]);
+    useChatStore.setState({
+      conversationId: "conv_active",
+      queuedMessages: [
+        {
+          queueId: "q_1",
+          text: "one",
+          stableId: "s1",
+          conversationId: "conv_bg",
+          waitingForHost: true,
+        },
+      ],
+    });
+    useChatStore.getState().flushBackgroundQueues();
+    seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", true)]);
+    useChatStore.getState().flushBackgroundQueues();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(backgroundPosts()).toHaveLength(1);
+    expect(useChatStore.getState().queuedMessages[0]?.waitingForHost).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(HOST_HOLD_RECHECK_MS);
+    expect(backgroundPosts()).toEqual([
+      { stableId: "s1", hold: "on" },
+      { stableId: "s1", hold: "on" },
+    ]);
+    expect(useChatStore.getState().queuedMessages).toEqual([]);
+
+    await vi.advanceTimersByTimeAsync(3 * HOST_HOLD_RECHECK_MS);
+    expect(backgroundPosts()).toHaveLength(2);
+  });
+
+  it("does not carry a background hold's offline sighting across opening the session", async () => {
+    const now = vi.spyOn(Date, "now");
+    onTestFinished(() => now.mockRestore());
+    now.mockReturnValue(Date.now());
+    seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", false)]);
+    useChatStore.setState({
+      conversationId: "conv_active",
+      queuedMessages: [
+        {
+          queueId: "q_1",
+          text: "held",
+          stableId: "s1",
+          conversationId: "conv_bg",
+          waitingForHost: true,
+        },
+      ],
+    });
+    useChatStore.getState().flushBackgroundQueues();
+    useChatStore.setState({ conversationId: "conv_bg" });
+    useChatStore.setState({ conversationId: "conv_active" });
+
+    // Read online since the user left: a recheck, not a release on the earlier sighting.
+    seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", true)]);
+    useChatStore.getState().flushBackgroundQueues();
+    await tick();
+    expect(backgroundPosts()).toEqual([]);
+  });
+
+  /** A held background send for conv_bg. */
+  const heldBg = (stableId: string) => ({
+    queueId: `q_${stableId}`,
+    text: stableId,
+    stableId,
+    conversationId: "conv_bg",
+    waitingForHost: true,
+  });
+
+  it("does not carry an offline sighting to a later hold once the held send was removed", async () => {
+    const now = vi.spyOn(Date, "now");
+    onTestFinished(() => now.mockRestore());
+    now.mockReturnValue(Date.now());
+    seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", false)]);
+    useChatStore.setState({ conversationId: "conv_active", queuedMessages: [heldBg("s1")] });
+    useChatStore.getState().flushBackgroundQueues();
+    // The user deletes the held send while the session stays in the background.
+    useChatStore.setState({ queuedMessages: [] });
+    useChatStore.getState().flushBackgroundQueues();
+
+    seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", true)]);
+    useChatStore.setState({ queuedMessages: [heldBg("s2")] });
+    useChatStore.getState().flushBackgroundQueues();
+    await tick();
+    expect(backgroundPosts()).toEqual([]);
+  });
+
+  it("waits a fresh recheck after a refusal that landed while the session was open", async () => {
+    vi.useFakeTimers();
+    let refuse: (() => void) | null = null;
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      if (/\/v1\/sessions\/conv_bg\/events$/.test(String(input)) && init?.method === "POST") {
+        if (refuse !== null) return defaultFetchHandler(input, init);
+        return new Promise<Response>((resolve) => {
+          refuse = () =>
+            resolve(
+              mockResponse(
+                {
+                  error: { code: "host_offline", message: "The host for this session is offline." },
+                },
+                { ok: false, status: 503 },
+              ),
+            );
+        });
+      }
+      return defaultFetchHandler(input, init);
+    });
+    seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", false)]);
+    useChatStore.setState({ conversationId: "conv_active", queuedMessages: [heldBg("s1")] });
+    useChatStore.getState().flushBackgroundQueues();
+    seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", true)]);
+    useChatStore.getState().flushBackgroundQueues();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(backgroundPosts()).toHaveLength(1);
+
+    // The user opens the session; the refusal lands there, and its recheck passes while open.
+    useChatStore.setState({ conversationId: "conv_bg" });
+    refuse!();
+    await vi.advanceTimersByTimeAsync(HOST_HOLD_RECHECK_MS);
+    useChatStore.setState({ conversationId: "conv_active" });
+
+    useChatStore.getState().flushBackgroundQueues();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(backgroundPosts()).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(HOST_HOLD_RECHECK_MS);
+    expect(backgroundPosts()).toHaveLength(2);
+  });
+
+  it("keeps a background recheck alive when the session's entry is evicted", async () => {
+    vi.useFakeTimers();
+    conversationRegistry.acquire("conv_bg");
+    seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", true)]);
+    useChatStore.setState({ conversationId: "conv_active", queuedMessages: [heldBg("s1")] });
+    useChatStore.getState().flushBackgroundQueues();
+    conversationRegistry.release("conv_bg");
+
+    await vi.advanceTimersByTimeAsync(HOST_HOLD_RECHECK_MS);
+    expect(backgroundPosts()).toEqual([{ stableId: "s1", hold: "on" }]);
+  });
+
+  it("arms a background recheck when the user leaves a session with held sends", async () => {
+    vi.useFakeTimers();
+    seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", true)]);
+    useChatStore.setState({ conversationId: "conv_bg", queuedMessages: [heldBg("s1")] });
+    // Leaving is the only trigger: no queue or sidebar change follows.
+    useChatStore.setState({ conversationId: "conv_active" });
+
+    await vi.advanceTimersByTimeAsync(HOST_HOLD_RECHECK_MS);
+    expect(backgroundPosts()).toEqual([{ stableId: "s1", hold: "on" }]);
+  });
+
+  it("starts a fresh recheck for a hold that was drained as a side chat meanwhile", async () => {
+    vi.useFakeTimers();
+    conversationRegistry.acquire("conv_bg");
+    seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", true)]);
+    useChatStore.setState({ conversationId: "conv_active", queuedMessages: [heldBg("s1")] });
+    useChatStore.getState().flushBackgroundQueues();
+    await vi.advanceTimersByTimeAsync(HOST_HOLD_RECHECK_MS / 2);
+
+    // The session opens as a side chat, which drains its queue off its own entry, then closes.
+    useChatStore.getState().maybeFlushQueuedHead("conv_bg");
+    useChatStore.getState().flushBackgroundQueues();
+    conversationRegistry.release("conv_bg");
+    useChatStore.getState().flushBackgroundQueues();
+
+    await vi.advanceTimersByTimeAsync(HOST_HOLD_RECHECK_MS / 2);
+    expect(backgroundPosts()).toEqual([]);
+    await vi.advanceTimersByTimeAsync(HOST_HOLD_RECHECK_MS / 2);
+    expect(backgroundPosts()).toEqual([{ stableId: "s1", hold: "on" }]);
   });
 
   it("does not flush a non-active conversation whose first message is still held", async () => {
@@ -16419,6 +16973,447 @@ describe("chatStore — background cross-session flush", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  /** Answer conv_bg's /events POSTs with a 503 `sandbox_starting`; other requests as usual. */
+  const refuseBackgroundSendsAsSandboxStarting = () =>
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      if (/\/v1\/sessions\/conv_bg\/events$/.test(String(input)) && init?.method === "POST") {
+        return mockResponse(
+          {
+            error: {
+              code: "sandbox_starting",
+              message: "The session's sandbox is still starting.",
+            },
+          },
+          { ok: false, status: 503 },
+        );
+      }
+      return defaultFetchHandler(input, init);
+    });
+  const heldForSandbox = () =>
+    useChatStore
+      .getState()
+      .queuedMessages.map((m) => [m.stableId, m.waitingForHost === true, m.requiresRetry === true]);
+  const backgroundErrors = () =>
+    conversationRegistry
+      .peek("conv_bg")!
+      .getState()
+      .blocks.filter((b) => b.type === "error");
+
+  it("holds a background send while its sandbox starts and resends it on a timer while the host reads offline", async () => {
+    vi.useFakeTimers();
+    refuseBackgroundSendsAsSandboxStarting();
+    conversationRegistry.acquire("conv_bg");
+    seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", false)]);
+    useChatStore.setState({
+      conversationId: "conv_active",
+      queuedMessages: [
+        { queueId: "q_s1", text: "one", stableId: "s1", conversationId: "conv_bg" },
+        { queueId: "q_s2", text: "two", stableId: "s2", conversationId: "conv_bg" },
+      ],
+    });
+
+    useChatStore.getState().flushBackgroundQueues();
+    await vi.advanceTimersByTimeAsync(1);
+
+    expect(backgroundPosts()).toEqual([{ stableId: "s1", hold: "on" }]);
+    expect(heldForSandbox()).toEqual([
+      ["s1", true, false],
+      ["s2", false, false],
+    ]);
+    expect(backgroundErrors()).toMatchObject([
+      {
+        code: "sandbox_starting",
+        level: "info",
+        title: "Waiting for sandbox",
+        // The chat's own text: the server's refusal promises no resend.
+        message:
+          "The session's sandbox is still starting. Your message will be sent when it is ready.",
+      },
+    ]);
+    // The host still reads offline, so only the resend timer sends it again.
+    useChatStore.getState().flushBackgroundQueues();
+    await vi.advanceTimersByTimeAsync(SANDBOX_HOLD_RETRY_MS - 2);
+    expect(backgroundPosts()).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(2);
+    expect(backgroundPosts()).toEqual([
+      { stableId: "s1", hold: "on" },
+      { stableId: "s1", hold: "on" },
+    ]);
+    expect(heldForSandbox()).toEqual([
+      ["s1", true, false],
+      ["s2", false, false],
+    ]);
+    // One notice for the whole hold.
+    expect(backgroundErrors()).toHaveLength(1);
+  });
+
+  it("fails a background send once the sandbox has still not started after the wait", async () => {
+    vi.useFakeTimers();
+    refuseBackgroundSendsAsSandboxStarting();
+    conversationRegistry.acquire("conv_bg");
+    seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", false)]);
+    useChatStore.setState({
+      conversationId: "conv_active",
+      queuedMessages: [
+        { queueId: "q_s1", text: "one", stableId: "s1", conversationId: "conv_bg" },
+        { queueId: "q_s2", text: "two", stableId: "s2", conversationId: "conv_bg" },
+      ],
+    });
+    useChatStore.getState().flushBackgroundQueues();
+    for (let elapsed = 0; elapsed <= 20 * 60_000; elapsed += SANDBOX_HOLD_RETRY_MS) {
+      // eslint-disable-next-line no-await-in-loop -- each resend settles before the next.
+      await vi.advanceTimersByTimeAsync(SANDBOX_HOLD_RETRY_MS - 1);
+      // Keep the sidebar rows cached, as the open sidebar would.
+      seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", false)]);
+      // eslint-disable-next-line no-await-in-loop -- each resend settles before the next.
+      await vi.advanceTimersByTimeAsync(1);
+    }
+
+    expect(heldForSandbox()).toEqual([
+      ["s1", false, true],
+      ["s2", false, false],
+    ]);
+    expect(backgroundErrors().at(-1)).toMatchObject({
+      message: "The sandbox did not finish starting. Your message was not sent.",
+      code: "",
+    });
+    const posts = backgroundPosts();
+    expect(new Set(posts.map((post) => post.stableId))).toEqual(new Set(["s1"]));
+    // Bounded: about one resend per retry interval, and none once it gave up.
+    expect(posts.length).toBeLessThanOrEqual((20 * 60_000) / SANDBOX_HOLD_RETRY_MS + 2);
+    useChatStore.getState().flushBackgroundQueues();
+    await vi.advanceTimersByTimeAsync(10 * SANDBOX_HOLD_RETRY_MS);
+    expect(backgroundPosts()).toHaveLength(posts.length);
+  });
+
+  it("fails a sandbox-held background send its session was too busy to resend by the deadline", async () => {
+    vi.useFakeTimers();
+    refuseBackgroundSendsAsSandboxStarting();
+    conversationRegistry.acquire("conv_bg");
+    seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", false)]);
+    useChatStore.setState({
+      conversationId: "conv_active",
+      queuedMessages: [{ queueId: "q_s1", text: "one", stableId: "s1", conversationId: "conv_bg" }],
+    });
+    useChatStore.getState().flushBackgroundQueues();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(heldForSandbox()).toEqual([["s1", true, false]]);
+
+    // The session turns busy, so no resend leaves before the wait runs out.
+    const busy = { ...conv("conv_bg", "running"), host_online: false };
+    for (let elapsed = 0; elapsed <= 20 * 60_000; elapsed += SANDBOX_HOLD_RETRY_MS) {
+      seedConversationsCache([conv("conv_active", "running"), busy]);
+      // eslint-disable-next-line no-await-in-loop -- each timer fire settles before the next.
+      await vi.advanceTimersByTimeAsync(SANDBOX_HOLD_RETRY_MS);
+    }
+
+    expect(backgroundPosts()).toHaveLength(1);
+    expect(heldForSandbox()).toEqual([["s1", false, true]]);
+    expect(backgroundErrors().at(-1)).toMatchObject({
+      message: "The sandbox did not finish starting. Your message was not sent.",
+    });
+  });
+
+  it.each([false, true])(
+    "fails sandbox work on a launch failure (released while busy: %s)",
+    async (released) => {
+      vi.useFakeTimers();
+      refuseBackgroundSendsAsSandboxStarting();
+      const entry = conversationRegistry.acquire("conv_bg");
+      seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", false)]);
+      useChatStore.setState({
+        conversationId: "conv_active",
+        queuedMessages: [
+          { queueId: "q_s1", text: "one", stableId: "s1", conversationId: "conv_bg" },
+          { queueId: "q_s2", text: "two", stableId: "s2", conversationId: "conv_bg" },
+        ],
+      });
+      useChatStore.getState().flushBackgroundQueues();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(heldForSandbox()[0]).toEqual(["s1", true, false]);
+      if (released) {
+        seedConversationsCache([
+          conv("conv_active", "running"),
+          { ...hostRow("conv_bg", false), status: "running" },
+        ]);
+        await vi.advanceTimersByTimeAsync(SANDBOX_HOLD_RETRY_MS);
+        expect(heldForSandbox()[0]).toEqual(["s1", false, false]);
+      }
+
+      entry.setState({ sandboxStatus: { stage: "failed", error: "quota exceeded" } });
+
+      expect(heldForSandbox()).toEqual([
+        ["s1", false, true],
+        ["s2", false, false],
+      ]);
+      expect(backgroundErrors().at(-1)).toMatchObject({
+        message: "The session's managed sandbox failed to launch: quota exceeded",
+      });
+      useChatStore.getState().flushBackgroundQueues();
+      await vi.advanceTimersByTimeAsync(5 * SANDBOX_HOLD_RETRY_MS);
+      expect(backgroundPosts()).toHaveLength(1);
+    },
+  );
+
+  it.each([
+    { background: false, failureTiming: "before send" },
+    { background: true, failureTiming: "before send" },
+    { background: false, failureTiming: "during response" },
+    { background: true, failureTiming: "during response" },
+  ])(
+    "keeps only preexisting sandbox failures obsolete ($failureTiming, background: $background)",
+    async ({ background, failureTiming }) => {
+      vi.useFakeTimers();
+      if (!background) {
+        seedSession("conv_bg");
+        await useChatStore.getState().switchTo("conv_bg");
+      }
+      const entry = conversationRegistry.acquire("conv_bg");
+      if (failureTiming === "before send") {
+        entry.setState({ sandboxStatus: { stage: "failed", error: "old failure" } });
+      }
+      let answerPost: ((response: Response) => void) | null = null;
+      fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        if (/\/v1\/sessions\/conv_bg\/events$/.test(String(input)) && init?.method === "POST") {
+          return new Promise<Response>((resolve) => {
+            answerPost = resolve;
+          });
+        }
+        return defaultFetchHandler(input, init);
+      });
+      let sent: Promise<void> | undefined;
+      if (background) {
+        seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", false)]);
+        useChatStore.setState({
+          conversationId: "conv_active",
+          queuedMessages: [
+            { queueId: "q_s1", text: "hello", stableId: "s1", conversationId: "conv_bg" },
+          ],
+        });
+        useChatStore.getState().flushBackgroundQueues();
+      } else {
+        sent = useChatStore.getState().send("hello", "agent_xyz");
+      }
+      await vi.advanceTimersByTimeAsync(1);
+      if (failureTiming === "during response") {
+        entry.setState({ sandboxStatus: { stage: "failed", error: "quota exceeded" } });
+      }
+      answerPost!(
+        await mockResponse(
+          { error: { code: "sandbox_starting", message: "Still starting." } },
+          { ok: false, status: 503 },
+        ),
+      );
+      await sent;
+      await vi.advanceTimersByTimeAsync(1);
+      if (failureTiming === "before send") {
+        expect(useChatStore.getState().queuedMessages).toMatchObject([{ waitingForHost: true }]);
+        entry.setState({ sandboxStatus: { stage: "failed", error: "quota exceeded" } });
+      }
+
+      expect(useChatStore.getState().queuedMessages).toMatchObject([{ requiresRetry: true }]);
+      expect(backgroundErrors().at(-1)).toMatchObject({
+        message: "The session's managed sandbox failed to launch: quota exceeded",
+      });
+      await vi.advanceTimersByTimeAsync(5 * SANDBOX_HOLD_RETRY_MS);
+      expect(backgroundPosts()).toHaveLength(1);
+    },
+  );
+
+  it("fails a sandbox-held background send when the launch fails while the resend is in flight", async () => {
+    vi.useFakeTimers();
+    let answerResend: ((response: Response) => void) | null = null;
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      if (/\/v1\/sessions\/conv_bg\/events$/.test(String(input)) && init?.method === "POST") {
+        if (backgroundPosts().length === 1) {
+          return mockResponse(
+            { error: { code: "sandbox_starting", message: "Still starting." } },
+            { ok: false, status: 503 },
+          );
+        }
+        // The resend parks on the server's launch wait until the launch fails.
+        return new Promise<Response>((resolve) => {
+          answerResend = resolve;
+        });
+      }
+      return defaultFetchHandler(input, init);
+    });
+    conversationRegistry.acquire("conv_bg");
+    seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", false)]);
+    useChatStore.setState({
+      conversationId: "conv_active",
+      queuedMessages: [
+        { queueId: "q_s1", text: "one", stableId: "s1", conversationId: "conv_bg" },
+        { queueId: "q_s2", text: "two", stableId: "s2", conversationId: "conv_bg" },
+      ],
+    });
+    useChatStore.getState().flushBackgroundQueues();
+    await vi.advanceTimersByTimeAsync(SANDBOX_HOLD_RETRY_MS);
+    expect(backgroundPosts()).toHaveLength(2);
+
+    answerResend!(
+      await mockResponse(
+        {
+          error: {
+            code: "runner_unavailable",
+            message: "The session's managed sandbox failed to launch: quota exceeded",
+          },
+        },
+        { ok: false, status: 503 },
+      ),
+    );
+    await vi.advanceTimersByTimeAsync(1);
+
+    expect(heldForSandbox()).toEqual([
+      ["s1", false, true],
+      ["s2", false, false],
+    ]);
+    expect(backgroundErrors().at(-1)).toMatchObject({
+      message: "The session's managed sandbox failed to launch: quota exceeded",
+    });
+    // No more resends, so no more launches.
+    useChatStore.getState().flushBackgroundQueues();
+    await vi.advanceTimersByTimeAsync(5 * SANDBOX_HOLD_RETRY_MS);
+    expect(backgroundPosts()).toHaveLength(2);
+  });
+
+  it("fails the open session's sandbox-held send when its resend finds the launch failed", async () => {
+    vi.useFakeTimers();
+    seedSession("conv_bg");
+    await useChatStore.getState().switchTo("conv_bg");
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      if (/\/v1\/sessions\/conv_bg\/events$/.test(String(input)) && init?.method === "POST") {
+        return backgroundPosts().length === 1
+          ? mockResponse(
+              { error: { code: "sandbox_starting", message: "Still starting." } },
+              { ok: false, status: 503 },
+            )
+          : mockResponse(
+              {
+                error: {
+                  code: "runner_unavailable",
+                  message: "The session's managed sandbox failed to launch: quota exceeded",
+                },
+              },
+              { ok: false, status: 503 },
+            );
+      }
+      return defaultFetchHandler(input, init);
+    });
+
+    await useChatStore.getState().send("hello", "agent_xyz");
+    await vi.advanceTimersByTimeAsync(SANDBOX_HOLD_RETRY_MS);
+
+    expect(backgroundPosts()).toHaveLength(2);
+    expect(useChatStore.getState().queuedMessages).toMatchObject([
+      { conversationId: "conv_bg", text: "hello", requiresRetry: true },
+    ]);
+    expect(
+      useChatStore
+        .getState()
+        .blocks.filter((b) => b.type === "error")
+        .at(-1),
+    ).toMatchObject({ message: "The session's managed sandbox failed to launch: quota exceeded" });
+    await vi.advanceTimersByTimeAsync(5 * SANDBOX_HOLD_RETRY_MS);
+    expect(backgroundPosts()).toHaveLength(2);
+  });
+
+  it.each([
+    { code: "host_offline", background: false },
+    { code: "rate_limited", background: false },
+    { code: "host_offline", background: true },
+    { code: "rate_limited", background: true },
+  ])(
+    "keeps the sandbox deadline after $code (background: $background)",
+    async ({ code, background }) => {
+      vi.useFakeTimers();
+      refuseBackgroundSendsAsSandboxStarting();
+      if (background) {
+        conversationRegistry.acquire("conv_bg");
+        seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", false)]);
+        useChatStore.setState({
+          conversationId: "conv_active",
+          queuedMessages: [
+            { queueId: "q_s1", text: "hello", stableId: "s1", conversationId: "conv_bg" },
+          ],
+        });
+        useChatStore.getState().flushBackgroundQueues();
+        await vi.advanceTimersByTimeAsync(1);
+      } else {
+        seedSession("conv_bg");
+        await useChatStore.getState().switchTo("conv_bg");
+        await useChatStore.getState().send("hello", "agent_xyz");
+      }
+      const deadline = useChatStore.getState().queuedMessages[0]!.sandboxStartDeadline;
+      const stableId = useChatStore.getState().queuedMessages[0]!.stableId;
+      fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        if (/\/v1\/sessions\/conv_bg\/events$/.test(String(input)) && init?.method === "POST") {
+          return Promise.resolve(
+            new Response(JSON.stringify({ error: { code, message: "Not accepted." } }), {
+              status: code === "host_offline" ? 503 : 429,
+              headers: { "Content-Type": "application/json", "Retry-After": "1" },
+            }),
+          );
+        }
+        return defaultFetchHandler(input, init);
+      });
+
+      await vi.advanceTimersByTimeAsync(SANDBOX_HOLD_RETRY_MS);
+
+      expect(backgroundPosts()).toHaveLength(2);
+      expect(useChatStore.getState().queuedMessages).toMatchObject([
+        { stableId, sandboxStartDeadline: deadline },
+      ]);
+      // Another refusal must not extend the original sandbox wait budget.
+      vi.setSystemTime(deadline!);
+      await vi.advanceTimersByTimeAsync(SANDBOX_HOLD_RETRY_MS);
+      expect(useChatStore.getState().queuedMessages).toMatchObject([{ requiresRetry: true }]);
+    },
+  );
+
+  it("holds the open session's send while its sandbox starts and resends it on a timer", async () => {
+    vi.useFakeTimers();
+    seedSession("conv_bg");
+    await useChatStore.getState().switchTo("conv_bg");
+    refuseBackgroundSendsAsSandboxStarting();
+
+    await useChatStore.getState().send("hello", "agent_xyz");
+
+    expect(useChatStore.getState().queuedMessages).toMatchObject([
+      { conversationId: "conv_bg", waitingForHost: true, text: "hello" },
+    ]);
+    expect(useChatStore.getState().failedSendDraft).toBeNull();
+    expect(useChatStore.getState().blocks.filter((b) => b.type === "error")).toMatchObject([
+      { code: "sandbox_starting", level: "info", title: "Waiting for sandbox" },
+    ]);
+    const [first] = backgroundPosts();
+    await vi.advanceTimersByTimeAsync(SANDBOX_HOLD_RETRY_MS);
+    expect(backgroundPosts()).toEqual([first, first]);
+    expect(useChatStore.getState().queuedMessages).toMatchObject([
+      { conversationId: "conv_bg", waitingForHost: true, text: "hello" },
+    ]);
+
+    // Still starting once the wait has run out: the message waits for the user's Retry.
+    vi.setSystemTime(Date.now() + 20 * 60_000);
+    await vi.advanceTimersByTimeAsync(SANDBOX_HOLD_RETRY_MS);
+    expect(backgroundPosts()).toEqual([first, first, first]);
+    expect(useChatStore.getState().queuedMessages).toMatchObject([
+      { conversationId: "conv_bg", text: "hello", requiresRetry: true },
+    ]);
+    expect(
+      useChatStore
+        .getState()
+        .blocks.filter((b) => b.type === "error")
+        .at(-1),
+    ).toMatchObject({
+      message: "The sandbox did not finish starting. Your message was not sent.",
+      // No "Resume session" on the card: the queue row's Retry resends the message.
+      code: "",
+    });
+    await vi.advanceTimersByTimeAsync(5 * SANDBOX_HOLD_RETRY_MS);
+    expect(backgroundPosts()).toHaveLength(3);
   });
 });
 

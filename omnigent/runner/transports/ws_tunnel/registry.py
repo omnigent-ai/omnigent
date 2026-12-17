@@ -33,6 +33,7 @@ import binascii
 import concurrent.futures
 import contextlib
 import logging
+import os
 import threading
 import time
 from collections.abc import Callable, Sequence
@@ -44,7 +45,7 @@ from weakref import WeakValueDictionary
 
 import httpx
 
-from omnigent.debug_logging import runner_primary_session_id
+from omnigent.debug_logging import current_user_id, runner_primary_session_id
 from omnigent.runner.transports.ws_tunnel.diagnostics import OutboundFrame, TunnelDiagnostics
 from omnigent.runner.transports.ws_tunnel.frames import (
     Frame,
@@ -61,6 +62,50 @@ from omnigent.runner.transports.ws_tunnel.frames import (
 
 _logger = logging.getLogger(__name__)
 _connection_generations = count(1)
+
+# Owner a caller in another workspace sees for a runner: never a user id, so an owner
+# comparison refuses it.
+FOREIGN_WORKSPACE_OWNER = "\x00runner-in-another-workspace"
+
+
+def runner_workspace_scope_enforced() -> bool:
+    """Whether a runner registered in one workspace is hidden from and unbindable by others.
+
+    ``OMNIGENT_RUNNER_WORKSPACE_SCOPE=1`` enforces the workspace. When unset, a mismatch
+    is only logged.
+    """
+    return os.environ.get("OMNIGENT_RUNNER_WORKSPACE_SCOPE") == "1"
+
+
+# Mismatches already logged while enforcement is off, so each logs once per key.
+_reported_workspace_mismatches: set[tuple[str, str, int, int]] = set()
+_reported_workspace_mismatches_lock = threading.Lock()
+_MAX_REPORTED_WORKSPACE_MISMATCHES = 10_000
+
+
+def warn_unenforced_workspace_mismatch(
+    message: str, runner_id: str, runner_workspace: int, caller_workspace: int
+) -> None:
+    """Log a cross-workspace access that enforcement would refuse, once per key.
+
+    *message* takes the runner id, the runner's workspace and the caller's workspace.
+    """
+    key = (message, runner_id, runner_workspace, caller_workspace)
+    with _reported_workspace_mismatches_lock:
+        if key in _reported_workspace_mismatches:
+            return
+        if len(_reported_workspace_mismatches) >= _MAX_REPORTED_WORKSPACE_MISMATCHES:
+            _reported_workspace_mismatches.clear()
+        _reported_workspace_mismatches.add(key)
+    _logger.warning(message, runner_id, runner_workspace, caller_workspace)
+
+
+def caller_workspace_id() -> int | None:
+    """The workspace bound to the current request, or ``None`` outside a tenant scope."""
+    from omnigent.db.db_models import DEFAULT_WORKSPACE_ID, current_workspace_id
+
+    workspace_id = current_workspace_id()
+    return None if workspace_id == DEFAULT_WORKSPACE_ID else workspace_id
 
 
 class WebSocketLike(Protocol):
@@ -119,6 +164,8 @@ class RunnerSession:
         disabled (single-user mode). Used to enforce runner
         ownership: only the owner (or an admin) may bind sessions
         to this runner.
+    :param workspace_id: Workspace the tunnel was established in, or ``None`` when it was
+        registered outside a tenant scope.
     :param generation: Process-unique connection generation for initialization readiness.
     :param superseded: Whether a newer tunnel replaced this connection, retained
         after that replacement disconnects so delayed cleanup cannot own its outage.
@@ -144,6 +191,7 @@ class RunnerSession:
     last_frame_at: float
     owner: str | None
     last_frame_monotonic: float = field(default_factory=time.monotonic, kw_only=True)
+    workspace_id: int | None = field(default=None, kw_only=True)
     generation: int = field(default_factory=lambda: next(_connection_generations))
     superseded: bool = field(default=False, init=False)
     in_flight: dict[str, RequestState] = field(default_factory=dict)
@@ -323,6 +371,7 @@ class TunnelRegistry:
         hello: HelloFrame,
         *,
         owner: str | None = None,
+        workspace_id: int | None = None,
     ) -> RunnerSession:
         """Add a new session.
 
@@ -339,6 +388,8 @@ class TunnelRegistry:
         :param owner: Authenticated user who established the tunnel,
             e.g. ``"alice@example.com"``. ``None`` when auth is
             disabled.
+        :param workspace_id: Workspace the tunnel was established in, or ``None``
+            outside a tenant scope.
         :returns: The newly created :class:`RunnerSession`.
         """
         loop = asyncio.get_running_loop()
@@ -353,6 +404,7 @@ class TunnelRegistry:
             last_frame_at=now,
             owner=owner,
             last_frame_monotonic=time.monotonic(),
+            workspace_id=workspace_id,
         )
         with self._lock:
             previous = self._latest_sessions.get(runner_id)
@@ -609,7 +661,44 @@ class TunnelRegistry:
             session = self._sessions.get(runner_id)
             if session is None:
                 return None
+        return self.visible_owner(session)
+
+    def visible_owner(self, session: RunnerSession, caller: str | None = None) -> str | None:
+        """The owner of *session* as the current caller may compare it.
+
+        A runner registered in another workspace than the caller's shows as
+        :data:`FOREIGN_WORKSPACE_OWNER` when :func:`runner_workspace_scope_enforced`,
+        so listing, status and binding treat it as someone else's. A caller or
+        runner outside a tenant scope compares the bare owner, as does every
+        caller while enforcement is off, which logs the mismatch instead.
+
+        While enforcement is off, the mismatch is logged only when the caller is
+        the runner's owner, the one access enforcement would newly refuse.
+
+        :param session: A registered runner session.
+        :param caller: The caller's user id, when the call site has it;
+            otherwise the request's authenticated user.
+        :returns: The owner to compare with the caller's user id, or ``None``
+            when the runner was registered without an owner.
+        """
+        caller_workspace = caller_workspace_id()
+        if (
+            session.workspace_id is None
+            or caller_workspace is None
+            or caller_workspace == session.workspace_id
+        ):
             return session.owner
+        if runner_workspace_scope_enforced():
+            return FOREIGN_WORKSPACE_OWNER
+        if session.owner is not None and (caller or current_user_id()) == session.owner:
+            warn_unenforced_workspace_mismatch(
+                "Runner %s registered in workspace %s is visible to workspace %s; "
+                "OMNIGENT_RUNNER_WORKSPACE_SCOPE is not enforced",
+                session.runner_id,
+                session.workspace_id,
+                caller_workspace,
+            )
+        return session.owner
 
     def mark_frame_seen(self, session: RunnerSession) -> bool:
         """Record that a frame arrived for ``session``.

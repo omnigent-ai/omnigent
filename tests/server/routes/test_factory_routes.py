@@ -30,6 +30,7 @@ from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore
 from omnigent.factory.work_rules import default_work_rules
+from omnigent.planes.routes import iter_effective_routes, original_route
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
@@ -160,8 +161,9 @@ def _factory_routes(app: FastAPI) -> list[tuple[str, str]]:
     """Every route Factory mounts, as ``(method, path)``."""
     return sorted(
         (method, route.path)
-        for route in app.routes
-        if isinstance(route, APIRoute) and route.endpoint.__module__.startswith("omnigent.factory")
+        for route in iter_effective_routes(app.routes)
+        if isinstance(original_route(route), APIRoute)
+        and original_route(route).endpoint.__module__.startswith("omnigent.factory")
         for method in route.methods
     )
 
@@ -1108,6 +1110,7 @@ async def test_without_a_cipher_factory_settings_are_stored_in_plain_text(
     assert _stored_config(db_uri, project_id)["factory"] == {
         "enabled": True,
         "mandate": "Plain mandate.",
+        "reviewer_choice_open": True,
     }
 
 
@@ -1439,7 +1442,9 @@ async def test_a_cold_project_list_opens_sealed_settings_in_page_sized_key_calls
     assert key_service.batch_sizes == batch_sizes
     factory = {item["id"]: item["config"]["factory"] for item in listed.json()["data"]}
     expected = {
-        project_id: {"enabled": True} if outage else {"enabled": True, "mandate": mandate}
+        project_id: {"enabled": True}
+        if outage
+        else {"enabled": True, "mandate": mandate, "reviewer_choice_open": True}
         for project_id, mandate in mandates.items()
     }
     assert {project_id: factory[project_id] for project_id in mandates} == expected

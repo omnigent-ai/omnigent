@@ -145,6 +145,69 @@ it("starts default-on polling after the boot info request fails", async () => {
 });
 
 describe("useRunnerHealth", () => {
+  it.each(["success", "failure"] as const)(
+    "keeps the %s poll cadence when equivalent session inputs are rebuilt",
+    async (outcome) => {
+      vi.useFakeTimers();
+      fetchMock.mockResolvedValue(
+        outcome === "success"
+          ? mockHealth({ conv_a: { runner_online: true }, conv_b: { runner_online: false } })
+          : ({ ok: false, status: 503 } as Response),
+      );
+      const { result, rerender } = renderHook(({ sessions }) => useRunnerHealth(sessions), {
+        initialProps: { sessions: [input("conv_b"), input("conv_a")] },
+      });
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      expect(result.current.size).toBe(outcome === "success" ? 2 : 0);
+      expect(fetchMock).toHaveBeenCalledOnce();
+
+      const intervalMs = outcome === "success" ? 10_000 : 20_000;
+      await act(() => vi.advanceTimersByTimeAsync(intervalMs / 2));
+      rerender({
+        sessions: [input("conv_a", "runner_new"), input("conv_b"), input("conv_a")],
+      });
+      expect(fetchMock).toHaveBeenCalledOnce();
+
+      await act(() => vi.advanceTimersByTimeAsync(intervalMs / 2));
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+        `/health?session_ids=${encodeURIComponent("conv_a,conv_b")}`,
+        `/health?session_ids=${encodeURIComponent("conv_a,conv_b")}`,
+      ]);
+      expect(result.current.get("conv_b")?.runner_online).toBe(
+        outcome === "success" ? false : undefined,
+      );
+    },
+  );
+
+  it("retains an in-flight poll until the session IDs actually change", async () => {
+    let finishHealth!: (response: Response) => void;
+    fetchMock.mockReturnValueOnce(
+      new Promise<Response>((resolve) => {
+        finishHealth = resolve;
+      }),
+    );
+    const { result, rerender } = renderHook(({ sessions }) => useRunnerHealth(sessions), {
+      initialProps: { sessions: [input("conv_a")] },
+    });
+    rerender({ sessions: [input("conv_a", "runner_new")] });
+    expect(fetchMock).toHaveBeenCalledOnce();
+    await act(async () => {
+      finishHealth(mockHealth({ conv_a: { runner_online: true } }));
+    });
+    expect(result.current.get("conv_a")?.runner_online).toBe(true);
+
+    fetchMock.mockResolvedValueOnce(mockHealth({ conv_b: { runner_online: false } }));
+    rerender({ sessions: [input("conv_b")] });
+    await waitFor(() => expect(result.current.has("conv_b")).toBe(true));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(result.current.has("conv_a")).toBe(false);
+
+    rerender({ sessions: [] });
+    expect(result.current.size).toBe(0);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
   it("polls the given sessions and reflects host-aware server liveness", async () => {
     // runner_id null no longer means offline: a session is sent to /health,
     // and a host-bound session whose runner was reaped reads

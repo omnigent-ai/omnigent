@@ -7420,6 +7420,9 @@ def resume(
 
 
 _IMPORT_BATCH_MAX_WORKERS = 8
+# Per-request timeout for one ``POST /v1/imports``. A deployment whose server
+# streams longer saves can raise it.
+_IMPORT_REQUEST_TIMEOUT_S = 120.0
 
 
 @dataclass
@@ -7436,9 +7439,194 @@ class _SessionImportResult:
     link: str | None = None
     message: str | None = None
     raw_exc: BaseException | None = None
+    # Stable import code from the server (``ImportErrorCode``), when it sent one.
+    code: str | None = None
+    retryable: bool = True
+    # "label: command" lines that fix the failure, printed indented under it.
+    fix_commands: tuple[str, ...] = ()
+    # HTTP status of a failed import request, when the server answered.
+    http_status: int | None = None
+    # Latest items left out because the history was over the import cap.
+    trimmed_item_count: int = 0
     # Only the history from the last compaction onward was sent, because the
     # whole session was rejected as too large.
     trimmed: bool = False
+
+
+@dataclass(frozen=True)
+class _ImportErrorBody:
+    """What a failed ``POST /v1/imports`` response says, across server versions."""
+
+    message: str
+    import_code: str | None = None
+    retryable: bool = True
+    fix_commands: tuple[str, ...] = ()
+    # The existing session a duplicate (409) import points at.
+    session_id: str | None = None
+    # Server log correlation id for an ``internal`` failure.
+    error_id: str | None = None
+
+
+def _fix_command_lines(value: object) -> tuple[str, ...]:
+    """``fix_commands`` as printable lines.
+
+    Newer servers send ``{"label", "command"}`` entries (printed
+    ``label: command``); older ones plain strings (printed as-is).
+    """
+    if not isinstance(value, list):
+        return ()
+    lines: list[str] = []
+    for entry in value:
+        if isinstance(entry, str) and entry.strip():
+            lines.append(entry)
+        elif isinstance(entry, dict):
+            command = entry.get("command")
+            label = entry.get("label")
+            if not isinstance(command, str) or not command.strip():
+                continue
+            lines.append(f"{label}: {command}" if isinstance(label, str) and label else command)
+    return tuple(lines)
+
+
+def _import_cli_error(message: str, *, host_related: bool = False) -> click.ClickException:
+    """A ClickException for ``omnigent import`` that names only the real cause.
+
+    The top-level stale-host hint (``omnigent stop``) is advice for runner
+    tunnel rejections; an import failure (an oversized session, a storage
+    error, a bad transcript) gets it only when the failure is the host's tunnel.
+    """
+    from omnigent.cli_diagnostics import SUPPRESS_RECOVERY_HINT_ATTR
+
+    exc = click.ClickException(message)
+    if not host_related:
+        setattr(exc, SUPPRESS_RECOVERY_HINT_ATTR, True)
+    return exc
+
+
+def _is_host_related_import_failure(code: str | None, status: int | None) -> bool:
+    """Whether a failed import is about the host tunnel (or a 401 rejection).
+
+    Only those failures can be helped by the stale-host ``omnigent stop`` hint.
+    """
+    from omnigent.session_import.errors import ImportErrorCode
+
+    host_tunnel_codes = (
+        ImportErrorCode.HOST_OFFLINE,
+        ImportErrorCode.HOST_UNREACHABLE,
+        ImportErrorCode.HOST_DISCONNECTED,
+        ImportErrorCode.HOST_UNRESPONSIVE,
+    )
+    return code in host_tunnel_codes or status == 401
+
+
+# Older servers name the existing session only in the 409 message.
+_EXISTING_SESSION_RE = re.compile(r"already exists as (\S+?)\.?$")
+
+# How servers without import codes word a duplicate. Their other 409s (an import
+# that did not finish) are failures with their own message.
+_LEGACY_DUPLICATE_RE = re.compile(r"already (?:been )?imported|already exists as ")
+
+# Statuses for an import a server rejects as sent, so re-running the same
+# command fails again; anything else (a 5xx, a gateway page) may be transient.
+_IMPORT_REJECTED_STATUSES = frozenset({400, 401, 403, 404, 409, 413, 422})
+
+
+def _parse_import_error(response: Any) -> _ImportErrorBody:  # type: ignore[explicit-any]
+    """Extract a readable failure from an import error response.
+
+    Newer servers send ``{"error": {"message", "import_code", "retryable",
+    ...}}``; older ones only ``message`` (or FastAPI's ``detail``). Falls back
+    to the raw body so nothing is ever reported blank.
+    """
+    from omnigent.session_import.errors import ImportErrorCode, import_code_is_retryable
+
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    # Without an import code (an older server), the status says whether a retry can help.
+    transient = response.status_code not in _IMPORT_REJECTED_STATUSES
+    error = body.get("error") if isinstance(body, dict) else None
+    if isinstance(error, dict):
+        message = error.get("message")
+        import_code = error.get("import_code")
+        code = import_code if isinstance(import_code, str) and import_code else None
+        retryable = error.get("retryable")
+        fixes = error.get("fix_commands")
+        error_id = error.get("error_id")
+        session_id = error.get("session_id")
+        if not isinstance(session_id, str) and isinstance(message, str):
+            match = _EXISTING_SESSION_RE.search(message)
+            session_id = match.group(1) if match else None
+        return _ImportErrorBody(
+            session_id=session_id if isinstance(session_id, str) and session_id else None,
+            message=message if isinstance(message, str) and message else response.text,
+            import_code=code,
+            retryable=(
+                retryable
+                if isinstance(retryable, bool)
+                else (import_code_is_retryable(code) if code else transient)
+            ),
+            fix_commands=_fix_command_lines(fixes),
+            error_id=error_id if isinstance(error_id, str) and error_id else None,
+        )
+    detail = body.get("detail") if isinstance(body, dict) else None
+    if isinstance(detail, str) and detail:
+        return _ImportErrorBody(message=detail, retryable=transient)
+    if isinstance(detail, list):
+        readable = _first_validation_message(detail)
+        if readable is not None:
+            return _ImportErrorBody(
+                message=readable,
+                import_code=ImportErrorCode.INVALID_REQUEST,
+                retryable=False,
+            )
+    return _ImportErrorBody(
+        message=response.text or f"HTTP {response.status_code}", retryable=transient
+    )
+
+
+# A field path longer than this reads worse than the bare message.
+_MAX_VALIDATION_PATH_CHARS = 40
+
+
+def _first_validation_message(detail: list[object]) -> str | None:
+    """The first readable message of a FastAPI 422 ``detail`` list.
+
+    E.g. ``items.0.response_id: String should have at most 64 characters``
+    rather than the raw pydantic error list.
+    """
+    for entry in detail:
+        if not isinstance(entry, dict):
+            continue
+        msg = entry.get("msg")
+        if not isinstance(msg, str) or not msg:
+            continue
+        msg = msg.removeprefix("Value error, ")
+        loc = entry.get("loc")
+        # FastAPI prefixes body fields with "body"; a field named "body" stays.
+        if isinstance(loc, list) and loc[:1] == ["body"]:
+            loc = loc[1:]
+        parts = [str(part) for part in loc] if isinstance(loc, list) else []
+        path = ".".join(parts)
+        if path and len(path) <= _MAX_VALIDATION_PATH_CHARS:
+            return f"{path}: {msg}"
+        return msg
+    return None
+
+
+def _echo_import_failure(prefix: str, outcome: _SessionImportResult) -> None:
+    """Print one failed session: the reason, then any fix commands indented."""
+    click.echo(f"{prefix}{outcome.message}", err=True)
+    for command in outcome.fix_commands:
+        click.echo(f"    {command}", err=True)
+
+
+def _trimmed_note(result: _SessionImportResult) -> str:
+    """`` (later N left out: too long to import in full)`` for a trimmed import."""
+    if result.trimmed_item_count <= 0:
+        return ""
+    return f" (later {result.trimmed_item_count:,} left out: too long to import in full)"
 
 
 _IMPORT_TRIMMED_NOTE = (
@@ -7566,6 +7754,7 @@ def import_session_command(
         from_last_compaction,
         import_item_payload,
     )
+    from omnigent.session_import.errors import ImportErrorCode
     from omnigent.session_import.local import (
         list_recent_local_session_ids,
         list_recent_sessions_across_harnesses,
@@ -7593,19 +7782,24 @@ def import_session_command(
             # Merge every harness into one global recency order, keep the top N
             # (so "last N" is N total, not N per harness). Oldest first so the
             # newest import lands atop the sidebar.
-            import_targets = list(
-                reversed(list_recent_sessions_across_harnesses(limit=recent_session_count))
-            )
+            recent = list_recent_sessions_across_harnesses(limit=recent_session_count)
+            import_targets = list(reversed(recent))
+            for skipped_source, error_type in getattr(recent, "skipped_harnesses", ()):
+                click.echo(
+                    f"Warning: couldn't list local {skipped_source} sessions ({error_type}); "
+                    "they were skipped.",
+                    err=True,
+                )
         else:
             src = cast(ImportSource, harness)
             try:
                 recent_ids = list_recent_local_session_ids(src, limit=recent_session_count)
             except SessionImportNotFoundError as exc:
-                raise click.ClickException(str(exc)) from exc
+                raise _import_cli_error(str(exc)) from exc
             import_targets = [(src, sid) for sid in reversed(recent_ids)]
         if not import_targets:
             scope = "any harness" if all_harnesses else harness
-            raise click.ClickException(f"No local {scope} parent sessions were found")
+            raise _import_cli_error(f"No local {scope} parent sessions were found")
     else:
         assert source_session_id is not None
         import_targets = [(cast(ImportSource, harness), source_session_id)]
@@ -7635,9 +7829,18 @@ def import_session_command(
         try:
             imported = load_local_session(current_source, sid, full_history=full_history)
         except SessionImportNotFoundError as exc:
-            return _SessionImportResult(sid, "load_error", message=str(exc), raw_exc=exc)
+            return _SessionImportResult(
+                sid, "load_error", message=str(exc), raw_exc=exc, retryable=False
+            )
         except (OSError, TypeError, ValueError) as exc:
-            return _SessionImportResult(sid, "load_error", message=str(exc), raw_exc=exc)
+            # A read fault may be transient; a parse fault won't change on retry.
+            return _SessionImportResult(
+                sid,
+                "load_error",
+                message=str(exc),
+                raw_exc=exc,
+                retryable=isinstance(exc, OSError) and not isinstance(exc, UnicodeDecodeError),
+            )
 
         payload: dict[str, object] = {
             "source": imported.source,
@@ -7659,8 +7862,13 @@ def import_session_command(
                 lambda: httpx.post(
                     f"{base_url}/v1/imports",
                     json=request_body,
-                    headers=_remote_headers(server_url=base_url, host_id=None),
-                    timeout=120.0,
+                    # Keyed by the host the import names, so this machine's imports reach
+                    # the replica its host-mediated imports use and are serialized there.
+                    headers=_remote_headers(
+                        server_url=base_url,
+                        host_id=host_identity.host_id if host_identity is not None else None,
+                    ),
+                    timeout=_IMPORT_REQUEST_TIMEOUT_S,
                 ),
                 stop=stop,
             )
@@ -7692,19 +7900,55 @@ def import_session_command(
             )
 
         if response.is_error:
-            rejection = server_rejection(response) or transient_server_error(response)
+            rejection = server_rejection(response)
             if rejection is not None:
-                # A limit the import couldn't wait out, the ban, or a 502/503/504.
-                error = ServerRejectionError(rejection)
-                return _SessionImportResult(sid, "failed", message=error.message, raw_exc=error)
-            try:
-                body = response.json()
-                detail = body.get("error", {}).get("message") or body.get("detail")
-            except (ValueError, AttributeError):
-                detail = None
-            message = f"Import failed ({response.status_code}): {detail or response.text}"
-            status = "already" if response.status_code == 409 else "failed"
-            return _SessionImportResult(sid, status, message=message)
+                # A limit the import couldn't wait out, or the ban.
+                rejected = ServerRejectionError(rejection)
+                return _SessionImportResult(
+                    sid, "failed", message=rejected.message, raw_exc=rejected
+                )
+            error = _parse_import_error(response)
+            message = f"Import failed ({response.status_code}): {error.message}"
+            if error.error_id is not None and error.error_id not in message:
+                message += f" (error ID: {error.error_id})"
+            if (
+                error.import_code is None
+                and (transient := transient_server_error(response)) is not None
+            ):
+                # A gateway or unavailable server's answer says nothing about this session.
+                # The text stays this session's line; a batch of only such failures still
+                # exits as the server being unavailable.
+                return _SessionImportResult(
+                    sid,
+                    "failed",
+                    message=message,
+                    raw_exc=ServerRejectionError(transient),
+                    http_status=response.status_code,
+                )
+            # A 409 is a duplicate only when the server says so: by its import code,
+            # or, before import codes, by its wording.
+            duplicate = response.status_code == 409 and (
+                error.import_code == ImportErrorCode.ALREADY_IMPORTED
+                or (
+                    error.import_code is None
+                    and _LEGACY_DUPLICATE_RE.search(error.message) is not None
+                )
+            )
+            status = "already" if duplicate else "failed"
+            return _SessionImportResult(
+                sid,
+                status,
+                link=(
+                    conversation_url(base_url, error.session_id)
+                    if duplicate and error.session_id
+                    else None
+                ),
+                message=message,
+                code=error.import_code,
+                retryable=error.retryable,
+                fix_commands=error.fix_commands,
+                http_status=response.status_code,
+            )
 
         try:
             result = response.json()
@@ -7725,26 +7969,40 @@ def import_session_command(
             "imported",
             item_count=item_count,
             link=conversation_url(base_url, session_id),
+            trimmed_item_count=imported.trimmed_item_count,
             trimmed=trimmed,
         )
 
     if not is_batch:
         result = _import_one(import_targets[0])
         if result.status == "imported":
-            click.echo(f"Imported {result.item_count} item(s) into {result.link}")
+            click.echo(
+                f"Imported {result.item_count} item(s){_trimmed_note(result)} into {result.link}"
+            )
             if result.trimmed:
                 click.echo(_IMPORT_TRIMMED_NOTE)
             return
+        if result.status == "already":
+            # Re-running an import is the common case (and the batch path
+            # already treats it as a skip), so it is not an error.
+            where = f" as {result.link}" if result.link else ""
+            click.echo(f"Already imported{where} (use --force to replace)")
+            return
         if result.status == "load_error":
-            # A missing session is a clean CLI error; a corrupt transcript keeps
-            # its original exception so the traceback points at the parse fault.
+            # A missing session is a clean CLI error (a local fault, never a stale
+            # host); a corrupt transcript keeps its original exception so the
+            # traceback points at the parse fault.
             if isinstance(result.raw_exc, SessionImportNotFoundError):
-                raise click.ClickException(str(result.raw_exc)) from result.raw_exc
+                raise _import_cli_error(str(result.raw_exc)) from result.raw_exc
             assert result.raw_exc is not None
             raise result.raw_exc
         if isinstance(result.raw_exc, ServerRejectionError):
             raise result.raw_exc
-        raise click.ClickException(result.message or "Import failed")
+        fixes = "".join(f"\n    {command}" for command in result.fix_commands)
+        raise _import_cli_error(
+            f"{result.message or 'Import failed'}{fixes}",
+            host_related=_is_host_related_import_failure(result.code, result.http_status),
+        )
 
     # Distinct sessions are independent conversations on the server (their own
     # ids, row locks, and position counters), so importing them concurrently
@@ -7759,7 +8017,15 @@ def import_session_command(
         try:
             for future in concurrent.futures.as_completed(futures):
                 target = futures[future]
-                results[target] = future.result()
+                try:
+                    results[target] = future.result()
+                except Exception as exc:  # noqa: BLE001 - keep the batch summary
+                    results[target] = _SessionImportResult(
+                        target[1],
+                        "failed",
+                        message=f"Import failed unexpectedly ({type(exc).__name__}).",
+                        raw_exc=exc,
+                    )
         except BaseException:
             # Ctrl-C: start no queued import, and end the running ones' rate-limit waits.
             stop.set()
@@ -7772,21 +8038,32 @@ def import_session_command(
     imported_count = 0
     already_imported_count = 0
     failed_count = 0
+    retryable_count = 0
+    host_related = False
     # Report in the caller's requested order, not worker completion order.
     for target in import_targets:
         sid = target[1]
         outcome = results[target]
         if outcome.status == "imported":
             imported_count += 1
-            click.echo(f"Imported {outcome.item_count} item(s) from {sid} into {outcome.link}")
+            click.echo(
+                f"Imported {outcome.item_count} item(s){_trimmed_note(outcome)} from {sid} "
+                f"into {outcome.link}"
+            )
             if outcome.trimmed:
                 click.echo(f"  {_IMPORT_TRIMMED_NOTE}")
         elif outcome.status == "already":
             already_imported_count += 1
-            click.echo(f"Already imported {sid}; skipped.")
+            where = f" as {outcome.link}" if outcome.link else ""
+            click.echo(f"Already imported {sid}{where}; skipped.")
         else:
             failed_count += 1
-            click.echo(f"Failed {sid}: {outcome.message}", err=True)
+            if outcome.retryable:
+                retryable_count += 1
+            host_related = host_related or _is_host_related_import_failure(
+                outcome.code, outcome.http_status
+            )
+            _echo_import_failure(f"Failed {sid}: ", outcome)
 
     click.echo(f"\nImported: {imported_count}")
     click.echo(f"Already imported: {already_imported_count}")
@@ -7801,7 +8078,14 @@ def import_session_command(
             raise ServerRejectionError(
                 rejections[-1].rejection, context=f"{failed_count} session(s) failed to import: "
             )
-        raise click.ClickException(f"{failed_count} session(s) failed to import")
+        if retryable_count:
+            click.echo(
+                "Run the same command again to retry; sessions already imported are skipped.",
+                err=True,
+            )
+        raise _import_cli_error(
+            f"{failed_count} session(s) failed to import", host_related=host_related
+        )
 
 
 def _render_usage(report: dict[str, Any], limit: int) -> None:  # type: ignore[explicit-any]
@@ -8378,16 +8662,40 @@ def session_import(input_path: str, title: str | None, server: str | None) -> No
 @click.option(
     "--workspace",
     default=None,
-    metavar="DIR",
+    metavar="DIR|REPO",
     help="Directory the session works in. Defaults to the project's saved "
-    "workspace, else the current directory.",
+    "workspace, else the current directory. With --host-type managed: a git "
+    "repository URL to clone, optionally with #<branch>; without it the sandbox "
+    "starts empty.",
 )
 @click.option(
     "--host-id",
     default=None,
     metavar="HOST_ID",
     help="Run on another connected host you own instead of this machine. Needs "
-    "--workspace, an absolute path on that host.",
+    "--workspace, an absolute path on that host. With --host-type managed: an "
+    "unused id (32 lowercase hex characters) for the new sandbox host.",
+)
+@click.option(
+    "--host-type",
+    type=click.Choice(["external", "managed"]),
+    default="external",
+    show_default=True,
+    help="external runs on a connected host; managed runs in a sandbox the server provisions.",
+)
+@click.option(
+    "--sandbox-provider",
+    default=None,
+    metavar="NAME",
+    help="Sandbox provider for --host-type managed, e.g. modal. Defaults to the server's first.",
+)
+@click.option(
+    "--mcp-service",
+    "mcp_services",
+    multiple=True,
+    metavar="SERVICE_ID",
+    help="Enable a server-configured MCP registry service; repeat for several. "
+    "List them with GET /v1/mcp-registry/services.",
 )
 @click.option("-m", "--message", default=None, help="First message to queue.")
 @click.option(
@@ -8412,6 +8720,9 @@ def session_create(
     permission_mode: str | None,
     workspace: str | None,
     host_id: str | None,
+    host_type: Literal["external", "managed"],
+    sandbox_provider: str | None,
+    mcp_services: tuple[str, ...],
     message: str | None,
     message_file: TextIO | None,
     server: str | None,
@@ -8420,7 +8731,8 @@ def session_create(
     """Create a session without a terminal, queue its first message, and print its id.
 
     The session runs on this machine's host, which is started if needed, unless
-    --host-id names another connected host you own. It is created as you, the
+    --host-id names another connected host you own or --host-type managed asks
+    the server to provision a sandbox for it. It is created as you, the
     same as starting a session in the web UI, so the server's host, workspace
     and permission-mode checks apply. The command exits once the message is
     queued; open the session in the web UI or with `omnigent claude --resume`
@@ -8431,6 +8743,8 @@ def session_create(
       omnigent session create --agent claude --title "Fix flaky test" -m "Fix tests/test_x.py"
       omnigent session create --agent codex --project-id proj_123 --message-file task.md
       id=$(omnigent session create --agent claude --permission-mode auto --message-file -)
+      omnigent session create --agent-id ag_123 --host-type managed --workspace https://github.com/org/repo#main
+      omnigent session create --agent claude --mcp-service github --mcp-service jira -m "Triage"
     """
 
     from omnigent.chat import _remote_headers
@@ -8438,8 +8752,10 @@ def session_create(
     from omnigent.session_create_cli import (
         ScriptedSession,
         create_session,
+        managed_sandbox_host_id,
         project_has_saved_workspace,
         queue_message,
+        read_server_info,
         resolve_agent_id,
         wait_for_local_host,
     )
@@ -8450,15 +8766,34 @@ def session_create(
     if text is not None and not text.strip():
         raise click.UsageError("The first message is empty.")
     resolved_agent_id = resolve_agent_id(agent=agent, agent_id=agent_id, project_id=project_id)
-    if host_id is not None and workspace is None:
-        raise click.UsageError("--host-id needs --workspace, an absolute path on that host.")
-    if host_id is not None and workspace is not None and not workspace.startswith("/"):
-        raise click.UsageError("--workspace must be an absolute path on the --host-id host.")
-    if host_id is None and workspace is not None:
-        workspace = str(Path(workspace).expanduser().resolve())
+    managed = host_type == "managed"
+    if managed:
+        if host_id is not None and not re.fullmatch(r"[0-9a-f]{32}", host_id):
+            raise click.UsageError(
+                "--host-id for --host-type managed must be 32 lowercase hex characters."
+            )
+        if workspace is not None:
+            from omnigent.server.managed_hosts import parse_repo_workspace
+
+            try:
+                parse_repo_workspace(workspace)
+            except ValueError as exc:
+                raise click.UsageError(
+                    "--host-type managed takes a git repository URL as --workspace, "
+                    f"optionally with #<branch>: {exc}"
+                ) from exc
+    else:
+        if sandbox_provider is not None:
+            raise click.UsageError("--sandbox-provider needs --host-type managed.")
+        if host_id is not None and workspace is None:
+            raise click.UsageError("--host-id needs --workspace, an absolute path on that host.")
+        if host_id is not None and workspace is not None and not workspace.startswith("/"):
+            raise click.UsageError("--workspace must be an absolute path on the --host-id host.")
+        if host_id is None and workspace is not None:
+            workspace = str(Path(workspace).expanduser().resolve())
 
     cfg = _load_effective_config()
-    if host_id is None:
+    if host_id is None and not managed:
         from omnigent.host.identity import load_or_create_host_identity
 
         # Running here needs this machine's host daemon connected to the server.
@@ -8471,6 +8806,8 @@ def session_create(
         )
     else:
         attach_url = _resolve_attach_server(server, cfg.get("server"))
+        if attach_url is None and managed:
+            attach_url = ensure_local_omnigent_server().url
         if attach_url is None:
             raise click.ClickException(
                 "No Omnigent server to create the session on: pass --server, or set "
@@ -8485,7 +8822,14 @@ def session_create(
         headers=_remote_headers(server_url=base_url, host_id=host_id),
         trust_env=_trust_env_for(base_url),
     ) as client:
-        if workspace is None and (
+        initial_message: str | None = None
+        if managed:
+            info = read_server_info(client)
+            host_id = managed_sandbox_host_id(info, host_id)
+            client.headers.update(_remote_headers(server_url=base_url, host_id=host_id))
+            if info.get("durable_initial_input") is True:
+                initial_message = text
+        elif workspace is None and (
             project_id is None or not project_has_saved_workspace(client, project_id)
         ):
             workspace = str(Path.cwd().resolve())
@@ -8498,6 +8842,10 @@ def session_create(
             model=model,
             reasoning_effort=reasoning_effort,
             permission_mode=permission_mode,
+            host_type=host_type,
+            sandbox_provider=sandbox_provider,
+            initial_message=initial_message,
+            mcp_registry_services=mcp_services,
         )
         session_id = create_session(client, spec)
 
@@ -8515,7 +8863,7 @@ def session_create(
             click.echo(json.dumps(result))
 
         try:
-            if text is not None:
+            if text is not None and initial_message is None:
                 queue_message(client, session_id, text)
         except click.ClickException:
             # Name the half-created session on stdout so a script can clean it up.
@@ -15375,11 +15723,10 @@ def pane_split(direction: str | None, parent_pane: str) -> None:
         parent_pane,
     ]
     picker_cmd = " ".join(shlex.quote(p) for p in picker_argv)
-    # Resolve the parent pane's working directory and pass it via
-    # ``-c`` so the new pane inherits the same cwd. Without this,
-    # tmux's ``split-window`` / ``new-window`` defaults to the
-    # tmux server's cwd (often the user's HOME), which means
-    # relative agent paths in the parent's launch argv (e.g.
+    # Resolve the parent pane's working directory so the new pane inherits
+    # the same cwd. Without this, tmux's ``split-window`` / ``new-window``
+    # defaults to the tmux server's cwd (often the user's HOME), which
+    # means relative agent paths in the parent's launch argv (e.g.
     # ``examples/databricks_coding_agent.yaml``) don't resolve in
     # the new pane and the spawned REPL exits with "agent path
     # not found" within seconds.
@@ -15389,13 +15736,17 @@ def pane_split(direction: str | None, parent_pane: str) -> None:
         text=True,
         check=False,
     ).stdout.strip()
-    cwd_args = ["-c", parent_cwd] if parent_cwd else []
+    # Not passed as ``-c``: tmux expands formats in it, so a directory name such as ``#(cmd)``
+    # would run as a tmux job. A command client with no session gives new panes its own cwd.
+    if parent_cwd:
+        with contextlib.suppress(OSError):
+            os.chdir(parent_cwd)
     if direction == "v":
-        argv = ["tmux", "split-window", "-v", "-t", parent_pane, *cwd_args, picker_cmd]
+        argv = ["tmux", "split-window", "-v", "-t", parent_pane, picker_cmd]
     elif direction == "h":
-        argv = ["tmux", "split-window", "-h", "-t", parent_pane, *cwd_args, picker_cmd]
+        argv = ["tmux", "split-window", "-h", "-t", parent_pane, picker_cmd]
     else:  # "w"
-        argv = ["tmux", "new-window", *cwd_args, picker_cmd]
+        argv = ["tmux", "new-window", picker_cmd]
     os.execvp("tmux", argv)
 
 

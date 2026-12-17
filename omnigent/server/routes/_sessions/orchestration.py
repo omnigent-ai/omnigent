@@ -185,6 +185,10 @@ from omnigent.server.creation_logging import creation_metadata, creation_stage, 
 from omnigent.server.failed_status_diagnostics import failed_status_intake_attributes
 from omnigent.server.feature_flags import Feature
 from omnigent.server.host_registry import HostConnection, HostRegistry, RunnerExitReports
+from omnigent.server.launch_resolver import (
+    _derive_terminal_launch_args_from_spec,
+    resolve_launch_harness,
+)
 from omnigent.server.managed_hosts import (
     MANAGED_REPO_LABEL_KEY,
     REQUESTED_HOST_ID_LABEL_KEY,
@@ -323,9 +327,7 @@ from omnigent.server.routes._sessions.helpers import (
     _create_and_publish_devin_child,
     _create_session_worktree,
     _delete_stored_session_bundle_after_failure,
-    _derive_terminal_launch_args_from_spec,
     _devin_subagent_labels_from_body,
-    _drop_claude_launch_args_from_another_host,
     _emit_server_routing_decision,
     _error_item_from_sse,
     _extract_claude_native_runner_failure,
@@ -358,6 +360,7 @@ from omnigent.server.routes._sessions.helpers import (
     _load_agent_spec_for_session,
     _load_model_options,
     _load_model_options_from_host,
+    _ManagedLaunchSuperseded,
     _mcp_error_response,
     _mcp_input_required_response,
     _mcp_ok_response,
@@ -378,6 +381,7 @@ from omnigent.server.routes._sessions.helpers import (
     _parse_external_conversation_item,
     _pending_elicitation_snapshot_for_session,
     _permission_level_from_grants,
+    _persist_managed_binding,
     _persist_native_policy_notice,
     _persist_session_for_uploaded_agent,
     _persist_session_status_error_labels,
@@ -413,6 +417,7 @@ from omnigent.server.routes._sessions.helpers import (
     _resolve_llm_model,
     _resolve_subagent_spec,
     _resource_event_item_from_sse,
+    _rollback_fresh_managed_host,
     _routing_decision_item_from_sse,
     _runner_supports_side_chat_settings,
     _RunnerForwardResult,
@@ -427,6 +432,7 @@ from omnigent.server.routes._sessions.helpers import (
     _spec_harness,
     _stable_id_reuse_is_exact_retry,
     _stop_session_via_runner,
+    _untargeted_elicitation_event,
     _usage_by_model_for_display,
     _validate_session_workspace,
     _validate_terminal_launch_args,
@@ -635,6 +641,9 @@ async def _publish_and_wait_for_harness_elicitation(
     """
     if elicitation_id is None:
         elicitation_id = f"elicit_{secrets.token_hex(16)}"
+    # Hook bodies may not name a resolve target.
+    if params.target_session_id is not None:
+        params = params.model_copy(update={"target_session_id": None})
     future: asyncio.Future[ElicitationResult] = asyncio.get_running_loop().create_future()
     # ``resolved_elsewhere`` is set when a native-side signal proves the
     # prompt was answered outside the web UI: either a mirrored tool
@@ -1516,7 +1525,9 @@ def _build_session_list_item(
     # Per-viewer read tracking, embedded so the client hydrates the unread
     # dots straight from the list (no separate fetch). Built per-user here —
     # `user_id` is the requesting caller, never broadcast to other viewers.
-    viewer_last_seen, viewer_unread = _read_state_entry(user_id, conv.id)
+    viewer_last_seen, viewer_unread, viewer_read_state_revision = _read_state_entry(
+        user_id, conv.id
+    )
     return SessionListItem(
         id=conv.id,
         agent_id=conv.agent_id,
@@ -1567,6 +1578,7 @@ def _build_session_list_item(
         ),
         viewer_last_seen=viewer_last_seen,
         viewer_unread=viewer_unread,
+        viewer_read_state_revision=viewer_read_state_revision,
         # Transient; set by the store only on a content search. The WS
         # push-stream path leaves it None (no query in flight there).
         search_snippet=conv.search_snippet,
@@ -3883,9 +3895,9 @@ async def _persist_external_conversation_item_unlocked(
         logged and never fails the persist.
     :param created_by: Authenticated identity of the actor whose
         request triggered the forwarder POST, e.g.
-        ``"alice@example.com"``. Used to attribute user messages typed
-        directly in the native terminal (no pending-input entry exists
-        for those). ``None`` in single-user / unauthenticated mode —
+        ``"alice@example.com"``. Used to attribute user messages and slash
+        commands typed directly in the native terminal (no pending-input
+        entry exists for those). ``None`` in single-user / unauthenticated mode —
         no label is stamped in that case.
     :returns: Store-assigned conversation item id.
     """
@@ -4037,6 +4049,12 @@ async def _persist_external_conversation_item_unlocked(
         match_method = matched.match_method
         if drained is not None:
             cleared_pending_id = drained.pending_id
+            # Commands match their entry by text, never by position, so its sender typed this one.
+            if drained.created_by is not None and item.created_by is None:
+                item = item.model_copy(update={"created_by": drained.created_by})
+        elif item.created_by is None and created_by is not None:
+            # Typed in the terminal: attribute it to the forwarder's authenticated caller.
+            item = item.model_copy(update={"created_by": created_by})
         held_older = [*matched.skipped, *matched.uncertain]
     elif (shell_command := _shell_command_input(item)) is not None:
         drained = pending_inputs.resolve_shell_command(session_id, shell_command, hold=True)
@@ -6062,11 +6080,7 @@ async def _run_managed_launch(
         )
 
 
-class _SessionReboundDuringProvision(Exception):
-    """The session gained a host or runner while its sandbox provisioned."""
-
-
-_SESSION_REBOUND_REASON = "session was bound to another host while its sandbox was provisioning"
+_LAUNCH_SUPERSEDED_REASON = "sandbox launch was superseded during provisioning"
 
 
 async def _stop_if_archived_while_provisioning(
@@ -6196,66 +6210,18 @@ async def _bind_and_launch_managed_runner(
         session. :func:`_start_managed_launch_task` releases the claim when the
         launch fails.
     """
-    from omnigent.server.managed_hosts import terminate_managed_host
-
-    def persist_binding() -> Conversation:
-        snapshot = sandbox_profile or (
-            sandbox_profiles.get_session_snapshot(session_id)
-            if sandbox_profiles is not None
-            else None
+    bind = asyncio.create_task(
+        asyncio.to_thread(
+            _persist_managed_binding,
+            session_id,
+            managed,
+            conversation_store,
+            sandbox_profiles=sandbox_profiles,
+            sandbox_profile=sandbox_profile,
+            relaunch_host=relaunch_host,
+            held_runner_id=held_runner_id,
         )
-        if snapshot is None and held_runner_id is not None:
-            try:
-                conv = conversation_store.set_host_id(
-                    session_id,
-                    managed.host_id,
-                    managed.workspace,
-                    expected_runner_id=held_runner_id,
-                )
-            except ValueError as exc:
-                raise _SessionReboundDuringProvision from exc
-        elif snapshot is None:
-            conv = conversation_store.set_host_id(session_id, managed.host_id, managed.workspace)
-        else:
-            try:
-                conversation_store.bind_profiled_host(
-                    session_id,
-                    managed.host_id,
-                    managed.workspace,
-                    snapshot,
-                    expected_runner_id=held_runner_id,
-                )
-            except ValueError as exc:
-                if held_runner_id is None:
-                    raise
-                raise _SessionReboundDuringProvision from exc
-            conv = conversation_store.get_conversation(session_id)
-            if conv is None:
-                raise ConversationNotFoundError(f"conversation {session_id!r} does not exist")
-        return _drop_claude_launch_args_from_another_host(conversation_store, conv)
-
-    bind = asyncio.create_task(asyncio.to_thread(persist_binding))
-
-    async def rollback_fresh_host() -> None:
-        if relaunch_host is not None:
-            return
-        with contextlib.suppress(ConversationNotFoundError):
-            await asyncio.to_thread(
-                conversation_store.clear_host_binding,
-                session_id,
-                expected_host_id=managed.host_id,
-                expected_sandbox_id=managed.sandbox_id,
-                clear_profile=sandbox_profiles is not None,
-            )
-        host = await asyncio.to_thread(host_store.get_host, managed.host_id)
-        if host is not None and (
-            managed.sandbox_id is None
-            or (
-                host.sandbox_id == managed.sandbox_id
-                and host.sandbox_provider == managed.sandbox_provider
-            )
-        ):
-            await terminate_managed_host(host, host_store, sandbox_config, keep_if_bound=True)
+    )
 
     reason: str | None = None
     superseded = False
@@ -6266,8 +6232,8 @@ async def _bind_and_launch_managed_runner(
         except ConversationNotFoundError:
             reason = "session was deleted while its sandbox was provisioning"
             return
-        except _SessionReboundDuringProvision:
-            reason, superseded = _SESSION_REBOUND_REASON, True
+        except _ManagedLaunchSuperseded:
+            reason, superseded = _LAUNCH_SUPERSEDED_REASON, True
             return
         except Exception:  # noqa: BLE001 — settle the tracker and release the fresh sandbox
             _logger.exception("Failed to bind managed host", extra={"session_id": session_id})
@@ -6311,7 +6277,7 @@ async def _bind_and_launch_managed_runner(
                     )
                     if launch_attempt.error_code == "session_binding_changed":
                         # Taken after the move's claim was released.
-                        reason, superseded = _SESSION_REBOUND_REASON, True
+                        reason, superseded = _LAUNCH_SUPERSEDED_REASON, True
                 except OmnigentError as exc:
                     reason = str(exc)
                 except Exception as exc:  # noqa: BLE001 — admission can fail after provisioning
@@ -6367,8 +6333,8 @@ async def _bind_and_launch_managed_runner(
                     await bind
                 except ConversationNotFoundError:
                     reason = "session was deleted while its sandbox was provisioning"
-                except _SessionReboundDuringProvision:
-                    reason, superseded = _SESSION_REBOUND_REASON, True
+                except _ManagedLaunchSuperseded:
+                    reason, superseded = _LAUNCH_SUPERSEDED_REASON, True
                 except Exception:  # noqa: BLE001 — drain the transaction before compensating
                     reason = "failed to bind managed host"
                 if reason is None:
@@ -6378,10 +6344,18 @@ async def _bind_and_launch_managed_runner(
                         launch.bound.set()
                     return
                 try:
-                    await rollback_fresh_host()
+                    if relaunch_host is None:
+                        await _rollback_fresh_managed_host(
+                            session_id,
+                            managed,
+                            conversation_store,
+                            host_store,
+                            sandbox_config,
+                            clear_profile=sandbox_profiles is not None,
+                        )
                 finally:
                     if superseded:
-                        # The session runs on the host that took it; nothing failed.
+                        # A superseded launch must not fail the session.
                         if (launch := tracker.get(session_id)) is not None:
                             launch.superseded = True
                         tracker.finish(session_id)
@@ -12336,13 +12310,17 @@ async def _relay_runner_stream_once(
                             # surfaces tokens). context_tokens/window ride on the
                             # same event so the ring updates live. Threaded: store
                             # reads + SSE fan-out.
-                            # One tree load (which resolves the root with one
-                            # row read) serves both the subtree sum and the
-                            # ancestor publish below.
+                            # The tree loader verifies the root hint against fresh rows.
+                            # The snapshot itself predates this turn's usage write.
                             _subtree_usage, _usage_tree = await asyncio.to_thread(
                                 load_session_usage_and_tree_usage,
                                 session_id,
                                 conversation_store,
+                                root_conversation_id=(
+                                    terminal_snapshot.root_conversation_id
+                                    if terminal_snapshot is not None
+                                    else None
+                                ),
                             )
                             _subtree_cost = _priced_cost_for_display(_subtree_usage)
                             _usage_by_model = _usage_by_model_for_display(_subtree_usage)
@@ -12426,6 +12404,8 @@ async def _relay_runner_stream_once(
                                 },
                             }
                     if evt_type == "response.elicitation_request":
+                        # Only the server's ancestor mirrors may name a resolve target.
+                        event = _untargeted_elicitation_event(event)
                         session_stream.publish(session_id, event)
                         await asyncio.to_thread(
                             _publish_elicitation_request_to_ancestors,
@@ -13543,8 +13523,7 @@ async def _reject_ungatewayed_model_routing(
     body: SessionCreateInput,
     request: Request,
     user_id: str | None,
-    agent: Agent,
-    agent_cache: AgentCache | None,
+    harness: str | None,
 ) -> None:
     """Reject a routing-on create no router can serve.
 
@@ -13559,8 +13538,7 @@ async def _reject_ungatewayed_model_routing(
     :param body: The validated create request.
     :param request: Used to reach the app's host store.
     :param user_id: Authenticated caller, or ``None`` when auth is disabled.
-    :param agent: The bound agent row.
-    :param agent_cache: Cache for loading the agent's parsed spec.
+    :param harness: The selected launch harness.
     :returns: None when the create may proceed.
     :raises OmnigentError: 400 when the harness is not AI-Gateway-backed AND
         the server has no built-in routing model to fall back on.
@@ -13572,9 +13550,6 @@ async def _reject_ungatewayed_model_routing(
         return
     if body.parent_session_id is not None or body.sub_agent_name is not None:
         return
-    harness = await asyncio.to_thread(
-        _create_resolved_harness, agent, body.harness_override, agent_cache
-    )
     if harness not in AUTO_NATIVE_ROUTING_HARNESSES:
         return
     # The built-in judge routes off the pane's own catalog, so it reaches an
@@ -13706,43 +13681,9 @@ async def _routing_host_for_create(
     )
 
 
-def _create_resolved_harness(
-    agent: Agent,
-    harness_override: str | None,
-    agent_cache: AgentCache | None,
-) -> str | None:
-    """Resolve the harness a create will run on, before any row exists.
-
-    :param agent: The bound agent row.
-    :param harness_override: The request's raw ``harness_override``, if any.
-    :param agent_cache: Cache for loading the agent's parsed spec.
-    :returns: The canonical harness id, or ``None`` when it cannot be resolved.
-    """
-    from omnigent.harness_aliases import canonicalize_harness
-
-    native_agent = native_coding_agent_for_agent_name(agent.name)
-    if native_agent is not None:
-        return native_agent.harness
-    if harness_override:
-        return canonicalize_harness(harness_override) or harness_override
-    if agent_cache is None:
-        return None
-    try:
-        loaded = agent_cache.load(
-            agent.id, agent.bundle_location, expand_env=agent.operator_authored
-        )
-    except (KeyError, AttributeError, ValueError, ImportError, OSError):
-        # An unloadable spec just means "harness unknown"; the create's own
-        # validation reports it.
-        _logger.debug("create-time routing: agent %r failed to load", agent.name, exc_info=True)
-        return None
-    return canonicalize_harness(_spec_harness(loaded.spec)) or None
-
-
 def _fixed_native_routing_harness(
     body: SessionCreateInput,
-    agent: Agent,
-    agent_cache: AgentCache | None,
+    harness: str | None,
 ) -> str | None:
     """The native harness whose model a create must route now, if any.
 
@@ -13753,8 +13694,7 @@ def _fixed_native_routing_harness(
     first turn through the server, the ``"auto"`` path on its own create branch.
 
     :param body: The validated create request.
-    :param agent: The bound agent row.
-    :param agent_cache: Cache for loading the agent's parsed spec.
+    :param harness: The selected launch harness.
     :returns: ``"claude-native"`` / ``"codex-native"`` when create-time model
         routing applies, else ``None``.
     """
@@ -13774,14 +13714,12 @@ def _fixed_native_routing_harness(
     # A client-pinned model wins over the router, exactly as it does per turn.
     if body.model_override is not None:
         return None
-    harness = _create_resolved_harness(agent, body.harness_override, agent_cache)
     return harness if harness in AUTO_NATIVE_ROUTING_HARNESSES else None
 
 
 def _spec_routes_its_own_harness(
     body: SessionCreateInput,
-    agent: Agent,
-    agent_cache: AgentCache | None,
+    spec: AgentSpec | None,
 ) -> bool:
     """Whether this create must hand the brain harness to the router.
 
@@ -13799,8 +13737,7 @@ def _spec_routes_its_own_harness(
     not here.
 
     :param body: The validated create request.
-    :param agent: The bound agent row.
-    :param agent_cache: Cache for loading the agent's parsed spec.
+    :param spec: The selected launch spec.
     :returns: ``True`` when ``harness_override`` must become ``"auto"``.
     :raises OmnigentError: ``invalid_input`` when the spec's opt-in value is
         not the ``"auto"`` sentinel, or sits on a non-omnigent executor type.
@@ -13811,18 +13748,7 @@ def _spec_routes_its_own_harness(
         return False
     if body.parent_session_id is not None or body.sub_agent_name is not None:
         return False
-    if agent_cache is None:
-        return False
-    try:
-        loaded = agent_cache.load(
-            agent.id, agent.bundle_location, expand_env=agent.operator_authored
-        )
-    except (KeyError, AttributeError, ValueError, ImportError, OSError):
-        # An unloadable spec just means "no opt-in"; the create's own
-        # validation reports it.
-        _logger.debug("create-time routing: agent %r failed to load", agent.name, exc_info=True)
-        return False
-    return _validated_spec_smart_routing_harness(loaded.spec) is not None
+    return spec is not None and _validated_spec_smart_routing_harness(spec) is not None
 
 
 def _spawn_pins_its_harness(
@@ -14121,7 +14047,6 @@ def _automatic_approval_launch_args(
     body: SessionCreateInput,
     *,
     smart_routing: bool,
-    agent: Agent,
     selected_harness: str | None,
     spec: AgentSpec | None,
 ) -> list[str] | None:
@@ -14131,12 +14056,10 @@ def _automatic_approval_launch_args(
     A Smart Routing create gets the routed harness's automatic-review mode, or its
     explicit manual mode when it opts out with ``automatic_approval: false``. Any
     other create gets the automatic mode only when it asks with ``true``. Applied once
-    the harness is resolved: a Smart Routing create has rebound *agent* to the routed
-    native wrapper, whose own harness wins over a shared bundle's spec.
+    the launch harness is resolved.
 
     :param body: The create request.
     :param smart_routing: Whether the router picked this session's harness.
-    :param agent: The bound agent, after any Smart Routing rebind.
     :param selected_harness: The harness the create resolved from the request and spec.
     :param spec: The agent's own spec, when it loaded.
     :returns: The CLI args, or ``None`` to keep the harness default.
@@ -14155,12 +14078,7 @@ def _automatic_approval_launch_args(
         or CODEX_NATIVE_BRIDGE_ID_LABEL_KEY in body.labels
     ):
         return None
-    native_agent = native_coding_agent_for_agent_name(agent.name)
-    harness = (
-        native_agent.harness
-        if native_agent is not None
-        else canonicalize_harness(selected_harness) or selected_harness
-    )
+    harness = canonicalize_harness(selected_harness)
     if spec is not None and canonicalize_harness(_spec_harness(spec)) == harness:
         if any(key in spec.executor.config for key in _SPEC_PERMISSION_MODE_KEYS):
             return None
@@ -14509,11 +14427,34 @@ async def _create_session_from_existing_agent(
 
     await asyncio.to_thread(validate_cross_user_agent, agent, user_id, artifact_store)
 
-    # Routing on a native pane whose CLI is not AI-Gateway-backed can never
-    # apply, so an explicit request for it is an error rather than a session
-    # that silently ignores it. (The auto path checks both arms itself, above.)
+    # Resolve once for routing, permissions and terminal setup.
+    root_spec = None
+    if agent_cache is not None:
+        try:
+            root_spec = (
+                await asyncio.to_thread(
+                    agent_cache.load,
+                    agent.id,
+                    agent.bundle_location,
+                    expand_env=agent.operator_authored,
+                )
+            ).spec
+        except OmnigentError:
+            # A missing config inside a bundle is also a FileNotFoundError.
+            raise
+        except (KeyError, AttributeError, ValueError, ImportError, OSError):
+            _logger.warning("create: agent %r failed to load", agent.name, exc_info=True)
+    selection_spec = root_spec
+    if root_spec is not None and body.sub_agent_name:
+        from omnigent.runtime.workflow import _find_spec_by_name
+
+        selection_spec = _find_spec_by_name(root_spec, body.sub_agent_name)
+    routed = native_coding_agent_for_agent_name(agent.name) if _native_smart_routing else None
+    selected_harness = resolve_launch_harness(
+        agent, routed.harness if routed else body.harness_override, selection_spec
+    )
     if not _native_smart_routing:
-        await _reject_ungatewayed_model_routing(body, request, user_id, agent, agent_cache)
+        await _reject_ungatewayed_model_routing(body, request, user_id, selected_harness)
 
     # Fixed native harness + Smart Routing on: the harness is the caller's own
     # choice, so only the MODEL is routed — and it has to happen here, since the
@@ -14524,13 +14465,13 @@ async def _create_session_from_existing_agent(
     # auto``) takes the sentinel path below instead of any create-time pick: the
     # harness is not decided until the first message, so there is no single
     # harness whose model could be routed here.
-    _spec_auto_brain = not _native_smart_routing and await asyncio.to_thread(
-        _spec_routes_its_own_harness, body, agent, agent_cache
+    _spec_auto_brain = not _native_smart_routing and _spec_routes_its_own_harness(
+        body, selection_spec
     )
     _fixed_native_harness = (
         None
         if _native_smart_routing or _spec_auto_brain
-        else await asyncio.to_thread(_fixed_native_routing_harness, body, agent, agent_cache)
+        else _fixed_native_routing_harness(body, selected_harness)
     )
     _fixed_routed_model: str | None = None
     _fixed_routing_verdict: dict[str, Any] | None = None
@@ -14714,18 +14655,13 @@ async def _create_session_from_existing_agent(
                 # Non-omnigent agent (e.g. a native wrapper) — can't route
                 # harness; leave the orchestrator's choice untouched.
                 _force_auto_for_child = False
-        # A pinned Smart Routing parent may only spawn inside its own model
-        # family, so the child that could never be routed is refused here
-        # rather than created and declined afterwards. Auto parents are
-        # unaffected (the router owns their family) and so is a parent that
-        # routes no spawns — neither resolves the child's harness at all.
-        if _pinned_spawn_family(_parent_for_routing) is not None:
-            _reject_out_of_family_child(
-                _parent_for_routing,
-                await asyncio.to_thread(
-                    _create_resolved_harness, agent, body.harness_override, agent_cache
-                ),
-            )
+        # The family check uses the bundle root even when a named worker launches.
+        family_harness = (
+            resolve_launch_harness(agent, body.harness_override, root_spec)
+            if body.sub_agent_name
+            else selected_harness
+        )
+        _reject_out_of_family_child(_parent_for_routing, family_harness)
 
     # A session that starts on Smart Routing routes the subagents it spawns.
     # Stamped here, once, so the spawn gate reads one explicit switch instead
@@ -14765,7 +14701,7 @@ async def _create_session_from_existing_agent(
         harness_override = None
     elif _force_auto_for_child or _spec_auto_brain or body.harness_override == "auto":
         await asyncio.to_thread(_validated_harness_override_executor_type, agent)
-        harness_override = "auto"
+        harness_override = selected_harness = "auto"
         # Ignore any orchestrator-supplied model; routing picks it. (The spec
         # opt-in never reaches here with a client model, so none is dropped.)
         model_override = None
@@ -14775,7 +14711,6 @@ async def _create_session_from_existing_agent(
         )
 
     inference_snapshot = None
-    selection_spec = None
     from omnigent.server.runtime_compatibility import (
         registry_services,
         require_runtime_support,
@@ -14786,18 +14721,8 @@ async def _create_session_from_existing_agent(
     tcp_egress_required = False
     if agent_cache is not None:
         from omnigent.harness_aliases import canonicalize_harness
-        from omnigent.runtime.workflow import _find_spec_by_name
 
-        try:
-            selection_spec = (
-                await asyncio.to_thread(
-                    agent_cache.load,
-                    agent.id,
-                    agent.bundle_location,
-                    expand_env=agent.operator_authored,
-                )
-            ).spec
-        except (KeyError, AttributeError, ValueError, ImportError, OSError):
+        if root_spec is None:
             from omnigent.server.routes.sandbox_inference import managed_inference_configured
 
             if model_override is not None or (
@@ -14808,15 +14733,8 @@ async def _create_session_from_existing_agent(
                     "Cannot load the agent to validate its configured inference provider",
                     code=ErrorCode.INVALID_INPUT,
                 ) from None
-            # Without a selection, retain creation when the harness is unknown.
-            _logger.debug(
-                "create-time model policy: agent %r failed to load", agent.name, exc_info=True
-            )
-            selection_spec = None
-        selected_registry_services.update(registry_services(selection_spec))
-        tcp_egress_required = uses_tcp_egress(selection_spec)
-        if selection_spec is not None and body.sub_agent_name:
-            selection_spec = _find_spec_by_name(selection_spec, body.sub_agent_name)
+        selected_registry_services.update(registry_services(root_spec))
+        tcp_egress_required = uses_tcp_egress(root_spec)
         from omnigent.server.routes.sandbox_inference import (
             configured_snapshot,
             prepare_create_inference,
@@ -14843,7 +14761,7 @@ async def _create_session_from_existing_agent(
         if (
             selection_spec is not None
             and not configured_snapshot(inference_snapshot)
-            and canonicalize_harness(harness_override or _spec_harness(selection_spec)) == "acp"
+            and canonicalize_harness(selected_harness) == "acp"
         ):
             await asyncio.to_thread(
                 _validate_acp_spec_models, selection_spec, model_override, harness_override
@@ -14928,13 +14846,6 @@ async def _create_session_from_existing_agent(
             runner_id=inherited_runner_id,
         )
 
-    selected_harness = (
-        harness_override or _spec_harness(selection_spec)
-        if selection_spec is not None
-        else await asyncio.to_thread(
-            _create_resolved_harness, agent, harness_override, agent_cache
-        )
-    )
     if approval_spec is not None:
         from omnigent.factory.agent_rules import require_spec_keeps_approval
 
@@ -15004,11 +14915,7 @@ async def _create_session_from_existing_agent(
     # only, never the headless worker default bypass.
     sub_spec: AgentSpec | None = None
     if body.sub_agent_name:
-        sub_spec = _resolve_subagent_spec(
-            agent=agent,
-            sub_agent_name=body.sub_agent_name,
-            agent_cache=agent_cache,
-        )
+        sub_spec = selection_spec
         try:
             validated_launch_args = (
                 _derive_terminal_launch_args_from_spec(
@@ -15059,7 +14966,7 @@ async def _create_session_from_existing_agent(
     # Spec-seeded defaults: a self-resolved agent's stored spec supplies the
     # spec-level reasoning effort and, when the body carried no launch args,
     # its explicit native-bypass opt-ins; one tolerant load serves both.
-    own_spec: AgentSpec | None = None
+    own_spec = root_spec if not body.sub_agent_name else None
     # A requested or inherited mode, even the harness default, replaces the spec's
     # own opt-ins.
     needs_launch_args_from_spec = (
@@ -15068,28 +14975,6 @@ async def _create_session_from_existing_agent(
         and body.permission_mode is None
         and automation_launch_options is None
     )
-    needs_effort_from_spec = reasoning_effort is None and sub_spec is None
-    if (
-        (needs_launch_args_from_spec or needs_effort_from_spec)
-        and agent_cache is not None
-        and agent.bundle_location is not None
-    ):
-        try:
-            own_loaded = await asyncio.to_thread(
-                agent_cache.load,
-                agent.id,
-                agent.bundle_location,
-                expand_env=agent.operator_authored,
-            )
-            own_spec = own_loaded.spec if own_loaded is not None else None
-        except (OSError, ValueError, RuntimeError, KeyError, AttributeError, ImportError):
-            _logger.warning(
-                "create: spec load for spec-seeded defaults failed "
-                "(agent=%s); session starts with no spec-level effort or launch args",
-                agent.id,
-                exc_info=True,
-            )
-
     if (
         needs_launch_args_from_spec
         and own_spec is not None
@@ -15186,7 +15071,6 @@ async def _create_session_from_existing_agent(
         validated_launch_args = _automatic_approval_launch_args(
             body,
             smart_routing=_native_smart_routing,
-            agent=agent,
             selected_harness=selected_harness,
             spec=own_spec,
         )
@@ -15284,7 +15168,11 @@ async def _create_session_from_existing_agent(
 
     await prepare_git_worktree()
 
-    native_agent = native_coding_agent_for_agent_name(agent.name)
+    wrapper = native_coding_agent_for_agent_name(agent.name)
+    native_agent = native_coding_agent_for_harness(selected_harness)
+    # Legacy wrappers can declare an SDK executor but still own native startup input.
+    if native_agent is None and harness_override is None and not body.sub_agent_name:
+        native_agent = wrapper
     initial_labels = dict(body.labels) if body.labels else {}
     # Server-set after the reserved-label check: the HTTP resolution's and a role's launch window.
     initial_labels.update(project_resolution.launch_labels)
@@ -15327,19 +15215,10 @@ async def _create_session_from_existing_agent(
 
         initial_labels[WORKTREE_ROOT_LABEL_KEY] = worktree_root_fingerprint(created_worktree_path)
     if native_agent is not None:
-        initial_labels.update(native_agent.presentation_labels)
-    elif (
-        body.sub_agent_name
-        and sub_spec is not None
-        and not _force_auto_for_child
-        and (_subagent_labels := _native_subagent_wrapper_labels_from_spec(sub_spec))
-    ):
-        initial_labels.update(_subagent_labels)
-    elif (
-        body.sub_agent_name is None
-        and native_coding_agent_for_harness(selected_harness) is not None
-    ):
-        initial_labels[_CLAUDE_NATIVE_UI_LABEL_KEY] = _CLAUDE_NATIVE_UI_LABEL_VALUE
+        if body.sub_agent_name or wrapper is not None:
+            initial_labels.update(native_agent.presentation_labels)
+        else:
+            initial_labels[_CLAUDE_NATIVE_UI_LABEL_KEY] = _CLAUDE_NATIVE_UI_LABEL_VALUE
     elif body.sub_agent_name is None and body.host_id is not None:
         repl_labels = _repl_terminal_ui_labels(
             agent=agent,
@@ -15557,7 +15436,6 @@ async def _create_session_from_existing_agent(
     if _native_smart_routing:
         # Surface the create-time pick as a transcript card, so the user sees
         # which native harness + model was chosen (or why it fell back).
-        _routed_native = native_coding_agent_for_agent_name(agent.name)
         if _native_routed_model is not None and _native_routing_verdict is not None:
             await _emit_server_routing_decision(
                 conv.id,
@@ -15565,7 +15443,7 @@ async def _create_session_from_existing_agent(
                 _native_routed_model,
                 _native_routing_verdict,
                 scope="session",
-                harness=_routed_native.harness if _routed_native is not None else None,
+                harness=selected_harness,
             )
             # The same prompt is submitted again inside the harness, where the
             # first-prompt hook would score it a second time for the verdict
@@ -15623,23 +15501,6 @@ async def _create_session_from_existing_agent(
             _host_install_id: str | None = None
             if _hr is not None and conv.host_id is not None:
                 _host_install_id = _hr.get_host_installation_id(conv.host_id)
-            # Resolve harness directly from the in-scope agent + cache so
-            # the result is independent of _globals._agent_store (which is
-            # only set when the server is started via the CLI).
-            _tel_harness: str | None
-            if native_agent is not None:
-                _tel_harness = native_agent.harness
-            elif conv.harness_override:
-                _tel_harness = conv.harness_override
-            elif agent_cache is not None:
-                _tel_loaded = agent_cache.load(
-                    agent.id,
-                    agent.bundle_location,
-                    expand_env=agent.operator_authored,
-                )
-                _tel_harness = _spec_harness(_tel_loaded.spec)
-            else:
-                _tel_harness = None
             # Only log agent name for known built-in orchestrators to avoid
             # leaking user-defined agent names.
             _NAMED_AGENTS = {"polly", "debby"}
@@ -15650,7 +15511,7 @@ async def _create_session_from_existing_agent(
                 _TelSessionCreatedEvent(
                     session_id=conv.id,
                     agent_id=agent.id,
-                    harness=_tel_harness,
+                    harness=selected_harness,
                     surface=client_surface,
                     installation_id=_install_id,
                     anon_user_id=_anon_uid,
@@ -17578,7 +17439,7 @@ def _read_session_snapshot_inputs(
     released before the snapshot's network lookups.
 
     :returns: The access result, the conversation (read here when the access
-        check did not), and the bound agent row, or ``None`` when the session
+        check did not), and the bound agent metadata, or ``None`` when the session
         has no agent binding, the row is gone, or its read failed.
     :raises OmnigentError: 401 / 403 / 404 from the access check, or 404 when
         the conversation does not exist.
@@ -17595,7 +17456,9 @@ def _read_session_snapshot_inputs(
         agent: Agent | None = None
         if conv.agent_id is not None:
             try:
-                agent = agent_store.get(conv.agent_id)
+                # Access is already checked. As in the session list, the snapshot
+                # needs the bundle but not get()'s reverse lookup of an owning session.
+                agent = agent_store.get_many([conv.agent_id]).get(conv.agent_id)
             except Exception:  # noqa: BLE001 - enrichment only; the snapshot retries best-effort
                 # Clear the failed transaction before subsequent shared reads.
                 rollback_shared_reads()

@@ -44,7 +44,10 @@ afterEach(() => {
   rememberBrowseLocation("conv_1", null);
 });
 
-function renderBreadcrumbs(path: string, { canOpen = true } = {}) {
+function renderBreadcrumbs(
+  path: string,
+  { canOpen = true, onShowAllFiles }: { canOpen?: boolean; onShowAllFiles?: () => void } = {},
+) {
   const onOpenFile = vi.fn();
   render(
     <TooltipProvider>
@@ -53,6 +56,7 @@ function renderBreadcrumbs(path: string, { canOpen = true } = {}) {
         path={path}
         workspaceName="repo"
         onOpenFile={canOpen ? onOpenFile : undefined}
+        onShowAllFiles={onShowAllFiles}
       />
     </TooltipProvider>,
   );
@@ -97,6 +101,20 @@ describe("FileBreadcrumbs", () => {
     const tree = screen.getByTestId("folder-tree");
     expect(tree).toHaveAttribute("data-folder", expectedFolder);
     expect(tree).toHaveAttribute("data-reveal", reveal);
+  });
+
+  it("starts a workspace file's path with a / that shows every file, where the viewer can", () => {
+    const onShowAllFiles = vi.fn();
+    const { breadcrumbs } = renderBreadcrumbs("src/viewer.ts", { onShowAllFiles });
+    fireEvent.click(within(breadcrumbs).getByRole("button", { name: "Show all files" }));
+    expect(onShowAllFiles).toHaveBeenCalledOnce();
+    cleanup();
+    // A file outside the workspace has no / for the workspace's files.
+    renderBreadcrumbs("/tmp/notes.md", { onShowAllFiles });
+    expect(screen.queryByRole("button", { name: "Show all files" })).toBeNull();
+    cleanup();
+    renderBreadcrumbs("src/viewer.ts");
+    expect(screen.queryByRole("button", { name: "Show all files" })).toBeNull();
   });
 
   // Each depth's folder is in the path helpers' tests; one segment shows the wiring.

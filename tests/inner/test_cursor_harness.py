@@ -15,6 +15,7 @@ from unittest.mock import patch
 import pytest
 
 from omnigent.inner import cursor_harness
+from omnigent.planes.routes import iter_effective_routes
 from omnigent.runtime.harnesses import _HARNESS_MODULES
 
 
@@ -24,7 +25,7 @@ def test_harness_module_registered_in_module_registry() -> None:
 
 def test_create_app_returns_fastapi_with_required_routes() -> None:
     app = cursor_harness.create_app()
-    paths = {route.path for route in app.routes}  # type: ignore[attr-defined]
+    paths = {route.path for route in iter_effective_routes(app.routes)}
     assert "/health" in paths
     assert "/v1/sessions/{conversation_id}/events" in paths
 
