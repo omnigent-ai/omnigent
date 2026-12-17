@@ -1,0 +1,252 @@
+"""Guards that a refused sub-agent session is not re-fetched, and that the refusal retires."""
+
+from __future__ import annotations
+
+import asyncio
+from collections import Counter
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from omnigent.runner import create_runner_app
+from omnigent.runner._entry import _AgentSpecCache, _session_spec_resolver, _SessionSpecWorkdirs
+from omnigent.spec.types import AgentSpec, ExecutorSpec
+from tests._helpers.session import bundle_files
+from tests.runner.conftest import (
+    _FakeProcessManager,
+    _runner_client,
+    _ScriptedHarnessClient,
+    _sse,
+)
+from tests.runner.helpers import NullServerClient
+
+SESSION_ID = "conv_refused_child"
+PARENT_AGENT_ID = "ag_parent"
+STALE_NAME = "renamed_worker"
+MIRROR_LABELS = {"omnigent.wrapper": "claude-code-native-ui-subagent"}
+PARENT_BUNDLE = bundle_files(
+    {
+        "config.yaml": (
+            b"spec_version: 1\nname: polly\nexecutor:\n  config:\n    harness: claude-sdk\n"
+        )
+    }
+)
+
+
+def _extractions(cache_root: Path) -> list[Path]:
+    """Bundle extraction directories currently on disk under the runner's cache."""
+    return sorted(cache_root.iterdir()) if cache_root.exists() else []
+
+
+@pytest.mark.parametrize("second_read", ["ok", "outage"])
+@pytest.mark.asyncio
+async def test_refused_child_is_not_refetched_and_leaves_no_extraction(
+    tmp_path: Path, second_read: str
+) -> None:
+    """A refused child costs one session read per request, never another bundle download.
+
+    Uses the runner's real bundle resolver against a fake server, so the
+    counts are real ``/agent/contents`` downloads and real extraction
+    directories. ``outage`` fails the post-miss session read instead: the
+    retryable failure must not leave its extraction behind either.
+
+    :param second_read: Whether the session read after the miss succeeds.
+    """
+    requests: Counter[str] = Counter()
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == f"/v1/sessions/{SESSION_ID}":
+            requests["session"] += 1
+            if second_read == "outage" and requests["session"] > 1:
+                return httpx.Response(503)
+            return httpx.Response(
+                200,
+                json={
+                    "agent_id": PARENT_AGENT_ID,
+                    "sub_agent_name": STALE_NAME,
+                    "created_at": 0,
+                    "workspace": None,
+                    "labels": {},
+                },
+            )
+        if path == f"/v1/sessions/{SESSION_ID}/agent/contents":
+            requests["contents"] += 1
+            return httpx.Response(200, content=PARENT_BUNDLE)
+        return httpx.Response(200, json={})
+
+    cache_root = tmp_path / "bundle-cache"
+    workdirs = _SessionSpecWorkdirs()
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="http://server.test"
+    ) as server:
+        spec_cache = _AgentSpecCache(cache_root)
+        app = create_runner_app(
+            process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),  # type: ignore[arg-type]
+            spec_resolver=_session_spec_resolver(server, spec_cache, workdirs),
+            spec_workdir_cleanup=workdirs.release,
+            spec_workdir_discard=workdirs.discard,
+            server_client=server,
+        )
+        async with _runner_client(app) as client:
+            first = await client.get(f"/v1/sessions/{SESSION_ID}/resources")
+            assert requests["contents"] == 1
+            assert _extractions(cache_root) == [], "the refused lookup kept its extraction"
+            if second_read == "outage":
+                assert first.status_code == 500, first.text
+                assert first.json()["error"]["code"] == "internal_error"
+                return
+            assert first.status_code == 410, first.text
+            assert first.json()["error"]["code"] == "sub_agent_unresolved"
+
+            for _ in range(2):
+                before = requests.copy()
+                again = await client.get(f"/v1/sessions/{SESSION_ID}/resources")
+                assert again.status_code == 410, again.text
+                assert again.json()["error"]["code"] == "sub_agent_unresolved"
+                assert requests["contents"] == before["contents"], "the bundle was fetched again"
+                assert requests["session"] - before["session"] <= 1
+                assert _extractions(cache_root) == []
+
+
+class _MutableSnapshotServer(NullServerClient):
+    """Session GETs whose name and labels the test changes between requests."""
+
+    def __init__(self, sub_agent_name: str) -> None:
+        self.sub_agent_name = sub_agent_name
+        self.labels: dict[str, str] = {}
+
+    class _Resp:
+        status_code = 200
+
+        def __init__(self, payload: dict[str, Any]) -> None:
+            self._payload = payload
+            self.text = str(payload)
+
+        def json(self) -> dict[str, Any]:
+            return self._payload
+
+        def raise_for_status(self) -> None:
+            return None
+
+    async def get(self, url: str, **kwargs: Any) -> Any:
+        del kwargs
+        if url.rstrip("/").endswith(SESSION_ID):
+            return self._Resp(
+                {
+                    "agent_id": PARENT_AGENT_ID,
+                    "sub_agent_name": self.sub_agent_name,
+                    "parent_session_id": "conv_parent",
+                    "created_at": 0,
+                    "workspace": None,
+                    "labels": self.labels,
+                }
+            )
+        return await super().get(url)
+
+
+def _parent(*, declares: str | None) -> AgentSpec:
+    """The parent spec, declaring the child *declares* or no child at all."""
+    return AgentSpec(
+        spec_version=1,
+        name="polly",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "claude-sdk"}),
+        sub_agents=(
+            [
+                AgentSpec(
+                    spec_version=1,
+                    name=declares,
+                    executor=ExecutorSpec(type="omnigent", config={"harness": "claude-native"}),
+                )
+            ]
+            if declares
+            else []
+        ),
+    )
+
+
+async def _turn_outcome(
+    app: Any, client: httpx.AsyncClient, pm: _FakeProcessManager, revision: str
+) -> str:
+    """Post one user turn and return ``"failed:<code>"`` or the harness it spawned."""
+    turn = await client.post(
+        f"/v1/sessions/{SESSION_ID}/events",
+        json={
+            "type": "message",
+            "role": "user",
+            "agent_id": PARENT_AGENT_ID,
+            "agent_revision": revision,
+            "content": [{"type": "input_text", "text": "hi"}],
+        },
+    )
+    assert turn.status_code == 202, turn.text
+    spawned_before = len(pm.get_client_calls)
+    for _ in range(300):
+        queue = app.state.session_event_queues.get(SESSION_ID)
+        while queue is not None and not queue.empty():
+            event = queue.get_nowait()
+            if event.get("type") == "session.status" and event.get("status") == "failed":
+                return f"failed:{event['error'].get('code')}"
+        if len(pm.get_client_calls) > spawned_before:
+            return pm.get_client_calls[-1][1]
+        await asyncio.sleep(0.01)
+    raise AssertionError(f"turn never settled; spawned {pm.get_client_calls[spawned_before:]!r}")
+
+
+@pytest.mark.asyncio
+async def test_redeclaring_the_child_retires_the_refusal() -> None:
+    """Once the bundle declares the child again, its next turn runs it, with no runner restart.
+
+    The bundle edit reaches the runner as a new ``agent_revision`` on the turn.
+    """
+    parent = {"spec": _parent(declares=None)}
+
+    async def resolve(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        del agent_id, session_id
+        return parent["spec"]
+
+    pm = _FakeProcessManager(
+        _ScriptedHarnessClient(
+            [
+                _sse({"type": "response.created", "response": {"id": "r1"}}),
+                _sse({"type": "response.completed", "response": {"id": "r1"}}),
+            ]
+        )
+    )
+    app = create_runner_app(
+        process_manager=pm,  # type: ignore[arg-type]
+        spec_resolver=resolve,
+        server_client=_MutableSnapshotServer(STALE_NAME),  # type: ignore[arg-type]
+    )
+    async with _runner_client(app) as client:
+        assert await _turn_outcome(app, client, pm, "rev-1") == "failed:sub_agent_unresolved"
+        parent["spec"] = _parent(declares=STALE_NAME)
+        assert await _turn_outcome(app, client, pm, "rev-2") == "claude-native"
+
+
+@pytest.mark.asyncio
+async def test_mirror_labelled_after_a_refusal_resolves_again() -> None:
+    """A native transcript mirror whose labels land after it was refused is not kept refused."""
+    resolver_calls = 0
+
+    async def resolve(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        nonlocal resolver_calls
+        del agent_id, session_id
+        resolver_calls += 1
+        return _parent(declares=None)
+
+    server = _MutableSnapshotServer("general-purpose")
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),  # type: ignore[arg-type]
+        spec_resolver=resolve,
+        server_client=server,  # type: ignore[arg-type]
+    )
+    async with _runner_client(app) as client:
+        refused = await client.get(f"/v1/sessions/{SESSION_ID}/resources")
+        assert refused.status_code == 410, refused.text
+        server.labels = dict(MIRROR_LABELS)
+        resolved = await client.get(f"/v1/sessions/{SESSION_ID}/resources")
+        assert resolved.status_code == 200, resolved.text
+    assert resolver_calls == 2

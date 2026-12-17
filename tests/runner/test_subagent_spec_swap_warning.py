@@ -20,6 +20,9 @@ A genuine miss now fails the turn as ``sub_agent_unresolved`` instead of
 booting the child as a clone of its parent, so the turn path must tell the
 two apart: it still looks the sub-agent up unconditionally and swaps
 whenever it resolves, and refuses only a miss on a freshly resolved parent.
+A native transcript mirror's display name never resolves either, so a miss
+is refused only when session metadata read after it says the session is not
+a mirror; unreadable metadata fails retryably instead.
 
 Gating the LOOKUP on that same name check would be wrong, which is what the
 third test pins. A root may legally share its sub-agent's name — the
@@ -350,11 +353,14 @@ async def test_mirror_is_not_refused_when_its_metadata_lags(first: str) -> None:
             refused = await client.post("/v1/sessions", json=body)
             assert refused.status_code == 503, refused.text
             assert refused.json()["error"] == "spec_resolver_failed"
+            # Nothing was remembered as refused, so the retry initializes.
             retried = await client.post("/v1/sessions", json=body)
             assert retried.status_code == 201, retried.text
         else:
             read = await client.get(f"/v1/sessions/{MIRROR_SESSION_ID}/resources")
             assert read.status_code == 200, f"{read.status_code} {read.text}"
+            # One read before the miss, and one fresh read after it.
+            assert server.session_gets == 2
 
 
 def _shadowed_name_spec_tree() -> AgentSpec:

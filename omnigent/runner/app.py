@@ -405,6 +405,57 @@ def _sub_agent_unresolved_error(
     )
 
 
+class _SubAgentMetadataUnavailableError(OmnigentError):
+    """A sub-agent lookup missed, but the session metadata that decides it is unreadable.
+
+    Retryable: the session may be a native transcript mirror whose labels
+    could not be read, so it is neither refused nor run.
+    """
+
+    def __init__(self, session_id: str, sub_agent_name: str, status_code: int | None) -> None:
+        super().__init__(
+            f"Could not read session {session_id!r} metadata to check its sub-agent "
+            f"{sub_agent_name!r} (HTTP {status_code}); retry.",
+            code=ErrorCode.INTERNAL_ERROR,
+        )
+
+
+def _refusal_checked_spec_resolver(
+    fetch: SpecResolver,
+    refusals: Mapping[str, object],
+    reuse: Callable[[str], Awaitable[None]],
+) -> SpecResolver:
+    """
+    Check a session's remembered sub-agent refusal before fetching its bundle.
+
+    :param fetch: The resolver that downloads and extracts the agent bundle.
+    :param refusals: Sessions already refused, keyed by session id.
+    :param reuse: Re-raises a remembered refusal, or retires it and returns.
+    :returns: A resolver with the same signature as *fetch*.
+    """
+
+    async def resolve(agent_id: str, session_id: str | None = None) -> _SpecEntry | None:
+        if session_id is not None and session_id in refusals:
+            await reuse(session_id)
+        return await fetch(agent_id, session_id)
+
+    return resolve
+
+
+@dataclasses.dataclass(frozen=True)
+class _SubAgentRefusal:
+    """A session already refused as ``SUB_AGENT_UNRESOLVED``, reused until invalidated.
+
+    :param sub_agent_name: The undeclared name, e.g. ``"renamed_worker"``.
+    :param agent_id: The parent agent searched, e.g. ``"ag_parent"``.
+    :param error: The refusal to raise again.
+    """
+
+    sub_agent_name: str
+    agent_id: str | None
+    error: OmnigentError
+
+
 def __getattr__(name: str) -> object:
     """Preserve private native-helper imports during the package move."""
     return cast(object, getattr(_native, name))
@@ -1577,6 +1628,7 @@ def create_runner_app(
     process_manager: HarnessProcessManager | None = None,
     spec_resolver: SpecResolver | None = None,
     spec_workdir_cleanup: Callable[[str], Awaitable[None]] | None = None,
+    spec_workdir_discard: Callable[[str, Path], Awaitable[None]] | None = None,
     server_client: httpx.AsyncClient,
     mcp_reattach_client_factory: Callable[[], httpx.AsyncClient] | None = None,
     terminal_registry: TerminalRegistry | None = None,
@@ -1599,6 +1651,9 @@ def create_runner_app(
     :param spec_workdir_cleanup: Async callback ``(session_id) -> None`` that
         removes a session's extracted bundle directories. Called on session
         delete, after the session's resources have been released.
+    :param spec_workdir_discard: Async callback ``(session_id, workdir) -> None``
+        that removes one extraction the session no longer uses, e.g. the
+        parent bundle of a refused sub-agent.
     :param server_client: httpx.AsyncClient pointed at the AP
         server's public API. Used by the runner for
         elicitation/approval forwarding.
@@ -1632,6 +1687,16 @@ def create_runner_app(
         Sub-agent panes are capped at the native-pane default window.
     """
     import hmac
+
+    # A refused sub-agent session is remembered so later requests refuse it
+    # again without re-downloading and re-extracting the parent bundle.
+    _session_sub_agent_refusals: dict[str, _SubAgentRefusal] = {}
+    if spec_resolver is not None:
+        spec_resolver = _refusal_checked_spec_resolver(
+            spec_resolver,
+            _session_sub_agent_refusals,
+            lambda session_id: _reuse_sub_agent_refusal(session_id),
+        )
 
     app = FastAPI(title="omnigent-runner")
 
@@ -2976,15 +3041,21 @@ def create_runner_app(
         _search_fs_registries.move_to_end(key)
         return registry
 
-    async def _session_snapshot(session_id: str) -> _SessionSnapshot:
+    async def _session_snapshot(session_id: str, *, fresh: bool = False) -> _SessionSnapshot:
+        """Return the session's server snapshot, cached after the first good read.
+
+        :param session_id: Session to read, e.g. ``"conv_child"``.
+        :param fresh: Re-read even when cached; a failed re-read keeps the cache.
+        :returns: The snapshot; ``ok`` is ``False`` when the read failed.
+        """
         cached = _session_snapshot_cache.get(session_id)
-        if cached is not None:
+        if cached is not None and not fresh:
             return cached
         lock = _session_snapshot_locks.setdefault(session_id, asyncio.Lock())
         generation = _session_cache_generation(session_id)
         async with lock:
             cached = _session_snapshot_cache.get(session_id)
-            if cached is not None:
+            if cached is not None and not fresh:
                 return cached
             status_code: int | None = None
             created_at: float | None = None
@@ -3044,8 +3115,24 @@ def create_runner_app(
                     _session_snapshot_cache[session_id] = snapshot
             return snapshot
 
+    async def _discard_refused_spec_workdir(session_id: str, parent_entry: object) -> None:
+        """Remove the parent bundle extracted only for a refused sub-agent lookup."""
+        workdir = _resolved_spec_workdir(parent_entry)
+        if (
+            workdir is None
+            or spec_workdir_discard is None
+            or parent_entry is _session_spec_cache.get(session_id)
+            or parent_entry is _session_root_spec_cache.get(session_id)
+        ):
+            return
+        await spec_workdir_discard(session_id, Path(workdir))
+
     async def _reject_unresolved_sub_agent(
-        session_id: str, sub_agent_name: str, parent_entry: object
+        session_id: str,
+        sub_agent_name: str,
+        parent_entry: object,
+        *,
+        generation: int | None = None,
     ) -> None:
         """
         Refuse a sub-agent name the parent spec does not declare.
@@ -3058,23 +3145,82 @@ def create_runner_app(
         :param session_id: The child session, e.g. ``"conv_child"``.
         :param sub_agent_name: The name that missed, e.g. ``"renamed_worker"``.
         :param parent_entry: The parent spec entry that was searched.
+        :param generation: Session cache generation the lookup started under;
+            a refusal is remembered only while it is current.
         :raises OmnigentError: ``SUB_AGENT_UNRESOLVED`` for a session the
-            server reports is not a mirror; ``INTERNAL_ERROR`` (retryable)
-            when its metadata cannot be read.
+            server reports is not a mirror; ``_SubAgentMetadataUnavailableError``
+            (retryable) when its metadata cannot be read.
         """
+        if generation is None:
+            generation = _session_cache_generation(session_id)
         snapshot = _session_snapshot_cache.get(session_id)
         if snapshot is None or not snapshot.parent_owned:
-            _session_snapshot_cache.pop(session_id, None)
-            snapshot = await _session_snapshot(session_id)
-        if not snapshot.ok:
-            raise OmnigentError(
-                f"Could not read session {session_id!r} metadata to check its "
-                f"sub-agent {sub_agent_name!r} (HTTP {snapshot.status_code}); retry.",
-                code=ErrorCode.INTERNAL_ERROR,
-            )
-        if snapshot.parent_owned:
+            snapshot = await _session_snapshot(session_id, fresh=True)
+        if snapshot.ok and snapshot.parent_owned:
             return
-        raise _sub_agent_unresolved_error(session_id, sub_agent_name, parent_entry)
+        await _discard_refused_spec_workdir(session_id, parent_entry)
+        if not snapshot.ok:
+            raise _SubAgentMetadataUnavailableError(
+                session_id, sub_agent_name, snapshot.status_code
+            )
+        error = _sub_agent_unresolved_error(session_id, sub_agent_name, parent_entry)
+        if _session_cache_generation_is_current(session_id, generation):
+            _session_sub_agent_refusals[session_id] = _SubAgentRefusal(
+                sub_agent_name=sub_agent_name, agent_id=snapshot.agent_id, error=error
+            )
+        raise error
+
+    async def _reuse_sub_agent_refusal(session_id: str) -> None:
+        """
+        Raise a remembered refusal again, after one fresh session read.
+
+        The read lets mirror labels that landed later, or a changed name or
+        agent binding, retire the refusal; the bundle is fetched again then.
+
+        :param session_id: A session with a remembered refusal.
+        :raises OmnigentError: The remembered ``SUB_AGENT_UNRESOLVED``, or
+            ``_SubAgentMetadataUnavailableError`` when the read fails.
+        """
+        refusal = _session_sub_agent_refusals.get(session_id)
+        if refusal is None:
+            return
+        snapshot = await _session_snapshot(session_id, fresh=True)
+        if not snapshot.ok:
+            raise _SubAgentMetadataUnavailableError(
+                session_id, refusal.sub_agent_name, snapshot.status_code
+            )
+        current_name = snapshot.sub_agent_name or _session_sub_agent_names.get(session_id)
+        if (
+            snapshot.parent_owned
+            or current_name != refusal.sub_agent_name
+            or snapshot.agent_id != refusal.agent_id
+        ):
+            _session_sub_agent_refusals.pop(session_id, None)
+            return
+        raise refusal.error
+
+    def _sub_agent_init_failure(
+        session_id: str, sub_agent_name: str | None, exc: OmnigentError
+    ) -> JSONResponse | None:
+        """Session-init response for a refused or undecidable sub-agent, else ``None``."""
+        if exc.code == ErrorCode.SUB_AGENT_UNRESOLVED:
+            # Keep the name so later turns refuse this child too.
+            if sub_agent_name:
+                _session_sub_agent_names[session_id] = sub_agent_name
+            return JSONResponse(
+                status_code=exc.http_status,
+                content={"error": exc.code, "detail": exc.message},
+            )
+        if isinstance(exc, _SubAgentMetadataUnavailableError):
+            # Mirror status unknown: a retry can still succeed.
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "spec_resolver_failed",
+                    "detail": _spec_resolve_error_detail(exc),
+                },
+            )
+        return None
 
     async def _session_workspace_value(session_id: str) -> str | None:
         if session_id not in _session_workspace_cache:
@@ -3377,6 +3523,10 @@ def create_runner_app(
         sub_agent_name = body.sub_agent_name or await _recover_sub_agent_name(conversation_id)
         resolver_agent_id = body.agent_id or _session_agent_ids.get(conversation_id)
         resolver_cwd = await _session_runtime_cwd(conversation_id)
+        decide_sub_agent_miss = functools.partial(
+            _reject_unresolved_sub_agent,
+            generation=_session_cache_generation(conversation_id),
+        )
         try:
             effective_harness, spawn_env = await _resolve_harness_config(
                 resource_registry=resource_registry,
@@ -3387,7 +3537,7 @@ def create_runner_app(
                 harness_override=body.harness_override,
                 sub_agent_name=sub_agent_name,
                 cwd=resolver_cwd,
-                on_unresolved_sub_agent=_reject_unresolved_sub_agent,
+                on_unresolved_sub_agent=decide_sub_agent_miss,
             )
             generator_spec = generator_spec_for_harness(effective_harness)
             if generator_spec is None:
@@ -3403,11 +3553,11 @@ def create_runner_app(
                     harness_override=resolver_harness,
                     sub_agent_name=sub_agent_name,
                     cwd=resolver_cwd,
-                    on_unresolved_sub_agent=_reject_unresolved_sub_agent,
+                    on_unresolved_sub_agent=decide_sub_agent_miss,
                 )
                 if resolved_harness != resolver_harness:
                     return BackgroundSessionTitleResponse(status="unsupported")
-        except (httpx.HTTPError, RuntimeError) as exc:
+        except (httpx.HTTPError, RuntimeError, _SubAgentMetadataUnavailableError) as exc:
             return JSONResponse(
                 status_code=503,
                 content={
@@ -3593,6 +3743,13 @@ def create_runner_app(
         if spec_resolver is not None:
             try:
                 spec_entry = await spec_resolver(agent_id, session_id)
+            except OmnigentError as exc:
+                failure = _sub_agent_init_failure(
+                    session_id, cast(str | None, body.get("sub_agent_name")), exc
+                )
+                if failure is None:
+                    raise
+                return failure
             except (httpx.HTTPError, RuntimeError, ValueError) as exc:
                 _logger.error(
                     "Runner session initialization failed",
@@ -3623,23 +3780,17 @@ def create_runner_app(
                 )
                 if _sub_entry is None:
                     try:
-                        await _reject_unresolved_sub_agent(session_id, _sa_name_assign, spec_entry)
-                    except OmnigentError as exc:
-                        if exc.code != ErrorCode.SUB_AGENT_UNRESOLVED:
-                            # Mirror status unknown: a retry can still succeed.
-                            return JSONResponse(
-                                status_code=503,
-                                content={
-                                    "error": "spec_resolver_failed",
-                                    "detail": _spec_resolve_error_detail(exc),
-                                },
-                            )
-                        # Keep the name so later turns refuse this child too.
-                        _session_sub_agent_names[session_id] = _sa_name_assign
-                        return JSONResponse(
-                            status_code=exc.http_status,
-                            content={"error": exc.code, "detail": exc.message},
+                        await _reject_unresolved_sub_agent(
+                            session_id,
+                            _sa_name_assign,
+                            spec_entry,
+                            generation=spec_cache_generation,
                         )
+                    except OmnigentError as exc:
+                        failure = _sub_agent_init_failure(session_id, _sa_name_assign, exc)
+                        if failure is None:
+                            raise
+                        return failure
                     _session_sub_agent_resolved[session_id] = False
                 else:
                     spec_entry = _sub_entry
@@ -4762,6 +4913,7 @@ def create_runner_app(
         _session_spec_cache.pop(session_id, None)
         _session_spec_start_harness.pop(session_id, None)
         _session_root_spec_cache.pop(session_id, None)
+        _session_sub_agent_refusals.pop(session_id, None)
         if spec_workdir_cleanup is not None:
             await spec_workdir_cleanup(session_id)
         _session_harness_overrides.pop(session_id, None)
@@ -6881,6 +7033,9 @@ def create_runner_app(
                 else:
                     detail = _client_safe_error_detail(exc, context="turn setup")
                     error = {"message": f"turn setup failed: {detail}"}
+                    if isinstance(exc, _SubAgentMetadataUnavailableError):
+                        # Retryable: the session may be a mirror whose labels were unreadable.
+                        error["code"] = exc.code
                 if not handed_off[0]:
                     identity = _input_identity(msg_body)
                     if identity:
@@ -6996,7 +7151,9 @@ def create_runner_app(
                 # The session cache only ever holds the selected child (or a
                 # mirror's owner); a fresh parent tree must declare the child.
                 if needs_start_gate:
-                    await _reject_unresolved_sub_agent(conv, _sa_name, cached_spec_entry)
+                    await _reject_unresolved_sub_agent(
+                        conv, _sa_name, cached_spec_entry, generation=spec_cache_generation
+                    )
             else:
                 cached_spec_entry = sub_entry
                 sub_spec = _unwrap_resolved_spec(sub_entry)
@@ -7506,7 +7663,9 @@ def create_runner_app(
                     sub_agent_name=_sub_agent_name,
                     cwd=await _session_runtime_cwd(conv_id),
                     effective_spec_entry=_gated_session_spec_entry(conv_id, harness_name),
-                    on_unresolved_sub_agent=_reject_unresolved_sub_agent,
+                    on_unresolved_sub_agent=functools.partial(
+                        _reject_unresolved_sub_agent, generation=spec_cache_generation
+                    ),
                 )
                 harness_name, spawn_env = launch.harness, launch.spawn_env
                 selected_spec_entry = launch.spec_entry
@@ -9920,7 +10079,9 @@ def create_runner_app(
                         spec_entry, sub_agent_name
                     )
                     if sub_entry is None:
-                        await _reject_unresolved_sub_agent(session_id, sub_agent_name, spec_entry)
+                        await _reject_unresolved_sub_agent(
+                            session_id, sub_agent_name, spec_entry, generation=generation
+                        )
                         _session_sub_agent_resolved[session_id] = False
                     else:
                         spec_entry = sub_entry
@@ -9974,7 +10135,9 @@ def create_runner_app(
         try:
             return await _resolve_session_agent_spec(session_id)
         except OmnigentError as exc:
-            if exc.code == ErrorCode.SUB_AGENT_UNRESOLVED:
+            if exc.code == ErrorCode.SUB_AGENT_UNRESOLVED or isinstance(
+                exc, _SubAgentMetadataUnavailableError
+            ):
                 raise
             return None
 
@@ -10446,6 +10609,7 @@ def create_runner_app(
 
     def _clear_session_agent_caches(session_id: str) -> None:
         _session_spec_cache.pop(session_id, None)
+        _session_sub_agent_refusals.pop(session_id, None)
         _session_spec_start_harness.pop(session_id, None)
         _session_root_spec_cache.pop(session_id, None)
         _session_agent_ids.pop(session_id, None)
@@ -10502,6 +10666,7 @@ def create_runner_app(
                 prior_revision is not None
                 or session_id in _session_spec_cache
                 or session_id in _session_root_spec_cache
+                or session_id in _session_sub_agent_refusals
             )
         ):
             _logger.info(
