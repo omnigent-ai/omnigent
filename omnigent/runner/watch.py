@@ -190,7 +190,9 @@ def _has_active_os_sandbox(agent_spec: object) -> bool:
 async def _server_supports_watch_approval(server_client: httpx.AsyncClient) -> bool:
     """Return True only when the server advertises ``session_watch_approval``."""
     try:
-        info = await server_client.get("/v1/info", timeout=30.0)
+        info = await wait_out_rate_limits(
+            lambda: server_client.get("/v1/info", timeout=30.0),
+        )
         info.raise_for_status()
         return info.json().get("session_watch_approval") is True
     except (httpx.HTTPError, ValueError):
