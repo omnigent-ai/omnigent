@@ -55,8 +55,8 @@ _STEADY_SECONDS = 2.0
 # Cancelled sessions keep the same five-second wait with either gate state.
 _CANCELLED_OFF_POLL_SECONDS = 5.0
 _CANCELLED_ON_POLL_SECONDS = 5.0
-# sqlalchemy_store.py:1590–1597 reads conversation, metadata and labels; :3310 adds inputs.
-_READS_PER_DRAIN_PASS = 4
+# One joined session read, one label read and one pending-input read.
+_READS_PER_DRAIN_PASS = 3
 # Read metadata, conversations, and labels for the binding list and batch refresh.
 _STARTUP_READS_PER_RUNNER = 6
 # Read the root's metadata, conversation, labels, agent, and child bindings.

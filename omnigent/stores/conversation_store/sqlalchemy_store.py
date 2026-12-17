@@ -855,6 +855,16 @@ _SELECT_CONVERSATION_ROW = select(*_row_columns(SqlConversation)).where(
     _CONVERSATIONS.c.workspace_id == bindparam("workspace_id"),
     _CONVERSATIONS.c.id == bindparam("conversation_id"),
 )
+# Only the keys overlap. Keep the conversation even if its metadata write hasn't landed.
+_SELECT_CONVERSATION_WITH_METADATA = _SELECT_CONVERSATION_ROW.add_columns(
+    *(column for column in _row_columns(SqlConversationMetadata) if not column.primary_key)
+).outerjoin(
+    _CONVERSATION_METADATA,
+    and_(
+        _CONVERSATION_METADATA.c.workspace_id == _CONVERSATIONS.c.workspace_id,
+        _CONVERSATION_METADATA.c.id == _CONVERSATIONS.c.id,
+    ),
+)
 _SELECT_CONVERSATION_ROWS = select(*_row_columns(SqlConversation)).where(
     _CONVERSATIONS.c.workspace_id == bindparam("workspace_id"),
     _CONVERSATIONS.c.id.in_(bindparam("conversation_ids", expanding=True)),
@@ -1966,13 +1976,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         """
         Fetch a conversation by its unique ID.
 
-        Issues up to three queries: the conversation row (which carries the agent
-        binding + per-session override blob), the Omnigent-DB metadata row, and
-        a label fetch on ``conversation_labels``. They run inside a
-        :func:`shared_read_scope` so the whole read costs one pool checkout per
-        engine — one in single-DB mode, where the metadata table would otherwise
-        force a second checkout (and, with ``pool_pre_ping``, a second network
-        round trip) for every session read in the product.
+        Read the conversation and its one-to-one metadata in one statement
+        when they share an engine. Labels stay separate so the session payload
+        isn't repeated for each label. All reads share one checkout per engine.
 
         :param conversation_id: Unique conversation identifier,
             e.g. ``"conv_abc123"``.
@@ -1981,14 +1987,18 @@ class SqlAlchemyConversationStore(ConversationStore):
         :returns: The :class:`Conversation` if found, otherwise
             ``None``.
         """
+        joined = self._conv_engine is self._engine
         with shared_read_scope(), self._conv_session("select_conversation_by_id") as session:
             row = session.execute(
-                _SELECT_CONVERSATION_ROW,
+                _SELECT_CONVERSATION_WITH_METADATA if joined else _SELECT_CONVERSATION_ROW,
                 {"workspace_id": current_workspace_id(), "conversation_id": conversation_id},
             ).one_or_none()
             if row is None:
                 return None
-            meta = self._get_meta(conversation_id)
+            # An unmatched join supplies NULL for every metadata field _to_conversation uses.
+            meta = (
+                cast(SqlConversationMetadata, row) if joined else self._get_meta(conversation_id)
+            )
             return _to_conversation(
                 cast(SqlConversation, row),
                 meta,

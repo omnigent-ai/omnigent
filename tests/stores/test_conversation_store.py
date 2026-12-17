@@ -10856,7 +10856,7 @@ def test_get_conversation_costs_one_checkout(
 def test_get_conversation_keeps_distinct_query_names(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
-    """Sharing one checkout must not collapse the three reads' semantic names."""
+    """The conversation and its metadata share a read; labels keep their own name."""
     from omnigent.db import current_query_name
 
     created = conversation_store.create_conversation(title="named")
@@ -10884,7 +10884,6 @@ def test_get_conversation_keeps_distinct_query_names(
 
     assert names == [
         "omnigent.conversation_store.select_conversation_by_id",
-        "omnigent.conversation_store.select_conversation_metadata_by_id",
         "omnigent.conversation_store.select_conversation_labels",
     ], names
 
@@ -11017,6 +11016,10 @@ def test_session_reads_return_what_orm_row_loads_return(
     )
     assert expected[ids[2]].runner_id is None  # type: ignore[union-attr]
 
+    # A same-id row in another workspace must not supply the orphan's missing metadata.
+    with workspace_scope(102):
+        store.create_conversation(conversation_id=ids[2], runner_id="other-runner")
+
     for cid in ids:
         assert store.get_conversation(cid, label_keys=label_keys) == expected[cid]
     assert store.get_conversation(missing, label_keys=label_keys) is None
@@ -11098,8 +11101,8 @@ def test_session_list_pages_preserve_entities_without_orm_hydration(
 @pytest.mark.parametrize(
     ("read", "statements", "checkouts"),
     [
-        ("get_conversation", 3, 1),
-        ("get_conversation_without_labels", 2, 1),
+        ("get_conversation", 2, 1),
+        ("get_conversation_without_labels", 1, 1),
         ("get_conversation_missing", 1, 1),
         ("get_conversations", 3, 2),
         ("get_conversations_without_labels", 2, 2),
@@ -11115,8 +11118,7 @@ def test_session_reads_statement_and_checkout_counts(
 ) -> None:
     """Pin each session read's statements and pool checkouts on a single database.
 
-    SQLite adds its two per-checkout PRAGMAs on top (5 and 7 statements for one and
-    two checkouts). No read selects the deferred pull-request list.
+    Exclude SQLite's two per-checkout PRAGMAs. No read selects the deferred pull-request list.
     """
     store = conversation_store
     first, _child, second = _seed_session_read_variants(store)

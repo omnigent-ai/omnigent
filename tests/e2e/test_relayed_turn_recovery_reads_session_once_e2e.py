@@ -118,7 +118,11 @@ def _hops(path: Path, since: float) -> list[dict[str, Any]]:
 
 
 def _session_reads(hop: dict[str, Any]) -> int:
-    return sum("FROM omnigent_conversation_metadata" in sql for sql in hop["statements"])
+    return sum(
+        "FROM omnigent_conversation_metadata" in sql
+        or "JOIN omnigent_conversation_metadata" in sql
+        for sql in hop["statements"]
+    )
 
 
 def test_relayed_turn_recovery_bookkeeping_reads_the_session_once_per_hop(
@@ -194,6 +198,7 @@ def test_relayed_turn_recovery_bookkeeping_reads_the_session_once_per_hop(
     assert len(hops) >= _TURNS, summary
     assert recovery is not None and recovery.phase == "stopped", recovery
     assert recovery.host_id == stack.host_id, recovery
+    assert any(reads), summary
     assert sum(reads) / len(hops) <= _MAX_SESSION_READS_PER_HOP, (
         f"recovery bookkeeping read the session {reads} times per hop across {len(hops)} hops "
         f"(budget {_MAX_SESSION_READS_PER_HOP} per hop: one read is enough): {summary}"
