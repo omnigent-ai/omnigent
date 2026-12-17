@@ -6608,7 +6608,9 @@ def test_launch_stage_rows_name_the_provider(caplog: pytest.LogCaptureFixture) -
     session_id = "conv_provider_rows"
     try:
         with caplog.at_level(logging.INFO):
-            helpers._publish_sandbox_status_impl(session_id, "provisioning", provider="arclet")
+            helpers._publish_sandbox_status_impl(
+                session_id, "provisioning", provider="test-sandbox"
+            )
             helpers._publish_sandbox_status_impl(session_id, "starting")
             helpers._publish_sandbox_status_impl(session_id, "failed", "host never connected")
     finally:
@@ -6619,9 +6621,15 @@ def test_launch_stage_rows_name_the_provider(caplog: pytest.LogCaptureFixture) -
         if getattr(record, "event_name", None) in {"sandbox_launch_stage", "sandbox_launch_failed"}
     ]
     assert rows == [
-        ("sandbox_launch_stage", {"stage": "provisioning", "provider": "arclet"}),
-        ("sandbox_launch_stage", {"stage": "starting", "provider": "arclet"}),
-        ("sandbox_launch_failed", {"stage": "starting", "provider": "arclet"}),
+        (
+            "sandbox_launch_stage",
+            {"stage": "provisioning", "provider": "test-sandbox", "error": None},
+        ),
+        ("sandbox_launch_stage", {"stage": "starting", "provider": "test-sandbox", "error": None}),
+        (
+            "sandbox_launch_failed",
+            {"stage": "starting", "provider": "test-sandbox", "error": "host never connected"},
+        ),
     ]
 
 
@@ -7803,3 +7811,85 @@ async def test_wait_for_host_online_polls_when_the_host_registers_elsewhere(
     finally:
         set_server_host_registry(None)
     assert checks == ["host_remote"] * 3
+
+
+@pytest.mark.parametrize(
+    ("ready_after", "read_seconds", "timeout_s", "expected_delays", "expected_reads"),
+    [
+        pytest.param(6, 0, 60, [1, 2, 4, 5, 5], 6, id="backoff-and-cap"),
+        pytest.param(None, 0, 6, [1, 2, 3], 3, id="remaining-deadline"),
+        pytest.param(None, 7, 6, [], 1, id="database-read-past-deadline"),
+    ],
+)
+async def test_wait_for_host_online_bounds_database_polling(
+    monkeypatch: pytest.MonkeyPatch,
+    ready_after: int | None,
+    read_seconds: int,
+    timeout_s: int,
+    expected_delays: list[int],
+    expected_reads: int,
+) -> None:
+    import omnigent.server.managed_hosts as managed
+
+    elapsed = 0.0
+    reads = 0
+    delays: list[float] = []
+
+    # Control only this module's clock and database so event-loop timers remain real.
+    def is_online(host_id: str) -> bool:
+        nonlocal elapsed, reads
+        assert host_id == "host_remote"
+        elapsed += read_seconds
+        reads += 1
+        return ready_after is not None and reads >= ready_after
+
+    async def sleep(delay: float) -> None:
+        nonlocal elapsed
+        delays.append(delay)
+        elapsed += delay
+
+    monkeypatch.setattr(
+        managed, "asyncio", SimpleNamespace(to_thread=asyncio.to_thread, sleep=sleep)
+    )
+    monkeypatch.setattr(managed, "time", SimpleNamespace(monotonic=lambda: elapsed))
+    monkeypatch.setattr(managed, "MANAGED_HOST_ONLINE_TIMEOUT_S", timeout_s)
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.common.get_server_host_registry", lambda: None
+    )
+    store = SimpleNamespace(is_online=is_online)
+    if ready_after is None:
+        with pytest.raises(HTTPException, match="did not come online") as caught:
+            await managed._wait_for_host_online(store, "host_remote")  # type: ignore[arg-type]
+        assert caught.value.status_code == 502
+    else:
+        await managed._wait_for_host_online(store, "host_remote")  # type: ignore[arg-type]
+    assert delays == expected_delays
+    assert reads == expected_reads
+
+
+def test_failed_launch_stage_logs_a_bounded_single_line_reason(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server.routes._sessions import helpers
+
+    reason = "sandbox launch failed: quota\nexceeded for owner " + "x" * 300
+    # The publisher is the subject; isolate its external stream sink.
+    monkeypatch.setattr("omnigent.runtime.session_stream.publish", lambda _sid, _event: None)
+    try:
+        with caplog.at_level(logging.INFO):
+            helpers._publish_sandbox_status_impl("conv_stage_log", "provisioning")
+            helpers._publish_sandbox_status_impl("conv_failed_log", "failed", reason)
+    finally:
+        helpers._session_sandbox_status_cache.pop("conv_stage_log", None)
+        helpers._session_sandbox_status_cache.pop("conv_failed_log", None)
+    stage, failure = [
+        record
+        for record in caplog.records
+        if getattr(record, "event_name", None) in {"sandbox_launch_stage", "sandbox_launch_failed"}
+    ]
+    logged_reason = vars(failure)["attributes"]["error"]
+    assert failure.levelno == logging.ERROR
+    assert logged_reason.startswith("sandbox launch failed: quota exceeded for owner ")
+    assert len(logged_reason) == 200
+    assert logged_reason.endswith("…")
+    assert vars(stage)["attributes"]["error"] is None

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "omnigent"
 # Keep in sync with omnigent/version.py's VERSION constant.
-version = "0.26.0.dev0"
+version = "0.27.0.dev0"
 description = "Omnigent: declarative agent authoring and runtime framework"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -26,8 +26,8 @@ dependencies = [
     # one version, so a published `omnigent==X` must resolve the SDK wheels
     # built alongside it (release-omnigent.yml verifies these pins match the
     # release tag). Local/editable installs still resolve via tool.uv.sources.
-    "omnigent-client==0.26.0.dev0",
-    "omnigent-ui-sdk==0.26.0.dev0",
+    "omnigent-client==0.27.0.dev0",
+    "omnigent-ui-sdk==0.27.0.dev0",
     # Merged from omnigent + omnigent.
     "pyyaml>=6.0,<7",
     # OpenClaw stores its wrapped acpx registry as JSON5.
@@ -168,6 +168,7 @@ all = [
     "opentelemetry-exporter-otlp-proto-http>=1.20,<2",
     "opentelemetry-instrumentation-fastapi>=0,<1",
     "opentelemetry-instrumentation-httpx>=0,<1",
+    "opentelemetry-instrumentation-logging>=0.61b0,<1",
     "opentelemetry-instrumentation-sqlalchemy>=0,<1",
 ]
 # From omnigent.
@@ -250,6 +251,7 @@ tracing = [
     "opentelemetry-exporter-otlp-proto-http>=1.20,<2",
     "opentelemetry-instrumentation-fastapi>=0,<1",
     "opentelemetry-instrumentation-httpx>=0,<1",
+    "opentelemetry-instrumentation-logging>=0.61b0,<1",
     "opentelemetry-instrumentation-sqlalchemy>=0,<1",
 ]
 agents-sdk = [
@@ -299,6 +301,10 @@ hindsight = ["hindsight-client>=0.4.0"]
 # needs no client at runtime. Installing this extra is the opt-in signal that
 # surfaces both tools in the onboarding assistant's builtin list.
 nimble = ["nimble-python>=1.2.0,<2"]
+# WebRouter backend for `web_search` (`search_provider: webrouter`). The backend
+# imports the library lazily, so only users who select it need this extra.
+# Pre-1.0 library: pin below 1.
+webrouter = ["webrouter>=0.17,<1"]
 # Slack integration (`omni integration slack`). The @omnigent socket-mode bot
 # lives in the separate `omnigent-slack` package (heavy deps — slack_bolt /
 # aiohttp — kept out of the baseline install). The CLI launches it as a
@@ -312,7 +318,7 @@ nimble = ["nimble-python>=1.2.0,<2"]
 # (`omnigent-client`, `omnigent-ui-sdk`) and the sub-package's own
 # `[project].version` in `integrations/slack/pyproject.toml`.
 slack = [
-    "omnigent-slack==0.26.0.dev0",
+    "omnigent-slack==0.27.0.dev0",
 ]
 # PostgreSQL storage backend. The server builds a psycopg engine whenever
 # the database URI is Postgres (``OMNIGENT_DATABASE_URI=postgresql+psycopg://…``
@@ -375,6 +381,7 @@ test = [
     # and execute the real packages against mocks.
     "hindsight-client>=0.4.0",
     "nimble-python>=1.2.0,<2",
+    "webrouter>=0.17,<1",
     "connectrpc>=0.13,<0.14",
     "pytest-asyncio>=0.21",
     "pytest-xdist>=3.6",

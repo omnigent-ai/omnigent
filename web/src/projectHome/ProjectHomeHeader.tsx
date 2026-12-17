@@ -1,6 +1,7 @@
 import {
   BellIcon,
   BellOffIcon,
+  BrainIcon,
   ClockIcon,
   Columns3Icon,
   FolderIcon,
@@ -484,6 +485,18 @@ function ProjectHomeActionsMenu({
                   </>
                 )}
               </DropdownMenuItem>
+              {factory.betaAvailable === true && (
+                <DropdownMenuItem
+                  className={itemClass}
+                  onSelect={() => {
+                    opening.current = "tool";
+                    replaceSearchParams(projectToolSearch(searchParams, "memory"));
+                  }}
+                >
+                  <BrainIcon className="size-3.5" />
+                  Memory
+                </DropdownMenuItem>
+              )}
               {!unavailableTools.has("automations") && (
                 <DropdownMenuItem
                   className={itemClass}

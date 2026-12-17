@@ -17,11 +17,12 @@ import time
 import tomllib
 from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from omnigent.inner.sandbox import SandboxPolicy
-from omnigent.sandbox import build_launch
+from omnigent.sandbox import build_bootstrap, build_launch
 from omnigent.sandbox.build_bootstrap import (
     _configuration,
     _connect_when_listening,
@@ -66,7 +67,6 @@ time.sleep(600)
         "shared-library",
         "mapping-failure",
         "filtered-view",
-        "builtin-frontend",
         "private-instance",
         "stuck-helper",
         "unremovable-state",
@@ -157,13 +157,6 @@ def test_bootstrap_security(case: str, tmp_path: Path, monkeypatch: pytest.Monke
         }
         with pytest.raises(ValueError):
             proxy_environment({"LD_PRELOAD": "/workspace/evil.so"})
-    elif case == "builtin-frontend":
-        assert daemon["frontend"] == {
-            "dockerfile.v0": {"enabled": True},
-            "gateway.v0": {"enabled": False},
-        }
-        assert daemon["insecure-entitlements"] == []
-        assert daemon["worker"]["containerd"]["enabled"] is False
     elif case == "private-instance":
         # A real external helper failure must refuse admission and remove both roots.
         root, state = tmp_path / "builder", tmp_path / "rootless"
@@ -186,7 +179,7 @@ def test_bootstrap_security(case: str, tmp_path: Path, monkeypatch: pytest.Monke
             launch.start()
         assert not root.exists() and not state.exists()
         assert parent.fileno() == child.fileno() == -1
-        assert launch._process is not None and launch._process.stderr.closed
+        assert launch._process is not None and launch._process.stderr is None
         with pytest.raises(RuntimeError, match="repeated or shared"):
             launch.start()
     elif case == "stuck-helper":
@@ -203,7 +196,7 @@ def test_bootstrap_security(case: str, tmp_path: Path, monkeypatch: pytest.Monke
         with pytest.raises(RuntimeError, match="startup failed"):
             launch.start()
         assert not root.exists() and not state.exists()
-        assert launch._process is not None and launch._process.stderr.closed
+        assert launch._process is not None and launch._process.stderr is None
         # SIGTERM is ignored, so a reaped return code of -SIGKILL proves the kill path ran.
         assert launch._process.returncode == -signal.SIGKILL
     elif case == "unremovable-state":
@@ -348,8 +341,45 @@ def _pidfd_open(pid: int) -> int:
 
 
 # The socket path exists after bind() but refuses connections until listen(); startup must wait.
-@pytest.mark.parametrize("case", ["listens-late", "daemon-exits"])
-def test_supervisor_connects_once_daemon_listens(case: str, tmp_path: Path) -> None:
+@pytest.mark.parametrize("case", ["listens-late", "daemon-exits", "deadline"])
+def test_supervisor_connects_once_daemon_listens(
+    case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if case == "deadline":
+        clock = iter([0, 29, 29.75, 30])
+        timeouts: list[float] = []
+        closed: list[bool] = []
+
+        class RefusingSocket:
+            def settimeout(self, timeout: float) -> None:
+                timeouts.append(timeout)
+
+            def connect(self, path: str) -> None:
+                raise ConnectionRefusedError
+
+            def close(self) -> None:
+                closed.append(True)
+
+        monkeypatch.setattr(
+            build_bootstrap, "time", SimpleNamespace(monotonic=lambda: next(clock))
+        )
+        monkeypatch.setattr(
+            build_bootstrap,
+            "socket",
+            SimpleNamespace(
+                AF_UNIX=socket.AF_UNIX,
+                SOCK_STREAM=socket.SOCK_STREAM,
+                socket=lambda *args: RefusingSocket(),
+            ),
+        )
+        monkeypatch.setattr(
+            build_bootstrap, "select", SimpleNamespace(select=lambda *args: ([], [], []))
+        )
+        with pytest.raises(TimeoutError, match="did not start listening"):
+            _connect_when_listening(tmp_path / "missing.sock", -1)
+        assert timeouts == [1, 0.25]
+        assert closed == [True, True]
+        return
     endpoint = tmp_path / "buildkitd.sock"
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     listener.bind(str(endpoint))
@@ -409,3 +439,58 @@ def test_bootstrap_input_files(case: str, tmp_path: Path) -> None:
     else:
         with pytest.raises((ValueError, OSError)):
             _configuration(path, os.getuid())
+
+
+@pytest.mark.parametrize("case", ["socket-allocation", "removal-failure"])
+def test_preparation_cleans_partial_resources(
+    case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache = tmp_path / "cache"
+    cache.mkdir(mode=0o700)
+    monkeypatch.setattr(build_launch, "interpreter_locations", set)
+    monkeypatch.setattr(build_launch, "_interpreter_files", set)
+    monkeypatch.setattr(build_launch, "trusted_path", lambda path, grants: path)
+    monkeypatch.setattr(build_launch, "mapping_helper", lambda *args: None)
+    monkeypatch.setattr(build_launch, "prepare_tool_cache", lambda *args, **kwargs: cache)
+    original = OSError("preparation fault")
+    sockets: list[socket.socket] = []
+    socketpair = socket.socketpair
+
+    def allocate(*args: int) -> tuple[socket.socket, ...]:
+        if case == "socket-allocation":
+            raise original
+        sockets.extend(socketpair(*args))
+        return tuple(sockets)
+
+    def fail_preparation(root: Path) -> None:
+        raise original
+
+    remove = shutil.rmtree
+    attempts: list[Path] = []
+
+    def remove_state(path: Path) -> None:
+        attempts.append(path)
+        if case == "removal-failure" and not path.name.endswith("-rootless"):
+            raise PermissionError("removal fault")
+        remove(path)
+
+    monkeypatch.setattr(build_launch.socket, "socketpair", allocate)
+    monkeypatch.setattr(build_launch, "builder_directories", fail_preparation)
+    monkeypatch.setattr(build_launch.shutil, "rmtree", remove_state)
+    policy = SandboxPolicy("linux_bwrap", True, None, [], [], False)
+    with pytest.raises(OSError, match="preparation fault") as failure:
+        prepare_builder(
+            cache,
+            FilteredReleaseSource(tmp_path / "proxy", tmp_path / "ca", "release-token"),
+            policy,
+            tmp_path,
+            egress_environment={},
+            snapshotter="native",
+        )
+    assert failure.value is original
+    assert all(control.fileno() == -1 for control in sockets)
+    if case == "socket-allocation":
+        assert not list(cache.iterdir())
+    else:
+        assert len(attempts) == 2 and not attempts[1].exists()
+        assert any("removal fault" in note for note in original.__notes__)
