@@ -294,14 +294,17 @@ def _harness_availability_core(harness: str) -> HarnessAvailability:
         return cursor_api_key_configured() or bool(os.environ.get("CURSOR_API_KEY"))
     if canonical == COPILOT_KEY:
         # In-process SDK (no binary to gate on). Ready with a stored or env GitHub
-        # token, a Databricks provider or credentialed profile, or a gh login.
+        # token, a selected model provider, a Databricks provider or credentialed
+        # profile, or a gh login.
         from omnigent.onboarding.copilot_auth import (
             COPILOT_BACKEND_GITHUB,
+            COPILOT_BACKEND_PROVIDER,
             COPILOT_TOKEN_ENV_VARS,
             copilot_backend,
             copilot_databricks_default_provider,
             copilot_github_host,
             copilot_github_token_configured,
+            copilot_selected_provider,
             gh_cli_github_token,
         )
 
@@ -309,6 +312,11 @@ def _harness_availability_core(harness: str) -> HarnessAvailability:
             os.environ.get(var) for var in COPILOT_TOKEN_ENV_VARS
         ):
             return True
+        if copilot_backend() == COPILOT_BACKEND_PROVIDER:
+            try:
+                return copilot_selected_provider() is not None
+            except OmnigentError:
+                return False
         try:
             if copilot_databricks_default_provider() is not None:
                 return True

@@ -717,6 +717,31 @@ def test_copilot_ready_via_default_databricks_provider(
     assert configured_harness_map()["copilot"] is True
 
 
+@pytest.mark.parametrize(("provider_name", "ready"), [("router", True), ("gone", False)])
+def test_copilot_ready_via_selected_compatible_provider(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, provider_name: str, ready: bool
+) -> None:
+    """copilot.backend: provider is ready only when it names a usable provider."""
+    _all_clis_installed(monkeypatch)
+    (tmp_path / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "providers": {
+                    "router": {
+                        "kind": "gateway",
+                        "openai": {
+                            "base_url": "https://llm.example.com/v1",
+                            "api_key_ref": "env:ROUTER_KEY",
+                        },
+                    }
+                },
+                "copilot": {"backend": "provider", "provider": provider_name},
+            }
+        )
+    )
+    assert configured_harness_map()["copilot"] is ready
+
+
 def test_copilot_ready_via_databricks_workspace_profile(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

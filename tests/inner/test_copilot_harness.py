@@ -31,6 +31,10 @@ def _clear_harness_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "HARNESS_COPILOT_AGENT_NAME",
         "HARNESS_COPILOT_GATEWAY",
         "HARNESS_COPILOT_DATABRICKS_PROFILE",
+        "HARNESS_COPILOT_PROVIDER_BASE_URL",
+        "HARNESS_COPILOT_PROVIDER_TYPE",
+        "HARNESS_COPILOT_PROVIDER_AUTH_COMMAND",
+        "HARNESS_COPILOT_PROVIDER_WIRE_API",
         "COPILOT_GITHUB_TOKEN",
         "GH_TOKEN",
         "GITHUB_TOKEN",
@@ -168,3 +172,25 @@ def test_build_executor_threads_gateway(monkeypatch: pytest.MonkeyPatch) -> None
     assert isinstance(executor, CopilotExecutor)
     assert executor._gateway is not None
     assert executor._github_token is None
+
+
+def test_build_executor_threads_compatible_provider(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HARNESS_COPILOT_PROVIDER_BASE_URL", "https://llm.example.com/v1")
+    monkeypatch.setenv("HARNESS_COPILOT_PROVIDER_TYPE", "openai")
+    monkeypatch.setenv("HARNESS_COPILOT_PROVIDER_AUTH_COMMAND", "printf %s fixture-key")
+    monkeypatch.setenv("HARNESS_COPILOT_PROVIDER_WIRE_API", "responses")
+    monkeypatch.setenv("GH_TOKEN", "gho_ambient")
+    executor = ch._build_copilot_executor()
+    assert isinstance(executor, CopilotExecutor)
+    assert executor._provider is not None
+    assert executor._provider.base_url == "https://llm.example.com/v1"
+    assert executor._provider.wire_api == "responses"
+    assert executor._gateway is None
+    assert executor._github_token is None
+
+
+def test_compatible_provider_without_credential_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HARNESS_COPILOT_PROVIDER_BASE_URL", "https://llm.example.com/v1")
+    monkeypatch.setenv("HARNESS_COPILOT_PROVIDER_TYPE", "openai")
+    with pytest.raises(RuntimeError, match="type or credential is missing"):
+        ch._resolve_provider_config()

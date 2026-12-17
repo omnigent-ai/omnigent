@@ -3083,6 +3083,7 @@ def _manage_copilot_harness() -> None:
         copilot_github_token_ref,
         copilot_sdk_installed,
         copilot_selected_databricks_provider,
+        copilot_selected_provider,
         copilot_token_removal_settings,
         gh_cli_github_token,
     )
@@ -3107,6 +3108,10 @@ def _manage_copilot_harness() -> None:
             effective = copilot_databricks_provider_for_default_model(config)
         except OmnigentError:
             picked = effective = None
+        try:
+            compatible = copilot_selected_provider(config)
+        except OmnigentError:
+            compatible = None
 
         rows: list[_HarnessMenuRow] = []
         if picked is not None:
@@ -3136,7 +3141,9 @@ def _manage_copilot_harness() -> None:
             rows.append(_HarnessMenuRow("Clear GitHub Enterprise host", action="clear_host"))
         rows.append(_HarnessMenuRow("← Back", action="back"))
 
-        if effective is not None:
+        if compatible is not None:
+            header = f"Copilot — using provider {compatible.name}"
+        elif effective is not None:
             header = f"Copilot — using Databricks (profile {effective.profile})"
             if picked is not None and token_set:
                 status = status or (
@@ -4018,6 +4025,7 @@ def _run_configure_harnesses_interactive() -> None:
         copilot_databricks_provider_for_default_model,
         copilot_github_token_configured,
         copilot_sdk_installed,
+        copilot_selected_provider,
     )
     from omnigent.onboarding.cursor_auth import cursor_api_key_configured
     from omnigent.onboarding.extra_install import extra_install_display
@@ -4501,7 +4509,15 @@ def _run_configure_harnesses_interactive() -> None:
             _copilot_dbx = copilot_databricks_provider_for_default_model(config)
         except OmnigentError:
             _copilot_dbx = None
-        if _copilot_dbx is not None:
+        try:
+            _copilot_provider = copilot_selected_provider(config)
+        except OmnigentError:
+            _copilot_provider = None
+        if _copilot_provider is not None:
+            rows.append(
+                (COPILOT_KEY, "Copilot", f"Provider · {_copilot_provider.name}", "ready", "")
+            )
+        elif _copilot_dbx is not None:
             rows.append(
                 (COPILOT_KEY, "Copilot", f"Databricks · {_copilot_dbx.profile}", "ready", "")
             )

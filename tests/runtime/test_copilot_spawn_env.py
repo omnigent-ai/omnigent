@@ -21,7 +21,7 @@ import pytest
 import yaml
 
 import omnigent.runtime.workflow as workflow_module
-from omnigent.errors import HarnessConfigurationError
+from omnigent.errors import HarnessConfigurationError, OmnigentError
 from omnigent.onboarding import copilot_auth, harness_readiness
 from omnigent.runtime.workflow import _build_copilot_spawn_env
 from omnigent.spec.types import (
@@ -312,23 +312,121 @@ def test_databricks_selection_rejects_github_model_id(
         _build_copilot_spawn_env(spec)
 
 
-def test_provider_auth_naming_key_provider_is_rejected(tmp_path: Path) -> None:
+_COMPATIBLE_PROVIDER = {
+    "kind": "gateway",
+    "anthropic": {
+        "base_url": "https://llm.example.com",
+        "api_key_ref": "env:ROUTER_KEY",
+        "models": {"default": "claude-sonnet-4-6"},
+    },
+    "openai": {
+        "base_url": "https://llm.example.com/v1",
+        "api_key_ref": "env:ROUTER_KEY",
+        "wire_api": "chat",
+        "models": {"default": "gpt-5-5"},
+    },
+}
+
+
+@pytest.mark.parametrize(
+    ("model", "base_url", "provider_type", "wire_api"),
+    [
+        ("claude-sonnet-4-6", "https://llm.example.com", "anthropic", None),
+        ("gpt-5-5", "https://llm.example.com/v1", "openai", "completions"),
+        (None, "https://llm.example.com/v1", "openai", "completions"),
+    ],
+    ids=["claude-model", "gpt-model", "provider-default"],
+)
+def test_provider_auth_naming_compatible_provider_routes_through_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str | None,
+    base_url: str,
+    provider_type: str,
+    wire_api: str | None,
+) -> None:
+    (tmp_path / "config.yaml").write_text(
+        yaml.safe_dump({"providers": {"router": _COMPATIBLE_PROVIDER}})
+    )
+    monkeypatch.setenv("ROUTER_KEY", "fixture-key")
+    monkeypatch.setenv("GH_TOKEN", "gho_ambient")
+    env = _build_copilot_spawn_env(_make_spec(model=model, auth=ProviderAuth(name="router")))
+    assert env["HARNESS_COPILOT_GATEWAY"] == ""
+    assert env["HARNESS_COPILOT_PROVIDER_BASE_URL"] == base_url
+    assert env["HARNESS_COPILOT_PROVIDER_TYPE"] == provider_type
+    assert env["HARNESS_COPILOT_PROVIDER_AUTH_COMMAND"] == "printf %s fixture-key"
+    assert env.get("HARNESS_COPILOT_PROVIDER_WIRE_API") == wire_api
+    assert env["HARNESS_COPILOT_MODEL"] == (model or "gpt-5-5")
+    assert "HARNESS_COPILOT_GITHUB_TOKEN" not in env
+
+
+def test_provider_without_the_model_family_is_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    openai_only = {"kind": "gateway", "openai": _COMPATIBLE_PROVIDER["openai"]}
+    (tmp_path / "config.yaml").write_text(yaml.safe_dump({"providers": {"router": openai_only}}))
+    monkeypatch.setenv("ROUTER_KEY", "fixture-key")
+    with pytest.raises(HarnessConfigurationError, match="no anthropic family"):
+        _build_copilot_spawn_env(
+            _make_spec(model="claude-sonnet-4-6", auth=ProviderAuth(name="router"))
+        )
+
+
+def test_provider_model_alias_resolves_to_concrete_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    aliased = {
+        "kind": "gateway",
+        "anthropic": {
+            "base_url": "https://llm.example.com",
+            "api_key_ref": "env:ROUTER_KEY",
+            "models": {"default": "sonnet", "sonnet": "claude-sonnet-4-6"},
+        },
+    }
+    (tmp_path / "config.yaml").write_text(yaml.safe_dump({"providers": {"router": aliased}}))
+    monkeypatch.setenv("ROUTER_KEY", "fixture-key")
+    env = _build_copilot_spawn_env(_make_spec(model=None, auth=ProviderAuth(name="router")))
+    assert env["HARNESS_COPILOT_MODEL"] == "claude-sonnet-4-6"
+    assert env["HARNESS_COPILOT_PROVIDER_TYPE"] == "anthropic"
+
+
+def test_setup_provider_choice_routes_through_named_provider(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     (tmp_path / "config.yaml").write_text(
         yaml.safe_dump(
             {
-                "providers": {
-                    "router": {
-                        "kind": "key",
-                        "openai": {"api_key": "env:ROUTER_KEY", "base_url": "https://example.com"},
-                    }
-                }
+                "providers": {"router": _COMPATIBLE_PROVIDER},
+                "copilot": {
+                    "github_token_ref": "env:GH_TOKEN",
+                    "backend": "provider",
+                    "provider": "router",
+                },
             }
         )
     )
-    with pytest.raises(
-        HarnessConfigurationError, match=r"only routes through .databricks. providers"
-    ):
-        _build_copilot_spawn_env(_make_spec(auth=ProviderAuth(name="router")))
+    monkeypatch.setenv("ROUTER_KEY", "fixture-key")
+    monkeypatch.setenv("GH_TOKEN", "gho_stored")
+    env = _build_copilot_spawn_env(_make_spec(model="claude-haiku-4-5", auth=None))
+    assert env["HARNESS_COPILOT_PROVIDER_TYPE"] == "anthropic"
+    assert env["HARNESS_COPILOT_MODEL"] == "claude-haiku-4-5"
+    assert "HARNESS_COPILOT_GITHUB_TOKEN" not in env
+
+
+def test_setup_provider_choice_naming_missing_provider_fails(tmp_path: Path) -> None:
+    (tmp_path / "config.yaml").write_text(
+        yaml.safe_dump({"copilot": {"backend": "provider", "provider": "gone"}})
+    )
+    with pytest.raises(OmnigentError, match=r"copilot\.provider"):
+        _build_copilot_spawn_env(_make_spec(auth=None))
+
+
+def test_provider_auth_naming_subscription_provider_is_rejected(tmp_path: Path) -> None:
+    (tmp_path / "config.yaml").write_text(
+        yaml.safe_dump({"providers": {"sub": {"kind": "subscription", "cli": "claude"}}})
+    )
+    with pytest.raises(HarnessConfigurationError, match=r"routes only through"):
+        _build_copilot_spawn_env(_make_spec(auth=ProviderAuth(name="sub")))
 
 
 def test_provider_auth_naming_missing_provider_is_rejected() -> None:
