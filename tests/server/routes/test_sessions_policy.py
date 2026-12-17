@@ -277,6 +277,30 @@ async def test_label_defaults_are_persisted_when_no_policy_applies(
     assert persisted.labels == {"review_state": "pending"}
 
 
+@pytest.mark.asyncio
+async def test_no_policy_fast_path_skips_the_existence_read_for_a_tool_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A result arrives after its tool ran, so the fast path doesn't re-read the session."""
+    monkeypatch.setattr(orchestration, "any_policies_apply", lambda **_kwargs: False)
+    reads: list[str] = []
+
+    @dataclass
+    class _CountingConversationStore(_FakeConversationStore):
+        def get_conversation(self, conversation_id: str, **_kwargs: object) -> None:
+            reads.append(conversation_id)
+
+    loaded = _FakeConversationStore().get_conversation("sess_1")
+    ctx = EvaluationContext(phase=Phase.TOOL_RESULT, content={}, tool_name="tool")
+
+    _engine, result = await _evaluate_policy_with_fresh_engine(
+        "sess_1", _make_spec_no_guardrails(), _CountingConversationStore(), loaded, ctx
+    )
+
+    assert result.action == PolicyAction.ALLOW
+    assert reads == []
+
+
 # The SQL store takes 32-char hex ids.
 _LABELLED_SESSION = "9f1c2e3d4a5b6c7d8e9f0a1b2c3d4e5f"
 _LABELLED_AGENT = "d8bcd98f49134936af9546041ce5a555"

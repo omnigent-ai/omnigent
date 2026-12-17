@@ -12811,8 +12811,10 @@ async def _evaluate_policy_with_fresh_engine(
     ) and not (spec.guardrails and spec.guardrails.labels):
         # With no policies the engine allows and writes nothing, so its state is unused.
         # The full build refuses a session deleted after the caller loaded it
-        # (builder's "disappeared" check); keep that one existence read, loading no labels.
-        if (
+        # (builder's "disappeared" check); keep that one existence read, loading no labels,
+        # before anything runs. A result arrives after its tool ran, so refusing it
+        # protects nothing and that phase skips the read.
+        if ctx.phase != Phase.TOOL_RESULT and (
             await asyncio.to_thread(conversation_store.get_conversation, session_id, label_keys=())
             is None
         ):
