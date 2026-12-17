@@ -1310,7 +1310,12 @@ Cross-harness journeys:
   refuses a provider an organization policy disallows with
   `modelProviderPolicyConflict`, recovered the same way under the required provider;
   `tests/harnesses/codex_native/test_codex_native.py::test_preload_codex_thread_retries_provider_refusal_once`
-  covers both refusals. Fresh launches
+  covers both refusals. When the requirements change while the app-server runs,
+  Codex refuses the loaded thread's input under the same provider name; the next
+  ensure replaces that app-server, so a resent message cold-resumes the thread.
+  `tests/inner/test_codex_native_executor.py::test_configuration_refusal_retains_input_without_changing_routing`
+  and `tests/runner/test_app_sessions_native_wake_forwarders.py::test_auto_create_codex_terminal_recovers_without_restarting_healthy_session`
+  cover that. Fresh launches
   read Codex's effective provider at app-server start and hand it to the TUI,
   whose thread Codex would otherwise refuse to run;
   `tests/harnesses/codex_native/app_server/test_startup.py::test_start_pins_the_terminal_to_codex_effective_model_provider`
