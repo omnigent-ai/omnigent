@@ -595,6 +595,7 @@ class ServerInfoResponse(BaseModel):
     sibling_other_project_standalone: bool = False
     # ``/v1/memory`` is mounted and enabled; the runner offers the memory_* tools only then.
     memory: bool = False
+    memory_search: bool = False
     branding: BrandingInfo
     picker: PickerInfo = PickerInfo()
 
@@ -3565,6 +3566,7 @@ def create_app(
     app.state.background_title_coordinator = background_title_coordinator
     app.state.host_registry = host_registry
     app.state.host_sharded = host_sharded
+    app.state.user_settings_store = user_settings_store
     from omnigent.db.db_models import current_workspace_id
     from omnigent.planes.api import TurnDelivery, TurnDeliveryRequest
     from omnigent.planes.inprocess import InProcessSessionEvents, InProcessTurnDelivery
@@ -5306,6 +5308,7 @@ def create_app(
                 "session_archive_runner_checks": True,
                 "sibling_other_project_standalone": True,
                 "memory": app.state.memory_available(),
+                "memory_search": app.state.memory_search_available(),
                 "automations_enabled": automations_enabled,
                 "inbox_items_available": app.state.inbox_items_available(),
                 "inbox_mark_all_read": app.state.inbox_items_available(),
@@ -5755,6 +5758,7 @@ def create_app(
                 auth_provider=auth_provider,
                 conversation_store=conversation_store,
                 permission_store=permission_store,
+                user_settings_store=user_settings_store,
             ),
             prefix="/v1",
             tags=["memory"],
@@ -5807,7 +5811,12 @@ def create_app(
 
     if user_settings_store is not None:
         app.include_router(
-            create_user_settings_router(user_settings_store, auth_provider),
+            create_user_settings_router(
+                user_settings_store,
+                auth_provider,
+                conversation_store=conversation_store,
+                permission_store=permission_store,
+            ),
             prefix="/v1",
             tags=["settings"],
         )

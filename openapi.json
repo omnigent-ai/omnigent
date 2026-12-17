@@ -5477,6 +5477,21 @@
         "title": "MCPServerSummary",
         "type": "object"
       },
+      "ManagedMemorySettings": {
+        "additionalProperties": false,
+        "description": "The caller's workspace-wide choice, independent of service availability.",
+        "properties": {
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "enabled"
+        ],
+        "title": "ManagedMemorySettings",
+        "type": "object"
+      },
       "MarkAllReadRequest": {
         "additionalProperties": false,
         "description": "Body for `POST /v1/inbox/items/mark-read`.\n\n`agent_id` limits the mark to one posting agent's items, as the web\nInbox does on that agent's tab. Each call marks one bounded batch; pass the\nreply's `next_cursor` as `after` until it is `null`.",
@@ -5856,6 +5871,116 @@
         "title": "McpToolsResponse",
         "type": "object"
       },
+      "MemoryBatchDeleteByIdRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "entry_ids": {
+            "items": {
+              "maxLength": 255,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 100,
+            "minItems": 1,
+            "title": "Entry Ids",
+            "type": "array"
+          }
+        },
+        "required": [
+          "entry_ids"
+        ],
+        "title": "MemoryBatchDeleteByIdRequest",
+        "type": "object"
+      },
+      "MemoryBatchDeleteByIdResult": {
+        "properties": {
+          "entry_id": {
+            "title": "Entry Id",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "deleted",
+              "missing",
+              "failed"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "entry_id",
+          "status"
+        ],
+        "title": "MemoryBatchDeleteByIdResult",
+        "type": "object"
+      },
+      "MemoryBatchDeleteRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "paths": {
+            "items": {
+              "maxLength": 512,
+              "type": "string"
+            },
+            "maxItems": 100,
+            "minItems": 1,
+            "title": "Paths",
+            "type": "array"
+          }
+        },
+        "required": [
+          "paths"
+        ],
+        "title": "MemoryBatchDeleteRequest",
+        "type": "object"
+      },
+      "MemoryBatchDeleteResponse": {
+        "properties": {
+          "results": {
+            "items": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/MemoryBatchDeleteResult"
+                },
+                {
+                  "$ref": "#/components/schemas/MemoryBatchDeleteByIdResult"
+                }
+              ]
+            },
+            "title": "Results",
+            "type": "array"
+          }
+        },
+        "required": [
+          "results"
+        ],
+        "title": "MemoryBatchDeleteResponse",
+        "type": "object"
+      },
+      "MemoryBatchDeleteResult": {
+        "properties": {
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "deleted",
+              "missing",
+              "failed"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "status"
+        ],
+        "title": "MemoryBatchDeleteResult",
+        "type": "object"
+      },
       "MemoryDeleteResponse": {
         "description": "Response of `DELETE /v1/memory/entry`.",
         "properties": {
@@ -5875,7 +6000,7 @@
         "properties": {
           "entries": {
             "items": {
-              "$ref": "#/components/schemas/MemoryEntryResponse"
+              "$ref": "#/components/schemas/SelectableMemoryEntry"
             },
             "title": "Entries",
             "type": "array"
@@ -5945,7 +6070,7 @@
         "description": "One ranked search result.",
         "properties": {
           "entry": {
-            "$ref": "#/components/schemas/MemoryEntryResponse"
+            "$ref": "#/components/schemas/SelectableMemoryEntry"
           },
           "score": {
             "format": "double",
@@ -8681,6 +8806,59 @@
         "title": "ScheduledTaskRunStatsDay",
         "type": "object"
       },
+      "SelectableMemoryEntry": {
+        "properties": {
+          "content": {
+            "title": "Content",
+            "type": "string"
+          },
+          "created_at": {
+            "format": "int64",
+            "title": "Created At",
+            "type": "integer"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
+          "entry_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Entry Id"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "int64",
+            "title": "Updated At",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "path",
+          "content",
+          "description",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "SelectableMemoryEntry",
+        "type": "object"
+      },
       "SendCommentsRequest": {
         "description": "Request body for `POST .../comments/send`.",
         "properties": {
@@ -8867,6 +9045,11 @@
           "memory": {
             "default": false,
             "title": "Memory",
+            "type": "boolean"
+          },
+          "memory_search": {
+            "default": false,
+            "title": "Memory Search",
             "type": "boolean"
           },
           "move_to_managed_sandbox": {
@@ -21835,6 +22018,55 @@
         ]
       }
     },
+    "/v1/memory/entries:batchDelete": {
+      "post": {
+        "operationId": "batch_delete_entries_v1_memory_entries_batchDelete_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/MemoryBatchDeleteRequest"
+                  },
+                  {
+                    "$ref": "#/components/schemas/MemoryBatchDeleteByIdRequest"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemoryBatchDeleteResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Batch Delete Entries",
+        "tags": [
+          "memory"
+        ]
+      }
+    },
     "/v1/memory/entry": {
       "delete": {
         "operationId": "delete_entry_v1_memory_entry_delete",
@@ -31076,6 +31308,66 @@
         "summary": "Fork Session",
         "tags": [
           "sessions"
+        ]
+      }
+    },
+    "/v1/settings/managed-memory": {
+      "get": {
+        "operationId": "get_managed_memory_v1_settings_managed_memory_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagedMemorySettings"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Managed Memory",
+        "tags": [
+          "settings"
+        ]
+      },
+      "put": {
+        "operationId": "save_managed_memory_v1_settings_managed_memory_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ManagedMemorySettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagedMemorySettings"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Save Managed Memory",
+        "tags": [
+          "settings"
         ]
       }
     },

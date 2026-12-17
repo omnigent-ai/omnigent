@@ -2848,6 +2848,78 @@ async def test_auto_create_claude_terminal_turns_its_own_memory_off_with_omnigen
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("preset", [None, "0", "1"])
+@pytest.mark.parametrize("feature_off", [False, True])
+async def test_claude_launch_opt_out_matches_feature_off(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    preset: str | None,
+    feature_off: bool,
+) -> None:
+    from omnigent.spec.skill_sources import FRAMEWORK_SKILLS_DIR
+
+    monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "root")
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-config"))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    if preset is None:
+        monkeypatch.delenv("CLAUDE_CODE_DISABLE_AUTO_MEMORY", raising=False)
+    else:
+        monkeypatch.setenv("CLAUDE_CODE_DISABLE_AUTO_MEMORY", preset)
+    note = tmp_path / "claude-config" / "projects" / "project" / "memory" / "note.md"
+    note.parent.mkdir(parents=True)
+    note.write_text("A local note")
+    bundle = tmp_path / "bundle"
+    stale_skill = bundle / "skills" / "import-memory"
+    stale_skill.parent.mkdir(parents=True)
+    stale_skill.symlink_to(FRAMEWORK_SKILLS_DIR / "import-memory", target_is_directory=True)
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.forwarder.supervise_forwarder", _no_op_forwarder
+    )
+    paths: list[str] = []
+    relay: list[dict[str, Any]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        if request.url.path == "/v1/settings/managed-memory":
+            return httpx.Response(200, json={"enabled": False})
+        if request.url.path == "/v1/info":
+            return httpx.Response(200, json={"memory": True})
+        return httpx.Response(200, json={"labels": {}})
+
+    async def ensure(_session: str, **kwargs: Any) -> None:
+        relay.append(kwargs)
+
+    captured: dict[str, Any] = {}
+    await _auto_create_claude_terminal(
+        "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6",
+        _RecordingClaudeRegistry(captured),
+        lambda _sid, _evt: None,
+        server_client=httpx.AsyncClient(
+            base_url="http://test-server", transport=httpx.MockTransport(respond)
+        ),
+        agent_spec=AgentSpec(
+            spec_version=1,
+            memory_preference_available=not feature_off,
+            tool_groups=ToolGroupsConfig(memory=not feature_off),
+        ),
+        bundle_dir=bundle,
+        ensure_comment_relay=ensure,
+    )
+    assert "CLAUDE_CODE_DISABLE_AUTO_MEMORY" not in captured["spec"].env
+    prompt = _fresh_claude_startup_prompt(captured["spec"].args)
+    assert "## Long-term memory" not in prompt
+    assert "Claude Code's own memory" not in prompt
+    assert "/v1/memory/entries" not in paths
+    assert not stale_skill.exists()
+    if feature_off:
+        assert relay == []
+    else:
+        assert relay[0]["memory_suppressed"] is True
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("server_memory", "spec_memory", "offered"),
     [(True, True, True), (False, True, False), (True, False, False)],

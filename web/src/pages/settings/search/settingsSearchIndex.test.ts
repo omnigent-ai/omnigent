@@ -65,6 +65,7 @@ const SHOWN: SettingsAvailability = {
   projectKanban: true,
   sessionTitleInstructions: true,
   proactiveAgent: true,
+  memory: true,
   pullRequestsV2: true,
   githubReadBudget: true,
 };
@@ -84,6 +85,7 @@ const HIDDEN: SettingsAvailability = {
   projectKanban: false,
   sessionTitleInstructions: false,
   proactiveAgent: false,
+  memory: false,
   pullRequestsV2: false,
   githubReadBudget: false,
 };
@@ -278,6 +280,17 @@ describe("availability", () => {
     expect(settingsSearchTargets([STEER], SECTIONS, HIDDEN).map((target) => target.key)).toEqual([
       "fixture.steer",
     ]);
+  });
+
+  it("offers managed memory in search only when available", () => {
+    const sections = [{ id: "managed-memory", label: "Managed memory" }] as const;
+    const offered = (availability: SettingsAvailability) =>
+      searchSettings(
+        "managed memory",
+        settingsSearchTargets(SETTINGS_ENTRIES, sections, availability),
+      ).map((result) => result.target.key);
+    expect(offered(SHOWN)).toContain("managed-memory");
+    expect(offered(HIDDEN)).not.toContain("managed-memory");
   });
 
   // The rows the page renders only where the build or server offers them, each by its own
