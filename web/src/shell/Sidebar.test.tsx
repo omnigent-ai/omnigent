@@ -561,10 +561,19 @@ describe("Sidebar session list", () => {
     const lead = conv("lead_session", "claude-native-ui", {
       project_id: projectId,
       labels: { "omnigent.project_identity_id": "00000000000000000000000000000001" },
+      family: { id: "team", representative_id: "lead_session", pinned: false },
     });
-    const ordinary = conv("ordinary_session", "codex-native-ui", { project_id: projectId });
+    const ordinary = conv("ordinary_session", "codex-native-ui", {
+      project_id: projectId,
+      family: { id: "ordinary", representative_id: "ordinary_session", pinned: false },
+    });
+    const child = (parent: Conversation) =>
+      conv(parent.id + "_child", "codex-native-ui", {
+        project_id: projectId,
+        family: parent.family,
+      });
     const personal = conv("personal_session", "codex-native-ui", { labels: roleLabels });
-    mockConversations([role, lead, ordinary, personal]);
+    mockConversations([role, lead, child(lead), ordinary, child(ordinary), personal]);
     let roleName = "Reviewer";
     let projectEnabled = true;
     let unavailable = false;
@@ -604,7 +613,10 @@ describe("Sidebar session list", () => {
     const row = (title: string) => screen.getByText(title).closest("li")!;
     const rowAvatar = () => within(row("Review work")).getByTestId("factory-avatar");
     await waitFor(() => expect(rowAvatar()).toHaveTextContent("R"));
-    expect(within(row(lead.id)).getByTestId("factory-avatar")).toHaveTextContent("L");
+    // The old reviewer session stays visible. Only the current Lead's family belongs in Team.
+    await waitFor(() => expect(screen.queryByText(lead.id)).toBeNull());
+    expect(screen.queryByText(child(lead).id)).toBeNull();
+    expect(screen.getByText(child(ordinary).id)).toBeVisible();
     for (const session of [ordinary, personal]) {
       expect(within(row(session.id)).queryByTestId("factory-avatar")).not.toBeInTheDocument();
     }

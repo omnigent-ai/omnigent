@@ -1,6 +1,6 @@
 // The open session's sidebar row, for when no loaded list page holds it.
 
-import { type QueryClient, useQuery, useQueryClient } from "@tanstack/react-query";
+import { type Query, type QueryClient, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useSyncExternalStore } from "react";
 import type { Conversation } from "@/hooks/useConversations";
 import { authenticatedFetch } from "@/lib/identity";
@@ -21,7 +21,11 @@ export function sessionReadSucceeded(queryClient: QueryClient, id: string | null
   const query = queryClient
     .getQueryCache()
     .find({ queryKey: ["conversation-backfill", id], exact: true });
-  return query !== undefined && sessionReadOutcomes.get(query) === true;
+  return query !== undefined && sessionQueryReadSucceeded(query);
+}
+
+export function sessionQueryReadSucceeded(query: Query): boolean {
+  return sessionReadOutcomes.get(query) === true;
 }
 
 /**

@@ -89,7 +89,7 @@ export function useTicketSessionRow(sessionId: string | null) {
 }
 
 /** A refusal or a deletion; a transient failure isn't one. */
-function sessionDenied(row: unknown, error: unknown): boolean {
+export function sessionDenied(row: unknown, error: unknown): boolean {
   return row === null || (error instanceof Error && /^40[13]\b/.test(error.message));
 }
 
