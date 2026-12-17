@@ -171,6 +171,7 @@ import {
   type SaveStatus,
   detectLang,
   hasNoTextDiff,
+  hasPreviewSourceToggle,
   isBinaryPath,
   isImageFile,
   isMarkdownTooLargeForPreview,
@@ -179,7 +180,6 @@ import {
   type PreviewableViewMode,
   resolveFileViewMode,
   isModelFile,
-  isNotebookPath,
   isPdfFile,
   openHtmlArtifactInNewTab,
 } from "./codeViewerHelpers";
@@ -1567,13 +1567,10 @@ function FileViewerBody({
     }
   }
   // Vega-Lite files preview as a chart, like notebooks: preview or JSON source.
-  const isChartFile = isFeatureEnabled(useServerInfo(), "vega_lite_charts") && isVegaLitePath(path);
-  const isPreviewable =
-    (lang === "markdown" && !markdownPreviewFallback) ||
-    lang === "html" ||
-    isNotebookPath(path) ||
-    isDataTablePath(path) ||
-    isChartFile;
+  const chartsEnabled = isFeatureEnabled(useServerInfo(), "vega_lite_charts");
+  const isChartFile = chartsEnabled && isVegaLitePath(path);
+  const togglesPreviewSource = hasPreviewSourceToggle(path, { chartsEnabled });
+  const isPreviewable = (lang === "markdown" && !markdownPreviewFallback) || togglesPreviewSource;
   // Images and PDFs render through CodeViewer's own viewers regardless of view
   // mode; they have no source/diff representation, so diff is suppressed for
   // them (Monaco would otherwise render the base64 payload as garbage text).
@@ -2164,11 +2161,7 @@ function FileViewerBody({
       icon: activeMode.icon,
       options: offeredModes,
     });
-  } else if (
-    !projectFallback &&
-    (lang === "html" || isNotebookPath(path) || isDataTablePath(path) || isChartFile) &&
-    viewMode !== "diff"
-  ) {
+  } else if (!projectFallback && togglesPreviewSource && viewMode !== "diff") {
     // HTML, notebooks, data tables and charts have no rich-text editor — a single
     // toggle flips preview ↔ source.
     toolbarActions.push({
