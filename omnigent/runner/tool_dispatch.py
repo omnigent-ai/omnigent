@@ -6688,7 +6688,7 @@ def _project_api_item(
         content field before the window is taken.
     :returns: A compact dict — ``{type, tool, args}`` for tool calls,
         ``{type, output}`` for tool results, ``{type, role, text}`` for
-        messages.
+        messages, ``{type, code, message}`` for errors.
     """
     itype = _optional_string(item.get("type"))
     if itype == "function_call":
@@ -6714,6 +6714,16 @@ def _project_api_item(
             "role": _optional_string(item.get("role")),
             "text": _truncate_activity(
                 _text_from_api_content(item.get("content")),
+                max_chars=max_chars,
+                offset_chars=offset_chars,
+            ),
+        }
+    if itype == "error":
+        return {
+            "type": "error",
+            "code": _optional_string(item.get("code")),
+            "message": _truncate_activity(
+                _optional_string(item.get("message")),
                 max_chars=max_chars,
                 offset_chars=offset_chars,
             ),
