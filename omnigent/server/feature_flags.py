@@ -103,6 +103,7 @@ class Feature(StrEnum):
     TRANSIENT_ERROR_RETRIES = "transient_error_retries"
     SCHEDULED_RUN_SANDBOX_CLEANUP = "scheduled_run_sandbox_cleanup"
     INBOX_SUBAGENT_READ_ONLY = "inbox_subagent_read_only"
+    PULL_REQUEST_SUMMARY_READS = "pull_request_summary_reads"
 
 
 class FeatureIntent(StrEnum):
@@ -166,6 +167,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="server",
         review_by_release="0.32.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.PULL_REQUEST_SUMMARY_READS,
+        description=(
+            "Keep a compact PR summary on every PR write and list sessions from it. Enable "
+            "only once every server sharing the database runs a release that has this flag"
+        ),
+        owner="server",
+        review_by_release="0.33.0",
         frontend_visible=False,
         default_enabled=False,
     ),
