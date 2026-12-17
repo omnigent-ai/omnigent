@@ -8,7 +8,7 @@ import type { PullRequestAssociation } from "@/newPullRequestPage/hooks/usePullR
 import { sessionPullRequestsKey } from "@/newPullRequestPage/hooks/useSessionPullRequests";
 import { authenticatedFetch } from "@/lib/identity";
 
-import { useSubAgentPullRequests } from "./useSubAgentPullRequests";
+import { type SubAgentReadOrigin, useSubAgentPullRequests } from "./useSubAgentPullRequests";
 
 vi.mock("@/lib/identity", () => ({ authenticatedFetch: vi.fn() }));
 
@@ -76,12 +76,19 @@ function installServer() {
   });
 }
 
-function renderJoined(own: PullRequestAssociation[] = [pr(1)], listVisible = true) {
+function renderJoined(
+  own: PullRequestAssociation[] = [pr(1)],
+  listVisible = true,
+  origin: SubAgentReadOrigin = "list",
+) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const wrapper = ({ children }: PropsWithChildren) => (
     <QueryClientProvider client={client}>{children}</QueryClientProvider>
   );
-  const hook = renderHook(() => useSubAgentPullRequests(PARENT, own, listVisible), { wrapper });
+  const hook = renderHook(
+    (source: SubAgentReadOrigin) => useSubAgentPullRequests(PARENT, own, listVisible, source),
+    { wrapper, initialProps: origin },
+  );
   return { client, ...hook };
 }
 
@@ -110,6 +117,29 @@ afterEach(() => {
 });
 
 describe("useSubAgentPullRequests freshness", () => {
+  it("checks a PR opened outside the list once and resumes polling on the list", async () => {
+    server.descendants = [{ id: "child-a", parent_session_id: PARENT, depth: 1 }];
+    server.lists.set("child-a", [pr(7)]);
+    const { client, result, rerender } = renderJoined([pr(1)], true, "open");
+    await waitFor(() => expect(result.current?.settled).toBe(true));
+    expect(urls(result.current)).toEqual([1, 7]);
+
+    await act(async () => vi.advanceTimersByTimeAsync(60_001));
+    // Just the tree and the child's list, even if the requested PR was not found.
+    expect(authenticatedFetch).toHaveBeenCalledTimes(2);
+
+    server.lists.set("child-a", [pr(8)]);
+    await act(() => client.invalidateQueries({ queryKey: sessionPullRequestsKey("child-a") }));
+    await waitFor(() => expect(urls(result.current)).toEqual([1, 8]));
+
+    rerender("list");
+    server.descendants.push({ id: "child-b", parent_session_id: PARENT, depth: 1 });
+    server.lists.set("child-a", [pr(9)]);
+    server.lists.set("child-b", [pr(10)]);
+    await act(async () => vi.advanceTimersByTimeAsync(30_001));
+    await waitFor(() => expect(urls(result.current)).toEqual([1, 9, 10]));
+  });
+
   it("shows a PR a background sub-agent adds after one poll, with no child panel mounted", async () => {
     server.descendants = [{ id: "child-a", parent_session_id: PARENT, depth: 1, title: "x:a" }];
     server.lists.set("child-a", []);
