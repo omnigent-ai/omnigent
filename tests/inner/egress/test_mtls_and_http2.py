@@ -1,0 +1,1601 @@
+"""Unit tests for parent-held mTLS credentials, scoped CIDRs, and HTTP/2 + gRPC MITM."""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import os
+import socket
+import ssl
+import tarfile
+from pathlib import Path
+
+import h2.config
+import h2.connection
+import h2.errors
+import h2.events
+import pytest
+
+from omnigent.errors import OmnigentError
+from omnigent.inner.claude_model_access import ClaudeModelAccess
+from omnigent.inner.credential_proxy import (
+    CredentialSourceUnavailable,
+    MtlsContextProvider,
+    MtlsIdentityRule,
+    prepare_credential_proxy_runtime,
+)
+from omnigent.inner.datamodel import (
+    CredentialProxyEntry,
+    CredentialProxySpec,
+    CredentialSourceSpec,
+    MtlsCredentialEntry,
+)
+from omnigent.inner.egress import controller
+from omnigent.inner.egress.ca import ensure_ca, ensure_ca_bundle
+from omnigent.inner.egress.http2 import (
+    H2RequestRejected,
+    build_h2_error_response,
+    parse_h2_authority,
+    validate_h2_request_headers,
+)
+from omnigent.inner.egress.proxy import EgressProxy
+from omnigent.inner.egress.rules import parse_rules
+from omnigent.inner.sandbox import SandboxPolicy, protect_trust_anchor_source
+from omnigent.runner._entry import _apply_host_credential_sources
+from omnigent.server.bundles import validate_agent_bundle
+from omnigent.spec.parser import _parse_credential_proxy, _parse_os_env_sandbox
+from tests._helpers.egress_ca import prepare_isolated_egress_ca
+from tests._helpers.egress_mtls import (
+    generate_mtls_ca,
+    h2_client_exchange,
+    issue_mtls_leaf,
+    peer_common_name,
+    resolve_to_ips,
+    write_combined_pem,
+)
+
+
+def _make_bundle(yaml_text: str) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        data = yaml_text.encode("utf-8")
+        info = tarfile.TarInfo(name="config.yaml")
+        info.size = len(data)
+        tar.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def _https_connect_request(
+    proxy_port: int,
+    connect_target: str,
+    server_hostname: str,
+    ca_bundle_path: Path,
+    request: bytes,
+) -> bytes:
+    sock = socket.create_connection(("127.0.0.1", proxy_port), timeout=10)
+    try:
+        sock.sendall(
+            f"CONNECT {connect_target} HTTP/1.1\r\nHost: {connect_target}\r\n\r\n".encode()
+        )
+        head = b""
+        while b"\r\n\r\n" not in head:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            head += chunk
+        if not head.startswith(b"HTTP/1.1 200"):
+            return head
+        ctx = ssl.create_default_context(cafile=str(ca_bundle_path))
+        ctx.set_alpn_protocols(["http/1.1"])
+        tls = ctx.wrap_socket(sock, server_hostname=server_hostname)
+        try:
+            tls.sendall(request)
+            out = bytearray()
+            while chunk := tls.recv(4096):
+                out.extend(chunk)
+            return bytes(out)
+        finally:
+            tls.close()
+    finally:
+        sock.close()
+
+
+def _plain_http_proxy_request(proxy_port: int, request: bytes) -> bytes:
+    sock = socket.create_connection(("127.0.0.1", proxy_port), timeout=10)
+    try:
+        sock.sendall(request)
+        out = bytearray()
+        while chunk := sock.recv(4096):
+            out.extend(chunk)
+        return bytes(out)
+    finally:
+        sock.close()
+
+
+# ------------------------------------------------------------------
+# 1. Policy & parser validation
+# ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("backend", ["linux_bwrap", "darwin_seatbelt"])
+def test_parser_accepts_mtls_on_both_backends(backend: str) -> None:
+    raw = {
+        "type": backend,
+        "egress_rules": [
+            "POST cache.internal.example.com:444/build.bazel.remote.asset.v1.Fetch/**",
+            "GET api.internal.example.com/api/v1/**",
+        ],
+        "credential_proxy": [
+            {
+                "type": "mtls",
+                "target": "cache.internal.example.com:444",
+                "cert_file": "/etc/example/client.crt",
+                "key_file": "/etc/example/client.key",
+                "ca_file": "/etc/example/upstream-ca.pem",
+                "allowed_cidrs": ["10.0.0.0/8"],
+            },
+            {
+                "type": "mtls",
+                "target": "api.internal.example.com",
+                "cert_file": "/etc/example/combined.pem",
+            },
+        ],
+    }
+    spec = _parse_os_env_sandbox(raw)
+    assert spec is not None
+    assert spec.credential_proxy is not None
+    assert len(spec.credential_proxy.mtls) == 2
+
+    first, second = spec.credential_proxy.mtls
+    assert first == MtlsCredentialEntry(
+        host="cache.internal.example.com",
+        port=444,
+        cert_file="/etc/example/client.crt",
+        key_file="/etc/example/client.key",
+        ca_file="/etc/example/upstream-ca.pem",
+        allowed_cidrs=("10.0.0.0/8",),
+    )
+    assert second == MtlsCredentialEntry(
+        host="api.internal.example.com",
+        port=443,
+        cert_file="/etc/example/combined.pem",
+        key_file=None,
+        ca_file=None,
+        allowed_cidrs=(),
+    )
+
+
+def test_parser_mtls_allows_same_host_different_ports_and_rejects_duplicate() -> None:
+    parsed = _parse_credential_proxy(
+        [
+            {"type": "mtls", "target": "svc.example.com:443", "cert_file": "/etc/a.crt"},
+            {"type": "mtls", "target": "svc.example.com:444", "cert_file": "/etc/b.crt"},
+        ]
+    )
+    assert parsed is not None
+    assert [(m.host, m.port) for m in parsed.mtls] == [
+        ("svc.example.com", 443),
+        ("svc.example.com", 444),
+    ]
+
+    with pytest.raises(OmnigentError, match="more than once"):
+        _parse_credential_proxy(
+            [
+                {"type": "mtls", "target": "svc.example.com", "cert_file": "/etc/a.crt"},
+                {"type": "mtls", "target": "svc.example.com:443", "cert_file": "/etc/b.crt"},
+            ]
+        )
+
+
+@pytest.mark.parametrize(
+    "bad_entry",
+    [
+        {"type": "mtls", "target": "svc.example.com"},
+        {"type": "mtls", "target": "svc.example.com", "cert_file": "relative/client.crt"},
+        {"type": "mtls", "target": "*.example.com:444", "cert_file": "/etc/client.crt"},
+        {"type": "mtls", "target": "svc.example.com:0", "cert_file": "/etc/client.crt"},
+        {"type": "mtls", "target": "svc.example.com:70000", "cert_file": "/etc/client.crt"},
+        {
+            "type": "mtls",
+            "target": "svc.example.com",
+            "cert_file": "/etc/client.crt",
+            "identity": "named",
+        },
+        {
+            "type": "mtls",
+            "target": "svc.example.com",
+            "identity": "named",
+            "key_file": "/etc/client.key",
+        },
+        {"type": "mtls", "target": "svc.example.com", "identity": "../escape"},
+        {
+            "type": "mtls",
+            "target": "svc.example.com",
+            "cert_file": "/etc/client.crt",
+            "source": {"env": "TOKEN"},
+        },
+    ],
+)
+def test_parser_rejects_invalid_mtls_entries(bad_entry: dict[str, object]) -> None:
+    with pytest.raises(OmnigentError):
+        _parse_credential_proxy([bad_entry])
+
+
+@pytest.mark.parametrize(
+    "blocked_cidr",
+    [
+        "127.0.0.0/8",
+        "::1/128",
+        "169.254.0.0/16",
+        "169.254.0.0/15",
+        "169.254.169.254/32",
+        "168.63.129.16/32",
+        "100.100.100.200/32",
+        "fd00:ec2::/32",
+        "0.0.0.0/8",
+        "0.0.0.0/0",
+        "::/0",
+        "224.0.0.0/4",
+        "::ffff:10.0.0.0/104",
+    ],
+)
+def test_parser_mtls_allowed_cidrs_rejects_blocked_and_imds_ranges(blocked_cidr: str) -> None:
+    with pytest.raises(OmnigentError, match="blocked or unrestricted"):
+        _parse_credential_proxy(
+            [
+                {
+                    "type": "mtls",
+                    "target": "cache.internal.example.com:444",
+                    "cert_file": "/etc/client.crt",
+                    "allowed_cidrs": [blocked_cidr],
+                }
+            ]
+        )
+
+
+def test_uploaded_bundle_rejects_literal_mtls_paths_and_resolves_host_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    literal_yaml = """
+spec_version: 1
+name: mtls-literal
+executor:
+  type: claude_sdk
+os_env:
+  sandbox:
+    type: linux_bwrap
+    egress_rules:
+      - "POST cache.internal.example.com:444/pkg.Svc/**"
+    credential_proxy:
+      - type: mtls
+        target: cache.internal.example.com:444
+        cert_file: /etc/secret/client.crt
+        key_file: /etc/secret/client.key
+"""
+    with pytest.raises(OmnigentError, match="uploaded agent bundle may not declare host path"):
+        validate_agent_bundle(_make_bundle(literal_yaml), enforce_handler_allowlist=True)
+
+    identity_yaml = """
+spec_version: 1
+name: mtls-named
+executor:
+  type: claude_sdk
+os_env:
+  sandbox:
+    type: linux_bwrap
+    egress_rules:
+      - "POST cache.internal.example.com:444/pkg.Svc/**"
+    credential_proxy:
+      - type: mtls
+        target: cache.internal.example.com:444
+        identity: remote-cache
+"""
+    spec = validate_agent_bundle(_make_bundle(identity_yaml), enforce_handler_allowlist=True)
+    assert spec.os_env is not None and spec.os_env.sandbox is not None
+    assert spec.os_env.sandbox.credential_proxy is not None
+    assert spec.os_env.sandbox.credential_proxy.mtls[0].identity == "remote-cache"
+    assert spec.os_env.sandbox.credential_proxy.mtls[0].cert_file is None
+
+    # Unresolved identity must fail closed if the runtime tries to prepare it directly.
+    with pytest.raises(ValueError, match="was not resolved"):
+        prepare_credential_proxy_runtime(spec.os_env.sandbox.credential_proxy, parent_env={})
+
+    config_home = tmp_path / "config-home"
+    config_home.mkdir()
+    config_file = config_home / "config.yaml"
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(config_home))
+
+    # Missing host identity fails closed.
+    config_file.write_text("runner: {}\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="not configured on this host"):
+        _apply_host_credential_sources(spec)
+
+    # Host identity without explicit targets is rejected so bundles cannot redirect host certs.
+    config_file.write_text(
+        """
+runner:
+  credential_sources:
+    mtls:
+      remote-cache:
+        cert_file: /opt/certs/client.crt
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match=r"targets must be a non-empty list"):
+        _apply_host_credential_sources(spec)
+
+    # Target outside the host identity's allowlist fails closed.
+    config_file.write_text(
+        """
+runner:
+  credential_sources:
+    mtls:
+      remote-cache:
+        cert_file: /opt/certs/client.crt
+        targets: ["other.internal.example.com:444"]
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="is not allowed by"):
+        _apply_host_credential_sources(spec)
+
+    # Spec CIDR wider than host CIDR fails closed.
+    wide_spec = validate_agent_bundle(
+        _make_bundle(identity_yaml + '        allowed_cidrs: ["10.0.0.0/8"]\n'),
+        enforce_handler_allowlist=True,
+    )
+    config_file.write_text(
+        """
+runner:
+  credential_sources:
+    mtls:
+      remote-cache:
+        cert_file: /opt/certs/client.crt
+        allowed_cidrs: ["10.1.0.0/16"]
+        targets: ["cache.internal.example.com:444"]
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="exceeds"):
+        _apply_host_credential_sources(wide_spec)
+
+    # Empty host allowed_cidrs means public-only; bundle cannot add RFC1918 ranges.
+    config_file.write_text(
+        """
+runner:
+  credential_sources:
+    mtls:
+      remote-cache:
+        cert_file: /opt/certs/client.crt
+        targets: ["cache.internal.example.com:444"]
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="exceeds"):
+        _apply_host_credential_sources(wide_spec)
+
+    # Matching host identity resolves cert/key/ca and inherits host allowed_cidrs.
+    config_file.write_text(
+        """
+runner:
+  credential_sources:
+    mtls:
+      remote-cache:
+        cert_file: /opt/certs/client.crt
+        key_file: /opt/certs/client.key
+        ca_file: /opt/certs/ca.pem
+        allowed_cidrs: ["10.0.0.0/8"]
+        targets: ["cache.internal.example.com:444"]
+""",
+        encoding="utf-8",
+    )
+    _apply_host_credential_sources(spec)
+    resolved = spec.os_env.sandbox.credential_proxy.mtls[0]
+    assert resolved.cert_file == "/opt/certs/client.crt"
+    assert resolved.key_file == "/opt/certs/client.key"
+    assert resolved.ca_file == "/opt/certs/ca.pem"
+    assert resolved.allowed_cidrs == ("10.0.0.0/8",)
+
+
+# ------------------------------------------------------------------
+# 2. Source protection, CA trust-anchor protection & live rotation
+# ------------------------------------------------------------------
+
+
+def test_mtls_source_and_ca_protection_rejects_overlapping_grants(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    secrets_dir = tmp_path / "secrets"
+    secrets_dir.mkdir()
+    ca_cert, ca_key, ca_path = generate_mtls_ca(secrets_dir)
+    cert_path, key_path = issue_mtls_leaf(
+        secrets_dir, ca_cert, ca_key, common_name="client", client_auth=True
+    )
+
+    policy_read_overlap = SandboxPolicy(
+        backend_type="darwin_seatbelt",
+        active=True,
+        read_roots=[secrets_dir],
+        write_roots=[workspace],
+        write_files=[],
+        allow_network=False,
+    )
+    with pytest.raises(ValueError, match="sandbox-readable paths"):
+        MtlsContextProvider(
+            str(cert_path), key_file=str(key_path), sandbox=policy_read_overlap, cwd=workspace
+        )
+
+    policy_write_overlap = SandboxPolicy(
+        backend_type="darwin_seatbelt",
+        active=True,
+        read_roots=[],
+        write_roots=[workspace, secrets_dir],
+        write_files=[],
+        allow_network=False,
+    )
+    with pytest.raises(ValueError, match="sandbox-writable paths"):
+        MtlsContextProvider(
+            str(cert_path), key_file=str(key_path), sandbox=policy_write_overlap, cwd=workspace
+        )
+
+    # A sandbox-writable CA file would let the sandbox inject its own upstream CA.
+    writable_ca = workspace / "upstream-ca.pem"
+    writable_ca.write_bytes(ca_path.read_bytes())
+    policy_safe = SandboxPolicy(
+        backend_type="darwin_seatbelt",
+        active=True,
+        read_roots=[],
+        write_roots=[workspace],
+        write_files=[],
+        allow_network=False,
+    )
+    with pytest.raises(ValueError, match="sandbox-writable paths"):
+        protect_trust_anchor_source(str(writable_ca), policy_safe)
+    with pytest.raises(ValueError, match="absolute path"):
+        protect_trust_anchor_source("relative/ca.pem", policy_safe)
+    hardlink_ca = tmp_path / "hardlinked-ca.pem"
+    os.link(ca_path, hardlink_ca)
+    with pytest.raises(ValueError, match="hard-linked"):
+        protect_trust_anchor_source(str(hardlink_ca), policy_safe)
+    hardlink_ca.unlink()
+
+    provider = MtlsContextProvider(
+        str(cert_path),
+        key_file=str(key_path),
+        ca_file=str(ca_path),
+        sandbox=policy_safe,
+        cwd=workspace,
+    )
+    assert provider.get_ssl_context() is not None
+    assert policy_safe.credential_source_paths is not None
+    assert cert_path.resolve() in policy_safe.credential_source_paths
+    assert key_path.resolve() in policy_safe.credential_source_paths
+
+
+def test_mtls_context_provider_fails_closed_on_missing_or_corrupt_files(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="failed to load mTLS"):
+        MtlsContextProvider(str(tmp_path / "missing.crt"))
+
+    bad = tmp_path / "corrupt.pem"
+    bad.write_text("not-a-pem", encoding="utf-8")
+    with pytest.raises(ValueError, match="failed to load mTLS"):
+        MtlsContextProvider(str(bad))
+
+
+def test_mtls_context_provider_reloads_on_rotation_and_fails_closed_on_corruption(
+    tmp_path: Path,
+) -> None:
+    ca_cert, ca_key, ca_path = generate_mtls_ca(tmp_path)
+    cert_v1, key_v1 = issue_mtls_leaf(
+        tmp_path, ca_cert, ca_key, common_name="client-v1", client_auth=True, prefix="v1"
+    )
+    cert_v2, key_v2 = issue_mtls_leaf(
+        tmp_path, ca_cert, ca_key, common_name="client-v2", client_auth=True, prefix="v2"
+    )
+
+    active_cert = tmp_path / "active.crt"
+    active_key = tmp_path / "active.key"
+    active_cert.write_bytes(cert_v1.read_bytes())
+    active_key.write_bytes(key_v1.read_bytes())
+
+    provider = MtlsContextProvider(
+        str(active_cert), key_file=str(active_key), ca_file=str(ca_path)
+    )
+    ctx1 = provider.get_ssl_context()
+    assert provider.get_ssl_context() is ctx1
+
+    # Rotate via temp-file + replace to simulate atomic cert-rotator inode swap.
+    tmp_cert = tmp_path / "active.crt.new"
+    tmp_key = tmp_path / "active.key.new"
+    tmp_cert.write_bytes(cert_v2.read_bytes())
+    tmp_key.write_bytes(key_v2.read_bytes())
+    tmp_cert.replace(active_cert)
+    tmp_key.replace(active_key)
+
+    ctx2 = provider.get_ssl_context()
+    assert ctx2 is not ctx1
+
+    # Corrupting the rotated file must fail closed rather than falling back to stale ctx2.
+    active_cert.write_text("corrupt", encoding="utf-8")
+    with pytest.raises(CredentialSourceUnavailable):
+        provider.get_ssl_context()
+
+
+def test_apply_egress_env_sets_grpc_roots_and_controller_requires_auth_for_mtls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env: dict[str, str] = {}
+    bundle = tmp_path / "ca-bundle.pem"
+    controller.apply_egress_env(env, relay_port=12345, ca_bundle_path=bundle, auth_token=None)
+    assert env["GRPC_DEFAULT_SSL_ROOTS_FILE_PATH"] == str(bundle)
+    assert env["SSL_CERT_FILE"] == str(bundle)
+    assert env["HTTPS_PROXY"] == "http://127.0.0.1:12345"
+
+    ca_cert, ca_key, _ = generate_mtls_ca(tmp_path)
+    cert_path, key_path = issue_mtls_leaf(
+        tmp_path, ca_cert, ca_key, common_name="client", client_auth=True
+    )
+    combined = write_combined_pem(cert_path, key_path, tmp_path / "combined.pem")
+    provider = MtlsContextProvider(str(combined))
+    monkeypatch.setattr(controller, "IS_WINDOWS", False)
+    with pytest.raises(ValueError, match="mTLS identities require proxy authentication"):
+        controller.start_egress_proxy(
+            rules=["POST cache.internal.example.com:444/**"],
+            tmpdir=tmp_path,
+            allow_private_destinations=False,
+            require_auth=False,
+            mtls_identities=[
+                MtlsIdentityRule(
+                    host="cache.internal.example.com", port=444, context_provider=provider
+                )
+            ],
+        )
+
+
+def test_claude_model_relay_rejects_mtls_overlapping_model_host(tmp_path: Path) -> None:
+    proxy_ca_cert, proxy_ca_key = ensure_ca(cache_dir=tmp_path / "proxy-ca")
+    proxy_bundle = ensure_ca_bundle(proxy_ca_cert, cache_dir=tmp_path / "proxy-ca")
+    ca_cert, ca_key, _ = generate_mtls_ca(tmp_path / "mtls-ca")
+    cert_path, key_path = issue_mtls_leaf(
+        tmp_path / "mtls-ca", ca_cert, ca_key, common_name="client", client_auth=True
+    )
+    provider = MtlsContextProvider(str(cert_path), key_file=str(key_path))
+    access = ClaudeModelAccess("https://model.example.com", "x-api-key", lambda: "secret")
+    with pytest.raises(ValueError, match="cannot overlap the Claude model host"):
+        access.create_proxy(
+            parse_rules(["* model.example.com/**"]),
+            proxy_ca_cert,
+            proxy_ca_key,
+            upstream_ca_bundle=proxy_bundle,
+            mtls_identities=[
+                MtlsIdentityRule(host="model.example.com", port=443, context_provider=provider)
+            ],
+        )
+
+
+# ------------------------------------------------------------------
+# 3. HTTP/2 & gRPC header validation and error framing
+# ------------------------------------------------------------------
+
+
+def test_h2_authority_binding_and_grpc_error_formatting() -> None:
+    parsed = validate_h2_request_headers(
+        [
+            (b":method", b"POST"),
+            (b":scheme", b"https"),
+            (b":authority", b"cache.internal.example.com:444"),
+            (b":path", b"/build.bazel.remote.asset.v1.Fetch/FetchBlob"),
+            (b"content-type", b"application/grpc+proto"),
+            (b"proxy-authorization", b"Basic secret"),
+        ],
+        connect_host="cache.internal.example.com",
+        connect_port=444,
+    )
+    assert parsed.method == "POST"
+    assert parsed.path == "/build.bazel.remote.asset.v1.Fetch/FetchBlob"
+    assert parsed.is_grpc is True
+    assert all(name != b"proxy-authorization" for name, _ in parsed.regular_headers)
+
+    # Content-Type prefix confusion like application/grpcfoo must not count as gRPC.
+    non_grpc = validate_h2_request_headers(
+        [
+            (b":method", b"POST"),
+            (b":scheme", b"https"),
+            (b":authority", b"cache.internal.example.com:444"),
+            (b":path", b"/pkg.Svc/Call"),
+            (b"content-type", b"application/grpcfoo"),
+        ],
+        connect_host="cache.internal.example.com",
+        connect_port=444,
+    )
+    assert non_grpc.is_grpc is False
+
+    # Duplicate content-type headers mixing gRPC and non-gRPC must not count as gRPC.
+    mixed_ct = validate_h2_request_headers(
+        [
+            (b":method", b"POST"),
+            (b":scheme", b"https"),
+            (b":authority", b"cache.internal.example.com:444"),
+            (b":path", b"/pkg.Svc/Call"),
+            (b"content-type", b"application/grpc"),
+            (b"content-type", b"text/plain"),
+        ],
+        connect_host="cache.internal.example.com",
+        connect_port=444,
+    )
+    assert mixed_ct.is_grpc is False
+
+    with pytest.raises(ValueError, match="forbidden delimiter"):
+        parse_h2_authority("user@cache.internal.example.com:444")
+
+    grpc_headers, grpc_body = build_h2_error_response(403, "denied by policy", is_grpc=True)
+    hdr_map = dict(grpc_headers)
+    assert grpc_body is None
+    assert hdr_map[b":status"] == b"403"
+    assert hdr_map[b"content-type"] == b"application/grpc"
+    assert hdr_map[b"grpc-status"] == b"7"
+    assert b"denied" in hdr_map[b"grpc-message"]
+
+
+@pytest.mark.parametrize(
+    "headers,expected_match,expect_grpc",
+    [
+        (
+            [
+                (b":method", b"POST"),
+                (b":scheme", b"https"),
+                (b":authority", b"other.example.com:444"),
+                (b":path", b"/pkg.Svc/Call"),
+                (b"content-type", b"application/grpc"),
+            ],
+            "does not match CONNECT target",
+            True,
+        ),
+        (
+            [
+                (b":method", b"POST"),
+                (b":scheme", b"https"),
+                (b":authority", b"cache.internal.example.com:443"),
+                (b":path", b"/pkg.Svc/Call"),
+            ],
+            "does not match CONNECT port",
+            False,
+        ),
+        (
+            [
+                (b":method", b"POST"),
+                (b":method", b"GET"),
+                (b":scheme", b"https"),
+                (b":authority", b"cache.internal.example.com:444"),
+                (b":path", b"/pkg.Svc/Call"),
+            ],
+            "duplicate pseudo-header",
+            False,
+        ),
+        (
+            [
+                (b":scheme", b"https"),
+                (b":authority", b"cache.internal.example.com:444"),
+            ],
+            "missing required :method or :path",
+            False,
+        ),
+        (
+            [
+                (b":method", b"POST"),
+                (b":scheme", b"https"),
+                (b":authority", b"cache.internal.example.com:444"),
+                (b":path", b"https://evil.example.com/pkg.Svc/Call"),
+            ],
+            "invalid HTTP/2 :path",
+            False,
+        ),
+        (
+            [
+                (b":method", b"POST"),
+                (b":scheme", b"https"),
+                (b":path", b"/pkg.Svc/Call"),
+                (b"host", b"cache.internal.example.com:444"),
+                (b"host", b"cache.internal.example.com:444"),
+            ],
+            "multiple host headers",
+            False,
+        ),
+        (
+            [(b":method", b"POST"), (b":scheme", b"https"), (b":path", b"/pkg.Svc/Call")],
+            "missing :authority header",
+            False,
+        ),
+        (
+            [
+                (b":method", b"POST"),
+                (b":scheme", b"http"),
+                (b":authority", b"cache.internal.example.com:444"),
+                (b":path", b"/pkg.Svc/Call"),
+            ],
+            "unsupported HTTP/2 :scheme",
+            False,
+        ),
+        (
+            [
+                (b":method", b"POST"),
+                (b":scheme", b"https"),
+                (b":authority", b"cache.internal.example.com:444"),
+                (b"host", b"other.example.com:444"),
+                (b":path", b"/pkg.Svc/Call"),
+            ],
+            "host header .* does not match CONNECT target",
+            False,
+        ),
+    ],
+)
+def test_h2_header_validation_rejects_malformed_and_mismatched_inputs(
+    headers: list[tuple[bytes, bytes]],
+    expected_match: str,
+    expect_grpc: bool,
+) -> None:
+    with pytest.raises(H2RequestRejected, match=expected_match) as excinfo:
+        validate_h2_request_headers(
+            headers,
+            connect_host="cache.internal.example.com",
+            connect_port=444,
+        )
+    assert excinfo.value.is_grpc is expect_grpc
+
+
+# ------------------------------------------------------------------
+# 4. Scoped private-CIDR allowlisting, multi-record DNS & bad ports
+# ------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_proxy_scoped_allowed_cidrs_enforces_per_target_and_blocks_imds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ca_cert, ca_key = ensure_ca(cache_dir=tmp_path / "proxy-ca")
+    client_ca, client_ca_key, _ = generate_mtls_ca(tmp_path / "mtls-ca")
+    cert_path, key_path = issue_mtls_leaf(
+        tmp_path / "mtls-ca", client_ca, client_ca_key, common_name="client", client_auth=True
+    )
+    combined = write_combined_pem(cert_path, key_path, tmp_path / "combined.pem")
+    provider = MtlsContextProvider(str(combined))
+    proxy = EgressProxy(
+        parse_rules(
+            [
+                "POST cache.internal.example.com:444/**",
+                "GET other.internal.example.com/**",
+            ]
+        ),
+        ca_cert,
+        ca_key,
+        block_private_destinations=True,
+        mtls_identities=[
+            MtlsIdentityRule(
+                host="cache.internal.example.com",
+                port=444,
+                context_provider=provider,
+                allowed_cidrs=("10.0.0.0/8",),
+            )
+        ],
+    )
+
+    loop = asyncio.get_running_loop()
+
+    monkeypatch.setattr(loop, "getaddrinfo", resolve_to_ips(["10.20.30.40"]))
+    assert (
+        await proxy._assert_destination_allowed("cache.internal.example.com", 444) == "10.20.30.40"
+    )
+
+    # Same host on a different port and another host must not inherit 10.0.0.0/8.
+    with pytest.raises(PermissionError):
+        await proxy._assert_destination_allowed("cache.internal.example.com", 443)
+    with pytest.raises(PermissionError):
+        await proxy._assert_destination_allowed("other.internal.example.com", 444)
+
+    for denied_ips in (
+        ["172.16.0.1"],
+        ["127.0.0.1"],
+        ["169.254.169.254"],
+        ["168.63.129.16"],
+        ["100.100.100.200"],
+        ["fd00:ec2::254"],
+        ["fe80::1%eth0"],
+        # Mixed allowed + blocked multi-record DNS must still fail closed.
+        ["10.20.30.40", "169.254.169.254"],
+        ["10.20.30.40", "127.0.0.1"],
+    ):
+        monkeypatch.setattr(loop, "getaddrinfo", resolve_to_ips(denied_ips))
+        with pytest.raises(PermissionError):
+            await proxy._assert_destination_allowed("cache.internal.example.com", 444)
+
+    # Malformed CONNECT ports (including Python int()-accepted forms like +443 and 4_43) fail 403.
+    proxy_port = await proxy.start_tcp()
+    try:
+        for bad_target in (
+            "cache.internal.example.com:0",
+            "cache.internal.example.com:65536",
+            "cache.internal.example.com:+444",
+            "cache.internal.example.com:4_44",
+        ):
+            resp = await asyncio.to_thread(
+                _plain_http_proxy_request,
+                proxy_port,
+                f"CONNECT {bad_target} HTTP/1.1\r\nHost: {bad_target}\r\n\r\n".encode(),
+            )
+            assert b"403 Forbidden" in resp, bad_target
+    finally:
+        await proxy.stop()
+
+
+# ------------------------------------------------------------------
+# 5. Live mTLS HTTP/1.1: enforcement, no replay, rotation, fail-closed
+# ------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_proxy_mtls_http1_enforces_rules_prevents_replay_and_rotates_certs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proxy_ca_cert, proxy_ca_key = ensure_ca(cache_dir=tmp_path / "proxy-ca")
+    proxy_bundle = ensure_ca_bundle(proxy_ca_cert, cache_dir=tmp_path / "proxy-ca")
+
+    mtls_dir = tmp_path / "mtls"
+    upstream_ca, upstream_ca_key, upstream_ca_path = generate_mtls_ca(mtls_dir, "upstream-ca")
+    host = "api.internal.example.com"
+    other_host = "other.internal.example.com"
+    srv_cert, srv_key = issue_mtls_leaf(
+        mtls_dir,
+        upstream_ca,
+        upstream_ca_key,
+        common_name=host,
+        dns_names=(host, other_host),
+        client_auth=False,
+        prefix="server",
+    )
+    client_v1_cert, client_v1_key = issue_mtls_leaf(
+        mtls_dir,
+        upstream_ca,
+        upstream_ca_key,
+        common_name="client-v1",
+        client_auth=True,
+        prefix="c1",
+    )
+    client_v2_cert, client_v2_key = issue_mtls_leaf(
+        mtls_dir,
+        upstream_ca,
+        upstream_ca_key,
+        common_name="client-v2",
+        client_auth=True,
+        prefix="c2",
+    )
+
+    active_cert = mtls_dir / "active.crt"
+    active_key = mtls_dir / "active.key"
+    active_cert.write_bytes(client_v1_cert.read_bytes())
+    active_key.write_bytes(client_v1_key.read_bytes())
+
+    seen_client_cns: list[str | None] = []
+
+    def _make_server_ctx(*, require_client_cert: bool) -> ssl.SSLContext:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(certfile=str(srv_cert), keyfile=str(srv_key))
+        ctx.load_verify_locations(cafile=str(upstream_ca_path))
+        ctx.verify_mode = ssl.CERT_REQUIRED if require_client_cert else ssl.CERT_OPTIONAL
+        return ctx
+
+    async def _mtls_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        cn = peer_common_name(writer.get_extra_info("peercert"))
+        seen_client_cns.append(cn)
+        await reader.readuntil(b"\r\n\r\n")
+        body = (cn or "no-cert").encode()
+        writer.write(
+            b"HTTP/1.1 200 OK\r\nContent-Length: "
+            + str(len(body)).encode()
+            + b"\r\nConnection: close\r\n\r\n"
+            + body
+        )
+        await writer.drain()
+        writer.close()
+
+    mtls_server = await asyncio.start_server(
+        _mtls_handler, "127.0.0.1", 0, ssl=_make_server_ctx(require_client_cert=True)
+    )
+    mtls_port = mtls_server.sockets[0].getsockname()[1]
+
+    optional_server = await asyncio.start_server(
+        _mtls_handler, "127.0.0.1", 0, ssl=_make_server_ctx(require_client_cert=False)
+    )
+    optional_port = optional_server.sockets[0].getsockname()[1]
+
+    provider = MtlsContextProvider(
+        str(active_cert), key_file=str(active_key), ca_file=str(upstream_ca_path)
+    )
+    proxy = EgressProxy(
+        parse_rules(
+            [
+                f"GET {host}:{mtls_port}/api/v1/**",
+                f"GET {host}:{optional_port}/api/v1/**",
+                f"GET {other_host}:{optional_port}/api/v1/**",
+            ]
+        ),
+        proxy_ca_cert,
+        proxy_ca_key,
+        upstream_ca_bundle=upstream_ca_path,
+        block_private_destinations=False,
+        mtls_identities=[MtlsIdentityRule(host=host, port=mtls_port, context_provider=provider)],
+    )
+    proxy_port = await proxy.start_tcp()
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", resolve_to_ips(["127.0.0.1"]))
+
+    try:
+        resp1 = await asyncio.to_thread(
+            _https_connect_request,
+            proxy_port,
+            f"{host}:{mtls_port}",
+            host,
+            proxy_bundle,
+            f"GET /api/v1/ok HTTP/1.1\r\nHost: {host}:{mtls_port}\r\n\r\n".encode(),
+        )
+        assert b"200 OK" in resp1 and resp1.endswith(b"client-v1")
+
+        # Disallowed path is rejected with 403 without dialing upstream.
+        count_before = len(seen_client_cns)
+        resp_denied = await asyncio.to_thread(
+            _https_connect_request,
+            proxy_port,
+            f"{host}:{mtls_port}",
+            host,
+            proxy_bundle,
+            f"GET /admin/secret HTTP/1.1\r\nHost: {host}:{mtls_port}\r\n\r\n".encode(),
+        )
+        assert b"403 Forbidden" in resp_denied
+        assert len(seen_client_cns) == count_before
+
+        # Inner Host header mismatch and absolute-form targets in CONNECT fail with 403.
+        bad_host_req = (
+            f"GET /api/v1/ok HTTP/1.1\r\nHost: admin.internal.example.com:{mtls_port}\r\n\r\n"
+        ).encode()
+        resp_bad_host = await asyncio.to_thread(
+            _https_connect_request,
+            proxy_port,
+            f"{host}:{mtls_port}",
+            host,
+            proxy_bundle,
+            bad_host_req,
+        )
+        assert b"403 Forbidden" in resp_bad_host
+        abs_target_req = (
+            f"GET https://admin.internal.example.com/api/v1/ok HTTP/1.1\r\n"
+            f"Host: {host}:{mtls_port}\r\n\r\n"
+        ).encode()
+        resp_abs_target = await asyncio.to_thread(
+            _https_connect_request,
+            proxy_port,
+            f"{host}:{mtls_port}",
+            host,
+            proxy_bundle,
+            abs_target_req,
+        )
+        assert b"403 Forbidden" in resp_abs_target
+        assert len(seen_client_cns) == count_before
+
+        # Plaintext HTTP to an mTLS-bound target must be rejected with 403.
+        resp_plain = await asyncio.to_thread(
+            _plain_http_proxy_request,
+            proxy_port,
+            (
+                f"GET http://{host}:{mtls_port}/api/v1/ok HTTP/1.1\r\n"
+                f"Host: {host}:{mtls_port}\r\nConnection: close\r\n\r\n"
+            ).encode(),
+        )
+        assert b"403 Forbidden" in resp_plain
+        assert len(seen_client_cns) == count_before
+
+        # Different port on same host and different host never receive the client cert.
+        resp_other_port = await asyncio.to_thread(
+            _https_connect_request,
+            proxy_port,
+            f"{host}:{optional_port}",
+            host,
+            proxy_bundle,
+            f"GET /api/v1/check HTTP/1.1\r\nHost: {host}:{optional_port}\r\n\r\n".encode(),
+        )
+        assert b"200 OK" in resp_other_port and resp_other_port.endswith(b"no-cert")
+
+        resp_other_host = await asyncio.to_thread(
+            _https_connect_request,
+            proxy_port,
+            f"{other_host}:{optional_port}",
+            other_host,
+            proxy_bundle,
+            f"GET /api/v1/check HTTP/1.1\r\nHost: {other_host}:{optional_port}\r\n\r\n".encode(),
+        )
+        assert b"200 OK" in resp_other_host and resp_other_host.endswith(b"no-cert")
+
+        # Atomic cert rotation on disk takes effect on the next connection.
+        new_cert = mtls_dir / "active.crt.tmp"
+        new_key = mtls_dir / "active.key.tmp"
+        new_cert.write_bytes(client_v2_cert.read_bytes())
+        new_key.write_bytes(client_v2_key.read_bytes())
+        new_cert.replace(active_cert)
+        new_key.replace(active_key)
+
+        resp2 = await asyncio.to_thread(
+            _https_connect_request,
+            proxy_port,
+            f"{host}:{mtls_port}",
+            host,
+            proxy_bundle,
+            f"GET /api/v1/after-rotate HTTP/1.1\r\nHost: {host}:{mtls_port}\r\n\r\n".encode(),
+        )
+        assert b"200 OK" in resp2 and resp2.endswith(b"client-v2")
+
+        # Corrupting the cert fails closed with 502 and never dials upstream unauthenticated.
+        count_before_corrupt = len(seen_client_cns)
+        active_cert.write_text("corrupt", encoding="utf-8")
+        resp_corrupt = await asyncio.to_thread(
+            _https_connect_request,
+            proxy_port,
+            f"{host}:{mtls_port}",
+            host,
+            proxy_bundle,
+            f"GET /api/v1/corrupt HTTP/1.1\r\nHost: {host}:{mtls_port}\r\n\r\n".encode(),
+        )
+        assert b"502 Bad Gateway" in resp_corrupt
+        assert len(seen_client_cns) == count_before_corrupt
+    finally:
+        await proxy.stop()
+        mtls_server.close()
+        optional_server.close()
+        await mtls_server.wait_closed()
+        await optional_server.wait_closed()
+
+
+# ------------------------------------------------------------------
+# 6. Live mTLS HTTP/2 & gRPC MITM: rules, flow control, trailers, errors
+# ------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_proxy_mtls_grpc_http2_allow_deny_authority_and_rotation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proxy_ca_cert, proxy_ca_key = ensure_ca(cache_dir=tmp_path / "proxy-ca")
+    proxy_bundle = ensure_ca_bundle(proxy_ca_cert, cache_dir=tmp_path / "proxy-ca")
+
+    mtls_dir = tmp_path / "mtls-h2"
+    upstream_ca, upstream_ca_key, upstream_ca_path = generate_mtls_ca(mtls_dir, "grpc-ca")
+    host = "cache.internal.example.com"
+    srv_cert, srv_key = issue_mtls_leaf(
+        mtls_dir,
+        upstream_ca,
+        upstream_ca_key,
+        common_name=host,
+        dns_names=(host,),
+        client_auth=False,
+        prefix="grpc-srv",
+    )
+    c1_cert, c1_key = issue_mtls_leaf(
+        mtls_dir,
+        upstream_ca,
+        upstream_ca_key,
+        common_name="grpc-client-v1",
+        client_auth=True,
+        prefix="gc1",
+    )
+    c2_cert, c2_key = issue_mtls_leaf(
+        mtls_dir,
+        upstream_ca,
+        upstream_ca_key,
+        common_name="grpc-client-v2",
+        client_auth=True,
+        prefix="gc2",
+    )
+
+    active_cert = mtls_dir / "client.crt"
+    active_key = mtls_dir / "client.key"
+    active_cert.write_bytes(c1_cert.read_bytes())
+    active_key.write_bytes(c1_key.read_bytes())
+
+    upstream_calls: list[tuple[str, str | None, dict[str, str]]] = []
+    # 192 KiB exceeds HTTP/2's 65535-byte default window to force WindowUpdated resumption.
+    large_payload = b"x" * (192 * 1024)
+
+    async def _grpc_upstream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        cn = peer_common_name(writer.get_extra_info("peercert"))
+        srv = h2.connection.H2Connection(
+            config=h2.config.H2Configuration(client_side=False, header_encoding="utf-8")
+        )
+        srv.initiate_connection()
+        writer.write(srv.data_to_send())
+        await writer.drain()
+        req_paths: dict[int, str] = {}
+        req_bodies: dict[int, bytearray] = {}
+        req_trailers: dict[int, dict[str, str]] = {}
+        pending_out: dict[int, tuple[bytearray, list[tuple[str, str]]]] = {}
+
+        def _pump_out(stream_id: int) -> None:
+            item = pending_out.get(stream_id)
+            if item is None:
+                return
+            buf, trailers = item
+            while buf:
+                win = srv.local_flow_control_window(stream_id)
+                if win <= 0:
+                    return
+                n = min(len(buf), win, srv.max_outbound_frame_size)
+                srv.send_data(stream_id, bytes(buf[:n]), end_stream=False)
+                del buf[:n]
+            srv.send_headers(stream_id, trailers, end_stream=True)
+            pending_out.pop(stream_id, None)
+
+        try:
+            while data := await reader.read(65536):
+                for event in srv.receive_data(data):
+                    if isinstance(event, h2.events.RequestReceived):
+                        req_paths[event.stream_id] = dict(event.headers)[":path"]
+                        req_bodies[event.stream_id] = bytearray()
+                        req_trailers[event.stream_id] = {}
+                    elif isinstance(event, h2.events.DataReceived):
+                        req_bodies.setdefault(event.stream_id, bytearray()).extend(event.data)
+                        if event.flow_controlled_length > 0:
+                            srv.acknowledge_received_data(
+                                event.flow_controlled_length, event.stream_id
+                            )
+                    elif isinstance(event, h2.events.TrailersReceived):
+                        req_trailers[event.stream_id] = dict(event.headers)
+                    elif isinstance(event, h2.events.WindowUpdated):
+                        if event.stream_id == 0:
+                            for sid in list(pending_out):
+                                _pump_out(sid)
+                        else:
+                            _pump_out(event.stream_id)
+                    elif isinstance(event, h2.events.StreamEnded):
+                        path = req_paths.pop(event.stream_id, "")
+                        body = bytes(req_bodies.pop(event.stream_id, bytearray()))
+                        trailers = req_trailers.pop(event.stream_id, {})
+                        upstream_calls.append((path, cn, trailers))
+                        if path == "/pkg.Svc/AllowedTrailersOnly":
+                            srv.send_headers(
+                                event.stream_id,
+                                [
+                                    (":status", "200"),
+                                    ("content-type", "application/grpc"),
+                                    ("grpc-status", "5"),
+                                    ("grpc-message", "not found"),
+                                ],
+                                end_stream=True,
+                            )
+                        elif path == "/pkg.Svc/AllowedLarge":
+                            srv.send_headers(
+                                event.stream_id,
+                                [(":status", "200"), ("content-type", "application/grpc")],
+                                end_stream=False,
+                            )
+                            pending_out[event.stream_id] = (
+                                bytearray(body),
+                                [("grpc-status", "0"), ("grpc-message", "large-ok")],
+                            )
+                            _pump_out(event.stream_id)
+                        else:
+                            srv.send_headers(
+                                event.stream_id,
+                                [(":status", "200"), ("content-type", "application/grpc")],
+                                end_stream=False,
+                            )
+                            srv.send_data(
+                                event.stream_id, f"chunk1:{cn};".encode(), end_stream=False
+                            )
+                            srv.send_data(event.stream_id, b"chunk2:done", end_stream=False)
+                            srv.send_headers(
+                                event.stream_id,
+                                [("grpc-status", "0"), ("grpc-message", "ok")],
+                                end_stream=True,
+                            )
+                out = srv.data_to_send()
+                if out:
+                    writer.write(out)
+                    await writer.drain()
+        finally:
+            writer.close()
+
+    server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_ctx.load_cert_chain(certfile=str(srv_cert), keyfile=str(srv_key))
+    server_ctx.load_verify_locations(cafile=str(upstream_ca_path))
+    server_ctx.verify_mode = ssl.CERT_REQUIRED
+    server_ctx.set_alpn_protocols(["h2"])
+
+    upstream = await asyncio.start_server(_grpc_upstream, "127.0.0.1", 0, ssl=server_ctx)
+    upstream_port = upstream.sockets[0].getsockname()[1]
+
+    provider = MtlsContextProvider(
+        str(active_cert), key_file=str(active_key), ca_file=str(upstream_ca_path)
+    )
+    proxy = EgressProxy(
+        parse_rules([{"grpc": f"{host}:{upstream_port}", "methods": ["pkg.Svc/Allowed*"]}]),
+        proxy_ca_cert,
+        proxy_ca_key,
+        block_private_destinations=False,
+        mtls_identities=[
+            MtlsIdentityRule(host=host, port=upstream_port, context_provider=provider)
+        ],
+    )
+    proxy_port = await proxy.start_tcp()
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", resolve_to_ips(["127.0.0.1"]))
+
+    def _call(
+        authority: str,
+        path: str,
+        *,
+        content_type: str = "application/grpc",
+        body: bytes = b"\x00\x00\x00\x00\x02hi",
+        trailers: list[tuple[str, str]] | None = None,
+    ) -> tuple[dict[str, str], bytes, dict[str, str]]:
+        return h2_client_exchange(
+            proxy_port,
+            f"{host}:{upstream_port}",
+            host,
+            proxy_bundle,
+            [
+                (":method", "POST"),
+                (":scheme", "https"),
+                (":authority", authority),
+                (":path", path),
+                ("content-type", content_type),
+            ],
+            request_body=body,
+            request_trailers=trailers,
+        )
+
+    try:
+        # Disallowed gRPC method returns 403 + grpc-status: 7 without dialing upstream.
+        h_deny, _, _ = await asyncio.to_thread(_call, f"{host}:{upstream_port}", "/pkg.Svc/Denied")
+        assert h_deny[":status"] == "403"
+        assert h_deny["grpc-status"] == "7"
+        assert upstream_calls == []
+
+        # Non-gRPC HTTP/2 POST to the allowed path is rejected by the gRPC rule.
+        h_nongrpc, _, _ = await asyncio.to_thread(
+            lambda: _call(
+                f"{host}:{upstream_port}", "/pkg.Svc/Allowed", content_type="application/json"
+            )
+        )
+        assert h_nongrpc[":status"] == "403"
+        assert "grpc-status" not in h_nongrpc
+        assert upstream_calls == []
+
+        # Mismatched :authority returns 403 + grpc-status: 7 without dialing upstream.
+        h_auth, _, _ = await asyncio.to_thread(
+            _call, f"evil.example.com:{upstream_port}", "/pkg.Svc/Allowed"
+        )
+        assert h_auth[":status"] == "403"
+        assert h_auth["grpc-status"] == "7"
+        assert upstream_calls == []
+
+        # Allowed gRPC method streams response + grpc-status: 0 and forwards request trailers.
+        h_ok, body_ok, tr_ok = await asyncio.to_thread(
+            lambda: _call(
+                f"{host}:{upstream_port}",
+                "/pkg.Svc/Allowed",
+                trailers=[("x-req-trailer", "done")],
+            )
+        )
+        assert h_ok[":status"] == "200"
+        assert body_ok == b"chunk1:grpc-client-v1;chunk2:done"
+        assert tr_ok["grpc-status"] == "0"
+        assert upstream_calls[-1] == (
+            "/pkg.Svc/Allowed",
+            "grpc-client-v1",
+            {"x-req-trailer": "done"},
+        )
+
+        # Trailers-only gRPC response (single HEADERS with END_STREAM) is preserved.
+        h_to, body_to, _ = await asyncio.to_thread(
+            _call, f"{host}:{upstream_port}", "/pkg.Svc/AllowedTrailersOnly"
+        )
+        assert h_to[":status"] == "200"
+        assert h_to["grpc-status"] == "5"
+        assert body_to == b""
+
+        # Large bidirectional payload (>65535 B) exercises HTTP/2 flow-control resumption.
+        h_big, body_big, tr_big = await asyncio.to_thread(
+            lambda: _call(f"{host}:{upstream_port}", "/pkg.Svc/AllowedLarge", body=large_payload)
+        )
+        assert h_big[":status"] == "200"
+        assert body_big == large_payload
+        assert tr_big["grpc-status"] == "0"
+
+        # Cert rotation on disk is picked up on subsequent HTTP/2 connections.
+        tmp_c = mtls_dir / "client.crt.new"
+        tmp_k = mtls_dir / "client.key.new"
+        tmp_c.write_bytes(c2_cert.read_bytes())
+        tmp_k.write_bytes(c2_key.read_bytes())
+        tmp_c.replace(active_cert)
+        tmp_k.replace(active_key)
+
+        h_ok2, body_ok2, tr_ok2 = await asyncio.to_thread(
+            _call, f"{host}:{upstream_port}", "/pkg.Svc/Allowed"
+        )
+        assert h_ok2[":status"] == "200"
+        assert body_ok2 == b"chunk1:grpc-client-v2;chunk2:done"
+        assert tr_ok2["grpc-status"] == "0"
+    finally:
+        await proxy.stop()
+        upstream.close()
+        await upstream.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_proxy_h2_upstream_dial_errors_and_goaway_and_reset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proxy_ca_cert, proxy_ca_key = ensure_ca(cache_dir=tmp_path / "proxy-ca")
+    proxy_bundle = ensure_ca_bundle(proxy_ca_cert, cache_dir=tmp_path / "proxy-ca")
+    host = "grpc-err.internal.example.com"
+
+    # 1. Upstream dial failure (connection refused on closed port) maps to 502 + grpc-status: 14.
+    closed_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    closed_sock.bind(("127.0.0.1", 0))
+    dead_port = closed_sock.getsockname()[1]
+    closed_sock.close()
+
+    proxy = EgressProxy(
+        parse_rules([{"grpc": f"{host}:{dead_port}", "methods": ["pkg.Svc/*"]}]),
+        proxy_ca_cert,
+        proxy_ca_key,
+        block_private_destinations=False,
+    )
+    proxy_port = await proxy.start_tcp()
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", resolve_to_ips(["127.0.0.1"]))
+    try:
+        hdrs, _, _ = await asyncio.to_thread(
+            h2_client_exchange,
+            proxy_port,
+            f"{host}:{dead_port}",
+            host,
+            proxy_bundle,
+            [
+                (":method", "POST"),
+                (":scheme", "https"),
+                (":authority", f"{host}:{dead_port}"),
+                (":path", "/pkg.Svc/Call"),
+                ("content-type", "application/grpc"),
+            ],
+        )
+        assert hdrs[":status"] == "502"
+        assert hdrs["grpc-status"] == "14"
+    finally:
+        await proxy.stop()
+
+    # 2. DNS rebinding between CONNECT and H2 upstream dial returns 403 + grpc-status: 7.
+    rebind_calls = 0
+
+    async def _rebind_getaddrinfo(
+        h: str, p: int, family: int = 0, type: int = 0, proto: int = 0, flags: int = 0
+    ):
+        nonlocal rebind_calls
+        del h, family, type, proto, flags
+        rebind_calls += 1
+        ip = "93.184.216.34" if rebind_calls == 1 else "169.254.169.254"
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, p))]
+
+    proxy_rebind = EgressProxy(
+        parse_rules([{"grpc": f"{host}:{dead_port}", "methods": ["pkg.Svc/*"]}]),
+        proxy_ca_cert,
+        proxy_ca_key,
+        block_private_destinations=True,
+    )
+    rebind_port = await proxy_rebind.start_tcp()
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", _rebind_getaddrinfo)
+    try:
+        hdrs, _, _ = await asyncio.to_thread(
+            h2_client_exchange,
+            rebind_port,
+            f"{host}:{dead_port}",
+            host,
+            proxy_bundle,
+            [
+                (":method", "POST"),
+                (":scheme", "https"),
+                (":authority", f"{host}:{dead_port}"),
+                (":path", "/pkg.Svc/Call"),
+                ("content-type", "application/grpc"),
+            ],
+        )
+        assert hdrs[":status"] == "403"
+        assert hdrs["grpc-status"] == "7"
+    finally:
+        await proxy_rebind.stop()
+
+    # 3. Upstream GOAWAY + RST_STREAM do not hang the client tunnel.
+    up_ca, up_ca_key, up_ca_path = generate_mtls_ca(tmp_path / "goaway-ca", "goaway-ca")
+    srv_cert, srv_key = issue_mtls_leaf(
+        tmp_path / "goaway-ca",
+        up_ca,
+        up_ca_key,
+        common_name=host,
+        dns_names=(host,),
+        client_auth=False,
+    )
+    reset_seen = asyncio.Event()
+
+    async def _goaway_upstream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        srv = h2.connection.H2Connection(
+            config=h2.config.H2Configuration(client_side=False, header_encoding="utf-8")
+        )
+        srv.initiate_connection()
+        writer.write(srv.data_to_send())
+        await writer.drain()
+        try:
+            while data := await reader.read(65536):
+                for event in srv.receive_data(data):
+                    if isinstance(event, h2.events.RequestReceived):
+                        path = dict(event.headers)[":path"]
+                        if path == "/pkg.Svc/Reset":
+                            srv.reset_stream(
+                                event.stream_id, error_code=h2.errors.ErrorCodes.CANCEL
+                            )
+                            reset_seen.set()
+                        elif path == "/pkg.Svc/GoAway":
+                            srv.close_connection(error_code=h2.errors.ErrorCodes.NO_ERROR)
+                out = srv.data_to_send()
+                if out:
+                    writer.write(out)
+                    await writer.drain()
+                if reset_seen.is_set():
+                    break
+        finally:
+            writer.close()
+
+    srv_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    srv_ctx.load_cert_chain(certfile=str(srv_cert), keyfile=str(srv_key))
+    srv_ctx.set_alpn_protocols(["h2"])
+    goaway_srv = await asyncio.start_server(_goaway_upstream, "127.0.0.1", 0, ssl=srv_ctx)
+    goaway_port = goaway_srv.sockets[0].getsockname()[1]
+
+    proxy_goaway = EgressProxy(
+        parse_rules([{"grpc": f"{host}:{goaway_port}", "methods": ["pkg.Svc/*"]}]),
+        proxy_ca_cert,
+        proxy_ca_key,
+        upstream_ca_bundle=up_ca_path,
+        block_private_destinations=False,
+    )
+    proxy_goaway_port = await proxy_goaway.start_tcp()
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", resolve_to_ips(["127.0.0.1"]))
+    try:
+        # Upstream RST_STREAM propagates cleanly and ends the client exchange.
+        hdrs_rst, _, _ = await asyncio.to_thread(
+            h2_client_exchange,
+            proxy_goaway_port,
+            f"{host}:{goaway_port}",
+            host,
+            proxy_bundle,
+            [
+                (":method", "POST"),
+                (":scheme", "https"),
+                (":authority", f"{host}:{goaway_port}"),
+                (":path", "/pkg.Svc/Reset"),
+                ("content-type", "application/grpc"),
+            ],
+        )
+        assert hdrs_rst == {}
+        assert reset_seen.is_set()
+    finally:
+        await proxy_goaway.stop()
+        goaway_srv.close()
+        await goaway_srv.wait_closed()
+
+
+# ------------------------------------------------------------------
+# 7. Terminal parity: credential_proxy (mTLS + HTTP) & credential-free
+# ------------------------------------------------------------------
+
+
+def test_terminal_bootstrap_egress_proxy_wires_mtls_http_creds_and_credential_free(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.inner.terminal import TerminalInstance
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    secrets_dir = tmp_path / "secrets"
+    ca_cert, ca_key, ca_path = generate_mtls_ca(secrets_dir)
+    cert_path, key_path = issue_mtls_leaf(
+        secrets_dir, ca_cert, ca_key, common_name="term-client", client_auth=True
+    )
+
+    prepare_isolated_egress_ca(tmp_path / "proxy-ca", monkeypatch)
+    monkeypatch.setenv("OA_TERM_TEST_TOKEN", "real-term-secret")
+
+    # 1. Credential-free terminal keeps require_auth=False.
+    plain_policy = SandboxPolicy(
+        backend_type="darwin_seatbelt",
+        active=True,
+        read_roots=[],
+        write_roots=[workspace],
+        write_files=[],
+        allow_network=False,
+    )
+    plain_term = TerminalInstance(
+        name="plain-term",
+        session_key="test",
+        socket_path=workspace / "plain.sock",
+        private_dir=workspace,
+        command="/bin/sh",
+        args=[],
+        egress_rules=["GET api.example.com/**"],
+        sandbox_policy=plain_policy,
+    )
+    plain_term.launch_cwd = str(workspace)
+    plain_env: dict[str, str] = {}
+    try:
+        plain_term._bootstrap_egress_proxy(plain_policy, plain_env)
+        assert plain_term._egress_handle is not None
+        assert plain_term._egress_handle.auth_token is None
+        assert "@" not in plain_env["HTTPS_PROXY"]
+    finally:
+        plain_term._stop_network_brokers()
+
+    # 2. Terminal with mTLS + HTTP credential_proxy requires auth, protects keys, and scrubs env.
+    cred_policy = SandboxPolicy(
+        backend_type="darwin_seatbelt",
+        active=True,
+        read_roots=[],
+        write_roots=[workspace],
+        write_files=[],
+        allow_network=False,
+        credential_proxy=CredentialProxySpec(
+            entries=[
+                CredentialProxyEntry(
+                    host="api.internal.example.com",
+                    scheme="bearer",
+                    source=CredentialSourceSpec(kind="env", env="OA_TERM_TEST_TOKEN"),
+                )
+            ],
+            mtls=[
+                MtlsCredentialEntry(
+                    host="cache.internal.example.com",
+                    port=444,
+                    cert_file=str(cert_path),
+                    key_file=str(key_path),
+                    ca_file=str(ca_path),
+                    allowed_cidrs=("10.0.0.0/8",),
+                )
+            ],
+        ),
+    )
+
+    terminal = TerminalInstance(
+        name="mtls-term",
+        session_key="test",
+        socket_path=workspace / "tmux.sock",
+        private_dir=workspace,
+        command="/bin/sh",
+        args=[],
+        egress_rules=[
+            "GET api.internal.example.com/**",
+            {"grpc": "cache.internal.example.com:444", "methods": ["pkg.Svc/*"]},
+        ],
+        sandbox_policy=cred_policy,
+    )
+    terminal.launch_cwd = str(workspace)
+    env: dict[str, str] = {"OA_TERM_TEST_TOKEN": "should-be-scrubbed"}
+    try:
+        updated_policy = terminal._bootstrap_egress_proxy(cred_policy, env)
+        assert terminal._egress_handle is not None
+        assert terminal._egress_handle.auth_token is not None
+        assert f"omnigent:{terminal._egress_handle.auth_token}@" in env["HTTPS_PROXY"]
+        assert "OA_TERM_TEST_TOKEN" not in env
+        assert env["GRPC_DEFAULT_SSL_ROOTS_FILE_PATH"] == str(
+            terminal._egress_handle.ca_bundle_path
+        )
+        assert updated_policy.credential_source_paths is not None
+        assert cert_path.resolve() in updated_policy.credential_source_paths
+        assert key_path.resolve() in updated_policy.credential_source_paths
+        assert (
+            "cache.internal.example.com",
+            444,
+        ) in terminal._egress_handle._proxy._mtls_by_target
+        assert "api.internal.example.com" in terminal._egress_handle._proxy._cred_by_host
+    finally:
+        terminal._stop_network_brokers()

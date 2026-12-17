@@ -1117,6 +1117,21 @@ def resolve_sandbox(spec: OSEnvSpec, cwd: Path) -> SandboxPolicy:
                 or entry.source.refresh_interval_seconds is not None
             ):
                 protect_credential_source(entry.source, policy, cwd=cwd)
+        for mtls_entry in policy.credential_proxy.mtls:
+            if mtls_entry.cert_file is not None:
+                protect_credential_source(
+                    CredentialSourceSpec(kind="file", path=mtls_entry.cert_file),
+                    policy,
+                    cwd=cwd,
+                )
+            if mtls_entry.key_file is not None:
+                protect_credential_source(
+                    CredentialSourceSpec(kind="file", path=mtls_entry.key_file),
+                    policy,
+                    cwd=cwd,
+                )
+            if mtls_entry.ca_file is not None:
+                protect_trust_anchor_source(mtls_entry.ca_file, policy)
     if policy.git_ssh:
         for binding in policy.git_ssh:
             for path in (binding.identity_file, binding.known_hosts_file):
@@ -1128,6 +1143,25 @@ def resolve_sandbox(spec: OSEnvSpec, cwd: Path) -> SandboxPolicy:
 
         attach_shared_environment(policy)
     return policy
+
+
+def _assert_outside_writable_grants(path: Path, sandbox: SandboxPolicy, *, label: str) -> None:
+    """Reject *path* if it (or any ancestor) overlaps a sandbox write grant or is hard-linked."""
+    roots = tuple(root.resolve() for root in sandbox.write_roots)
+    files = tuple(allowed.resolve() for allowed in sandbox.write_files)
+    for component in (path, *path.parents):
+        for candidate in (component.absolute(), component.resolve()):
+            writable_grant = next(
+                (root for root in roots if candidate.is_relative_to(root)),
+                candidate if candidate in files else None,
+            )
+            if writable_grant is not None:
+                raise ValueError(
+                    f"{label} must stay outside sandbox-writable paths: "
+                    f"source {str(path)!r} conflicts with grant {str(writable_grant)!r}"
+                )
+    if path.exists() and not path.is_dir() and path.stat().st_nlink != 1:
+        raise ValueError(f"{label} must not be hard-linked")
 
 
 def protect_credential_source(
@@ -1143,23 +1177,13 @@ def protect_credential_source(
     path = Path(source.path).expanduser()
     if not path.is_absolute():
         raise ValueError("refresh source must use an absolute path")
-    roots = tuple(root.resolve() for root in sandbox.write_roots)
-    files = tuple(allowed.resolve() for allowed in sandbox.write_files)
+    _assert_outside_writable_grants(path, sandbox, label="refresh source")
     read_roots = (
         *(root.resolve() for root in (sandbox.read_roots or [])),
         (cwd or Path.cwd()).resolve(),
     )
     for component in (path, *path.parents):
         for candidate in (component.absolute(), component.resolve()):
-            writable_grant = next(
-                (root for root in roots if candidate.is_relative_to(root)),
-                candidate if candidate in files else None,
-            )
-            if writable_grant is not None:
-                raise ValueError(
-                    "refresh source must stay outside sandbox-writable paths: "
-                    f"source {str(path)!r} conflicts with grant {str(writable_grant)!r}"
-                )
             readable_grant = next(
                 (root for root in read_roots if candidate.is_relative_to(root)), None
             )
@@ -1168,14 +1192,25 @@ def protect_credential_source(
                     "refresh source must stay outside sandbox-readable paths: "
                     f"source {str(path)!r} conflicts with grant {str(readable_grant)!r}"
                 )
-    if path.exists() and not path.is_dir() and path.stat().st_nlink != 1:
-        raise ValueError("refresh source must not be hard-linked")
     canonical = path.resolve()
     if sandbox.credential_source_paths is None:
         sandbox.credential_source_paths = []
     if canonical not in sandbox.credential_source_paths:
         sandbox.credential_source_paths.append(canonical)
     return canonical
+
+
+def protect_trust_anchor_source(ca_path: str, sandbox: SandboxPolicy | None) -> Path:
+    """Validate an upstream CA file stays outside sandbox-writable paths."""
+    if sandbox is None or not sandbox.active:
+        raise ValueError("mTLS CA validation requires an active sandbox policy")
+    if sandbox.backend_type not in _SPAWN_WRAP_BACKENDS:
+        raise ValueError("mTLS CA validation requires a filesystem-confined sandbox")
+    path = Path(ca_path).expanduser()
+    if not path.is_absolute():
+        raise ValueError("mTLS ca_file must use an absolute path")
+    _assert_outside_writable_grants(path, sandbox, label="mTLS ca_file")
+    return path.resolve()
 
 
 def containment_prefix(root: str | Path) -> str:

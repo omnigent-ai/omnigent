@@ -413,7 +413,8 @@ def test_egress_injects_ca_env_vars_at_same_bundle(
                 '"REQUESTS_CA_BUNDLE=$REQUESTS_CA_BUNDLE" '
                 '"NODE_EXTRA_CA_CERTS=$NODE_EXTRA_CA_CERTS" '
                 '"CURL_CA_BUNDLE=$CURL_CA_BUNDLE" '
-                '"PIP_CERT=$PIP_CERT"'
+                '"PIP_CERT=$PIP_CERT" '
+                '"GRPC_DEFAULT_SSL_ROOTS_FILE_PATH=$GRPC_DEFAULT_SSL_ROOTS_FILE_PATH"'
             )
         )
     finally:
@@ -431,6 +432,7 @@ def test_egress_injects_ca_env_vars_at_same_bundle(
             "NODE_EXTRA_CA_CERTS",
             "CURL_CA_BUNDLE",
             "PIP_CERT",
+            "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH",
         )
     }
     assert "" not in paths, (
@@ -1301,6 +1303,154 @@ def test_credential_proxy_databricks_cli_materializes_cfg_and_swaps(
     assert real_token not in cfg_dump["stdout"], (
         f"real token leaked into the sandbox Databricks config: {cfg_dump['stdout']!r}"
     )
+
+
+class _LocalMtlsHttpServer:
+    """Minimal threaded HTTPS server requiring a verified client certificate."""
+
+    def __init__(self, cert_dir: Path) -> None:
+        import ssl
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        from tests._helpers.egress_mtls import (
+            generate_mtls_ca,
+            issue_mtls_leaf,
+            peer_common_name,
+        )
+
+        ca_cert, ca_key, self.ca_path = generate_mtls_ca(cert_dir, "e2e-mtls-ca")
+        srv_cert, srv_key = issue_mtls_leaf(
+            cert_dir,
+            ca_cert,
+            ca_key,
+            common_name="server",
+            dns_names=("localhost",),
+            client_auth=False,
+        )
+        self.client_cert, self.client_key = issue_mtls_leaf(
+            cert_dir,
+            ca_cert,
+            ca_key,
+            common_name="sandbox-mtls-client",
+            client_auth=True,
+        )
+
+        class _Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                peercert = self.connection.getpeercert()  # type: ignore[attr-defined]
+                cn = peer_common_name(peercert) or ""
+                body = f"MTLS_OK:{cn}:{self.path}".encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(certfile=str(srv_cert), keyfile=str(srv_key))
+        ctx.load_verify_locations(cafile=str(self.ca_path))
+        ctx.verify_mode = ssl.CERT_REQUIRED
+
+        self._server = HTTPServer(("127.0.0.1", 0), _Handler)
+        self._server.socket = ctx.wrap_socket(self._server.socket, server_side=True)
+        self.port = self._server.server_address[1]
+        self._thread = threading.Thread(
+            target=self._server.serve_forever,
+            kwargs={"poll_interval": 0.05},
+            daemon=True,
+        )
+        self._thread.start()
+
+    def close(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=5)
+
+
+def test_credential_proxy_mtls_sandboxed_shell_hides_keys_and_enforces_rules(
+    tmp_path: Path,
+    active_sandbox_spec_factory: Callable[..., OSEnvSandboxSpec],
+    sandbox_pythonpath_env: None,
+) -> None:
+    """Sandboxed shell calls a local mTLS server without holding or reading the private key."""
+    from omnigent.inner.datamodel import MtlsCredentialEntry
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    secrets_dir = tmp_path / "host-secrets"
+    secrets_dir.mkdir()
+    server = _LocalMtlsHttpServer(secrets_dir)
+
+    spec = active_sandbox_spec_factory(
+        egress_rules=[f"GET localhost:{server.port}/allowed/**"],
+        egress_allow_private_destinations=True,
+        credential_proxy=CredentialProxySpec(
+            mtls=[
+                MtlsCredentialEntry(
+                    host="localhost",
+                    port=server.port,
+                    cert_file=str(server.client_cert),
+                    key_file=str(server.client_key),
+                    ca_file=str(server.ca_path),
+                )
+            ]
+        ),
+    )
+    os_env = create_os_environment(
+        OSEnvSpec(type="caller_process", cwd=str(workspace), sandbox=spec)
+    )
+    probe = "\n".join(
+        [
+            "import base64, http.client, os, socket, ssl",
+            "from urllib.parse import urlparse",
+            "p = urlparse(os.environ['HTTPS_PROXY'])",
+            "proxy_headers = {}",
+            "if p.username and p.password:",
+            "    tok = base64.b64encode(f'{p.username}:{p.password}'.encode()).decode()",
+            "    proxy_headers['Proxy-Authorization'] = 'Basic ' + tok",
+            "ctx = ssl.create_default_context(cafile=os.environ['SSL_CERT_FILE'])",
+            "for path in ('/allowed/ok', '/denied/nope'):",
+            "    conn = http.client.HTTPSConnection(p.hostname, p.port, context=ctx, timeout=15)",
+            f"    conn.set_tunnel('localhost', {server.port}, headers=proxy_headers)",
+            "    conn.request('GET', path, headers={'Connection': 'close'})",
+            "    resp = conn.getresponse()",
+            "    body = resp.read().decode()",
+            "    print(path, resp.status, body.strip())",
+            "    conn.close()",
+            # Prove raw TCP to the mTLS upstream port bypassing the proxy is denied.
+            "try:",
+            f"    with socket.create_connection(('127.0.0.1', {server.port}), timeout=3):",
+            "        print('DIRECT_REACHED')",
+            "except OSError as exc:",
+            "    print('DIRECT_BLOCKED', type(exc).__name__)",
+            f"for secret_path in ({str(server.client_key)!r}, {str(server.client_cert)!r}):",
+            "    try:",
+            "        open(secret_path, 'rb').read()",
+            "        print('LEAKED', secret_path)",
+            "    except OSError as exc:",
+            "        print('PROTECTED', type(exc).__name__)",
+        ]
+    )
+    try:
+        result = run_async(os_env.shell(_python_probe_argv(probe)))
+    finally:
+        os_env.close()
+        server.close()
+
+    assert "error" not in result, result
+    assert result["exit_code"] == 0, (
+        f"stdout={result.get('stdout')!r} stderr={result.get('stderr')!r}"
+    )
+    stdout = result["stdout"]
+    assert "/allowed/ok 200 MTLS_OK:sandbox-mtls-client:/allowed/ok" in stdout, stdout
+    assert "/denied/nope 403" in stdout, stdout
+    assert "DIRECT_REACHED" not in stdout, stdout
+    assert "DIRECT_BLOCKED" in stdout, stdout
+    assert "LEAKED" not in stdout, stdout
+    assert stdout.count("PROTECTED") == 2, stdout
 
 
 # Module guard so the helpers don't trigger lint warnings about

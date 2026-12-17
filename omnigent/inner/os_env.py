@@ -47,9 +47,10 @@ from .credential_proxy import (
     CredentialProxyRuntime,
     CredentialRewriteRule,
     MaterializedFile,
+    MtlsIdentityRule,
     prepare_credential_proxy_runtime,
 )
-from .datamodel import CredentialProxySpec, OSEnvSpec
+from .datamodel import CredentialProxySpec, EgressRuleEntry, OSEnvSpec
 from .git_ssh import GitSshBroker, apply_git_ssh_env, start_git_ssh_broker
 from .sandbox import (
     HOST_SANDBOX_BACKEND_ENV,
@@ -472,7 +473,7 @@ class _HelperProcessClient:
         shell_path: str,
         sandbox: SandboxPolicy,
         start_in_scratch: bool = False,
-        egress_rules: list[str] | None = None,
+        egress_rules: list[EgressRuleEntry] | None = None,
         egress_allow_private_destinations: bool = False,
         copy_on_write_environment: CopyOnWriteEnvironment | None = None,
         relaunch_when_stale: bool = False,
@@ -929,6 +930,9 @@ class _HelperProcessClient:
                 credential_rewrites=(
                     credential_runtime.rewrites if credential_runtime is not None else None
                 ),
+                mtls_identities=(
+                    credential_runtime.mtls_identities if credential_runtime is not None else None
+                ),
             )
 
         if sandbox.git_ssh and self._tmpdir is not None:
@@ -1178,6 +1182,7 @@ class _HelperProcessClient:
         env: dict[str, str],
         *,
         credential_rewrites: list[CredentialRewriteRule] | None = None,
+        mtls_identities: list[MtlsIdentityRule] | None = None,
     ) -> SandboxPolicy:
         """Start the egress MITM proxy and inject env vars.
 
@@ -1255,6 +1260,7 @@ class _HelperProcessClient:
             allow_private_destinations=self._egress_allow_private_destinations,
             require_auth=True,
             credential_rewrites=credential_rewrites,
+            mtls_identities=mtls_identities,
             model_access=self._model_access,
             request_body_transform=gateway_body_transform(self._model_access.base_url)
             if self._model_access is not None
@@ -1325,7 +1331,7 @@ class CallerProcessOSEnvironment(OSEnvironment):
     shell_path: str
     _fork_dir: Path | None = None
     _start_in_scratch: bool = False
-    _egress_rules: list[str] | None = None
+    _egress_rules: list[EgressRuleEntry] | None = None
     _egress_allow_private_destinations: bool = False
 
     _copy_on_write_environment: CopyOnWriteEnvironment | None = None

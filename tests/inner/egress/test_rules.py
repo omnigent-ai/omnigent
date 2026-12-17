@@ -357,3 +357,253 @@ def test_str_endswith_would_have_matched_smuggled_hosts() -> None:
             f"against. If this assertion now fails, the threat model "
             f"has shifted and the defense rationale needs revisiting."
         )
+
+
+@pytest.mark.parametrize(
+    "rule_str,expected_host,expected_port,expected_path",
+    [
+        (
+            "POST cache.internal.example.com:444/build.bazel.remote.asset.v1.Fetch/**",
+            "cache.internal.example.com",
+            444,
+            "/build.bazel.remote.asset.v1.Fetch/**",
+        ),
+        (
+            "* grpc.example.com:8443",
+            "grpc.example.com",
+            8443,
+            "/**",
+        ),
+        (
+            "GET *.internal.example.com:9000/v1/**",
+            "*.internal.example.com",
+            9000,
+            "/v1/**",
+        ),
+    ],
+)
+def test_parse_rule_with_explicit_port(
+    rule_str: str, expected_host: str, expected_port: int, expected_path: str
+) -> None:
+    rule = parse_rule(rule_str)
+    assert rule.host_pattern == expected_host
+    assert rule.port == expected_port
+    assert rule.path_pattern == expected_path
+
+
+@pytest.mark.parametrize(
+    "bad_rule",
+    [
+        "POST cache.example.com:0/**",
+        "POST cache.example.com:65536/**",
+        "POST cache.example.com:abc/**",
+        "POST cache.example.com:/**",
+        "POST :444/**",
+        "POST cache.example.com:443:444/**",
+        "POST cache.example.com:+444/**",
+    ],
+)
+def test_parse_rule_rejects_invalid_port(bad_rule: str) -> None:
+    with pytest.raises(ValueError):
+        parse_rule(bad_rule)
+
+
+def test_rule_port_matching() -> None:
+    """Explicit :port rules match only that exact port; portless rules match any port."""
+    rules = parse_rules(
+        [
+            "POST cache.internal.example.com:444/pkg.Svc/**",
+            "GET api.example.com/v1/**",
+        ]
+    )
+    assert check_host(rules, "cache.internal.example.com", port=444) is True
+    assert check_host(rules, "cache.internal.example.com", port=443) is False
+    assert check_host(rules, "cache.internal.example.com") is False
+
+    assert (
+        check_request(rules, "POST", "cache.internal.example.com", "/pkg.Svc/Fetch", port=444)
+        is True
+    )
+    assert (
+        check_request(rules, "POST", "cache.internal.example.com", "/pkg.Svc/Fetch", port=443)
+        is False
+    )
+    assert check_request(rules, "POST", "cache.internal.example.com", "/pkg.Svc/Fetch") is False
+
+    # Portless rules remain compatible with standard and custom ports.
+    assert check_request(rules, "GET", "api.example.com", "/v1/items", port=443) is True
+    assert check_request(rules, "GET", "api.example.com", "/v1/items", port=8443) is True
+    assert check_request(rules, "GET", "api.example.com", "/v1/items") is True
+
+
+def test_http_path_matching_rejects_dot_segments_but_allows_inline_dots() -> None:
+    rules = parse_rules(["GET api.example.com/repos/myorg/**"])
+    assert (
+        check_request(rules, "GET", "api.example.com", "/repos/myorg/compare/main...feat") is True
+    )
+    for traversal in (
+        "/repos/myorg/../../admin/secret",
+        "/repos/myorg/%2e%2e/other/secret",
+        "/repos/myorg/%2E%2E/other/secret",
+        "/repos/myorg/./repo",
+    ):
+        assert check_request(rules, "GET", "api.example.com", traversal) is False, traversal
+
+
+def test_parse_and_match_grpc_rules() -> None:
+    """Option A gRPC rules match only gRPC POSTs on matching host, port, service, and method."""
+    from omnigent.inner.datamodel import GrpcEgressRuleSpec
+    from omnigent.inner.egress.rules import parse_grpc_rule
+
+    spec, expanded = parse_grpc_rule(
+        {
+            "grpc": "cache.internal.example.com:444",
+            "methods": [
+                "build.bazel.remote.execution.v2.Capabilities/GetCapabilities",
+                "build.bazel.remote.execution.v2.ActionCache/Get*",
+                "build.bazel.remote.asset.v1.Fetch/*",
+                "google.bytestream.*/Read",
+            ],
+        }
+    )
+    assert spec == GrpcEgressRuleSpec(
+        grpc="cache.internal.example.com:444",
+        methods=(
+            "build.bazel.remote.execution.v2.Capabilities/GetCapabilities",
+            "build.bazel.remote.execution.v2.ActionCache/Get*",
+            "build.bazel.remote.asset.v1.Fetch/*",
+            "google.bytestream.*/Read",
+        ),
+    )
+    assert len(expanded) == 4
+    assert all(r.protocol == "grpc" and r.port == 444 for r in expanded)
+
+    # Host check passes on matching port and rejects wrong port.
+    assert check_host(expanded, "cache.internal.example.com", port=444) is True
+    assert check_host(expanded, "cache.internal.example.com", port=443) is False
+
+    # Allowed gRPC RPCs match (exact, method glob, service/*, package glob).
+    for path in (
+        "/build.bazel.remote.execution.v2.Capabilities/GetCapabilities",
+        "/build.bazel.remote.execution.v2.ActionCache/GetActionResult",
+        "/build.bazel.remote.asset.v1.Fetch/FetchBlob",
+        "/google.bytestream.ByteStream/Read",
+    ):
+        assert (
+            check_request(
+                expanded, "POST", "cache.internal.example.com", path, port=444, is_grpc=True
+            )
+            is True
+        )
+
+    # Non-gRPC requests (HTTP/1.1 or non-gRPC HTTP/2) NEVER match a gRPC rule.
+    assert (
+        check_request(
+            expanded,
+            "POST",
+            "cache.internal.example.com",
+            "/build.bazel.remote.asset.v1.Fetch/FetchBlob",
+            port=444,
+            is_grpc=False,
+        )
+        is False
+    )
+    # Non-POST methods NEVER match a gRPC rule.
+    assert (
+        check_request(
+            expanded,
+            "GET",
+            "cache.internal.example.com",
+            "/build.bazel.remote.asset.v1.Fetch/FetchBlob",
+            port=444,
+            is_grpc=True,
+        )
+        is False
+    )
+    # Disallowed methods, query strings, extra segments, and wrong ports are rejected.
+    for bad_path in (
+        "/build.bazel.remote.execution.v2.ActionCache/UpdateActionResult",
+        "/google.bytestream.ByteStream/Write",
+        "/build.bazel.remote.asset.v1.Fetch/FetchBlob?extra=1",
+        "/build.bazel.remote.asset.v1.Fetch/FetchBlob/extra",
+        "/build.bazel.remote.asset.v1.Fetch/../Other/FetchBlob",
+    ):
+        assert (
+            check_request(
+                expanded, "POST", "cache.internal.example.com", bad_path, port=444, is_grpc=True
+            )
+            is False
+        )
+
+
+def test_grpc_wildcard_rule_defaults_to_port_443_and_never_unlocks_http() -> None:
+    rules = parse_rules([{"grpc": "*.internal.example.com", "methods": ["*"]}])
+    assert len(rules) == 1
+    assert rules[0].port == 443
+    assert rules[0].allows_all_requests_to("cache.internal.example.com", port=443) is False
+    assert (
+        check_request(
+            rules,
+            "POST",
+            "cache.internal.example.com",
+            "/pkg.Svc/AnyMethod",
+            port=443,
+            is_grpc=True,
+        )
+        is True
+    )
+    assert (
+        check_request(
+            rules,
+            "POST",
+            "cache.internal.example.com",
+            "/pkg.Svc/AnyMethod",
+            port=444,
+            is_grpc=True,
+        )
+        is False
+    )
+    assert (
+        check_request(
+            rules,
+            "POST",
+            "cache.internal.example.com",
+            "/pkg.Svc/AnyMethod",
+            port=443,
+            is_grpc=False,
+        )
+        is False
+    )
+
+
+@pytest.mark.parametrize(
+    "bad_entry,expected_match",
+    [
+        ({"grpc": "cache.example.com:444"}, "requires both 'grpc' and 'methods'"),
+        ({"methods": ["pkg.Svc/Call"]}, "requires both 'grpc' and 'methods'"),
+        ({"grpc": "cache.example.com:444", "methods": []}, "non-empty list"),
+        (
+            {"grpc": "cache.example.com:444", "methods": ["pkg.Svc/Call"], "extra": True},
+            "Unsupported key",
+        ),
+        (
+            {"grpc": "grpcs://cache.example.com:444", "methods": ["pkg.Svc/Call"]},
+            "without scheme or path",
+        ),
+        ({"grpc": "cache.example.com:0", "methods": ["pkg.Svc/Call"]}, "out of range"),
+        ({"grpc": "cache.example.com:444", "methods": ["/pkg.Svc/Call"]}, "without a leading '/'"),
+        ({"grpc": "cache.example.com:444", "methods": ["pkg.Svc"]}, "Service/Method"),
+        ({"grpc": "cache.example.com:444", "methods": ["pkg.Svc/Call/Extra"]}, "Service/Method"),
+        ({"grpc": "cache.example.com:444", "methods": ["pkg..Svc/Call"]}, r"forbidden '\.\.'"),
+        (
+            {"grpc": "cache.example.com:444", "methods": ["pkg.Svc/Call?x=1"]},
+            "Invalid gRPC method",
+        ),
+        ({"grpc": "cache.example.com:444", "methods": [123]}, "must be strings"),
+    ],
+)
+def test_parse_grpc_rule_rejects_invalid_entries(
+    bad_entry: dict[str, object], expected_match: str
+) -> None:
+    with pytest.raises(ValueError, match=expected_match):
+        parse_rules([bad_entry])
