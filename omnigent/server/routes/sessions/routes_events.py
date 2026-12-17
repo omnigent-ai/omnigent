@@ -2098,6 +2098,14 @@ def register_events_routes(
             )
             == "claude-sdk"
         )
+        # An archived session takes no new input, the way saved timers,
+        # reminders and peer sends already refuse one. Restoring it resumes
+        # the conversation, so the refusal names that.
+        if human_input and conv.archived:
+            raise OmnigentError(
+                "This session is archived; restore it to send messages.",
+                code=ErrorCode.CONFLICT,
+            )
         # Checked and marked with no await between, so an input and a
         # ``/clear`` moving the session cannot both proceed. Covers saved
         # startup inputs too, which are dispatched without ``in_flight``.
