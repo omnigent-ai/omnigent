@@ -16,6 +16,7 @@ from omnigent.harnesses.claude_native.bridge import (
     TranscriptReadResult,
     record_hook_event,
 )
+from omnigent.util.http_retry import RateLimitGate
 from tests.harnesses.claude_native.forwarder._support import (
     _get_recorded_request,
     _start_recording_server,
@@ -35,7 +36,8 @@ async def test_persist_native_compaction_item_posts_compaction_event(tmp_path: P
     find the most recent persisted item, reads post-compaction messages
     from the Claude session, then POSTs a ``compaction`` event using
     that item's id as ``last_item_id`` and the messages as
-    ``compacted_messages``.
+    ``compacted_messages``. No transcript is staged, so the snapshot comes
+    from the SDK fallback.
     """
     get_response = MagicMock()
     get_response.raise_for_status = MagicMock()
@@ -66,7 +68,7 @@ async def test_persist_native_compaction_item_posts_compaction_event(tmp_path: P
         ),
     ):
         await forwarder._persist_native_compaction_item(
-            client, session_id="conv_test", bridge_dir=bridge_dir
+            client, session_id="conv_test", bridge_dir=bridge_dir, allow_snapshot_fallback=True
         )
 
     client.get.assert_called_once_with(
@@ -101,7 +103,8 @@ async def test_persist_native_compaction_item_empty_items_uses_fallback(tmp_path
     If the session has no persisted items yet (e.g. the very first turn
     was compacted before anything was stored), the function generates
     ``compact_boundary_{session_id}`` as the boundary marker instead of
-    crashing on an empty list.
+    crashing on an empty list. No transcript is staged, so the snapshot
+    comes from the SDK fallback.
     """
     get_response = MagicMock()
     get_response.raise_for_status = MagicMock()
@@ -128,7 +131,7 @@ async def test_persist_native_compaction_item_empty_items_uses_fallback(tmp_path
         patch("claude_agent_sdk.get_session_messages", return_value=[fake_msg]),
     ):
         await forwarder._persist_native_compaction_item(
-            client, session_id="conv_empty", bridge_dir=bridge_dir
+            client, session_id="conv_empty", bridge_dir=bridge_dir, allow_snapshot_fallback=True
         )
 
     post_call = client.post.call_args
@@ -559,7 +562,9 @@ async def test_historical_summary_without_pending_is_skipped(tmp_path: Path) -> 
 
 
 @pytest.mark.asyncio
-async def test_ambiguous_boundary_post_marks_persisted(tmp_path: Path) -> None:
+async def test_ambiguous_boundary_post_marks_persisted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """
     An ambiguous POST failure is treated as delivered (no duplicate boundary).
 
@@ -574,6 +579,14 @@ async def test_ambiguous_boundary_post_marks_persisted(tmp_path: Path) -> None:
         bridge_dir, claude_session_id="claude-1", transcript_path=None
     )
 
+    monkeypatch.setattr("omnigent.util.http_retry.random.random", lambda: 1.0)
+    now = [100.0]
+    monkeypatch.setattr("omnigent.util.http_retry._clock", lambda: now[0])
+    gate = RateLimitGate()
+    # Two rate-limited posts before the boundary post, whose wait has run out.
+    gate.record_rate_limit(httpx.Response(429))
+    gate.record_rate_limit(httpx.Response(429))
+    now[0] += 10.0
     ambiguous = AsyncMock(side_effect=httpx.ReadError("connection dropped mid-response"))
 
     with (
@@ -590,13 +603,15 @@ async def test_ambiguous_boundary_post_marks_persisted(tmp_path: Path) -> None:
             session_id="conv_ambiguous",
             bridge_dir=bridge_dir,
             item=_compact_summary_item(),
-            retry_tracker=forwarder._PostRetryTracker(),
+            retry_tracker=forwarder._PostRetryTracker(rate_limit_gate=gate),
         )
 
     assert handled is True
     state = forwarder._read_compaction_state(bridge_dir)
     assert 1 in state.persisted_seqs
     assert state.pending is None
+    # An unacknowledged post isn't a success: the shared rate-limit backoff keeps its strikes.
+    assert gate.record_rate_limit(httpx.Response(429)) == 4.0
 
 
 @pytest.mark.asyncio

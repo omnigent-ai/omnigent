@@ -29,6 +29,7 @@ import sqlalchemy as sa
 
 from omnigent.db.db_models import SqlConversation
 from omnigent.db.utils import generate_agent_id
+from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.runner.subagent_routing import AUTO_HARNESS_LABEL_KEY, ROUTING_DECISION_LABEL_KEY
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.routes._sessions.common import (
@@ -37,6 +38,7 @@ from omnigent.server.routes._sessions.common import (
 )
 from omnigent.server.routes._sessions.orchestration import (
     _installed_native_harnesses,
+    _no_native_candidate_error,
     _pre_session_model_catalog,
 )
 from omnigent.server.smart_routing import (
@@ -88,8 +90,8 @@ def _restore_runtime_globals() -> Iterator[None]:
         setattr(_globals, name, value)
 
 
-CLAUDE_MODEL = "databricks-claude-opus-4-8"
-GPT_MODEL = "databricks-gpt-5-5"
+CLAUDE_MODEL = "system.ai.claude-opus-4-8"
+GPT_MODEL = "system.ai.gpt-5-5"
 ROUTING_MESSAGE = "refactor the auth module and add tests"
 
 SPAWN_PAYLOAD = {
@@ -100,7 +102,12 @@ SPAWN_PAYLOAD = {
 }
 
 
-async def _native_wrappers(client: httpx.AsyncClient, db_uri: str) -> dict[str, str]:
+async def _native_wrappers(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    *,
+    executor: dict[str, Any] | None = None,  # type: ignore[explicit-any]
+) -> dict[str, str]:
     """Register both native wrapper agents and return ``harness -> agent_id``.
 
     The server resolves a routed harness to its wrapper by agent NAME via
@@ -110,9 +117,12 @@ async def _native_wrappers(client: httpx.AsyncClient, db_uri: str) -> dict[str, 
 
     :param client: Test HTTP client.
     :param db_uri: Database URI for a direct store handle.
+    :param executor: Optional executor block for the shared bundle's spec.
     :returns: ``{"claude-native": id, "codex-native": id}``.
     """
-    source = await create_test_agent(client, name="native-wrapper-bundle-source")
+    source = await create_test_agent(
+        client, name="native-wrapper-bundle-source", executor=executor
+    )
     store = SqlAlchemyAgentStore(db_uri)
     bundle = store.get(str(source["id"]))
     assert bundle is not None
@@ -150,6 +160,7 @@ async def _create_smart_routing_session(
     routing_client: FakeRoutingClient | None,
     *,
     oss: bool = False,
+    **extra: Any,  # type: ignore[explicit-any]
 ) -> httpx.Response:
     """POST the landing screen's Smart Routing create payload.
 
@@ -157,6 +168,7 @@ async def _create_smart_routing_session(
     :param wrappers: Registered wrapper ids from :func:`_native_wrappers`.
     :param routing_client: Stub router, or ``None`` to leave routing unconfigured.
     :param oss: Whether the server also has the built-in judge configured.
+    :param extra: Extra create-body fields, merged last.
     :returns: The raw create response.
     """
     body = {
@@ -165,6 +177,7 @@ async def _create_smart_routing_session(
         "harness_override": "auto",
         "cost_control_mode_override": "on",
         "smart_routing_message": ROUTING_MESSAGE,
+        **extra,
     }
     with patch("omnigent.runtime._globals._caps", new=_caps_with(routing_client, oss=oss)):
         return await client.post("/v1/sessions", json=body)
@@ -247,6 +260,8 @@ async def test_fixed_native_harness_create_routes_the_model(
     assert decision_id is not None
     # A fixed harness is not auto: subagents stay in this session's family.
     assert AUTO_HARNESS_LABEL_KEY not in conv.labels
+    # The caller chose the harness, so it keeps its own default mode.
+    assert conv.terminal_launch_args is None
 
     decisions = _routing_decision_items(db_uri, session_id)
     assert len(decisions) == 1
@@ -417,6 +432,114 @@ async def test_create_binds_the_wrapper_the_router_picked(
     assert created.json()["model_override"] == picked_model
     assert created.json()["agent_id"] == wrappers[expected_harness]
     assert "harness_override" not in created.json()
+
+
+_CLAUDE_AUTO = PERMISSION_LAUNCH_ARGS["claude-native"]["auto"]
+_CODEX_APPROVE_FOR_ME = PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"]
+
+
+@pytest.mark.parametrize(
+    ("picked_model", "expected_args"),
+    [(CLAUDE_MODEL, _CLAUDE_AUTO), (GPT_MODEL, _CODEX_APPROVE_FOR_ME)],
+)
+async def test_smart_routing_starts_in_the_routed_harness_automatic_review(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    picked_model: str,
+    expected_args: list[str],
+) -> None:
+    """The routed wrapper's harness picks the mode, not the shared bundle's spec."""
+    wrappers = await _native_wrappers(
+        client, db_uri, executor={"type": "omnigent", "config": {"harness": "claude-native"}}
+    )
+    routing_client = FakeRoutingClient(RoutingResult(model=picked_model, rationale="sized task"))
+
+    created = await _create_smart_routing_session(client, wrappers, routing_client)
+
+    assert created.status_code == 201, created.text
+    assert created.json()["terminal_launch_args"] == expected_args
+
+
+@pytest.mark.parametrize(
+    ("extra", "expected_args"),
+    [
+        pytest.param(
+            {"automatic_approval": False},
+            PERMISSION_LAUNCH_ARGS["claude-native"]["default"],
+            id="manual",
+        ),
+        pytest.param(
+            {"permission_mode": "plan"},
+            PERMISSION_LAUNCH_ARGS["claude-native"]["plan"],
+            id="explicit-mode",
+        ),
+        pytest.param(
+            {"terminal_launch_args": ["--model", "opus"]}, ["--model", "opus"], id="explicit-args"
+        ),
+    ],
+)
+async def test_smart_routing_automatic_review_yields_to_the_request(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    extra: dict[str, Any],  # type: ignore[explicit-any]
+    expected_args: list[str] | None,
+) -> None:
+    """Manual, or a mode the request names, replaces the routed automatic review."""
+    wrappers = await _native_wrappers(
+        client, db_uri, executor={"type": "omnigent", "config": {"harness": "claude-native"}}
+    )
+    routing_client = FakeRoutingClient(RoutingResult(model=CLAUDE_MODEL, rationale="sized task"))
+
+    created = await _create_smart_routing_session(client, wrappers, routing_client, **extra)
+
+    assert created.status_code == 201, created.text
+    assert created.json()["terminal_launch_args"] == expected_args
+
+
+async def test_smart_routing_manual_starts_routed_codex_asking_for_approval(
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """Manual names Codex's person-reviewed preset rather than trusting its config."""
+    wrappers = await _native_wrappers(
+        client, db_uri, executor={"type": "omnigent", "config": {"harness": "claude-native"}}
+    )
+    routing_client = FakeRoutingClient(RoutingResult(model=GPT_MODEL, rationale="sized task"))
+
+    created = await _create_smart_routing_session(
+        client, wrappers, routing_client, automatic_approval=False
+    )
+
+    assert created.status_code == 201, created.text
+    assert (
+        created.json()["terminal_launch_args"]
+        == PERMISSION_LAUNCH_ARGS["codex-native"]["ask-for-approval"]
+    )
+
+
+@pytest.mark.parametrize("automatic_approval", [None, False], ids=["auto-review", "manual"])
+async def test_smart_routing_review_mode_yields_to_the_agent_spec_mode(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    automatic_approval: bool | None,
+) -> None:
+    """A routed harness whose spec names its own mode, even its default, keeps that mode."""
+    wrappers = await _native_wrappers(
+        client,
+        db_uri,
+        executor={
+            "type": "omnigent",
+            "config": {"harness": "codex-native", "permission_mode": "default"},
+        },
+    )
+    routing_client = FakeRoutingClient(RoutingResult(model=GPT_MODEL, rationale="sized task"))
+
+    created = await _create_smart_routing_session(
+        client, wrappers, routing_client, automatic_approval=automatic_approval
+    )
+
+    assert created.status_code == 201, created.text
+    assert created.json()["terminal_launch_args"] is None
 
 
 async def test_router_is_offered_both_native_families(
@@ -1036,6 +1159,8 @@ def _host(
         (_host({"claude-native": True, "codex-native": "binary-missing"}), ["claude-native"]),
         (_host({"claude-native": "needs-auth", "codex-native": True}), ["codex-native"]),
         (_host({"claude-native": "version-too-low", "codex-native": False}), []),
+        (_host({"claude-native": "cli-unresponsive", "codex-native": True}), ["codex-native"]),
+        (_host({"claude-native": "tmux-unavailable", "codex-native": True}), ["codex-native"]),
         # An unreported harness can't be assumed installed.
         (_host({"claude-native": True}), ["claude-native"]),
         # Fails open: a host with no readiness map doesn't disable routing.
@@ -1048,6 +1173,35 @@ def test_installed_native_harnesses_follows_host_readiness(
     host: Host | None, expected: list[str]
 ) -> None:
     assert _installed_native_harnesses(host) == expected
+
+
+_NO_NATIVE_CLI = "No native CLI is installed on this host."
+_TMUX_REMEDY = (
+    "Native CLIs on this host need tmux 3.3 or newer. "
+    "Install or upgrade tmux on the host, then check the harness again."
+)
+
+
+@pytest.mark.parametrize(
+    ("host", "expected"),
+    [
+        (
+            _host({"claude-native": "tmux-unavailable", "codex-native": "tmux-unavailable"}),
+            _TMUX_REMEDY,
+        ),
+        # The installed CLI is blocked by tmux, so tmux is still the remedy.
+        (
+            _host({"claude-native": "tmux-unavailable", "codex-native": "binary-missing"}),
+            _TMUX_REMEDY,
+        ),
+        (_host({"claude-native": "binary-missing", "codex-native": False}), _NO_NATIVE_CLI),
+        (None, _NO_NATIVE_CLI),
+    ],
+)
+def test_no_native_candidate_error_names_tmux_when_it_is_the_blocker(
+    host: Host | None, expected: str
+) -> None:
+    assert _no_native_candidate_error(host) == expected
 
 
 # ── Credential-provider gating ──────────────────────────────────────────────
@@ -1542,8 +1696,8 @@ async def test_sdk_harness_create_is_not_gated_by_native_gateway_state(
 # current arms must be servable candidates — an arm missing from the candidate
 # set is substituted down a generation (a routed gpt-5-6-sol applying 5-5).
 
-SOL = "databricks-gpt-5-6-sol"
-LUNA = "databricks-gpt-5-6-luna"
+SOL = "system.ai.gpt-5-6-sol"
+LUNA = "system.ai.gpt-5-6-luna"
 HOST_GPT_CATALOG = [LUNA, SOL]
 
 
@@ -1622,8 +1776,8 @@ async def test_pre_session_catalog_is_offered_instead_of_the_static_table(
 @pytest.mark.parametrize(
     ("arm", "applied"),
     [
-        ("gpt-5-6-sol", "databricks-gpt-5-6-sol"),
-        ("gpt-5-6-luna", "databricks-gpt-5-6-luna"),
+        ("gpt-5-6-sol", "system.ai.gpt-5-6-sol"),
+        ("gpt-5-6-luna", "system.ai.gpt-5-6-luna"),
         # No discovery listing carries glm, so the static table is its only
         # source; it applies under the gateway's model-route spelling.
         ("glm-5-2", "system.ai.glm-5-2"),

@@ -1,5 +1,5 @@
 name: Set up Antigravity CLI
-description: Install checksum-pinned, download-cached agy 1.2.4 on Linux x64
+description: Install checksum-pinned, download-cached agy 1.5.2 on Linux x64
 
 runs:
   using: composite
@@ -7,6 +7,15 @@ runs:
     - name: Disable Antigravity auto-updates
       shell: bash
       run: echo "AGY_CLI_DISABLE_AUTO_UPDATE=true" >> "$GITHUB_ENV"
-    - uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@72e41e11b0489294045d9164d5c26d6c9a239d56
+    - uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@75d817057138bd2cf5cd5af1cd954fdaca12e03d
       with:
         harness: agy
+    # AGY_CLI_DISABLE_AUTO_UPDATE does not cover every agy launch: on Dec 16 the
+    # background updater replaced this binary with agy 1.5.32 mid-job, and later
+    # tests ran the unpinned build. A read-only install keeps every launch on the pin.
+    - name: Keep the pinned agy read-only
+      shell: bash
+      run: |
+        agy_bin="$(readlink -f "$(command -v agy)")"
+        chmod a-w "$agy_bin" "$(dirname "$agy_bin")"
+        agy --version

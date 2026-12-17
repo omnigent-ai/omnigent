@@ -185,6 +185,9 @@ async def test_pi_session_stays_in_sync_after_retry_recovery(
                 supported_capabilities=frozenset({ModelCapability.REASONING})
                 if reasoning
                 else frozenset(),
+                unsupported_capabilities=frozenset({ModelCapability.REASONING})
+                if not reasoning
+                else frozenset(),
                 wire_apis=frozenset(
                     {
                         ModelWireAPI.OPENAI_CHAT
@@ -196,7 +199,7 @@ async def test_pi_session_stays_in_sync_after_retry_recovery(
         )
         monkeypatch.setattr(
             "omnigent.models.model_catalog.fetch_databricks_model_service_entries",
-            lambda *_: [entry],
+            lambda *_, **__: [entry],
         )
         monkeypatch.setattr("omnigent.models.model_catalog.catalog_model_entries", lambda *_: [])
         monkeypatch.setattr(

@@ -12,6 +12,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
 from starlette.datastructures import State
 
+from omnigent.db.utils import shared_read_scope
 from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_plugins import CODEX_NATIVE_CODING_AGENT
@@ -22,6 +23,7 @@ from omnigent.runner.routing import RunnerRouter
 from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ, AuthProvider
 from omnigent.server.host_registry import RunnerExitReports
+from omnigent.server.routes._auth_helpers import _require_access_sync
 from omnigent.server.routes._auth_helpers import get_user_id as _get_user_id
 from omnigent.server.routes._auth_helpers import require_access as _require_access
 from omnigent.server.routes.sessions import (
@@ -37,6 +39,7 @@ from omnigent.server.routes.sessions import (
 )
 from omnigent.server.schemas import (
     ClearCodexGoalResponse,
+    CodexGoalReadResponse,
     CodexGoalResponse,
     SetCodexGoalRequest,
     UpdateCodexGoalStatusRequest,
@@ -48,6 +51,10 @@ _logger = logging.getLogger(__name__)
 
 
 _CODEX_NATIVE_GOAL_ERROR = "codex_native_goal_failed"
+_CODEX_GOAL_READ_HEADER = "X-Omnigent-Codex-Goal-Read"
+# Include runner recovery and RPC time, including transports that ignore HTTPX timeouts.
+_CODEX_GOAL_READ_TIMEOUT_SECONDS = 50.0
+_CODEX_GOAL_MUTATION_TIMEOUT_SECONDS = 180.0
 
 
 def _codex_goal_error(status_code: int, *, detail: str) -> JSONResponse:
@@ -407,28 +414,51 @@ async def _forward_codex_goal_event(
     :returns: Runner forward result, or ``None`` if no runner could be
         reached.
     """
-    runner_result = await _forward_session_change_to_runner(
-        session_id,
-        runner_router,
-        event,
+    is_read = event.get("type") == "goal_get"
+    deadline = asyncio.timeout(
+        _CODEX_GOAL_READ_TIMEOUT_SECONDS if is_read else _CODEX_GOAL_MUTATION_TIMEOUT_SECONDS
     )
-    if runner_result is not None:
-        return runner_result
-    if event.get("type") == "goal_get":
-        return None
-    runner_client = await _launch_runner_for_codex_goal(
-        session_id=session_id,
-        conv=conv,
-        request=request,
-        user_id=user_id,
-        runner_router=runner_router,
-        conversation_store=conversation_store,
-        permission_store=permission_store,
-        runner_exit_reports=runner_exit_reports,
-    )
-    if runner_client is None:
-        return None
-    return await _post_codex_goal_event_to_runner(session_id, runner_client, event)
+    try:
+        async with deadline:
+            runner_result = await _forward_session_change_to_runner(
+                session_id,
+                runner_router,
+                event,
+            )
+            if runner_result is not None:
+                return runner_result
+            if is_read:
+                return None
+            runner_client = await _launch_runner_for_codex_goal(
+                session_id=session_id,
+                conv=conv,
+                request=request,
+                user_id=user_id,
+                runner_router=runner_router,
+                conversation_store=conversation_store,
+                permission_store=permission_store,
+                runner_exit_reports=runner_exit_reports,
+            )
+            if runner_client is None:
+                return None
+            return await _post_codex_goal_event_to_runner(session_id, runner_client, event)
+    except TimeoutError:
+        if not deadline.expired():
+            raise
+        return _RunnerForwardResult(
+            status_code=504,
+            body=json.dumps(
+                {
+                    "error": "codex_goal_request_timeout",
+                    "detail": (
+                        "Goal read timed out. Try again."
+                        if is_read
+                        else "Goal request timed out. The outcome is uncertain. "
+                        "Refresh the goal before retrying."
+                    ),
+                }
+            ),
+        )
 
 
 async def _require_codex_native_goal_session(
@@ -445,7 +475,65 @@ async def _require_codex_native_goal_session(
     :raises OmnigentError: 404 when the session is missing, or 400 when it is
         not a codex-native UI wrapper session.
     """
-    conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+    return _checked_codex_native_goal_session(
+        await asyncio.to_thread(conversation_store.get_conversation, session_id)
+    )
+
+
+def _read_codex_native_goal_session(
+    user_id: str | None,
+    session_id: str,
+    required_level: int,
+    permission_store: PermissionStore | None,
+    conversation_store: ConversationStore,
+) -> Conversation:
+    """
+    Authorize a goal route's caller and load its session over one checkout.
+
+    Synchronous, for :func:`asyncio.to_thread`. The access check reads the
+    caller's grants live, so a grant revoked on another replica is refused
+    at once.
+
+    :param user_id: The authenticated user, or ``None`` to skip.
+    :param session_id: Session/conversation identifier, e.g.
+        ``"conv_abc123"``.
+    :param required_level: Minimum numeric level needed.
+    :param permission_store: Permission store, or ``None`` to skip auth.
+    :param conversation_store: Store used to load the session row.
+    :returns: The validated conversation.
+    :raises OmnigentError: 401 / 403 / 404 from the access check, 404 when
+        the session is missing, or 400 when it is not a codex-native UI
+        wrapper session.
+    """
+    # Rows the access check reads, so a session it found missing is not re-read.
+    ancestry: dict[str, Conversation | None] = {}
+    with shared_read_scope():
+        _require_access_sync(
+            user_id,
+            session_id,
+            required_level,
+            permission_store,
+            conversation_store,
+            ancestry=ancestry,
+        )
+        # The check reads no session for an admin, or without permissions.
+        conv = (
+            ancestry[session_id]
+            if session_id in ancestry
+            else conversation_store.get_conversation(session_id)
+        )
+    return _checked_codex_native_goal_session(conv)
+
+
+def _checked_codex_native_goal_session(conv: Conversation | None) -> Conversation:
+    """
+    Validate the session row a goal route targets.
+
+    :param conv: The session row, or ``None`` when no session exists.
+    :returns: The validated conversation.
+    :raises OmnigentError: 404 when the session is missing, or 400 when it is
+        not a codex-native UI wrapper session.
+    """
     if conv is None:
         raise OmnigentError(
             "Session not found",
@@ -475,36 +563,41 @@ def register_codex_session_routes(
 
     @router.get(
         "/sessions/{session_id}/codex_goal",
-        response_model=CodexGoalResponse,
+        response_model=CodexGoalReadResponse | CodexGoalResponse,
     )
     async def get_codex_goal(
         request: Request,
         session_id: str,
-    ) -> CodexGoalResponse | Response:
+    ) -> CodexGoalReadResponse | CodexGoalResponse | Response:
         """
         Read the current Codex app-server goal for a Codex-native session.
 
         :param request: The incoming FastAPI request (for auth).
         :param session_id: Session/conversation identifier, e.g.
             ``"conv_abc123"``.
-        :returns: Current Codex goal state, or ``goal=None`` when no goal is
-            set.
-        :raises OmnigentError: 400 for non-Codex sessions, 404 for missing
-            sessions, or 503 when no live Codex runner can read the goal.
+        :returns: Current Codex goal state and availability. Legacy runner
+            replies leave availability unspecified.
+        ``X-Omnigent-Codex-Goal-Read: strict`` opts into unavailable-read errors.
+        Background reads report ``available=False`` for absent or idle runners.
+        Strict reads return 503 when no live runner is available and 502 for
+        malformed runner replies; structured runner errors preserve their status.
+
+        :raises OmnigentError: 400 for non-Codex sessions or 404 for missing sessions.
         """
         user_id = _get_user_id(request, auth_provider)
-        await _require_access(
+        conv = await asyncio.to_thread(
+            _read_codex_native_goal_session,
             user_id,
             session_id,
             LEVEL_READ,
             permission_store,
             conversation_store,
         )
-        conv = await _require_codex_native_goal_session(session_id, conversation_store)
+        require_live = request.headers.get(_CODEX_GOAL_READ_HEADER) == "strict"
         runner_result = await _forward_codex_goal_event(
             session_id=session_id,
             conv=conv,
-            event={"type": "goal_get"},
+            event={"type": "goal_get", **({"require_live": True} if require_live else {})},
             request=request,
             user_id=user_id,
             runner_router=runner_router,
@@ -512,8 +605,8 @@ def register_codex_session_routes(
             permission_store=permission_store,
             runner_exit_reports=runner_exit_reports,
         )
-        if runner_result is None:
-            return CodexGoalResponse(goal=None)
+        if runner_result is None and not require_live:
+            return CodexGoalReadResponse(goal=None, available=False)
         runner_payload = _require_codex_goal_runner_payload(
             session_id,
             action="read",
@@ -522,13 +615,29 @@ def register_codex_session_routes(
         if isinstance(runner_payload, JSONResponse):
             return runner_payload
         try:
-            return CodexGoalResponse.model_validate(runner_payload)
+            # A present availability field must validate before legacy parsing.
+            goal_response = (
+                CodexGoalReadResponse.model_validate(runner_payload)
+                if "available" in runner_payload
+                else CodexGoalResponse.model_validate(runner_payload)
+            )
         except ValueError as exc:
             del exc
             return _codex_goal_error(
                 502,
                 detail="Could not read Codex goal: runner returned a malformed response.",
             )
+        if require_live and (
+            (isinstance(goal_response, CodexGoalReadResponse) and not goal_response.available)
+            or (
+                not isinstance(goal_response, CodexGoalReadResponse) and goal_response.goal is None
+            )
+        ):
+            return _codex_goal_error(
+                503,
+                detail="Could not read Codex goal: no live native goal response is available.",
+            )
+        return goal_response
 
     @router.put(
         "/sessions/{session_id}/codex_goal",

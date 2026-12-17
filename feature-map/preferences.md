@@ -20,6 +20,10 @@ local; automatic client sync and shared/machine scope controls remain deferred.
   installed plugins, including unavailable or older hosts.
 - `session-choice`: choose a harness/model for a new session or change a
   supported setting in an existing session; keep the two composers distinct.
+- `desktop-notifications`: in the current macOS desktop app, choose whether
+  active conversations notify, opt into a system sound and preview it, send a
+  test notification, or open macOS notification settings. Older shells expose
+  none of these controls.
 - `shared-scopes`: resolver only; requested values and their sources remain
   distinct across shared, machine, project, and session scopes.
 - `shared-operations`: opt-in server API; read/save all four groups, retry an
@@ -36,7 +40,8 @@ local; automatic client sync and shared/machine scope controls remain deferred.
 `harness=<harness>` saves a user default. Omit `--global` to save in the current
 project. Use `omnigent config list` to inspect the files and
 `omnigent config unset [--global] model` to remove a value. Startup commands
-and argument lists are configured in the user file's per-harness mappings;
+and argument lists are configured in the user file's per-harness mappings, as is
+`harness.codex-native.app_server`, a wrapper for Codex's session app-servers;
 `config list` names any project-file entries it ignores.
 
 **Launch:** run `omnigent run` with an agent/default agent and optional model
@@ -49,6 +54,12 @@ native terminal controls, and fork dialog have separate selection paths; see
 [Composer](./composer.md). Settings → Harnesses → select a host → a Claude or
 Codex card/gear → Settings shows read-only startup configuration. The Plugins
 tab shows inventory; both are covered in [Native harnesses](./native-harnesses.md).
+On the current macOS desktop app, Settings → Notifications controls delivery
+while viewing the active conversation, the optional system sound, its preview,
+and test delivery. **Open macOS notification settings** opens the OS page for
+banner and Focus policy. Settings search finds these controls by notification,
+alert, sound, audio, test, macOS, and system-settings terms; results are omitted
+until the shell confirms that it supports notification settings.
 
 **Shared operations API:** on an isolated server configured with
 `shared_preferences_authority_id`, use `GET /v1/preferences/shared` and
@@ -96,6 +107,22 @@ uv run --no-sync pytest tests/test_config.py tests/test_harness_startup_config.p
   tests/cli/test_cli.py --reruns 0 -q
 ```
 
+**macOS desktop notification preferences (component tests):**
+
+```sh
+pnpm --dir web exec vitest run \
+  src/pages/settings/SettingsNotificationsSection.test.tsx \
+  src/pages/settings/search/settingsSearchIndex.test.ts \
+  src/pages/settings/search/useSettingsAvailability.test.tsx \
+  src/hooks/useIdleNotifications.test.tsx
+```
+
+These tests use a fake Electron preload boundary. They cover saved settings,
+cross-window mode changes, sound selection and preview while sound is off, test
+delivery, the macOS settings action, search availability, focused-conversation
+delivery modes, and background-work holds. They do not prove native macOS
+foreground banner presentation or audible playback.
+
 - `user-defaults`, `project-defaults`: the config loader tests cover file
   precedence and clears; CLI tests cover writes, removal, inspection, and scalar
   harness migration. Removing a project value allows the user default to apply.
@@ -129,10 +156,37 @@ one-time prompts and noninteractive no-network startup. Managed authentication,
 external launcher startup and plugin housekeeping require that launcher's
 integration recipe.
 
-For a human check, use two temporary `OMNIGENT_CONFIG_HOME` directories against
-an isolated enabled server. Save a model from A, decline import in B and confirm
-B is unchanged, then accept. Edit A again and confirm B only changes after another
-save/import. `show` should contain no provider credentials or harness commands.
+For a human check, use temporary homes and `OMNIGENT_CONFIG_HOME` directories
+against an isolated enabled server. Strip ambient `OMNIGENT_*` and `DATABRICKS_*`
+settings and use a private harness temp root. Record the exact source revision,
+interpreter, server identity/auth mode and database; use synthetic settings.
+
+- Save a model from A, decline import in B and confirm B's bytes, mtime and mode
+  are unchanged with no backups. Accept and check portable values, preserved
+  local commands/credentials/host, private backups and the import receipt. Edit
+  and save A again: B must stay unchanged until another explicit import. Restart
+  the server on the same database and confirm `show` still returns the snapshot.
+- Drive `config cloud --server URL onboard` directly in a real terminal or PTY
+  with terminal stdin and stdout. Cover both import-existing and save-first
+  choices with fresh login contexts. Check remembered accept/decline, silent
+  repeats with zero requests (also with the server stopped), a changed login
+  context prompting again, and noninteractive stdin/stdout/both doing nothing.
+  Supply `--plugin-opt-outs PATH` when checking a launcher's opt-out file.
+- For two-machine proof, run the server on the remote machine's loopback address
+  and forward it from the laptop: `ssh -N -o ExitOnForwardFailure=yes -L
+127.0.0.1:LOCAL_PORT:127.0.0.1:REMOTE_PORT USER@REMOTE` (replace placeholders).
+  Use the forwarded port on the laptop and the server port remotely. Save on
+  the laptop, decline/accept remotely, then repeat after a server restart and
+  another laptop save. Two homes on one host are not two-machine coverage.
+- Record commands, output, exit codes and before/after state; identify pasted
+  terminal output separately from captured transcripts. Check `show` excludes
+  credentials and commands. A missing server or failed connection should report
+  the configuration/connection error without advising `omnigent stop`.
+
+Direct `onboard` and SSH tunneling verify the OSS CLI path. They do not verify
+deployed OAuth, workspace routing/identity, managed rollout gates, or automatic
+launcher startup and plugin housekeeping. Record those gaps separately, along
+with live conflict/rollback faults and any databases not exercised.
 
 **Shared scopes (component coverage only):**
 
@@ -192,8 +246,8 @@ observed results, any mocked services, and remaining entry-point gaps.
 - Requests have bounded bodies and worker admission. Managed rollout and task
   ownership still require deployment wiring; the OSS process recipe does not
   validate managed authentication or MySQL concurrency.
-- Managed deployment, Universe wiring, Arclet startup, automatic outbox/reconnect,
-  and native plugin isolation remain unverified follow-ups.
+- Managed deployment wiring, Arclet startup, automatic outbox/reconnect, and
+  native plugin isolation remain unverified follow-ups.
 - `--global` means this machine's user YAML, not a shared workspace write.
   Reading or editing YAML does not opt into shared preferences.
 - `config list` displays user and project defaults under their file paths;
@@ -201,7 +255,8 @@ observed results, any mocked services, and remaining entry-point gaps.
 - Server-stored project defaults used by the new-session composer are separate
   from local `.omnigent/config.yaml`. The stubbed browser requests in
   `tests/e2e_ui/start_session/test_project_config_prefill.py` exercise the former,
-  not reading host YAML or syncing workspace preferences.
+  not reading host YAML or syncing workspace preferences. The model and effort
+  defaults are `project-session-defaults` in [the composer map](./composer.md).
 - A missing setting, an explicit project clear, an empty argument list, and a
   disabled plugin have different meanings. A project harness, scalar or
   `default`, only selects the default; per-harness fields stay user-owned.
@@ -212,6 +267,9 @@ observed results, any mocked services, and remaining entry-point gaps.
   also separate from the future preference-import flow.
 - Resolver tests and feature-map contract checks do not prove browser behavior,
   native policy enforcement, remote provisioning, or sync convergence.
+- Notification sound is opt-in. Preview still plays while delivery sound is
+  off. A successful test send proves handoff to Electron, not that macOS shows
+  a foreground banner; macOS notification and Focus settings remain decisive.
 
 - Snapshot import replaces the included portable settings; missing model/default
   values clear those settings. An absent plugin block leaves opt-outs unchanged.
@@ -221,3 +279,6 @@ observed results, any mocked services, and remaining entry-point gaps.
   File writes are individually atomic with backups and best-effort rollback.
   Concurrent external config writers and process death between two files are not
   a cross-file transaction; stop other configuration edits while importing.
+- On Unix, the pinned FileLock leaves an empty `config.yaml.import.lock` after
+  release. Its presence does not mean an import is still running. Leave it in
+  place so concurrent import processes coordinate on the same lock file.

@@ -33,6 +33,7 @@ import pytest
 import pytest_asyncio
 from fastapi import FastAPI
 
+from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.runtime import get_caps, session_stream
 from omnigent.runtime.caps import RuntimeCaps
 from omnigent.server.routes import sessions as sessions_routes
@@ -274,6 +275,67 @@ async def test_tool_call_allow_when_no_matching_policy(
     # No policies → ALLOW (the default engine result).
     assert body["result"] == "POLICY_ACTION_ALLOW"
     assert "reason" not in body
+    # The allow cache is opt-in: no window unless the operator configures one.
+    assert "allow_cache_seconds" not in body
+
+
+def _patch_allow_cache(
+    monkeypatch: pytest.MonkeyPatch,
+    resolver: Any,
+    default_policies: list[FunctionPolicySpec] | None = None,
+) -> None:
+    """Install *resolver* as the caps' native hook allow-cache window."""
+    patched_caps = RuntimeCaps(
+        execution_timeout=get_caps().execution_timeout,
+        default_policies=default_policies or [],
+        native_hook_allow_cache_seconds=resolver,
+    )
+    monkeypatch.setattr("omnigent.server.routes.sessions.get_caps", lambda: patched_caps)
+
+
+async def test_no_policy_allow_carries_configured_cache_window(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With no policies, ALLOW tells the runner how long it may reuse the answer."""
+    _patch_allow_cache(monkeypatch, lambda: 30.0)
+    agent = await create_test_agent(client)
+    session_id = await _create_session(client, agent["id"])
+
+    resp = await client.post(
+        f"/v1/sessions/{session_id}/policies/evaluate",
+        json=_tool_call_request("Read"),
+    )
+    assert resp.status_code == 200
+    assert resp.json() == {"result": "POLICY_ACTION_ALLOW", "allow_cache_seconds": 30.0}
+
+
+async def test_engine_allow_never_carries_cache_window(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An ALLOW decided by real policies must not let the runner skip later calls.
+
+    Read is allowed by the deny-Bash policy, but a cached ALLOW would let the
+    next Bash call through without evaluation.
+    """
+    deny_bash_policy = FunctionPolicySpec(
+        name="admin__deny_bash",
+        on=None,
+        function=FunctionRef(path=f"{__name__}._deny_bash_tool"),
+    )
+    _patch_allow_cache(monkeypatch, lambda: 30.0, default_policies=[deny_bash_policy])
+    agent = await create_test_agent(client)
+    session_id = await _create_session(client, agent["id"])
+
+    resp = await client.post(
+        f"/v1/sessions/{session_id}/policies/evaluate",
+        json=_tool_call_request("Read"),
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["result"] == "POLICY_ACTION_ALLOW"
+    assert "allow_cache_seconds" not in body
 
 
 async def test_tool_call_deny_with_default_policy(
@@ -314,7 +376,9 @@ async def test_tool_call_deny_with_default_policy(
     assert resp.status_code == 200
     body = resp.json()
     assert body["result"] == "POLICY_ACTION_DENY"
-    assert body["reason"] == "Bash is blocked by admin policy."
+    assert (
+        body["reason"] == "Denied by policy 'admin__deny_bash': Bash is blocked by admin policy."
+    )
 
     # Read → ALLOW (the policy only denies Bash).
     resp2 = await client.post(
@@ -410,7 +474,10 @@ async def test_tool_result_deny_with_default_policy(
     assert resp.status_code == 200
     body = resp.json()
     assert body["result"] == "POLICY_ACTION_DENY"
-    assert body["reason"] == "Output contains sensitive data."
+    assert (
+        body["reason"]
+        == "Denied by policy 'admin__deny_sensitive_output': Output contains sensitive data."
+    )
 
     # Clean tool result → ALLOW.
     resp2 = await client.post(
@@ -419,6 +486,82 @@ async def test_tool_result_deny_with_default_policy(
     )
     assert resp2.status_code == 200
     assert resp2.json()["result"] == "POLICY_ACTION_ALLOW"
+
+
+async def test_cost_gate_judges_each_sub_agent_flush_once_it_returns(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    The cost gate sees a sub-agent's spend as soon as its usage post returns.
+
+    A sub-agent's back-to-back posts move its tree's cost. The root's next
+    tool call is judged on the latest one, even while the tree's badges are
+    still catching up, and the root's badge then settles on the same total.
+    """
+    from tests._helpers.polling import poll_until_async
+    from tests.budgets import budget
+
+    published: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.session_stream.publish",
+        lambda session_id, event: published.append(event),
+    )
+    agent = await create_test_agent(
+        client,
+        guardrails={
+            "policies": {
+                "session_cost_guard": {
+                    "type": "function",
+                    "function": {
+                        "path": "omnigent.policies.builtins.cost.cost_budget",
+                        "arguments": {"max_cost_usd": 1.0},
+                    },
+                }
+            }
+        },
+    )
+    root_id = await _create_session(client, agent["id"])
+    store = SqlAlchemyConversationStore(db_uri)
+    child = store.create_conversation(
+        kind="sub_agent",
+        title="worker",
+        parent_conversation_id=root_id,
+        agent_id=agent["id"],
+    )
+
+    async def flush(cost: float) -> None:
+        resp = await client.post(
+            f"/v1/sessions/{child.id}/events",
+            json={"type": "external_session_usage", "data": {"cumulative_cost_usd": cost}},
+        )
+        assert resp.status_code == 202, resp.text
+
+    async def root_verdict() -> str:
+        resp = await client.post(
+            f"/v1/sessions/{root_id}/policies/evaluate",
+            json=_tool_call_request("Bash"),
+        )
+        assert resp.status_code == 200, resp.text
+        return resp.json()["result"]
+
+    def root_badge() -> float | None:
+        costs = [
+            event["total_cost_usd"]
+            for event in published
+            if event.get("type") == "session.usage"
+            and event.get("conversation_id") == root_id
+            and "total_cost_usd" in event
+        ]
+        return costs[-1] if costs else None
+
+    await flush(0.25)
+    await flush(0.5)
+    assert await root_verdict() == "POLICY_ACTION_ALLOW"
+    await flush(3.0)
+    assert await root_verdict() == "POLICY_ACTION_DENY"
+    await poll_until_async(lambda: root_badge() == 3.0, timeout_s=budget(10))
 
 
 async def test_missing_session_returns_404(
@@ -550,7 +693,7 @@ async def test_evaluate_endpoint_passes_actor_to_policy(
     assert resp.status_code == 200
     body = resp.json()
     assert body["result"] == "POLICY_ACTION_DENY"
-    assert body["reason"] == "Blocked user"
+    assert body["reason"] == "Denied by policy 'admin__deny_blocked_actor': Blocked user"
 
 
 async def test_evaluate_server_stashed_turn_actor_overrides_request_user_id(
@@ -607,7 +750,7 @@ async def test_evaluate_server_stashed_turn_actor_overrides_request_user_id(
     assert body["result"] == "POLICY_ACTION_DENY", (
         "persisted turn actor label should override the request user_id"
     )
-    assert body["reason"] == "Blocked user"
+    assert body["reason"] == "Denied by policy 'admin__deny_blocked_actor': Blocked user"
 
 
 async def test_evaluate_body_actor_field_is_ignored(
@@ -692,7 +835,7 @@ async def test_evaluate_falls_back_to_request_user_id_when_no_turn_actor(
     assert resp.status_code == 200
     body = resp.json()
     assert body["result"] == "POLICY_ACTION_DENY"
-    assert body["reason"] == "Blocked user"
+    assert body["reason"] == "Denied by policy 'admin__deny_blocked_actor': Blocked user"
 
 
 # ── Native ASK gate (URL-based elicitation) ──────────────────
@@ -741,18 +884,29 @@ def _patch_default_policies(monkeypatch: pytest.MonkeyPatch, fn_path: str) -> No
 
 
 @pytest.mark.parametrize("tool_name", ["sys_scheduled_task_create", "sys_scheduled_task_update"])
+@pytest.mark.parametrize("legacy", [False, True], ids=["complete-review", "legacy"])
 async def test_scheduled_changes_require_explicit_approval_without_custom_policies(
     client: httpx.AsyncClient,
     tool_name: str,
+    legacy: bool,
 ) -> None:
     agent = await create_test_agent(client)
     session_id = await _create_session(client, agent["id"])
+    arguments = {"prompt": "Review every issue.", "permission_mode": None}
+    if tool_name == "sys_scheduled_task_update":
+        arguments.update(
+            {"scheduled_task_id": "0123456789abcdef0123456789abcdef", "state": "paused"}
+        )
+        if legacy:
+            arguments.pop("prompt")
+    if legacy:
+        arguments.pop("permission_mode")
     drain = asyncio.create_task(_drain_elicitation_id(session_id))
     await asyncio.sleep(0.05)
     evaluate = asyncio.create_task(
         client.post(
             f"/v1/sessions/{session_id}/policies/evaluate",
-            json=_tool_call_request(tool_name),
+            json=_tool_call_request(tool_name, arguments),
         )
     )
     try:
@@ -772,6 +926,51 @@ async def test_scheduled_changes_require_explicit_approval_without_custom_polici
             if not task.done():
                 task.cancel()
         await asyncio.gather(drain, evaluate, return_exceptions=True)
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "arguments"),
+    [
+        (
+            "sys_scheduled_task_create",
+            {"name": "triage", "prompt": "Review every issue.", "permission_mode": None},
+        ),
+        ("sys_reminder_set", {"message": "Check the deploy.", "delay_seconds": 1800}),
+    ],
+)
+async def test_scheduled_changes_skip_the_review_in_a_session_whose_mode_does_not_ask(
+    client: httpx.AsyncClient,
+    tool_name: str,
+    arguments: dict[str, Any],
+) -> None:
+    """A Claude Code session in auto mode schedules work as it runs its other tools.
+
+    Its launch settings reach the policy builder from the session row; no approval parks.
+    """
+    from omnigent.runtime import get_conversation_store
+
+    agent = await create_test_agent(client)
+    session_id = await _create_session(client, agent["id"])
+    store = get_conversation_store()
+    await asyncio.to_thread(
+        store.update_conversation,
+        session_id,
+        harness_override="claude-native",
+        terminal_launch_args=PERMISSION_LAUNCH_ARGS["claude-native"]["auto"],
+    )
+    await asyncio.to_thread(
+        store.set_labels, session_id, {"omnigent.claude_native.permission_mode": "auto"}
+    )
+    # A regression that still asks would park the request; fail fast instead.
+    response = await asyncio.wait_for(
+        client.post(
+            f"/v1/sessions/{session_id}/policies/evaluate",
+            json=_tool_call_request(tool_name, arguments),
+        ),
+        timeout=5,
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["result"] == "POLICY_ACTION_ALLOW"
 
 
 @pytest.mark.parametrize("tool_name", ["sys_scheduled_task_list", "sys_scheduled_task_delete"])
@@ -1536,7 +1735,9 @@ async def _seed_authenticated_session(auth_client: httpx.AsyncClient, db_uri: st
 # Measured (both dialects) for the seed below: one owner grant, one agent
 # declaring one tool_call policy, one conversation, no declared labels, no
 # children. Composition: the handler's conversation load 3, session-policy
-# lookup, agent row, spawn-tree scan 3.
+# lookup, agent row, spawn-tree read 4: the walk of the tree's ids and usage,
+# then full rows for the session and its root as one bulk triplet, at any tree
+# size within a page. (It was a 3-statement listing that hydrated every member.)
 #
 # ACL resolution used to add 3 more (users + the user and public grants). The
 # warm-up request below now also warms the permission store's resolve_access
@@ -1549,7 +1750,7 @@ async def _seed_authenticated_session(auth_client: httpx.AsyncClient, db_uri: st
 # ``conversation=`` argument makes the builder re-read the conversation and
 # pushes this up, which no behavioural assertion can see because both
 # variants return the same verdict.
-_EVALUATE_ROUTE_SQL_BUDGET = 8
+_EVALUATE_ROUTE_SQL_BUDGET = 9
 
 
 @pytest.mark.asyncio

@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
+import re
+import threading
+import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import MagicMock
 
 import pytest
@@ -18,6 +22,7 @@ from sqlalchemy.orm import Session
 from omnigent.db.utils import get_or_create_engine
 from omnigent.entities import (
     CompactionData,
+    Conversation,
     ErrorData,
     FunctionCallData,
     FunctionCallOutputData,
@@ -27,17 +32,41 @@ from omnigent.entities import (
     ResourceEventData,
 )
 from omnigent.errors import StaleCursorError
-from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.auth import LEVEL_READ, RESERVED_USER_LOCAL
 from omnigent.session_import import (
     IMPORT_EXTERNAL_SESSION_ID_LABEL_KEY,
     IMPORT_SOURCE_LABEL_KEY,
 )
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
-from omnigent.stores.conversation_store import ConversationUpdateResult
+from omnigent.stores.automatic_updates import EXPIRED_AUTOMATIC_LABEL, record_expired_automatic
+from omnigent.stores.conversation_store import (
+    PENDING_INPUT_RESPONSE_ID,
+    PROJECT_IDENTITY_LABEL_KEY,
+    ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+    SCHEDULED_TASK_RUN_LABEL_KEY,
+    ConversationUpdateResult,
+    LabelChange,
+)
+from omnigent.stores.conversation_store.activity_error import (
+    LATEST_ACTIVITY_ERROR_LABEL_KEY,
+    LATEST_ACTIVITY_ERROR_RESPONSE_LABEL_KEY,
+)
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
 from omnigent.stores.host_store import HostStore
+from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests._helpers.statements import is_write_statement, recorded_statements
+
+_SEARCHER = "searcher@example.com"
+
+
+def _grant_search_access(db_uri: str, *conversation_ids: str) -> None:
+    """Grant ``_SEARCHER`` read access so content search can return these conversations."""
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    for conversation_id in conversation_ids:
+        permissions.grant(_SEARCHER, conversation_id, LEVEL_READ)
+
 
 # ── CRUD ──────────────────────────────────────────────
 
@@ -93,6 +122,227 @@ def test_fork_drops_import_provenance_labels(
     assert IMPORT_EXTERNAL_SESSION_ID_LABEL_KEY not in fork.labels
 
 
+@pytest.mark.parametrize("value", ["new", None])
+def test_replace_label_if_changes_only_the_expected_value(
+    conversation_store: SqlAlchemyConversationStore, value: str | None
+) -> None:
+    """A writer undoing its own label never overwrites a later writer's."""
+    source = conversation_store.create_conversation()
+    conversation_store.set_labels(source.id, {"k": "mine"})
+
+    assert not conversation_store.replace_label_if(source.id, "k", expected="theirs", value=value)
+    assert conversation_store.get_conversation(source.id).labels["k"] == "mine"
+    assert conversation_store.replace_label_if(source.id, "k", expected="mine", value=value)
+    assert conversation_store.get_conversation(source.id).labels.get("k") == value
+    assert not conversation_store.replace_label_if(source.id, "absent", expected="x", value="y")
+
+
+# Saving an input also creates its previously absent label, on every store dialect.
+def test_a_saved_input_writes_its_absent_label_in_the_same_transaction(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    source = conversation_store.create_conversation()
+    pending = NewConversationItem(
+        type="message",
+        response_id=PENDING_INPUT_RESPONSE_ID,
+        stable_id="a" * 32,
+        status="in_progress",
+        data=MessageData(role="user", content=[{"type": "input_text", "text": "Hi"}]),
+    )
+    conversation_store.append(
+        source.id, [pending], label_change=LabelChange("k", lambda previous: previous or "set")
+    )
+    assert conversation_store.get_conversation(source.id).labels["k"] == "set"
+    assert len(conversation_store.list_pending_inputs(source.id)) == 1
+
+
+def test_replace_label_if_can_require_the_label_to_be_absent(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """``expected=None`` sets a label only if no writer has set it yet."""
+    source = conversation_store.create_conversation()
+
+    assert conversation_store.replace_label_if(source.id, "k", expected=None, value="first")
+    assert not conversation_store.replace_label_if(source.id, "k", expected=None, value="second")
+    assert conversation_store.get_conversation(source.id).labels["k"] == "first"
+    with pytest.raises(ValueError, match="expected value or a new value"):
+        conversation_store.replace_label_if(source.id, "other", expected=None, value=None)
+
+
+def test_swap_label_returns_the_value_it_replaced(
+    conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The previous value comes from the write itself, even when another writer gets in first."""
+    source = conversation_store.create_conversation()
+    conversation_store.set_labels(source.id, {"unrelated": "x"})
+    assert conversation_store.swap_label(source.id, "k", "a") is None
+    assert conversation_store.swap_label(source.id, "k", "b") == "a"
+    # A keyed read returns the named labels only, whatever else the conversation carries.
+    assert conversation_store.get_labels(source.id, ("k", "absent")) == {"k": "b"}
+    assert conversation_store.get_labels("f" * 32, ("k",)) == {}
+
+    read = conversation_store.get_labels
+    reads: list[tuple[str, ...]] = []
+
+    def read_then_lose_the_race(conversation_id: str, keys: tuple[str, ...]) -> Any:
+        reads.append(keys)
+        labels = read(conversation_id, keys)
+        if len(reads) == 1:
+            conversation_store.set_labels(conversation_id, {"k": "c"})
+        return labels
+
+    def whole_conversation_read(conversation_id: str) -> Any:
+        raise AssertionError("a label swap must not load every label")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(conversation_store, "get_labels", read_then_lose_the_race)
+        patched.setattr(conversation_store, "get_conversation", whole_conversation_read)
+        assert conversation_store.swap_label(source.id, "k", "d") == "c"
+
+    assert reads == [("k",), ("k",)]
+    assert conversation_store.get_conversation(source.id).labels["k"] == "d"
+
+
+def test_swap_label_gives_up_on_a_label_that_keeps_changing(
+    conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = conversation_store.create_conversation()
+    read = conversation_store.get_labels
+    writes = iter(range(100))
+
+    def read_then_lose_the_race(conversation_id: str, keys: tuple[str, ...]) -> Any:
+        labels = read(conversation_id, keys)
+        conversation_store.set_labels(conversation_id, {"k": f"other-{next(writes)}"})
+        return labels
+
+    monkeypatch.setattr(conversation_store, "get_labels", read_then_lose_the_race)
+
+    with pytest.raises(RuntimeError, match="kept changing"):
+        conversation_store.swap_label(source.id, "k", "mine")
+    assert conversation_store.get_conversation(source.id).labels["k"].startswith("other-")
+
+
+@pytest.mark.parametrize("initial_run", [None, "d" * 32])
+@pytest.mark.parametrize(
+    ("settlements", "expected"),
+    [
+        ((("a", "rollback"), ("b", "rollback"), ("c", "rollback")), None),
+        ((("c", "rollback"), ("b", "rollback"), ("a", "rollback")), None),
+        ((("b", "rollback"), ("a", "rollback"), ("c", "rollback")), None),
+        ((("b", "commit"), ("a", "rollback"), ("c", "rollback")), "b"),
+        ((("b", "commit"), ("c", "rollback"), ("a", "commit")), "b"),
+        ((("c", "commit"), ("b", "rollback"), ("a", "rollback")), "c"),
+    ],
+)
+def test_overlapping_run_attempts_preserve_the_last_sent_run(
+    conversation_store: SqlAlchemyConversationStore,
+    db_uri: str,
+    initial_run: str | None,
+    settlements: tuple[tuple[str, Literal["commit", "rollback"]], ...],
+    expected: str | None,
+) -> None:
+    """Separate replicas settle overlapping attempts without reviving an unsent run."""
+    from omnigent.stores.conversation_store import (
+        SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX,
+        SCHEDULED_TASK_RUN_LABEL_KEY,
+    )
+
+    session_id = conversation_store.create_conversation().id
+    if initial_run is not None:
+        conversation_store.set_labels(session_id, {SCHEDULED_TASK_RUN_LABEL_KEY: initial_run})
+    for run in "abc":
+        for _ in range(2):
+            SqlAlchemyConversationStore(db_uri).update_scheduled_run_label(
+                session_id, run * 32, action="begin"
+            )
+    for run, action in settlements:
+        for _ in range(2):
+            SqlAlchemyConversationStore(db_uri).update_scheduled_run_label(
+                session_id, run * 32, action=action
+            )
+
+    labels = conversation_store.get_conversation(session_id).labels
+    assert labels.get(SCHEDULED_TASK_RUN_LABEL_KEY) == (expected * 32 if expected else initial_run)
+    assert not any(key.startswith(SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX) for key in labels)
+
+
+def test_fork_drops_the_run_interruption_label(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """A fork is a new run, so the source's interrupted turn must not list it in the Inbox."""
+    from omnigent.stores.conversation_store import RUN_INTERRUPTED_AT_LABEL_KEY
+
+    source = conversation_store.create_conversation()
+    conversation_store.set_labels(source.id, {RUN_INTERRUPTED_AT_LABEL_KEY: "1700000000"})
+
+    fork = conversation_store.fork_conversation(source.id)
+
+    assert RUN_INTERRUPTED_AT_LABEL_KEY not in fork.labels
+
+
+def test_fork_drops_the_automation_run_label(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """A fork serves no automation run, so its journal entries are not the run's,
+    and the automation doesn't share the sessions it launches."""
+    from omnigent.stores.conversation_store import (
+        SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
+        SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
+        SCHEDULED_TASK_LAUNCH_LABEL_KEY,
+        SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX,
+        SCHEDULED_TASK_RUN_LABEL_KEY,
+    )
+
+    source = conversation_store.create_conversation()
+    conversation_store.set_labels(
+        source.id,
+        {
+            SCHEDULED_TASK_RUN_LABEL_KEY: "0123456789abcdef0123456789abcdef",
+            SCHEDULED_TASK_ACTIVITY_LABEL_KEY: "older-run",
+            SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY: "older-run",
+            SCHEDULED_TASK_LAUNCH_LABEL_KEY: "st_1",
+        },
+    )
+    conversation_store.update_scheduled_run_label(source.id, "1" * 32, action="begin")
+
+    fork = conversation_store.fork_conversation(source.id)
+
+    assert SCHEDULED_TASK_RUN_LABEL_KEY not in fork.labels
+    assert SCHEDULED_TASK_ACTIVITY_LABEL_KEY not in fork.labels
+    assert SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY not in fork.labels
+    assert SCHEDULED_TASK_LAUNCH_LABEL_KEY not in fork.labels
+    assert not any(key.startswith(SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX) for key in fork.labels)
+
+
+def test_worker_finds_its_creator_run_by_the_stored_creator_id(db_uri: str) -> None:
+    """A store that names sessions by other ids still gives a worker its creator's run."""
+    from omnigent.stores.conversation_store import (
+        CREATED_BY_SESSION_LABEL_KEY,
+        SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+    )
+
+    class ExternalIdStore(SqlAlchemyConversationStore):
+        def __init__(self, uri: str) -> None:
+            super().__init__(uri)
+            self.stored_ids: dict[str, str] = {}
+
+        def _conversation_storage_id(self, conversation_id: str) -> str:
+            return self.stored_ids.get(conversation_id, conversation_id)
+
+    store = ExternalIdStore(db_uri)
+    run_id = "0123456789abcdef0123456789abcdef"
+    source = store.create_conversation(
+        labels={SCHEDULED_TASK_ORIGIN_LABEL_KEY: "st_1", SCHEDULED_TASK_RUN_LABEL_KEY: run_id}
+    )
+    store.stored_ids["1001"] = source.id
+
+    worker = store.create_conversation(labels={CREATED_BY_SESSION_LABEL_KEY: "1001"})
+
+    assert worker.labels[CREATED_BY_SESSION_LABEL_KEY] == "1001"
+    assert worker.labels[SCHEDULED_TASK_ORIGIN_LABEL_KEY] == "st_1"
+    assert worker.labels[SCHEDULED_TASK_RUN_LABEL_KEY] == run_id
+
+
 def test_fork_drops_sandbox_repo_label(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
@@ -120,6 +370,54 @@ def test_fork_drops_sandbox_repo_label(
     assert REQUESTED_HOST_ID_LABEL_KEY not in fork.labels
 
 
+def test_fork_drops_the_automation_source_label(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Deleting a session deletes the automation its label names, so a fork of an
+    automation's copy must not name that automation too."""
+    from omnigent.stores.conversation_store import SCHEDULED_TASK_SOURCE_LABEL_KEY
+
+    source = conversation_store.create_conversation()
+    conversation_store.set_labels(
+        source.id, {SCHEDULED_TASK_SOURCE_LABEL_KEY: "st_1", "kept": "yes"}
+    )
+
+    fork = conversation_store.fork_conversation(source.id)
+
+    assert fork.labels["kept"] == "yes"
+    assert SCHEDULED_TASK_SOURCE_LABEL_KEY not in fork.labels
+
+
+@pytest.mark.parametrize("closed_by", ["label", "legacy_title"])
+def test_fork_of_a_closed_child_is_open(
+    conversation_store: SqlAlchemyConversationStore,
+    closed_by: str,
+) -> None:
+    """Forking a closed child (a stopped side chat, a closed sub-agent) is how
+    the user continues it, so the fork must not inherit the seal."""
+    from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, is_session_closed
+
+    parent = conversation_store.create_conversation()
+    child = conversation_store.create_conversation(
+        kind="sub_agent", parent_conversation_id=parent.id, title="researcher:auth"
+    )
+    if closed_by == "label":
+        conversation_store.set_labels(child.id, {CLOSED_LABEL_KEY: "true", "kept": "yes"})
+    else:
+        conversation_store.set_labels(child.id, {"kept": "yes"})
+        conversation_store.update_conversation(
+            child.id, title=f"researcher:auth:closed:{child.id}"
+        )
+
+    fork = conversation_store.fork_conversation(child.id)
+
+    assert fork.labels["kept"] == "yes"
+    assert not is_session_closed(fork.labels, fork.title)
+    assert fork.title == "Fork of researcher:auth"
+    saved = conversation_store.get_conversation(child.id)
+    assert saved is not None and is_session_closed(saved.labels, saved.title)
+
+
 def test_fork_drops_per_repo_sandbox_labels(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
@@ -145,13 +443,19 @@ def test_fork_drops_per_repo_sandbox_labels(
     assert not any(k.startswith(f"{MANAGED_REPO_LABEL_KEY}.") for k in fork.labels)
 
 
-def test_fork_drops_per_user_pin_labels(
+def test_fork_drops_per_user_pin_and_mute_labels(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
-    """A fork is a NEW conversation, so it must not inherit the source's pins:
-    neither the forker's nor any other user's per-user pin key rides along
-    (those keys have a dynamic suffix, so a prefix drop is required)."""
-    from omnigent.stores.conversation_store import pinned_label_key
+    """A fork is a NEW conversation, so it must not inherit the source's pins or
+    mutes: no user's per-user key rides along (those keys have a dynamic
+    suffix, so a prefix drop is required). Nor a user's running ``/loop``, whose
+    timer stays with the source, nor the mark that the source was superseded."""
+    from omnigent.stores.conversation_store import (
+        LOOP_TIMER_LABEL_KEY,
+        LOOP_TIMER_SUPERSEDED_LABEL_KEY,
+        muted_label_key,
+        pinned_label_key,
+    )
 
     source = conversation_store.create_conversation()
     conversation_store.set_labels(
@@ -159,6 +463,9 @@ def test_fork_drops_per_user_pin_labels(
         {
             pinned_label_key("alice"): "1721760000000",
             pinned_label_key("bob"): "1700000000000",
+            muted_label_key("alice"): "1",
+            LOOP_TIMER_LABEL_KEY: "st_loop",
+            LOOP_TIMER_SUPERSEDED_LABEL_KEY: "1",
             "kept": "yes",
         },
     )
@@ -168,6 +475,77 @@ def test_fork_drops_per_user_pin_labels(
     assert fork.labels["kept"] == "yes"
     assert pinned_label_key("alice") not in fork.labels
     assert pinned_label_key("bob") not in fork.labels
+    assert muted_label_key("alice") not in fork.labels
+    assert LOOP_TIMER_LABEL_KEY not in fork.labels
+    assert LOOP_TIMER_SUPERSEDED_LABEL_KEY not in fork.labels
+
+
+def test_side_chats_page_by_parent_in_id_order(tmp_path: Path) -> None:
+    """A parent's side chats, generic and Codex, page in id order and nothing else is listed."""
+    # Split databases: the listing must read only the Omnigent side.
+    store = SqlAlchemyConversationStore(
+        f"sqlite:///{tmp_path}/omnigent.db", f"sqlite:///{tmp_path}/conversations.db"
+    )
+    parent = store.create_conversation()
+    generic = [store.create_conversation(side_chat_parent_id=parent.id) for _ in range(2)]
+    codex = store.create_conversation(
+        kind="sub_agent", parent_conversation_id=parent.id, side_chat_parent_id=parent.id
+    )
+    store.create_conversation(side_chat_parent_id=store.create_conversation().id)
+    store.create_conversation(kind="sub_agent", parent_conversation_id=parent.id)
+    store.set_labels(codex.id, {"omnigent.closed": "true"})
+
+    queries = []
+
+    def capture(_conn, _cursor, statement, parameters, _context, _executemany):
+        if statement.lstrip().upper().startswith("SELECT"):
+            queries.append((statement, parameters))
+
+    event.listen(store._engine, "before_cursor_execute", capture)
+    try:
+        first = store.list_side_chat_ids(parent.id, limit=2)
+        rest = store.list_side_chat_ids(parent.id, after=first[-1], limit=2)
+    finally:
+        event.remove(store._engine, "before_cursor_execute", capture)
+
+    side_chats = [*generic, codex]
+    assert first + rest == sorted(side_chat.id for side_chat in side_chats)
+    assert len(queries) == 2
+    with store._engine.connect() as conn:
+        for statement, parameters in queries:
+            plan = str(conn.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters).all())
+            assert "ix_conversation_metadata_side_chat_parent_id" in plan, plan
+            assert "TEMP B-TREE" not in plan, plan
+
+
+def test_fork_lists_a_side_chat_and_marks_what_it_copied(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """A side chat records its parent and its copies carry its id prefix; a fork of it doesn't."""
+    source = conversation_store.create_conversation()
+    conversation_store.append(
+        source.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id=f"resp_{index}",
+                data=MessageData(role="user", content=[{"type": "input_text", "text": "hi"}]),
+            )
+            for index in range(3)
+        ],
+    )
+
+    side_chat = conversation_store.fork_conversation(source.id, side_chat_parent_id=source.id)
+
+    stored = conversation_store.get_conversation(side_chat.id)
+    assert stored is not None and stored.side_chat_parent_id == source.id
+    copied = [item.id for item in conversation_store.list_items(side_chat.id).data]
+    assert len(copied) == 3
+    assert all(item_id.startswith(side_chat.id[:12]) for item_id in copied)
+    ordinary = conversation_store.fork_conversation(side_chat.id)
+    assert ordinary.side_chat_parent_id is None
+    recopied = [item.id for item in conversation_store.list_items(ordinary.id).data]
+    assert not any(item_id.startswith(ordinary.id[:12]) for item_id in recopied)
 
 
 def test_create_and_get(conversation_store: SqlAlchemyConversationStore) -> None:
@@ -310,12 +688,107 @@ def test_get_conversations_bulk(
     assert result[a.id].labels == {"omnigent.ui": "terminal"}
     assert result[b.id].labels == {}
 
+    conversation_store.set_labels(
+        a.id, {f"example.unrelated-{index}": "value" for index in range(20)}
+    )
+    queries = []
+
+    def capture(_conn, _cursor, statement, parameters, _context, _executemany):
+        if statement.lstrip().upper().startswith("SELECT") and "conversation_labels" in statement:
+            queries.append((statement, parameters))
+
+    event.listen(conversation_store._conv_engine, "before_cursor_execute", capture)
+    try:
+        projected = conversation_store.get_conversations([a.id, b.id], label_keys=("omnigent.ui",))
+    finally:
+        event.remove(conversation_store._conv_engine, "before_cursor_execute", capture)
+    assert projected[a.id].labels == {"omnigent.ui": "terminal"}
+    assert projected[b.id].labels == {}
+    assert len(queries) == 1
+    statement, parameters = queries[0]
+    assert "conversation_labels.key IN" in statement.replace('"', "").replace("`", "")
+    assert "omnigent.ui" in (parameters.values() if isinstance(parameters, dict) else parameters)
+    if conversation_store._conv_engine.dialect.name == "sqlite":
+        with conversation_store._conv_engine.connect() as connection:
+            plan = str(
+                connection.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters).all()
+            )
+        assert "workspace_id=? AND conversation_id=? AND key=?" in plan, plan
+    # The expiry count stays out of ordinary bulk reads and appears only when a caller names it.
+    record_expired_automatic(conversation_store, a.id, trigger=uuid.uuid4().hex, since=1)
+    ordinary = conversation_store.get_conversations([a.id, b.id])
+    explicit = conversation_store.get_conversations(
+        [a.id, b.id], label_keys=(EXPIRED_AUTOMATIC_LABEL,)
+    )
+    assert EXPIRED_AUTOMATIC_LABEL not in ordinary[a.id].labels
+    assert EXPIRED_AUTOMATIC_LABEL in explicit[a.id].labels
+    assert EXPIRED_AUTOMATIC_LABEL not in explicit[b.id].labels
+
 
 def test_get_conversations_empty_input_skips_query(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
     """Empty id list returns an empty map without a database round-trip."""
     assert conversation_store.get_conversations([]) == {}
+
+
+@pytest.mark.parametrize("cost", [None, 0.0, 1.234])
+def test_get_session_activity(
+    conversation_store: SqlAlchemyConversationStore,
+    cost: float | None,
+) -> None:
+    """Each known id maps to its update time and live status; unknown ids are omitted."""
+    a = conversation_store.create_conversation(title="alpha")
+    b = conversation_store.create_conversation(title="beta")
+    conversation_store.set_session_live_status(a.id, "waiting")
+    conversation_store.set_runner_id(a.id, "runner_activity")
+    conversation_store.set_pending_elicitation_count(a.id, 2)
+    conversation_store.set_labels(
+        a.id, {"omnigent.ui": "terminal", SCHEDULED_TASK_RUN_LABEL_KEY: "run_current"}
+    )
+    conversation_store.set_session_usage(a.id, {"total_cost_usd": cost})
+    child = conversation_store.create_conversation(
+        kind="sub_agent", title="child", parent_conversation_id=a.id
+    )
+    conversation_store.set_session_usage(child.id, {"total_cost_usd": 5.0})
+    conversation_store.update_conversation(b.id, archived=True)
+
+    statements: list[str] = []
+
+    def record_query(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        statements.append(statement.lower())
+
+    event.listen(conversation_store._engine, "before_cursor_execute", record_query)
+    try:
+        result = conversation_store.get_session_activity(
+            [a.id, b.id, child.id, a.id, "5eca720dc2bc6cdc3a99028d7bd0f917"]
+        )
+    finally:
+        event.remove(conversation_store._engine, "before_cursor_execute", record_query)
+
+    reads = [statement for statement in statements if statement.startswith("select")]
+    # Only the current-run label is read, never the session's full label set.
+    assert len(reads) == 3
+    label_reads = [statement for statement in reads if "conversation_labels" in statement]
+    assert len(label_reads) == 1
+    assert re.search(r"\bkey\W* = ", label_reads[0])
+
+    assert set(result) == {a.id, b.id, child.id}
+    assert result[a.id].updated_at == conversation_store.get_conversation(a.id).updated_at  # type: ignore[union-attr]
+    assert result[a.id].live_status == "waiting"
+    assert result[a.id].runner_id == "runner_activity"
+    assert result[a.id].pending_elicitation_count == 2
+    assert result[a.id].total_cost_usd == cost
+    assert result[child.id].total_cost_usd == 5.0
+    # A session that never reported a status has none recorded.
+    assert result[b.id].live_status is None
+    assert result[b.id].runner_id is None
+    assert result[b.id].total_cost_usd is None
+    assert result[a.id].archived is False
+    assert result[b.id].archived is True
+    assert result[a.id].current_run_id == "run_current"
+    assert result[b.id].current_run_id is None
+    assert conversation_store.get_session_activity([]) == {}
 
 
 def test_list_latest_message_items_for_conversations(
@@ -426,7 +899,7 @@ def test_list_latest_message_items_for_conversations(
     assert result["5eca720dc2bc6cdc3a99028d7bd0f917"] == []
 
 
-def test_ranked_latest_message_items_omits_search_text(
+def test_latest_message_items_query_omits_search_text(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
     """The ranked-message subquery must not select the heavy ``search_text``
@@ -439,11 +912,11 @@ def test_ranked_latest_message_items_omits_search_text(
     still carries the visible text, proving the preview reads ``data``.
     """
     from omnigent.stores.conversation_store.sqlalchemy_store import (
-        _ranked_latest_message_items,
+        _latest_message_items_query,
     )
 
-    ranked = _ranked_latest_message_items(["8af356d908005a65f872c246158c6293"])
-    columns = {c.key for c in ranked.c}
+    query = _latest_message_items_query(["8af356d908005a65f872c246158c6293"], 1)
+    columns = {c.key for c in query.selected_columns}
     assert "search_text" not in columns
     # The columns _to_item + the preview actually consume must all be present.
     assert {
@@ -456,7 +929,6 @@ def test_ranked_latest_message_items_omits_search_text(
         "type",
         "data",
         "created_by",
-        "row_num",
     } <= columns
 
     conv = conversation_store.create_conversation(title="chatty")
@@ -480,6 +952,99 @@ def test_ranked_latest_message_items_omits_search_text(
     item = result[conv.id][0]
     assert isinstance(item.data, MessageData)
     assert item.data.content[0]["text"] == "visible reply"
+
+
+def _message(text: str) -> NewConversationItem:
+    """Build an assistant message item whose only text block is *text*."""
+    return NewConversationItem(
+        type="message",
+        response_id="resp_latest",
+        data=MessageData(
+            role="assistant",
+            content=[{"type": "output_text", "text": text}],
+            agent="worker",
+        ),
+    )
+
+
+def _reasoning() -> NewConversationItem:
+    """Build a non-message item that the latest-message query must skip."""
+    return NewConversationItem(
+        type="reasoning",
+        response_id="resp_latest",
+        data=ReasoningData(agent="worker", summary=[{"type": "summary_text", "text": "thinking"}]),
+    )
+
+
+@pytest.mark.parametrize("per_conversation_limit", [1, 3, 5, 50])
+def test_list_latest_message_items_matches_per_conversation_list_items(
+    conversation_store: SqlAlchemyConversationStore, per_conversation_limit: int
+) -> None:
+    """The batched read returns exactly what ``list_items(type="message",
+    order="desc")`` returns per conversation: more, fewer and exactly the limit,
+    interleaved non-message items, items sharing a ``created_at`` from one
+    batch, an empty conversation, an unknown id and a duplicate id."""
+    many = conversation_store.create_conversation(title="many")
+    few = conversation_store.create_conversation(title="few")
+    exact = conversation_store.create_conversation(title="exact")
+    empty = conversation_store.create_conversation(title="empty")
+    conversation_store.append(
+        many.id, [_message(f"many {index}") for index in range(4)] + [_reasoning()]
+    )
+    conversation_store.append(many.id, [_reasoning(), _message("many 4"), _message("many 5")])
+    conversation_store.append(few.id, [_reasoning(), _message("few 0")])
+    conversation_store.append(
+        exact.id, [_message(f"exact {index}") for index in range(per_conversation_limit)]
+    )
+    conversation_store.append(empty.id, [_reasoning()])
+    unknown_id = "0d6f4f1fb1b84d4fa0d7a3c3e4b5a6c7"
+
+    result = conversation_store.list_latest_message_items_for_conversations(
+        [many.id, few.id, exact.id, empty.id, unknown_id, many.id],
+        per_conversation_limit=per_conversation_limit,
+    )
+
+    assert list(result) == [many.id, few.id, exact.id, empty.id, unknown_id]
+    for conversation_id in (many.id, few.id, exact.id, empty.id):
+        expected = conversation_store.list_items(
+            conversation_id, limit=per_conversation_limit, order="desc", type="message"
+        ).data
+        assert result[conversation_id] == expected
+    assert result[unknown_id] == []
+
+
+def test_latest_message_ranking_reads_only_the_covering_index(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Ranking messages per conversation must scan only the covering
+    ``(workspace_id, conversation_id, type, position)`` index, so item payloads
+    are read for the top-N rows alone rather than every message row."""
+    engine = conversation_store._conv_engine
+    if engine.dialect.name != "sqlite":
+        pytest.skip("asserts the SQLite query plan")
+    conversation = conversation_store.create_conversation(title="chatty")
+    conversation_store.append(conversation.id, [_message(f"m {index}") for index in range(3)])
+    executed: list[tuple[str, Any]] = []
+
+    def _record(_conn: Any, _cursor: Any, statement: str, parameters: Any, *_: Any) -> None:
+        if "row_number()" in statement:
+            executed.append((statement, parameters))
+
+    event.listen(engine, "before_cursor_execute", _record)
+    try:
+        conversation_store.list_latest_message_items_for_conversations([conversation.id], 2)
+    finally:
+        event.remove(engine, "before_cursor_execute", _record)
+    [(statement, parameters)] = executed
+    with engine.connect() as connection:
+        plan = [
+            row[-1]
+            for row in connection.exec_driver_sql(f"EXPLAIN QUERY PLAN {statement}", parameters)
+        ]
+
+    assert any(
+        "COVERING INDEX ix_conversation_items_conv_type_position" in step for step in plan
+    ), plan
 
 
 def test_update_title(conversation_store: SqlAlchemyConversationStore) -> None:
@@ -570,6 +1135,54 @@ def test_update_conversation_with_changes_reports_model_changes(
     assert clear_no_op.model_override_changed is False
 
 
+def test_update_conversation_with_changes_skips_write_for_identical_values(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Resending current values writes nothing; a real change still writes and stamps."""
+    from omnigent.db.db_models import SqlConversation
+
+    conv = conversation_store.create_conversation(labels={"existing": "kept"})
+    settings: dict[str, Any] = {
+        "title": "Chat",
+        "reasoning_effort": "high",
+        "model_override": "model-a",
+        "cost_control_mode_override": "on",
+        "subagent_routing_override": "off",
+        "harness_override": "pi",
+        "share_workspace_files": True,
+    }
+    assert conversation_store.update_conversation_with_changes(conv.id, **settings) is not None
+    # Backdate the stamp so a redundant write would show up as an UPDATE.
+    with conversation_store._conv_session("test_setup") as session:
+        session.get(SqlConversation, (0, conv.id)).updated_at = 1
+    before = conversation_store.get_conversation(conv.id)
+    assert before is not None
+
+    with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
+        identical = conversation_store.update_conversation_with_changes(conv.id, **settings)
+
+    assert identical is not None
+    assert [statement for statement in statements if is_write_statement(statement)] == []
+    assert identical.conversation == before
+    assert identical.reasoning_effort_changed is False
+    assert identical.model_override_changed is False
+
+    with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
+        renamed = conversation_store.update_conversation_with_changes(
+            conv.id, **{**settings, "title": "Renamed"}
+        )
+
+    assert renamed is not None
+    writes = [statement for statement in statements if is_write_statement(statement)]
+    assert len(writes) == 1
+    assert writes[0].startswith("UPDATE conversations SET ")
+    assert "title=" in writes[0] and "updated_at=" in writes[0]
+    assert renamed.conversation.title == "Renamed"
+    assert renamed.conversation.updated_at > before.updated_at
+    assert renamed.conversation.reasoning_effort == "high"
+    assert renamed.conversation.labels == before.labels
+
+
 def test_update_conversation_with_changes_missing_conversation(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
@@ -586,7 +1199,7 @@ def test_update_conversation_with_changes_missing_conversation(
 def test_update_conversation_with_changes_retries_commit(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
-    conv = conversation_store.create_conversation()
+    conv = conversation_store.create_conversation(labels={"existing": "kept"})
     retrying_maker = _RetryOnceMaker(conversation_store._conv_session_immediate)
     conversation_store._conv_session_immediate = retrying_maker
 
@@ -594,6 +1207,7 @@ def test_update_conversation_with_changes_retries_commit(
         conv.id,
         reasoning_effort="high",
         model_override="model-a",
+        label_updates={"effort_reset": "false"},
     )
 
     assert retrying_maker.attempts == 2
@@ -602,11 +1216,13 @@ def test_update_conversation_with_changes_retries_commit(
     assert result.model_override_changed is True
     assert result.conversation.reasoning_effort == "high"
     assert result.conversation.model_override == "model-a"
+    assert result.conversation.labels == {"existing": "kept", "effort_reset": "false"}
 
     committed = conversation_store.get_conversation(conv.id)
     assert committed is not None
     assert committed.reasoning_effort == "high"
     assert committed.model_override == "model-a"
+    assert committed.labels == result.conversation.labels
 
 
 def test_reported_model_round_trips_beside_the_request(
@@ -761,6 +1377,117 @@ def test_append_and_list_items(conversation_store: SqlAlchemyConversationStore) 
     assert page.data[1].data.role == "assistant"
 
 
+@pytest.mark.parametrize("scheduled_run", [False, True])
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_agent_output_append_reads_conversation_and_run_labels_with_the_lock(
+    conversation_store: SqlAlchemyConversationStore, scheduled_run: bool, interrupted: bool
+) -> None:
+    """Agent output reads the row and run labels with the lock, still latches activity,
+    and ends a run interruption."""
+    from omnigent.stores.conversation_store import (
+        RUN_INTERRUPTED_AT_LABEL_KEY,
+        SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
+        SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
+    )
+
+    conversation = conversation_store.create_conversation()
+    if scheduled_run:
+        conversation_store.set_labels(
+            conversation.id, {SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY: "run_1"}
+        )
+    if interrupted:
+        conversation_store.set_labels(
+            conversation.id, {RUN_INTERRUPTED_AT_LABEL_KEY: "1700000000"}
+        )
+    reply = NewConversationItem(
+        type="message",
+        response_id="resp_1",
+        data=MessageData(
+            role="assistant", agent="agent", content=[{"type": "output_text", "text": "done"}]
+        ),
+    )
+
+    with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
+        conversation_store.append(conversation.id, [reply])
+
+    reads = [
+        statement for statement in statements if statement.lstrip().upper().startswith("SELECT")
+    ]
+    # Only the locking read loads the row; it also carries the run labels.
+    row_reads = [read for read in reads if re.search(r"\bFROM conversations\b", read)]
+    assert len(row_reads) == 1, reads
+    assert "conversation_labels" in row_reads[0]
+    # The only multi-key label read left is the latest-activity-error fold's.
+    label_set_reads = [read for read in reads if re.search(r"key\W*\s+IN\s*\(", read)]
+    assert len(label_set_reads) == 1, reads
+    labels = conversation_store.get_conversation(conversation.id).labels
+    assert labels.get(SCHEDULED_TASK_ACTIVITY_LABEL_KEY) == ("run_1" if scheduled_run else None)
+    assert labels.get(RUN_INTERRUPTED_AT_LABEL_KEY) == ("" if interrupted else None)
+
+
+def test_agent_output_append_keeps_a_newer_run_interruption(
+    conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Output ends only the interruption it read, not one committed after that read."""
+    from sqlalchemy import update
+
+    from omnigent.db.db_models import SqlConversationLabel
+    from omnigent.stores.conversation_store import RUN_INTERRUPTED_AT_LABEL_KEY
+
+    conversation = conversation_store.create_conversation()
+    conversation_store.set_labels(conversation.id, {RUN_INTERRUPTED_AT_LABEL_KEY: "1700000000"})
+    real_load = conversation_store._lock_and_load_conversation
+
+    def load_then_interrupt_again(*args: Any, **kwargs: Any) -> Any:
+        loaded = real_load(*args, **kwargs)
+        # Stands in for a disconnect committing a newer marker after the append's read.
+        args[0].execute(
+            update(SqlConversationLabel)
+            .where(
+                SqlConversationLabel.conversation_id == conversation.id,
+                SqlConversationLabel.key == RUN_INTERRUPTED_AT_LABEL_KEY,
+            )
+            .values(value="1700000900")
+        )
+        return loaded
+
+    monkeypatch.setattr(
+        conversation_store, "_lock_and_load_conversation", load_then_interrupt_again
+    )
+    reply = NewConversationItem(
+        type="message",
+        response_id="resp_1",
+        data=MessageData(
+            role="assistant", agent="agent", content=[{"type": "output_text", "text": "done"}]
+        ),
+    )
+
+    conversation_store.append(conversation.id, [reply])
+
+    labels = conversation_store.get_conversation(conversation.id).labels
+    assert labels[RUN_INTERRUPTED_AT_LABEL_KEY] == "1700000900"
+
+
+def test_user_message_append_keeps_run_interruption(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Only agent output shows an interrupted run continued; a queued user message doesn't."""
+    from omnigent.stores.conversation_store import RUN_INTERRUPTED_AT_LABEL_KEY
+
+    conversation = conversation_store.create_conversation()
+    conversation_store.set_labels(conversation.id, {RUN_INTERRUPTED_AT_LABEL_KEY: "1700000000"})
+    message = NewConversationItem(
+        type="message",
+        response_id="resp_1",
+        data=MessageData(role="user", content=[{"type": "input_text", "text": "hello"}]),
+    )
+
+    conversation_store.append(conversation.id, [message])
+
+    labels = conversation_store.get_conversation(conversation.id).labels
+    assert labels[RUN_INTERRUPTED_AT_LABEL_KEY] == "1700000000"
+
+
 def test_append_records_human_author_attribution(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
@@ -866,15 +1593,19 @@ def test_append_encodes_item_data_in_one_batch_call(db_uri: str) -> None:
     assert [item.data.content[0]["text"] for item in read_back] == texts
 
 
+@pytest.mark.parametrize("recovering", [False, True])
 def test_append_retry_reuses_prepared_id_and_encoded_payload(
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
+    recovering: bool,
 ) -> None:
     """A serialization replay repeats SQL, not ID generation or encoding."""
     from contextlib import contextmanager
     from unittest.mock import MagicMock
 
     from sqlalchemy.exc import DBAPIError
+
+    from omnigent.session_recovery import RECOVERY_PROMPT, SessionRecovery
 
     class SerializationFailure(Exception):
         sqlstate = "40001"
@@ -918,6 +1649,11 @@ def test_append_retry_reuses_prepared_id_and_encoded_payload(
     )
     store = RecordingStore(db_uri)
     conv = store.create_conversation()
+    recovery = SessionRecovery(
+        "a" * 32, "runner", 100, phase="dispatching", attempts=1, attempt_id="attempt"
+    )
+    if recovering:
+        assert store.replace_session_recovery(conv.id, None, recovery)
     retrying_maker = RetryOnceMaker(store._conv_session_immediate)
     store._conv_session_immediate = retrying_maker
     statements: list[str] = []
@@ -942,7 +1678,12 @@ def test_append_retry_reuses_prepared_id_and_encoded_payload(
                     response_id="resp_retry",
                     data=MessageData(
                         role="user",
-                        content=[{"type": "input_text", "text": "retry once"}],
+                        content=[
+                            {
+                                "type": "input_text",
+                                "text": RECOVERY_PROMPT if recovering else "retry once",
+                            }
+                        ],
                     ),
                 )
             ],
@@ -958,6 +1699,8 @@ def test_append_retry_reuses_prepared_id_and_encoded_payload(
     assert id_calls == 1
     assert store.encode_calls == 1
     assert persisted.id == item_id
+    assert persisted.data.is_meta is recovering
+    assert store.get_session_recovery(conv.id) == (recovery if recovering else None)
     assert [item.id for item in store.list_items(conv.id).data] == [item_id]
 
 
@@ -1053,7 +1796,10 @@ def test_append_tool_output_with_nul_bytes(
 
     # The meaningful, NUL-adjacent token is still searchable, proving
     # sanitization dropped only the NUL and left real tokens indexed.
-    results = conversation_store.search("marker_unique_token", conversation_id=conv.id)
+    _grant_search_access(db_uri, conv.id)
+    results = conversation_store.search(
+        "marker_unique_token", conversation_id=conv.id, accessible_by=_SEARCHER
+    )
     assert [r.id for r in results] == [item_id]
 
 
@@ -1541,6 +2287,14 @@ def test_list_items_before_cursor(
     # asc order: [0, 1, 2, 3, 4]; before item[3] should give [0, 1, 2]
     page = conversation_store.list_items(conv.id, before=items[3].id, order="asc")
     assert [it.id for it in page.data] == [items[i].id for i in range(3)]
+    assert conversation_store.list_items(conv.id, before_position=3).data == page.data
+    assert (
+        conversation_store.list_items(conv.id, before=items[3].id, before_position=2).data
+        == items[:2]
+    )
+    assert conversation_store.list_items(conv.id, before_position=3, order="desc").data == list(
+        reversed(page.data)
+    )
 
 
 def test_list_items_cursor_scoped_to_conversation(
@@ -1555,15 +2309,21 @@ def test_list_items_cursor_scoped_to_conversation(
     items"), and must never silently use the other conversation's
     position as a cutoff.
     """
+    from omnigent.db.db_models import workspace_scope
+
     conv = conversation_store.create_conversation()
     other = conversation_store.create_conversation()
-    _make_5_items(conversation_store, conv.id)
+    items = _make_5_items(conversation_store, conv.id)
     other_items = _make_5_items(conversation_store, other.id)
 
     with pytest.raises(StaleCursorError):
         conversation_store.list_items(conv.id, after=other_items[1].id)
     with pytest.raises(StaleCursorError):
         conversation_store.list_items(conv.id, before=other_items[1].id)
+    with workspace_scope(17):
+        assert conversation_store.list_items(conv.id).data == []
+        with pytest.raises(StaleCursorError):
+            conversation_store.list_items(conv.id, after=items[1].id)
 
 
 def _captured_item_statement_limits(store: SqlAlchemyConversationStore, run) -> list[int]:
@@ -1631,16 +2391,30 @@ def test_list_items_large_page_reads_in_bounded_statements(
     bounded per-statement reads, while the returned page stays identical:
     complete, ordered, and correctly flagged ``has_more``.
     """
+    from omnigent.db.db_models import SqlConversationItem
+
     conv = conversation_store.create_conversation()
     items = _append_n_messages(conversation_store, conv.id, 550)
 
     pages = []
-    limits = _captured_item_statement_limits(
-        conversation_store,
-        lambda: pages.append(conversation_store.list_items(conv.id, limit=500)),
-    )
+    materialized_item_ids: list[str] = []
+
+    def record_item_load(row: SqlConversationItem, _context: object) -> None:
+        materialized_item_ids.append(row.id)
+
+    event.listen(SqlConversationItem, "load", record_item_load)
+    try:
+        limits = _captured_item_statement_limits(
+            conversation_store,
+            lambda: pages.append(conversation_store.list_items(conv.id, limit=500)),
+        )
+    finally:
+        event.remove(SqlConversationItem, "load", record_item_load)
     [page] = pages
 
+    assert materialized_item_ids == [], (
+        f"Item pages must not allocate ORM instances; loaded {len(materialized_item_ids)}"
+    )
     assert limits, "expected at least one conversation_items SELECT"
     oversized = [lim for lim in limits if lim > _DEPLOYED_SAFE_READ_ROWS]
     assert not oversized, (
@@ -1650,7 +2424,7 @@ def test_list_items_large_page_reads_in_bounded_statements(
     )
 
     # The stitched page is byte-for-byte what one big read used to return.
-    assert [it.id for it in page.data] == [it.id for it in items[:500]]
+    assert page.data == items[:500]
     assert page.has_more is True
     assert page.first_id == items[0].id
     assert page.last_id == items[499].id
@@ -1690,19 +2464,39 @@ def test_list_items_small_page_stays_single_statement(
     conv = conversation_store.create_conversation()
     _append_n_messages(conversation_store, conv.id, 12)
 
-    limits = _captured_item_statement_limits(
-        conversation_store,
-        lambda: conversation_store.list_items(conv.id, limit=10),
-    )
+    with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
+        limits = _captured_item_statement_limits(
+            conversation_store,
+            lambda: conversation_store.list_items(conv.id, limit=10),
+        )
     assert limits == [11], limits  # limit + 1 sentinel row, one statement
+    [item_query] = [statement for statement in statements if statement.startswith("SELECT")]
+    projection = item_query.split("FROM", 1)[0]
+    assert "search_text" not in projection
+    assert "workspace_id" not in projection
+    assert "conversation_id" not in projection
 
 
 # ── Conversation ID / response ID lookups ────────────
 
 
-def test_search(conversation_store: SqlAlchemyConversationStore) -> None:
+@pytest.mark.parametrize("store_fixture", ["conversation_store", "split_db_conversation_store"])
+@pytest.mark.parametrize("force_fallback", [False, True], ids=["default", "fallback"])
+def test_search(
+    request: pytest.FixtureRequest,
+    store_fixture: str,
+    force_fallback: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    conversation_store: SqlAlchemyConversationStore = request.getfixturevalue(store_fixture)
+    if force_fallback:
+        monkeypatch.setattr(
+            "omnigent.stores.conversation_store.sqlalchemy_store._supports_fts5",
+            lambda _dialect: False,
+        )
     conv = conversation_store.create_conversation()
-    conversation_store.append(
+    _grant_search_access(conversation_store.storage_location, conv.id)
+    persisted = conversation_store.append(
         conv.id,
         [
             NewConversationItem(
@@ -1712,6 +2506,7 @@ def test_search(conversation_store: SqlAlchemyConversationStore) -> None:
                     role="user",
                     content=[{"type": "input_text", "text": "weather in Paris"}],
                 ),
+                created_by=_SEARCHER,
             ),
             NewConversationItem(
                 type="message",
@@ -1724,21 +2519,38 @@ def test_search(conversation_store: SqlAlchemyConversationStore) -> None:
             ),
         ],
     )
-    results = conversation_store.search("Paris")
-    assert len(results) == 1
-    assert results[0].type == "message"
+    with recorded_statements(
+        engines=[conversation_store._engine, conversation_store._conv_engine]
+    ) as statements:
+        results = conversation_store.search("Paris", accessible_by=_SEARCHER)
+    assert results == persisted[:1]
+    reads = [
+        statement for statement in statements if statement.lstrip().upper().startswith("SELECT")
+    ]
+    assert len(reads) == 4, reads
+    payload_reads = [
+        statement
+        for statement in reads
+        if "conversation_items.data" in statement.partition("FROM")[0]
+    ]
+    assert len(payload_reads) == 1, reads
+    projection = payload_reads[0].partition("FROM")[0]
+    assert "search_text" not in projection
+    assert "position" not in projection
 
-    results = conversation_store.search("sunny")
-    assert len(results) == 1
+    results = conversation_store.search("sunny", accessible_by=_SEARCHER)
+    assert results == persisted[1:]
 
-    assert conversation_store.search("nonexistent") == []
+    assert conversation_store.search("nonexistent", accessible_by=_SEARCHER) == []
 
 
 def test_search_scoped_to_conversation(
     conversation_store: SqlAlchemyConversationStore,
+    db_uri: str,
 ) -> None:
     conv1 = conversation_store.create_conversation()
     conv2 = conversation_store.create_conversation()
+    _grant_search_access(db_uri, conv1.id, conv2.id)
     conversation_store.append(
         conv1.id,
         [
@@ -1766,18 +2578,26 @@ def test_search_scoped_to_conversation(
         ],
     )
     # Unscoped: both match "hello"
-    assert len(conversation_store.search("hello")) == 2
+    assert len(conversation_store.search("hello", accessible_by=_SEARCHER)) == 2
 
     # Scoped: only one per conversation
-    assert len(conversation_store.search("hello", conversation_id=conv1.id)) == 1
-    assert len(conversation_store.search("hello", conversation_id=conv2.id)) == 1
+    assert (
+        len(conversation_store.search("hello", conversation_id=conv1.id, accessible_by=_SEARCHER))
+        == 1
+    )
+    assert (
+        len(conversation_store.search("hello", conversation_id=conv2.id, accessible_by=_SEARCHER))
+        == 1
+    )
 
 
 def test_search_function_call_item(
     conversation_store: SqlAlchemyConversationStore,
+    db_uri: str,
 ) -> None:
     """FTS indexes function_call items by name and arguments."""
     conv = conversation_store.create_conversation()
+    _grant_search_access(db_uri, conv.id)
     conversation_store.append(
         conv.id,
         [
@@ -1793,9 +2613,9 @@ def test_search_function_call_item(
             ),
         ],
     )
-    assert len(conversation_store.search("get_weather")) == 1
-    assert len(conversation_store.search("Tokyo")) == 1
-    assert conversation_store.search("nonexistent") == []
+    assert len(conversation_store.search("get_weather", accessible_by=_SEARCHER)) == 1
+    assert len(conversation_store.search("Tokyo", accessible_by=_SEARCHER)) == 1
+    assert conversation_store.search("nonexistent", accessible_by=_SEARCHER) == []
 
 
 def test_list_conversations_search_query_matches_content(
@@ -1834,6 +2654,129 @@ def test_list_conversations_search_query_matches_content(
     assert conv_title.id in matched_ids, "title match should be included"
     assert conv_content.id in matched_ids, "content match should be included"
     assert conv_neither.id not in matched_ids, "non-matching conversation excluded"
+
+
+def test_list_conversations_search_scope_splits_title_and_content_matches(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """
+    ``search_scope`` returns disjoint title and content groups of one search.
+
+    A session matching in both its title and content is a title match only,
+    and each group pages with the ordinary cursor.
+
+    :param conversation_store: The conversation store fixture.
+    """
+
+    def add_message(conversation_id: str, text: str) -> None:
+        conversation_store.append(
+            conversation_id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id=f"resp_{conversation_id}",
+                    data=MessageData(role="user", content=[{"type": "input_text", "text": text}]),
+                ),
+            ],
+        )
+
+    title_only = conversation_store.create_conversation()
+    conversation_store.update_conversation(title_only.id, title="Kestrel plan")
+    title_and_content = conversation_store.create_conversation()
+    conversation_store.update_conversation(title_and_content.id, title="kestrel notes")
+    add_message(title_and_content.id, "more kestrel detail")
+    content_ids = []
+    for index in range(3):
+        content_only = conversation_store.create_conversation()
+        conversation_store.update_conversation(content_only.id, title=f"Sync {index}")
+        add_message(content_only.id, "the kestrel checklist")
+        content_ids.append(content_only.id)
+    unrelated = conversation_store.create_conversation()
+    conversation_store.update_conversation(unrelated.id, title="Unrelated")
+
+    def page_through(scope: str) -> list[Conversation]:
+        """Read every match of ``scope`` two rows at a time."""
+        rows: list[Conversation] = []
+        after: str | None = None
+        while True:
+            page = conversation_store.list_conversations(
+                search_query="kestrel", search_scope=scope, limit=2, after=after
+            )
+            rows.extend(page.data)
+            if not page.has_more:
+                return rows
+            after = page.last_id
+
+    title_rows = page_through("title")
+    assert sorted(c.id for c in title_rows) == sorted([title_only.id, title_and_content.id])
+    # The title already shows the hit, so the title group skips snippets.
+    assert all(c.search_snippet is None for c in title_rows)
+
+    content_rows = page_through("content")
+    # Paging walks the same order as one unpaged read, with no repeats or gaps.
+    unpaged = conversation_store.list_conversations(search_query="kestrel", search_scope="content")
+    assert [c.id for c in content_rows] == [c.id for c in unpaged.data]
+    assert sorted(c.id for c in content_rows) == sorted(content_ids)
+    assert all(c.search_snippet for c in content_rows)
+
+    all_ids = {c.id for c in conversation_store.list_conversations(search_query="kestrel").data}
+    assert all_ids == {title_only.id, title_and_content.id, *content_ids}
+
+    with pytest.raises(ValueError, match="search_scope"):
+        conversation_store.list_conversations(search_query="kestrel", search_scope="body")
+
+
+@pytest.mark.parametrize("query", ["50%", "a_b", "x/y"])
+def test_list_conversations_search_matches_like_wildcards_literally(
+    conversation_store: SqlAlchemyConversationStore,
+    query: str,
+) -> None:
+    """
+    ``%``, ``_`` and the escape character in a search match only themselves,
+    in titles, content and the content snippet.
+
+    :param conversation_store: The conversation store fixture.
+    :param query: A search containing a LIKE wildcard or the escape character.
+    """
+    title_hit = conversation_store.create_conversation()
+    conversation_store.update_conversation(title_hit.id, title=f"Plan {query} rollout")
+    content_hit = conversation_store.create_conversation()
+    conversation_store.update_conversation(content_hit.id, title="Notes")
+    conversation_store.append(
+        content_hit.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="resp_wildcard_hit",
+                data=MessageData(
+                    role="user", content=[{"type": "input_text", "text": f"ship {query} today"}]
+                ),
+            ),
+        ],
+    )
+    # Each would match if the query's wildcard or escape character were active.
+    near_miss = query.replace("%", "0").replace("_", "-").replace("/", "")
+    decoy = conversation_store.create_conversation()
+    conversation_store.update_conversation(decoy.id, title=f"Plan {near_miss} rollout")
+    conversation_store.append(
+        decoy.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="resp_wildcard_decoy",
+                data=MessageData(
+                    role="user",
+                    content=[{"type": "input_text", "text": f"ship {near_miss} today"}],
+                ),
+            ),
+        ],
+    )
+
+    by_id = {c.id: c for c in conversation_store.list_conversations(search_query=query).data}
+    assert set(by_id) == {title_hit.id, content_hit.id}
+    snippet = by_id[content_hit.id].search_snippet
+    assert snippet is not None
+    assert query in snippet
 
 
 def test_list_conversations_search_query_content_only(
@@ -2261,6 +3204,45 @@ async def test_delete_conversation_with_items(
     )
     assert await conversation_store.delete_conversation(conv.id) is True
     assert conversation_store.get_conversation(conv.id) is None
+
+
+@pytest.mark.asyncio
+async def test_delete_conversation_scopes_policy_cleanup(
+    db_uri: str,
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Session deletion constrains policy scope so it seeks ix_policies_scope_session."""
+    from sqlalchemy import select
+
+    from omnigent.db.db_models import SqlPolicy
+    from omnigent.stores.policy_store.sqlalchemy_store import SqlAlchemyPolicyStore
+
+    doomed = conversation_store.create_conversation(title="doomed")
+    kept = conversation_store.create_conversation(title="kept")
+    policy_store = SqlAlchemyPolicyStore(db_uri)
+    doomed_policy = policy_store.create("1" * 32, doomed.id, "p", "python", "mod.fn")
+    kept_policy = policy_store.create("2" * 32, kept.id, "p", "python", "mod.fn")
+    default_policy = policy_store.create_default("3" * 32, "p", "python", "mod.fn")
+
+    engine = get_or_create_engine(db_uri)
+    deletes: list[str] = []
+
+    def capture(conn, cursor, statement, parameters, context, executemany):
+        if statement.lstrip().upper().startswith("DELETE FROM POLICIES"):
+            deletes.append(statement)
+
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        assert await conversation_store.delete_conversation(doomed.id) is True
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+
+    assert len(deletes) == 1
+    assert "scope" in deletes[0]
+    with engine.begin() as connection:
+        remaining = {row[0] for row in connection.execute(select(SqlPolicy.id)).fetchall()}
+    assert remaining == {kept_policy.id, default_policy.id}
+    assert doomed_policy.id not in remaining
 
 
 # ── List conversations pagination ────────────────────
@@ -3173,6 +4155,83 @@ def test_list_child_conversation_ids_by_parent_groups_direct_subagents(
     ]
 
 
+def test_project_conversation_id_pages_keep_scope_and_resume_removed_members(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    from omnigent.db.db_models import workspace_scope
+
+    project = uuid.uuid4().hex
+    root = conversation_store.create_conversation(project_id=project)
+    child = conversation_store.create_conversation(
+        project_id=project, kind="sub_agent", parent_conversation_id=root.id
+    )
+    side = conversation_store.create_conversation(
+        project_id=project,
+        kind="sub_agent",
+        parent_conversation_id=root.id,
+        side_chat_parent_id=root.id,
+    )
+    conversation_store.update_conversation(child.id, archived=True)
+    conversation_store.create_conversation(project_id=uuid.uuid4().hex)
+    with workspace_scope(424242):
+        foreign = conversation_store.create_conversation(project_id=project)
+    expected = sorted([root.id, child.id, side.id])
+    queries = []
+
+    def capture(_conn, _cursor, statement, parameters, _context, _executemany):
+        queries.append((statement, parameters))
+
+    event.listen(conversation_store._engine, "before_cursor_execute", capture)
+    try:
+        for limit in (0, -1):
+            with pytest.raises(ValueError, match="limit must be positive"):
+                conversation_store.list_project_conversation_ids_page(project, limit=limit)
+        assert queries == []
+        assert (
+            conversation_store.list_project_conversation_ids_page(project, limit=1) == expected[:1]
+        )
+        assert (
+            conversation_store.list_project_conversation_ids_page(
+                project, after=expected[0], include_after=True, limit=1
+            )
+            == expected[:1]
+        )
+        assert (
+            conversation_store.list_project_conversation_ids_page(
+                project, after=expected[0], limit=2
+            )
+            == expected[1:]
+        )
+    finally:
+        event.remove(conversation_store._engine, "before_cursor_execute", capture)
+    queries = [
+        (sql, params) for sql, params in queries if sql.lstrip().upper().startswith("SELECT")
+    ]
+    assert len(queries) == 3
+    assert all("conversation_metadata" in sql and "LIMIT" in sql for sql, _ in queries)
+    if conversation_store._engine.dialect.name == "sqlite":
+        with conversation_store._engine.connect() as connection:
+            plans = [
+                str(connection.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, parameters).all())
+                for sql, parameters in queries
+            ]
+        for plan in plans:
+            assert "SEARCH" in plan and "ix_conversation_metadata_project_id" in plan, plan
+            assert "TEMP B-TREE" not in plan, plan
+            assert "workspace_id=? AND project_id=?" in plan, plan
+        for plan in plans[1:]:
+            assert "id>?" in "".join(plan.split()), plan
+    assert conversation_store.set_conversation_project(expected[0], None)
+    assert (
+        conversation_store.list_project_conversation_ids_page(
+            project, after=expected[0], include_after=True, limit=2
+        )
+        == expected[1:]
+    )
+    with workspace_scope(424242):
+        assert conversation_store.list_project_conversation_ids_page(project) == [foreign.id]
+
+
 def test_child_conversation_page_uses_parent_index_for_first_and_next_page(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
@@ -3256,6 +4315,44 @@ def test_list_conversations_filtered_by_agent_id_returns_matching_only(
     # Exactly two conversations, both owned by alpha — beta's
     # conversation must be excluded.
     assert returned_ids == {conv1.id, conv2.id}
+
+
+def test_list_conversations_agent_name_holds_one_connection_at_a_time(
+    conversation_store: SqlAlchemyConversationStore,
+    agent_store: SqlAlchemyAgentStore,
+    db_uri: str,
+) -> None:
+    """
+    Filtering by agent name resolves the agent ids in their own session before
+    the listing session opens. Holding both at once would take two pooled
+    connections per request and can exhaust the pool under concurrency.
+
+    :param conversation_store: The conversation store fixture.
+    :param agent_store: The agent store fixture.
+    :param db_uri: The shared single-DB URI behind both stores.
+    """
+    gamma = agent_store.create(
+        agent_id="3c1f0e9b2a7d4c6e8f0a1b2c3d4e5f60",
+        name="gamma",
+        bundle_location="3c1f0e9b2a7d4c6e8f0a1b2c3d4e5f60/h",
+    )
+    conv = conversation_store.create_conversation(agent_id=gamma.id)
+    conversation_store.create_conversation()
+    engine = get_or_create_engine(db_uri)
+    peak_checked_out: list[int] = []
+
+    def _on_checkout(_dbapi: object, _record: object, _proxy: object) -> None:
+        peak_checked_out.append(engine.pool.checkedout())
+
+    event.listen(engine, "checkout", _on_checkout)
+    try:
+        page = conversation_store.list_conversations(agent_name="gamma")
+    finally:
+        event.remove(engine, "checkout", _on_checkout)
+
+    assert {c.id for c in page.data} == {conv.id}
+    assert peak_checked_out, "the listing must check out a connection"
+    assert max(peak_checked_out) == 1
 
 
 def test_list_conversations_agent_id_none_disables_filter(
@@ -3378,7 +4475,7 @@ def test_list_conversations_filter_orders_by_sort_by(
 def test_cascade_delete_removes_descendants(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
-    """Deleting a parent recursively removes children + grandchildren (FK CASCADE)."""
+    """Deleting a parent removes children + grandchildren without a recursive CTE."""
     import asyncio
 
     parent = conversation_store.create_conversation()
@@ -3388,9 +4485,10 @@ def test_cascade_delete_removes_descendants(
     grandchild = conversation_store.create_conversation(
         kind="sub_agent", title="reviewer:nested", parent_conversation_id=child.id
     )
-    # Delete the root — both descendants must vanish via the
-    # ON DELETE CASCADE on parent_conversation_id.
-    asyncio.run(conversation_store.delete_conversation(parent.id))
+    with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
+        asyncio.run(conversation_store.delete_conversation(parent.id))
+    # MySQL 8.4 fails a recursive CTE whose temporary table is created on disk.
+    assert not [statement for statement in statements if "RECURSIVE" in statement.upper()]
     assert conversation_store.get_conversation(parent.id) is None
     assert conversation_store.get_conversation(child.id) is None, (
         "Child not cascaded — FK ondelete=CASCADE missing or migration didn't apply it"
@@ -3556,6 +4654,163 @@ def test_runner_session_status_page_uses_runner_index(
     assert "TEMP B-TREE" not in description, description
 
 
+@pytest.mark.parametrize("host_count", [0, 1, 3])
+@pytest.mark.parametrize("sessions_per_host", [4, 250])
+def test_runner_host_lookup_is_bounded(
+    conversation_store: SqlAlchemyConversationStore, host_count: int, sessions_per_host: int
+) -> None:
+    from omnigent.db.db_models import workspace_scope
+
+    hosts = [f"{value:032x}" for value in range(1, host_count + 1)]
+    for host_id in [None, *hosts]:
+        for _ in range(sessions_per_host):
+            conv = conversation_store.create_conversation(runner_id="runner-target")
+            if host_id is not None:
+                conversation_store.set_host_id(conv.id, host_id, "/workspace")
+    other = conversation_store.create_conversation(runner_id="runner-other")
+    conversation_store.set_host_id(other.id, "f" * 32, "/workspace")
+    with workspace_scope(424242):
+        other = conversation_store.create_conversation(runner_id="runner-target")
+        conversation_store.set_host_id(other.id, "e" * 32, "/workspace")
+    queries = []
+
+    def capture(_conn, _cursor, statement, parameters, _context, _executemany):
+        if statement.lstrip().upper().startswith("SELECT"):
+            queries.append((statement, parameters))
+
+    event.listen(conversation_store._engine, "before_cursor_execute", capture)
+    try:
+        assert conversation_store.get_runner_host_ids("runner-target") == hosts[:2]
+    finally:
+        event.remove(conversation_store._engine, "before_cursor_execute", capture)
+    assert len(queries) == 1, "Host classification must use one statement snapshot"
+    assert all("LIMIT" in statement for statement, _ in queries)
+    with conversation_store._engine.connect() as connection:
+        for statement, parameters in queries:
+            assert len(connection.exec_driver_sql(statement, parameters).all()) <= 10_001
+            assert "host_id =" not in statement
+    if conversation_store._engine.dialect.name == "sqlite":
+        with conversation_store._engine.connect() as connection:
+            for statement, parameters in queries:
+                plan = str(
+                    connection.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters).all()
+                )
+                assert "ix_conversation_metadata_runner_id" in plan, plan
+                assert "TEMP B-TREE" not in plan, plan
+
+
+@pytest.mark.parametrize("row_count", [10_000, 10_001])
+def test_runner_host_lookup_fails_closed_at_safety_budget(conversation_store, row_count):
+    from sqlalchemy import func, insert, select
+
+    from omnigent.db.db_models import SqlConversationMetadata, current_workspace_id
+
+    host_id = "a" * 32
+    with conversation_store._session_immediate("seed_runner_lookup_budget") as session:
+        session.execute(
+            insert(SqlConversationMetadata),
+            [
+                {
+                    "id": f"{index:032x}",
+                    "runner_id": "runner-target",
+                    "host_id": host_id,
+                    "workspace": "/workspace",
+                }
+                for index in range(row_count)
+            ],
+        )
+    if row_count == 10_000:
+        assert conversation_store.get_runner_host_ids("runner-target") == [host_id]
+    else:
+        with pytest.raises(ValueError, match="safety limit"):
+            conversation_store.get_runner_host_ids("runner-target")
+
+    writes = []
+
+    def capture(_conn, cursor, statement, _params, _context, _executemany):
+        if statement.lstrip().upper().startswith("UPDATE omnigent_conversation_metadata".upper()):
+            writes.append(cursor.rowcount)
+
+    event.listen(conversation_store._engine, "after_cursor_execute", capture)
+    try:
+        if row_count == 10_000:
+            conversation_store.touch_profile_runner_liveness("runner-target", now=123)
+        else:
+            with pytest.raises(ValueError, match="safety limit"):
+                conversation_store.touch_profile_runner_liveness("runner-target", now=123)
+    finally:
+        event.remove(conversation_store._engine, "after_cursor_execute", capture)
+    assert writes == ([10_000] if row_count == 10_000 else [])
+    with conversation_store._session("check_bounded_admission_liveness") as session:
+        stamped = session.scalar(
+            select(func.count())
+            .select_from(SqlConversationMetadata)
+            .where(
+                SqlConversationMetadata.workspace_id == current_workspace_id(),
+                SqlConversationMetadata.runner_id == "runner-target",
+                SqlConversationMetadata.runner_last_seen == 123,
+            )
+        )
+    assert stamped == (10_000 if row_count == 10_000 else 0)
+
+
+def test_runner_host_lookup_retains_snapshot_during_rotation(conversation_store):
+    from sqlalchemy import insert, update
+
+    from omnigent.db.db_models import SqlConversationMetadata, current_workspace_id
+
+    host_id = "a" * 32
+    replacement_id, source_id = "0" * 32, "f" * 32
+    with conversation_store._session_immediate("seed_runner_rotation") as session:
+        session.execute(
+            insert(SqlConversationMetadata),
+            [
+                {"id": replacement_id, "runner_id": None, "host_id": None},
+                {
+                    "id": source_id,
+                    "runner_id": "runner-target",
+                    "host_id": host_id,
+                    "workspace": "/workspace",
+                },
+                *[
+                    {"id": f"{index:032x}", "runner_id": "runner-target", "host_id": None}
+                    for index in range(1, 251)
+                ],
+            ],
+        )
+    rotated = False
+
+    def rotate(_conn, _cursor, statement, _parameters, _context, _many):
+        nonlocal rotated
+        if rotated or not (
+            statement.lstrip().upper().startswith("SELECT") and "runner_id =" in statement
+        ):
+            return
+        rotated = True
+        # Move the only host association behind a keyset cursor while a read is open.
+        with conversation_store._engine.begin() as connection:
+            for session_id, runner_id, bound_host in (
+                (replacement_id, "runner-target", host_id),
+                (source_id, None, None),
+            ):
+                connection.execute(
+                    update(SqlConversationMetadata)
+                    .where(
+                        SqlConversationMetadata.workspace_id == current_workspace_id(),
+                        SqlConversationMetadata.id == session_id,
+                    )
+                    .values(runner_id=runner_id, host_id=bound_host, workspace="/workspace")
+                )
+
+    event.listen(conversation_store._engine, "after_cursor_execute", rotate)
+    try:
+        assert conversation_store.get_runner_host_ids("runner-target") == [host_id]
+        assert rotated
+    finally:
+        event.remove(conversation_store._engine, "after_cursor_execute", rotate)
+    assert conversation_store.get_runner_host_ids("runner-target") == [host_id]
+
+
 def test_list_conversations_by_runner_id_filters(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
@@ -3577,6 +4832,22 @@ def test_list_conversations_by_runner_id_filters(
     # column rather than returning a superset the caller must re-filter.
     assert [c.id for c in result] == [bound.id]
     assert result[0].runner_id == "runner_token_a"
+    another = conversation_store.create_conversation(runner_id="runner_token_a")
+    ids = sorted([bound.id, another.id])
+    assert [
+        row.id
+        for row in conversation_store.list_conversations_by_runner_id("runner_token_a", limit=1)
+    ] == ids[:1]
+    assert [
+        row.id
+        for row in conversation_store.list_conversations_by_runner_id(
+            "runner_token_a", limit=1, after=ids[0]
+        )
+    ] == ids[1:]
+    assert (
+        conversation_store.list_conversations_by_runner_id("runner_token_a", limit=1, after=ids[1])
+        == []
+    )
 
 
 def test_list_conversations_by_runner_id_hydrates_labels(
@@ -3625,6 +4896,202 @@ def _register_host(db_uri: str, host_id: str) -> None:
     :param host_id: Host identifier to register, e.g. ``"4f64b6ee625f4e8259185c35c6e63f3d"``.
     """
     HostStore(db_uri).upsert_on_connect(host_id, f"laptop-{host_id}", RESERVED_USER_LOCAL)
+
+
+@pytest.mark.parametrize("keep_hostless", [False, True])
+def test_reassign_runner_with_host_copies_trusted_binding(
+    conversation_store: SqlAlchemyConversationStore, db_uri: str, keep_hostless: bool
+) -> None:
+    store = conversation_store
+    host_id = "a" * 32
+    _register_host(db_uri, host_id)
+    for _ in range(2):
+        store.create_conversation(
+            runner_id="runner-trusted",
+            host_id=host_id,
+            workspace="/trusted/worktree",
+            git_branch="feature/trusted",
+        )
+    target = store.create_conversation(workspace="/caller/path", git_branch="caller-branch")
+    queries = []
+
+    def capture(_connection, _cursor, statement, parameters, _context, _executemany):
+        if (
+            statement.lstrip().upper().startswith("SELECT")
+            and "omnigent_conversation_metadata.runner_id =" in statement
+        ):
+            queries.append((statement, parameters))
+
+    event.listen(store._engine, "before_cursor_execute", capture)
+    try:
+        store.reassign_runner_with_host(
+            target.id,
+            host_id,
+            "runner-trusted",
+            expected_runner_id=None,
+            keep_hostless=keep_hostless,
+        )
+    finally:
+        event.remove(store._engine, "before_cursor_execute", capture)
+
+    saved = store.get_conversation(target.id)
+    assert saved.runner_id == "runner-trusted"
+    if keep_hostless:
+        assert (saved.host_id, saved.workspace, saved.git_branch) == (
+            None,
+            "/caller/path",
+            "caller-branch",
+        )
+    else:
+        assert (saved.host_id, saved.workspace, saved.git_branch) == (
+            host_id,
+            "/trusted/worktree",
+            "feature/trusted",
+        )
+
+    assert len(queries) == 1
+    statement, parameters = queries[0]
+    assert "LIMIT" in statement.upper()
+    with store._engine.connect() as connection:
+        assert len(connection.exec_driver_sql(statement, parameters).all()) == 3
+        if store._engine.dialect.name == "sqlite":
+            plan = str(
+                connection.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters).all()
+            )
+            assert any(
+                f"ix_conversation_metadata_{field}_id" in plan
+                and f"workspace_id=? AND {field}_id=?" in plan
+                for field in ("runner",)
+            ), plan
+            assert "SCAN" not in plan, plan
+            assert "TEMP B-TREE" not in plan, plan
+
+
+def test_reassign_runner_with_host_rejects_stale_expected_runner(
+    conversation_store: SqlAlchemyConversationStore, db_uri: str
+) -> None:
+    store = conversation_store
+    host_id = "a" * 32
+    _register_host(db_uri, host_id)
+    store.create_conversation(
+        runner_id="runner-replacement",
+        host_id=host_id,
+        workspace="/trusted/worktree",
+        git_branch="feature/trusted",
+    )
+    target = store.create_conversation(
+        runner_id="runner-current", workspace="/original/path", git_branch="original-branch"
+    )
+
+    with pytest.raises(ValueError, match="session binding changed"):
+        store.reassign_runner_with_host(
+            target.id, host_id, "runner-replacement", expected_runner_id="runner-stale"
+        )
+
+    saved = store.get_conversation(target.id)
+    assert (saved.runner_id, saved.host_id, saved.workspace, saved.git_branch) == (
+        "runner-current",
+        None,
+        "/original/path",
+        "original-branch",
+    )
+
+
+@pytest.mark.parametrize("operation", ["rotate", "rollback"])
+def test_runner_transfer_bounds_residual_host_filter(conversation_store, db_uri, operation):
+    from sqlalchemy import insert
+
+    from omnigent.db.db_models import SqlConversationMetadata
+
+    store = conversation_store
+    host_id, runner_id = "a" * 32, "runner-with-hostless-history"
+    _register_host(db_uri, host_id)
+    previous = store.create_conversation(conversation_id="f" * 32)
+    store.set_host_id(previous.id, host_id, "/workspace")
+    store.replace_runner_id(previous.id, runner_id)
+    with store._session_immediate("seed_hostless_runner_history") as transaction:
+        transaction.execute(
+            insert(SqlConversationMetadata),
+            [{"id": f"{i:032x}", "runner_id": runner_id} for i in range(1, 251)],
+        )
+    store.create_conversation(
+        conversation_id="e" * 32, runner_id=runner_id, host_id=host_id, workspace="/workspace"
+    )
+    queries = []
+
+    def capture(_conn, _cursor, statement, parameters, _context, _many):
+        if statement.lstrip().upper().startswith("SELECT") and "runner_id =" in statement:
+            queries.append((statement, parameters))
+
+    event.listen(store._engine, "before_cursor_execute", capture)
+    try:
+        if operation == "rotate":
+            with pytest.raises(ValueError, match="Bind the replacement session"):
+                store.reassign_runner_with_host(
+                    previous.id, host_id, None, expected_runner_id=runner_id
+                )
+        else:
+            assert not store.rollback_runner_reassignment(
+                previous, expected_runner_id=runner_id, expected_host_id=host_id
+            )
+    finally:
+        event.remove(store._engine, "before_cursor_execute", capture)
+    assert store.get_conversation(previous.id).runner_id == runner_id
+    assert len(queries) == 1
+    statement, parameters = queries[0]
+    assert "host_id =" not in statement
+    with store._engine.connect() as connection:
+        assert len(connection.exec_driver_sql(statement, parameters).all()) == 201
+        if store._engine.dialect.name == "sqlite":
+            plan = str(
+                connection.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters).all()
+            )
+            assert "ix_conversation_metadata_runner_id" in plan
+            assert "SCAN" not in plan and "TEMP B-TREE" not in plan
+
+
+def test_reassign_runner_with_host_concurrent_detaches_keep_one_direct_binding(
+    conversation_store: SqlAlchemyConversationStore, db_uri: str
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from omnigent.db.db_models import current_workspace_id, workspace_scope
+
+    store = conversation_store
+    host_id, runner_id = "a" * 32, "runner-shared"
+    workspace_id = current_workspace_id()
+    _register_host(db_uri, host_id)
+    sessions = [
+        store.create_conversation(runner_id=runner_id, host_id=host_id, workspace="/trusted")
+        for _ in range(2)
+    ]
+    store.create_conversation(runner_id=runner_id)
+    ready = Barrier(2, timeout=10)
+
+    def detach(session_id: str) -> str | None:
+        with workspace_scope(workspace_id):
+            ready.wait()
+            try:
+                store.reassign_runner_with_host(
+                    session_id, host_id, None, expected_runner_id=runner_id
+                )
+            except ValueError as error:
+                return str(error)
+        return None
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        outcomes = list(executor.map(detach, [session.id for session in sessions]))
+
+    assert outcomes.count(None) == 1
+    assert [outcome for outcome in outcomes if outcome is not None] == [
+        "Bind the replacement session before detaching the managed runner"
+    ]
+    saved = [store.get_conversation(session.id) for session in sessions]
+    assert sum(session.runner_id == runner_id for session in saved) == 1
+    assert sum(session.runner_id is None for session in saved) == 1
+    assert all(session.host_id == host_id for session in saved)
+    assert store.get_runner_host_ids(runner_id) == [host_id]
 
 
 def test_host_id_defaults_to_none(
@@ -4050,8 +5517,12 @@ def test_create_session_with_agent_terminal_launch_args_defaults_to_none(
     assert fetched.terminal_launch_args is None
 
 
+@pytest.mark.parametrize(
+    "approval_label", [None, PROJECT_IDENTITY_LABEL_KEY, ROLE_APPROVAL_REQUIRED_LABEL_KEY]
+)
 def test_create_session_with_agent_links_parent_and_inherits_root(
     conversation_store: SqlAlchemyConversationStore,
+    approval_label: str | None,
 ) -> None:
     """
     Verify create_session_with_agent with parent_conversation_id creates
@@ -4064,7 +5535,9 @@ def test_create_session_with_agent_links_parent_and_inherits_root(
     matches on ``root_conversation_id``) and runner co-location would
     silently break for bundle-created children.
     """
-    parent = conversation_store.create_conversation(runner_id="runner_swa1")
+    parent = conversation_store.create_conversation(
+        runner_id="runner_swa1", labels={approval_label: "1"} if approval_label else None
+    )
     created = conversation_store.create_session_with_agent(
         agent_id="9d05fc5310e5daf30deff6eaf5ecfbc8",
         agent_name="bundle-child-agent",
@@ -4084,6 +5557,9 @@ def test_create_session_with_agent_links_parent_and_inherits_root(
     # its own one-row tree and tree-scoped tools can't see it.
     assert fetched.root_conversation_id == parent.root_conversation_id
     assert fetched.runner_id == "runner_swa1"
+    assert fetched.labels.get(ROLE_APPROVAL_REQUIRED_LABEL_KEY) == (
+        "1" if approval_label else None
+    )
 
 
 def test_create_session_with_agent_top_level_unchanged(
@@ -4283,6 +5759,28 @@ def test_update_conversation_share_workspace_files_round_trips(
     assert conversation_store.get_conversation(conv_id).share_workspace_files is False
 
 
+@pytest.mark.parametrize("continue_source", [True, False])
+def test_only_a_continuation_keeps_the_shared_workspace_files(
+    conversation_store: SqlAlchemyConversationStore, continue_source: bool
+) -> None:
+    """A continuation of a session sharing its files shares them too; a fork starts unshared.
+
+    The continuation carries on the same chat in the same workspace and is
+    shared exactly as its source, so the owner's opt-in carries over. An
+    ordinary fork is a new session the owner has not shared files for.
+    """
+    source = conversation_store.create_conversation(host_id=uuid.uuid4().hex, workspace="/work")
+    conversation_store.update_conversation(source.id, share_workspace_files=True)
+
+    fork = conversation_store.fork_conversation(
+        source.id, copy_items=False, continue_source=continue_source
+    )
+
+    forked = conversation_store.get_conversation(fork.id)
+    assert forked is not None
+    assert forked.share_workspace_files is continue_source
+
+
 def test_set_host_id_no_workspace_fails_when_row_has_none(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
@@ -4465,10 +5963,18 @@ def test_find_conversation_by_external_session_id_returns_earliest(
     monkeypatch.setattr(store_mod, "now_epoch", lambda: 2000)
     second = conversation_store.create_conversation(title="second")
     conversation_store.set_external_session_id(second.id, "sid-dupe")
+    monkeypatch.setattr(store_mod, "now_epoch", lambda: 500)
+    earliest = conversation_store.create_conversation(title="earliest")
+    conversation_store.set_external_session_id(earliest.id, "sid-dupe")
 
-    found = conversation_store.find_conversation_by_external_session_id("sid-dupe")
+    with recorded_statements(
+        engines=[conversation_store._conv_engine, conversation_store._engine]
+    ) as statements:
+        found = conversation_store.find_conversation_by_external_session_id("sid-dupe")
     assert found is not None
-    assert found.id == first.id
+    assert found.id == earliest.id
+    # Every duplicate hydrates through one batched conversation-row read.
+    assert len([s for s in statements if re.search(r"\bFROM conversations\b", s)]) == 1
 
 
 def test_set_external_session_id_rejects_overwrite_with_different_value(
@@ -4665,9 +6171,32 @@ def test_fork_marks_source_workspace_failures_as_notices(
     original = conversation_store.get_conversation(source.id)
     assert original is not None
     assert original.workspace == "/missing-workspace" and original.host_id == host_id
-    assert original.labels == source_labels
-    assert len(conversation_store.search("source_workspace_missing", conversation_id=fork.id)) == 2
-    assert conversation_store.search("source_workspace_missing", conversation_id=source.id) == []
+    # The source's own latest item is still a fault; its fork drops the label.
+    assert original.labels == {
+        **source_labels,
+        LATEST_ACTIVITY_ERROR_LABEL_KEY: "error",
+        LATEST_ACTIVITY_ERROR_RESPONSE_LABEL_KEY: "failed_launch",
+    }
+    assert LATEST_ACTIVITY_ERROR_LABEL_KEY not in fork.labels
+    assert LATEST_ACTIVITY_ERROR_RESPONSE_LABEL_KEY not in fork.labels
+    _grant_search_access(db_uri, fork.id, source.id)
+    assert (
+        len(
+            conversation_store.search(
+                "source_workspace_missing", conversation_id=fork.id, accessible_by=_SEARCHER
+            )
+        )
+        == 2
+    )
+    assert conversation_store.search(
+        "Workspace", conversation_id=source.id, accessible_by=_SEARCHER
+    )
+    assert (
+        conversation_store.search(
+            "source_workspace_missing", conversation_id=source.id, accessible_by=_SEARCHER
+        )
+        == []
+    )
 
     [new_failure] = conversation_store.append(fork.id, [missing])
     assert conversation_store.list_items(fork.id).data[-1] == new_failure
@@ -4727,6 +6256,70 @@ def test_fork_preserves_compaction_boundary_at_workspace_error(
         item.data.content[0]["text"] for item in recent_items if isinstance(item.data, MessageData)
     ] == ["Intervening message", "Continue"]
     assert conversation_store.list_items(source.id).data == original_items
+
+
+def test_fork_remaps_attachments_in_compaction_snapshot(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """A fork's replay snapshot must use its own file rows, like ordinary messages."""
+    source = conversation_store.create_conversation()
+    boundary = conversation_store.append(
+        source.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="response-example",
+                data=MessageData(role="user", content=[{"type": "input_text", "text": "Read"}]),
+            )
+        ],
+    )[0]
+    snapshot = [
+        {
+            "type": "message",
+            "role": "user",
+            "content": [
+                {"type": "input_image", "file_id": "source-image", "filename": "image.png"},
+                {"type": "input_file", "file_id": "source-file", "filename": "notes.txt"},
+                {"type": "input_file", "file_id": "missing-file"},
+                {"type": "input_text", "text": "source-image"},
+            ],
+        }
+    ]
+    conversation_store.append(
+        source.id,
+        [
+            NewConversationItem(
+                type="compaction",
+                response_id="response-example",
+                data=CompactionData(
+                    summary="Read the attachments",
+                    last_item_id=boundary.id,
+                    token_count=10,
+                    compacted_messages=snapshot,
+                ),
+            )
+        ],
+    )
+
+    fork = conversation_store.fork_conversation(
+        source.id,
+        file_id_map={"source-image": "fork-image", "source-file": "fork-file"},
+    )
+
+    fork_items = conversation_store.list_items(fork.id, order="asc").data
+    compaction = fork_items[1].data
+    assert isinstance(compaction, CompactionData)
+    assert compaction.last_item_id == fork_items[0].id
+    assert compaction.compacted_messages is not None
+    assert compaction.compacted_messages[0]["content"] == [
+        {"type": "input_image", "file_id": "fork-image", "filename": "image.png"},
+        {"type": "input_file", "file_id": "fork-file", "filename": "notes.txt"},
+        {"type": "input_file", "file_id": "missing-file"},
+        {"type": "input_text", "text": "source-image"},
+    ]
+    source_compaction = conversation_store.list_items(source.id, type="compaction").data[0].data
+    assert isinstance(source_compaction, CompactionData)
+    assert source_compaction.compacted_messages == snapshot
 
 
 def test_fork_conversation_remaps_file_references(
@@ -4847,11 +6440,33 @@ def test_fork_conversation_remaps_file_references(
 @pytest.mark.parametrize("workspace_id", [0, 42])
 def test_fork_batches_item_inserts(
     conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
     item_count: int,
     workspace_id: int,
 ) -> None:
-    """Copied rows must have complete primary keys so the ORM can batch inserts."""
-    from omnigent.db.db_models import workspace_scope
+    """Copied rows must ride chunked multi-row INSERTs, never one statement per row."""
+    import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
+    from omnigent.db.db_models import SqlConversationItem, workspace_scope
+
+    dialect_name = conversation_store._conv_engine.dialect.name
+    column_count = len(SqlConversationItem.__table__.columns)
+
+    @contextmanager
+    def recorded_item_inserts() -> Iterator[list[bool]]:
+        insert_calls: list[bool] = []
+
+        def record_insert(conn, cursor, statement, parameters, hook_ctx, executemany):
+            if (
+                hook_ctx.isinsert
+                and hook_ctx.compiled.statement.table.name == "conversation_items"
+            ):
+                insert_calls.append(executemany)
+
+        event.listen(conversation_store._conv_engine, "before_cursor_execute", record_insert)
+        try:
+            yield insert_calls
+        finally:
+            event.remove(conversation_store._conv_engine, "before_cursor_execute", record_insert)
 
     with workspace_scope(workspace_id):
         source = conversation_store.create_conversation()
@@ -4868,19 +6483,16 @@ def test_fork_batches_item_inserts(
                 for index in range(item_count)
             ],
         )
-        insert_calls: list[bool] = []
-
-        def record_insert(conn, cursor, statement, parameters, context, executemany):
-            if context.isinsert and context.compiled.statement.table.name == "conversation_items":
-                insert_calls.append(executemany)
-
-        event.listen(conversation_store._conv_engine, "before_cursor_execute", record_insert)
-        try:
+        with recorded_item_inserts() as insert_calls:
             fork = conversation_store.fork_conversation(source.id)
-        finally:
-            event.remove(conversation_store._conv_engine, "before_cursor_execute", record_insert)
 
-        assert insert_calls == ([] if item_count == 0 else [item_count > 1])
+        # Chunked multi-row VALUES statements: ceil(N / chunk) statements,
+        # none through the executemany path. The chunk size follows the
+        # dialect's bound-parameter ceiling.
+        chunk_rows = store_mod._bulk_insert_max_rows(dialect_name, column_count)
+        expected_statements = (item_count + chunk_rows - 1) // chunk_rows
+        assert len(insert_calls) == expected_statements
+        assert not any(insert_calls)
         copied = conversation_store.list_items(fork.id, limit=1000).data
         assert [item.data for item in copied] == [item.data for item in source_items]
         assert [item.response_id for item in copied] == [item.response_id for item in source_items]
@@ -4888,8 +6500,309 @@ def test_fork_batches_item_inserts(
         assert not {item.id for item in copied}.intersection(item.id for item in source_items)
         assert conversation_store.list_items(source.id, limit=1000).data == source_items
 
+        if item_count >= 3:
+            # Force two-row chunks to exercise the bind-limit boundary.
+            monkeypatch.setattr(store_mod, "_SQLITE_MAX_BOUND_PARAMETERS", 30)
+            with recorded_item_inserts() as forced_calls:
+                forced_fork = conversation_store.fork_conversation(source.id)
+            forced_rows = store_mod._bulk_insert_max_rows(dialect_name, column_count)
+            assert 1 < forced_rows < chunk_rows
+            expected_forced = (item_count + forced_rows - 1) // forced_rows
+            assert len(forced_calls) == expected_forced
+            assert not any(forced_calls)
+            assert (
+                len(conversation_store.list_items(forced_fork.id, limit=1000).data) == item_count
+            )
+
     with workspace_scope(workspace_id + 1):
         assert conversation_store.list_items(fork.id).data == []
+
+
+@pytest.mark.parametrize("driver", ["pymysql", "mysqldb", "pysqlite"])
+def test_fork_streams_history_read_only_under_mysqlclient(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+    driver: str,
+) -> None:
+    """Only mysqlclient's fork history read opts into a streaming cursor."""
+    from omnigent.db.db_models import workspace_scope
+
+    @contextmanager
+    def recorded_history_reads() -> Iterator[list[bool]]:
+        stream_flags: list[bool] = []
+
+        def record_read(conn, cursor, statement, parameters, hook_ctx, executemany):
+            if (
+                statement.lstrip().upper().startswith("SELECT")
+                and "ORDER BY conversation_items.position" in statement
+            ):
+                stream_flags.append(bool(hook_ctx.execution_options.get("stream_results")))
+
+        event.listen(conversation_store._conv_engine, "before_cursor_execute", record_read)
+        try:
+            yield stream_flags
+        finally:
+            event.remove(conversation_store._conv_engine, "before_cursor_execute", record_read)
+
+    monkeypatch.setattr(conversation_store._conv_engine.dialect, "driver", driver)
+    with workspace_scope(42):
+        source = conversation_store.create_conversation()
+        source_items = conversation_store.append(
+            source.id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id=f"response-{index}",
+                    data=MessageData(
+                        role="user", content=[{"type": "input_text", "text": f"item {index}"}]
+                    ),
+                )
+                for index in range(2)
+            ],
+        )
+        with recorded_history_reads() as stream_flags:
+            fork = conversation_store.fork_conversation(source.id)
+
+        assert stream_flags == [driver == "mysqldb"]
+        copied = conversation_store.list_items(fork.id, limit=1000).data
+        assert [item.data for item in copied] == [item.data for item in source_items]
+        assert [item.response_id for item in copied] == [item.response_id for item in source_items]
+
+
+def test_bulk_insert_bind_budget_per_dialect() -> None:
+    """The bind budget tracks the dialect's per-query ceiling."""
+    import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
+    from omnigent.db.db_models import SqlConversationItem
+
+    columns = len(SqlConversationItem.__table__.columns)
+    # Cloudflare D1 caps a query at 100 bound parameters: a 10-column table
+    # fits 10 rows per statement, an 11-column one only 9.
+    assert store_mod._bulk_insert_max_rows("cloudflare_d1", 10) == 10
+    assert store_mod._bulk_insert_max_rows("cloudflare_d1", 11) == 9
+    # SQLite's 999-variable floor (MySQL allows 65535): ~90 rows per statement.
+    assert store_mod._bulk_insert_max_rows("sqlite", columns) == 999 // columns
+    assert store_mod._bulk_insert_max_rows("mysql", columns) == 999 // columns
+
+
+def test_estimated_row_bytes_counts_every_bound_value_and_escaping() -> None:
+    """The row estimate covers all bound columns, UTF-8 growth and escaping."""
+    import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
+
+    overhead = store_mod._BULK_VALUE_OVERHEAD_BYTES
+    headroom = store_mod._BULK_VALUE_ESCAPE_HEADROOM
+    # Every bound value counts, not just the payload column: binary ids get
+    # escape headroom too, and non-text values get the flat constant.
+    row = {
+        "conversation_id": b"\x01" * 16,
+        "data": "\\" * 100,
+        "search_text": "\\" * 100,
+        "position": 3,
+    }
+    assert (
+        store_mod._estimated_row_bytes(row)
+        == (headroom * 16 + overhead) + 2 * (headroom * 100 + overhead) + overhead
+    )
+    # Independently require enough space for worst-case escaped values; a
+    # lowered escape multiplier fails this even if the equality above were
+    # updated to match it.
+    assert store_mod._estimated_row_bytes(row) >= 2 * (16 + 100 + 100)
+    # Text is measured in UTF-8 bytes, so a multi-byte payload estimates
+    # larger than its character count.
+    assert store_mod._estimated_row_bytes({"search_text": "é" * 10}) == headroom * 20 + overhead
+    assert store_mod._estimated_row_bytes({"search_text": "é" * 10}) >= 20
+
+
+def test_bulk_insert_budget_bytes_dialect_aware() -> None:
+    """Non-MySQL dialects keep the static packet budget; MySQL reads the server."""
+
+    class _StubSession:
+        """Minimal session stub answering the server-variable query once."""
+
+        def __init__(self, max_packet: int):
+            self.max_packet = max_packet
+            self.executions = 0
+
+        def execute(self, statement):
+            assert str(statement) == "SELECT @@max_allowed_packet"
+            self.executions += 1
+            return type("Result", (), {"scalar_one": lambda _: self.max_packet})()
+
+    class _RefusingSession:
+        """Session stub: non-MySQL dialects must not query the server at all."""
+
+        def execute(self, statement):
+            raise AssertionError(f"non-MySQL dialect must not run queries: {statement}")
+
+    import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
+
+    # The budget must follow this connection's max_allowed_packet, not a
+    # compiled-in server default, reading it once per fork.
+    for max_packet, expected in (
+        (4 * 1024 * 1024, 2 * 1024 * 1024),
+        (64 * 1024 * 1024, 32 * 1024 * 1024),
+    ):
+        session = _StubSession(max_packet)
+        assert store_mod._bulk_insert_budget_bytes(session, "mysql") == expected
+        assert session.executions == 1
+    for dialect_name in ("sqlite", "cloudflare_d1", "postgresql"):
+        assert (
+            store_mod._bulk_insert_budget_bytes(_RefusingSession(), dialect_name)
+            == store_mod._BULK_ITEM_INSERT_MAX_BYTES
+        )
+
+
+def test_fork_item_chunks_respect_byte_budget(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Chunks split on the byte budget, not just the bind ceiling; a row
+    larger than the budget goes in a statement of its own and the copy
+    stays intact."""
+
+    import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
+    from omnigent.db.db_models import SqlConversationItem
+
+    column_count = len(SqlConversationItem.__table__.columns)
+    bind_rows = store_mod._bulk_insert_max_rows(
+        conversation_store._conv_engine.dialect.name, column_count
+    )
+    # Enough small rows to need several bind-sized chunks, one oversized row
+    # no statement can share, and a budget that holds only a few small rows.
+    small_text = "s" * 900
+    oversized_text = "b" * 40_000
+    budget = 16 * 1024
+    monkeypatch.setattr(store_mod, "_bulk_insert_budget_bytes", lambda session, name: budget)
+
+    source = conversation_store.create_conversation()
+    source_items = conversation_store.append(
+        source.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id=f"response-{index}",
+                data=MessageData(
+                    role="user",
+                    content=[
+                        {"type": "input_text", "text": small_text if index < 9 else oversized_text}
+                    ],
+                ),
+            )
+            for index in range(10)
+        ],
+    )
+
+    statements: list[list[object]] = []
+
+    def record_insert(conn, cursor, statement, parameters, hook_ctx, executemany):
+        if hook_ctx.isinsert and hook_ctx.compiled.statement.table.name == "conversation_items":
+            # Dialects hand the binds over positionally (SQLite) or as one
+            # named-parameter dict per execution (MySQL); either way the
+            # values carry the wire bytes to re-estimate.
+            statements.append(
+                list(parameters.values() if isinstance(parameters, dict) else parameters)
+            )
+
+    event.listen(conversation_store._conv_engine, "before_cursor_execute", record_insert)
+    try:
+        fork = conversation_store.fork_conversation(source.id)
+    finally:
+        event.remove(conversation_store._conv_engine, "before_cursor_execute", record_insert)
+
+    row_counts = [len(params) // column_count for params in statements]
+    # The byte budget, not the bind ceiling, decided the chunks: with this
+    # many small rows the bind ceiling alone would have kept them together.
+    assert sum(row_counts) == len(source_items)
+    assert len(statements) > (len(source_items) + bind_rows - 1) // bind_rows
+    # Small rows still share statements under the budget — the split is
+    # byte-driven grouping, not one row per statement.
+    assert any(count > 1 for count in row_counts)
+    # Every statement the oversized row does not occupy alone stays within
+    # the budget, re-estimated from the actual bound values — the wire form
+    # of each value, doubled for escaping, plus per-value overhead.
+    oversized_statements = 0
+    for params, rows_in_statement in zip(statements, row_counts, strict=True):
+        estimate = sum(
+            store_mod._BULK_VALUE_ESCAPE_HEADROOM
+            * len(
+                value.encode("utf-8", "surrogatepass") if isinstance(value, str) else bytes(value)
+            )
+            + store_mod._BULK_VALUE_OVERHEAD_BYTES
+            if isinstance(value, (str, bytes, bytearray))
+            else store_mod._BULK_VALUE_OVERHEAD_BYTES
+            for value in params
+        )
+        if estimate > budget:
+            # Only the oversized row may exceed the budget, alone.
+            assert rows_in_statement == 1
+            oversized_statements += 1
+        else:
+            assert rows_in_statement > 0
+    assert oversized_statements == 1
+    copied = conversation_store.list_items(fork.id, limit=1000).data
+    assert [item.data for item in copied] == [item.data for item in source_items]
+
+
+def test_fork_chunk_failure_rolls_back_partial_copy(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A chunk INSERT failing mid-copy leaves no destination or partial items.
+
+    The copy executes one multi-row INSERT per chunk, so earlier chunks may
+    already be on the wire when a later one fails; the whole copy rides the
+    single fork transaction, so nothing may survive the failure.
+    """
+    import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
+    from omnigent.db.db_models import SqlConversationItem
+
+    columns = len(SqlConversationItem.__table__.columns)
+    # Force small chunks: 5 items copy as 2+2+1, so the second statement
+    # fails after the first has already executed.
+    monkeypatch.setattr(store_mod, "_SQLITE_MAX_BOUND_PARAMETERS", 2 * columns)
+    source = conversation_store.create_conversation()
+    source_items = conversation_store.append(
+        source.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id=f"response-{index}",
+                data=MessageData(
+                    role="user", content=[{"type": "input_text", "text": f"item {index}"}]
+                ),
+            )
+            for index in range(5)
+        ],
+    )
+
+    def count_rows() -> tuple[int, int]:
+        with conversation_store._conv_session_immediate("count_fork_rows") as session:
+            return (
+                session.execute(text("SELECT COUNT(*) FROM conversations")).scalar_one(),
+                session.execute(text("SELECT COUNT(*) FROM conversation_items")).scalar_one(),
+            )
+
+    before = count_rows()
+
+    item_inserts = 0
+
+    def fail_second_chunk(conn, cursor, statement, parameters, hook_ctx, executemany):
+        nonlocal item_inserts
+        if hook_ctx.isinsert and hook_ctx.compiled.statement.table.name == "conversation_items":
+            item_inserts += 1
+            if item_inserts == 2:
+                raise RuntimeError("second chunk fails")
+
+    event.listen(conversation_store._conv_engine, "before_cursor_execute", fail_second_chunk)
+    try:
+        with pytest.raises(RuntimeError, match="second chunk fails"):
+            conversation_store.fork_conversation(source.id)
+    finally:
+        event.remove(conversation_store._conv_engine, "before_cursor_execute", fail_second_chunk)
+
+    assert item_inserts == 2
+    # Neither the destination conversation nor any partial items survive.
+    assert count_rows() == before
+    assert conversation_store.list_items(source.id, limit=1000).data == source_items
 
 
 @pytest.mark.parametrize("up_to_response_id", [None, "resp_001", "resp_002"])
@@ -5471,6 +7384,8 @@ def test_fork_conversation_drops_instance_scoped_labels(
             "omnigent.last_context_window": "1000000",
             # The dangerous bypass opt-in must NOT ride into the fork.
             "omnigent.codex_native.bypass_sandbox": "1",
+            # Creation origin belongs to the source, not the fork.
+            "omnigent.created_by_session_id": "original-manager",
             # An ordinary, non-instance label that SHOULD carry over.
             "omnigent.wrapper": "claude-code-native-ui",
         },
@@ -5696,6 +7611,47 @@ def test_fork_conversation_truncated_drops_external_session_directive(
     assert fork.labels.get(FORK_CARRY_HISTORY_LABEL_KEY) == "1"
 
 
+@pytest.mark.parametrize("cutoff", ["up_to_response_id", "before_item_id", "cross_family"])
+def test_fork_of_a_fork_drops_inherited_native_directive(
+    conversation_store: SqlAlchemyConversationStore,
+    agent_store: SqlAlchemyAgentStore,
+    cutoff: str,
+) -> None:
+    """A truncated or cross-family fork drops the native directive its source inherited.
+
+    Fork A into B, then truncate B or fork it the way a cross-family fork
+    does (``resume_source_native_session=False``): an inherited directive
+    naming A's native session would make the runner clone A's full
+    transcript, bringing back discarded turns or handing the target a
+    transcript in the wrong format.
+    """
+    from omnigent.stores.conversation_store import FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY
+
+    agent_store.create(
+        agent_id="9d1f0e2c3b4a49588f7e6d5c4b3a2910",
+        name="fork-of-fork-trunc",
+        bundle_location="9d1f0e2c3b4a49588f7e6d5c4b3a2910/fakehash",
+    )
+    chat_a = conversation_store.create_conversation(agent_id="9d1f0e2c3b4a49588f7e6d5c4b3a2910")
+    conversation_store.set_external_session_id(chat_a.id, "claude-uuid-a")
+    _append_three_responses(conversation_store, chat_a.id)
+    chat_b = conversation_store.fork_conversation(chat_a.id)
+    assert chat_b.labels.get(FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY) == "claude-uuid-a"
+    conversation_store.set_external_session_id(chat_b.id, "claude-uuid-b")
+
+    second_prompt_id = conversation_store.list_items(chat_b.id).data[2].id
+    cutoff_kwargs: dict[str, Any] = {
+        "up_to_response_id": {"up_to_response_id": "resp_001"},
+        "before_item_id": {"before_item_id": second_prompt_id},
+        "cross_family": {"resume_source_native_session": False},
+    }[cutoff]
+    fork = conversation_store.fork_conversation(chat_b.id, **cutoff_kwargs)
+
+    assert FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY not in fork.labels, fork.labels
+    if cutoff == "cross_family":
+        assert len(conversation_store.list_items(fork.id).data) == 6
+
+
 def test_fork_conversation_cross_family_drops_external_session_directive(
     conversation_store: SqlAlchemyConversationStore,
     agent_store: SqlAlchemyAgentStore,
@@ -5794,6 +7750,141 @@ def test_fork_conversation_up_to_unknown_response_raises(
 
     with pytest.raises(ValueError, match="resp_nope"):
         conversation_store.fork_conversation(source.id, up_to_response_id="resp_nope")
+
+
+def test_fork_conversation_before_item_drops_the_item_and_later_history(
+    conversation_store: SqlAlchemyConversationStore,
+    agent_store: SqlAlchemyAgentStore,
+    db_uri: str,
+) -> None:
+    """``before_item_id`` copies only the items positioned before that item.
+
+    The fork keeps everything before the item, drops the item and the turns
+    after it, and never resumes the source's full native transcript. The
+    first item leaves nothing to copy; unknown or combined cutoffs fail. A
+    fork that copies no items behaves the same and accepts no cutoff.
+    """
+    from omnigent.stores.conversation_store import FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY
+
+    agent_store.create(
+        agent_id="5b0d3c5e1f7a4f6e9a2b8c4d1e3f5a7b",
+        name="fork-before-item",
+        bundle_location="5b0d3c5e1f7a4f6e9a2b8c4d1e3f5a7b/fakehash",
+    )
+    source = conversation_store.create_conversation(agent_id="5b0d3c5e1f7a4f6e9a2b8c4d1e3f5a7b")
+    conversation_store.set_external_session_id(source.id, "claude-uuid-before")
+    _append_three_responses(conversation_store, source.id)
+    source_items = conversation_store.list_items(source.id).data
+    second_prompt, first_prompt = source_items[2], source_items[0]
+
+    def fork_texts(fork_id: str) -> list[str]:
+        return [
+            part["text"]
+            for item in conversation_store.list_items(fork_id).data
+            for part in item.data.content  # type: ignore[union-attr]
+        ]
+
+    fork = conversation_store.fork_conversation(source.id, before_item_id=second_prompt.id)
+    assert fork_texts(fork.id) == ["Q1", "A1"]
+    assert FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY not in fork.labels
+
+    # A rewind continues the source in place: the cutoff holds, and the fork
+    # is born on the source's host.
+    HostStore(db_uri).upsert_on_connect("f" * 32, "laptop", RESERVED_USER_LOCAL)
+    conversation_store.set_host_id(source.id, "f" * 32, "/work/repo", "main")
+    rewound = conversation_store.fork_conversation(
+        source.id, before_item_id=second_prompt.id, continue_source=True
+    )
+    assert fork_texts(rewound.id) == ["Q1", "A1"]
+    assert (rewound.host_id, rewound.workspace, rewound.git_branch) == (
+        "f" * 32,
+        "/work/repo",
+        "main",
+    )
+
+    first = conversation_store.fork_conversation(source.id, before_item_id=first_prompt.id)
+    assert fork_texts(first.id) == []
+    assert len(conversation_store.list_items(source.id).data) == 6
+
+    missing_item_id = "f" * 32
+    with pytest.raises(ValueError, match=missing_item_id):
+        conversation_store.fork_conversation(source.id, before_item_id=missing_item_id)
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        conversation_store.fork_conversation(
+            source.id, up_to_response_id="resp_001", before_item_id=second_prompt.id
+        )
+
+    # ``copy_items=False`` copies nothing and, as a truncation, never resumes
+    # the source's native transcript; it takes no cutoff.
+    empty = conversation_store.fork_conversation(source.id, copy_items=False)
+    assert fork_texts(empty.id) == []
+    assert FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY not in empty.labels
+    for cutoff in ({"before_item_id": second_prompt.id}, {"up_to_response_id": "resp_001"}):
+        with pytest.raises(ValueError, match="copy_items=False"):
+            conversation_store.fork_conversation(source.id, copy_items=False, **cutoff)
+
+
+def test_continuation_fork_and_host_teardown_serialize_on_the_host_row(
+    conversation_store: SqlAlchemyConversationStore, db_uri: str
+) -> None:
+    """A teardown racing a continuation's fork waits for it, then keeps the host.
+
+    The continuation copies its source's host while holding the host row lock
+    that host deletion takes. Deleting the source and its host while the
+    continuation's metadata is mid-insert must block on that lock and then see
+    the continuation, rather than tear the host down under it. (SQLite already
+    serializes the two writes; the row lock matters on Postgres and MySQL.)
+    """
+    from omnigent.db.utils import now_epoch
+
+    hosts = HostStore(db_uri)
+    host_id = uuid.uuid4().hex
+    hosts.register_managed_host(
+        host_id=host_id,
+        name="continued-sandbox",
+        user_id=RESERVED_USER_LOCAL,
+        token="launch-token",
+        provider="modal",
+        sandbox_id="sb-continued",
+        token_expires_at=now_epoch() + 3600,
+    )
+    source = conversation_store.create_conversation(host_id=host_id, workspace="/work")
+    torn_down: list[object] = []
+
+    def delete_source_and_host() -> None:
+        asyncio.run(conversation_store.delete_conversation(source.id))
+        torn_down.append(hosts.delete_host(host_id, keep_if_bound=True))
+
+    deleter = threading.Thread(target=delete_source_and_host)
+
+    def race_the_insert(_conn: object, _cursor: object, statement: str, *_args: object) -> None:
+        if (
+            deleter.is_alive()
+            or torn_down
+            or not statement.lstrip()
+            .upper()
+            .startswith("INSERT INTO OMNIGENT_CONVERSATION_METADATA")
+        ):
+            return
+        deleter.start()
+        # A teardown that skipped the host lock would finish in this window.
+        deleter.join(timeout=1.0)
+
+    event.listen(conversation_store._engine, "before_cursor_execute", race_the_insert)
+    try:
+        fork = conversation_store.fork_conversation(
+            source.id, copy_items=False, continue_source=True
+        )
+    finally:
+        event.remove(conversation_store._engine, "before_cursor_execute", race_the_insert)
+    deleter.join(timeout=30)
+
+    assert not deleter.is_alive()
+    assert torn_down == [None]
+    assert hosts.get_host(host_id) is not None
+    continuation = conversation_store.get_conversation(fork.id)
+    assert continuation is not None
+    assert (continuation.host_id, continuation.workspace) == (host_id, "/work")
 
 
 def test_fork_clone_agent_is_session_scoped(
@@ -6896,8 +8987,12 @@ def test_list_conversations_project_none_disables_filter(
 
 def test_set_conversation_project_files_and_unfiles(
     conversation_store: SqlAlchemyConversationStore,
+    monkeypatch,
 ) -> None:
     """``set_conversation_project`` sets and clears first-class membership."""
+    from omnigent.db.db_models import SqlPreference, current_workspace_id
+    from omnigent.errors import OmnigentError
+
     project_id = "b" * 32
     conv = conversation_store.create_conversation()
     assert conv.project_id is None
@@ -6910,13 +9005,40 @@ def test_set_conversation_project_files_and_unfiles(
     unfiled = conversation_store.set_conversation_project(conv.id, None)
     assert unfiled is True
     assert conversation_store.get_conversation(conv.id).project_id is None
+    with Session(conversation_store._engine) as session:
+        assert (
+            session.get(SqlPreference, (current_workspace_id(), "__session_families__", conv.id))
+            is None
+        )
+
+    standalone = conversation_store.get_conversation(conv.id)
+    sibling = conversation_store.create_conversation()
+    conversation_store.add_new_sibling(conv.id, sibling.id, user_id="alice")
+    with monkeypatch.context() as patch:
+        patch.setattr(conversation_store, "get_conversation", lambda _: standalone)
+        with pytest.raises(OmnigentError, match="family changed"):
+            conversation_store.set_conversation_project(conv.id, project_id)
+    assert all(
+        member.project_id is None for member in conversation_store.get_session_family(conv.id)
+    )
 
 
+@pytest.mark.parametrize("history_exists", [False, True])
 def test_set_conversation_project_unknown_session_returns_false(
     conversation_store: SqlAlchemyConversationStore,
+    history_exists: bool,
 ) -> None:
-    """Filing a non-existent session updates nothing and returns ``False``."""
-    result = conversation_store.set_conversation_project("f" * 32, "b" * 32)
+    """Filing a session without metadata updates nothing and returns ``False``."""
+    from omnigent.db.db_models import SqlConversationMetadata, current_workspace_id
+
+    session_id = "f" * 32
+    if history_exists:
+        conversation_store.create_conversation(conversation_id=session_id)
+        with Session(conversation_store._engine) as session:
+            metadata = session.get(SqlConversationMetadata, (current_workspace_id(), session_id))
+            session.delete(metadata)
+            session.commit()
+    result = conversation_store.set_conversation_project(session_id, "b" * 32)
     assert result is False
 
 
@@ -6953,8 +9075,10 @@ def test_list_conversations_filters_by_project_name_dual_read(
     assert labelled.id not in unfiled_ids
 
 
+@pytest.mark.parametrize("user_id", ["alice", "a" * 112])
 def test_list_conversations_filters_by_pinned_label(
     conversation_store: SqlAlchemyConversationStore,
+    user_id: str,
 ) -> None:
     """``list_conversations(pinned=True, pinned_owner=<user>)`` returns only the
     sessions THAT user has pinned — matched by their per-user
@@ -6967,12 +9091,12 @@ def test_list_conversations_filters_by_pinned_label(
     other = conversation_store.create_conversation(title="other")
     also_pinned_by_bob = conversation_store.create_conversation(title="bob's pin")
     # Alice pins one; Bob pins a different one — each under their own key.
-    conversation_store.set_labels(pinned.id, {pinned_label_key("alice"): "1721760000000"})
+    conversation_store.set_labels(pinned.id, {pinned_label_key(user_id): "1721760000000"})
     conversation_store.set_labels(
         also_pinned_by_bob.id, {pinned_label_key("bob"): "1721760000000"}
     )
 
-    alice_page = conversation_store.list_conversations(pinned=True, pinned_owner="alice")
+    alice_page = conversation_store.list_conversations(pinned=True, pinned_owner=user_id)
     alice_ids = {c.id for c in alice_page.data}
     assert alice_ids == {pinned.id}
     # Bob's pin and the never-pinned row must not surface for Alice.
@@ -6980,27 +9104,30 @@ def test_list_conversations_filters_by_pinned_label(
     assert other.id not in alice_ids
 
     # Unpin (Alice's key deleted) removes it from her pinned filter.
-    conversation_store.delete_label(pinned.id, pinned_label_key("alice"))
-    assert conversation_store.list_conversations(pinned=True, pinned_owner="alice").data == []
+    conversation_store.delete_label(pinned.id, pinned_label_key(user_id))
+    assert conversation_store.list_conversations(pinned=True, pinned_owner=user_id).data == []
+
+    conversation_store.add_new_sibling(pinned.id, other.id, user_id=user_id)
+    conversation_store.set_family_pin(pinned.id, "1721760000001", user_id=user_id)
+    assert {
+        row.id
+        for row in conversation_store.list_conversations(pinned=True, pinned_owner=user_id).data
+    } == {pinned.id, other.id}
+    conversation_store.set_family_pin(pinned.id, "", user_id=user_id)
+    assert conversation_store.list_conversations(pinned=True, pinned_owner=user_id).data == []
 
 
-def test_pinned_label_key_fits_column_for_long_user_ids() -> None:
-    """The per-user pin key must never overflow the ``String(128)`` label-key
-    column. Short ids stay verbatim (DB-readable); an over-long id (e.g. a long
-    SSO subject) falls back to a fixed-width hash suffix, deterministic in the
-    id so writes and the pinned filter still agree."""
-    from omnigent.stores.conversation_store import PINNED_LABEL_KEY, pinned_label_key
+@pytest.mark.parametrize("length", [105, 106, 112, 113, 128, 200])
+@pytest.mark.parametrize("family", [False, True])
+def test_pinned_label_key_fits_column_for_long_user_ids(length, family) -> None:
+    from omnigent.stores.conversation_store import family_pinned_label_key, pinned_label_key
 
-    # A normal email is used verbatim.
-    assert pinned_label_key("alice@example.com") == f"{PINNED_LABEL_KEY}.alice@example.com"
-
-    # A 200-char id can't fit raw; the key must still be ≤ 128 and deterministic.
-    long_id = "u" * 200
-    key = pinned_label_key(long_id)
+    key_for = family_pinned_label_key if family else pinned_label_key
+    assert key_for("alice@example.com").endswith(".alice@example.com")
+    key = key_for("u" * length)
     assert len(key) <= 128
-    assert key == pinned_label_key(long_id)  # deterministic
-    # Distinct long ids don't collide.
-    assert pinned_label_key("u" * 200) != pinned_label_key("v" * 200)
+    assert key == key_for("u" * length)
+    assert key != key_for("v" * length)
 
 
 def test_list_projects_owned_by_excludes_shared_only_projects(
@@ -7068,21 +9195,33 @@ def test_list_conversations_owned_by_excludes_shared_sessions(
     assert ids == {mine.id}
 
 
+@pytest.mark.parametrize("store_fixture", ["conversation_store", "split_db_conversation_store"])
+@pytest.mark.parametrize("owned_by", [None, "alice@example.com"])
+@pytest.mark.parametrize("include_archived", [False, True])
 def test_list_conversations_shared_only_returns_accessible_but_not_owned(
-    conversation_store: SqlAlchemyConversationStore,
-    db_uri: str,
+    request: pytest.FixtureRequest,
+    store_fixture: str,
+    owned_by: str | None,
+    include_archived: bool,
 ) -> None:
     """``shared_only=True`` returns sessions Alice can access but does NOT own —
     i.e. sessions shared with her by another user. Her own sessions are excluded."""
+    from omnigent.db.db_models import workspace_scope
     from omnigent.stores.permission_store.sqlalchemy_store import (
         SqlAlchemyPermissionStore,
     )
 
+    conversation_store: SqlAlchemyConversationStore = request.getfixturevalue(store_fixture)
     mine = conversation_store.create_conversation()
     shared_by_bob = conversation_store.create_conversation()
     shared_by_carol = conversation_store.create_conversation()
+    managed_by_alice = conversation_store.create_conversation()
+    archived = conversation_store.create_conversation()
+    private = conversation_store.create_conversation()
+    public = conversation_store.create_conversation()
+    conversation_store.update_conversation(archived.id, archived=True)
 
-    perms = SqlAlchemyPermissionStore(db_uri)
+    perms = SqlAlchemyPermissionStore(conversation_store.storage_location)
     for user in ("alice@example.com", "bob@example.com", "carol@example.com"):
         perms.ensure_user(user)
     # Alice owns "mine"
@@ -7093,16 +9232,46 @@ def test_list_conversations_shared_only_returns_accessible_but_not_owned(
     # Carol owns shared_by_carol and shares it with Alice (edit)
     perms.grant("carol@example.com", shared_by_carol.id, 4)
     perms.grant("alice@example.com", shared_by_carol.id, 2)
+    perms.grant("carol@example.com", managed_by_alice.id, 4)
+    perms.grant("alice@example.com", managed_by_alice.id, 3)
+    perms.grant("bob@example.com", archived.id, 4)
+    perms.grant("alice@example.com", archived.id, 1)
+    perms.grant("bob@example.com", private.id, 4)
+    perms.grant("bob@example.com", public.id, 4)
+    perms.grant("__public__", public.id, 1)
 
-    ids = {
-        c.id
-        for c in conversation_store.list_conversations(
+    # The same keys in another workspace have the opposite ownership.
+    with workspace_scope(17):
+        for source, level in ((mine, 1), (shared_by_bob, 4)):
+            conversation_store.create_conversation(conversation_id=source.id)
+            perms.grant("alice@example.com", source.id, level)
+
+    expected = {shared_by_bob.id, shared_by_carol.id, managed_by_alice.id}
+    if include_archived:
+        expected.add(archived.id)
+    seen = []
+    after = None
+    for _ in range(len(expected)):
+        page = conversation_store.list_conversations(
             accessible_by="alice@example.com",
+            owned_by=owned_by,
             shared_only=True,
-        ).data
-    }
-    assert ids == {shared_by_bob.id, shared_by_carol.id}
-    assert mine.id not in ids
+            include_archived=include_archived,
+            limit=1,
+            after=after,
+        )
+        seen.extend(c.id for c in page.data)
+        if not page.has_more:
+            break
+        after = page.last_id
+    assert not page.has_more
+    assert len(seen) == len(set(seen)) == len(expected)
+    assert set(seen) == expected
+    with workspace_scope(17):
+        other_page = conversation_store.list_conversations(
+            accessible_by="alice@example.com", owned_by=owned_by, shared_only=True
+        )
+        assert [c.id for c in other_page.data] == [mine.id]
 
 
 def test_list_conversations_shared_only_empty_when_no_shared_sessions(
@@ -7148,9 +9317,10 @@ def test_live_state_columns_round_trip_without_bumping_updated_at(
 
     ``updated_at`` drives sidebar ordering, so the tunnel replica's
     per-tunnel liveness stamps and per-transition status/pending writes
-    must not reorder the list. Round-trips all three columns:
+    must not reorder the list. Round-trips every live-state column:
     ``runner_last_seen`` (bulk by runner, cleared on disconnect),
-    ``live_status`` (enum round-trip), ``pending_elicitation_count``.
+    ``live_status`` (enum round-trip), ``pending_elicitation_count``,
+    ``background_work_running``, ``blocked_on``.
     """
     from omnigent.stores.conversation_store import runner_seen_is_fresh
 
@@ -7181,19 +9351,189 @@ def test_live_state_columns_round_trip_without_bumping_updated_at(
     connectivity = conversation_store.get_session_connectivity([conv_a.id])
     assert connectivity[conv_a.id].runner_last_seen is None
 
-    # Status + pending count round-trip through the entity.
+    # Status, pending count and background flag round-trip through the entity.
+    assert before.background_work_running is None
     conversation_store.set_session_live_status(conv_a.id, "running")
     conversation_store.set_pending_elicitation_count(conv_a.id, 2)
+    conversation_store.set_background_work_running(conv_a.id, True)
     updated = conversation_store.get_conversation(conv_a.id)
     assert updated is not None
     assert updated.live_status == "running"
     assert updated.pending_elicitation_count == 2
+    assert updated.background_work_running is True
+    # A guarded clear for another runner leaves the flag; one for the bound runner clears it.
+    conversation_store.set_background_work_running(conv_a.id, False, runner_id="runner_other")
+    kept = conversation_store.get_conversation(conv_a.id)
+    assert kept is not None and kept.background_work_running is True
+    # The runner reconnected at 2,000: a clear for "unseen since 2,000" keeps its report.
+    conversation_store.touch_runner_liveness(["runner_live"], now=2_000)
+    conversation_store.set_background_work_running(
+        conv_a.id, False, runner_id="runner_live", unseen_since=2_000
+    )
+    kept = conversation_store.get_conversation(conv_a.id)
+    assert kept is not None and kept.background_work_running is True
+    conversation_store.set_background_work_running(
+        conv_a.id, False, runner_id="runner_live", unseen_since=2_001
+    )
+    conversation_store.set_blocked_on(conv_a.id, "permission prompt")
+    cleared = conversation_store.get_conversation(conv_a.id)
+    assert cleared is not None and cleared.background_work_running is False
+    assert cleared.blocked_on == "permission prompt"
+    conversation_store.set_blocked_on(conv_a.id, None)
+    unparked = conversation_store.get_conversation(conv_a.id)
+    assert unparked is not None and unparked.blocked_on is None
 
     # None of the live-state writes moved updated_at.
     assert updated.updated_at == before.updated_at
 
     # Empty runner list is a no-op (no query, no error).
     conversation_store.touch_runner_liveness([], now=1)
+
+
+def test_background_flag_keeps_the_newest_report_and_resets_with_the_runner(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """
+    An older report never overwrites a newer one, and a runner change resets the flag.
+
+    Only the bound runner reports the flag, so a session moved to another runner
+    or unbound from one would otherwise keep the old runner's value forever.
+    """
+    conv = conversation_store.create_conversation(title="background")
+    assert conversation_store.set_runner_id(conv.id, "runner_a")
+
+    def flag() -> bool | None:
+        current = conversation_store.get_conversation(conv.id)
+        assert current is not None
+        return current.background_work_running
+
+    conversation_store.set_background_work_running(
+        conv.id, True, runner_id="runner_a", reported_at=2_000
+    )
+    conversation_store.set_background_work_running(
+        conv.id, False, runner_id="runner_a", reported_at=1_000
+    )
+    assert flag() is True
+    conversation_store.set_background_work_running(
+        conv.id, False, runner_id="runner_a", reported_at=3_000
+    )
+    assert flag() is False
+
+    conversation_store.set_background_work_running(
+        conv.id, True, runner_id="runner_a", reported_at=4_000
+    )
+    conversation_store.replace_runner_id(conv.id, "runner_b")
+    assert flag() is None
+    # The new runner's clock is not compared with the old one's.
+    conversation_store.set_background_work_running(
+        conv.id, True, runner_id="runner_b", reported_at=10
+    )
+    assert flag() is True
+
+    conversation_store.clear_runner_id(conv.id)
+    assert flag() is None
+
+    conversation_store.set_background_work_running(conv.id, True, reported_at=5_000)
+    assert conversation_store.set_runner_id(conv.id, "runner_c")
+    assert flag() is None
+
+
+def test_runner_change_resets_a_flag_stored_after_the_row_was_read(
+    conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A runner change resets a flag the old runner stored after the row was read.
+
+    Without a row lock, as on MySQL and PostgreSQL, the old runner's report can
+    commit between the store reading the session and writing the new runner.
+    """
+    from sqlalchemy.orm import object_session
+
+    import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
+    from omnigent.db.db_models import SqlConversationMetadata
+
+    conv = conversation_store.create_conversation(title="background")
+    assert conversation_store.set_runner_id(conv.id, "runner_a")
+    bind_runner = store_mod._bind_runner
+    table = SqlConversationMetadata.__table__
+
+    def report_lands_then_bind(meta: SqlConversationMetadata, runner_id: str | None) -> None:
+        # The old runner's report reaches the row, but not the copy already loaded.
+        session = object_session(meta)
+        assert session is not None
+        session.execute(
+            table.update()
+            .where(table.c.workspace_id == meta.workspace_id, table.c.id == meta.id)
+            .values(background_work_running=True, background_work_reported_at=4_000)
+        )
+        bind_runner(meta, runner_id)
+
+    monkeypatch.setattr(store_mod, "_bind_runner", report_lands_then_bind)
+    conversation_store.replace_runner_id(conv.id, "runner_b")
+    monkeypatch.setattr(store_mod, "_bind_runner", bind_runner)
+
+    moved = conversation_store.get_conversation(conv.id)
+    assert moved is not None and moved.background_work_running is None
+    conversation_store.set_background_work_running(
+        conv.id, True, runner_id="runner_b", reported_at=10
+    )
+    reported = conversation_store.get_conversation(conv.id)
+    assert reported is not None and reported.background_work_running is True
+
+
+@pytest.mark.parametrize("deleted_host", [False, True])
+def test_runner_reassignment_and_its_rollback_reset_the_background_flag(
+    conversation_store: SqlAlchemyConversationStore, db_uri: str, deleted_host: bool
+) -> None:
+    """
+    Moving a session to another host's runner, and moving it back, reset the flag.
+
+    Each runner's reports are compared only with its own, so the new runner's
+    first report is accepted whatever its time.
+    """
+    store = conversation_store
+    host_id = "c" * 32
+    hosts = HostStore(db_uri)
+    hosts.register_managed_host(
+        host_id=host_id,
+        name="reassignment-host",
+        user_id=RESERVED_USER_LOCAL,
+        token="launch-token",
+        provider="modal",
+        sandbox_id="sandbox",
+        token_expires_at=2_000_000_000,
+    )
+    store.create_conversation(
+        runner_id="runner_b", host_id=host_id, workspace="/repo", git_branch="main"
+    )
+    target = store.create_conversation(runner_id="runner_a")
+    store.set_background_work_running(target.id, True, runner_id="runner_a", reported_at=4_000)
+    previous = store.get_conversation(target.id)
+    assert previous is not None
+
+    def flag() -> bool | None:
+        current = store.get_conversation(target.id)
+        assert current is not None
+        return current.background_work_running
+
+    store.reassign_runner_with_host(target.id, host_id, "runner_b", expected_runner_id="runner_a")
+    assert flag() is None
+    store.set_background_work_running(target.id, True, runner_id="runner_b", reported_at=10)
+    assert flag() is True
+
+    if deleted_host:
+        hosts.delete_host(host_id)
+    before_rollback = store.get_conversation(target.id)
+    assert store.rollback_runner_reassignment(
+        previous, expected_runner_id="runner_b", expected_host_id=host_id
+    ) is (not deleted_host)
+    if deleted_host:
+        assert store.get_conversation(target.id) == before_rollback
+        assert before_rollback is not None and before_rollback.host_id is None
+        return
+    assert flag() is None
+    store.set_background_work_running(target.id, False, runner_id="runner_a", reported_at=1)
+    assert flag() is False
 
 
 def test_clear_runner_liveness_not_after_spares_a_newer_stamp(
@@ -7417,6 +9757,115 @@ def test_item_data_seam_subclass_encodes_and_decodes(db_uri: str) -> None:
     assert item.data.content[0]["text"] == "secret-payload"
 
 
+@pytest.mark.parametrize("operation", ["get_item", "list_items", "latest_messages"])
+@pytest.mark.parametrize("decoded_result", ["items", "exception", "invalid_json", "wrong_count"])
+def test_item_reads_release_connection_before_decoding(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+    decoded_result: str,
+) -> None:
+    """An external decoder must not occupy the read pool while it processes a page."""
+    import base64
+
+    from sqlalchemy.pool import QueuePool
+
+    from omnigent.db.utils import create_small_pool_engine, make_named_managed_session_maker
+    from omnigent.entities import ConversationItem
+
+    store = SqlAlchemyConversationStore(db_uri)
+    engine = create_small_pool_engine(db_uri, pool_size=1, pool_timeout=0.1)
+    pool = engine.pool
+    assert isinstance(pool, QueuePool)
+    store._conv_session = make_named_managed_session_maker(
+        engine, query_name_prefix="omnigent.conversation_store"
+    )
+    monkeypatch.setattr(
+        store,
+        "_encode_item_data",
+        lambda data: base64.b64encode(data.encode()).decode("ascii"),
+    )
+    try:
+        conversation = store.create_conversation()
+        persisted = store.append(
+            conversation.id,
+            [
+                _message(f"encoded message {index}").model_copy(
+                    update={"created_by": "reader@example.test", "status": "incomplete"}
+                )
+                for index in range(3)
+            ],
+        )
+        decode_calls: list[list[str]] = []
+        decode_error = RuntimeError("payload decoder unavailable")
+
+        def decode(stored: list[str]) -> list[str]:
+            decode_calls.append(stored)
+            assert pool.checkedout() == 0
+            with engine.connect() as connection:
+                assert not connection.in_transaction()
+            if decoded_result == "exception":
+                raise decode_error
+            if decoded_result == "invalid_json":
+                return ["not JSON"] * len(stored)
+            if decoded_result == "wrong_count":
+                return []
+            return [base64.b64decode(value).decode() for value in stored]
+
+        monkeypatch.setattr(store, "_decode_item_data_batch", decode)
+
+        def read() -> list[ConversationItem]:
+            if operation == "get_item":
+                item = store.get_item(conversation.id, persisted[1].id)
+                assert item is not None
+                return [item]
+            if operation == "list_items":
+                page = store.list_items(
+                    conversation.id, after=persisted[0].id, limit=1, type="message"
+                )
+                assert (page.first_id, page.last_id, page.has_more) == (
+                    persisted[1].id,
+                    persisted[1].id,
+                    True,
+                )
+                return page.data
+            result = store.list_latest_message_items_for_conversations(
+                [conversation.id, conversation.id, "ab" * 16], per_conversation_limit=2
+            )
+            assert list(result) == [conversation.id, "ab" * 16]
+            assert result["ab" * 16] == []
+            return result[conversation.id]
+
+        expected = (
+            list(reversed(persisted[1:])) if operation == "latest_messages" else persisted[1:2]
+        )
+        with recorded_statements(engines=[engine]) as statements:
+            if decoded_result == "items":
+                assert read() == expected
+            else:
+                error_type = {
+                    "exception": RuntimeError,
+                    "invalid_json": json.JSONDecodeError,
+                    "wrong_count": ValueError,
+                }[decoded_result]
+                with pytest.raises(error_type) as raised:
+                    read()
+                if decoded_result == "exception":
+                    assert raised.value is decode_error
+        assert pool.checkedout() == 0
+        assert len(decode_calls) == 1
+        assert len(decode_calls[0]) == len(expected)
+        selects = [
+            statement
+            for statement in statements
+            if statement.lstrip().upper().startswith("SELECT")
+        ]
+        assert len(selects) == (2 if operation == "list_items" else 1), statements
+        assert not any(is_write_statement(statement) for statement in statements)
+    finally:
+        engine.dispose()
+
+
 def test_item_search_text_seam_redirects_persisted_value(db_uri: str) -> None:
     """The ``_item_search_text`` hook controls what lands in ``search_text``.
 
@@ -7636,24 +10085,21 @@ def _bulk_seed_conversations_and_grants(
         session.execute(sa_insert(_Perm), perm_rows)
 
 
+@pytest.mark.parametrize("store_fixture", ["conversation_store", "split_db_conversation_store"])
+@pytest.mark.parametrize("shared_only", [False, True])
 def test_list_conversations_accessible_and_owned_intersect(
-    conversation_store: SqlAlchemyConversationStore, db_uri: str
+    request: pytest.FixtureRequest, store_fixture: str, shared_only: bool
 ) -> None:
-    """
-    ``accessible_by`` + ``owned_by`` intersect, with different users.
-
-    Passing the same user for both operands makes ownership imply
-    accessibility, so the intersection equals ``owned_by`` alone and dropping
-    either operand goes unnoticed. Alice can read the row Bob owns; nothing
-    else satisfies both.
-    """
+    """Different users' access and ownership must consult distinct grants,
+    for both intersection and shared-only subtraction."""
+    conversation_store: SqlAlchemyConversationStore = request.getfixturevalue(store_fixture)
     owned_by_alice = conversation_store.create_conversation(title="owned-by-alice")
     owned_by_bob = conversation_store.create_conversation(title="owned-by-bob")
     alice_reads_bob_owns = conversation_store.create_conversation(title="alice-reads-bob-owns")
     # Both can read it and NEITHER owns it: it satisfies the intersection only
     # if owned_by stops requiring owner level.
     both_read_neither_owns = conversation_store.create_conversation(title="both-read")
-    perms = _acl_perms(db_uri)
+    perms = _acl_perms(conversation_store.storage_location)
     perms.grant("alice@example.com", owned_by_alice.id, 4)
     perms.grant("bob@example.com", owned_by_bob.id, 4)
     perms.grant("alice@example.com", alice_reads_bob_owns.id, 1)
@@ -7664,49 +10110,48 @@ def test_list_conversations_accessible_and_owned_intersect(
     ids = {
         c.id
         for c in conversation_store.list_conversations(
-            accessible_by="alice@example.com", owned_by="bob@example.com"
+            accessible_by="alice@example.com",
+            owned_by="bob@example.com",
+            shared_only=shared_only,
         ).data
     }
-    assert ids == {alice_reads_bob_owns.id}
+    assert ids == (
+        {owned_by_alice.id, both_read_neither_owns.id}
+        if shared_only
+        else {alice_reads_bob_owns.id}
+    )
 
 
+@pytest.mark.parametrize("shared_only", [False, True])
 def test_single_db_acl_uses_exists_pushdown_not_prefetch(
-    conversation_store: SqlAlchemyConversationStore, db_uri: str
+    conversation_store: SqlAlchemyConversationStore, db_uri: str, shared_only: bool
 ) -> None:
-    """
-    Single-DB mode pushes the ACL into the conversations query as a
-    correlated EXISTS: no standalone session_permissions prefetch runs,
-    and the ids never round-trip through Python.
-    """
-    from sqlalchemy import event
-
+    """The same user's access and ownership use one correlated permission probe,
+    without a standalone prefetch or an ID round trip through Python."""
     assert conversation_store._conv_engine is conversation_store._engine
 
     conv = conversation_store.create_conversation(title="mine")
+    shared = conversation_store.create_conversation(title="shared")
     perms = _acl_perms(db_uri)
     perms.grant("alice@example.com", conv.id, 4)
+    perms.grant("alice@example.com", shared.id, 2)
+    perms.grant("bob@example.com", shared.id, 4)
 
-    statements: list[str] = []
-
-    def _capture(conn, cursor, statement, parameters, context, executemany):
-        statements.append(statement)
-
-    event.listen(conversation_store._engine, "before_cursor_execute", _capture)
-    try:
+    with _capture_driver_sql(conversation_store) as statements:
         result = conversation_store.list_conversations(
-            accessible_by="alice@example.com", owned_by="alice@example.com"
+            accessible_by="alice@example.com",
+            owned_by="alice@example.com",
+            shared_only=shared_only,
         )
-    finally:
-        event.remove(conversation_store._engine, "before_cursor_execute", _capture)
 
-    assert {c.id for c in result.data} == {conv.id}
-    perm_stmts = [s for s in statements if "session_permissions" in s]
+    assert {c.id for c in result.data} == {shared.id if shared_only else conv.id}
+    perm_stmts = [sql for sql, _ in statements if "session_permissions" in sql]
     # The permission table appears only inside the conversations query
     # (as EXISTS subqueries) — never as its own prefetch SELECT.
-    assert perm_stmts, "expected the list query to reference session_permissions"
-    for stmt in perm_stmts:
-        assert "FROM conversations" in stmt
-        assert "EXISTS" in stmt
+    assert len(perm_stmts) == 1
+    assert "FROM conversations" in perm_stmts[0]
+    assert "EXISTS" in perm_stmts[0]
+    assert perm_stmts[0].count("FROM session_permissions") == 1
 
 
 def test_list_conversations_acl_with_cursor_pagination(
@@ -7714,8 +10159,8 @@ def test_list_conversations_acl_with_cursor_pagination(
 ) -> None:
     """Cursor pagination composes with the ACL filter: walking every page
     yields exactly the granted rows (no leak, no overlap, none lost), and a
-    NON-granted conversation used as the cursor still returns the granted
-    rows that follow it — an empty page would not satisfy this.
+    NON-granted conversation used as the cursor is rejected as stale, since
+    paging from it would compare its sort key against the caller's rows.
 
     Owns the ACL-vs-cursor COMPOSITION: removing the filter (``needs_meta_filter
     = False``) fails here, because the ungranted rows appear. It deliberately
@@ -7747,13 +10192,57 @@ def test_list_conversations_acl_with_cursor_pagination(
     assert set(seen) == granted
     assert seen == [convs[0].id, convs[1].id, convs[4].id, convs[5].id]
 
-    # A non-granted conversation (c2, positioned between granted rows) as
-    # the cursor: position filter only, ACL still applied — so the result is
-    # exactly the granted rows after it, not an empty page.
-    page3 = conversation_store.list_conversations(
-        accessible_by="alice@example.com", limit=10, after=convs[2].id
-    )
-    assert [c.id for c in page3.data] == [convs[4].id, convs[5].id]
+    # A non-granted conversation (c2, positioned between granted rows) as the
+    # cursor fails like a deleted one rather than positioning the page.
+    with pytest.raises(StaleCursorError):
+        conversation_store.list_conversations(
+            accessible_by="alice@example.com", limit=10, after=convs[2].id
+        )
+
+
+@pytest.mark.parametrize("sort_by", ["updated_at", "created_at"])
+@pytest.mark.parametrize("direction", ["after", "before"])
+@pytest.mark.parametrize("scope", ["accessible_by", "owned_by"])
+@pytest.mark.parametrize("store_fixture", ["conversation_store", "split_db_conversation_store"])
+def test_list_cursor_on_ungranted_session_reveals_nothing(
+    request: pytest.FixtureRequest, store_fixture: str, scope: str, direction: str, sort_by: str
+) -> None:
+    """A cursor naming another user's private session can't position a page.
+
+    Otherwise which of the caller's own sessions come back would reveal how the
+    private session's sort key compares with theirs.
+    """
+    from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ
+
+    store: SqlAlchemyConversationStore = request.getfixturevalue(store_fixture)
+    perms = _acl_perms(store._engine.url.render_as_string(hide_password=False))
+    # A read grant is enough to page an accessible listing; owned listings need ownership.
+    caller_level = LEVEL_READ if scope == "accessible_by" else LEVEL_OWNER
+    probes = [store.create_conversation(title=title) for title in ("first probe", "second probe")]
+    for probe in probes:
+        perms.grant("alice@example.com", probe.id, caller_level)
+    secret = store.create_conversation(title="secret")
+    perms.grant("bob@example.com", secret.id, LEVEL_OWNER)
+
+    def _page(**cursor: str) -> list[str]:
+        return [
+            c.id
+            for c in store.list_conversations(
+                **{scope: "alice@example.com"},  # type: ignore[arg-type]
+                **cursor,  # type: ignore[arg-type]
+                sort_by=sort_by,
+                order="asc",
+            ).data
+        ]
+
+    with pytest.raises(StaleCursorError):
+        _page(**{direction: secret.id})
+    # The caller's own cursors still page.
+    first, second = _page()
+    if direction == "after":
+        assert _page(after=first) == [second]
+    else:
+        assert _page(before=second) == [first]
 
 
 def test_list_projects_single_db_uses_exists_pushdown(
@@ -7816,7 +10305,9 @@ def test_seeded_acl_pushdown_cursor_plans_and_deep_pagination(
        compatible index. The equivalent
        ``ts < :ts OR (ts = :ts AND id < :id)`` form is left as a residual
        filter, so a deep cursor reads and discards every row above it, at a
-       cost that grows with cursor depth.
+       cost that grows with cursor depth. MySQL is the reverse: it filters on
+       the row values and seeks on the expanded form, so there the expanded
+       form is the one asserted.
 
     The SQL shape is asserted for both sort columns. The PLAN assertion is
     limited to ``updated_at``, which has an existing compatible index; a
@@ -7827,11 +10318,12 @@ def test_seeded_acl_pushdown_cursor_plans_and_deep_pagination(
     first row-values attempt fail only on PostgreSQL.
 
     Plan assertions are dialect-specific by nature (PostgreSQL EXPLAIN JSON,
-    SQLite EXPLAIN QUERY PLAN); other dialects keep the behavioural coverage
-    from the cursor-walk and row-set tests, which run everywhere.
+    SQLite EXPLAIN QUERY PLAN). MySQL gets the SQL-shape assertions without
+    them; other dialects keep the behavioural coverage from the cursor-walk
+    and row-set tests, which run everywhere.
     """
-    if conversation_store._conv_engine.dialect.name not in ("postgresql", "sqlite"):
-        pytest.skip("plan-shape assertions are written for PostgreSQL and SQLite EXPLAIN output")
+    if conversation_store._conv_engine.dialect.name not in ("postgresql", "sqlite", "mysql"):
+        pytest.skip("SQL-shape assertions are written for PostgreSQL, SQLite and MySQL")
     _acl_perms(db_uri)
     # Tied timestamps: with one row per timestamp the cursor's tiebreaker term
     # is decorative and dropping it loses nothing, so the walk below could not
@@ -7945,7 +10437,7 @@ def test_seeded_acl_pushdown_cursor_plans_and_deep_pagination(
                             **{direction: cursor_id},
                         )
                 where = f"{sort_by}/{order}/{direction}"
-                if sort_by == "updated_at":
+                if sort_by == "updated_at" and dialect != "mysql":
                     # With the existing compatible index, the row value must
                     # become a range condition rather than a residual filter.
                     cursor_plan = _plan_of(driver_captured, sort_by)
@@ -7971,9 +10463,21 @@ def test_seeded_acl_pushdown_cursor_plans_and_deep_pagination(
                 )
                 descending_scan = (order == "desc") if direction == "after" else (order == "asc")
                 comparison = "<" if descending_scan else ">"
-                assert f"(conversations.{sort_by}, {tiebreaker}) {comparison}" in " ".join(
-                    str(listing).split()
-                ), (where, tiebreaker, str(listing))
+                emitted = " ".join(str(listing).split())
+                if dialect == "mysql":
+                    assert re.search(
+                        rf"conversations\.{sort_by} {comparison} :\w+ OR "
+                        rf"conversations\.{sort_by} = :\w+ AND "
+                        rf"{re.escape(tiebreaker)} {comparison} :\w+",
+                        emitted,
+                    ), (where, tiebreaker, emitted)
+                    assert f"(conversations.{sort_by}, " not in emitted, (where, emitted)
+                else:
+                    assert f"(conversations.{sort_by}, {tiebreaker}) {comparison}" in emitted, (
+                        where,
+                        tiebreaker,
+                        emitted,
+                    )
 
                 # Keep the descending created_at/after pages for the walk below.
                 if sort_by == "created_at" and order == "desc" and direction == "after":
@@ -8115,6 +10619,12 @@ def test_get_item_returns_the_persisted_item_or_none(
     assert found.data.content == [{"type": "input_text", "text": "hi"}]
     other = conversation_store.create_conversation()
     assert conversation_store.get_item(other.id, stable) is None
+    boundary = conversation_store.transcript_boundary_after_item(conv.id, stable)
+    assert boundary is not None
+    conversation_store.append(conv.id, [item.model_copy(update={"stable_id": None})])
+    assert conversation_store.transcript_boundary_after_item(conv.id, stable) == boundary
+    assert conversation_store.transcript_boundary_after_item(other.id, stable) is None
+    assert conversation_store.transcript_boundary_after_item(conv.id, "ef" * 16) is None
 
 
 def test_append_without_stable_id_still_duplicates(
@@ -8235,6 +10745,47 @@ def test_repeated_persisted_twin_batch_leaves_conversation_metadata_alone(
     assert len(conversation_store.list_items(conv.id).data) == 1
 
 
+def test_append_probes_stable_ids_in_bounded_batches(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The idempotency probe binds at most one batch of stable ids per statement.
+
+    An import can carry more stable ids than one statement may bind, and a
+    re-post spanning several batches must still dedupe every persisted id.
+    """
+    import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
+
+    monkeypatch.setattr(store_mod, "_APPEND_STABLE_ID_PROBE_BATCH", 2)
+    conv = conversation_store.create_conversation()
+
+    def item(n: int) -> NewConversationItem:
+        return NewConversationItem(
+            type="message",
+            response_id="resp_x",
+            data=MessageData(role="user", content=[{"type": "input_text", "text": f"m{n}"}]),
+            stable_id=f"{n:02x}" * 16,
+        )
+
+    conversation_store.append(conv.id, [item(n) for n in range(5)])
+    probe_params: list[int] = []
+
+    def capture(conn, cursor, statement, parameters, context, executemany):
+        if "FROM conversation_items" in statement and " IN (" in statement:
+            probe_params.append(len(parameters))
+
+    event.listen(conversation_store._conv_engine, "before_cursor_execute", capture)
+    try:
+        appended = conversation_store.append(conv.id, [item(n) for n in range(7)])
+    finally:
+        event.remove(conversation_store._conv_engine, "before_cursor_execute", capture)
+
+    assert [i.deduplicated for i in appended] == [True] * 5 + [False] * 2
+    # Each probe binds the workspace and conversation ids plus at most two stable ids.
+    assert sorted(probe_params) == [3, 4, 4, 4]
+    assert len(conversation_store.list_items(conv.id).data) == 7
+
+
 # ── Connection-checkout budget ─────────────────────────
 
 
@@ -8336,3 +10887,1500 @@ def test_get_conversation_keeps_distinct_query_names(
         "omnigent.conversation_store.select_conversation_metadata_by_id",
         "omnigent.conversation_store.select_conversation_labels",
     ], names
+
+
+def _seed_session_read_variants(store: SqlAlchemyConversationStore) -> list[str]:
+    """Seed a fully populated session, its sub-agent and a session without metadata."""
+    from sqlalchemy import delete, insert, update
+
+    from omnigent.db.db_models import (
+        SqlConversationLabel,
+        SqlConversationMetadata,
+        current_workspace_id,
+    )
+    from omnigent.session_recovery import RECOVERY_LABEL_PREFIX
+
+    parent = store.create_conversation(
+        title="populated",
+        agent_id="0a" * 16,
+        runner_id="runner_populated",
+        workspace="/tmp/ws",
+        git_branch="feature/read",
+        terminal_launch_args=["--flag", "value"],
+        inference_snapshot={"model": "example-model", "provider": "example"},
+        labels={"tag": "value", "other": "kept"},
+        reasoning_effort="high",
+        model_override="example-model",
+    )
+    store.set_session_state(parent.id, {"phase": "running"})
+    store.set_session_usage(parent.id, {"total_cost_usd": 1.25})
+    store.set_session_live_status(parent.id, "waiting")
+    store.set_pending_elicitation_count(parent.id, 2)
+    store.set_background_work_running(parent.id, True)
+    store.set_task_summary(parent.id, "summarize the read")
+    child = store.create_conversation(
+        kind="sub_agent", parent_conversation_id=parent.id, sub_agent_name="helper"
+    )
+    orphan = store.create_conversation(title="no metadata", labels={"tag": "orphan"})
+    with store._session("seed_session_read_variants") as session:
+        session.execute(
+            delete(SqlConversationMetadata).where(
+                SqlConversationMetadata.workspace_id == current_workspace_id(),
+                SqlConversationMetadata.id == orphan.id,
+            )
+        )
+        # Whole-row reads must keep skipping the stored pull-request list.
+        session.execute(
+            update(SqlConversationMetadata)
+            .where(
+                SqlConversationMetadata.workspace_id == current_workspace_id(),
+                SqlConversationMetadata.id == parent.id,
+            )
+            .values(pull_requests="[]")
+        )
+    with store._conv_session("seed_session_read_variants") as session:
+        session.execute(
+            insert(SqlConversationLabel).values(
+                workspace_id=current_workspace_id(),
+                conversation_id=parent.id,
+                key=RECOVERY_LABEL_PREFIX + "phase",
+                value='"stopped"',
+                updated_at=1,
+            )
+        )
+    return [parent.id, child.id, orphan.id]
+
+
+def _orm_loaded_conversation(
+    store: SqlAlchemyConversationStore,
+    conversation_id: str,
+    label_keys: tuple[str, ...] | None,
+) -> Conversation | None:
+    """Build the entity from ORM loads of its rows, as an independent reference."""
+    from sqlalchemy import select
+
+    from omnigent.db.db_models import (
+        SqlConversation,
+        SqlConversationLabel,
+        SqlConversationMetadata,
+        current_workspace_id,
+    )
+    from omnigent.session_recovery import RECOVERY_LABEL_PREFIX
+    from omnigent.stores.conversation_store.sqlalchemy_store import _to_conversation
+
+    key = (current_workspace_id(), conversation_id)
+    with Session(store._conv_engine) as ap_session, Session(store._engine) as meta_session:
+        row = ap_session.get(SqlConversation, key)
+        if row is None:
+            return None
+        labels = {
+            label.key: label.value
+            for label in ap_session.scalars(
+                select(SqlConversationLabel).where(
+                    SqlConversationLabel.workspace_id == key[0],
+                    SqlConversationLabel.conversation_id == conversation_id,
+                )
+            )
+            if label_keys != ()
+            and (label_keys is None or label.key in label_keys)
+            and not label.key.startswith(RECOVERY_LABEL_PREFIX)
+        }
+        return _to_conversation(row, meta_session.get(SqlConversationMetadata, key), labels)
+
+
+@pytest.mark.parametrize("label_keys", [None, (), ("tag",), ("tag", "absent")])
+@pytest.mark.parametrize("store_fixture", ["conversation_store", "split_db_conversation_store"])
+def test_session_reads_return_what_orm_row_loads_return(
+    request: pytest.FixtureRequest,
+    store_fixture: str,
+    label_keys: tuple[str, ...] | None,
+) -> None:
+    """Single and bulk session reads build the same entities as ORM loads of the rows.
+
+    Covers every field kind (JSON blobs, booleans, counts, overrides), a sub-agent, a
+    session without metadata, label-key selection, filtered recovery labels, missing and
+    duplicate ids, workspace isolation, and single- and split-database stores.
+    """
+    from omnigent.db.db_models import workspace_scope
+
+    store: SqlAlchemyConversationStore = request.getfixturevalue(store_fixture)
+    ids = _seed_session_read_variants(store)
+    missing = uuid.uuid4().hex
+    expected = {cid: _orm_loaded_conversation(store, cid, label_keys) for cid in ids}
+    assert all(conv is not None for conv in expected.values()), expected
+    assert expected[ids[0]].labels == (  # type: ignore[union-attr]
+        {}
+        if label_keys == ()
+        else {"tag": "value"}
+        if label_keys
+        else {"tag": "value", "other": "kept"}
+    )
+    assert expected[ids[2]].runner_id is None  # type: ignore[union-attr]
+
+    for cid in ids:
+        assert store.get_conversation(cid, label_keys=label_keys) == expected[cid]
+    assert store.get_conversation(missing, label_keys=label_keys) is None
+    with recorded_statements(engines=[store._conv_engine, store._engine]) as statements:
+        assert store.get_conversations([*ids, ids[0], missing], label_keys=label_keys) == expected
+    if label_keys == ():
+        assert not any("conversation_labels" in sql for sql in statements), statements
+
+    with workspace_scope(101):
+        assert store.get_conversation(ids[0], label_keys=label_keys) is None
+        assert store.get_conversations(ids, label_keys=label_keys) == {}
+
+
+@pytest.mark.parametrize("page_limit", [1, 2, 10])
+@pytest.mark.parametrize("store_fixture", ["conversation_store", "split_db_conversation_store"])
+def test_session_list_pages_preserve_entities_without_orm_hydration(
+    request: pytest.FixtureRequest, store_fixture: str, page_limit: int
+) -> None:
+    from omnigent.db.db_models import SqlConversation, SqlConversationMetadata, workspace_scope
+
+    store: SqlAlchemyConversationStore = request.getfixturevalue(store_fixture)
+    ids = _seed_session_read_variants(store)
+    store.update_conversation(ids[1], archived=True)
+    expected = [_orm_loaded_conversation(store, cid, None) for cid in sorted(ids)]
+    with workspace_scope(101):
+        other = store.create_conversation(
+            conversation_id=ids[0],
+            title="other workspace",
+            runner_id="other-runner",
+            labels={"tag": "other"},
+        )
+
+    loaded: list[str] = []
+
+    def record_load(_session: Session, instance: object) -> None:
+        if isinstance(instance, SqlConversation | SqlConversationMetadata):
+            loaded.append(type(instance).__name__)
+
+    engines = list(dict.fromkeys([store._conv_engine, store._engine]))
+    event.listen(Session, "loaded_as_persistent", record_load)
+    try:
+        after = None
+        for offset in range(0, len(expected), page_limit):
+            with recorded_statements(engines=engines) as statements:
+                page = store.list_conversations(
+                    limit=page_limit,
+                    after=after,
+                    kind=None,
+                    include_archived=True,
+                    sort_by="id",
+                    order="asc",
+                )
+            assert page.data == expected[offset : offset + page_limit]
+            assert page.first_id == page.data[0].id
+            assert page.last_id == page.data[-1].id
+            assert page.has_more == (offset + page_limit < len(expected))
+            reads = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
+            # Conversation, labels and metadata; a continuation adds one cursor lookup.
+            assert len(reads) == 3 + (after is not None), reads
+            assert not any("pull_requests" in sql for sql in reads), reads
+            after = page.last_id
+
+        with workspace_scope(101):
+            assert store.list_conversations(kind=None).data == [other]
+        with workspace_scope(102):
+            with recorded_statements(engines=engines) as statements:
+                empty = store.list_conversations(kind=None)
+            assert empty.data == []
+            assert empty.first_id is None and empty.last_id is None and not empty.has_more
+            assert (
+                len([sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]) == 1
+            )
+    finally:
+        event.remove(Session, "loaded_as_persistent", record_load)
+
+    assert loaded == []
+
+
+@pytest.mark.parametrize(
+    ("read", "statements", "checkouts"),
+    [
+        ("get_conversation", 3, 1),
+        ("get_conversation_without_labels", 2, 1),
+        ("get_conversation_missing", 1, 1),
+        ("get_conversations", 3, 2),
+        ("get_conversations_without_labels", 2, 2),
+        ("get_conversations_missing", 1, 1),
+        ("get_conversations_empty", 0, 0),
+    ],
+)
+def test_session_reads_statement_and_checkout_counts(
+    conversation_store: SqlAlchemyConversationStore,
+    read: str,
+    statements: int,
+    checkouts: int,
+) -> None:
+    """Pin each session read's statements and pool checkouts on a single database.
+
+    SQLite adds its two per-checkout PRAGMAs on top (5 and 7 statements for one and
+    two checkouts). No read selects the deferred pull-request list.
+    """
+    store = conversation_store
+    first, _child, second = _seed_session_read_variants(store)
+    missing = uuid.uuid4().hex
+    calls: dict[str, Callable[[], object]] = {
+        "get_conversation": lambda: store.get_conversation(first),
+        "get_conversation_without_labels": lambda: store.get_conversation(first, label_keys=()),
+        "get_conversation_missing": lambda: store.get_conversation(missing),
+        "get_conversations": lambda: store.get_conversations([first, second]),
+        "get_conversations_without_labels": lambda: store.get_conversations(
+            [first, second], label_keys=()
+        ),
+        "get_conversations_missing": lambda: store.get_conversations([missing]),
+        "get_conversations_empty": lambda: store.get_conversations([]),
+    }
+    engines = list(dict.fromkeys([store._conv_engine, store._engine]))
+    count, detach = _count_checkouts(*engines)
+    try:
+        with recorded_statements(engines=engines) as recorded:
+            calls[read]()
+    finally:
+        detach()
+
+    reads = [sql for sql in recorded if not sql.lstrip().upper().startswith("PRAGMA")]
+    assert len(reads) == statements, reads
+    assert count[0] == checkouts
+    assert not any("pull_requests" in sql for sql in reads), reads
+
+
+@pytest.mark.parametrize("operation", ["clear", "replace"])
+@pytest.mark.parametrize("changed", [None, "runner", "host"])
+def test_runner_write_checks_expected_binding(
+    conversation_store: SqlAlchemyConversationStore,
+    db_uri: str,
+    operation: str,
+    changed: str | None,
+) -> None:
+    store = conversation_store
+    before = store.create_conversation(runner_id="original-runner", workspace="/original")
+    if changed == "runner":
+        store.replace_runner_id(before.id, "newer-runner")
+    elif changed == "host":
+        _register_host(db_uri, "a" * 32)
+        store.set_host_id(before.id, "a" * 32)
+    current = store.get_conversation(before.id)
+
+    def write():
+        if operation == "clear":
+            return store.clear_runner_id(before.id, expected_binding=before)
+        return store.replace_runner_id(before.id, "replacement-runner", expected_binding=before)
+
+    if changed is not None:
+        with pytest.raises(ValueError, match="binding changed"):
+            write()
+        assert store.get_conversation(before.id) == current
+    else:
+        saved = write()
+        assert saved.runner_id == (None if operation == "clear" else "replacement-runner")
+        assert saved.host_id == before.host_id
+        assert saved.updated_at == before.updated_at
+
+
+@pytest.mark.parametrize(
+    "binding_state", ["missing", "matching", "profile_conflict", "host_conflict"]
+)
+def test_reassign_runner_accepts_profile_and_host_atomically(
+    conversation_store: SqlAlchemyConversationStore, db_uri: str, binding_state: str
+) -> None:
+    from omnigent.stores.sandbox_profile_store import SandboxProfileStore
+
+    store = conversation_store
+    profiles = SandboxProfileStore(store)
+    host_id = "a" * 32
+    _register_host(db_uri, host_id)
+    store.create_conversation(runner_id="profile-runner", host_id=host_id, workspace="/trusted")
+    target = store.create_conversation()
+    snapshot = {**_ACCEPTED_PROFILE, "revision": "accepted"}
+    if binding_state != "missing":
+        profiles.bind_session(
+            target.id,
+            {**snapshot, "revision": "other"} if binding_state == "profile_conflict" else snapshot,
+        )
+    if binding_state == "host_conflict":
+        _register_host(db_uri, "b" * 32)
+        store.set_host_id(target.id, "b" * 32, "/other")
+        target = store.get_conversation(target.id)
+    target = store.get_conversation(target.id)
+    before_profile = profiles.get_session_snapshot(target.id)
+    before_host = profiles.get_session_host_id(target.id)
+
+    def rotate():
+        store.reassign_runner_with_host(
+            target.id,
+            host_id,
+            "profile-runner",
+            expected_runner_id=None,
+            profile_snapshot=snapshot,
+        )
+
+    if binding_state.endswith("conflict"):
+        with pytest.raises(ValueError, match=r"cannot be|binding changed"):
+            rotate()
+        assert store.get_conversation(target.id) == target
+        assert profiles.get_session_snapshot(target.id) == before_profile
+        assert profiles.get_session_host_id(target.id) == before_host
+    else:
+        rotate()
+        saved = store.get_conversation(target.id)
+        assert saved is not None and saved.runner_id == "profile-runner"
+        assert saved.host_id == host_id and saved.workspace == "/trusted"
+        assert profiles.get_session_snapshot(target.id) == snapshot
+        assert profiles.get_session_host_id(target.id) == host_id
+
+
+def test_clear_host_binding_requires_the_expected_host(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    old_host_id, current_host_id = uuid.uuid4(), uuid.uuid4()
+    session = conversation_store.create_conversation()
+    conversation_store.set_host_id(session.id, old_host_id.hex, "/old")
+    conversation_store.set_host_id(
+        session.id, current_host_id.hex, "/current", git_branch="current-branch"
+    )
+    conversation_store.replace_runner_id(session.id, "current-runner")
+    current = conversation_store.get_conversation(session.id)
+    assert current is not None
+
+    unchanged = conversation_store.clear_host_binding(session.id, expected_host_id=old_host_id.hex)
+    assert unchanged == current
+    assert conversation_store.get_conversation(session.id) == current
+
+    cleared = conversation_store.clear_host_binding(
+        session.id, expected_host_id=str(current_host_id)
+    )
+    assert cleared.host_id is None and cleared.workspace is None
+    assert cleared.git_branch is None and cleared.runner_id is None
+    assert cleared.updated_at == current.updated_at
+    assert conversation_store.get_conversation(session.id) == cleared
+
+
+_ACCEPTED_PROFILE = {
+    "id": "build",
+    "provider": "company",
+    "revision": "v1",
+    "user_id": "alice@example.test",
+    "workspace_id": 0,
+    "name": "Build",
+    "description": "Accepted description",
+}
+
+
+@pytest.mark.parametrize("changed_field", list(_ACCEPTED_PROFILE))
+def test_profiled_host_binding_preserves_accepted_snapshot(conversation_store, changed_field):
+    from omnigent.stores.sandbox_profile_store import SandboxProfileStore
+
+    profiles = SandboxProfileStore(conversation_store)
+    conversation = conversation_store.create_conversation()
+    profiles.bind_session(conversation.id, _ACCEPTED_PROFILE)
+    before = conversation_store.get_profile_host_binding(conversation.id)
+    host_snapshot = {
+        **_ACCEPTED_PROFILE,
+        changed_field: 42 if changed_field == "workspace_id" else "changed",
+    }
+    host_id = uuid.uuid4().hex
+
+    def bind():
+        conversation_store.bind_profiled_host(
+            conversation.id, host_id, "/workspace", host_snapshot, expected_binding=before
+        )
+
+    if changed_field in ("name", "description"):
+        bind()
+        bound = conversation_store.get_profile_host_binding(conversation.id)
+        assert bound.host_id == bound.profile_host_id == host_id
+        assert bound.profile_snapshot == before.profile_snapshot
+    else:
+        with pytest.raises(ValueError, match=r"cannot be changed|another workspace"):
+            bind()
+        assert conversation_store.get_profile_host_binding(conversation.id) == before
+
+
+@pytest.mark.parametrize("pending_cleanup", [False, True])
+def test_profiled_host_binding_recovers_after_shared_host_deletion(
+    conversation_store, db_uri, pending_cleanup
+):
+    from omnigent.db.utils import now_epoch
+    from omnigent.stores.sandbox_profile_store import SandboxProfileStore
+
+    hosts = HostStore(db_uri)
+    profiles = SandboxProfileStore(conversation_store)
+    old_host_id, new_host_id = uuid.uuid4().hex, uuid.uuid4().hex
+    hosts.register_managed_host(
+        host_id=old_host_id,
+        name="shared-host",
+        user_id="alice@example.test",
+        token="launch-token",
+        provider="company",
+        sandbox_id="old-sandbox" if pending_cleanup else None,
+        token_expires_at=now_epoch() + 3600,
+    )
+    _register_host(db_uri, new_host_id)
+    conversations = [conversation_store.create_conversation() for _ in range(2)]
+    for conversation in conversations:
+        conversation_store.bind_profiled_host(
+            conversation.id, old_host_id, "/old", _ACCEPTED_PROFILE
+        )
+        # A detached conversation still cannot leave a host that remains available.
+        conversation_store.clear_host_binding(conversation.id)
+        with pytest.raises(ValueError, match="binding changed"):
+            conversation_store.bind_profiled_host(
+                conversation.id, new_host_id, "/new", _ACCEPTED_PROFILE
+            )
+        conversation_store.set_host_id(conversation.id, old_host_id, "/old")
+
+    hosts.delete_host(old_host_id)
+    assert hosts.get_host(old_host_id) is None
+    for conversation in conversations:
+        previous = conversation_store.get_profile_host_binding(conversation.id)
+        assert previous.host_id is None
+        conversation_store.bind_profiled_host(
+            conversation.id, new_host_id, "/new", _ACCEPTED_PROFILE
+        )
+        bound = conversation_store.get_profile_host_binding(conversation.id)
+        assert bound.host_id == bound.profile_host_id == new_host_id
+        assert bound.profile_snapshot == previous.profile_snapshot
+        assert profiles.get_session_snapshot(conversation.id) == _ACCEPTED_PROFILE
+
+
+@pytest.mark.parametrize("failure_table", ["omnigent_conversation_metadata"])
+def test_profiled_host_binding_commits_atomically(conversation_store, db_uri, failure_table):
+    from sqlalchemy import event
+
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.stores.sandbox_profile_store import SandboxProfileStore
+
+    engine = get_or_create_engine(db_uri)
+    profiles = SandboxProfileStore(conversation_store)
+    conversation = conversation_store.create_conversation()
+    snapshot = _ACCEPTED_PROFILE
+    profiles.bind_session(conversation.id, snapshot)
+    conversation = conversation_store.get_conversation(conversation.id)
+    host_id = uuid.uuid4().hex
+    writes = []
+
+    def interrupt(connection, cursor, statement, parameters, context, executemany):
+        if statement.startswith("UPDATE ") and failure_table in statement:
+            writes.append(statement)
+            raise RuntimeError("interrupted binding transaction")
+
+    event.listen(engine, "after_cursor_execute", interrupt)
+    try:
+        with pytest.raises(RuntimeError, match="interrupted binding"):
+            conversation_store.bind_profiled_host(conversation.id, host_id, "/workspace", snapshot)
+    finally:
+        event.remove(engine, "after_cursor_execute", interrupt)
+    assert writes
+    assert conversation_store.get_conversation(conversation.id) == conversation
+    assert profiles.get_session_snapshot(conversation.id) == snapshot
+    assert profiles.get_session_host_id(conversation.id) is None
+    conversation_store.bind_profiled_host(conversation.id, host_id, "/workspace", snapshot)
+    bound = conversation_store.get_conversation(conversation.id)
+    assert bound.host_id == profiles.get_session_host_id(conversation.id) == host_id
+
+
+@pytest.mark.parametrize("accepted", [False, True])
+@pytest.mark.parametrize("binding_state", ["unchanged", "newer_runner", "deleted_host"])
+def test_profiled_host_rollback_preserves_prior_and_newer_bindings(
+    conversation_store, db_uri, accepted, binding_state
+):
+    from omnigent.stores.sandbox_profile_store import SandboxProfileStore
+
+    profiles = SandboxProfileStore(conversation_store)
+    conversation = conversation_store.create_conversation()
+    snapshot = _ACCEPTED_PROFILE
+    host_id = uuid.uuid4().hex
+    if binding_state == "deleted_host":
+        hosts = HostStore(db_uri)
+        hosts.register_managed_host(
+            host_id=host_id,
+            name="profiled-host",
+            user_id=RESERVED_USER_LOCAL,
+            token="launch-token",
+            provider="modal",
+            sandbox_id="sandbox",
+            token_expires_at=2_000_000_000,
+        )
+        conversation_store.set_host_id(conversation.id, host_id, "/previous")
+    if accepted:
+        profiles.bind_session(conversation.id, snapshot)
+    conversation = conversation_store.get_conversation(conversation.id)
+    previous = conversation_store.bind_profiled_host(
+        conversation.id,
+        host_id,
+        "/workspace",
+        snapshot,
+        runner_id="attempt",
+        git_branch="launch",
+    )
+    if binding_state == "newer_runner":
+        conversation_store.replace_runner_id(conversation.id, "replacement")
+    elif binding_state == "deleted_host":
+        hosts.delete_host(host_id)
+    before_rollback = conversation_store.get_conversation(conversation.id)
+    assert conversation_store.rollback_profiled_host(
+        previous, expected_host_id=host_id, expected_runner_id="attempt"
+    ) is (binding_state == "unchanged")
+    current = conversation_store.get_conversation(conversation.id)
+    if binding_state == "deleted_host":
+        assert current == before_rollback and current.host_id is None
+        assert profiles.get_session_snapshot(conversation.id) == snapshot
+    elif binding_state == "newer_runner":
+        assert current.runner_id == "replacement" and current.host_id == host_id
+        assert current.workspace == "/workspace" and current.git_branch == "launch"
+        assert profiles.get_session_host_id(conversation.id) == host_id
+        assert profiles.get_session_snapshot(conversation.id) == snapshot
+    else:
+        assert current == conversation
+        assert profiles.get_session_snapshot(conversation.id) == (snapshot if accepted else None)
+        assert profiles.get_session_host_id(conversation.id) is None
+
+
+@pytest.mark.parametrize("sandbox_id", [None, "sandbox"])
+def test_host_transfer_rollback_keeps_session_rebindable_after_source_deletion(
+    conversation_store, db_uri, sandbox_id
+):
+    hosts = HostStore(db_uri)
+    previous_host_id, target_host_id = uuid.uuid4().hex, uuid.uuid4().hex
+    hosts.register_managed_host(
+        host_id=previous_host_id,
+        name="previous-host",
+        user_id=RESERVED_USER_LOCAL,
+        token="launch-token",
+        provider="modal",
+        sandbox_id=sandbox_id,
+        token_expires_at=2_000_000_000,
+    )
+    hosts.upsert_on_connect(target_host_id, "target-host", RESERVED_USER_LOCAL)
+    conversation = conversation_store.create_conversation(
+        host_id=previous_host_id, workspace="/previous"
+    )
+    previous = conversation_store.get_profile_host_binding(conversation.id)
+    assert conversation_store.set_runner_id(conversation.id, "attempt")
+    conversation_store.set_host_id(conversation.id, target_host_id, "/workspace", "launch")
+    hosts.delete_host(previous_host_id)
+
+    assert conversation_store.rollback_profiled_host(
+        previous, expected_host_id=target_host_id, expected_runner_id="attempt"
+    )
+    current = conversation_store.get_conversation(conversation.id)
+    assert current.runner_id is None and current.host_id is None
+    assert current.workspace is None and current.git_branch is None
+    assert conversation_store.set_runner_id(conversation.id, "retry")
+    conversation_store.set_host_id(conversation.id, target_host_id, "/workspace")
+
+
+@pytest.mark.parametrize("change", ["profile", "workspace"])
+def test_profiled_host_binding_rejects_stale_rollback_state(conversation_store, db_uri, change):
+    from omnigent.stores.sandbox_profile_store import SandboxProfileStore
+
+    profiles = SandboxProfileStore(conversation_store)
+    conversation = conversation_store.create_conversation()
+    snapshot = _ACCEPTED_PROFILE
+    host_id = uuid.uuid4().hex
+    previous = conversation_store.get_profile_host_binding(conversation.id)
+    if change == "profile":
+        profiles.bind_session(conversation.id, snapshot)
+    else:
+        conversation_store.set_host_id(conversation.id, host_id, "/new-workspace")
+    current = conversation_store.get_profile_host_binding(conversation.id)
+    with pytest.raises(ValueError, match="binding changed"):
+        conversation_store.bind_profiled_host(
+            conversation.id,
+            host_id,
+            "/attempt",
+            snapshot,
+            runner_id="attempt",
+            expected_binding=previous,
+        )
+    assert conversation_store.get_profile_host_binding(conversation.id) == current
+
+
+def test_list_conversations_sort_by_id_pages_a_spawn_tree_in_id_order(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """``sort_by="id"`` orders one spawn tree by id, the order of the
+    ``(workspace_id, root_conversation_id, id)`` index, so a capped read of
+    the tree examines at most the cap; cursors page through it."""
+    root = conversation_store.create_conversation()
+    child = conversation_store.create_conversation(
+        kind="sub_agent", parent_conversation_id=root.id
+    )
+    grandchildren = [
+        conversation_store.create_conversation(kind="sub_agent", parent_conversation_id=child.id)
+        for _ in range(3)
+    ]
+    other = conversation_store.create_conversation()
+    conversation_store.create_conversation(kind="sub_agent", parent_conversation_id=other.id)
+    expected = sorted([child.id, *(g.id for g in grandchildren)])
+
+    first = conversation_store.list_conversations(
+        limit=2, kind="sub_agent", root_conversation_id=root.id, order="asc", sort_by="id"
+    )
+    rest = conversation_store.list_conversations(
+        limit=10,
+        after=first.last_id,
+        kind="sub_agent",
+        root_conversation_id=root.id,
+        order="asc",
+        sort_by="id",
+    )
+
+    assert [c.id for c in first.data] == expected[:2]
+    assert first.has_more is True
+    assert [c.id for c in rest.data] == expected[2:]
+    assert rest.has_more is False
+
+
+def test_spawn_tree_read_examines_rows_through_the_root_index(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """``list_spawn_tree`` (no kind or archived filter, ``sort_by="id"``)
+    is served in index order with no sort step, so ``limit`` bounds the rows
+    examined even when the tree holds many archived sub-agents."""
+    from sqlalchemy import event
+
+    if conversation_store._conv_engine.dialect.name != "sqlite":
+        pytest.skip("SQLite EXPLAIN QUERY PLAN only; other dialects keep the behavioural coverage")
+    root = conversation_store.create_conversation()
+    for i in range(30):
+        child = conversation_store.create_conversation(
+            kind="sub_agent", parent_conversation_id=root.id
+        )
+        if i % 2:
+            conversation_store.update_conversation(child.id, archived=True)
+    engine = conversation_store._conv_engine
+    statements: list[tuple[str, Any]] = []
+
+    def capture(conn: Any, cursor: Any, statement: str, params: Any, *_: Any) -> None:
+        if "root_conversation_id" in statement and "ORDER BY" in statement:
+            statements.append((statement, params))
+
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        page = conversation_store.list_spawn_tree(root.id, limit=5)
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+
+    assert len(page.data) == 5 and page.has_more
+    # Every read the tree load issues (rows, then SQLite insertion-order
+    # tiebreakers) walks the root index with no sort step.
+    assert len(statements) == 2
+    with engine.connect() as conn:
+        for statement, params in statements:
+            plan = " ".join(
+                str(row[-1])
+                for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, params)
+            )
+            assert "ix_conversations_root_conversation_id" in plan, plan
+            assert "TEMP B-TREE" not in plan, plan
+
+
+def test_spawn_tree_usage_maps_public_ids(
+    conversation_store: SqlAlchemyConversationStore, db_uri: str
+) -> None:
+    """Guard mapped trees and usage together, which identity-only store tests cannot expose."""
+
+    class PublicIdStore(SqlAlchemyConversationStore):
+        def _conversation_storage_id(self, conversation_id: str) -> str:
+            return conversation_id.removeprefix("public-")
+
+        def _public_conversation_id(self, stored: str) -> str:
+            return f"public-{stored}"
+
+    root = conversation_store.create_conversation()
+    child = conversation_store.create_conversation(
+        kind="sub_agent", parent_conversation_id=root.id
+    )
+    grandchild = conversation_store.create_conversation(
+        kind="sub_agent", parent_conversation_id=child.id
+    )
+    for index, conversation in enumerate((root, child, grandchild), start=1):
+        conversation_store.set_session_usage(conversation.id, {"total_cost_usd": index * 0.5})
+    identity = conversation_store.list_spawn_tree_usage(root.id, limit=10)
+    store = PublicIdStore(db_uri)
+
+    page = store.list_spawn_tree_usage(f"public-{root.id}", limit=10)
+
+    assert len(page.data) == 3 and not page.has_more
+    assert [(row.id, row.parent_conversation_id, row.session_usage) for row in page.data] == [
+        (
+            f"public-{row.id}",
+            f"public-{row.parent_conversation_id}" if row.parent_conversation_id else None,
+            row.session_usage,
+        )
+        for row in identity.data
+    ]
+    assert page.first_id == f"public-{identity.first_id}"
+    assert page.last_id == f"public-{identity.last_id}"
+
+
+def test_spawn_tree_usage_reads_hierarchy_and_usage_without_labels(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    from sqlalchemy import event
+
+    root = conversation_store.create_conversation(labels={"note": "x" * 100})
+    children = [
+        conversation_store.create_conversation(
+            kind="sub_agent", parent_conversation_id=root.id, labels={"note": "y"}
+        )
+        for _ in range(3)
+    ]
+    conversation_store.set_session_usage(children[0].id, {"total_cost_usd": 0.5})
+    statements: list[tuple[str, Any]] = []
+
+    def capture(conn: Any, cursor: Any, statement: str, params: Any, *_: Any) -> None:
+        statements.append((statement, params))
+
+    engines = {conversation_store._conv_engine, conversation_store._engine}
+    for engine in engines:
+        event.listen(engine, "before_cursor_execute", capture)
+    try:
+        full = conversation_store.list_spawn_tree_usage(root.id, limit=10)
+        capped = conversation_store.list_spawn_tree_usage(root.id, limit=2)
+    finally:
+        for engine in engines:
+            event.remove(engine, "before_cursor_execute", capture)
+
+    by_id = {row.id: row for row in full.data}
+    assert set(by_id) == {root.id, *(child.id for child in children)} and not full.has_more
+    assert by_id[root.id].parent_conversation_id is None
+    assert by_id[children[0].id].parent_conversation_id == root.id
+    assert by_id[children[0].id].session_usage == {"total_cost_usd": 0.5}
+    assert by_id[children[1].id].session_usage == {}
+    assert len(capped.data) == 2 and capped.has_more
+    # Labels can grow without bound per conversation, so this read never loads them.
+    assert statements and not any("conversation_labels" in s for s, _ in statements)
+    if conversation_store._conv_engine.dialect.name == "sqlite":
+        # The membership read walks the root index, so its limit bounds the rows examined.
+        tree_reads = [(s, p) for s, p in statements if "root_conversation_id" in s]
+        with conversation_store._conv_engine.connect() as conn:
+            for statement, params in tree_reads:
+                plan = " ".join(
+                    str(row[-1])
+                    for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, params)
+                )
+                assert "ix_conversations_root_conversation_id" in plan, plan
+                assert "TEMP B-TREE" not in plan, plan
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("split_database", [False, True])
+@pytest.mark.parametrize("user_id", ["alice", "a" * 112])
+async def test_sibling_family_lifecycle(tmp_path, split_database, user_id, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from omnigent.db.db_models import workspace_scope
+    from omnigent.errors import OmnigentError
+    from omnigent.stores.conversation_store import (
+        FAMILY_PIN_LABEL_PREFIX,
+        family_pinned_label_key,
+        pinned_label_key,
+    )
+
+    store = SqlAlchemyConversationStore(
+        f"sqlite:///{tmp_path / 'metadata.db'}",
+        f"sqlite:///{tmp_path / 'messages.db'}" if split_database else None,
+    )
+    source = store.create_conversation(conversation_id="1" * 32, title="Coordinator")
+    first = store.create_conversation(
+        conversation_id="2" * 32, title="Research", labels={"omni_project": "Other project"}
+    )
+    second = store.create_conversation(conversation_id="3" * 32, title="Implementation")
+    store.set_labels(
+        source.id,
+        {
+            pinned_label_key(user_id): "123",
+            "omni_project": "Family project",
+            "unrelated": "keep private",
+        },
+    )
+    label_copy_queries = []
+
+    def capture_label_copy(_conn, _cursor, statement, parameters, context, _many):
+        columns = getattr(context.compiled.statement, "selected_columns", None)
+        if columns is not None and list(columns.keys()) == ["key", "value"]:
+            label_copy_queries.append((statement, parameters))
+
+    event.listen(store._conv_engine, "before_cursor_execute", capture_label_copy)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            futures = [
+                executor.submit(store.add_new_sibling, source.id, member.id, user_id=user_id)
+                for member in (first, second)
+            ]
+            for future in futures:
+                future.result()
+    finally:
+        event.remove(store._conv_engine, "before_cursor_execute", capture_label_copy)
+    assert label_copy_queries
+    assert (
+        sum(
+            ".key IN (" in statement.replace('"', "")
+            and set(parameters[-3:])
+            == {"omni_project", pinned_label_key(user_id), family_pinned_label_key(user_id)}
+            for statement, parameters in label_copy_queries
+        )
+        >= 2
+    )
+    family = store.get_session_family(first.id)
+    assert [member.id for member in family] == [source.id, first.id, second.id]
+    assert all(member.family_id == source.id for member in family)
+    assert all(member.labels.get("omni_project") == "Family project" for member in family)
+    assert all("unrelated" not in member.labels for member in family[1:])
+    assert {
+        row.id for row in store.list_conversations(pinned=True, pinned_owner=user_id).data
+    } == {
+        source.id,
+        first.id,
+        second.id,
+    }
+    assert all("omnigent.session_family_id" not in member.labels for member in family)
+    with workspace_scope(424242):
+        other_source = store.create_conversation(conversation_id=source.id)
+        other_sibling = store.create_conversation(conversation_id="6" * 32)
+        store.add_new_sibling(other_source.id, other_sibling.id, user_id=user_id)
+        assert {member.id for member in store.get_session_family(other_source.id)} == {
+            other_source.id,
+            other_sibling.id,
+        }
+    assert {member.id for member in store.get_session_family(source.id)} == {
+        source.id,
+        first.id,
+        second.id,
+    }
+    assert all(
+        member.parent_conversation_id is None and member.root_conversation_id == member.id
+        for member in family
+    )
+    assert all(family_pinned_label_key(user_id) in member.labels for member in family)
+    assert pinned_label_key(user_id) not in family[0].labels
+    fork = store.fork_conversation(source.id)
+    assert fork.family_id is None
+    assert [member.id for member in store.get_session_family(fork.id)] == [fork.id]
+    assert not any(key.startswith(FAMILY_PIN_LABEL_PREFIX) for key in fork.labels)
+    for parent in (source, fork):
+        with pytest.raises(OmnigentError, match="no longer available"):
+            store.add_new_sibling(parent.id, first.id, user_id=user_id)
+    store.set_labels(first.id, {pinned_label_key(user_id): "234"})
+    store.set_family_pin(source.id, "", user_id=user_id)
+    assert store.get_conversation(first.id).labels[pinned_label_key(user_id)] == "234"
+    project_id = "4" * 32
+    with pytest.raises(OmnigentError, match="representative"):
+        store.set_conversation_project(first.id, project_id)
+    store.set_conversation_project(source.id, project_id)
+    assert all(member.project_id == project_id for member in store.get_session_family(second.id))
+    store.update_conversation(source.id, archived=True)
+    store.set_family_pin(first.id, "345", user_id=user_id)
+    assert await store.delete_conversation(source.id)
+    assert [member.id for member in store.get_session_family(second.id)] == [first.id, second.id]
+    assert store.get_conversation(second.id).labels[family_pinned_label_key(user_id)] == "345"
+    later = store.create_conversation(
+        conversation_id="5" * 32, title="Follow-up", labels={"omni_project": "Other project"}
+    )
+    store.add_new_sibling(second.id, later.id, user_id=user_id)
+    assert store.get_conversation(later.id).family_id == source.id
+    assert store.get_conversation(later.id).project_id == project_id
+    assert "omni_project" not in store.get_conversation(later.id).labels
+    assert store.get_conversation(later.id).labels[family_pinned_label_key(user_id)] == "345"
+    reopened = SqlAlchemyConversationStore(
+        f"sqlite:///{tmp_path / 'metadata.db'}",
+        f"sqlite:///{tmp_path / 'messages.db'}" if split_database else None,
+    )
+    assert {member.id for member in reopened.get_session_family(later.id)} == {
+        first.id,
+        second.id,
+        later.id,
+    }
+
+    replacement = store.create_conversation(conversation_id=source.id)
+    store.set_conversation_project(replacement.id, None)
+    assert store.get_conversation(replacement.id).project_id is None
+    assert all(member.project_id == project_id for member in store.get_session_family(later.id))
+    candidate = store.create_conversation()
+    store.add_new_sibling(replacement.id, candidate.id, user_id=user_id)
+    assert (
+        store.get_conversation(candidate.id).family_id
+        == store.get_conversation(replacement.id).family_id
+    )
+    assert store.get_conversation(candidate.id).family_id != source.id
+
+    another = store.create_conversation()
+    another_sibling = store.create_conversation(labels={"omni_project": "Other project"})
+    store.add_new_sibling(another.id, another_sibling.id, user_id=user_id)
+    assert store.get_conversation(another_sibling.id).project_id is None
+    assert "omni_project" not in store.get_conversation(another_sibling.id).labels
+    monkeypatch.setattr(
+        "omnigent.stores.conversation_store.sqlalchemy_store._FAMILY_READ_BATCH_SIZE", 1
+    )
+    query_sizes = []
+
+    def capture_size(_conn, _cursor, _statement, parameters, _context, _many):
+        query_sizes.append(len(parameters))
+
+    engines = {store._engine, store._conv_engine}
+    for engine in engines:
+        event.listen(engine, "before_cursor_execute", capture_size)
+    try:
+        families = store.get_session_families([source.id, another.id])
+    finally:
+        for engine in engines:
+            event.remove(engine, "before_cursor_execute", capture_size)
+    assert query_sizes and max(query_sizes) <= 4
+    assert [member.id for member in families[source.id]] == [first.id, second.id, later.id]
+    assert [member.id for member in families[another.id]] == [another.id, another_sibling.id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cleanup_failed", [False, True])
+async def test_live_family_limit_cleans_up_rejected_creation(
+    conversation_store, monkeypatch, cleanup_failed, caplog
+):
+    from omnigent.errors import OmnigentError
+    from omnigent.server.session_families import complete_sibling_creation
+    from omnigent.stores.conversation_store import MAX_SESSION_FAMILY_MEMBERS
+
+    store = conversation_store
+    source = store.create_conversation()
+    for _ in range(MAX_SESSION_FAMILY_MEMBERS - 1):
+        member = store.create_conversation()
+        store.add_new_sibling(source.id, member.id, user_id="alice")
+    retained = {member.id for member in store.get_session_family(source.id)}
+    assert len(retained) == MAX_SESSION_FAMILY_MEMBERS
+    rejected = store.create_conversation()
+    if cleanup_failed:
+
+        async def fail_cleanup(session_id):
+            assert session_id == rejected.id
+            raise RuntimeError("cleanup database unavailable")
+
+        monkeypatch.setattr(store, "delete_conversation", fail_cleanup)
+    with pytest.raises(OmnigentError, match="Archive finished sessions"):
+        await complete_sibling_creation(store, source.id, rejected.id, user_id="alice")
+    if cleanup_failed:
+        assert "Failed to discard rejected sibling" in caplog.text
+        assert store.get_conversation(rejected.id).family_id is None
+    else:
+        assert store.get_conversation(rejected.id) is None
+    assert {member.id for member in store.get_session_family(source.id)} == retained
+
+
+def test_sibling_room_check_refuses_only_what_admission_refuses(conversation_store):
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.stores.conversation_store import (
+        ARCHIVED_AT_LABEL_KEY,
+        MAX_SESSION_FAMILY_MEMBERS,
+    )
+
+    store = conversation_store
+    source = store.create_conversation()
+    store.check_sibling_room(source.id)
+    workers = []
+    for _ in range(MAX_SESSION_FAMILY_MEMBERS - 1):
+        store.check_sibling_room(source.id)
+        worker = store.create_conversation()
+        store.add_new_sibling(source.id, worker.id, user_id="alice")
+        workers.append(worker.id)
+    with pytest.raises(OmnigentError, match="Archive finished sessions") as full:
+        store.check_sibling_room(source.id)
+    assert full.value.code == ErrorCode.INVALID_INPUT
+    # An archived worker is room: admission detaches it for the newcomer.
+    store.update_conversation(workers[0], archived=True)
+    store.set_labels(workers[0], {ARCHIVED_AT_LABEL_KEY: "100"})
+    store.check_sibling_room(workers[1])
+    admitted = store.create_conversation()
+    store.add_new_sibling(workers[1], admitted.id, user_id="alice")
+    with pytest.raises(OmnigentError, match="Archive finished sessions"):
+        store.check_sibling_room(workers[1])
+    assert len(store.get_session_family(source.id)) == MAX_SESSION_FAMILY_MEMBERS
+
+
+@pytest.mark.parametrize("split", [False, True], ids=["one-database", "split-databases"])
+def test_sibling_room_check_follows_a_store_that_maps_ids_and_leaves_out_members(
+    db_uri, tmp_path, split
+):
+    # A store whose callers' session ids differ from the stored ones, and whose
+    # admission leaves out (and clears) members it finds orphaned, or refuses a caller
+    # who doesn't own every member.
+    from sqlalchemy import update
+
+    from omnigent.db.db_models import SqlConversationMetadata, current_workspace_id
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.stores.conversation_store import MAX_SESSION_FAMILY_MEMBERS
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    class MappedFamilyStore(SqlAlchemyConversationStore):
+        orphans: set[str] = set()
+        non_owner = False
+
+        def _conversation_storage_id(self, conversation_id: str) -> str:
+            return conversation_id.removeprefix("ext-")
+
+        def get_conversation(self, conversation_id, *args, **kwargs):
+            return super().get_conversation(
+                self._conversation_storage_id(conversation_id), *args, **kwargs
+            )
+
+        def add_new_sibling(self, source_id, session_id, *, user_id, move_existing=False):
+            super().add_new_sibling(
+                self._conversation_storage_id(source_id),
+                self._conversation_storage_id(session_id),
+                user_id=user_id,
+                move_existing=move_existing,
+            )
+
+        def _family_member_ids(self, session, family_id):
+            ids = super()._family_member_ids(session, family_id)
+            if self.non_owner:
+                raise OmnigentError(
+                    "Only the owner of every session can change the family",
+                    code=ErrorCode.FORBIDDEN,
+                )
+            if self.orphans:
+                session.execute(
+                    update(SqlConversationMetadata)
+                    .where(
+                        SqlConversationMetadata.workspace_id == current_workspace_id(),
+                        SqlConversationMetadata.id.in_(self.orphans),
+                    )
+                    .values(family_id=None)
+                )
+            return [member for member in ids if member not in self.orphans]
+
+    store = (
+        MappedFamilyStore(f"sqlite:///{tmp_path}/omnigent.db", f"sqlite:///{tmp_path}/conv.db")
+        if split
+        else MappedFamilyStore(db_uri)
+    )
+
+    def new_member() -> str:
+        return f"ext-{store.create_conversation().id}"
+
+    source = new_member()
+    workers = []
+    for _ in range(MAX_SESSION_FAMILY_MEMBERS - 2):
+        worker = new_member()
+        store.add_new_sibling(source, worker, user_id="alice")
+        workers.append(worker.removeprefix("ext-"))
+    # One free slot, named by the caller's id rather than the stored one.
+    store.check_sibling_room(source)
+    store.add_new_sibling(source, new_member(), user_id="alice")
+    with pytest.raises(OmnigentError, match="Archive finished sessions"):
+        store.check_sibling_room(source)
+
+    # A member admission leaves out makes room, and the check writes nothing itself.
+    store.orphans = {workers[0]}
+    store.check_sibling_room(source)
+    assert store.get_conversation(workers[0]).family_id is not None
+    store.add_new_sibling(source, new_member(), user_id="alice")
+    assert store.get_conversation(workers[0]).family_id is None
+
+    # A caller who doesn't own every member gets admission's refusal, not family-full.
+    store.orphans = set()
+    store.non_owner = True
+    with pytest.raises(OmnigentError) as refused:
+        store.check_sibling_room(source)
+    with pytest.raises(OmnigentError) as admission:
+        store.add_new_sibling(source, new_member(), user_id="alice")
+    assert refused.value.code == ErrorCode.FORBIDDEN
+    assert (refused.value.code, str(refused.value)) == (
+        admission.value.code,
+        str(admission.value),
+    )
+
+
+@pytest.mark.parametrize("change", ["detach", "archive"])
+def test_sibling_room_check_defers_when_the_source_changes_before_the_lock(
+    conversation_store, monkeypatch, change
+):
+    # A changed source must defer to admission's current-state checks.
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.stores.conversation_store import MAX_SESSION_FAMILY_MEMBERS, sqlalchemy_store
+
+    store = conversation_store
+    root = store.create_conversation()
+    workers = []
+    size = MAX_SESSION_FAMILY_MEMBERS - 1 if change == "detach" else MAX_SESSION_FAMILY_MEMBERS
+    for _ in range(size - 1):
+        worker = store.create_conversation()
+        store.add_new_sibling(root.id, worker.id, user_id="alice")
+        workers.append(worker.id)
+    source = workers[0]
+    locked_check = sqlalchemy_store.run_write_transaction
+    interleaved = []
+
+    def change_first(session_maker, operation, callback, **kwargs):
+        if operation == "check_sibling_room" and not interleaved:
+            interleaved.append(operation)
+            if change == "detach":
+                store.set_session_nest(source, None, user_id="alice")
+                for _ in range(2):
+                    store.add_new_sibling(root.id, store.create_conversation().id, user_id="alice")
+            else:
+                store.update_conversation(source, archived=True)
+            assert len(store.get_session_family(root.id)) == MAX_SESSION_FAMILY_MEMBERS
+        return locked_check(session_maker, operation, callback, **kwargs)
+
+    monkeypatch.setattr(sqlalchemy_store, "run_write_transaction", change_first)
+    store.check_sibling_room(source)
+    assert interleaved
+    monkeypatch.undo()
+    joined = store.create_conversation()
+    if change == "detach":
+        store.add_new_sibling(source, joined.id, user_id="alice")
+        assert {member.id for member in store.get_session_family(source)} == {source, joined.id}
+    else:
+        with pytest.raises(OmnigentError, match="no longer available") as refused:
+            store.add_new_sibling(source, joined.id, user_id="alice")
+        assert refused.value.code == ErrorCode.CONFLICT
+
+
+@pytest.mark.parametrize("collision", [False, True], ids=["key-member", "fresh-key"])
+def test_full_family_protects_its_key_member_and_source(conversation_store, collision):
+    # A fresh family key does not identify its starter, so archive order must decide.
+    from omnigent.stores.conversation_store import (
+        ARCHIVED_AT_LABEL_KEY,
+        MAX_SESSION_FAMILY_MEMBERS,
+    )
+
+    store = conversation_store
+    root = store.create_conversation()
+    if collision:
+        old_peer = store.create_conversation()
+        store.add_new_sibling(root.id, old_peer.id, user_id="alice")
+        store.set_session_nest(root.id, None, user_id="alice")
+    workers = []
+    for _ in range(MAX_SESSION_FAMILY_MEMBERS - 1):
+        worker = store.create_conversation()
+        store.add_new_sibling(root.id, worker.id, user_id="alice")
+        workers.append(worker.id)
+    live_source, archived_worker = workers[:2]
+    for session_id, stamp in ((root.id, "100"), (archived_worker, "200")):
+        store.update_conversation(session_id, archived=True)
+        store.set_labels(session_id, {ARCHIVED_AT_LABEL_KEY: stamp})
+
+    admitted = store.create_conversation()
+    store.add_new_sibling(live_source, admitted.id, user_id="alice")
+
+    members = {member.id for member in store.get_session_family(live_source)}
+    assert len(members) == MAX_SESSION_FAMILY_MEMBERS
+    assert live_source in members and admitted.id in members
+    if collision:
+        family_key = store.get_conversation(live_source).family_id
+        assert family_key != root.id
+        assert root.id not in members and archived_worker in members
+        assert store.get_conversation(root.id).family_id is None
+        next_member = store.create_conversation()
+        store.add_new_sibling(live_source, next_member.id, user_id="alice")
+        members = {member.id for member in store.get_session_family(live_source)}
+        assert live_source in members and next_member.id in members
+        assert len(members) == MAX_SESSION_FAMILY_MEMBERS
+    else:
+        assert root.id in members
+    assert archived_worker not in members
+    assert store.get_conversation(root.id).archived
+    departed = store.get_conversation(archived_worker)
+    assert departed.archived and departed.family_id is None
+
+
+@pytest.mark.parametrize(
+    "split_database,retry_from_member,failure_boundary",
+    [(False, False, None), (True, False, None), (True, True, None)]
+    + [(True, False, boundary) for boundary in ("pin-clear", "membership", "labels", "marker")],
+)
+def test_failed_family_membership_preserves_source_pin(
+    tmp_path, monkeypatch, split_database, retry_from_member, failure_boundary
+):
+    import asyncio
+
+    from omnigent.server.session_families import complete_sibling_creation
+    from omnigent.stores.conversation_store import (
+        family_pinned_label_key,
+        pinned_label_key,
+        sqlalchemy_store,
+    )
+
+    store = SqlAlchemyConversationStore(
+        f"sqlite:///{tmp_path / 'metadata.db'}",
+        f"sqlite:///{tmp_path / 'messages.db'}" if split_database else None,
+    )
+    source = store.create_conversation()
+    target = store.create_conversation()
+    store.set_labels(source.id, {pinned_label_key("alice"): "123"})
+    if failure_boundary is not None:
+        # Faults at real commit boundaries must never strand a detached worker's actor pin.
+        from sqlalchemy import select
+
+        from omnigent.db import current_query_name
+        from omnigent.db.db_models import SqlConversationLabel, current_workspace_id
+        from omnigent.stores.conversation_store import MAX_SESSION_FAMILY_MEMBERS
+
+        workers = []
+        for _ in range(MAX_SESSION_FAMILY_MEMBERS - 1):
+            worker = store.create_conversation()
+            store.add_new_sibling(source.id, worker.id, user_id="alice")
+            workers.append(worker.id)
+        archived_id = workers[-1]
+        store.update_conversation(archived_id, archived=True)
+        key = family_pinned_label_key("alice")
+        pin_before_metadata = []
+        ap_commits = 0
+        failed = False
+
+        def fail_commit(connection):
+            nonlocal ap_commits, failed
+            if failed:
+                return
+            name = current_query_name() or ""
+            boundary = None
+            if connection.engine is store._conv_engine and name.endswith(
+                ".accept_sandbox_profile"
+            ):
+                ap_commits += 1
+                boundary = "pin-clear" if ap_commits == 1 else "labels"
+                if ap_commits == 1:
+                    pin_before_metadata.append(
+                        connection.scalar(
+                            select(SqlConversationLabel.value).where(
+                                SqlConversationLabel.workspace_id == current_workspace_id(),
+                                SqlConversationLabel.conversation_id == archived_id,
+                                SqlConversationLabel.key == key,
+                            )
+                        )
+                    )
+            elif connection.engine is store._engine:
+                if name.endswith(".create_sibling_membership"):
+                    boundary = "membership"
+                elif name.endswith(".copy_sibling_labels"):
+                    boundary = "marker"
+            if boundary == failure_boundary:
+                failed = True
+                raise RuntimeError("injected commit failure")
+
+        for engine in (store._engine, store._conv_engine):
+            event.listen(engine, "commit", fail_commit)
+        try:
+            with pytest.raises(RuntimeError, match="injected commit failure"):
+                asyncio.run(
+                    complete_sibling_creation(store, source.id, target.id, user_id="alice")
+                )
+        finally:
+            for engine in (store._engine, store._conv_engine):
+                event.remove(engine, "commit", fail_commit)
+        assert pin_before_metadata == [None]
+        saved = store.get_conversation(archived_id)
+        assert saved.archived
+        assert saved.family_id == (
+            source.id if failure_boundary in ("pin-clear", "membership") else None
+        )
+        assert (key in saved.labels) == (failure_boundary == "pin-clear")
+        assert store.get_conversation(target.id) is None
+        retry = store.create_conversation()
+        store.add_new_sibling(source.id, retry.id, user_id="alice")
+        saved = store.get_conversation(archived_id)
+        assert saved.family_id is None and key not in saved.labels
+        assert store.get_conversation(retry.id).family_id == source.id
+        store.update_conversation(archived_id, archived=False)
+        assert archived_id not in {
+            row.id for row in store.list_conversations(pinned=True, pinned_owner="alice").data
+        }
+        return
+
+    original = store._session_immediate
+
+    @contextmanager
+    def fail_membership_commit(operation):
+        with original(operation) as session:
+            yield session
+            if operation == "create_sibling_membership":
+                raise RuntimeError("metadata commit failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            store,
+            "_session_immediate",
+            MagicMock(side_effect=fail_membership_commit, engine=original.engine),
+        )
+        with pytest.raises(RuntimeError, match="metadata commit failed"):
+            store.add_new_sibling(source.id, target.id, user_id="alice")
+    for session_id in (source.id, target.id):
+        saved = store.get_conversation(session_id)
+        assert saved.family_id is None
+        assert family_pinned_label_key("alice") not in saved.labels
+    assert store.get_conversation(source.id).labels[pinned_label_key("alice")] == "123"
+    retry_source_id = source.id
+    if split_database:
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                sqlalchemy_store,
+                "_upsert_prepared_labels",
+                MagicMock(side_effect=RuntimeError("label commit failed")),
+            )
+            with pytest.raises(RuntimeError, match="label commit failed"):
+                if retry_from_member:
+                    store.add_new_sibling(source.id, target.id, user_id="alice")
+                else:
+                    asyncio.run(
+                        complete_sibling_creation(store, source.id, target.id, user_id="alice")
+                    )
+        if retry_from_member:
+            retry_source_id = target.id
+        else:
+            assert store.get_conversation(target.id) is None
+        assert store.get_conversation(source.id).labels[pinned_label_key("alice")] == "123"
+        target = store.create_conversation()
+    store.add_new_sibling(retry_source_id, target.id, user_id="alice")
+    for member in store.get_session_family(source.id):
+        assert member.labels[family_pinned_label_key("alice")] == "123"
+        assert pinned_label_key("alice") not in member.labels
+    store.set_family_pin(source.id, "", user_id="alice")
+    assert not store.list_conversations(pinned=True, pinned_owner="alice").data
+
+
+@pytest.mark.parametrize("store_name", ["conversation_store", "split_db_conversation_store"])
+def test_move_one_session_between_nests(request, store_name, monkeypatch):
+    from omnigent.errors import OmnigentError
+    from omnigent.stores.conversation_store import family_pinned_label_key, pinned_label_key
+
+    store = request.getfixturevalue(store_name)
+    clock = [100]
+    monkeypatch.setattr(
+        "omnigent.stores.conversation_store.sqlalchemy_store.now_epoch", lambda: clock[0]
+    )
+    moved = store.create_conversation(host_id="b" * 32, runner_id="c" * 32, workspace="/workspace")
+    clock[0] = 200
+    head = store.create_conversation()
+    peer = store.create_conversation()
+    store.add_new_sibling(head.id, peer.id, user_id="owner")
+    store.set_conversation_project(head.id, "a" * 32)
+    store.set_family_pin(head.id, "123", user_id="owner")
+    store.set_session_nest(moved.id, head.id, user_id="owner")
+    saved = store.get_conversation(moved.id)
+    assert saved.family_id == head.id and saved.project_id == "a" * 32
+    assert saved.labels[family_pinned_label_key("owner")] == "123"
+    assert (saved.host_id, saved.runner_id, saved.root_conversation_id) == (
+        moved.host_id,
+        moved.runner_id,
+        moved.root_conversation_id,
+    )
+    assert store.get_session_family(moved.id)[0].id == head.id
+    store.set_family_pin(head.id, "234", user_id="owner")
+    store.set_conversation_project(head.id, "d" * 32)
+    assert store.get_conversation(moved.id).project_id == "d" * 32
+    assert store.get_conversation(moved.id).labels[family_pinned_label_key("owner")] == "234"
+    other = store.create_conversation()
+    store.set_session_nest(moved.id, other.id, user_id="owner")
+    assert {row.id for row in store.get_session_family(head.id)} == {head.id, peer.id}
+    assert family_pinned_label_key("owner") not in store.get_conversation(moved.id).labels
+    store.set_session_nest(other.id, None, user_id="owner")
+    assert store.get_conversation(other.id).family_id is None
+    store.set_labels(other.id, {pinned_label_key("owner"): "345"})
+    fresh = store.create_conversation()
+    store.add_new_sibling(other.id, fresh.id, user_id="owner")
+    assert store.get_conversation(fresh.id).labels[family_pinned_label_key("owner")] == "345"
+    assert store.get_conversation(fresh.id).family_id != store.get_conversation(moved.id).family_id
+    child = store.create_conversation(parent_conversation_id=head.id)
+    with pytest.raises(OmnigentError):
+        store.set_session_nest(child.id, head.id, user_id="owner")
+    assert store.get_conversation(child.id).family_id is None
+
+    # Another creation can commit after this caller reads the standalone source.
+    later = store.create_conversation()
+    get_conversation = store.get_conversation
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            store,
+            "get_conversation",
+            lambda session_id: head if session_id == head.id else get_conversation(session_id),
+        )
+        store.add_new_sibling(head.id, later.id, user_id="owner")
+    assert store.get_conversation(later.id).family_id == head.id
+
+
+@pytest.mark.parametrize("split_database", [False, True])
+def test_failed_family_project_move_preserves_legacy_membership(
+    tmp_path, monkeypatch, split_database
+):
+    store = SqlAlchemyConversationStore(
+        f"sqlite:///{tmp_path / 'metadata.db'}",
+        f"sqlite:///{tmp_path / 'messages.db'}" if split_database else None,
+    )
+    source = store.create_conversation(labels={"omni_project": "Original"})
+    sibling = store.create_conversation()
+    store.add_new_sibling(source.id, sibling.id, user_id="alice")
+    original = store._session_immediate
+
+    @contextmanager
+    def fail_project_commit(operation):
+        with original(operation) as session:
+            yield session
+            if operation == "move_session_family":
+                raise RuntimeError("metadata commit failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            store,
+            "_session_immediate",
+            MagicMock(side_effect=fail_project_commit, engine=original.engine),
+        )
+        with pytest.raises(RuntimeError, match="metadata commit failed"):
+            store.set_conversation_project(source.id, "a" * 32)
+    for member in store.get_session_family(source.id):
+        assert member.project_id is None
+        assert member.labels["omni_project"] == "Original"
+    if split_database:
+
+        def fail_cleanup(_connection, _cursor, statement, _parameters, _context, _many):
+            if statement.startswith("DELETE FROM conversation_labels"):
+                raise RuntimeError("label cleanup failed")
+
+        event.listen(store._conv_engine, "before_cursor_execute", fail_cleanup)
+        try:
+            with pytest.raises(RuntimeError, match="label cleanup failed"):
+                store.set_conversation_project(source.id, "a" * 32)
+        finally:
+            event.remove(store._conv_engine, "before_cursor_execute", fail_cleanup)
+        for member in store.get_session_family(source.id):
+            assert member.project_id == "a" * 32
+            assert member.labels["omni_project"] == "Original"
+    assert store.set_conversation_project(source.id, "a" * 32)
+    for member in store.get_session_family(source.id):
+        assert member.project_id == "a" * 32
+        assert "omni_project" not in member.labels
+
+
+def test_generic_label_writes_cannot_change_family_pins(conversation_store) -> None:
+    from omnigent.errors import OmnigentError
+
+    store = conversation_store
+    source = store.create_conversation()
+    key = "omnigent.family_pinned.alice"
+    for operation in (
+        lambda: store.create_conversation(labels={key: source.id}),
+        lambda: store.set_labels(source.id, {key: source.id}),
+        lambda: store.update_conversation_with_changes(source.id, label_updates={key: source.id}),
+        lambda: store.delete_label(source.id, key),
+    ):
+        with pytest.raises(OmnigentError, match="server-owned"):
+            operation()
+
+
+def test_family_membership_is_independent_of_labels(conversation_store) -> None:
+    store = conversation_store
+    source = store.create_conversation()
+    sibling = store.create_conversation()
+    key = "omnigent.session_family_id"
+    standalone = store.create_conversation(labels={key: source.id})
+    assert standalone.family_id is None
+    assert [member.id for member in store.get_session_family(standalone.id)] == [standalone.id]
+    store.add_new_sibling(source.id, sibling.id, user_id="alice")
+    store.set_labels(sibling.id, {key: standalone.id})
+    assert store.get_conversation(sibling.id).family_id == source.id
+    store.delete_label(sibling.id, key)
+    assert {member.id for member in store.get_session_family(sibling.id)} == {
+        source.id,
+        sibling.id,
+    }

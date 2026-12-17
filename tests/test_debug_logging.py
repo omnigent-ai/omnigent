@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import os
+import random
 import threading
 import time
+import uuid
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -194,6 +198,185 @@ def test_token_mint_auth_rejection_reruns_client_secret_command(
     assert client.auth == [("cid", "old-secret"), ("cid", "new-secret")]
 
 
+def _set_command_credential_env(monkeypatch: pytest.MonkeyPatch, client_id: str | None) -> None:
+    if client_id is not None:
+        monkeypatch.setenv(dl.CLIENT_ID_ENV_VAR, client_id)
+    monkeypatch.setenv(dl.CLIENT_SECRET_COMMAND_ENV_VAR, "credential-helper")
+    monkeypatch.setenv(dl.WORKSPACE_URL_ENV_VAR, "https://workspace.example.com")
+    monkeypatch.setenv(dl.ENDPOINT_ENV_VAR, _INSERT_URL)
+
+
+class _RecordingMintClient:
+    """Accepts every token mint and records the basic-auth pair it was sent."""
+
+    def __init__(self) -> None:
+        self.auth: list[object] = []
+
+    def post(self, url: str, **kwargs: object) -> httpx.Response:
+        self.auth.append(kwargs["auth"])
+        return httpx.Response(200, json={"access_token": "token", "expires_in": 3600})
+
+
+def test_config_accepts_client_secret_command_without_client_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _set_command_credential_env(monkeypatch, client_id=None)
+
+    config = dl.config_from_env()
+
+    assert config is not None
+    assert config.client_id is None
+    assert config.client_secret_command == ("credential-helper",)
+
+
+def test_config_requires_client_id_with_static_secret(
+    monkeypatch: pytest.MonkeyPatch, _configured_env: None
+) -> None:
+    monkeypatch.delenv(dl.CLIENT_ID_ENV_VAR)
+    assert dl.config_from_env() is None
+
+
+@pytest.mark.parametrize(
+    ("env_client_id", "stdout", "expected_auth"),
+    [
+        ("client-env", "secret-a\n", ("client-env", "secret-a")),
+        (
+            "client-env",
+            '{"client_id": "client-a", "client_secret": "secret-a"}\n',
+            ("client-a", "secret-a"),
+        ),
+        (None, '{"client_id": "client-a", "client_secret": "secret-a"}', ("client-a", "secret-a")),
+        ("client-env", '{"client_secret": "secret-a"}', ("client-env", "secret-a")),
+        # JSON-looking output that is not a valid credential object is a bare secret.
+        ("client-env", "{secret-a", ("client-env", "{secret-a")),
+        ("client-env", '{"client_id": "client-a"}', ("client-env", '{"client_id": "client-a"}')),
+        (
+            "client-env",
+            '{"client_id": "", "client_secret": "secret-a"}',
+            ("client-env", '{"client_id": "", "client_secret": "secret-a"}'),
+        ),
+    ],
+    ids=[
+        "bare-secret",
+        "json-client-id-overrides-env",
+        "json-client-id-without-env",
+        "json-without-client-id-uses-env",
+        "invalid-json",
+        "json-without-secret",
+        "json-empty-client-id",
+    ],
+)
+def test_client_secret_command_output_selects_client_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+    env_client_id: str | None,
+    stdout: str,
+    expected_auth: tuple[str, str],
+) -> None:
+    _set_command_credential_env(monkeypatch, env_client_id)
+    config = dl.config_from_env()
+    assert config is not None
+
+    def run(*_: object, **__: object) -> object:
+        return type("Completed", (), {"returncode": 0, "stdout": stdout})()
+
+    monkeypatch.setattr(dl.subprocess, "run", run)
+    client = _RecordingMintClient()
+    source = dl._TokenSource(config, client)  # type: ignore[arg-type]
+
+    assert source.token() == "token"
+    assert client.auth == [expected_auth]
+
+
+_DEEPLY_NESTED_JSON = '{"a": ' + "[" * 100_000 + "]" * 100_000 + "}"
+
+
+@pytest.mark.parametrize(
+    "first_output",
+    [
+        pytest.param("secret-a", id="bare-secret"),
+        # json.loads raises RecursionError here; it must fall back to a bare secret.
+        pytest.param(_DEEPLY_NESTED_JSON, id="deeply-nested-json"),
+    ],
+)
+def test_bare_secret_without_any_client_id_holds_rows_and_retries(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, first_output: str
+) -> None:
+    monkeypatch.setattr(dl, "_diag_last", {})
+    caplog.set_level(logging.WARNING, logger=dl.__name__)
+    _set_command_credential_env(monkeypatch, client_id=None)
+    outputs = iter((first_output, '{"client_id": "client-a", "client_secret": "secret-a"}'))
+    command_calls = 0
+
+    def run(*_: object, **__: object) -> object:
+        nonlocal command_calls
+        command_calls += 1
+        return type("Completed", (), {"returncode": 0, "stdout": next(outputs)})()
+
+    class Client(_RecordingMintClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.inserted: list[object] = []
+
+        def post(self, url: str, **kwargs: object) -> httpx.Response:
+            if url.endswith("/oidc/v1/token"):
+                return super().post(url, **kwargs)
+            self.inserted.append(kwargs["content"])
+            return httpx.Response(200)
+
+    monkeypatch.setattr(dl.subprocess, "run", run)
+    client = Client()
+    sink = _bare_zerobus_sink(client)
+    batch: list[dl.DebugLogRow] = [{"message": "startup"}]
+
+    sink._post(batch)
+
+    assert client.auth == []
+    assert sink._has_held_rows()
+    assert sink._mint_backoff_s == dl._MINT_RETRY_INITIAL_S
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("returned no client id" in message for message in messages)
+    assert not any("secret-a" in message for message in messages)
+
+    sink._mint_retry_at = 0.0  # backoff elapsed
+    sink._post([])
+
+    assert command_calls == 2
+    assert client.auth == [("client-a", "secret-a")]
+    assert client.inserted == [json.dumps(batch)]
+
+
+def test_rerun_client_secret_command_switches_client_id_and_secret_together(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _set_command_credential_env(monkeypatch, client_id="client-env")
+    config = dl.config_from_env()
+    assert config is not None
+    outputs = iter(
+        (
+            '{"client_id": "client-a", "client_secret": "secret-a"}',
+            '{"client_id": "client-b", "client_secret": "secret-b"}',
+            "secret-c",
+        )
+    )
+
+    def run(*_: object, **__: object) -> object:
+        return type("Completed", (), {"returncode": 0, "stdout": next(outputs)})()
+
+    monkeypatch.setattr(dl.subprocess, "run", run)
+    client = _RecordingMintClient()
+    source = dl._TokenSource(config, client)  # type: ignore[arg-type]
+
+    for _ in range(3):
+        assert source.token() == "token"
+        source.invalidate()
+
+    assert client.auth == [
+        ("client-a", "secret-a"),
+        ("client-b", "secret-b"),
+        ("client-env", "secret-c"),
+    ]
+
+
 def test_insert_auth_rejection_refreshes_credentials_and_retries_same_batch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -241,12 +424,278 @@ def test_insert_auth_rejection_refreshes_credentials_and_retries_same_batch(
     sink._client = client  # type: ignore[assignment]
     sink._tokens = dl._TokenSource(config, client)  # type: ignore[arg-type]
     sink._delivered_any = False
+    sink._reset_held_rows()
     batch: list[dl.DebugLogRow] = [{"message": "same batch"}]
 
     sink._post(batch)
 
     assert command_calls == 2
     assert client.insert_payloads == [json.dumps(batch), json.dumps(batch)]
+
+
+def _command_secret_sink(
+    monkeypatch: pytest.MonkeyPatch,
+    outcomes: list[int],
+    token_bodies: list[object] | None = None,
+    insert_statuses: list[int] | None = None,
+) -> tuple[dl.ZerobusLogHandler, list[str], list[int]]:
+    """A worker-less sink whose secret command exits with *outcomes* in turn.
+
+    Token mints answer with *token_bodies* in turn, the last one repeating;
+    inserts answer with *insert_statuses* in turn, then 200. Only accepted
+    inserts are recorded.
+    """
+    bodies = token_bodies or [{"access_token": "token", "expires_in": 3600}]
+    statuses = iter(insert_statuses or [])
+    mints: list[object] = []
+    monkeypatch.setenv(dl.CLIENT_ID_ENV_VAR, "cid")
+    monkeypatch.setenv(dl.CLIENT_SECRET_COMMAND_ENV_VAR, "credential-helper")
+    monkeypatch.setenv(dl.WORKSPACE_URL_ENV_VAR, "https://workspace.example.com")
+    monkeypatch.setenv(dl.ENDPOINT_ENV_VAR, _INSERT_URL)
+    inserted: list[str] = []
+    command_calls: list[int] = []
+
+    def run(*_: object, **__: object) -> object:
+        returncode = outcomes[min(len(command_calls), len(outcomes) - 1)]
+        command_calls.append(returncode)
+        return type("Completed", (), {"returncode": returncode, "stdout": "secret"})()
+
+    class Client:
+        def post(self, url: str, **kwargs: object) -> httpx.Response:
+            if url.endswith("/oidc/v1/token"):
+                body = bodies[min(len(mints), len(bodies) - 1)]
+                mints.append(body)
+                return httpx.Response(200, json=body)
+            status = next(statuses, 200)
+            if status == 200:
+                inserted.append(kwargs["content"])  # type: ignore[arg-type]
+            return httpx.Response(status)
+
+    monkeypatch.setattr(dl.subprocess, "run", run)
+    return _bare_zerobus_sink(Client()), inserted, command_calls
+
+
+def test_mint_failure_holds_rows_and_delivers_them_after_backoff(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sink, inserted, command_calls = _command_secret_sink(monkeypatch, [1, 0])
+    first: list[dl.DebugLogRow] = [{"message": "startup"}]
+    second: list[dl.DebugLogRow] = [{"message": "later"}]
+
+    sink._post(first)
+    assert inserted == []
+    assert sink._has_held_rows()
+    assert sink._mint_backoff_s == dl._MINT_RETRY_INITIAL_S
+
+    # Inside the backoff window rows queue up without re-running the helper.
+    sink._post(second)
+    assert command_calls == [1]
+    assert inserted == []
+
+    sink._mint_retry_at = 0.0  # backoff elapsed
+    sink._post([])
+    assert command_calls == [1, 0]
+    assert inserted == [json.dumps([*first, *second])]
+    assert not sink._has_held_rows()
+    assert sink._mint_backoff_s == 0.0
+
+
+def test_mint_failure_backoff_grows_and_held_rows_stay_bounded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(dl, "_HELD_MAX_RECORDS", 3)
+    sink, inserted, command_calls = _command_secret_sink(monkeypatch, [1])
+
+    backoffs: list[float] = []
+    for index in range(6):
+        sink._mint_retry_at = 0.0
+        sink._post([{"message": f"row-{index}"}])
+        backoffs.append(sink._mint_backoff_s)
+
+    assert inserted == []
+    assert len(command_calls) == 6
+    assert [row["message"] for row in sink._held_rows] == ["row-3", "row-4", "row-5"]
+    # Failures double the backoff from its floor until the ceiling caps it.
+    assert backoffs == [5.0, 10.0, 20.0, 40.0, 80.0, dl._MINT_RETRY_MAX_S]
+    assert dl._MINT_RETRY_MAX_S == 120.0
+
+
+def test_held_rows_cap_keeps_the_newest_production_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    sink, _, _ = _command_secret_sink(monkeypatch, [1])
+    rows: list[dl.DebugLogRow] = [{"message": f"row-{index}"} for index in range(1_001)]
+
+    sink._post(rows)
+
+    assert dl._HELD_MAX_RECORDS == 1_000
+    assert list(sink._held_rows) == rows[1:]
+
+
+@pytest.mark.parametrize(
+    "malformed",
+    [
+        {"access_token": "token", "expires_in": "invalid"},
+        {"access_token": "token", "expires_in": None},
+        ["not", "an", "object"],
+    ],
+)
+def test_malformed_mint_response_preserves_held_rows(
+    monkeypatch: pytest.MonkeyPatch, malformed: object
+) -> None:
+    valid = {"access_token": "token", "expires_in": 3600}
+    sink, inserted, command_calls = _command_secret_sink(
+        monkeypatch, [1, 0], token_bodies=[malformed, valid]
+    )
+    held: list[dl.DebugLogRow] = [{"message": "startup"}]
+    sink._post(held)
+    assert command_calls == [1]
+
+    # The helper recovers but the token response is unusable: keep holding.
+    sink._mint_retry_at = 0.0
+    sink._post([])
+    assert inserted == []
+    assert [row["message"] for row in sink._held_rows] == ["startup"]
+
+    sink._mint_retry_at = 0.0
+    sink._post([])
+    assert inserted == [json.dumps(held)]
+    assert not sink._has_held_rows()
+
+
+def test_held_rows_are_dropped_not_retried_during_shutdown_drain(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(dl, "_diag_last", {})
+    caplog.set_level(logging.WARNING, logger=dl.__name__)
+    sink, inserted, command_calls = _command_secret_sink(monkeypatch, [1])
+    sink._post([{"message": "startup"}])
+    sink._drain_deadline = time.monotonic() + 5.0
+
+    with pytest.raises(dl._ShutdownDeadline) as dropped:
+        sink._post([])
+
+    assert dropped.value.rows == 1
+    # An unresolved secret command is never run under the shutdown deadline.
+    assert command_calls == [1]
+    assert inserted == []
+    assert not sink._has_held_rows()
+    # The earlier "holding" diag must not throttle away the drop notice.
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("holding 1 row(s)" in message for message in messages)
+    assert any("dropping 1 held row(s)" in message for message in messages)
+
+
+def test_mint_failure_mid_batch_holds_only_the_unsent_chunks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(dl, "_BATCH_MAX_RECORDS", 1)
+    # The first token is already stale, so the second chunk re-mints and fails.
+    sink, inserted, _ = _command_secret_sink(
+        monkeypatch, [0], token_bodies=[{"access_token": "token", "expires_in": 0}, {}]
+    )
+    rows: list[dl.DebugLogRow] = [{"message": "sent"}, {"message": "held"}]
+
+    sink._post(rows)
+
+    assert inserted == [json.dumps(rows[:1])]
+    assert list(sink._held_rows) == rows[1:]
+
+
+def test_insert_401_then_failed_remint_holds_the_batch(monkeypatch: pytest.MonkeyPatch) -> None:
+    sink, inserted, command_calls = _command_secret_sink(
+        monkeypatch, [0, 1, 0], insert_statuses=[401]
+    )
+    batch: list[dl.DebugLogRow] = [{"message": "rejected"}]
+
+    sink._post(batch)
+    assert command_calls == [0, 1]  # the 401 dropped the cached secret
+    assert inserted == []
+    assert list(sink._held_rows) == batch
+
+    sink._mint_retry_at = 0.0
+    sink._post([])
+    assert inserted == [json.dumps(batch)]
+    assert not sink._has_held_rows()
+
+
+def test_post_reraises_shutdown_deadline_with_the_unsent_row_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(dl, "_BATCH_MAX_RECORDS", 1)
+    sink, _, _ = _command_secret_sink(monkeypatch, [0])
+    chunk_calls: list[int] = []
+
+    def post_chunk(chunk: list[dl.DebugLogRow]) -> bool:
+        chunk_calls.append(len(chunk))
+        if len(chunk_calls) == 2:
+            raise dl._ShutdownDeadline(len(chunk))
+        return True
+
+    monkeypatch.setattr(sink, "_post_chunk", post_chunk)
+
+    with pytest.raises(dl._ShutdownDeadline) as dropped:
+        sink._post([{"message": f"row-{index}"} for index in range(3)])
+
+    assert chunk_calls == [1, 1]
+    assert dropped.value.rows == 2
+
+
+def test_unexpected_chunk_error_drops_only_that_chunk(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(dl, "_diag_last", {})
+    monkeypatch.setattr(dl, "_BATCH_MAX_RECORDS", 1)
+    caplog.set_level(logging.WARNING, logger=dl.__name__)
+    sink, inserted, _ = _command_secret_sink(monkeypatch, [0])
+    later: list[dl.DebugLogRow] = [{"message": "later"}]
+
+    sink._post([{"message": object()}, *later])  # the first row is not JSON-serializable
+
+    assert inserted == [json.dumps(later)]
+    assert not sink._has_held_rows()
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("dropped 1 row(s) after an unexpected upload error" in m for m in messages)
+
+
+def test_uploader_delivers_held_rows_on_idle_tick(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(dl.CLIENT_ID_ENV_VAR, "cid")
+    monkeypatch.setenv(dl.CLIENT_SECRET_COMMAND_ENV_VAR, "credential-helper")
+    monkeypatch.setenv(dl.WORKSPACE_URL_ENV_VAR, "https://workspace.example.com")
+    monkeypatch.setenv(dl.ENDPOINT_ENV_VAR, _INSERT_URL)
+    monkeypatch.setattr(dl.DebugLogHandler, "_FLUSH_WAIT", 0.01)
+    monkeypatch.setattr(dl, "_MINT_RETRY_INITIAL_S", 0.05)
+    outcomes = iter((1, 0))
+    delivered = threading.Event()
+    payloads: list[str] = []
+
+    def run(*_: object, **__: object) -> object:
+        returncode = next(outcomes, 0)
+        return type("Completed", (), {"returncode": returncode, "stdout": "secret"})()
+
+    class Client:
+        def post(self, url: str, **kwargs: object) -> httpx.Response:
+            if url.endswith("/oidc/v1/token"):
+                return httpx.Response(200, json={"access_token": "token", "expires_in": 3600})
+            payloads.append(kwargs["content"])  # type: ignore[arg-type]
+            delivered.set()
+            return httpx.Response(200)
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(dl.subprocess, "run", run)
+    monkeypatch.setattr(dl.httpx, "Client", lambda **_: Client())
+    config = dl.config_from_env()
+    assert config is not None
+    sink = dl.ZerobusLogHandler(config, "runner")
+    try:
+        record = logging.LogRecord("omnigent.test", logging.INFO, __file__, 1, "early", (), None)
+        sink.emit(record)
+
+        # No further rows arrive: the held row is retried on its own.
+        assert delivered.wait(timeout=2.0)
+        assert [row["message"] for row in json.loads(payloads[0])] == ["early"]
+    finally:
+        sink.close()
 
 
 def test_client_secret_command_runs_on_uploader_thread(
@@ -358,6 +807,59 @@ def test_record_to_row_shape_and_coercions() -> None:
     }
 
 
+def test_record_to_row_makes_its_id_without_os_randomness(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``os.urandom`` gives up the interpreter lock, which stalls a busy server's event loop."""
+    record = logging.LogRecord("omnigent.server", logging.INFO, __file__, 10, "hello", (), None)
+
+    def refuse(size: int) -> bytes:
+        raise AssertionError(f"record_to_row read {size} bytes of os randomness")
+
+    monkeypatch.setattr(os, "urandom", refuse)
+    first = dl.record_to_row(record, source="server")["log_id"]
+    second = dl.record_to_row(record, source="server")["log_id"]
+
+    assert first != second
+    assert isinstance(first, str)
+    assert uuid.UUID(first).version == 4 and uuid.UUID(first).hex == first
+
+
+def test_record_to_row_ids_ignore_the_shared_random_state() -> None:
+    """Rows are deduplicated by id, so code that reseeds ``random`` must not repeat ids."""
+    record = logging.LogRecord("omnigent.server", logging.INFO, __file__, 10, "hello", (), None)
+    state = random.getstate()
+    try:
+        random.seed(1234)
+        first = dl.record_to_row(record, source="server")["log_id"]
+        random.seed(1234)
+        second = dl.record_to_row(record, source="server")["log_id"]
+    finally:
+        random.setstate(state)
+
+    assert first != second
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+def test_a_forked_child_does_not_repeat_its_parents_row_ids() -> None:
+    record = logging.LogRecord("omnigent.runner", logging.INFO, __file__, 10, "hello", (), None)
+    read_fd, write_fd = os.pipe()
+    child = os.fork()
+    if child == 0:
+        try:
+            os.write(write_fd, str(dl.record_to_row(record, source="runner")["log_id"]).encode())
+        finally:
+            os._exit(0)
+    os.close(write_fd)
+    os.waitpid(child, 0)
+    with os.fdopen(read_fd) as pipe:
+        child_id = pipe.read()
+
+    # Without a reseed in the child, both draw this id from the state they shared.
+    assert child_id
+    assert child_id != dl.record_to_row(record, source="runner")["log_id"]
+
+
 @pytest.mark.parametrize("captured_stack", [False, True])
 def test_record_to_row_redacts_token_like_text_fields(captured_stack: bool) -> None:
     secret = "aB3" + "xY7" * 12
@@ -435,6 +937,30 @@ def test_record_to_row_without_event_or_attributes() -> None:
     row = dl.record_to_row(record, source="host")
     assert row["event_name"] is None
     assert row["attributes"] == {}
+
+
+async def test_log_attributes_follow_task_and_thread_without_leaking() -> None:
+    record = logging.makeLogRecord({"msg": "ordinary lifecycle log"})
+
+    async def read(task_id: str) -> dict:
+        with dl.log_attributes_scope(task_id=task_id, run_id="outer"):
+            with dl.log_attributes_scope(run_id="inner"):
+                row = await asyncio.to_thread(dl.record_to_row, record, "server")
+                assert row["attributes"] == {"task_id": task_id, "run_id": "inner"}
+            return dl.record_to_row(record, "server")
+
+    rows = await asyncio.gather(read("first"), read("second"))
+    assert [row["attributes"] for row in rows] == [
+        {"task_id": "first", "run_id": "outer"},
+        {"task_id": "second", "run_id": "outer"},
+    ]
+    assert dl.record_to_row(record, "server")["attributes"] == {}
+    record.attributes = {"run_id": "explicit", "secret": "Bearer test-secret-token"}
+    with dl.log_attributes_scope(run_id="ambient", token="Bearer ambient-secret-token"):
+        attributes = dl.record_to_row(record, "server")["attributes"]
+    assert attributes["run_id"] == "explicit"
+    assert "test-secret-token" not in attributes["secret"]
+    assert "ambient-secret-token" not in attributes["token"]
 
 
 def test_record_to_row_captures_stack_trace() -> None:
@@ -752,12 +1278,16 @@ def test_emit_revives_closed_uploader(_configured_env: None) -> None:
         sink.close()
         assert sink._closed
         assert not first_thread.is_alive()
+        # Rows held by the old worker (or a fork's parent) must not carry over.
+        sink._held_rows = ({"message": "parent"},)
+        sink._mint_retry_at = sink._mint_backoff_s = 60.0
         # A subsequent record revives the worker (fresh thread) and enqueues.
         record = logging.LogRecord("omnigent.x", logging.INFO, __file__, 1, "hi", (), None)
         sink.emit(record)
         assert not sink._closed
         assert sink._thread is not first_thread
         assert sink._thread.is_alive()
+        assert (sink._held_rows, sink._mint_retry_at, sink._mint_backoff_s) == ((), 0.0, 0.0)
     finally:
         sink.close()
 
@@ -915,14 +1445,14 @@ def test_close_waits_for_emit_before_stopping_worker(monkeypatch: pytest.MonkeyP
         "runner", lambda batch: delivered.extend(str(r["message"]) for r in batch)
     )
     entered, release = threading.Event(), threading.Event()
-    original = dl.record_to_row
+    original = dl._capture_row
 
-    def paused_record_to_row(record: logging.LogRecord, source: str) -> dl.DebugLogRow:
+    def paused_capture_row(record: logging.LogRecord, source: str) -> dl.DebugLogRow:
         entered.set()
         assert release.wait(timeout=2)
         return original(record, source)
 
-    monkeypatch.setattr(dl, "record_to_row", paused_record_to_row)
+    monkeypatch.setattr(dl, "_capture_row", paused_capture_row)
     record = logging.LogRecord("test.close", logging.INFO, __file__, 1, "row", (), None)
     emit = threading.Thread(target=lambda: sink.emit(record))
     close = threading.Thread(target=lambda: sink.close(timeout=1))
@@ -984,7 +1514,7 @@ def test_parse_app_host_non_apps_urls_yield_nothing() -> None:
     # Managed service (dbc-<hash> host), localhost, a custom domain, and empty
     # input carry no parseable Databricks Apps identity.
     assert dl._parse_databricks_app_host(
-        "https://dbc-a5d4177a-49dc.cloud.databricks.com/omnigent"
+        "https://dbc-12345678-abcd.cloud.databricks.com/omnigent"
     ) == (None, None)
     assert dl._parse_databricks_app_host("http://localhost:8000") == (None, None)
     assert dl._parse_databricks_app_host("https://omnigent.example.com") == (None, None)
@@ -1032,7 +1562,7 @@ def test_process_identity_managed_service_is_none(monkeypatch: pytest.MonkeyPatc
     # Managed service: no DATABRICKS_* env and the server URL is a dbc-<hash> host,
     # not an Apps URL. Identity arrives per-record, so the process constant is empty.
     monkeypatch.setenv(
-        dl.SERVER_URL_ENV_VAR, "https://dbc-a5d4177a-49dc.cloud.databricks.com/omnigent"
+        dl.SERVER_URL_ENV_VAR, "https://dbc-12345678-abcd.cloud.databricks.com/omnigent"
     )
     assert dl._process_identity() == (None, None)
 
@@ -1042,7 +1572,7 @@ def test_process_identity_unset_is_none() -> None:
     assert dl._process_identity() == (None, None)
 
 
-_HOSTED_API = "https://dbc-a5d4177a-49dc.cloud.databricks.com/api/2.0/omnigent"
+_HOSTED_API = "https://example.databricks.com/api/2.0/omnigent"
 
 
 @pytest.fixture
@@ -1055,29 +1585,28 @@ def _fail_get(url: str, **kwargs: object) -> httpx.Response:
     raise AssertionError(f"unexpected probe of {url}")
 
 
-def test_publish_origin_identity_probes_and_stores_workspace_id(
+def test_publish_origin_identity_probes_without_changing_auth_state(
     _data_dir: Path, origin_identity_probe: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # A login that never recorded an org id: the proxy's header on an
-    # unauthenticated 401 supplies it, stored so the next process needs no request.
+    # An unauthenticated header can attribute logs but cannot update login state.
     from omnigent.cli_auth import load_databricks_org_id
 
     calls: list[str] = []
 
     def fake_get(url: str, **kwargs: object) -> httpx.Response:
         calls.append(url)
-        return httpx.Response(401, headers={"x-databricks-org-id": "1965859176160743"})
+        return httpx.Response(401, headers={"x-databricks-org-id": "123456"})
 
     monkeypatch.setattr(httpx, "get", fake_get)
 
-    assert dl.publish_origin_identity(_HOSTED_API) == "1965859176160743"
+    assert dl.publish_origin_identity(_HOSTED_API) == "123456"
     assert calls == [f"{_HOSTED_API}/v1/me"]
-    assert dl._process_identity()[0] == "1965859176160743"
-    assert load_databricks_org_id(_HOSTED_API) == "1965859176160743"
+    assert dl._process_identity()[0] == "123456"
+    assert load_databricks_org_id(_HOSTED_API) is None
+    assert not (_data_dir / "auth_tokens.json").exists()
 
     monkeypatch.setattr(httpx, "get", _fail_get)
-    monkeypatch.setattr(dl, "_probed_workspace_ids", {})
-    assert dl.publish_origin_identity(_HOSTED_API) == "1965859176160743"
+    assert dl.publish_origin_identity(_HOSTED_API) == "123456"
 
 
 def test_publish_origin_identity_prefers_url_selector(
@@ -1439,6 +1968,93 @@ def test_close_drains_backlog_beyond_one_batch() -> None:
     assert delivered[-1] == "runner exiting: uncaught RuntimeError: boom"
 
 
+def test_a_row_is_redacted_on_the_sender_thread_before_it_is_sent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Redaction is most of a row's cost, so the thread that logs must not pay it."""
+    long_mixed_string = "aB3" + "xY7" * 12
+    redacting_threads: set[str] = set()
+    redact = dl.redact_log_text
+
+    def recording_redact(text: str) -> str:
+        redacting_threads.add(threading.current_thread().name)
+        return redact(text)
+
+    monkeypatch.setattr(dl, "redact_log_text", recording_redact)
+    delivered: list[dl.DebugLogRow] = []
+    sink = dl.DebugLogHandler("runner", delivered.extend)
+    logger = _sink_logger("test.debug_logging.redaction_thread", sink)
+    try:
+        logger.error(
+            "request failed: %s",
+            long_mixed_string,
+            extra={"attributes": {"upstream_response": long_mixed_string}},
+        )
+        # A stack trace that isn't text can't be redacted, so the row must not be sent.
+        logger.info("malformed row", extra={"captured_stack_trace": 1})
+        logger.info("next row")
+        sink.close(timeout=5.0)
+    finally:
+        logger.removeHandler(sink)
+
+    assert redacting_threads == {"omnigent-debug-log"}
+    first, last = delivered
+    assert long_mixed_string not in json.dumps(first)
+    assert first["message"] != "request failed: " + long_mixed_string
+    assert last["message"] == "next row"
+    record = logging.LogRecord("test", logging.INFO, __file__, 1, "row", (), None)
+    assert set(first) == set(dl.record_to_row(record, source="runner"))
+
+
+def test_rows_that_cannot_be_redacted_do_not_extend_a_batch() -> None:
+    """A batch is bounded by the rows taken off the queue, whether or not they can be sent."""
+    delivered: list[str] = []
+    sink = dl.DebugLogHandler(
+        "runner", lambda batch: delivered.extend(str(row["message"]) for row in batch)
+    )
+    # Stop the worker so the test drives collection itself.
+    sink.close(timeout=5.0)
+    malformed = logging.LogRecord("test", logging.INFO, __file__, 1, "malformed", (), None)
+    malformed.captured_stack_trace = 1
+    for _ in range(dl._BATCH_MAX_RECORDS + 1):
+        sink._queue.put_nowait(dl._capture_row(malformed, "runner"))
+    valid = logging.LogRecord("test", logging.INFO, __file__, 1, "valid", (), None)
+    sink._queue.put_nowait(dl._capture_row(valid, "runner"))
+
+    first = sink._collect_batch(0.0)
+    sink._send(first)
+    second = sink._collect_batch(0.0)
+    sink._send(second)
+
+    assert len(first) == dl._BATCH_MAX_RECORDS
+    assert len(second) == 2
+    assert delivered == ["valid"]
+
+
+def test_a_batch_of_unredactable_rows_still_retries_held_rows(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Dropping every row of a batch must not cost a sender its chance to retry held rows."""
+    sink, inserted, _ = _command_secret_sink(monkeypatch, [1, 0])
+    monkeypatch.setattr(dl, "_diag_last", {})
+    send = sink._redacting(sink._post)
+    valid = logging.LogRecord("test", logging.INFO, __file__, 1, "valid", (), None)
+    malformed = logging.LogRecord("test", logging.INFO, __file__, 1, "malformed", (), None)
+    malformed.captured_stack_trace = 1
+
+    send([dl._capture_row(valid, "runner")])  # the token mint fails, so the row is held
+    assert inserted == []
+    assert sink._has_held_rows()
+    sink._mint_retry_at = 0.0  # backoff elapsed; the next mint succeeds
+
+    with caplog.at_level(logging.WARNING, logger="omnigent.debug_logging"):
+        send([dl._capture_row(malformed, "runner")])
+
+    assert [[row["message"] for row in json.loads(payload)] for payload in inserted] == [["valid"]]
+    assert not sink._has_held_rows()
+    assert "dropped 1 row(s) that could not be redacted" in caplog.text
+
+
 def test_close_wakes_idle_worker_promptly() -> None:
     """Closing an idle sink does not wait out the worker's flush interval."""
     sink = dl.DebugLogHandler("runner", lambda batch: None)
@@ -1534,7 +2150,7 @@ class _FakeZerobus:
         pass
 
 
-def _bare_zerobus_sink(client: _FakeZerobus) -> dl.ZerobusLogHandler:
+def _bare_zerobus_sink(client: object) -> dl.ZerobusLogHandler:
     config = dl.config_from_env()
     assert config is not None
     sink = object.__new__(dl.ZerobusLogHandler)
@@ -1542,6 +2158,7 @@ def _bare_zerobus_sink(client: _FakeZerobus) -> dl.ZerobusLogHandler:
     sink._client = client  # type: ignore[assignment]
     sink._tokens = dl._TokenSource(config, client)  # type: ignore[arg-type]
     sink._delivered_any = False
+    sink._reset_held_rows()
     return sink
 
 
@@ -1719,3 +2336,15 @@ def test_near_deadline_auth_rejection_does_not_start_a_new_mint(_configured_env:
 
     assert client.mints == 1
     assert client.inserts == 1
+
+
+def test_stage_timings_split_wall_time_into_marked_stages() -> None:
+    """Each mark closes the stage since the previous one; repeats accumulate."""
+    moments = iter([0.0, 0.010, 0.250, 0.300, 0.400])
+    timings = dl.StageTimings(clock=lambda: next(moments))
+
+    timings.mark("config")
+    timings.mark("catalog")
+    timings.mark("config")
+
+    assert timings.attributes() == {"config_ms": 60, "catalog_ms": 240, "total_ms": 400}

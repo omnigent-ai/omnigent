@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
+import time
+from collections.abc import Coroutine
 from contextlib import nullcontext
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 import httpx
@@ -13,7 +16,11 @@ import httpx
 from omnigent.debug_logging import debug_event, runner_log_scope
 from omnigent.entities import Conversation
 from omnigent.errors import SESSION_AGENT_MISSING_MESSAGE, ErrorCategory, ErrorCode, ErrorImpact
+from omnigent.mcp_selection import mcp_selection_revision
 from omnigent.runner.session_init_protocol import build_runner_session_init_payload
+from omnigent.server.session_instructions import session_init_payload_with_window
+from omnigent.server.session_provenance import with_execution_source
+from omnigent.update_check import _read_build_info
 
 if TYPE_CHECKING:
     from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
@@ -40,6 +47,9 @@ _BODY_SNIPPET_MAX = 500
 
 # Rejections that mean the runner or session is transiently gone, not a server bug.
 TRANSIENT_REJECTION_STATUSES = frozenset({404, 410, 503})
+
+# About twice the runner's 30 s harness spawn cap, so a slow but working setup is not cut off.
+SESSION_HANDSHAKE_DEADLINE_S = 60.0
 
 
 def runner_response_error_body(response: httpx.Response) -> str:
@@ -82,6 +92,29 @@ def is_session_agent_removed(response: httpx.Response) -> bool:
 _logger = logging.getLogger(__name__)
 
 
+async def _await_attempt(task: asyncio.Task[httpx.Response]) -> httpx.Response:
+    """Wait for a shared attempt; one retired under its caller fails as a lost connection."""
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        current = asyncio.current_task()
+        if task.cancelled() and current is not None and not current.cancelling():
+            # Retiring a shared attempt must not cancel its independent callers.
+            raise ConnectionError("runner session initialization was cancelled") from None
+        raise
+
+
+async def _within_handshake_deadline(
+    attempt: Coroutine[Any, Any, httpx.Response],
+) -> httpx.Response:
+    """Bound one shared setup attempt; an expired one fails as a lost connection."""
+    try:
+        async with asyncio.timeout(SESSION_HANDSHAKE_DEADLINE_S):
+            return await attempt
+    except TimeoutError:
+        raise ConnectionError("runner session initialization timed out") from None
+
+
 class RunnerSessionInitializer:
     """Share initialization readiness within one runner tunnel generation."""
 
@@ -97,6 +130,11 @@ class RunnerSessionInitializer:
     ) -> None:
         self._registry = registry
         self._server_version = server_version
+        build_info = _read_build_info()
+        self._diagnostic_context = {
+            "server_version": server_version,
+            "server_commit_sha": build_info[1] if build_info and build_info[1] else "unknown",
+        }
         self._conversation_store = conversation_store
         self._file_store = file_store
         self._agent_store = agent_store
@@ -106,6 +144,35 @@ class RunnerSessionInitializer:
             asyncio.Task[httpx.Response],
         ] = {}
         self._recovery_ids: dict[tuple[str, int, str, str, str | None, bool], str] = {}
+
+    def log_decision(
+        self,
+        conversation: Conversation,
+        *,
+        generation: int,
+        trigger: str,
+        decision: str,
+        **attributes: object,
+    ) -> None:
+        """Record why runtime initialization starts, waits, reuses, or defers."""
+        _logger.info(
+            "Runner session initialization decision: %s",
+            decision,
+            extra=debug_event(
+                "runner_session_init_decision",
+                session_id=conversation.id,
+                runner_id=conversation.runner_id,
+                turn_id=None,
+                user_id=None,
+                runner_generation=generation,
+                init_trigger=trigger,
+                decision=decision,
+                has_agent=conversation.agent_id is not None,
+                archived=conversation.archived,
+                **self._diagnostic_context,
+                **attributes,
+            ),
+        )
 
     def generation_for(self, runner_id: str, runner_client: httpx.AsyncClient) -> int:
         """Identify the current tunnel, or the client for embedded transports."""
@@ -142,6 +209,79 @@ class RunnerSessionInitializer:
                 return True
         return False
 
+    def _drop_failed(
+        self, key: tuple[str, int, str, str, str | None, bool], done: asyncio.Task[httpx.Response]
+    ) -> None:
+        if self._tasks.get(key) is not done:
+            return
+        if done.cancelled() or done.exception() is not None or done.result().status_code >= 400:
+            self._tasks.pop(key, None)
+
+    async def record(
+        self,
+        conversation: Conversation,
+        runner_client: httpx.AsyncClient,
+        send: Coroutine[Any, Any, httpx.Response],
+    ) -> httpx.Response:
+        """Await *send*, a caller's own session-init request, as this tunnel's attempt.
+
+        Recovery on the same tunnel then joins or reuses it instead of starting another.
+        The request keeps going if the caller stops waiting.
+        """
+        runner_id, agent_id = conversation.runner_id, conversation.agent_id
+        if runner_id is None or agent_id is None:
+            return await send
+        key = (
+            runner_id,
+            self.generation_for(runner_id, runner_client),
+            conversation.id,
+            agent_id,
+            conversation.sub_agent_name,
+            False,
+        )
+        task = asyncio.create_task(
+            _within_handshake_deadline(send), name=f"runner-session-init-{uuid4().hex}"
+        )
+        self._tasks[key] = task
+        task.add_done_callback(functools.partial(self._drop_failed, key))
+        return await _await_attempt(task)
+
+    async def initialized_on(self, conversation: Conversation, generation: int) -> bool:
+        """Whether *generation* initialized this session, waiting for an attempt in flight.
+
+        The runner keeps live state for a session it set up on its current tunnel, so a
+        turn running there is live, not interrupted.
+        """
+        runner_id, agent_id = conversation.runner_id, conversation.agent_id
+        if runner_id is None or agent_id is None:
+            return False
+        for recovery in (False, True):
+            task = self._tasks.get(
+                (
+                    runner_id,
+                    generation,
+                    conversation.id,
+                    agent_id,
+                    conversation.sub_agent_name,
+                    recovery,
+                )
+            )
+            if task is None:
+                continue
+            try:
+                response = await asyncio.shield(task)
+            except asyncio.CancelledError:
+                if not task.cancelled():
+                    raise
+                continue
+            except Exception:  # noqa: BLE001 - a failed attempt initialized nothing.
+                continue
+            if 200 <= response.status_code < 300 and runner_inference_verified(
+                conversation, response
+            ):
+                return True
+        return False
+
     async def initialize(
         self,
         conversation: Conversation,
@@ -150,8 +290,11 @@ class RunnerSessionInitializer:
         timeout: float,
         suppress_recovery_turn: bool = False,
         resume_interrupted_turn: bool = False,
+        recovery_id: str | None = None,
+        recovery_prompt: str | None = None,
         generation: int | None = None,
         store_slots: asyncio.Semaphore | None = None,
+        trigger: str = "unspecified",
     ) -> httpx.Response:
         """Initialize once for the current connection and persisted snapshot."""
         runner_id = conversation.runner_id
@@ -167,11 +310,11 @@ class RunnerSessionInitializer:
             and self._agent_store is not None
             and self._agent_cache is not None
         ):
-            from omnigent.server.mcp_compatibility import require_session_registry_mcp_support
+            from omnigent.server.runtime_compatibility import require_session_runtime_support
 
             async with store_slots or nullcontext():
                 await asyncio.to_thread(
-                    require_session_registry_mcp_support,
+                    require_session_runtime_support,
                     conversation,
                     connection.hello.capabilities,
                     component="runner",
@@ -188,18 +331,22 @@ class RunnerSessionInitializer:
             resume_interrupted_turn,
         )
         task = self._tasks.get(key)
+        agent = None
         if task is None and self._agent_store is not None:
             async with store_slots or nullcontext():
                 agent = await asyncio.to_thread(self._agent_store.get, agent_id)
             if agent is None:
+                self.log_decision(
+                    conversation,
+                    generation=generation,
+                    trigger=trigger,
+                    decision="skip",
+                    reason="agent_removed",
+                    agent_id=agent_id,
+                )
                 # The user removed the agent (`omnigent agent remove`). The runner
                 # could only reject this init; the session reports the removal on
                 # its next message, so this is expected and not worth a failure.
-                _logger.info(
-                    "Not initializing session %s on its runner: its agent %s was removed",
-                    conversation.id,
-                    agent_id,
-                )
                 return httpx.Response(
                     410,
                     json={
@@ -210,21 +357,33 @@ class RunnerSessionInitializer:
                 )
             # Another caller may have started this initialization during the lookup.
             task = self._tasks.get(key)
+        decision = "reuse_completed" if task is not None and task.done() else "join_in_flight"
         if task is None:
-            recovery_id = (
+            decision = "start"
+            init_attempt_id = uuid4().hex
+            recovery_id = recovery_id or (
                 self._recovery_ids.setdefault(key, uuid4().hex)
                 if resume_interrupted_turn
                 else None
             )
-            payload = build_runner_session_init_payload(
-                conversation,
-                server_version=self._server_version,
-                suppress_recovery_turn=suppress_recovery_turn,
-                resume_interrupted_turn=resume_interrupted_turn,
-                recovery_id=recovery_id,
-            )
 
             async def post_session_init() -> httpx.Response:
+                payload = build_runner_session_init_payload(
+                    conversation,
+                    server_version=self._server_version,
+                    suppress_recovery_turn=suppress_recovery_turn,
+                    resume_interrupted_turn=resume_interrupted_turn,
+                    recovery_id=recovery_id,
+                    recovery_prompt=recovery_prompt,
+                    require_recovery_admission=trigger == "host_recovery",
+                    # The same value the turn routes stamp, so the runner's first turn
+                    # keeps the spec this init loads.
+                    agent_revision=mcp_selection_revision(
+                        agent.bundle_location, conversation.labels
+                    )
+                    if agent is not None
+                    else None,
+                )
                 if self._conversation_store is not None and self._file_store is not None:
                     from omnigent.server.routes._sessions.helpers import (
                         _filesystem_attachment_in_history,
@@ -245,45 +404,44 @@ class RunnerSessionInitializer:
                             host_registry=None,
                             tunnel_registry=self._registry,
                         )
+                session_payload = await with_execution_source(
+                    await session_init_payload_with_window(
+                        payload, conversation, store_slots=store_slots
+                    ),
+                    conversation,
+                    conversations=self._conversation_store,
+                    store_slots=store_slots,
+                )
                 self.require_generation(runner_id, runner_client, generation)
                 return await self._post_initialize(
                     runner_client,
                     session_id=conversation.id,
                     runner_id=runner_id,
-                    payload=payload,
+                    payload=session_payload,
                     timeout=timeout,
                     resume_interrupted_turn=resume_interrupted_turn,
                     suppress_recovery_turn=suppress_recovery_turn,
                     recovery_id=recovery_id,
                     generation=generation,
+                    trigger=trigger,
+                    init_attempt_id=init_attempt_id,
                 )
 
             task = asyncio.create_task(
-                post_session_init(),
-                name=f"runner-session-init-{conversation.id}",
+                _within_handshake_deadline(post_session_init()),
+                name=f"runner-session-init-{init_attempt_id}",
             )
             self._tasks[key] = task
-
-            def _drop_failed(done: asyncio.Task[httpx.Response]) -> None:
-                failed = done.cancelled() or done.exception() is not None
-                if self._tasks.get(key) is not done:
-                    return
-                if failed:
-                    self._tasks.pop(key, None)
-                    return
-                response = done.result()
-                if response.status_code >= 400:
-                    self._tasks.pop(key, None)
-
-            task.add_done_callback(_drop_failed)
+            task.add_done_callback(functools.partial(self._drop_failed, key))
+        self.log_decision(
+            conversation,
+            generation=generation,
+            trigger=trigger,
+            decision=decision,
+            init_attempt_id=task.get_name().removeprefix("runner-session-init-"),
+        )
         try:
-            response = await asyncio.shield(task)
-        except asyncio.CancelledError:
-            current = asyncio.current_task()
-            if task.cancelled() and current is not None and not current.cancelling():
-                # Retiring a shared attempt must not cancel its independent callers.
-                raise ConnectionError("runner session initialization was cancelled") from None
-            raise
+            response = await _await_attempt(task)
         except Exception:
             if self._tasks.get(key) is task:
                 self._tasks.pop(key, None)
@@ -325,10 +483,18 @@ class RunnerSessionInitializer:
         suppress_recovery_turn: bool,
         recovery_id: str | None,
         generation: int,
+        trigger: str,
+        init_attempt_id: str,
     ) -> httpx.Response:
         with runner_log_scope(session_id, runner_id):
-            # The flags name the caller: neither set is the tunnel-reconnect
-            # hook, resume is a sub-agent restore, suppress is a message forward.
+            started_at = time.monotonic()
+            diagnostics = {
+                **self._diagnostic_context,
+                "runner_generation": generation,
+                "init_trigger": trigger,
+                "init_attempt_id": init_attempt_id,
+            }
+            # resume/suppress flags describe recovery behavior; init_trigger names the caller.
             _logger.info(
                 "Initializing runner session",
                 extra=debug_event(
@@ -337,6 +503,7 @@ class RunnerSessionInitializer:
                     resume_interrupted_turn=resume_interrupted_turn,
                     suppress_recovery_turn=suppress_recovery_turn,
                     recovery_id=recovery_id,
+                    **diagnostics,
                 ),
             )
             try:
@@ -360,6 +527,8 @@ class RunnerSessionInitializer:
                         exc_type=type(exc).__name__,
                         error_category=ErrorCategory.RUNNER.value,
                         error_impact=ErrorImpact.TRANSIENT.value,
+                        duration_ms=round((time.monotonic() - started_at) * 1000),
+                        **diagnostics,
                     ),
                 )
                 raise
@@ -369,6 +538,8 @@ class RunnerSessionInitializer:
                     extra=debug_event(
                         "runner_session_init_failed",
                         stage="session_init",
+                        duration_ms=round((time.monotonic() - started_at) * 1000),
+                        **diagnostics,
                     ),
                 )
                 raise
@@ -379,6 +550,8 @@ class RunnerSessionInitializer:
                         "runner_session_initialized",
                         stage="session_init",
                         status_code=response.status_code,
+                        duration_ms=round((time.monotonic() - started_at) * 1000),
+                        **diagnostics,
                     ),
                 )
             else:
@@ -399,6 +572,8 @@ class RunnerSessionInitializer:
                         failure_kind="rejected",
                         status_code=response.status_code,
                         response_body=body,
+                        duration_ms=round((time.monotonic() - started_at) * 1000),
+                        **diagnostics,
                     ),
                 )
             return response
