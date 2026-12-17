@@ -274,6 +274,89 @@ async def test_unresolvable_sub_agent_turn_is_refused(prime_first: bool) -> None
     assert UNRESOLVABLE_SUB_AGENT_NAME in failure["error"]["message"]
 
 
+MIRROR_SESSION_ID = "conv_child_mirror"
+MIRROR_LABELS = {"omnigent.wrapper": "claude-code-native-ui-subagent"}
+
+
+class _ScriptedMirrorSnapshotServer(NullServerClient):
+    """Session GETs for a Claude Code mirror whose metadata is not ready at first.
+
+    :param first: ``"outage"`` answers the first GET with HTTP 503;
+        ``"unlabelled"`` answers it before the mirror labels are stamped.
+    """
+
+    def __init__(self, first: str) -> None:
+        self._first = first
+        self.session_gets = 0
+
+    async def get(self, url: str, **kwargs: Any) -> Any:
+        del kwargs
+        if not url.rstrip("/").endswith(MIRROR_SESSION_ID):
+            return await super().get(url)
+        self.session_gets += 1
+        ready = self.session_gets > 1
+        if self._first == "outage" and not ready:
+            return _OutageResp()
+        return _SubAgentSnapshotServer._Resp(
+            {
+                "agent_id": PARENT_AGENT_ID,
+                "sub_agent_name": "general-purpose",
+                "parent_session_id": "conv_parent_polly",
+                "created_at": 0,
+                "workspace": None,
+                "labels": MIRROR_LABELS if ready or self._first == "outage" else {},
+            }
+        )
+
+
+class _OutageResp:
+    """A session GET that failed with HTTP 503."""
+
+    status_code = 503
+    text = "unavailable"
+
+    def json(self) -> dict[str, Any]:
+        return {}
+
+    def raise_for_status(self) -> None:
+        raise RuntimeError("HTTP 503")
+
+
+@pytest.mark.parametrize("first", ["outage", "unlabelled"])
+@pytest.mark.asyncio
+async def test_mirror_is_not_refused_when_its_metadata_lags(first: str) -> None:
+    """A native transcript mirror is never refused for metadata it could not read yet.
+
+    A mirror's ``sub_agent_name`` (here Claude Code's ``general-purpose``) is a
+    display name that never resolves, so only the server's mirror labels tell
+    it apart from a stale child. A metadata outage must fail retryably, and
+    labels stamped after an earlier snapshot must still be honoured.
+
+    :param first: How the first session GET misbehaves.
+    """
+    server = _ScriptedMirrorSnapshotServer(first)
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),  # type: ignore[arg-type]
+        spec_resolver=_parent_spec_resolver,
+        server_client=server,  # type: ignore[arg-type]
+    )
+    async with _runner_client(app) as client:
+        if first == "outage":
+            body = {
+                "session_id": MIRROR_SESSION_ID,
+                "agent_id": PARENT_AGENT_ID,
+                "sub_agent_name": "general-purpose",
+            }
+            refused = await client.post("/v1/sessions", json=body)
+            assert refused.status_code == 503, refused.text
+            assert refused.json()["error"] == "spec_resolver_failed"
+            retried = await client.post("/v1/sessions", json=body)
+            assert retried.status_code == 201, retried.text
+        else:
+            read = await client.get(f"/v1/sessions/{MIRROR_SESSION_ID}/resources")
+            assert read.status_code == 200, f"{read.status_code} {read.text}"
+
+
 def _shadowed_name_spec_tree() -> AgentSpec:
     """A parent whose OWN name equals its sub-agent's name.
 

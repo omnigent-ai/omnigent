@@ -3044,10 +3044,6 @@ def create_runner_app(
                     _session_snapshot_cache[session_id] = snapshot
             return snapshot
 
-    async def _is_transcript_mirror(session_id: str, sub_agent_name: str | None) -> bool:
-        """Whether a sub-agent session is a native/ACP transcript mirror."""
-        return bool(sub_agent_name) and (await _session_snapshot(session_id)).parent_owned
-
     async def _reject_unresolved_sub_agent(
         session_id: str, sub_agent_name: str, parent_entry: object
     ) -> None:
@@ -3055,14 +3051,28 @@ def create_runner_app(
         Refuse a sub-agent name the parent spec does not declare.
 
         A native/ACP transcript mirror is exempt: its name is a display name
-        and it keeps resolving through its owner's spec.
+        and it keeps resolving through its owner's spec. Only a snapshot read
+        after the miss decides, since a mirror's labels can land after an
+        earlier snapshot was cached.
 
         :param session_id: The child session, e.g. ``"conv_child"``.
         :param sub_agent_name: The name that missed, e.g. ``"renamed_worker"``.
         :param parent_entry: The parent spec entry that was searched.
-        :raises OmnigentError: ``SUB_AGENT_UNRESOLVED`` for any non-mirror.
+        :raises OmnigentError: ``SUB_AGENT_UNRESOLVED`` for a session the
+            server reports is not a mirror; ``INTERNAL_ERROR`` (retryable)
+            when its metadata cannot be read.
         """
-        if (await _session_snapshot(session_id)).parent_owned:
+        snapshot = _session_snapshot_cache.get(session_id)
+        if snapshot is None or not snapshot.parent_owned:
+            _session_snapshot_cache.pop(session_id, None)
+            snapshot = await _session_snapshot(session_id)
+        if not snapshot.ok:
+            raise OmnigentError(
+                f"Could not read session {session_id!r} metadata to check its "
+                f"sub-agent {sub_agent_name!r} (HTTP {snapshot.status_code}); retry.",
+                code=ErrorCode.INTERNAL_ERROR,
+            )
+        if snapshot.parent_owned:
             return
         raise _sub_agent_unresolved_error(session_id, sub_agent_name, parent_entry)
 
@@ -3367,7 +3377,6 @@ def create_runner_app(
         sub_agent_name = body.sub_agent_name or await _recover_sub_agent_name(conversation_id)
         resolver_agent_id = body.agent_id or _session_agent_ids.get(conversation_id)
         resolver_cwd = await _session_runtime_cwd(conversation_id)
-        owner_spec_on_miss = await _is_transcript_mirror(conversation_id, sub_agent_name)
         try:
             effective_harness, spawn_env = await _resolve_harness_config(
                 resource_registry=resource_registry,
@@ -3378,7 +3387,7 @@ def create_runner_app(
                 harness_override=body.harness_override,
                 sub_agent_name=sub_agent_name,
                 cwd=resolver_cwd,
-                owner_spec_on_miss=owner_spec_on_miss,
+                on_unresolved_sub_agent=_reject_unresolved_sub_agent,
             )
             generator_spec = generator_spec_for_harness(effective_harness)
             if generator_spec is None:
@@ -3394,7 +3403,7 @@ def create_runner_app(
                     harness_override=resolver_harness,
                     sub_agent_name=sub_agent_name,
                     cwd=resolver_cwd,
-                    owner_spec_on_miss=owner_spec_on_miss,
+                    on_unresolved_sub_agent=_reject_unresolved_sub_agent,
                 )
                 if resolved_harness != resolver_harness:
                     return BackgroundSessionTitleResponse(status="unsupported")
@@ -3616,6 +3625,15 @@ def create_runner_app(
                     try:
                         await _reject_unresolved_sub_agent(session_id, _sa_name_assign, spec_entry)
                     except OmnigentError as exc:
+                        if exc.code != ErrorCode.SUB_AGENT_UNRESOLVED:
+                            # Mirror status unknown: a retry can still succeed.
+                            return JSONResponse(
+                                status_code=503,
+                                content={
+                                    "error": "spec_resolver_failed",
+                                    "detail": _spec_resolve_error_detail(exc),
+                                },
+                            )
                         # Keep the name so later turns refuse this child too.
                         _session_sub_agent_names[session_id] = _sa_name_assign
                         return JSONResponse(
@@ -7488,7 +7506,7 @@ def create_runner_app(
                     sub_agent_name=_sub_agent_name,
                     cwd=await _session_runtime_cwd(conv_id),
                     effective_spec_entry=_gated_session_spec_entry(conv_id, harness_name),
-                    owner_spec_on_miss=await _is_transcript_mirror(conv_id, _sub_agent_name),
+                    on_unresolved_sub_agent=_reject_unresolved_sub_agent,
                 )
                 harness_name, spawn_env = launch.harness, launch.spawn_env
                 selected_spec_entry = launch.spec_entry
@@ -10995,6 +11013,10 @@ def create_runner_app_from_env() -> FastAPI:
     return create_runner_app(server_client=server_client)
 
 
+# Decides a sub-agent lookup miss: (session_id, sub_agent_name, parent_entry).
+_UnresolvedSubAgentHandler = Callable[[str, str, object], Awaitable[None]]
+
+
 class SessionAgentMissingError(RuntimeError):
     """The session's agent no longer resolves (for example it was removed).
 
@@ -11014,7 +11036,7 @@ async def _resolve_harness_config(
     cwd: Path | None = None,
     resource_registry: SessionResourceRegistry | None = None,
     effective_spec_entry: _SpecEntry | None = None,
-    owner_spec_on_miss: bool = False,
+    on_unresolved_sub_agent: _UnresolvedSubAgentHandler | None = None,
 ) -> tuple[str, dict[str, str] | None]:
     """Resolve worker settings for callers that do not dispatch a conversation turn."""
     launch = await _resolve_harness_launch(
@@ -11027,7 +11049,7 @@ async def _resolve_harness_config(
         cwd=cwd,
         resource_registry=resource_registry,
         effective_spec_entry=effective_spec_entry,
-        owner_spec_on_miss=owner_spec_on_miss,
+        on_unresolved_sub_agent=on_unresolved_sub_agent,
     )
     return launch.harness, launch.spawn_env
 
@@ -11043,7 +11065,7 @@ async def _resolve_harness_launch(
     cwd: Path | None = None,
     resource_registry: SessionResourceRegistry | None = None,
     effective_spec_entry: _SpecEntry | None = None,
-    owner_spec_on_miss: bool = False,
+    on_unresolved_sub_agent: _UnresolvedSubAgentHandler | None = None,
 ) -> _HarnessLaunch:
     """Resolve harness type + spawn-env from the agent spec.
 
@@ -11067,8 +11089,9 @@ async def _resolve_harness_launch(
         parent's. ``None`` for top-level sessions.
     :param cwd: Runtime working directory for harnesses that need it.
     :param effective_spec_entry: Trusted selected spec with launch transforms applied.
-    :param owner_spec_on_miss: ``True`` for a native/ACP transcript mirror,
-        whose display name never resolves and keeps its owner's spec.
+    :param on_unresolved_sub_agent: Decides a *sub_agent_name* miss: returns
+        to keep the resolved spec (a native/ACP transcript mirror) or raises.
+        ``None`` always refuses the miss.
     :returns: Selected harness, spawn environment, and the gated spec that owns them.
     :raises RuntimeError: When a spec_resolver is configured but the spec
         cannot be resolved. Callers catch this to surface a clean error
@@ -11097,8 +11120,9 @@ async def _resolve_harness_launch(
                     spec_entry, sub_agent_name
                 )
                 if sub_entry is None:
-                    if not owner_spec_on_miss:
+                    if on_unresolved_sub_agent is None or session_id is None:
                         raise _sub_agent_unresolved_error(session_id, sub_agent_name, spec_entry)
+                    await on_unresolved_sub_agent(session_id, sub_agent_name, spec_entry)
                 else:
                     sub_spec = _unwrap_resolved_spec(sub_entry)
                     needs_start_gate = needs_start_gate or sub_spec is not spec
