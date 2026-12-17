@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import logging
 import uuid
@@ -35,10 +36,11 @@ from sqlalchemy import (
     tuple_,
     update,
 )
-from sqlalchemy.engine import CursorResult, Row
+from sqlalchemy.engine import CursorResult, Dialect, Row
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import QueryableAttribute, Session, load_only
 from sqlalchemy.orm.attributes import flag_modified
+from sqlalchemy.sql.elements import TextClause
 
 from omnigent._wrapper_labels import UI_MODE_LABEL_KEY, WRAPPER_LABEL_KEY
 from omnigent.db.account_authority import AccountAuthority, require_active_account
@@ -1194,6 +1196,10 @@ _BULK_VALUE_ESCAPE_HEADROOM = 2
 # Flat per-value estimate covering quoting, separators, the column names a
 # row repeats, and non-text values (ints, enum codes) bound per row.
 _BULK_VALUE_OVERHEAD_BYTES = 32
+# Multi-row INSERT statements kept per (dialect, rows per statement). A fork
+# reuses the full-chunk statement for every chunk but its last and any split
+# by the byte budget, so a few entries cover nearly every chunk.
+_BULK_INSERT_STATEMENT_CACHE_SIZE = 8
 
 
 def _bulk_insert_max_rows(dialect_name: str, column_count: int) -> int:
@@ -1268,7 +1274,9 @@ def _bulk_insert_conversation_items(session: Session, rows: list[dict[str, Any]]
     Persist conversation-item rows via chunked multi-row INSERT statements.
 
     Explicit multi-VALUES INSERTs keep the copy batched even when a SQL
-    comment prefix makes the driver skip its executemany rewriting. Chunks
+    comment prefix makes the driver skip its executemany rewriting. Each
+    statement comes from :func:`_multi_row_item_insert`, so it compiles once
+    per chunk size rather than once per chunk. Chunks
     are split by the dialect's bind and byte budgets (see
     :func:`_bulk_insert_max_rows` and :func:`_bulk_insert_budget_bytes`),
     with each row's contribution estimated conservatively
@@ -1278,27 +1286,74 @@ def _bulk_insert_conversation_items(session: Session, rows: list[dict[str, Any]]
 
     :param session: Active SQLAlchemy session (one fork transaction).
     :param rows: Pre-built item value dicts keyed by mapped table column.
-        An unknown key fails statement compilation loudly instead of being
-        silently dropped.
+        A missing or unknown key fails loudly instead of being silently
+        dropped.
     """
     if not rows:
         return
-    column_count = len(SqlConversationItem.__table__.columns)
-    dialect_name = session.get_bind().dialect.name
-    max_rows = _bulk_insert_max_rows(dialect_name, column_count)
-    budget_bytes = _bulk_insert_budget_bytes(session, dialect_name)
+    column_names = tuple(column.name for column in SqlConversationItem.__table__.columns)
+    dialect = session.get_bind().dialect
+    max_rows = _bulk_insert_max_rows(dialect.name, len(column_names))
+    budget_bytes = _bulk_insert_budget_bytes(session, dialect.name)
+
+    def flush(chunk: list[dict[str, Any]]) -> None:
+        params: dict[str, Any] = {}
+        for index, row in enumerate(chunk):
+            if len(row) != len(column_names):
+                unknown = sorted(set(row) - set(column_names))
+                raise ValueError(f"conversation item row has unknown columns: {unknown}")
+            for name in column_names:
+                params[f"r{index}_{name}"] = row[name]
+        session.execute(_multi_row_item_insert(dialect, len(chunk)), params)
+
     chunk: list[dict[str, Any]] = []
     chunk_bytes = 0
     for row in rows:
         row_bytes = _estimated_row_bytes(row)
         if chunk and (len(chunk) >= max_rows or chunk_bytes + row_bytes > budget_bytes):
-            session.execute(insert(SqlConversationItem).values(chunk))
+            flush(chunk)
             chunk = []
             chunk_bytes = 0
         chunk.append(row)
         chunk_bytes += row_bytes
     if chunk:
-        session.execute(insert(SqlConversationItem).values(chunk))
+        flush(chunk)
+
+
+@functools.lru_cache(maxsize=_BULK_INSERT_STATEMENT_CACHE_SIZE)
+def _multi_row_item_insert(dialect: Dialect, row_count: int) -> TextClause:
+    """
+    One reusable INSERT of *row_count* conversation-item rows.
+
+    SQLAlchemy never caches the compiled form of ``insert().values([...])``
+    with several rows, so building one per chunk compiled about 1,000 bound
+    parameters each time: most of a long fork's CPU, all of it holding the
+    GIL. A :func:`text` statement with typed bind parameters caches like any
+    other, so a fork compiles each chunk size once per process. The columns'
+    own types still process every value (e.g. the 16-byte uuid columns), and
+    SQLAlchemy renders the dialect's paramstyle.
+
+    :param dialect: The session's dialect; it quotes the table and columns.
+    :param row_count: Rows the statement inserts, at least 1.
+    :returns: A statement binding ``r<row>_<column>`` for every row and column.
+    """
+    table = SqlConversationItem.__table__
+    quote = dialect.identifier_preparer.quote
+    column_list = ", ".join(quote(column.name) for column in table.columns)
+    groups = ", ".join(
+        "(" + ", ".join(f":r{index}_{column.name}" for column in table.columns) + ")"
+        for index in range(row_count)
+    )
+    return text(
+        f"INSERT INTO {dialect.identifier_preparer.format_table(table)} "
+        f"({column_list}) VALUES {groups}"
+    ).bindparams(
+        *(
+            bindparam(f"r{index}_{column.name}", type_=column.type)
+            for index in range(row_count)
+            for column in table.columns
+        )
+    )
 
 
 def _to_item(row: SqlConversationItem | Row[Any], data_json: str) -> ConversationItem:
@@ -8990,9 +9045,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                 truncated = True
 
             # Copy items ordered by position so the fork preserves
-            # the original chronological order.
+            # the original chronological order. Plain column rows, not ORM
+            # entities: the copy only reads them, and a long history's
+            # entities and identity map are GC-tracked churn on a thread that
+            # holds the GIL.
             items_query = (
-                select(SqlConversationItem)
+                select(*SqlConversationItem.__table__.columns)
                 .where(
                     SqlConversationItem.workspace_id == current_workspace_id(),
                     SqlConversationItem.conversation_id == source_conversation_id,
@@ -9008,7 +9066,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 # the read peaks at the rows' own size. PyMySQL builds rows as it reads,
                 # so it keeps its default cursor.
                 items_query = items_query.execution_options(stream_results=True)
-            source_items = session.execute(items_query).scalars().all() if copy_items else []
+            source_items = session.execute(items_query).all() if copy_items else []
             # The fork carries the journal its history wrote: all of it, or for a
             # truncated fork what was written by its last copied item. A side chat
             # is about the session, not a continuation, so it starts with none, as

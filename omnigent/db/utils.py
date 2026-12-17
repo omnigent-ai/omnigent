@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from sqlalchemy.engine.interfaces import DBAPICursor, ExecutionContext
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import SingletonThreadPool, StaticPool
+from sqlalchemy.sql.elements import TextClause
 
 from omnigent.db.cockroachdb import (
     _crdb_server_version,
@@ -1658,20 +1659,26 @@ def insert_fts_bulk(
     _CHUNK_SIZE = 300
     for chunk_start in range(0, len(rows), _CHUNK_SIZE):
         chunk = rows[chunk_start : chunk_start + _CHUNK_SIZE]
-        placeholders = ", ".join(f"(:item_id_{i}, :cid_{i}, :st_{i})" for i in range(len(chunk)))
         params: dict[str, str] = {}
         for i, (item_id, conversation_id, search_text) in enumerate(chunk):
             params[f"item_id_{i}"] = item_id
             params[f"cid_{i}"] = conversation_id
             params[f"st_{i}"] = search_text
-        session.execute(
-            text(
-                f"INSERT INTO {_FTS_TABLE}"
-                f"(item_id, conversation_id, search_text) "
-                f"VALUES {placeholders}"
-            ),
-            params,
-        )
+        session.execute(_fts_multi_row_insert(len(chunk)), params)
+
+
+@functools.lru_cache(maxsize=8)
+def _fts_multi_row_insert(row_count: int) -> TextClause:
+    """One reusable FTS INSERT of *row_count* rows.
+
+    Building ``text()`` parses its bind names into new parameter objects, so a
+    fresh statement per chunk cost a long fork tens of milliseconds of GIL
+    time; a full chunk's statement is now built once per process.
+    """
+    placeholders = ", ".join(f"(:item_id_{i}, :cid_{i}, :st_{i})" for i in range(row_count))
+    return text(
+        f"INSERT INTO {_FTS_TABLE}(item_id, conversation_id, search_text) VALUES {placeholders}"
+    )
 
 
 def delete_fts_by_conversation(session: Session, conversation_id: str) -> None:
