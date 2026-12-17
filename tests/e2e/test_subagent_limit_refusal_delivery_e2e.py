@@ -66,7 +66,12 @@ pytestmark = [
 
 _CHILD_RESULT = "OWNER_LIMIT_CHILD_RESULT"
 _RECOVERED = "Read the recovered child result after the owner freed a sandbox."
-# How long past the first refusal to wait, so any timed re-POST would have arrived.
+# The mock LLM holds the child's reply on this gate until the refusal is in place.
+_CHILD_GATE = "owner-limit-child-reply"
+# How long past the first refusal to watch for a re-POST. The wake's own retries
+# (``_WAKE_POST_MAX_ATTEMPTS`` = 3, backoff 0.5 s then 1 s) land within about 1.5 s,
+# and the paced 2/5/10/30 s rounds run only after a reconnect, which this window
+# doesn't include. So the window covers every re-POST the runner could send here.
 _QUIET_AFTER_REFUSAL_S = 15.0
 
 
@@ -113,6 +118,19 @@ def _session_items(client: httpx.Client, session_id: str) -> list[dict[str, obje
     )
     response.raise_for_status()
     return response.json()["data"]
+
+
+def _child_reply_pending(mock_llm_server_url: str) -> bool:
+    """Whether the child's model request is waiting on its gate.
+
+    Only the child's reply is gated, so any pending gate is the child's.
+
+    :param mock_llm_server_url: Mock Responses API base URL.
+    :returns: ``True`` once the child's request is blocked on the gate.
+    """
+    response = httpx.get(f"{mock_llm_server_url}/gate/pending", timeout=5.0)
+    response.raise_for_status()
+    return bool(response.json().get("pending"))
 
 
 def _status(client: httpx.Client, session_id: str) -> object:
@@ -279,10 +297,10 @@ def test_child_result_survives_an_owner_limit_refused_wake_and_is_delivered_once
         ],
         key=parent_model,
     )
-    # The child holds its reply, so the refusal is in place before the child finishes.
+    # The child's reply waits on a gate, so the refusal is in place before the child finishes.
     configure_mock_llm(
         mock_llm_server_url,
-        [{"text": _CHILD_RESULT, "delay": 20}],
+        [{"text": _CHILD_RESULT, "block": True, "gate": _CHILD_GATE}],
         key=child_model,
     )
 
@@ -305,8 +323,12 @@ def test_child_result_survives_an_owner_limit_refused_wake_and_is_delivered_once
     )
     # Held only once the dispatch turn is over: the proxy refuses every runner POST to the
     # parent's events, and the turn's own bookkeeping needs those to succeed. The child is
-    # still running (its reply is delayed), so its wake is the one that gets refused.
+    # still waiting on its gated reply, so its wake is the one that gets refused.
     proxy.hold(parent_id)
+    poll_until(lambda: _child_reply_pending(mock_llm_server_url), timeout_s=120)
+    httpx.post(
+        f"{mock_llm_server_url}/gate/release", params={"gate": _CHILD_GATE}, timeout=5.0
+    ).raise_for_status()
 
     # The child finishes and its wake is refused with the owner-limit 409.
     try:
