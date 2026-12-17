@@ -12,7 +12,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import userEvent from "@testing-library/user-event";
 import { type ReactNode, type RefObject, useEffect } from "react";
 import { MemoryRouter } from "react-router-dom";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { toast } from "sonner";
 import * as sessionsApi from "@/lib/sessionsApi";
 import * as identity from "@/lib/identity";
@@ -3785,19 +3785,40 @@ describe("WorkspacePanel desktop menu commands", () => {
     expect(onHide).toHaveBeenCalledTimes(1);
   });
 
-  it("passes Close on when focus is outside the rail and its browser view", () => {
+  it("owns Close on the tool strip but passes it on from the composer or another browser view", () => {
+    const host = document.body.appendChild(document.createElement("div"));
+    onTestFinished(() => host.remove());
     const onClose = vi.fn();
     const { onCloseFile, onHide } = renderWorkspace({
+      toolStripHost: host,
       openFiles: ["src/a.ts"],
       selectedFilePath: "src/a.ts",
     });
     // A lower-priority handler, as AppShell registers, receives what the rail declines.
     renderHook(() => useDesktopCommand("close", onClose));
 
+    const files = within(host).getByRole("button", { name: "Files", pressed: true });
+    act(() => files.focus());
+    expect(files).toHaveFocus();
     close("browser-tab:another-session:tab");
     expect(onCloseFile).not.toHaveBeenCalled();
     expect(onHide).not.toHaveBeenCalled();
     expect(onClose).toHaveBeenCalledTimes(1);
+
+    const originalUrl = window.location.href;
+    onTestFinished(() => window.history.replaceState(null, "", originalUrl));
+    window.history.replaceState(null, "", "/c/conv_ws");
+    onClose.mockImplementation(() => window.history.replaceState(null, "", "/"));
+    act(() => close());
+    expect(onCloseFile).toHaveBeenCalledWith("src/a.ts");
+    expect(window.location.pathname).toBe("/c/conv_ws");
+
+    const composer = render(<textarea />).getByRole("textbox");
+    act(() => composer.focus());
+    expect(composer).toHaveFocus();
+    act(() => close());
+    expect(window.location.pathname).toBe("/");
+    expect(onCloseFile).toHaveBeenCalledTimes(1);
   });
 
   it("ignores Close while the workspace is still starting", () => {
