@@ -1053,7 +1053,7 @@ def test_project_agent_pages_and_promotions_keep_ordinary_reads_unchanged(
     first, second = in_project("first"), in_project("second")
     in_project("elsewhere", other_project)
     in_project("bobs", owner="bob@example.com")
-    role_agent = in_project("role-agent", description="Factory role agent: Reviewer")
+    role_agent = in_project("role-agent", description="Factory role agent")
     assert (first.project_id, personal.project_id) == (project, None)
 
     page = agent_store.list_project_agents(_OWNER, project, limit=1)

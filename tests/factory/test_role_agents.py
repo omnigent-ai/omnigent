@@ -14,7 +14,7 @@ import pytest
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import identities, project_agents
 from omnigent.factory.access import FactoryCaller
-from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+from omnigent.factory.identity_store import IDENTITY_MAX_COUNT, LEAD_IDENTITY_UUID
 from omnigent.factory.role_agents import MINTED_AGENT_MARKER, is_minted_role_agent, mint_lead_agent
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.share_provider import SqlProjectShareProvider
@@ -161,23 +161,64 @@ def test_a_chosen_agent_stays_by_reference(board: Any) -> None:
     assert chosen_id in personal
 
 
-def test_a_failed_create_leaves_the_minted_agent_behind(board: Any) -> None:
-    """A published agent is selectable, so a failed create never takes it back."""
-    factory, project_id, agents, _artifacts, default = board
+def test_a_rejected_create_allocates_no_agent_and_a_failed_one_rolls_back(
+    board: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A create the store is sure to refuse spends no bundle copy, and one that
+    fails after validation persists neither its role nor its agent row."""
+    factory, project_id, agents, artifacts, default = board
     owner = _caller(factory, project_id)
     first = _role(factory, owner, "PM")
     before = {item.id for item in agents.list_project_agents(OWNER, project_id).data}
-    with pytest.raises(OmnigentError) as taken:
+    recorder = _CountingArtifacts(artifacts)
+    factory.artifact_store = recorder
+    source = agents.get(default)
+    assert source is not None
+
+    def _project_agents() -> set[str]:
+        return {item.id for item in agents.list_project_agents(OWNER, project_id).data}
+
+    # The reserved Lead name, a duplicate name and a full project are all refused
+    # before the default's bundle is even read: no copy, no agent row.
+    with pytest.raises(OmnigentError) as reserved:
+        _role(factory, owner, "Lead")
+    assert reserved.value.code == ErrorCode.INVALID_INPUT
+    with pytest.raises(OmnigentError) as duplicate:
         _role(factory, owner, "pm")
-    assert taken.value.code == ErrorCode.ALREADY_EXISTS
-    # The role wasn't created, but its minted agent stays: someone may already
-    # have found it in the project's list and chosen it.
-    after = {item.id for item in agents.list_project_agents(OWNER, project_id).data}
-    orphaned = after - before
-    assert len(orphaned) == 1
-    assert agents.get_for_factory(next(iter(orphaned))).description is not None
+    assert duplicate.value.code == ErrorCode.ALREADY_EXISTS
+
+    # A create that fails after validation — inside the write transaction, past
+    # the locked checks — persists neither its role nor its agent row; only its
+    # bundle copy stays behind, which nothing references.
+    from omnigent.factory import identity_store
+
+    def refuse(session: Any) -> None:
+        raise RuntimeError("forced failure past the checks")
+
+    monkeypatch.setattr(identity_store, "flush_envelope_rows", refuse)
+    with pytest.raises(RuntimeError, match="forced failure"):
+        _role(factory, owner, "Broken")
+    monkeypatch.undo()
+    names = {identity.name for identity in factory.identities.list_identities(project_id).items}
+    assert "Broken" not in names
+    assert _project_agents() == before
+    assert recorder.reads[source.bundle_location] == 1  # the failed create did read
+    assert sum(recorder.puts.values()) == 1  # and copy, before its row rolled back
+
+    # So does a full project: no slot, no copy, no agent row.
+    remaining = IDENTITY_MAX_COUNT - 1  # PM holds a slot; the Lead's doesn't count
+    for i in range(remaining):
+        _role(factory, owner, f"Fill {i}")
+    with pytest.raises(OmnigentError) as full:
+        _role(factory, owner, "Overflow")
+    assert full.value.code == ErrorCode.INVALID_INPUT and "at most" in str(full.value)
+    # One read and one copy per accepted create; the refused ones spent none.
+    assert recorder.reads[source.bundle_location] == remaining + 1
+    assert sum(recorder.puts.values()) == remaining + 1
+    filled = _project_agents()
+    assert len(filled) == len(before) + remaining
     personal = {item.id for item in agents.list_user_agents(OWNER).data}
-    assert not orphaned & personal
+    assert not (filled - before) & personal
     # Nothing else was disturbed.
     assert agents.get(default) is not None
     assert agents.get(first["agent_id"]) is not None
@@ -359,17 +400,19 @@ def test_a_lead_claim_yields_to_a_concurrent_choice(board: Any) -> None:
 
 
 class _CountingArtifacts:
-    """An artifact store that counts each location's reads."""
+    """An artifact store that counts each location's reads and writes."""
 
     def __init__(self, inner: LocalArtifactStore) -> None:
         self._inner = inner
         self.reads: Counter[str] = Counter()
+        self.puts: Counter[str] = Counter()
 
     def get(self, key: str) -> bytes:
         self.reads[key] += 1
         return self._inner.get(key)
 
     def put(self, key: str, data: bytes) -> None:
+        self.puts[key] += 1
         self._inner.put(key, data)
 
 

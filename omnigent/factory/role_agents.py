@@ -10,12 +10,17 @@ starts. A server that can't hold project agents leaves the role's agent unset
 as before.
 
 A minted agent is never deleted on the role's behalf: the role's sessions stay
-in the project after it is gone, so its agent must outlive it — and not even a
-create that fails after minting takes its agent back, because a published
-agent is selectable the moment it lands. A retained minted agent is an
-ordinary project agent — listed with the project's agents, promotable,
-removable through the agent routes that already protect sessions — only the
-owner's personal lists keep it out.
+in the project after it is gone, so its agent must outlive it. A retained
+minted agent is an ordinary project agent — listed with the project's agents,
+promotable, removable through the agent routes that already protect sessions
+— only the owner's personal lists keep it out.
+
+A role's agent is prepared before its create runs — the default's bundle read
+once, checked, copied — and its row lands inside the create's own write
+transaction, after the locked checks: a create the store refuses, before the
+lock or under it, allocates no agent, leaving at most a bundle copy nothing
+references. The identity and agent stores share the Omnigent database, so both
+rows commit or neither does.
 """
 
 from __future__ import annotations
@@ -24,6 +29,7 @@ import logging
 import tarfile
 import tempfile
 import zlib
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -40,9 +46,12 @@ from omnigent.spec.tar_utils import ExtractionError
 
 _logger = logging.getLogger(__name__)
 
-# Minted role agents carry this marker in their description, which every agent
-# read already loads. It tells them apart from agents the owner forked into the
+# Minted role agents carry this marker, and only this marker, as their
+# description: it tells them apart from agents the owner forked into the
 # project without reading the deferred ``project_id`` column outside Factory.
+# No identity text is copied into the agent row — a different storage domain,
+# with no Factory encryption and reads by every project reader — so a name the
+# identity store redacts stays redacted everywhere.
 MINTED_AGENT_MARKER = "Factory role agent"
 
 
@@ -62,9 +71,16 @@ class RoleAgentSource(Protocol):
     def identities(self) -> Any: ...
 
 
-def minted_agent_description(role_name: str) -> str:
-    """The description that marks an agent as one Factory minted for *role_name*."""
-    return f"{MINTED_AGENT_MARKER}: {role_name}"
+@dataclass(frozen=True)
+class PreparedAgent:
+    """A minted agent with everything but its row: its bundle copy is already
+    stored, and the role's own create transaction inserts the row."""
+
+    agent_id: str
+    name: str
+    bundle_location: str
+    owner: str | None
+    description: str
 
 
 def is_minted_role_agent(agent: Agent) -> bool:
@@ -132,16 +148,16 @@ def _loads_like_the_copy(bundle: bytes) -> bool:
     return trusted == copied
 
 
-def mint_role_agent(factory: RoleAgentSource, project: Project, role_name: str) -> Agent | None:
-    """Copy the role's default agent into the project; ``None`` when this server can't.
+def _prepare(factory: RoleAgentSource, project: Project) -> PreparedAgent | None:
+    """Prepare a fresh agent for a new role: everything but its row.
 
     An operator-authored default is copied only when the copy loads its spec
     unchanged; otherwise the role keeps running the default itself, by
     reference. The bundle is read once, for that check and for the copy: role
-    creation runs on MCP hot paths. The copy is stored before the agent row, so
-    a failure below leaves at most an orphan blob, never a row pointing
-    nowhere. The copy doesn't follow later changes to the project's default or
-    to the source's own bundle.
+    creation runs on MCP hot paths. The copy is stored before any row exists,
+    so a create that never lands leaves at most an orphan blob, never a row
+    pointing nowhere. The copy doesn't follow later changes to the project's
+    default or to the source's own bundle.
     """
     source = default_role_agent(factory, project)
     store = factory.agent_store
@@ -152,29 +168,59 @@ def mint_role_agent(factory: RoleAgentSource, project: Project, role_name: str) 
     if source.operator_authored and not _loads_like_the_copy(bundle):
         _logger.info(
             "The default agent %s runs with operator settings its copies can't keep, "
-            "so the %s role keeps running it",
+            "so the role keeps running it",
             source.name,
-            role_name,
         )
         return None
     agent_id = generate_agent_id()
     location = copy_agent_bundle(artifact_store, source.bundle_location, agent_id, data=bundle)
-    return store.create_project_agent(
-        agent_id,
-        source.name,
-        location,
+    return PreparedAgent(
+        agent_id=agent_id,
+        name=source.name,
+        bundle_location=location,
         owner=agent_owner(project),
-        project_id=project.id,
-        description=minted_agent_description(role_name),
+        description=MINTED_AGENT_MARKER,
     )
 
 
-def minted_role_agent_id(factory: RoleAgentSource, project: Project, role_name: str) -> str | None:
-    """The id of a fresh agent for a new role, or ``None`` to keep inheriting."""
+def prepare_role_agent(factory: RoleAgentSource, project: Project) -> PreparedAgent | None:
+    """A prepared agent for a new role, or ``None`` for it to keep inheriting.
+
+    A preparation that fails outright leaves the role running the project's
+    default, as it always did when this server couldn't hold project agents.
+    """
     try:
-        agent = mint_role_agent(factory, project, role_name)
+        return _prepare(factory, project)
     except Exception:
-        _logger.warning("Could not give the %s role its own agent", role_name, exc_info=True)
+        _logger.warning("Could not prepare an agent for a new role", exc_info=True)
+        return None
+
+
+def mint_role_agent(factory: RoleAgentSource, project: Project) -> Agent | None:
+    """Store a fresh agent for a role that already exists, from its prepared copy.
+
+    The row lands in its own transaction, so a claim that loses to the owner's
+    concurrent choice (the Lead's mint) keeps it as a retained project agent.
+    """
+    prepared = _prepare(factory, project)
+    if prepared is None:
+        return None
+    return factory.agent_store.create_project_agent(
+        prepared.agent_id,
+        prepared.name,
+        prepared.bundle_location,
+        owner=prepared.owner,
+        project_id=project.id,
+        description=prepared.description,
+    )
+
+
+def minted_role_agent_id(factory: RoleAgentSource, project: Project) -> str | None:
+    """The id of a fresh agent for an existing role, or ``None`` to keep inheriting."""
+    try:
+        agent = mint_role_agent(factory, project)
+    except Exception:
+        _logger.warning("Could not give the role its own agent", exc_info=True)
         return None
     return agent.id if agent is not None else None
 
@@ -194,7 +240,7 @@ def mint_lead_agent(factory: RoleAgentSource, project: Project, actor_user_id: s
         lead = factory.identities.get_identity(project.id, LEAD_IDENTITY_UUID)
         if lead is None or lead.agent_id is not None:
             return
-        agent_id = minted_role_agent_id(factory, project, lead.name)
+        agent_id = minted_role_agent_id(factory, project)
         if agent_id is not None:
             factory.identities.update_identity(
                 project.id, lead.id, actor_user_id=actor_user_id, agent_id_if_unset=agent_id

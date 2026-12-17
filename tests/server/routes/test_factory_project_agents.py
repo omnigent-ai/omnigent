@@ -11,6 +11,7 @@ import pytest
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
+from omnigent.factory.role_agents import MINTED_AGENT_MARKER
 from omnigent.server.auth import LEVEL_MANAGE, LEVEL_READ
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
@@ -192,6 +193,41 @@ async def test_identities_run_personal_project_and_server_agents_and_inherit_oth
     assert started.status_code == 200, started.text
     session = await client.get(f"/v1/sessions/{started.json()['session_id']}", headers=HEADERS)
     assert session.json()["agent_id"] == used
+
+
+async def test_a_scanner_sensitive_role_name_never_reaches_the_projects_agents(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+) -> None:
+    """An agent-created role's name is redacted on the role, and its minted agent
+    carries only a fixed marker, so no project reader's listing holds the value."""
+    client = client_for("factory")
+    project_id, _identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    sensitive = "Deploy dapiAbCdEfGhIjKlMnOp"  # a token shape the scanner redacts
+    made = await client.post(
+        f"/v1/projects/{project_id}/identities",
+        json={"name": sensitive},
+        headers=_from_agent(db_uri, ALICE),
+    )
+    assert made.status_code == 200, made.text
+    role = made.json()
+    assert role["agent_id"] is not None and sensitive not in made.text
+    # The role row itself stores the redacted name, never the source value.
+    stored = SqlAlchemyProjectIdentityStore(db_uri).get_identity(project_id, role["id"])
+    assert stored is not None and "[REDACTED]" in stored.name and sensitive not in stored.name
+    # The agent row its create minted holds the fixed marker, and every persisted
+    # description of the project's agents is free of the value.
+    agents = SqlAlchemyAgentStore(db_uri)
+    minted = agents.get_for_factory(role["agent_id"])
+    assert minted is not None and minted.project_id == project_id
+    assert minted.description == MINTED_AGENT_MARKER
+    for agent in agents.list_project_agents(ALICE, project_id).data:
+        assert sensitive not in (agent.description or "")
+    # So does the listing a project reader reads.
+    _share(db_uri, project_id, LEVEL_READ)
+    listed = await client.get(f"/v1/projects/{project_id}/agents", headers=AS_BOB)
+    assert listed.status_code == 200, listed.text
+    assert sensitive not in listed.text
 
 
 async def test_the_owner_forks_agents_in_and_promotes_them_out_in_person(
