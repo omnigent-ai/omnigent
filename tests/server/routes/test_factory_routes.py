@@ -899,12 +899,22 @@ async def test_work_rules_settings_keep_authority_and_profile_history(
     project_id = await _project(client, db_uri)
     _share(db_uri, project_id, LEVEL_MANAGE)
     url = f"/v1/projects/{project_id}/factory/settings"
-    kinds = default_work_rules().document()["kinds"]
+    project_url = f"/v1/projects/{project_id}"
+    defaults = (await client.get(f"{project_url}/factory", headers=AS_ALICE)).json()["work_rules"]
+    assert defaults == default_work_rules().document()
+    config = (await client.get(project_url, headers=AS_ALICE)).json()["config"]
+    assert "work_rules" not in config["factory"]
+    kinds = defaults["kinds"]
+    kinds[0].update(name="Enhancement", file_by="owner", start={"instructions": "Plan first"})
+    kinds[0]["land"]["owner"]["requires"].append("risk-ok")
     document = {"format": 1, "kinds": [*kinds, {"id": "incident", "name": "Incident"}]}
     saved = await client.patch(url, json={"work_rules": document}, headers=AS_ALICE)
     assert saved.status_code == 200, saved.text
     rules = saved.json()["work_rules"]
+    assert rules["kinds"][:-1] == kinds
     assert rules["kinds"][-1]["land"]["non_owner"] is None
+    config["factory"]["work_rules"] = rules
+    assert (await client.get(project_url, headers=AS_ALICE)).json()["config"] == config
     assert (await client.get(url.removesuffix("/settings"), headers=AS_BOB)).json()[
         "work_rules"
     ] == rules

@@ -962,8 +962,26 @@ export async function setFactoryKpis(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ kpis, base_revision: baseRevision }),
   });
+  return readFactoryFormResponse(res);
+}
+
+export async function updateWorkRules(
+  projectId: string,
+  rules: FactoryWorkRules,
+): Promise<FactorySettings> {
+  const res = await authenticatedFetch(projectPath(projectId, "/factory/settings"), {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ work_rules: rules }),
+    // Replaying the entire registry later could overwrite a newer edit.
+    retryRateLimited: false,
+  });
+  return readFactoryFormResponse(res);
+}
+
+async function readFactoryFormResponse<T>(res: Response): Promise<T> {
   if (!res.ok) {
-    // KPI form validation uses FastAPI's structured detail rather than an error envelope.
+    // Form validation uses FastAPI's structured detail.
     if (res.status === 422) {
       const body = (await res
         .clone()
@@ -981,7 +999,7 @@ export async function setFactoryKpis(
     }
     throw await apiErrorFromResponse(res);
   }
-  return (await res.json()) as FactoryKpis;
+  return (await res.json()) as T;
 }
 
 /** The owner's opt-in state; an off or unavailable Factory project reads as absent. */

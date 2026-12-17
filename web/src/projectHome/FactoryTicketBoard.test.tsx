@@ -30,6 +30,7 @@ import {
   factorySharesKey,
   type FactorySettings,
   type FactorySpend,
+  type FactoryWorkRules,
   type TicketGroupLane,
 } from "@/lib/factoryApi";
 import { useProjectFolderMenu } from "@/shell/Sidebar";
@@ -12913,6 +12914,7 @@ describe("Rules contents", () => {
           ? [
               "Edit mandate",
               "Edit stages",
+              ...(owner ? ["Edit work rules"] : []),
               "Edit team and routing",
               "Edit access",
               ...(owner ? ["Edit board readers"] : []),
@@ -13110,6 +13112,121 @@ describe("Rules contents", () => {
     }
     client.clear();
   }
+
+  it("saves only the owner's work rules, retaining refused drafts and the full registry across reload", async () => {
+    const project = `/v1/projects/${PROJECT_ID}`;
+    const entry = "/projects/Payments?tab=rules&rules_section=approvals";
+    const owner = { allowed: true, requires: ["approved"] };
+    const feature = {
+      id: "feature",
+      name: "Feature",
+      file_by: "existing_editors",
+      start: { instructions: "", extra: true },
+      land: { owner, non_owner: { allowed: true, requires: ["approved", "product-ok"] } },
+    };
+    const defaults = { format: 1, kinds: [feature], extra: "keep" };
+    let saved: FactoryWorkRules | undefined;
+    let refuse = true;
+    const recorded = serve({
+      owned: true,
+      level: LEVEL_MANAGE,
+      betaAvailable: true,
+      extraSettings: () => ({ work_rules: saved ?? defaults }),
+      override(method, path, body) {
+        if (path === project)
+          return [200, { config: { factory: { enabled: true, work_rules: saved } } }];
+        if (method === "PATCH" && path === `${project}/factory/settings`) {
+          if (refuse) return [422, { detail: [{ msg: "Shorten the instructions" }] }];
+          saved = (body as { work_rules: FactoryWorkRules }).work_rules;
+          return [
+            200,
+            {
+              enabled: true,
+              beta_available: true,
+              permission_level: LEVEL_MANAGE,
+              stages: { stages: [] },
+              mandate: "",
+              work_rules: saved,
+            },
+          ];
+        }
+        return serveLead(method, path);
+      },
+    });
+    const writes = () =>
+      recorded.filter(({ method }) => method === "PATCH").map(({ body }) => body);
+    const rules = () =>
+      within(screen.getByRole("region", { name: "Ticket kinds and configured work rules" }));
+    const click = (name: string) => fireEvent.click(rules().getByRole("button", { name }));
+    const change = (name: string, value: string) =>
+      fireEvent.change(rules().getByLabelText(name), { target: { value } });
+    const client = renderHome(true, entry);
+    await screen.findByText(/Backend defaults/);
+    click("Edit work rules");
+    expect(rules().getByRole("button", { name: "Save work rules" })).toBeDisabled();
+    change("Kind name", "Discard");
+    click("Cancel");
+    expect(writes()).toEqual([]);
+    click("Edit work rules");
+    expect(rules().getByLabelText("Kind name")).toHaveValue("Feature");
+    const landing = within(rules().getByRole("group", { name: "Non-owner landing" }));
+    expect(landing.getByRole("checkbox", { name: "Review" })).toBeDisabled();
+    expect(landing.getByRole("checkbox", { name: "Product approval" })).toBeDisabled();
+    fireEvent.click(landing.getByRole("checkbox", { name: "Risk approval" }));
+    change("Non-owner landing", "blocked");
+    fireEvent.click(rules().getByRole("checkbox", { name: "Owner-only filing" }));
+    change("Kind name", "Enhancement");
+    change("Start guidance", "Plan first");
+    click("Save work rules");
+    expect(await rules().findByRole("alert")).toHaveTextContent("Shorten the instructions");
+    expect(rules().getByLabelText("Start guidance")).toHaveValue("Plan first");
+    refuse = false;
+    change("Start guidance", "Plan");
+    click("Save work rules");
+    await rules().findByText("Saved project rules");
+    const updated = {
+      ...feature,
+      name: "Enhancement",
+      file_by: "owner",
+      start: { ...feature.start, instructions: "Plan" },
+      land: {
+        owner,
+        non_owner: { allowed: false, requires: ["approved", "product-ok", "risk-ok"] },
+      },
+    };
+    expect(writes()[1]).toEqual({ work_rules: { ...defaults, kinds: [updated] } });
+    cleanup();
+    client.clear();
+    renderHome(true, entry);
+    await screen.findByText("Saved project rules");
+    click("Edit work rules");
+    expect(rules().getByLabelText("Kind name")).toHaveValue("Enhancement");
+    expect(rules().getByLabelText("Non-owner landing")).toBeDisabled();
+    expect(rules().getByRole("checkbox", { name: "Owner-only filing" })).toBeDisabled();
+    change("Ticket kind", "1");
+    change("Kind ID", "feature");
+    expect(rules().getByRole("alert")).toHaveTextContent("already registered");
+    expect(rules().getByRole("button", { name: "Save work rules" })).toBeDisabled();
+    change("Kind ID", "incident");
+    change("Kind name", "Incident");
+    change("Owner landing", "blocked");
+    change("Non-owner landing", "allowed");
+    click("Save work rules");
+    await rules().findByRole("heading", { name: /Incident/ });
+    expect(writes()[2]).toEqual({
+      work_rules: {
+        ...defaults,
+        kinds: [
+          updated,
+          {
+            id: "incident",
+            name: "Incident",
+            land: { owner: { ...owner, allowed: false }, non_owner: owner },
+          },
+        ],
+      },
+    });
+  });
 
   it.each(rows)("keeps Rules truthful and edits permission-gated: %j", (row) => checkRules(row));
 
