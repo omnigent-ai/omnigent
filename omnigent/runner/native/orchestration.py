@@ -855,6 +855,8 @@ class _CodexNativeLaunchConfig:
     #: The session is a child whose replies its parent receives, so one-time user
     #: offers are left to top-level sessions.
     has_parent: bool = False
+    #: Server-owned session labels from the init snapshot.
+    labels: Mapping[str, str] | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -903,6 +905,7 @@ class _PiNativeLaunchConfig:
     model_override: str | None = None
     reasoning_effort: str | None = None
     native_usage_baseline: dict[str, int | float] | None = None
+    labels: Mapping[str, str] | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1583,6 +1586,7 @@ async def _pi_native_launch_config(
         if isinstance(reasoning_effort, str) and reasoning_effort
         else None,
         native_usage_baseline=native_usage_baseline,
+        labels=labels if isinstance(labels, dict) else None,
     )
 
 
@@ -1755,6 +1759,7 @@ async def _codex_native_launch_config(
         reasoning_effort=reasoning_effort,
         bridge_id=bridge_id,
         has_parent=bool(snapshot.get("parent_session_id")),
+        labels=labels if isinstance(labels, dict) else None,
     )
 
 
@@ -3165,6 +3170,7 @@ async def _auto_create_pi_terminal(
         session_id,
         workspace=workspace,
         memory_suppressed=memory_preference is not False,
+        session_labels=launch_config.labels,
     )
     instructions_path = write_agent_instructions(bridge_dir, startup_instructions)
     provider_args: list[str] = []
@@ -6290,6 +6296,7 @@ async def _auto_create_codex_terminal(
         session_id,
         workspace=workspace,
         memory_suppressed=memory_preference is not False,
+        session_labels=launch_config.labels,
     )
     # Decided before the instructions are composed, since the offer goes into them.
     try:
@@ -6312,6 +6319,7 @@ async def _auto_create_codex_terminal(
         workspace=workspace,
         memory_suppressed=memory_preference is not False,
         memory_guidance_task=_codex_memory_guidance_task,
+        session_labels=launch_config.labels,
     )
     # SDK initialization can block on DNS/auth before model discovery times out.
     # Keep it off the runner loop so heartbeats and other sessions can progress.
@@ -7712,6 +7720,7 @@ async def _auto_create_antigravity_terminal(
         session_id,
         workspace=workspace,
         memory_suppressed=memory_preference is not False,
+        session_labels=labels if isinstance(labels, dict) else None,
     )
     try:
         await asyncio.to_thread(write_agent_instructions, bridge_dir, startup_instructions)
@@ -8451,6 +8460,7 @@ async def _native_startup_instructions(
     workspace: str | Path | None = None,
     memory_suppressed: bool = False,
     memory_guidance_task: asyncio.Task[str | None] | None = None,
+    session_labels: Mapping[str, str] | None = None,
 ) -> str:
     """
     Compose a native harness's startup instructions, including long-term memory.
@@ -8468,6 +8478,8 @@ async def _native_startup_instructions(
         in the memory guidance.
     :param memory_guidance_task: A task from :func:`_start_memory_guidance_prefetch`
         for this launch, awaited instead of reading the memory index again.
+    :param session_labels: Server-owned labels for *session_id*, used to detect
+        Factory role sessions for scoped memory startup indices.
     :returns: The joined text.
     """
     if memory_suppressed:
@@ -8480,6 +8492,7 @@ async def _native_startup_instructions(
             session_id,
             _memory_skill_spec(agent_spec, False),
             workspace=workspace,
+            session_labels=session_labels,
         )
     parts = [
         _native_startup_instructions_from_spec(agent_spec),
@@ -8497,6 +8510,7 @@ def _start_memory_guidance_prefetch(
     *,
     workspace: str | Path | None,
     memory_suppressed: bool,
+    session_labels: Mapping[str, str] | None = None,
 ) -> asyncio.Task[str | None] | None:
     """
     Start reading the memory index so it overlaps the launch's other server reads.
@@ -8511,6 +8525,8 @@ def _start_memory_guidance_prefetch(
     :param session_id: The session being launched.
     :param workspace: The session's working directory.
     :param memory_suppressed: Whether the launch leaves memory out.
+    :param session_labels: Server-owned labels for *session_id*, used to detect
+        Factory role sessions for scoped memory startup indices.
     :returns: The task, or ``None`` when the launch has no memory index.
     """
     if memory_suppressed or server_client is None:
@@ -8521,6 +8537,7 @@ def _start_memory_guidance_prefetch(
             session_id,
             _memory_skill_spec(agent_spec, False),
             workspace=workspace,
+            session_labels=session_labels,
         )
     )
 
@@ -10993,6 +11010,10 @@ async def _auto_create_claude_terminal(
         # Its dead-owner cleanup also reclaims these generated skill links.
         bundle_dir = bridge_dir / "skill-bundle"
     spec = _unwrap_resolved_spec(agent_spec)
+    # The labels come from the init envelope, or from the launch metadata's own read.
+    claude_labels = (
+        session_init.snapshot.labels if session_init is not None else launch_metadata.labels
+    )
     memory_opted_out = await _session_memory_opted_out(agent_spec, server_client, session_id)
     memory_guidance_task = _start_memory_guidance_prefetch(
         agent_spec,
@@ -11000,6 +11021,7 @@ async def _auto_create_claude_terminal(
         session_id,
         workspace=workspace,
         memory_suppressed=memory_opted_out is not False,
+        session_labels=claude_labels,
     )
     try:
         # Every fresh launch, a re-ensure after its pane exited included, links the
@@ -11111,10 +11133,6 @@ async def _auto_create_claude_terminal(
             if offer_claim is not None:
                 release_claude_memory_import_offer(*offer_claim)
 
-        # The labels come from the init envelope, or from the launch metadata's own read.
-        claude_labels = (
-            session_init.snapshot.labels if session_init is not None else launch_metadata.labels
-        )
         claude_window = auto_compact_window_for_launch(
             claude_labels,
             requested_window=auto_compact_window,
@@ -11132,6 +11150,7 @@ async def _auto_create_claude_terminal(
         workspace=workspace,
         memory_suppressed=memory_opted_out is not False,
         memory_guidance_task=memory_guidance_task,
+        session_labels=claude_labels,
     )
     given_project_instructions = latest_session_instructions(session_id)
     claude_args = augment_claude_args(

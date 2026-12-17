@@ -79,12 +79,32 @@ authenticated request; neither the agent nor the request body can name another
 owner. In single-user mode every session shares the `local` user's memory.
 
 A Factory role's session can also pass `scope` to a memory tool. `project` is the
-project's shared memory: its Lead writes it, and every role reads it. `agent` is
-the memory of the role's own agent, shared by every project that runs that agent.
-The server takes the project, role and agent from the calling session, never from
-the request. A role without an agent of its own has no agent memory. Scoped calls
-need `OMNIGENT_FEATURES=factory_memory` as well as `memory`; without `scope`, the
-tools behave as above.
+project's shared memory: its Lead writes it, and every role reads it. Other roles
+record project facts they discover under "Learned" in their handoff so the Lead can
+decide what to save. `agent` is the memory of the role's own agent, shared by every
+project that runs that agent, where each agent saves reusable techniques. The server
+takes the project, role and agent from the calling session, never from the request.
+A role without an agent of its own has no agent memory. Scoped calls need
+`OMNIGENT_FEATURES=factory_memory` as well as `memory`; without `scope`, the tools
+behave as above.
+
+When a Factory role session starts on a server with `factory_memory` on, its startup
+memory note explains these scopes and lists `project` and `agent` entries separately
+alongside user memory, each section labeled by scope. If a scope is unavailable for
+that session (a role with no own agent, a shared project, or `factory_memory` off),
+only that scope's section is omitted; the user section is unaffected.
+
+When `factory_memory` is on and the memory backend supports search,
+`omnigent_factory__ticket_get` also searches `project` and `agent` memory using the
+ticket's title and summary and returns the top matching entries under
+`relevant_memory`, labeled by scope (never user memory, never on the human HTTP
+route, and omitted for shared projects or unavailable scopes).
+
+With `factory_memory` on, Factory role sessions currently see both the builtin
+`memory_*` tools (with `scope`) and the Factory beta memory tools
+(`omnigent_factory__memory_*`). The beta tools still back per-role working-state
+checkpoints and the project memory panel; folding them into one tool family is a
+follow-up.
 
 The memory tools are refused in a session that is shared with anyone who can add
 input (an `EDIT` grant or higher), because the collaborator's turns would run

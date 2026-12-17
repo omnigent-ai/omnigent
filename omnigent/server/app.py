@@ -4009,6 +4009,7 @@ def create_app(
     app.state.space_sharing_available = lambda: (
         app.state.spaces_available() and app.state.feature_flags.enabled(Feature.SPACE_SHARING)
     )
+    app.state.memory_store = memory_store
     app.state.memory_available = lambda: (
         memory_store is not None and app.state.feature_flags.enabled(Feature.MEMORY)
     )

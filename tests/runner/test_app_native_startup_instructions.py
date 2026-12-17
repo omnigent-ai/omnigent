@@ -77,7 +77,9 @@ def memory_guidance(monkeypatch: pytest.MonkeyPatch) -> list[tuple[object, ...]]
     """Stub the memory index fetch and record each call."""
     calls: list[tuple[object, ...]] = []
 
-    async def _guidance(*args: object, workspace: object = None) -> str:
+    async def _guidance(
+        *args: object, workspace: object = None, session_labels: object = None
+    ) -> str:
         calls.append((*args, workspace))
         return "MEMORY GUIDANCE"
 
@@ -309,7 +311,9 @@ async def test_startup_instructions_without_memory_are_unchanged(
     """With memory unavailable the result is the pre-memory value, byte for byte."""
     from omnigent.runner.native.orchestration import _native_startup_instructions
 
-    async def _no_memory(*_args: object, workspace: object = None) -> None:
+    async def _no_memory(
+        *_args: object, workspace: object = None, session_labels: object = None
+    ) -> None:
         return None
 
     monkeypatch.setattr("omnigent.runner.native.orchestration.memory_startup_guidance", _no_memory)

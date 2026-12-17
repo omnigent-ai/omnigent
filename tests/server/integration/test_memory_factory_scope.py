@@ -9,6 +9,7 @@ store is wrapped in a spy so a refused call can be shown never to reach it.
 
 from __future__ import annotations
 
+import json
 import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -21,6 +22,7 @@ from fastapi import FastAPI
 
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
 from omnigent.factory.runtime import FactoryRuntime
+from omnigent.factory.tools import _TICKET_MEMORY_CONTENT_MAX_CHARS, FactoryTools
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
@@ -36,10 +38,11 @@ from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import HostStore
-from omnigent.stores.memory_store import MemoryEntry
+from omnigent.stores.memory_store import MemoryEntry, MemoryHit
 from omnigent.stores.memory_store.sqlalchemy_store import SqlAlchemyMemoryStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.session import bundle_files
 from tests.server.integration.test_sessions_attribution import (
     _RUNNER_BINDING_TOKEN,
     _bind_runner,
@@ -550,3 +553,460 @@ async def test_single_user_unscoped_memory_is_unchanged(
     got = await single_user_client.get("/v1/memory/entry", params={"path": "/notes/local"})
     assert got.status_code == 200
     assert got.json()["content"] == "local note"
+
+
+async def test_startup_guidance_end_to_end_across_roles_and_flag(
+    scoped_app: FastAPI, factory: FactoryRuntime, db_uri: str
+) -> None:
+    from omnigent.runner.memory_guidance import memory_startup_guidance
+    from omnigent.spec.types import AgentSpec, ToolGroupsConfig
+
+    project_id = _project(db_uri, factory)
+    lead_agent = _agent(db_uri)
+    identities = SqlAlchemyProjectIdentityStore(db_uri)
+    identities.update_identity(
+        project_id, LEAD_IDENTITY_UUID, actor_user_id=OWNER, agent_id=lead_agent
+    )
+    reviewer = identities.create_identity(project_id, actor_user_id=OWNER, name="Reviewer")
+    lead_session = _role_session(db_uri, project_id, LEAD_IDENTITY_UUID)
+    reviewer_session = _role_session(db_uri, project_id, reviewer.id)
+    regular_session = _owned_session(db_uri, None)
+    spec = AgentSpec(
+        spec_version=1,
+        skills_filter="none",
+        tool_groups=ToolGroupsConfig(memory=True),
+        memory_search_available=False,
+    )
+
+    transport = httpx.ASGITransport(app=scoped_app)
+    headers = {"X-Forwarded-Email": OWNER, RUNNER_TUNNEL_TOKEN_HEADER: _RUNNER_BINDING_TOKEN}
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://test", headers=headers
+    ) as runner_client:
+        assert (
+            await _put(runner_client, _as_session(lead_session), "/user/tone", "brief")
+        ).status_code == 200
+        assert (
+            await _put(
+                runner_client, _as_session(lead_session), "/decisions/db", "Postgres", "project"
+            )
+        ).status_code == 200
+        assert (
+            await _put(
+                runner_client, _as_session(lead_session), "/habits/checks", "lint first", "agent"
+            )
+        ).status_code == 200
+
+        # Factory Lead with own agent sees all three labeled sections.
+        lead_text = await memory_startup_guidance(
+            runner_client,
+            lead_session,
+            spec,
+            session_labels={PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID},
+        )
+        assert lead_text is not None
+        assert "### User memory (omit `scope`)" in lead_text
+        assert '### Project memory (`scope="project"`)' in lead_text
+        assert '### Agent memory (`scope="agent"`)' in lead_text
+        assert "/user/tone" in lead_text
+        assert "/decisions/db" in lead_text
+        assert "/habits/checks" in lead_text
+
+        # Non-Lead without own agent sees user + project sections, no agent section.
+        reviewer_text = await memory_startup_guidance(
+            runner_client,
+            reviewer_session,
+            spec,
+            session_labels={PROJECT_IDENTITY_LABEL_KEY: reviewer.id},
+        )
+        assert reviewer_text is not None
+        assert "### User memory (omit `scope`)" in reviewer_text
+        assert '### Project memory (`scope="project"`)' in reviewer_text
+        assert '### Agent memory (`scope="agent"`)' not in reviewer_text
+        assert "/decisions/db" in reviewer_text
+
+        # Regular session gets unchanged user-only guidance.
+        regular_text = await memory_startup_guidance(runner_client, regular_session, spec)
+        assert regular_text is not None
+        assert "/user/tone" in regular_text
+        assert "### Memory scopes" not in regular_text
+        assert '### Project memory (`scope="project"`)' not in regular_text
+
+        # Flag off drops scoped sections cleanly.
+        scoped_app.state.feature_flags = resolve_feature_flags({FEATURES_ENV_VAR: "memory"})
+        flag_off_text = await memory_startup_guidance(
+            runner_client,
+            lead_session,
+            spec,
+            session_labels={PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID},
+        )
+        assert flag_off_text == regular_text
+
+        # Shared project with another editor fails soft (server refuses owner-private session).
+        scoped_app.state.feature_flags = resolve_feature_flags(
+            {FEATURES_ENV_VAR: "memory,factory_memory,factory"}
+        )
+        project = factory.project(project_id)
+        assert project is not None
+        factory.access_provider.grant(project, "editor", LEVEL_EDIT, actor=OWNER)
+        assert (
+            await memory_startup_guidance(
+                runner_client,
+                lead_session,
+                spec,
+                session_labels={PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID},
+            )
+            is None
+        )
+
+
+class _SearchableSpyMemoryStore(SpyMemoryStore):
+    """Spy memory store with deterministic keyword search for ticket pickup tests."""
+
+    supports_search = True
+
+    def __init__(self, db_uri: str) -> None:
+        super().__init__(db_uri)
+        self.search_calls: list[tuple[str, str, str, int]] = []
+        self.fail_scope: str | None = None
+        self.delay_seconds: float = 0.0
+
+    def search(self, actor, query, *, path_prefix=None, limit=10) -> list[MemoryHit]:  # type: ignore[override]
+        self.calls.append("search")
+        self.search_calls.append((actor.type, actor.id, query, limit))
+        if self.delay_seconds > 0:
+            import time
+
+            time.sleep(self.delay_seconds)
+        if self.fail_scope == actor.type:
+            raise RuntimeError("transient backend failure")
+        page = self.list(actor, path_prefix=path_prefix, page_size=100)
+        tokens = {word for word in query.lower().split() if len(word) >= 3}
+        hits: list[MemoryHit] = []
+        for entry in page.entries:
+            full = self.get(actor, entry.path)
+            if full is None:
+                continue
+            haystack = f"{full.path} {full.description or ''} {full.content}".lower()
+            score = sum(1 for token in tokens if token in haystack)
+            if score > 0:
+                hits.append(MemoryHit(entry=full, score=float(score)))
+        hits.sort(key=lambda item: (-item.score, item.entry.path))
+        return hits[:limit]
+
+
+def _seed_session_bundle(tmp_path: Path, db_uri: str, session_id: str) -> None:
+    """Write a minimal agent bundle so ``/v1/factory/mcp`` can load the session's spec."""
+    conv = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
+    assert conv is not None and conv.agent_id is not None
+    spec_yaml = (
+        b"spec_version: 1\n"
+        b"name: agent\n"
+        b"executor:\n"
+        b"  type: omnigent\n"
+        b"  config:\n"
+        b"    harness: claude-native\n"
+    )
+    LocalArtifactStore(str(tmp_path / "artifacts")).put(
+        conv.agent_id, bundle_files({"config.yaml": spec_yaml})
+    )
+
+
+async def _mcp_ticket_get(
+    client: httpx.AsyncClient, session_id: str, ticket_id: str
+) -> dict[str, Any]:
+    response = await client.post(
+        "/v1/factory/mcp",
+        headers={
+            "X-Forwarded-Email": OWNER,
+            "X-Omnigent-Session-Id": session_id,
+            RUNNER_TUNNEL_TOKEN_HEADER: _RUNNER_BINDING_TOKEN,
+        },
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "ticket_get", "arguments": {"ticket_id": ticket_id}},
+        },
+    )
+    assert response.status_code == 200, response.text
+    result = response.json()["result"]
+    assert not result.get("isError"), result
+    return json.loads(result["content"][0]["text"])
+
+
+async def _create_ticket(
+    client: httpx.AsyncClient, project_id: str, title: str, description: str
+) -> str:
+    response = await client.post(
+        f"/v1/projects/{project_id}/tickets",
+        headers={"X-Forwarded-Email": OWNER},
+        json={"title": title, "description": description},
+    )
+    assert response.status_code == 200, response.text
+    return response.json()["id"]
+
+
+async def test_ticket_get_returns_relevant_project_and_agent_memory_by_role(
+    scoped_app: FastAPI,
+    factory: FactoryRuntime,
+    db_uri: str,
+    tmp_path: Path,
+    client: httpx.AsyncClient,
+) -> None:
+    search_store = _SearchableSpyMemoryStore(db_uri)
+    scoped_app.state.memory_store = search_store
+    factory.register_tool_provider(FactoryTools(factory))
+
+    project_id = _project(db_uri, factory)
+    lead_agent = _agent(db_uri)
+    coder_agent = _agent(db_uri)
+    identities = SqlAlchemyProjectIdentityStore(db_uri)
+    identities.update_identity(
+        project_id, LEAD_IDENTITY_UUID, actor_user_id=OWNER, agent_id=lead_agent
+    )
+    coder = identities.create_identity(
+        project_id, actor_user_id=OWNER, name="Coder", agent_id=coder_agent
+    )
+    planner = identities.create_identity(project_id, actor_user_id=OWNER, name="Planner")
+
+    lead_session = _role_session(db_uri, project_id, LEAD_IDENTITY_UUID)
+    coder_session = _role_session(db_uri, project_id, coder.id)
+    planner_session = _role_session(db_uri, project_id, planner.id)
+    for sid in (lead_session, coder_session, planner_session):
+        _seed_session_bundle(tmp_path, db_uri, sid)
+
+    # Seed user, project (4 entries to check top-3 cap + truncation), Lead agent, and Coder agent.
+    long_body = "migration " + ("x" * (_TICKET_MEMORY_CONTENT_MAX_CHARS + 500))
+    assert (
+        await _put(
+            client, _as_session(lead_session), "/user/migration", "user private migration note"
+        )
+    ).status_code == 200
+    for idx in range(4):
+        body = long_body if idx == 0 else f"project migration rule {idx}"
+        assert (
+            await _put(
+                client,
+                _as_session(lead_session),
+                f"/decisions/migration-{idx}",
+                body,
+                "project",
+            )
+        ).status_code == 200
+    assert (
+        await _put(
+            client,
+            _as_session(lead_session),
+            "/techniques/lead-migration",
+            "lead migration checklist",
+            "agent",
+        )
+    ).status_code == 200
+    assert (
+        await _put(
+            client,
+            _as_session(coder_session),
+            "/techniques/coder-migration",
+            "coder migration script",
+            "agent",
+        )
+    ).status_code == 200
+
+    ticket_id = await _create_ticket(
+        client,
+        project_id,
+        "Run schema migration",
+        "Apply the migration safely and verify rollback.",
+    )
+
+    # Lead sees labeled project (top 3, content bounded) and Lead's own agent hits, never user.
+    search_store.search_calls.clear()
+    lead_ticket = await _mcp_ticket_get(client, lead_session, ticket_id)
+    lead_mem = lead_ticket["relevant_memory"]
+    assert set(lead_mem.keys()) == {"project", "agent"}
+    assert len(lead_mem["project"]) == 3
+    assert [hit["path"] for hit in lead_mem["agent"]] == ["/techniques/lead-migration"]
+    assert len(lead_mem["project"][0]["content"]) <= _TICKET_MEMORY_CONTENT_MAX_CHARS
+    assert lead_mem["project"][0]["content"].endswith("…")
+    assert all(actor_type != "user" for actor_type, _, _, _ in search_store.search_calls)
+    assert "/user/migration" not in json.dumps(lead_ticket)
+
+    # Non-Lead with own agent sees project + Coder's own agent hits, not Lead's agent or user.
+    coder_ticket = await _mcp_ticket_get(client, coder_session, ticket_id)
+    coder_mem = coder_ticket["relevant_memory"]
+    assert set(coder_mem.keys()) == {"project", "agent"}
+    assert len(coder_mem["project"]) == 3
+    assert [hit["path"] for hit in coder_mem["agent"]] == ["/techniques/coder-migration"]
+    assert "/user/migration" not in json.dumps(coder_ticket)
+
+    # Non-Lead without own agent sees project hits only.
+    planner_ticket = await _mcp_ticket_get(client, planner_session, ticket_id)
+    assert set(planner_ticket["relevant_memory"].keys()) == {"project"}
+    assert len(planner_ticket["relevant_memory"]["project"]) == 3
+
+    # One scope failing fails soft and still returns the other scope.
+    search_store.fail_scope = "agent"
+    partial_ticket = await _mcp_ticket_get(client, lead_session, ticket_id)
+    assert set(partial_ticket["relevant_memory"].keys()) == {"project"}
+    search_store.fail_scope = None
+
+    # Human HTTP route is completely unchanged and triggers no memory search.
+    search_store.search_calls.clear()
+    http_resp = await client.get(
+        f"/v1/projects/{project_id}/tickets/{ticket_id}",
+        headers={"X-Forwarded-Email": OWNER},
+    )
+    assert http_resp.status_code == 200
+    assert "relevant_memory" not in http_resp.json()
+    assert search_store.search_calls == []
+
+
+async def test_ticket_get_omits_memory_when_flag_off_without_search_or_shared(
+    scoped_app: FastAPI,
+    factory: FactoryRuntime,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    client: httpx.AsyncClient,
+) -> None:
+    factory.register_tool_provider(FactoryTools(factory))
+    project_id = _project(db_uri, factory)
+    lead_agent = _agent(db_uri)
+    SqlAlchemyProjectIdentityStore(db_uri).update_identity(
+        project_id, LEAD_IDENTITY_UUID, actor_user_id=OWNER, agent_id=lead_agent
+    )
+    lead_session = _role_session(db_uri, project_id, LEAD_IDENTITY_UUID)
+    _seed_session_bundle(tmp_path, db_uri, lead_session)
+    assert (
+        await _put(
+            client, _as_session(lead_session), "/decisions/deploy", "deploy guide", "project"
+        )
+    ).status_code == 200
+    ticket_id = await _create_ticket(client, project_id, "Deploy service", "Run deploy checks.")
+
+    # Without search support (default SqlAlchemyMemoryStore): no field, no search calls.
+    no_search_ticket = await _mcp_ticket_get(client, lead_session, ticket_id)
+    assert "relevant_memory" not in no_search_ticket
+
+    # Swap in a searchable store, then test flag off (factory_memory or memory): no field/search.
+    search_store = _SearchableSpyMemoryStore(db_uri)
+    scoped_app.state.memory_store = search_store
+    for flags in ("memory,factory", "factory_memory,factory"):
+        scoped_app.state.feature_flags = resolve_feature_flags({FEATURES_ENV_VAR: flags})
+        search_store.search_calls.clear()
+        flag_off_ticket = await _mcp_ticket_get(client, lead_session, ticket_id)
+        assert "relevant_memory" not in flag_off_ticket
+        assert search_store.search_calls == []
+
+    # Turn both flags back on: slow search times out fail-soft and still returns the ticket.
+    scoped_app.state.feature_flags = resolve_feature_flags(
+        {FEATURES_ENV_VAR: "memory,factory_memory,factory"}
+    )
+    monkeypatch.setattr("omnigent.factory.tools._TICKET_MEMORY_TIMEOUT_SECONDS", 0.05)
+    search_store.delay_seconds = 0.2
+    timed_out_ticket = await _mcp_ticket_get(client, lead_session, ticket_id)
+    assert timed_out_ticket["id"] == ticket_id
+    assert "relevant_memory" not in timed_out_ticket
+    search_store.delay_seconds = 0.0
+    monkeypatch.setattr("omnigent.factory.tools._TICKET_MEMORY_TIMEOUT_SECONDS", 5.0)
+
+    # Session shared directly with another editor: no field, zero search calls.
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    assert permissions.grant("editor", lead_session, LEVEL_EDIT) is not None
+    search_store.search_calls.clear()
+    shared_session_ticket = await _mcp_ticket_get(client, lead_session, ticket_id)
+    assert "relevant_memory" not in shared_session_ticket
+    assert search_store.search_calls == []
+    permissions.revoke("editor", lead_session)
+
+    # Project shared with another editor: no field, zero search calls.
+    project = factory.project(project_id)
+    assert project is not None
+    factory.access_provider.grant(project, "editor", LEVEL_EDIT, actor=OWNER)
+    search_store.search_calls.clear()
+    shared_ticket = await _mcp_ticket_get(client, lead_session, ticket_id)
+    assert "relevant_memory" not in shared_ticket
+    assert search_store.search_calls == []
+
+
+async def test_single_user_ticket_get_returns_relevant_memory(
+    single_user_app: FastAPI,
+    single_user_client: httpx.AsyncClient,
+    db_uri: str,
+    tmp_path: Path,
+) -> None:
+    factory = single_user_app.state.factory
+    assert isinstance(factory, FactoryRuntime)
+    search_store = _SearchableSpyMemoryStore(db_uri)
+    single_user_app.state.memory_store = search_store
+    factory.register_tool_provider(FactoryTools(factory))
+
+    project_id = _single_user_project(db_uri, factory)
+    lead_agent = _agent(db_uri)
+    SqlAlchemyProjectIdentityStore(db_uri).update_identity(
+        project_id, LEAD_IDENTITY_UUID, actor_user_id=None, agent_id=lead_agent
+    )
+    lead_session = _single_user_role_session(db_uri, project_id, LEAD_IDENTITY_UUID)
+    _seed_session_bundle(tmp_path, db_uri, lead_session)
+
+    # Seed user, project, and agent memory on the single-user server.
+    assert (
+        await _put(single_user_client, {}, "/user/cache", "local user cache note")
+    ).status_code == 200
+    assert (
+        await _put(
+            single_user_client,
+            _single_user_headers(lead_session),
+            "/decisions/cache",
+            "project cache invalidation rule",
+            "project",
+        )
+    ).status_code == 200
+    assert (
+        await _put(
+            single_user_client,
+            _single_user_headers(lead_session),
+            "/techniques/cache",
+            "agent cache debugging recipe",
+            "agent",
+        )
+    ).status_code == 200
+
+    ticket_resp = await single_user_client.post(
+        f"/v1/projects/{project_id}/tickets",
+        json={"title": "Fix cache invalidation", "description": "Check cache keys on write."},
+    )
+    assert ticket_resp.status_code == 200, ticket_resp.text
+    ticket_id = ticket_resp.json()["id"]
+
+    search_store.search_calls.clear()
+    mcp_resp = await single_user_client.post(
+        "/v1/factory/mcp",
+        headers={
+            "X-Omnigent-Session-Id": lead_session,
+            RUNNER_TUNNEL_TOKEN_HEADER: _RUNNER_BINDING_TOKEN,
+        },
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "ticket_get", "arguments": {"ticket_id": ticket_id}},
+        },
+    )
+    assert mcp_resp.status_code == 200, mcp_resp.text
+    result = mcp_resp.json()["result"]
+    assert not result.get("isError"), result
+    payload = json.loads(result["content"][0]["text"])
+    assert set(payload["relevant_memory"].keys()) == {"project", "agent"}
+    assert [hit["path"] for hit in payload["relevant_memory"]["project"]] == ["/decisions/cache"]
+    assert [hit["path"] for hit in payload["relevant_memory"]["agent"]] == ["/techniques/cache"]
+    assert "/user/cache" not in json.dumps(payload)
+    assert all(actor_type != "user" for actor_type, _, _, _ in search_store.search_calls)
+
+    # Human HTTP route remains unchanged on single-user servers too.
+    search_store.search_calls.clear()
+    http_resp = await single_user_client.get(f"/v1/projects/{project_id}/tickets/{ticket_id}")
+    assert http_resp.status_code == 200
+    assert "relevant_memory" not in http_resp.json()
+    assert search_store.search_calls == []
