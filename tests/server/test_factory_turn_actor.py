@@ -21,6 +21,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _relinquish_session_live_state,
 )
 from omnigent.server.schemas import SessionEventInput
+from omnigent.server.session_orchestration import orchestration_message
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from tests._helpers.statements import recorded_statements
@@ -90,6 +91,10 @@ async def _deliver_runner_events(
     "case",
     [
         "opener",
+        "session:opener",
+        "session:no-headers",
+        "board:opener",
+        "board:no-headers",
         "non-uuid4-opener",
         "access-check-cost",
         "different-author-access-check-cost",
@@ -128,6 +133,7 @@ async def test_factory_turn_actor_uses_only_the_active_opening_input(
     endpoint: str,
     case: str,
 ) -> None:
+    source, _, case = case.rpartition(":")
     client = client_for("factory")
     _with_tools(client, db_uri)
     project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
@@ -179,6 +185,11 @@ async def test_factory_turn_actor_uses_only_the_active_opening_input(
             base_url="http://runner", transport=httpx.MockTransport(accept)
         ) as runner:
             opening_message = _message("Open the turn")
+            if source == "session":
+                source_id, _ = _session_of(_agent_in(db_uri, project_id))
+                opening_message = orchestration_message(source_id, "Open the turn").model_dump()
+            elif source == "board":
+                opening_message["data"]["startup_options"] = {"automatic": "ticket_update"}
             if case == "non-uuid4-opener":
                 opening_message["data"]["stable_id"] = "a" * 32
             opening_id = await _forward_event_to_runner(
@@ -291,18 +302,19 @@ async def test_factory_turn_actor_uses_only_the_active_opening_input(
             )
         elif case == "foreign-session":
             foreign = store.create_conversation()
-            [item] = store.append(
+            item_id = await _forward_user_input(store, foreign.id, created_by=ALICE)
+            turn_id = f"resp_{uuid.uuid4().hex}"
+            await _deliver_runner_events(
+                store,
                 foreign.id,
                 [
-                    NewConversationItem(
-                        type="message",
-                        response_id=turn_id,
-                        created_by=ALICE,
-                        data=MessageData(role="user", content=[]),
-                    )
+                    {
+                        "type": "response.in_progress",
+                        "response": {"id": turn_id},
+                        "persisted_item_id": item_id,
+                    }
                 ],
             )
-            item_id = item.id
         elif case == "wrong-response":
             turn_id = "different-response"
         elif case == "old-turn":
@@ -342,7 +354,7 @@ async def test_factory_turn_actor_uses_only_the_active_opening_input(
             )
         elif case == "unknown-item":
             item_id = uuid.uuid4().hex
-        if case in {"foreign-session", "output", "anonymous", "empty-author", "unknown-item"}:
+        if case in {"output", "anonymous", "empty-author", "unknown-item"}:
             turn_id = f"resp_{uuid.uuid4().hex}"
             await _deliver_runner_events(
                 store,
@@ -412,7 +424,10 @@ async def test_factory_turn_actor_uses_only_the_active_opening_input(
             "X-Omnigent-Session-Id": session_id,
             "X-Omnigent-Turn-Id": turn_id,
             "X-Omnigent-Turn-Item-Id": item_id,
+            "X-Omnigent-Turn-Actor": BOB,
         }
+        if case == "foreign-session":
+            headers["X-Omnigent-Turn-Session-Id"] = foreign.id
         if case in {"missing-turn-header", "no-headers"}:
             headers.pop("X-Omnigent-Turn-Id")
         if case in {"missing-item-header", "no-headers"}:
