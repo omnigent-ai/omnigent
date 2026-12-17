@@ -1,6 +1,7 @@
 // Formal sign-offs use their own server contract; an ordinary answer never grants one.
 import { useEffect, useState } from "react";
 import { useQuery, useQueryClient, type UseMutationResult } from "@tanstack/react-query";
+import { HandIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
   factoryKeys,
@@ -8,9 +9,53 @@ import {
   writeErrorMessage,
   type FactorySettings,
   type Ticket,
+  type TicketApprovalRequirement,
   type TicketSignOffSubmission,
 } from "@/lib/factoryApi";
 import { readFactorySettings } from "./useFactoryProject";
+import { cn } from "@/lib/utils";
+import { personLabel } from "./factoryTicketLabels";
+
+const APPROVER_LIST = new Intl.ListFormat("en", { style: "long", type: "disjunction" });
+
+function canApprove(requirement: TicketApprovalRequirement): boolean {
+  return requirement.eligible && requirement.action === "approve";
+}
+
+function waitingFor(requirement: TicketApprovalRequirement, viewerId: string | null): string {
+  if (canApprove(requirement)) {
+    if (requirement.status === "unknown") {
+      return "The earlier sign-off can’t be verified. You can give a new one.";
+    }
+    return "You can give this sign-off.";
+  }
+  if (requirement.status === "unknown") {
+    return "Approval status is unavailable.";
+  }
+  if (requirement.eligible) {
+    return "Use the existing approval route for this sign-off.";
+  }
+  if (viewerId !== null && requirement.authority?.member_ids.includes(viewerId)) {
+    return requirement.unavailable_reason
+      ? `You are selected, but can’t sign off now: ${requirement.unavailable_reason}`
+      : "You are selected, but can’t sign off now.";
+  }
+  const approvers: string[] = [];
+  if (requirement.authority?.owner_included) approvers.push("the project owner");
+  if (requirement.authority?.member_ids.length) {
+    approvers.push(...requirement.authority.member_ids.map((id) => personLabel(id, viewerId)));
+  }
+  if (requirement.authority?.project_roles.length) {
+    approvers.push(
+      ...requirement.authority.project_roles.map((role) =>
+        role === "manager" ? "a project Manager" : "a project Editor",
+      ),
+    );
+  }
+  return approvers.length > 0
+    ? `Waiting for ${APPROVER_LIST.format(approvers)} to give this sign-off.`
+    : "Waiting for an eligible approver.";
+}
 
 export function FactoryTicketSignOffs({
   projectId,
@@ -46,6 +91,7 @@ export function FactoryTicketSignOffs({
   const [targetName, setTargetName] = useState("");
   const [targetRevision, setTargetRevision] = useState("");
   const data = query.data;
+  const snapshot = data?.snapshot;
   const ahead = data !== undefined && data.last_position > ticket.last_position;
   useEffect(() => {
     if (ahead) {
@@ -56,6 +102,22 @@ export function FactoryTicketSignOffs({
     }
   }, [ahead, client, projectId, ticket.id, ticket.last_position]);
   if (!active) return null;
+  const requirements = data?.requirements ?? data?.pending ?? [];
+  const invalidReferences = data?.invalid_references ?? [];
+  const blockers = requirements.filter((requirement) => requirement.status !== "satisfied");
+  const viewerCanAct = blockers.some(canApprove);
+  const knownPending = blockers.some((requirement) => requirement.status !== "unknown");
+  const attention = !query.isError && (blockers.length > 0 || invalidReferences.length > 0);
+  const unavailableWithoutRequirements =
+    data?.satisfied === false &&
+    data.policy_state !== "explicit_empty" &&
+    blockers.length === 0 &&
+    invalidReferences.length === 0;
+  const attentionTitle = viewerCanAct
+    ? "Your sign-off is needed"
+    : knownPending
+      ? "Sign-offs are needed"
+      : "Sign-offs need attention";
   const ready =
     data !== undefined &&
     data.last_position === ticket.last_position &&
@@ -71,8 +133,10 @@ export function FactoryTicketSignOffs({
     );
   if (
     !query.isError &&
-    data?.pending.length === 0 &&
-    data.stored_commits.length === 0 &&
+    requirements.length === 0 &&
+    data?.satisfied !== false &&
+    invalidReferences.length === 0 &&
+    data?.stored_commits.length === 0 &&
     !data.grants?.length &&
     !data.policy_state &&
     !data.can_register_target &&
@@ -81,10 +145,23 @@ export function FactoryTicketSignOffs({
     return null;
   return (
     <section
-      aria-label="Formal sign-offs"
-      className="flex flex-col gap-2 rounded-md border p-3 text-sm"
+      aria-label={attention ? attentionTitle : "Formal sign-offs"}
+      aria-busy={query.isFetching || undefined}
+      data-testid={attention ? "factory-ticket-signoff-attention" : undefined}
+      className={cn(
+        "flex flex-col gap-3 rounded-lg border p-3 text-sm",
+        attention && "border-brand-accent/50 bg-brand-accent/[0.06] dark:bg-brand-accent/10",
+      )}
     >
-      <p className="font-medium">Sign-offs</p>
+      <p className={cn("flex items-start gap-2 font-semibold", attention && "text-brand-accent")}>
+        {attention && <HandIcon aria-hidden className="mt-0.5 size-4 shrink-0" />}
+        {attention ? attentionTitle : "Sign-offs"}
+      </p>
+      {query.isFetching && (
+        <p role="status" className="text-muted-foreground">
+          Refreshing sign-offs…
+        </p>
+      )}
       {!query.isError && (
         <Button
           type="button"
@@ -108,10 +185,29 @@ export function FactoryTicketSignOffs({
           {data?.policy_state === "explicit_empty" && (
             <p>The owner chose no approval requirements.</p>
           )}
-          {data?.policy_state === "configured" && data.pending.length === 0 && (
-            <p>No configured approval requirements apply to this ticket.</p>
+          {data?.satisfied === true && requirements.length > 0 && (
+            <p>All required sign-offs are satisfied.</p>
           )}
-          {data?.pending.map((requirement) => (
+          {data?.policy_state === "configured" &&
+            requirements.length === 0 &&
+            invalidReferences.length === 0 &&
+            data.satisfied !== false && (
+              <p>No configured approval requirements apply to this ticket.</p>
+            )}
+          {invalidReferences.map((approvalId) => (
+            <div key={approvalId} className="space-y-1">
+              <p className="font-medium">Missing approval type: {approvalId}</p>
+              <p className="text-xs text-muted-foreground">
+                The project owner needs to repair the approval policy.
+              </p>
+            </div>
+          ))}
+          {unavailableWithoutRequirements && (
+            <p role="status">
+              Approval requirement status is unavailable. Reload sign-offs for current details.
+            </p>
+          )}
+          {requirements.map((requirement) => (
             <div
               key={`${requirement.key}:${requirement.target_id ?? "ticket"}`}
               className="flex flex-wrap items-center justify-between gap-2"
@@ -120,6 +216,9 @@ export function FactoryTicketSignOffs({
                 <p>
                   {requirement.name ?? requirement.key} · {requirement.status ?? "pending"}
                 </p>
+                {requirement.status !== "satisfied" && (
+                  <p className="text-xs font-medium">{waitingFor(requirement, viewerId)}</p>
+                )}
                 <p className="text-xs text-muted-foreground">
                   {requirement.scope === "ticket"
                     ? "Applies to this ticket, without accepting a pull request commit."
@@ -152,7 +251,7 @@ export function FactoryTicketSignOffs({
                   </p>
                 )}
               </div>
-              {requirement.action === "approve" && requirement.eligible && (
+              {snapshot !== undefined && canApprove(requirement) && (
                 <Button
                   type="button"
                   size="sm"
@@ -163,10 +262,10 @@ export function FactoryTicketSignOffs({
                       {
                         key: requirement.key,
                         ...(requirement.target_id ? { target_id: requirement.target_id } : {}),
-                        snapshot: data.snapshot,
+                        snapshot,
                       },
                       {
-                        onSuccess: () => setSignedSnapshot(data.snapshot),
+                        onSuccess: () => setSignedSnapshot(snapshot),
                         onError: () => {
                           void client.invalidateQueries({ queryKey: prefix });
                         },
