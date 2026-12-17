@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
 import type { WorkspaceReach } from "@/hooks/useWorkspaceChangedFiles";
-import { browseNavigation } from "./BrowseLocationBar";
+import {
+  AT_TOP_FOLDER_REASON,
+  browseNavigation,
+  HOSTLESS_REASON,
+  SANDBOXED_REASON,
+  WORKSPACE_ONLY_REASON,
+} from "./BrowseLocationBar";
+import { OUTSIDE_REACH_REASON } from "./fileTree/treeRoot";
 
 const workspace = "/home/user/project";
 const roamingReach: WorkspaceReach = { unconfined: true, roots: [] };
@@ -15,7 +22,12 @@ describe("browseNavigation", () => {
         canBrowseOutside: false,
         reach: null,
       }),
-    ).toEqual({ canRoam: false, parent: "/home/user/project/src", workspaceRoot: workspace });
+    ).toEqual({
+      canRoam: false,
+      parent: "/home/user/project/src",
+      parentUnavailableReason: null,
+      workspaceRoot: workspace,
+    });
   });
 
   it("stops at the workspace root for a viewer who can't roam", () => {
@@ -27,7 +39,12 @@ describe("browseNavigation", () => {
         canBrowseOutside: false,
         reach: roamingReach,
       }),
-    ).toEqual({ canRoam: false, parent: null, workspaceRoot: null });
+    ).toEqual({
+      canRoam: false,
+      parent: null,
+      parentUnavailableReason: OUTSIDE_REACH_REASON,
+      workspaceRoot: null,
+    });
   });
 
   it("steps above the workspace for an owner on a host that reaches outside it", () => {
@@ -39,7 +56,12 @@ describe("browseNavigation", () => {
         canBrowseOutside: true,
         reach: roamingReach,
       }),
-    ).toEqual({ canRoam: true, parent: "/home/user", workspaceRoot: null });
+    ).toEqual({
+      canRoam: true,
+      parent: "/home/user",
+      parentUnavailableReason: null,
+      workspaceRoot: null,
+    });
   });
 
   it("knows the workspace root however its path is spelled", () => {
@@ -65,7 +87,12 @@ describe("browseNavigation", () => {
         canBrowseOutside: false,
         reach: roamingReach,
       }),
-    ).toEqual({ canRoam: false, parent: null, workspaceRoot: workspace });
+    ).toEqual({
+      canRoam: false,
+      parent: null,
+      parentUnavailableReason: OUTSIDE_REACH_REASON,
+      workspaceRoot: workspace,
+    });
   });
 
   it("doesn't roam for an owner before the session says what it can reach", () => {
@@ -77,7 +104,12 @@ describe("browseNavigation", () => {
         canBrowseOutside: true,
         reach: null,
       }),
-    ).toEqual({ canRoam: false, parent: null, workspaceRoot: null });
+    ).toEqual({
+      canRoam: false,
+      parent: null,
+      parentUnavailableReason: WORKSPACE_ONLY_REASON,
+      workspaceRoot: null,
+    });
   });
 
   it("doesn't roam without a host to browse", () => {
@@ -88,7 +120,31 @@ describe("browseNavigation", () => {
         hostId: null,
         canBrowseOutside: true,
         reach: roamingReach,
-      }).canRoam,
-    ).toBe(false);
+      }),
+    ).toMatchObject({ canRoam: false, parent: null, parentUnavailableReason: HOSTLESS_REASON });
+  });
+
+  it("says a sandbox keeps an owner's session inside its workspace", () => {
+    expect(
+      browseNavigation({
+        current: workspace,
+        workspace,
+        hostId: "host_1",
+        canBrowseOutside: true,
+        reach: { unconfined: false, roots: [] },
+      }),
+    ).toMatchObject({ parent: null, parentUnavailableReason: SANDBOXED_REASON });
+  });
+
+  it("says there is nothing above the filesystem root", () => {
+    expect(
+      browseNavigation({
+        current: "/",
+        workspace,
+        hostId: "host_1",
+        canBrowseOutside: true,
+        reach: roamingReach,
+      }),
+    ).toMatchObject({ parent: null, parentUnavailableReason: AT_TOP_FOLDER_REASON });
   });
 });

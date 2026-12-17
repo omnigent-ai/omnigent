@@ -9521,6 +9521,7 @@ def _native_terminal_start_error_payload(
         output: str | None = None
         diagnosis = None
         with contextlib.suppress(Exception):
+            from omnigent.inner.terminal import process_start_refused_recently
             from omnigent.runner.launch_failure import classify_terminal_failure
 
             output = _startup_terminal_output(exc.instance)
@@ -9528,6 +9529,8 @@ def _native_terminal_start_error_payload(
                 command=exc.instance.command,
                 exit_status=exc.instance.last_exit_status(),
                 output=output,
+                exit_signal=exc.instance.last_exit_signal(),
+                process_start_refused=process_start_refused_recently(),
             )
         if diagnosis is not None:
             message = f"{diagnosis.title}: {diagnosis.cause}"

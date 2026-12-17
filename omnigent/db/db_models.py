@@ -212,9 +212,10 @@ class SqlAgent(OmnigentBase):
         column existed (an unowned session-scoped agent is admin-only to
         mutate).
     :param project_id: The project a project-scoped agent belongs to, or
-        ``None`` for a personal or server agent. Only Factory code uses it, and
-        some databases don't have the column yet, so ordinary agent queries
-        must never name it. The column is deferred: agent reads don't select
+        ``None`` for a personal or server agent. Some databases don't have the
+        column yet, so agent queries name it only under the Factory gate, which
+        promises it exists: Factory code, and the personal listing's project
+        filter. The column is deferred: agent reads don't select
         it, Factory code loads it with ``undefer``, and reading it without
         loading it raises an error instead of running another query. It has no
         default, and ``evaluates_none()`` leaves it out of an INSERT when it
@@ -1047,6 +1048,10 @@ PROJECT_TICKET_SESSION_INVOLVEMENT_MAX_STORED_BYTES = 2_048
 PROJECT_IDENTITY_NAME_MAX_STORED_BYTES = 1_024
 PROJECT_IDENTITY_INSTRUCTIONS_MAX_STORED_BYTES = 16_383
 PROJECT_IDENTITY_SESSION_OVERRIDES_MAX_STORED_BYTES = 16_383
+SCHEDULED_TASK_POLICIES_MAX_STORED_BYTES = 8_191
+# Largest serialized ``scheduled_tasks.policies`` value before compression, which
+# also bounds what reading the column expands.
+SCHEDULED_TASK_POLICIES_MAX_SERIALIZED_BYTES = 32_768
 
 
 class SqlProjectTicket(OmnigentBase):
@@ -2171,6 +2176,8 @@ class SqlScheduledTask(OmnigentBase):
         own schedule arithmetic and delivery.
     :param smart_routing: Whether the task's runs use Smart Routing instead of
         a fixed model: on (1) or off (2). ``None`` until the owner chooses.
+    :param policies: The policies every session a run starts is given, as a
+        compressed JSON list of policy specs. ``None`` means none.
     :param owner_team: The team that owns the task, while ``user_id`` stays its
         creator. ``None`` when no team owns it.
     :param notifications: Whether the sessions the task's runs start notify its
@@ -2229,6 +2236,16 @@ class SqlScheduledTask(OmnigentBase):
     # Per-firing cost budget in USD. When set, the fire path attaches a
     # cost_budget policy to each spawned session. NULL = no per-firing cap.
     max_cost_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # Compressed JSON list of the policies every fired session is given. Never
+    # SQL-filtered. NULL = none.
+    policies: Mapped[str | None] = mapped_column(
+        CompressedText(
+            max_stored_bytes=SCHEDULED_TASK_POLICIES_MAX_STORED_BYTES,
+            bounded_binary=True,
+            max_decoded_bytes=SCHEDULED_TASK_POLICIES_MAX_SERIALIZED_BYTES,
+        ),
+        nullable=True,
+    )
     workspace: Mapped[str | None] = mapped_column(String(2048), nullable=True)
     # Git base ref a firing branches from when it creates a worktree at fire
     # time (mirrors session-create's git.base_branch input). None when unset.
@@ -2294,7 +2311,11 @@ class SqlScheduledTask(OmnigentBase):
         CheckConstraint(
             "typeof(max_retries) = 'integer'", name="ck_scheduled_tasks_max_retries_integer"
         ).ddl_if(callable_=_on_sqlite_family),
-        *sqlite_value_checks("scheduled_tasks", text_chars={"owner_team": 128}),
+        *sqlite_value_checks(
+            "scheduled_tasks",
+            text_chars={"owner_team": 128},
+            binary_bytes={"policies": SCHEDULED_TASK_POLICIES_MAX_STORED_BYTES},
+        ),
         Index("ix_scheduled_tasks_due", "state", "next_run_at", "workspace_id", "id"),
         # Covers a user's task listing ordered by creation time.
         Index(
