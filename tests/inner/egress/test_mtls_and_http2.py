@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-import io
+import contextlib
 import os
 import socket
 import ssl
-import tarfile
+import threading
 from pathlib import Path
 
 import h2.config
@@ -70,16 +70,11 @@ from tests._helpers.egress_pki import (
     peer_common_name,
     write_combined_pem,
 )
+from tests._helpers.session import bundle_files
 
 
 def _make_bundle(yaml_text: str) -> bytes:
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
-        data = yaml_text.encode("utf-8")
-        info = tarfile.TarInfo(name="config.yaml")
-        info.size = len(data)
-        tar.addfile(info, io.BytesIO(data))
-    return buf.getvalue()
+    return bundle_files({"config.yaml": yaml_text.encode("utf-8")})
 
 
 # ------------------------------------------------------------------
@@ -1196,11 +1191,14 @@ async def test_proxy_mtls_grpc_http2_allow_deny_authority_and_rotation(
     active_cert.write_bytes(c1_cert.read_bytes())
     active_key.write_bytes(c1_key.read_bytes())
 
+    upstream_accepts = 0
     upstream_calls: list[tuple[str, str | None, dict[str, str]]] = []
     # 192 KiB exceeds HTTP/2's 65535-byte default window to force WindowUpdated resumption.
     large_payload = b"x" * (192 * 1024)
 
     async def _grpc_upstream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal upstream_accepts
+        upstream_accepts += 1
         cn = peer_common_name(writer.get_extra_info("peercert"))
         srv = h2.connection.H2Connection(
             config=h2.config.H2Configuration(client_side=False, header_encoding="utf-8")
@@ -1241,6 +1239,18 @@ async def test_proxy_mtls_grpc_http2_allow_deny_authority_and_rotation(
                             srv.acknowledge_received_data(
                                 event.flow_controlled_length, event.stream_id
                             )
+                        # Bidirectional streaming: reply with an initial response chunk
+                        # before the client sends END_STREAM so full-request buffering fails.
+                        if (
+                            req_paths.get(event.stream_id) == "/pkg.Svc/AllowedBidi"
+                            and event.data == b"ping-1"
+                        ):
+                            srv.send_headers(
+                                event.stream_id,
+                                [(":status", "200"), ("content-type", "application/grpc")],
+                                end_stream=False,
+                            )
+                            srv.send_data(event.stream_id, b"pong-1;", end_stream=False)
                     elif isinstance(event, h2.events.TrailersReceived):
                         req_trailers[event.stream_id] = dict(event.headers)
                     elif isinstance(event, h2.events.WindowUpdated):
@@ -1254,7 +1264,14 @@ async def test_proxy_mtls_grpc_http2_allow_deny_authority_and_rotation(
                         body = bytes(req_bodies.pop(event.stream_id, bytearray()))
                         trailers = req_trailers.pop(event.stream_id, {})
                         upstream_calls.append((path, cn, trailers))
-                        if path == "/pkg.Svc/AllowedTrailersOnly":
+                        if path == "/pkg.Svc/AllowedBidi":
+                            srv.send_data(event.stream_id, b"pong-2:" + body, end_stream=False)
+                            srv.send_headers(
+                                event.stream_id,
+                                [("grpc-status", "0"), ("grpc-message", "bidi-ok")],
+                                end_stream=True,
+                            )
+                        elif path == "/pkg.Svc/AllowedTrailersOnly":
                             srv.send_headers(
                                 event.stream_id,
                                 [
@@ -1371,6 +1388,30 @@ async def test_proxy_mtls_grpc_http2_allow_deny_authority_and_rotation(
         assert h_auth[":status"] == "403"
         assert h_auth["grpc-status"] == "7"
         assert upstream_calls == []
+        # Confirm denied streams never even opened an upstream TCP/TLS connection.
+        assert upstream_accepts == 0
+
+        # True bidirectional streaming: client waits for upstream pong-1 before sending ping-2.
+        h_bidi, body_bidi, tr_bidi = await asyncio.to_thread(
+            lambda: h2_client_exchange(
+                proxy_port,
+                f"{host}:{upstream_port}",
+                host,
+                proxy_bundle,
+                [
+                    (":method", "POST"),
+                    (":scheme", "https"),
+                    (":authority", f"{host}:{upstream_port}"),
+                    (":path", "/pkg.Svc/AllowedBidi"),
+                    ("content-type", "application/grpc"),
+                ],
+                request_body=b"ping-1",
+                second_body_after_first_response=b"ping-2",
+            )
+        )
+        assert h_bidi[":status"] == "200"
+        assert body_bidi == b"pong-1;pong-2:ping-1ping-2"
+        assert tr_bidi["grpc-status"] == "0"
 
         # Allowed gRPC method streams response + grpc-status: 0 and forwards request trailers.
         h_ok, body_ok, tr_ok = await asyncio.to_thread(
@@ -1552,6 +1593,8 @@ async def test_proxy_h2_upstream_dial_errors_and_goaway_and_reset(
     )
     reset_seen = asyncio.Event()
     goaway_seen = asyncio.Event()
+    buffered_upstream_closed = threading.Event()
+    buffered_payload = b"D" * (16 * 1024)
 
     async def _goaway_upstream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         srv = h2.connection.H2Connection(
@@ -1560,6 +1603,7 @@ async def test_proxy_h2_upstream_dial_errors_and_goaway_and_reset(
         srv.initiate_connection()
         writer.write(srv.data_to_send())
         await writer.drain()
+        signal_closed = False
         try:
             while data := await reader.read(65536):
                 done_conn = False
@@ -1596,6 +1640,31 @@ async def test_proxy_h2_upstream_dial_errors_and_goaway_and_reset(
                             )
                             goaway_seen.set()
                             done_conn = True
+                        elif path == "/pkg.Svc/GoAwayClosedWhileBuffered":
+                            # Complete response + trailers, then send GOAWAY(NO_ERROR) and
+                            # immediately close TCP while client still withholds window credit.
+                            import hyperframe.frame
+
+                            srv.send_headers(
+                                event.stream_id,
+                                [(":status", "200"), ("content-type", "application/grpc")],
+                                end_stream=False,
+                            )
+                            srv.send_data(event.stream_id, buffered_payload, end_stream=False)
+                            srv.send_headers(
+                                event.stream_id,
+                                [("grpc-status", "0"), ("grpc-message", "buffered-ok")],
+                                end_stream=True,
+                            )
+                            writer.write(srv.data_to_send())
+                            writer.write(
+                                hyperframe.frame.GoAwayFrame(
+                                    0, last_stream_id=event.stream_id, error_code=0
+                                ).serialize()
+                            )
+                            await writer.drain()
+                            signal_closed = True
+                            done_conn = True
                 out = srv.data_to_send()
                 if out:
                     writer.write(out)
@@ -1604,6 +1673,11 @@ async def test_proxy_h2_upstream_dial_errors_and_goaway_and_reset(
                     break
         finally:
             writer.close()
+            if signal_closed:
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(writer.wait_closed(), timeout=2)
+                await asyncio.sleep(0.05)
+                buffered_upstream_closed.set()
 
     srv_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     srv_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -1662,6 +1736,33 @@ async def test_proxy_h2_upstream_dial_errors_and_goaway_and_reset(
         assert hdrs_ga[":status"] == "200"
         assert body_ga == b"drained-ok"
         assert trailers_ga["grpc-status"] == "0"
+
+        # Upstream finishes response + trailers, sends GOAWAY, and closes TCP while the
+        # client withholds window credit; reopening the window must drain data + trailers.
+        buf_resets: list[int] = []
+        hdrs_buf, body_buf, trailers_buf = await asyncio.to_thread(
+            lambda: h2_client_exchange(
+                proxy_goaway_port,
+                f"{host}:{goaway_port}",
+                host,
+                proxy_bundle,
+                [
+                    (":method", "POST"),
+                    (":scheme", "https"),
+                    (":authority", f"{host}:{goaway_port}"),
+                    (":path", "/pkg.Svc/GoAwayClosedWhileBuffered"),
+                    ("content-type", "application/grpc"),
+                ],
+                initial_window_size=0,
+                wait_before_open_window=lambda: buffered_upstream_closed.wait(timeout=5),
+                reset_code_out=buf_resets,
+            )
+        )
+        assert buf_resets == []
+        assert hdrs_buf[":status"] == "200"
+        assert body_buf == buffered_payload
+        assert trailers_buf["grpc-status"] == "0"
+        assert trailers_buf["grpc-message"] == "buffered-ok"
     finally:
         await proxy_goaway.stop()
         goaway_srv.close()
@@ -1716,10 +1817,53 @@ async def test_proxy_h2_client_falls_back_to_http1_only_upstream_and_pins_fallba
         raw_head = await reader.readuntil(b"\r\n\r\n")
         head_lines = raw_head.decode("latin-1").splitlines()
         req_path = head_lines[0].split(" ", 2)[1]
+        req_cl: int | None = None
+        req_chunked = False
         for line in head_lines[1:]:
-            if line.lower().startswith("authorization:"):
+            lower = line.lower()
+            if lower.startswith("authorization:"):
                 seen_auth.append(line.split(":", 1)[1].strip())
-        if req_path == "/api/v1/early-hints":
+            elif lower.startswith("content-length:"):
+                req_cl = int(line.split(":", 1)[1].strip())
+            elif lower.startswith("transfer-encoding:") and "chunked" in lower:
+                req_chunked = True
+        if req_path == "/api/v1/upload-20m":
+            assert req_cl is not None
+            remaining = req_cl
+            received = 0
+            while remaining > 0:
+                piece = await reader.read(min(remaining, 65536))
+                if not piece:
+                    break
+                received += len(piece)
+                remaining -= len(piece)
+            body = f"UPLOADED:{received}:{cn}".encode()
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: "
+                + str(len(body)).encode("ascii")
+                + b"\r\nConnection: close\r\n\r\n"
+                + body
+            )
+        elif req_path == "/api/v1/upload-chunked":
+            assert req_chunked
+            received = 0
+            while True:
+                size_line = await reader.readline()
+                chunk_size = int(size_line.strip(), 16)
+                if chunk_size == 0:
+                    await reader.readline()
+                    break
+                chunk = await reader.readexactly(chunk_size)
+                received += len(chunk)
+                await reader.readexactly(2)
+            body = f"CHUNKED:{received}:{cn}".encode()
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: "
+                + str(len(body)).encode("ascii")
+                + b"\r\nConnection: close\r\n\r\n"
+                + body
+            )
+        elif req_path == "/api/v1/early-hints":
             writer.write(b"HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n")
             await writer.drain()
             body = f"AFTER_103:{cn}".encode()
@@ -1779,7 +1923,7 @@ async def test_proxy_h2_client_falls_back_to_http1_only_upstream_and_pins_fallba
     shared_bundle.write_bytes(up_ca_path.read_bytes())
     provider = MtlsContextProvider(str(active_cert), key_file=str(active_key))
     proxy = EgressProxy(
-        parse_rules([f"GET {host}:{upstream_port}/api/v1/**"]),
+        parse_rules([f"GET,POST,PUT {host}:{upstream_port}/api/v1/**"]),
         proxy_ca_cert,
         proxy_ca_key,
         upstream_ca_bundle=shared_bundle,
@@ -1875,6 +2019,50 @@ async def test_proxy_h2_client_falls_back_to_http1_only_upstream_and_pins_fallba
         )
         assert hdrs2[":status"] == "200"
         assert body2 == b"H1_OK:h1-client-v2"
+
+        # 5. Dual-ALPN client completes a known-length 20 MiB PUT upload through HTTP/1.1
+        # fallback via backpressured streaming (no 16 MiB buffering ceiling).
+        upload_size = 20 * 1024 * 1024
+        hdrs_put, body_put, _ = await asyncio.to_thread(
+            lambda: h2_client_exchange(
+                proxy_port,
+                f"{host}:{upstream_port}",
+                host,
+                proxy_bundle,
+                [
+                    (":method", "PUT"),
+                    (":scheme", "https"),
+                    (":authority", f"{host}:{upstream_port}"),
+                    (":path", "/api/v1/upload-20m"),
+                    ("content-length", str(upload_size)),
+                ],
+                request_body=b"U" * upload_size,
+                alpn_protocols=("h2", "http/1.1"),
+            )
+        )
+        assert hdrs_put[":status"] == "200"
+        assert body_put == f"UPLOADED:{upload_size}:h1-client-v2".encode()
+
+        # 6. Unknown-length POST streams over HTTP/1.1 fallback using chunked transfer-encoding.
+        chunked_payload = b"C" * (256 * 1024)
+        hdrs_post, body_post, _ = await asyncio.to_thread(
+            lambda: h2_client_exchange(
+                proxy_port,
+                f"{host}:{upstream_port}",
+                host,
+                proxy_bundle,
+                [
+                    (":method", "POST"),
+                    (":scheme", "https"),
+                    (":authority", f"{host}:{upstream_port}"),
+                    (":path", "/api/v1/upload-chunked"),
+                ],
+                request_body=chunked_payload,
+                alpn_protocols=("h2", "http/1.1"),
+            )
+        )
+        assert hdrs_post[":status"] == "200"
+        assert body_post == f"CHUNKED:{len(chunked_payload)}:h1-client-v2".encode()
     finally:
         await proxy.stop()
         upstream.close()
@@ -1885,14 +2073,10 @@ async def test_proxy_h2_client_falls_back_to_http1_only_upstream_and_pins_fallba
 async def test_proxy_h2_fallback_limits_cancellation_truncation_and_window_recovery(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Verify HTTP/1.1 fallback body cap (413), RST_STREAM cancellation during upstream
-    head wait, truncated chunked response reset, and client connection send-window
-    recovery when a buffered HTTP/2 upload is cancelled.
+    """Verify RST_STREAM cancellation during HTTP/1.1 fallback head wait, truncated
+    chunked response reset, and deterministic client connection send-window recovery
+    when a buffered HTTP/2 upload is cancelled.
     """
-    import threading
-
-    from omnigent.inner.egress import http2 as egress_http2
-
     proxy_ca_cert, proxy_ca_key = ensure_ca(cache_dir=tmp_path / "proxy-ca")
     proxy_bundle = ensure_ca_bundle(proxy_ca_cert, cache_dir=tmp_path / "proxy-ca")
 
@@ -1907,8 +2091,7 @@ async def test_proxy_h2_fallback_limits_cancellation_truncation_and_window_recov
         client_auth=False,
     )
 
-    # Part A: HTTP/1.1 upstream for 413 cap, RST_STREAM head-wait cancel, and truncation.
-    seen_paths: list[str] = []
+    # Part A: HTTP/1.1 upstream for head-wait cancel and truncated chunked response.
     slow_head_started = threading.Event()
     slow_head_closed = asyncio.Event()
 
@@ -1918,7 +2101,6 @@ async def test_proxy_h2_fallback_limits_cancellation_truncation_and_window_recov
         try:
             raw_head = await reader.readuntil(b"\r\n\r\n")
             req_path = raw_head.decode("latin-1").splitlines()[0].split(" ", 2)[1]
-            seen_paths.append(req_path)
             if req_path == "/slow-head":
                 slow_head_started.set()
                 # Wait for the proxy to close the upstream socket after client RST_STREAM.
@@ -1952,7 +2134,6 @@ async def test_proxy_h2_fallback_limits_cancellation_truncation_and_window_recov
     h1_srv = await asyncio.start_server(_edge_h1_upstream, "127.0.0.1", 0, ssl=h1_ctx)
     h1_port = h1_srv.sockets[0].getsockname()[1]
 
-    monkeypatch.setattr(egress_http2, "_MAX_HTTP1_FALLBACK_BODY_BYTES", 1024)
     proxy_h1 = EgressProxy(
         parse_rules([f"* {host}:{h1_port}/**"]),
         proxy_ca_cert,
@@ -1964,25 +2145,7 @@ async def test_proxy_h2_fallback_limits_cancellation_truncation_and_window_recov
     monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", resolve_to_ips(["127.0.0.1"]))
 
     try:
-        # 1. Oversized POST body rejected with 413 without forwarding request upstream.
-        hdrs_413, _, _ = await asyncio.to_thread(
-            h2_client_exchange,
-            proxy_h1_port,
-            f"{host}:{h1_port}",
-            host,
-            proxy_bundle,
-            [
-                (":method", "POST"),
-                (":scheme", "https"),
-                (":authority", f"{host}:{h1_port}"),
-                (":path", "/too-big"),
-            ],
-            b"z" * 2048,
-        )
-        assert hdrs_413[":status"] == "413"
-        assert "/too-big" not in seen_paths
-
-        # 2. Client RST_STREAM while upstream withholds response headers closes upstream promptly.
+        # 1. Client RST_STREAM while upstream withholds response headers closes upstream promptly.
         hdrs_ok, body_ok = await asyncio.to_thread(
             lambda: h2_client_reset_and_continue(
                 proxy_h1_port,
@@ -2008,7 +2171,7 @@ async def test_proxy_h2_fallback_limits_cancellation_truncation_and_window_recov
         assert hdrs_ok[":status"] == "200"
         assert body_ok == b"EDGE_OK"
 
-        # 3. Truncated chunked response resets stream with INTERNAL_ERROR instead of clean EOF.
+        # 2. Truncated chunked response resets stream with INTERNAL_ERROR instead of clean EOF.
         trunc_resets: list[int] = []
         hdrs_t, body_t, _ = await asyncio.to_thread(
             lambda: h2_client_exchange(
@@ -2033,10 +2196,15 @@ async def test_proxy_h2_fallback_limits_cancellation_truncation_and_window_recov
         h1_srv.close()
         await h1_srv.wait_closed()
 
-    # Part B: HTTP/2 upstream with zero stream window; cancelling buffered upload restores window.
+    # Part B: HTTP/2 upstream with zero stream window; wait for SETTINGS ACK so the proxy
+    # deterministically buffers client DATA before RST_STREAM, then assert window recovery.
+    upstream_zero_window_acked = threading.Event()
+    upstream_data_bytes = 0
+
     async def _zero_window_h2_upstream(
         reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
+        nonlocal upstream_data_bytes
         import h2.settings
 
         srv = h2.connection.H2Connection(
@@ -2048,7 +2216,11 @@ async def test_proxy_h2_fallback_limits_cancellation_truncation_and_window_recov
         await writer.drain()
         try:
             while data := await reader.read(65536):
-                srv.receive_data(data)
+                for ev in srv.receive_data(data):
+                    if isinstance(ev, h2.events.SettingsAcknowledged):
+                        upstream_zero_window_acked.set()
+                    elif isinstance(ev, h2.events.DataReceived):
+                        upstream_data_bytes += len(ev.data)
                 out = srv.data_to_send()
                 if out:
                     writer.write(out)
@@ -2073,20 +2245,24 @@ async def test_proxy_h2_fallback_limits_cancellation_truncation_and_window_recov
     proxy_h2_port = await proxy_h2.start_tcp()
     try:
         final_window = await asyncio.to_thread(
-            h2_client_reset_buffered_upload,
-            proxy_h2_port,
-            f"{host}:{h2_port}",
-            host,
-            proxy_bundle,
-            [
-                (":method", "POST"),
-                (":scheme", "https"),
-                (":authority", f"{host}:{h2_port}"),
-                (":path", "/pkg.Svc/Upload"),
-                ("content-type", "application/grpc"),
-            ],
-            b"u" * (32 * 1024),
+            lambda: h2_client_reset_buffered_upload(
+                proxy_h2_port,
+                f"{host}:{h2_port}",
+                host,
+                proxy_bundle,
+                [
+                    (":method", "POST"),
+                    (":scheme", "https"),
+                    (":authority", f"{host}:{h2_port}"),
+                    (":path", "/pkg.Svc/Upload"),
+                    ("content-type", "application/grpc"),
+                ],
+                b"u" * (32 * 1024),
+                wait_upstream_ready=lambda: upstream_zero_window_acked.wait(timeout=5),
+            )
         )
+        assert upstream_zero_window_acked.is_set()
+        assert upstream_data_bytes == 0
         assert final_window == 65535
     finally:
         await proxy_h2.stop()

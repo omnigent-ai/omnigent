@@ -29,7 +29,6 @@ from omnigent.inner.egress.rules import EgressRule, check_request, is_dns_safe_h
 logger = logging.getLogger(__name__)
 
 _BUF_SIZE = 65536
-_MAX_HTTP1_FALLBACK_BODY_BYTES = 16 * 1024 * 1024
 _MAX_CONCURRENT_HTTP1_FALLBACK_STREAMS = 32
 _MIN_PRINTABLE_BYTE = 0x20
 _DEL_BYTE = 0x7F
@@ -51,8 +50,8 @@ _HOP_BY_HOP_HEADERS = frozenset(
     }
 )
 _STATUS_REASONS = {
+    400: "Bad Request",
     403: "Forbidden",
-    413: "Payload Too Large",
     502: "Bad Gateway",
     503: "Service Unavailable",
 }
@@ -330,13 +329,35 @@ def build_upstream_h2_headers(
     return headers
 
 
+def _parse_single_content_length(
+    headers: Iterable[tuple[bytes, bytes]],
+) -> tuple[int | None, bool]:
+    """Return ``(content_length, valid)`` from regular HTTP/2 headers."""
+    values: set[int] = set()
+    for name, value in headers:
+        if name != b"content-length":
+            continue
+        stripped = value.strip()
+        if not stripped or not stripped.isdigit():
+            return None, False
+        values.add(int(stripped))
+    if not values:
+        return None, True
+    if len(values) > 1:
+        return None, False
+    return next(iter(values)), True
+
+
 @dataclass
 class _Http1FallbackStream:
-    """Buffered inbound HTTP/2 stream waiting to forward over an HTTP/1.1 upstream."""
+    """Inbound HTTP/2 stream streaming to an HTTP/1.1-only upstream."""
 
     request: ParsedH2Request
     regular_headers: list[tuple[bytes, bytes]]
-    body: bytearray = field(default_factory=bytearray)
+    content_length: int | None = None
+    ended_on_headers: bool = False
+    body_queue: asyncio.Queue[tuple[bytes, int] | None] = field(default_factory=asyncio.Queue)
+    pending_ack: int = 0
     prefetched_upstream: tuple[asyncio.StreamReader, asyncio.StreamWriter] | None = None
 
 
@@ -394,9 +415,15 @@ class _Http1Head:
     chunked: bool
 
 
-async def _read_http1_head(reader: asyncio.StreamReader) -> _Http1Head:
+async def _read_http1_head(
+    reader: asyncio.StreamReader, *, timeout: float | None = 30
+) -> _Http1Head:
     """Read one HTTP/1.1 response status line and header block."""
-    status_line = await asyncio.wait_for(reader.readline(), timeout=30)
+    status_line = (
+        await reader.readline()
+        if timeout is None
+        else await asyncio.wait_for(reader.readline(), timeout=timeout)
+    )
     if not status_line:
         raise OSError("upstream closed without HTTP/1.1 status line")
     parts = status_line.decode("latin-1", errors="replace").strip().split(" ", 2)
@@ -514,7 +541,7 @@ async def forward_http2_tunnel(
         with contextlib.suppress(h2.exceptions.H2Error, ValueError):
             conn.acknowledge_received_data(size, stream_id)
 
-    def _cleanup_stream_pair(
+    def _detach_stream_from_upstream(
         conn: _UpstreamH2Conn, client_stream_id: int, up_stream_id: int
     ) -> None:
         conn.client_to_up.pop(client_stream_id, None)
@@ -525,6 +552,11 @@ async def forward_http2_tunnel(
             dropped_c2u.pending_ack = 0
         if client_stream_conn.get(client_stream_id) is conn:
             client_stream_conn.pop(client_stream_id, None)
+
+    def _cleanup_stream_pair(
+        conn: _UpstreamH2Conn, client_stream_id: int, up_stream_id: int
+    ) -> None:
+        _detach_stream_from_upstream(conn, client_stream_id, up_stream_id)
         dropped_u2c = u2c_states.pop(client_stream_id, None)
         if dropped_u2c is not None and dropped_u2c.pending_ack > 0:
             _safe_ack(conn.h2_conn, dropped_u2c.pending_ack, up_stream_id)
@@ -778,8 +810,18 @@ async def forward_http2_tunnel(
                         elif isinstance(event, h2.events.StreamReset):
                             client_sid = conn.up_to_client.get(event.stream_id)
                             if client_sid is not None:
-                                _safe_reset(client_h2, client_sid, event.error_code)
-                                _cleanup_stream_pair(conn, client_sid, event.stream_id)
+                                u2c = u2c_states.get(client_sid)
+                                if (
+                                    event.error_code == h2.errors.ErrorCodes.NO_ERROR
+                                    and u2c is not None
+                                    and (u2c.ended or u2c.end_stream_pending)
+                                ):
+                                    _detach_stream_from_upstream(conn, client_sid, event.stream_id)
+                                    if u2c.ended:
+                                        u2c_states.pop(client_sid, None)
+                                else:
+                                    _safe_reset(client_h2, client_sid, event.error_code)
+                                    _cleanup_stream_pair(conn, client_sid, event.stream_id)
                         elif isinstance(event, h2.events.ConnectionTerminated):
                             if _retire_upstream(event.last_stream_id, event.error_code):
                                 hard_terminate = True
@@ -797,8 +839,16 @@ async def forward_http2_tunnel(
                 active_upstream = None
             draining_upstreams.discard(conn)
             for up_sid, client_sid in list(conn.up_to_client.items()):
-                _safe_reset(client_h2, client_sid, h2.errors.ErrorCodes.INTERNAL_ERROR)
-                _cleanup_stream_pair(conn, client_sid, up_sid)
+                u2c = u2c_states.get(client_sid)
+                if u2c is not None and (u2c.ended or u2c.end_stream_pending):
+                    # Preserve already-completed upstream responses (data + trailers)
+                    # while they finish draining under downstream flow control.
+                    _detach_stream_from_upstream(conn, client_sid, up_sid)
+                    if u2c.ended:
+                        u2c_states.pop(client_sid, None)
+                else:
+                    _safe_reset(client_h2, client_sid, h2.errors.ErrorCodes.INTERNAL_ERROR)
+                    _cleanup_stream_pair(conn, client_sid, up_sid)
             with contextlib.suppress(Exception):
                 await flush_client()
             conn.writer.close()
@@ -813,6 +863,7 @@ async def forward_http2_tunnel(
         pending_stream.prefetched_upstream = None
         reader: asyncio.StreamReader | None = None
         writer: asyncio.StreamWriter | None = None
+        upload_task: asyncio.Task[None] | None = None
         headers_sent = False
         current_task = asyncio.current_task()
         window_event = asyncio.Event()
@@ -823,7 +874,8 @@ async def forward_http2_tunnel(
             else:
                 reader, writer = await open_upstream()
             req = pending_stream.request
-            body = bytes(pending_stream.body)
+            expected_cl = pending_stream.content_length
+            use_chunked_req = not pending_stream.ended_on_headers and expected_cl is None
             lines = [
                 f"{req.method} {req.path} HTTP/1.1\r\n".encode("latin-1"),
                 f"Host: {req.authority}\r\n".encode("latin-1"),
@@ -832,32 +884,107 @@ async def forward_http2_tunnel(
                 if hdr_name in (b"host", b"content-length", b"connection"):
                     continue
                 lines.append(hdr_name + b": " + hdr_value + b"\r\n")
-            if body or req.method in ("POST", "PUT", "PATCH"):
-                lines.append(f"Content-Length: {len(body)}\r\n".encode("ascii"))
+            if expected_cl is not None:
+                lines.append(f"Content-Length: {expected_cl}\r\n".encode("ascii"))
+            elif use_chunked_req:
+                lines.append(b"Transfer-Encoding: chunked\r\n")
+            elif req.method in ("POST", "PUT", "PATCH"):
+                lines.append(b"Content-Length: 0\r\n")
             lines.append(b"Connection: close\r\n\r\n")
             writer.write(b"".join(lines))
-            if body:
-                writer.write(body)
             await writer.drain()
 
-            # Consume/forward any 1xx informational responses before the final response.
-            head = await _read_http1_head(reader)
-            while 100 <= head.status_code < 200:
-                if h1_tasks.get(stream_id) is not current_task:
-                    return
-                if head.status_code != 101:
-                    try:
-                        client_h2.send_headers(
-                            stream_id,
-                            [(b":status", head.status_bytes), *head.headers],
-                            end_stream=False,
-                        )
-                    except h2.exceptions.H2Error:
-                        return
-                    await flush_client()
-                head = await _read_http1_head(reader)
+            async def _stream_request_body() -> None:
+                assert writer is not None
+                sent_bytes = 0
+                while True:
+                    item = await pending_stream.body_queue.get()
+                    if item is None:
+                        break
+                    chunk_bytes, fc_len = item
+                    if chunk_bytes:
+                        sent_bytes += len(chunk_bytes)
+                        if expected_cl is not None and sent_bytes > expected_cl:
+                            raise ValueError("request body exceeded Content-Length")
+                        if use_chunked_req:
+                            writer.write(
+                                f"{len(chunk_bytes):x}\r\n".encode("ascii") + chunk_bytes + b"\r\n"
+                            )
+                        else:
+                            writer.write(chunk_bytes)
+                        await writer.drain()
+                    if fc_len > 0:
+                        pending_stream.pending_ack = max(0, pending_stream.pending_ack - fc_len)
+                        _safe_ack(client_h2, fc_len, stream_id)
+                        await flush_client()
+                if expected_cl is not None and sent_bytes != expected_cl:
+                    raise ValueError("request body shorter than Content-Length")
+                if use_chunked_req:
+                    writer.write(b"0\r\n\r\n")
+                    await writer.drain()
 
-            if h1_tasks.get(stream_id) is not current_task:
+            async def _read_final_head(timeout: float | None) -> _Http1Head | None:
+                assert reader is not None
+                head_item = await _read_http1_head(reader, timeout=timeout)
+                while 100 <= head_item.status_code < 200:
+                    if h1_tasks.get(stream_id) is not current_task:
+                        return None
+                    if head_item.status_code != 101:
+                        try:
+                            client_h2.send_headers(
+                                stream_id,
+                                [(b":status", head_item.status_bytes), *head_item.headers],
+                                end_stream=False,
+                            )
+                        except h2.exceptions.H2Error:
+                            return None
+                        await flush_client()
+                    head_item = await _read_http1_head(reader, timeout=timeout)
+                return head_item
+
+            if pending_stream.ended_on_headers:
+                head = await _read_final_head(timeout=30)
+            else:
+                # Stream request body with backpressure while listening for an early
+                # final HTTP/1.1 response (e.g. 401/413). The 30s head timeout starts
+                # once the upload finishes so large uploads are not cut short.
+                upload_task = asyncio.create_task(_stream_request_body())
+                head_task = asyncio.create_task(_read_final_head(timeout=None))
+                done, _ = await asyncio.wait(
+                    {upload_task, head_task}, return_when=asyncio.FIRST_COMPLETED
+                )
+                if head_task in done:
+                    if not upload_task.done():
+                        upload_task.cancel()
+                        with contextlib.suppress(BaseException):
+                            await upload_task
+                    head = head_task.result()
+                else:
+                    upload_exc = upload_task.exception()
+                    if upload_exc is not None:
+                        if isinstance(upload_exc, OSError):
+                            try:
+                                head = await asyncio.wait_for(head_task, timeout=2)
+                            except (OSError, TimeoutError):
+                                head_task.cancel()
+                                with contextlib.suppress(BaseException):
+                                    await head_task
+                                raise upload_exc from None
+                        else:
+                            head_task.cancel()
+                            with contextlib.suppress(BaseException):
+                                await head_task
+                            raise upload_exc
+                    else:
+                        try:
+                            head = await asyncio.wait_for(head_task, timeout=30)
+                        except BaseException:
+                            head_task.cancel()
+                            with contextlib.suppress(BaseException):
+                                await head_task
+                            raise
+
+            if head is None or h1_tasks.get(stream_id) is not current_task:
                 return
             no_body = (
                 req.method == "HEAD" or head.status_code in (204, 304) or head.content_length == 0
@@ -952,6 +1079,16 @@ async def forward_http2_tunnel(
                 else:
                     _safe_reset(client_h2, stream_id, h2.errors.ErrorCodes.INTERNAL_ERROR)
                     await flush_client()
+        except ValueError as exc:
+            logger.warning("HTTP/2-to-HTTP/1.1 framing error %s:%d - %s", host, port, exc)
+            if h1_tasks.get(stream_id) is current_task:
+                if not headers_sent:
+                    await _send_client_error(
+                        stream_id, 400, str(exc), is_grpc=pending_stream.request.is_grpc
+                    )
+                else:
+                    _safe_reset(client_h2, stream_id, h2.errors.ErrorCodes.PROTOCOL_ERROR)
+                    await flush_client()
         except Exception as exc:  # noqa: BLE001 — upstream failure maps to 502 or RST_STREAM
             logger.warning("HTTP/2-to-HTTP/1.1 upstream error %s:%d - %s", host, port, exc)
             if h1_tasks.get(stream_id) is current_task:
@@ -963,6 +1100,17 @@ async def forward_http2_tunnel(
                     _safe_reset(client_h2, stream_id, h2.errors.ErrorCodes.INTERNAL_ERROR)
                     await flush_client()
         finally:
+            if upload_task is not None and not upload_task.done():
+                upload_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await upload_task
+            if h1_fallback_streams.get(stream_id) is pending_stream:
+                h1_fallback_streams.pop(stream_id, None)
+            if pending_stream.pending_ack > 0:
+                _safe_ack(client_h2, pending_stream.pending_ack, stream_id)
+                pending_stream.pending_ack = 0
+                with contextlib.suppress(Exception):
+                    await flush_client()
             if h1_tasks.get(stream_id) is current_task:
                 h1_tasks.pop(stream_id, None)
             if h1_window_events.get(stream_id) is window_event:
@@ -977,6 +1125,8 @@ async def forward_http2_tunnel(
             if pending_stream.prefetched_upstream is not None:
                 pending_stream.prefetched_upstream[1].close()
                 pending_stream.prefetched_upstream = None
+            if not pending_stream.ended_on_headers:
+                denied_client_streams.add(stream_id)
             await _send_client_error(
                 stream_id,
                 503,
@@ -984,6 +1134,8 @@ async def forward_http2_tunnel(
                 is_grpc=pending_stream.request.is_grpc,
             )
             return
+        if not pending_stream.ended_on_headers:
+            h1_fallback_streams[stream_id] = pending_stream
         task = asyncio.create_task(_forward_h2_stream_over_http1(stream_id, pending_stream))
 
         def _cleanup_unclaimed_upstream(_done: asyncio.Task[None]) -> None:
@@ -1112,15 +1264,27 @@ async def forward_http2_tunnel(
                             is_grpc=True,
                         )
                         continue
+                    content_length, cl_valid = _parse_single_content_length(rewritten_headers)
+                    ended_on_headers = event.stream_ended is not None
+                    if not cl_valid or (ended_on_headers and content_length not in (None, 0)):
+                        if h1_conn is not None:
+                            h1_conn[1].close()
+                        _mark_denied()
+                        await _send_client_error(
+                            stream_id,
+                            400,
+                            "invalid Content-Length header",
+                            is_grpc=req.is_grpc,
+                        )
+                        continue
                     pending_h1 = _Http1FallbackStream(
                         request=req,
                         regular_headers=rewritten_headers,
+                        content_length=content_length,
+                        ended_on_headers=ended_on_headers,
                         prefetched_upstream=h1_conn,
                     )
-                    if event.stream_ended is not None:
-                        await _spawn_h1_fallback(stream_id, pending_h1)
-                    else:
-                        h1_fallback_streams[stream_id] = pending_h1
+                    await _spawn_h1_fallback(stream_id, pending_h1)
                     continue
 
                 try:
@@ -1156,22 +1320,8 @@ async def forward_http2_tunnel(
                 stream_id = event.stream_id
                 pending_h1 = h1_fallback_streams.get(stream_id)
                 if pending_h1 is not None:
-                    if len(pending_h1.body) + len(event.data) > _MAX_HTTP1_FALLBACK_BODY_BYTES:
-                        h1_fallback_streams.pop(stream_id, None)
-                        if pending_h1.prefetched_upstream is not None:
-                            pending_h1.prefetched_upstream[1].close()
-                        denied_client_streams.add(stream_id)
-                        _safe_ack(client_h2, event.flow_controlled_length, stream_id)
-                        await _send_client_error(
-                            stream_id,
-                            413,
-                            "request body exceeds HTTP/1.1 fallback size limit",
-                            is_grpc=pending_h1.request.is_grpc,
-                        )
-                        continue
-                    if event.data:
-                        pending_h1.body.extend(event.data)
-                    _safe_ack(client_h2, event.flow_controlled_length, stream_id)
+                    pending_h1.pending_ack += event.flow_controlled_length
+                    pending_h1.body_queue.put_nowait((event.data, event.flow_controlled_length))
                     continue
                 up_conn = client_stream_conn.get(stream_id)
                 up_sid = up_conn.client_to_up.get(stream_id) if up_conn is not None else None
@@ -1208,7 +1358,7 @@ async def forward_http2_tunnel(
                 stream_id = event.stream_id
                 pending_h1 = h1_fallback_streams.pop(stream_id, None)
                 if pending_h1 is not None:
-                    await _spawn_h1_fallback(stream_id, pending_h1)
+                    pending_h1.body_queue.put_nowait(None)
                     continue
                 if stream_id in denied_client_streams:
                     denied_client_streams.discard(stream_id)
@@ -1285,9 +1435,13 @@ async def forward_http2_tunnel(
                 stream_id = event.stream_id
                 denied_client_streams.discard(stream_id)
                 pending_h1 = h1_fallback_streams.pop(stream_id, None)
-                if pending_h1 is not None and pending_h1.prefetched_upstream is not None:
-                    pending_h1.prefetched_upstream[1].close()
-                    pending_h1.prefetched_upstream = None
+                if pending_h1 is not None:
+                    if pending_h1.prefetched_upstream is not None:
+                        pending_h1.prefetched_upstream[1].close()
+                        pending_h1.prefetched_upstream = None
+                    if pending_h1.pending_ack > 0:
+                        _safe_ack(client_h2, pending_h1.pending_ack, stream_id)
+                        pending_h1.pending_ack = 0
                 active_h1 = h1_tasks.pop(stream_id, None)
                 if active_h1 is not None:
                     active_h1.cancel()

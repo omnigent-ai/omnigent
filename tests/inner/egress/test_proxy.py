@@ -1889,18 +1889,18 @@ async def test_connect_rewrites_and_guards_credentials_over_http2(
     monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", _resolve_to_loopback())
 
     try:
-        # Allowed bound host swaps placeholder for the real secret over HTTP/2.
+        # Allowed bound host (with mixed-case CONNECT target) swaps placeholder over HTTP/2.
         headers, body, _ = await asyncio.wait_for(
             asyncio.to_thread(
                 _h2_client_exchange,
                 proxy_port,
-                f"{host}:{upstream_port}",
+                f"Credential.Example.Com:{upstream_port}",
                 host,
                 bundle_path,
                 [
                     (":method", "GET"),
                     (":scheme", "https"),
-                    (":authority", f"{host}:{upstream_port}"),
+                    (":authority", f"Credential.Example.Com:{upstream_port}"),
                     (":path", "/ok"),
                     ("authorization", f"Bearer {SYNTHETIC_CREDENTIAL_PREFIX}test"),
                 ],
