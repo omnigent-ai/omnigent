@@ -508,6 +508,26 @@ def test_trusted_parent_accepts_copilot_native_bridge_dir(
     assert trusted == claude_native_bridge._absolute_syntactic_path(copilot_root.parent.parent)
 
 
+def test_trusted_parent_accepts_genie_native_bridge_dir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The Omnigent MCP relay accepts genie-native bridge dirs."""
+    from omnigent.harnesses.genie_native import bridge as genie_native_bridge
+
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "claude-native"
+    )
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
+    genie_root = tmp_path / "omnigent-test" / "genie-native"
+    monkeypatch.setattr(genie_native_bridge, "_BRIDGE_ROOT", genie_root)
+
+    target = claude_native_bridge._absolute_syntactic_path(genie_root / "abc123")
+    trusted = claude_native_bridge._trusted_parent_for_bridge_dir(target)
+
+    assert trusted == claude_native_bridge._absolute_syntactic_path(genie_root.parent.parent)
+
+
 def test_trusted_parent_accepts_kiro_native_bridge_dir(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

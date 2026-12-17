@@ -209,6 +209,8 @@ def _is_owner_only(path: Path) -> bool:
 
 def _ensure_secure_bridge_dir(bridge_dir: Path) -> None:
     """Require the bridge root and session dir to be owner-only directories."""
+    # mkdir(parents=True) creates the root with the umask mode, so tighten it too.
+    _ensure_dir(_BRIDGE_ROOT)
     _ensure_dir(bridge_dir)
     for candidate in (_BRIDGE_ROOT, bridge_dir):
         if not _is_owner_only(candidate):
