@@ -635,8 +635,9 @@ the header menu), and each place is a separate entry point.
   SDK sub-agents reuse their loaded session state.
 - `import-progress`: import recent sessions or one session by ID from an online
   machine. Settings shows a spinner and count; the sidebar heading retains
-  progress after leaving Settings. Results stay compact, with expandable failure
-  details and retry of the original selection.
+  progress after leaving Settings. Results list every session saved in the run as
+  it is saved, failures stay visible with their reasons, and sessions with no
+  history sit in a collapsed skipped notice. Retry re-runs the original selection.
 - `resume-imported`: an imported session can be resumed onto a chosen local host.
   Pi imports retain readable history and compaction checkpoints; continuation
   uses the latest summary, retained context and subsequent turns.
@@ -2257,8 +2258,9 @@ feature overrides cannot enable unavailable ticket routes.
   `tests/e2e_ui/sessions/test_import_oversized_session.py` verifies recent and
   exact-ID imports through a real host when a transcript exceeds the tunnel's
   message cap; the batch summary links to all three sessions in the sidebar.
-  Component coverage checks compact large batches, failure expansion, retry
-  after navigation, and collapsed headings. `web/src/shell/NewChatDialog.test.tsx`
+  Component coverage checks the full saved-session list for large batches, the
+  visible failure list, the collapsed skipped notice, retry after navigation,
+  and the "Import again" retry of a whole-import error. `web/src/shell/NewChatDialog.test.tsx`
   covers the landing import link and dismissal, including persistence after
   remount and unavailable storage.
 
