@@ -754,7 +754,17 @@ describe("a role's session settings", () => {
       effective_permission_mode: "approve-for-me",
       available_permission_modes: ["read-only", "ask-for-approval", "approve-for-me"],
     };
-    const recorded = serve({ owned: true, identities: [LEAD, cold, codex] });
+    const writer = identity({
+      id: "writer",
+      name: "Writer",
+      agent_id: "ag_claude",
+      session_overrides: { harness: "claude-native", permission_mode: "plan" },
+      saved_permission_mode: "plan",
+      effective_harness: "claude-native",
+      effective_permission_mode: "plan",
+      available_permission_modes: ["plan", "acceptEdits"],
+    });
+    const recorded = serve({ owned: true, identities: [LEAD, cold, codex, writer] });
     renderHome();
     const dialog = await openTeam();
 
@@ -833,6 +843,20 @@ describe("a role's session settings", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
     await waitFor(() => expect(writes(recorded)).toHaveLength(3));
     expect(JSON.parse(writes(recorded)[2].body!)).toMatchObject({ agent_id: null });
+    await within(dialog).findByTestId("factory-team-saved");
+
+    pick(dialog, "Writer");
+    await pickOption(dialog, "Agent", "Codex");
+    expect(dialog).not.toHaveTextContent("Harness: claude-native");
+    expect(await enabledSelect(dialog, "Permission mode")).toHaveTextContent("Plan");
+    expect(within(dialog).queryByRole("alert")).not.toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Remove harness" }));
+    expect(within(dialog).getByRole("alert")).toHaveTextContent(
+      "This permission mode is not offered for the selected harness",
+    );
+    expect(
+      within(dialog).getByRole("button", { name: "Remove permission_mode" }),
+    ).toBeInTheDocument();
   });
 
   it("offers the owner the modes a role's harness accepts, and resets to inherit", async () => {

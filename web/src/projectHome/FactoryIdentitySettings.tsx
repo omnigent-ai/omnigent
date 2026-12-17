@@ -243,7 +243,6 @@ export function IdentitySessionSettings({
       {owner && (
         <OwnerSettings
           permission={permission}
-          agentChanged={agentChanged}
           projectId={projectId}
           overrides={overrides}
           agentId={agentId}
@@ -363,7 +362,6 @@ function PermissionReadOnly({ saved }: { saved: string | null }) {
 /** The owner's own keys: the agent and its permission mode, and any others set. */
 function OwnerSettings({
   permission,
-  agentChanged,
   projectId,
   overrides,
   onChange,
@@ -373,7 +371,6 @@ function OwnerSettings({
   canEdit,
 }: {
   permission?: IdentityPermissionView;
-  agentChanged: boolean;
   projectId: string;
   overrides: SessionOverrides;
   onChange: (next: SessionOverrides) => void;
@@ -410,7 +407,6 @@ function OwnerSettings({
     ? modes
     : [{ value: INHERIT, label: "Project / agent default" }, ...modes];
   const unsupportedMode =
-    !agentChanged &&
     Boolean(displayedMode) &&
     (permission?.available_permission_modes !== undefined
       ? !permission.available_permission_modes.includes(displayedMode)
