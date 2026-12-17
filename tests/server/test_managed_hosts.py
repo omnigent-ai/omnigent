@@ -1035,6 +1035,29 @@ def test_parse_host_config_threads_verbatim_without_resolving_secrets(
     assert cfg.host_config == host_config
 
 
+def test_parse_host_config_accepts_copilot_provider_without_inline_key() -> None:
+    """
+    A ``kind: copilot`` entry is rewritten to a loopback proxy with a throwaway
+    key at load time; that key is not an operator-supplied inline secret.
+    """
+    host_config = {
+        "providers": {
+            "copilot": {
+                "kind": "copilot",
+                "default": "true",
+                "github_token_ref": "env:COPILOT_GITHUB_TOKEN",
+            }
+        }
+    }
+
+    cfg = parse_sandbox_config(
+        {"provider": "modal", "server_url": "https://s.example.com", "host_config": host_config}
+    )
+
+    assert cfg is not None
+    assert cfg.default.host_config == host_config
+
+
 def test_parse_absent_host_config_is_none() -> None:
     """No host_config key → nothing forwarded, existing configs unchanged."""
     cfg = parse_sandbox_config({"provider": "modal", "server_url": "https://s.example.com"})

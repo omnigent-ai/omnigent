@@ -1860,6 +1860,11 @@ def _parse_host_config(raw: dict[str, object]) -> dict[str, object] | None:
                 f"server config 'sandbox.host_config.providers' is invalid: {exc}"
             ) from exc
         for provider in parsed_providers.values():
+            # `kind: copilot` entries are rewritten to a loopback proxy with a
+            # throwaway key; that key is never persisted or shipped.
+            raw_entry = providers.get(provider.name)
+            if isinstance(raw_entry, dict) and raw_entry.get("kind") == "copilot":
+                continue
             for family_name, family in provider.families.items():
                 if family.api_key is not None:
                     raise ValueError(
