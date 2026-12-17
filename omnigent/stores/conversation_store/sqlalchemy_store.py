@@ -1078,44 +1078,63 @@ def _read_in_id_batches(
     return rows
 
 
-# The page cursor (conversation id twice and key) and the limit and offset.
-_LABEL_PAGE_BINDS = 5
+# Binds an all-label page adds beyond its ids: the limit and the offset SQLite renders.
+_LABEL_PAGE_BINDS = 2
 
 
 def _read_all_labels_paged(session: Session, conversation_ids: list[str]) -> list[Any]:
     """
-    Read every label of *conversation_ids* in ``(conversation_id, key)`` pages.
+    Read every label of *conversation_ids* in pages of :data:`_LABEL_PAGE_SIZE`.
 
-    Each page is an index-ordered ``LIMIT`` of :data:`_LABEL_PAGE_SIZE` over the
-    labels primary key, continued from the last row read.
+    A page reads the remaining ids in primary-key order under ``LIMIT``. When it
+    fills, the conversation it stopped in is finished with an equality seek on
+    ``key``, and the next page starts at the ids after it, so no page re-reads
+    labels an earlier one returned.
 
     :param session: The active SQLAlchemy session.
     :param conversation_ids: At most one id batch, e.g. ``["conv_a"]``.
-    :returns: ``(conversation_id, key, value)`` rows, in primary-key order.
+    :returns: ``(conversation_id, key, value)`` rows.
     """
     label = SqlConversationLabel
+    workspace_id = current_workspace_id()
+    dialect_name = session.get_bind().dialect.name
+    columns = (label.conversation_id, label.key, label.value)
     rows: list[Any] = []
-    after: tuple[str, str] | None = None
-    while True:
-        statement = select(label.conversation_id, label.key, label.value).where(
-            label.workspace_id == current_workspace_id(),
-            label.conversation_id.in_(conversation_ids),
-        )
-        if after is not None:
-            after_id, after_key = after
-            statement = statement.where(
-                or_(
-                    label.conversation_id > after_id,
-                    and_(label.conversation_id == after_id, label.key > after_key),
-                )
-            )
+    remaining = list(dict.fromkeys(conversation_ids))
+    while remaining:
         page = session.execute(
-            statement.order_by(label.conversation_id, label.key).limit(_LABEL_PAGE_SIZE)
+            select(*columns)
+            .where(label.workspace_id == workspace_id, label.conversation_id.in_(remaining))
+            .order_by(label.conversation_id, label.key)
+            .limit(_LABEL_PAGE_SIZE)
         ).all()
         rows.extend(page)
         if len(page) < _LABEL_PAGE_SIZE:
             return rows
-        after = (page[-1].conversation_id, page[-1].key)
+        boundary_id, after_key = page[-1].conversation_id, page[-1].key
+        while True:
+            more = session.execute(
+                select(*columns)
+                .where(
+                    label.workspace_id == workspace_id,
+                    label.conversation_id == boundary_id,
+                    keyset_after(dialect_name, (label.key,), (after_key,)),
+                )
+                .order_by(label.key)
+                .limit(_LABEL_PAGE_SIZE)
+            ).all()
+            rows.extend(more)
+            if len(more) < _LABEL_PAGE_SIZE:
+                break
+            after_key = more[-1].key
+        # Ids sort by their 16 stored bytes, the order the primary key reads them in.
+        boundary = uuid_to_bytes(boundary_id)
+        remaining = [
+            conversation_id
+            for conversation_id in remaining
+            if uuid_to_bytes(conversation_id) > boundary
+        ]
+    return rows
 
 
 def _fetch_labels_bulk(

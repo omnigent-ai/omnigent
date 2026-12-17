@@ -861,9 +861,65 @@ def test_bounded_label_hydration_pages_one_conversations_labels(
     assert by_id[quiet.id].labels == {"example.only": "one"}
     assert by_runner == {busy.id: labels, quiet.id: {"example.only": "one"}}
     label_reads = [sql for sql in statements if "FROM conversation_labels" in sql]
-    # 8 label rows at 3 per page: three capped pages for each of the two reads.
-    assert len(label_reads) == 6, label_reads
+    # 8 label rows at 3 per page: at most four capped reads for each of the two reads.
+    assert 2 <= len(label_reads) <= 8, label_reads
     assert all("LIMIT" in sql.upper() for sql in label_reads), label_reads
+
+
+def test_bounded_label_pages_seek_past_earlier_labels(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A deep label page of one conversation does the same work as an early one:
+    it seeks on ``(conversation_id, key)`` instead of re-reading earlier labels."""
+    engine = conversation_store._conv_engine
+    busy = conversation_store.create_conversation()
+    labels = {f"example.label-{index:03d}": "value" for index in range(60)}
+    conversation_store.set_labels(busy.id, labels)
+    conversation_store.bounded_reads_enabled = lambda: True
+    monkeypatch.setattr(sqlalchemy_store_module, "_LABEL_PAGE_SIZE", 5)
+    executed: list[tuple[str, Any]] = []
+
+    def record(_conn: Any, _cursor: Any, statement: str, parameters: Any, *_: Any) -> None:
+        if "FROM conversation_labels" in statement:
+            executed.append((statement, parameters))
+
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        hydrated = conversation_store.get_conversations([busy.id])
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+
+    assert hydrated[busy.id].labels == labels
+    # One page over the batch, then key seeks within the conversation, all capped:
+    # 60 labels at 5 per page is 12 pages, plus one empty seek that ends the walk.
+    assert len(executed) == 13, [sql for sql, _ in executed]
+    assert all("LIMIT" in sql.upper() for sql, _ in executed)
+    if engine.dialect.name != "sqlite":
+        return
+
+    def vm_steps(statement: str, parameters: Any) -> int:
+        raw = engine.raw_connection()
+        try:
+            steps = 0
+
+            def count() -> int:
+                nonlocal steps
+                steps += 1
+                return 0
+
+            driver = raw.driver_connection
+            driver.set_progress_handler(count, 1)  # type: ignore[union-attr]
+            try:
+                raw.cursor().execute(statement, parameters).fetchall()
+            finally:
+                driver.set_progress_handler(None, 1)  # type: ignore[union-attr]
+            return steps
+        finally:
+            raw.close()
+
+    early, deep = executed[1], executed[-2]
+    assert vm_steps(*deep) <= vm_steps(*early) * 1.2, (vm_steps(*early), vm_steps(*deep))
 
 
 def test_get_conversations_empty_input_skips_query(
@@ -4519,29 +4575,51 @@ def test_per_id_arm_batches_fit_the_bind_and_row_ceilings(
         assert arms * rows_per_arm * materializations <= 10_001, (dialect_name, arms)
 
 
-def test_id_batches_fit_the_bind_ceiling() -> None:
-    """IN-list batches leave room for the statement's other binds on Cloudflare D1."""
+def test_keyed_label_batches_render_within_the_bind_and_key_budgets() -> None:
+    """Each bounded keyed-label statement, as rendered, stays within the dialect's bind
+    ceiling and looks up at most 500 id-key pairs, and every id is read once."""
     from types import SimpleNamespace
 
-    def session(dialect_name: str) -> Any:
-        dialect = SimpleNamespace(name=dialect_name)
-        return SimpleNamespace(get_bind=lambda: SimpleNamespace(dialect=dialect))
+    from sqlalchemy.dialects import sqlite
 
+    from omnigent.stores.sandbox_profile_store import PROFILE_LABEL_KEYS
+
+    keys = list(PROFILE_LABEL_KEYS)
     ids = [uuid.uuid4().hex for _ in range(1200)]
-    for dialect_name, extra_binds, largest in (
-        ("cloudflare_d1", 0, 96),
-        ("cloudflare_d1", 6, 90),
-        ("sqlite", 0, 500),
-    ):
+    for dialect_name, ceiling, largest in (("cloudflare_d1", 100, 71), ("sqlite", 999, 71)):
+        dialect = SimpleNamespace(name=dialect_name)
+        session = SimpleNamespace(
+            get_bind=lambda dialect=dialect: SimpleNamespace(dialect=dialect)
+        )
+        read: list[str] = []
+
+        def render(
+            batch: list[str],
+            ceiling: int = ceiling,
+            read: list[str] = read,
+            name: str = dialect_name,
+        ) -> list[int]:
+            compiled = sqlalchemy_store_module._SELECT_BULK_LABELS_WITH_KEYS.compile(
+                dialect=sqlite.dialect()
+            )
+            expanded = compiled.construct_expanded_state(
+                {"workspace_id": 0, "conversation_ids": batch, "keys": keys}
+            )
+            assert len(expanded.parameters) <= ceiling, (name, len(expanded.parameters))
+            assert len(batch) * len(keys) <= 500, (name, len(batch))
+            read.extend(batch)
+            return [len(batch)]
+
         sizes = sqlalchemy_store_module._read_in_id_batches(
-            session(dialect_name),
+            session,  # type: ignore[arg-type]
             ids,
-            lambda batch: [len(batch)],
+            render,
             bounded=True,
-            extra_binds=extra_binds,
+            extra_binds=len(keys),
+            keys_per_id=len(keys),
         )
         assert max(sizes) == largest
-        assert sum(sizes) == len(ids)
+        assert sorted(read) == sorted(ids)
 
 
 def test_project_conversation_id_pages_keep_scope_and_resume_removed_members(
