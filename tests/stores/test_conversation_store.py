@@ -6040,11 +6040,11 @@ def test_existing_external_session_ids_probes_each_id_for_at_most_one_row(
         conv = conversation_store.create_conversation()
         conversation_store.set_external_session_id(conv.id, session_id)
 
-    queries: list[str] = []
+    captured: list[tuple[str, tuple[Any, ...]]] = []
 
-    def capture(_conn, _cursor, statement, _parameters, _context, _executemany):
+    def capture(_conn, _cursor, statement, parameters, _context, _executemany):
         if statement.lstrip().upper().startswith("SELECT"):
-            queries.append(statement.lower())
+            captured.append((statement.lower(), tuple(parameters)))
 
     event.listen(conversation_store._engine, "before_cursor_execute", capture)
     try:
@@ -6053,8 +6053,11 @@ def test_existing_external_session_ids_probes_each_id_for_at_most_one_row(
         event.remove(conversation_store._engine, "before_cursor_execute", capture)
 
     assert present == {"dup", "other"}
-    assert len(queries) == 3
-    assert all("limit" in query for query in queries)
+    assert len(captured) == 3
+    for statement, parameters in captured:
+        # The bound parameters are (workspace id, external id, LIMIT, OFFSET).
+        assert "limit ?" in statement
+        assert parameters[2] == 1, parameters
     assert conversation_store.existing_external_session_ids([]) == set()
 
 

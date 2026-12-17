@@ -37,6 +37,7 @@ from tests._helpers.import_host_harness import (
     local_session,
     patch_local_sessions,
 )
+from tests._helpers.polling import poll_until_async
 
 
 def _host() -> HostProcess:
@@ -53,8 +54,7 @@ def _sent(ws: RecordingWs, kind: type) -> list[Any]:
 
 
 async def _wait_for_frame(ws: RecordingWs, kind: type) -> None:
-    while not _sent(ws, kind):
-        await asyncio.sleep(0.005)
+    await poll_until_async(lambda: _sent(ws, kind), timeout_s=10)
 
 
 def _three_sessions() -> Any:
