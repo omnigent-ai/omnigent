@@ -52,6 +52,7 @@ from omnigent.server.routes._sessions.helpers import (
     _NativeTerminalEnsureOutcome,
     _RunnerForwardResult,
 )
+from omnigent.server.schemas import PaginatedList
 from omnigent.session_event_batch import MAX_SESSION_EVENT_REQUEST_BYTES
 from omnigent.session_recovery import SessionRecovery
 from omnigent.spec.types import SkillSpec
@@ -5429,11 +5430,17 @@ async def test_list_session_items_round_trips_unicode_floats_nested_keys_and_ali
     )
     assert posted.status_code in (200, 201, 202), posted.text
 
-    resp = await client.get(f"/v1/sessions/{session['id']}/items", params={"order": "desc"})
+    # One wide character can widen a whole page if it passes through a Python string.
+    with patch.object(
+        PaginatedList, "model_dump_json", autospec=True, side_effect=PaginatedList.model_dump_json
+    ) as dump_text:
+        resp = await client.get(f"/v1/sessions/{session['id']}/items", params={"order": "desc"})
 
     assert resp.status_code == 200
     assert resp.headers["content-type"] == "application/json"
+    dump_text.assert_not_called()
     page = resp.json()
+    assert resp.content == PaginatedList(**page).model_dump_json(by_alias=True).encode()
     item = next(i for i in page["data"] if i.get("content") == content)
     assert item["model"] == "worker"
     assert "agent" not in item
@@ -15228,4 +15235,5 @@ async def test_session_items_empty_cursor_behaves_like_omitted(
 
     assert omitted.status_code == 200, omitted.text
     assert with_empty.status_code == 200, with_empty.text
+    assert omitted.content == PaginatedList().model_dump_json(by_alias=True).encode()
     assert with_empty.json()["data"] == omitted.json()["data"]
