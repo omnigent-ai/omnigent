@@ -16,7 +16,11 @@ from omnigent.factory.access import not_found, project_access
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
 from omnigent.factory.instructions import WRAPPER_TAGS, defuse_tags, fenced_data
 from omnigent.factory.project_settings import factory_settings
-from omnigent.factory.runtime import LIVE_IDENTITY_LABEL_KEYS, FactoryRuntime
+from omnigent.factory.runtime import (
+    COORDINATION_LABEL_KEYS,
+    LIVE_IDENTITY_LABEL_KEYS,
+    FactoryRuntime,
+)
 from omnigent.factory.stages import project_stages
 from omnigent.factory.ticket_store import EventActor, parse_id
 from omnigent.inner._subprocess_lifecycle import to_thread_joined
@@ -138,6 +142,12 @@ def queued_lead_source(
     """Only a linked Lead pair may replay a saved input across projects."""
     own = board_reads.core_project(factory, source.project_id)
     board_reads.require_reader(own, target)
+    factory.require_coordination(
+        source.id,
+        "Messaging another project's Lead",
+        conversation=source,
+        label_keys=COORDINATION_LABEL_KEYS,
+    )
     for project, expected in ((own, source.id), (target, session_id)):
         lead = factory.identities.get_identity(project.id, LEAD_IDENTITY_UUID)
         if lead is None or lead.active_session_id != expected:

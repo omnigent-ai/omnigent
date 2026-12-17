@@ -1399,24 +1399,23 @@ def register_events_routes(
             from omnigent.factory.access import agent_caller
             from omnigent.server.factory_turn_cap import effective_level_cap, enabled
 
+            sessions = request.factory_sessions or {}
+            source = sessions.get(request.factory_source_session_id)
+            target = sessions.get(session_id)
+            if source is None or target is None:
+                raise _session_not_found()
             factory = getattr(request.app.state, "factory", None)
             project = None
-            if factory is not None and factory.may_be_enabled():
-                target = await asyncio.to_thread(
-                    conversation_store.get_conversation, session_id, label_keys=()
-                )
-                if target is not None and target.project_id:
-                    project = await asyncio.to_thread(factory.project, target.project_id)
+            if factory is not None and factory.may_be_enabled() and target.project_id:
+                project = await asyncio.to_thread(factory.project, target.project_id)
             if (
-                factory is not None
-                and project is not None
-                and await asyncio.to_thread(factory.project_active, project)
+                factory is None
+                or project is None
+                or not await asyncio.to_thread(factory.project_active, project)
             ):
-                source = await asyncio.to_thread(
-                    conversation_store.get_conversation, request.factory_source_session_id
-                )
-                if source is None:
+                if source.project_id != target.project_id:
                     raise _session_not_found()
+            else:
                 source_project = project
                 if source.project_id != project.id:
                     from omnigent.factory.intake import queued_lead_source
@@ -1428,7 +1427,7 @@ def register_events_routes(
                     agent_caller,
                     factory,
                     source_project,
-                    request.factory_source_session_id,
+                    source.id,
                     user_id,
                     require_current_role=True,
                     conversation=source,
@@ -1445,7 +1444,7 @@ def register_events_routes(
                     )
                 if cap is not None:
                     request.factory_level_cap = min(cap, request.factory_level_cap or cap)
-                # A linked Lead message uses the asker's own access to the receiving project.
+                # Only same-project messages use the source session's authority.
                 if source_project.id == project.id:
                     authority_id = caller.principal_id
         conv = None

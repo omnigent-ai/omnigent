@@ -282,6 +282,8 @@ class StartupInputContext:
     factory_source_session_id: str | None = None
     #: Set when a native continuation had closed the session's queue at the claim.
     deferred: bool = False
+    #: Source and destination resolved together for this delivery attempt.
+    factory_sessions: dict[str, Conversation] | None = None
 
     async def is_disconnected(self) -> bool:
         return False
@@ -1552,11 +1554,43 @@ class ManagedStartupInputs:
         sent = False
         dispatch_id = uuid4().hex
         try:
-            conv = await asyncio.to_thread(
-                self.conversations.get_conversation,
-                session_id,
-                label_keys=None if label_keys is None else (*label_keys, *_MANAGER_LABELS),
+            options = (
+                item.data.startup_options
+                if isinstance(item.data, (MessageData, SlashCommandData))
+                else None
             )
+            source_id = options.factory_source_session_id if options else None
+            factory_sessions = None
+            if source_id:
+                from omnigent.factory.runtime import (
+                    COORDINATION_LABEL_KEYS,
+                    LIVE_IDENTITY_LABEL_KEYS,
+                )
+                from omnigent.session_level_cap import (
+                    FORWARDED_INPUT_CAP_LABEL,
+                    TURN_LEVEL_CAP_LABEL,
+                )
+
+                # Resolve both projects in the existing queue read, even with Factory off.
+                factory_sessions = await asyncio.to_thread(
+                    self.conversations.get_conversations,
+                    [source_id, session_id],
+                    label_keys=(
+                        STARTUP_LABEL,
+                        *_MANAGER_LABELS,
+                        *COORDINATION_LABEL_KEYS,
+                        *LIVE_IDENTITY_LABEL_KEYS,
+                        TURN_LEVEL_CAP_LABEL,
+                        FORWARDED_INPUT_CAP_LABEL,
+                    ),
+                )
+                conv = factory_sessions.get(session_id)
+            else:
+                conv = await asyncio.to_thread(
+                    self.conversations.get_conversation,
+                    session_id,
+                    label_keys=None if label_keys is None else (*label_keys, *_MANAGER_LABELS),
+                )
             current = await asyncio.to_thread(self.conversations.get_item, session_id, item.id)
             if (
                 conv is None
@@ -1566,11 +1600,6 @@ class ManagedStartupInputs:
                 or current.status != "in_progress"
             ):
                 return
-            options = (
-                item.data.startup_options
-                if isinstance(item.data, (MessageData, SlashCommandData))
-                else None
-            )
             context = StartupInputContext(
                 app,
                 Headers(
@@ -1584,7 +1613,8 @@ class ManagedStartupInputs:
                 item.id,
                 factory_level_cap=options.factory_level_cap if options else None,
                 input_created_at=item.created_at,
-                factory_source_session_id=options.factory_source_session_id if options else None,
+                factory_source_session_id=source_id,
+                factory_sessions=factory_sessions,
             )
             event = SessionEventInput(
                 type=item.type,

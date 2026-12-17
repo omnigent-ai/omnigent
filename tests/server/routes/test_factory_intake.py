@@ -28,7 +28,10 @@ from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, LEVEL_READ
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
-from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+from omnigent.stores.conversation_store import (
+    PROJECT_IDENTITY_LABEL_KEY,
+    SIDE_CHAT_SOURCE_LABEL_KEY,
+)
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from tests._helpers.statements import is_write_statement, recorded_statements
@@ -371,6 +374,12 @@ async def test_agent_writes_to_another_board_need_the_link(
         ("same-owner", None),
         ("different-owner", None),
         ("owner", None),
+        ("replay-target-off", None),
+        ("replay-global-off", None),
+        ("replay-no-lead", None),
+        ("replay-rollover", None),
+        ("replay-unlinked", None),
+        ("replay-side-chat", None),
         ("unlinked", "Project not found"),
         ("viewer", "Editor on both projects"),
         ("inactive", "File a ticket instead"),
@@ -384,15 +393,16 @@ async def test_linked_lead_message(
     board: Board, db_uri: str, case: str, refusal: str | None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     app = board.client._transport.app
-    if case not in {"caps-off", "owner"}:
+    replay_refused = case.startswith("replay-")
+    if case not in {"caps-off", "owner"} and not replay_refused:
         app.state.feature_flags = resolve_feature_flags(
             {"OMNIGENT_FEATURES": "factory,factory_forwarded_turn_caps"}
         )
     owner, person = BOB, ALICE
-    if case in {"same-owner", "viewer", "owner"}:
+    if case in {"same-owner", "viewer", "owner"} or replay_refused:
         owner = ALICE
         board.target = await _project(board.client, db_uri)
-        if case != "owner":
+        if case in {"same-owner", "viewer"}:
             person = BOB
             _grant(db_uri, board.source, ALICE, person, LEVEL_EDIT)
     if person != owner:
@@ -458,9 +468,30 @@ async def test_linked_lead_message(
     assert entry["kind"] == "lead_message" and entry["filed_for"] == person
     assert entry["request_id"] == saved.id
 
+    if case == "replay-target-off":
+        board.factory.settings.update(
+            board.target, actor_user_id=owner, changes={"enabled": False}
+        )
+    elif case == "replay-global-off":
+        app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
+    elif case == "replay-no-lead":
+        assert board.factory.identities.delete_project_identities(board.target)
+    elif case == "replay-rollover":
+        assert board.factory.identities.set_active_session(board.target, LEAD_IDENTITY_UUID, None)
+    elif case == "replay-unlinked":
+        board.factory.settings.update(
+            board.target, actor_user_id=owner, changes={"board_readers": []}
+        )
+    elif case == "replay-side-chat":
+        conversations.set_labels(board.session_id, {SIDE_CHAT_SOURCE_LABEL_KEY: board.session_id})
+
     runner = _stub_late_runner_bind(monkeypatch)
     receiver = {**headers, **_bind_runner(db_uri, target), ORCHESTRATION_SOURCE_HEADER: target}
     await app.state.session_inputs._deliver(app, target, saved)
+    if replay_refused:
+        assert not runner
+        assert conversations.get_item(target, saved.id).status == "failed"
+        return
     assert runner["body"]["caller_user_id"] == person
     assert conversations.get_conversation(target).labels[_TURN_ACTOR_LABEL] == person
     failed, ticket = await _call(board.client, receiver, "ticket_create", title="Follow up")
