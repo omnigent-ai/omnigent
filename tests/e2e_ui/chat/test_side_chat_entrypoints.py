@@ -216,7 +216,7 @@ def test_side_chat_summary_is_reviewed_then_sent_to_main_chat(
     side_chat_forks: list[str],
     mock_llm_server_url: str,
 ) -> None:
-    """"Send to main chat" posts the user-edited side-chat summary as a main-chat message."""
+    """ "Send to main chat" posts the user-edited side-chat summary as a main-chat message."""
     base_url, session_id = seeded_session
     question = f"summary-side-{session_id}: answer in the side chat"
     reply = "Option B keeps the migration reversible."
