@@ -3817,6 +3817,15 @@ class _SessionLabels:
         assert conversation_id == self.conv.id
         self.conv.labels.update(updates)
 
+    def replace_label_if(
+        self, conversation_id: str, key: str, *, expected: str | None, value: str | None
+    ) -> bool:
+        assert conversation_id == self.conv.id
+        if self.conv.labels.get(key) != expected:
+            return False
+        self.set_labels(conversation_id, {key: value or ""})
+        return True
+
 
 def _continuing_task(store: SqlAlchemyScheduledTaskStore, session_id: str) -> ScheduledTask:
     created = store.create(
@@ -4001,7 +4010,7 @@ async def test_an_explicit_off_wins_over_the_environment_override(store, failure
     assert store.get(task.id).state == "active"
 
 
-async def test_a_run_that_loses_the_pause_to_another_keeps_its_mark(
+async def test_a_stale_run_cannot_pause_again_after_the_owner_resumes(
     store, failure_pause_on
 ) -> None:
     session = _SessionLabels(_SESSION_OLD)
@@ -4010,14 +4019,15 @@ async def test_a_run_that_loses_the_pause_to_another_keeps_its_mark(
         session.fail(1000 + 900 * index)
         assert await _fire_checks(store, session, task) is None
     session.fail(1000 + 900 * 4)
-    before = dict(session.conv.labels)
-    # Two runs of the task reach the threshold together; the first pauses it.
+    # Two runs read the same threshold-reaching streak; the first pauses the task.
+    stale = SimpleNamespace(id=session.conv.id, labels=dict(session.conv.labels))
     assert await _fire_checks(store, session, task) is not None
-    marked = dict(session.conv.labels)
-    session.conv.labels = before
-    assert await _fire_checks(store, session, task) is None
-    # The second leaves the first's mark, so a resumed task needs fresh failures.
-    key = next(key for key in marked if key.startswith("omnigent.scheduled_failure_streak."))
-    assert session.conv.labels[key] == marked[key]
     resumed = store.update(task.id, state="active")
+    assert resumed is not None
+    # The second, released only after the owner resumed, finds the mark in place and stops.
+    recorder = AsyncMock()
+    deps = _deps(store, conversation_store=session)
+    assert not await fire_mod._pause_after_repeated_failures(deps, task, stale, recorder)
+    recorder.finish.assert_not_awaited()
+    assert store.get(task.id).state == "active"
     assert await _fire_checks(store, session, resumed) is None

@@ -1788,9 +1788,27 @@ async def _pause_after_repeated_failures(
     reason = non_transient_failure_reason(error_code, error_message)
     mark = streak.after_pause().label_value()
 
+    async def swap(expected: str, value: str) -> bool:
+        """Replace the streak only while it still holds *expected*."""
+        try:
+            return await to_thread_joined(
+                deps.conversation_store.replace_label_if,
+                conv.id,
+                key,
+                expected=expected or None,
+                value=value,
+            )
+        except Exception:
+            _logger.warning(
+                "scheduled fire: could not record task %s failure streak", task.id, exc_info=True
+            )
+            return False
+
     async def mark_pause_and_record() -> bool:
-        # The mark goes first, so a resumed task never counts these failures again.
-        if not await save(mark, previous=stored):
+        # The mark goes first, so a resumed task never counts these failures again. Only
+        # one run moves the streak from what it read to the mark; a run that read it
+        # before another paused the task, even one that was resumed since, stops here.
+        if not await swap(stored, mark):
             return False
         if not await _pause_for_revoked_identity(
             deps,
@@ -1802,7 +1820,7 @@ async def _pause_after_repeated_failures(
             current = await asyncio.to_thread(deps.scheduled_task_store.get, task.id)
             if current is None or current.state != "paused":
                 # Not paused: keep counting, so the next run tries again.
-                await save(streak.label_value(), previous=mark)
+                await swap(mark, streak.label_value())
             return False
         message = error_message.strip()
         await recorder.finish(
