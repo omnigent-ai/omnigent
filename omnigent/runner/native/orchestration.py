@@ -3211,7 +3211,11 @@ async def _auto_create_pi_terminal(
     model_notice: str | None = None
     from omnigent.inference_config import binding_for_harness, load_runtime_inference_config
 
-    pi_binding = binding_for_harness(load_runtime_inference_config(), "pi-native")
+    # omp-native resolves through its own inference binding + provider scope
+    # (so a deployment can default omp independently of pi); pi-native keeps
+    # its own. The rendered models.json shape is identical either way.
+    resolve_harness = "omp-native" if harness == "omp-native" else "pi-native"
+    pi_binding = binding_for_harness(load_runtime_inference_config(), resolve_harness)
     if pi_binding is not None and _pi_args_have_provider(launch_config.terminal_launch_args or []):
         raise ValueError(
             "This session has a configured Pi provider. Select its model in the composer "
@@ -3230,10 +3234,15 @@ async def _auto_create_pi_terminal(
         # tunnel heartbeats responsive while Pi starts.
         if pi_binding is not None and pi_spec is not None:
             provider = await asyncio.to_thread(
-                resolve_pi_native_provider, model=spec_model, auth=pi_spec.executor.auth
+                resolve_pi_native_provider,
+                model=spec_model,
+                auth=pi_spec.executor.auth,
+                harness=resolve_harness,
             )
         else:
-            provider = await asyncio.to_thread(resolve_pi_native_provider, model=spec_model)
+            provider = await asyncio.to_thread(
+                resolve_pi_native_provider, model=spec_model, harness=resolve_harness
+            )
         if provider is not None:
             launch = pi_native_provider_launch(
                 bridge_dir / "pi-agent",
