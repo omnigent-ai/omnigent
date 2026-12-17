@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -14,18 +16,25 @@ import pytest
 from omnigent.policies.builtins.safety import ask_on_scheduled_task_change
 from omnigent.runner import app as runner_app
 from omnigent.runner import watch as runner_watch
+from omnigent.runner.identity import RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR
 from omnigent.runner.tool_dispatch import execute_tool
-from omnigent.tools.builtins.watch import validate_watch_set_args
+from omnigent.tools.builtins.watch import MAX_WATCH_OUTPUT_CHARS, validate_watch_set_args
 
 
 class _WatchPostRecorder:
-    """``httpx.MockTransport`` handler that records watcher wake POSTs."""
+    """``httpx.MockTransport`` handler for ``/v1/info`` and watcher wake POSTs."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, advertise_watch_approval: bool = True) -> None:
+        self.advertise_watch_approval = advertise_watch_approval
         self.posts: list[dict[str, Any]] = []
         self.post_seen = asyncio.Event()
 
     async def __call__(self, request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/v1/info":
+            body: dict[str, Any] = {}
+            if self.advertise_watch_approval:
+                body["session_watch_approval"] = True
+            return httpx.Response(200, json=body)
         self.posts.append(
             {
                 "url": request.url.path,
@@ -35,6 +44,17 @@ class _WatchPostRecorder:
         )
         self.post_seen.set()
         return httpx.Response(202, json={"queued": True})
+
+
+def _pid_alive(pid: int) -> bool:
+    """Return True if ``pid`` still exists (POSIX)."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
 
 
 def test_validate_watch_set_args_bounds() -> None:
@@ -86,6 +106,83 @@ def test_policy_reviews_watch_command_once_at_registration() -> None:
 
 
 @pytest.mark.asyncio
+async def test_watch_refuses_older_server_and_active_sandbox(tmp_path: Path) -> None:
+    """Fails closed when server omits ``session_watch_approval`` or session has an OS sandbox."""
+    marker = tmp_path / "should_not_run"
+    cmd = (
+        f"{sys.executable} -c \"from pathlib import Path; Path({str(marker)!r}).write_text('x')\""
+    )
+
+    old_server = _WatchPostRecorder(advertise_watch_approval=False)
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(old_server), base_url="http://server"
+    ) as client:
+        raw = await execute_tool(
+            tool_name="sys_watch_set",
+            arguments=json.dumps({"command": cmd, "interval_seconds": 60}),
+            conversation_id="conv_watch_old_srv",
+            server_client=client,
+        )
+        assert "session_watch_approval" in json.loads(raw)["error"]
+        assert not marker.exists()
+
+    sandboxed_spec = SimpleNamespace(
+        os_env=SimpleNamespace(sandbox=SimpleNamespace(type="bwrap", write_path_specs=()))
+    )
+    new_server = _WatchPostRecorder(advertise_watch_approval=True)
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(new_server), base_url="http://server"
+    ) as client:
+        raw = await execute_tool(
+            tool_name="sys_watch_set",
+            arguments=json.dumps({"command": cmd, "interval_seconds": 60}),
+            conversation_id="conv_watch_sandbox",
+            server_client=client,
+            agent_spec=sandboxed_spec,
+        )
+        assert "sandbox" in json.loads(raw)["error"]
+        assert not marker.exists()
+
+
+@pytest.mark.asyncio
+async def test_watch_scrubs_runner_auth_secrets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Watched commands never inherit runner tunnel-binding credentials."""
+    sentinel = "secret-tunnel-token-sentinel-12345"
+    monkeypatch.setenv(RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR, sentinel)
+    monkeypatch.setattr("omnigent.tools.builtins.watch.MIN_WATCH_INTERVAL_SECONDS", 0.05)
+
+    cmd = (
+        f'{sys.executable} -c "import os; '
+        f"print(os.environ.get({RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR!r}, 'ABSENT'))\""
+    )
+    recorder = _WatchPostRecorder()
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(recorder), base_url="http://server"
+    ) as client:
+        raw = await execute_tool(
+            tool_name="sys_watch_set",
+            arguments=json.dumps(
+                {
+                    "command": cmd,
+                    "mode": "on_exit_zero",
+                    "interval_seconds": 0.05,
+                    "ttl_seconds": 10,
+                }
+            ),
+            conversation_id="conv_watch_env",
+            server_client=client,
+        )
+        assert json.loads(raw)["status"] == "watching"
+        await asyncio.wait_for(recorder.post_seen.wait(), timeout=2.0)
+
+    text = recorder.posts[0]["json"]["data"]["content"][0]["text"]
+    assert "ABSENT" in text
+    assert sentinel not in text
+
+
+@pytest.mark.asyncio
 async def test_watch_on_change_stays_silent_then_wakes_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -99,9 +196,9 @@ async def test_watch_on_change_stays_silent_then_wakes_once(
     )
 
     recorder = _WatchPostRecorder()
-    transport = httpx.MockTransport(recorder)
-
-    async with httpx.AsyncClient(transport=transport, base_url="http://server") as client:
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(recorder), base_url="http://server"
+    ) as client:
         raw = await execute_tool(
             tool_name="sys_watch_set",
             arguments=json.dumps(
@@ -120,14 +217,12 @@ async def test_watch_on_change_stays_silent_then_wakes_once(
         assert res["status"] == "watching"
         assert res["watch_id"].startswith("watch_")
 
-        # Let a couple of unchanged checks run: zero wake POSTs should fire.
-        await asyncio.sleep(0.18)
+        await asyncio.sleep(0.18)  # custom-lint: disable=sleep-then-assert -- verify silence
         assert len(recorder.posts) == 0
 
-        # Mutate the watched state; watcher should wake once and auto-cancel.
         state_file.write_text("merged\n", encoding="utf-8")
         await asyncio.wait_for(recorder.post_seen.wait(), timeout=2.0)
-        await asyncio.sleep(0.12)
+        await asyncio.sleep(0.12)  # custom-lint: disable=sleep-then-assert -- verify one-shot
 
     assert len(recorder.posts) == 1
     post = recorder.posts[0]
@@ -153,9 +248,9 @@ async def test_watch_on_exit_zero_wakes_only_on_success(
     )
 
     recorder = _WatchPostRecorder()
-    transport = httpx.MockTransport(recorder)
-
-    async with httpx.AsyncClient(transport=transport, base_url="http://server") as client:
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(recorder), base_url="http://server"
+    ) as client:
         raw = await execute_tool(
             tool_name="sys_watch_set",
             arguments=json.dumps(
@@ -172,7 +267,7 @@ async def test_watch_on_exit_zero_wakes_only_on_success(
         res = json.loads(raw)
         assert res["status"] == "watching"
 
-        await asyncio.sleep(0.15)
+        await asyncio.sleep(0.15)  # custom-lint: disable=sleep-then-assert -- verify silence
         assert len(recorder.posts) == 0
 
         flag_file.write_text("ok", encoding="utf-8")
@@ -186,21 +281,94 @@ async def test_watch_on_exit_zero_wakes_only_on_success(
 
 
 @pytest.mark.asyncio
-async def test_watch_cancel_and_session_cap(monkeypatch: pytest.MonkeyPatch) -> None:
-    """``sys_watch_cancel`` cancels an active watcher, and the per-session cap is enforced."""
-    monkeypatch.setattr(runner_watch, "MAX_WATCHERS_PER_SESSION", 1)
-    recorder = _WatchPostRecorder()
-    transport = httpx.MockTransport(recorder)
+async def test_watch_bounded_streaming_detects_tail_change_and_caps_overflow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Hashes full stream beyond preview cap, bounds preview, and fails on hard overflow."""
+    monkeypatch.setattr("omnigent.tools.builtins.watch.MIN_WATCH_INTERVAL_SECONDS", 0.05)
+    tail_file = tmp_path / "tail.txt"
+    tail_file.write_text("A", encoding="utf-8")
+    # Emits > 90 KB on stdout (past 8 KiB preview) with only the final byte changing, plus stderr.
+    cmd = (
+        f'{sys.executable} -c "import sys; from pathlib import Path; '
+        f"sys.stdout.write('x' * 90000 + Path({str(tail_file)!r}).read_text()); "
+        f"sys.stderr.write('e' * 20000)\""
+    )
 
-    async with httpx.AsyncClient(transport=transport, base_url="http://server") as client:
+    recorder = _WatchPostRecorder()
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(recorder), base_url="http://server"
+    ) as client:
+        raw = await execute_tool(
+            tool_name="sys_watch_set",
+            arguments=json.dumps(
+                {
+                    "command": cmd,
+                    "mode": "on_change",
+                    "interval_seconds": 0.05,
+                    "ttl_seconds": 10,
+                }
+            ),
+            conversation_id="conv_watch_stream",
+            server_client=client,
+        )
+        assert json.loads(raw)["status"] == "watching"
+
+        tail_file.write_text("B", encoding="utf-8")
+        await asyncio.wait_for(recorder.post_seen.wait(), timeout=3.0)
+
+        wake_text = recorder.posts[0]["json"]["data"]["content"][0]["text"]
+        assert "truncated" in wake_text
+        assert len(wake_text) < MAX_WATCH_OUTPUT_CHARS + 512
+
+        # Hard stream cap overflow must fail cleanly at registration.
+        monkeypatch.setattr(runner_watch, "MAX_WATCH_STREAM_BYTES", 4096)
+        overflow_raw = await execute_tool(
+            tool_name="sys_watch_set",
+            arguments=json.dumps(
+                {
+                    "command": f"{sys.executable} -c \"print('z' * 20000)\"",
+                    "mode": "on_change",
+                    "interval_seconds": 60,
+                    "ttl_seconds": 600,
+                }
+            ),
+            conversation_id="conv_watch_overflow",
+            server_client=client,
+        )
+        assert "byte limit" in json.loads(overflow_raw)["error"]
+
+
+@pytest.mark.asyncio
+async def test_watch_cancel_terminates_process_tree_and_enforces_concurrent_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancelling kills child + descendant; concurrent baselines cannot exceed cap."""
+    monkeypatch.setattr("omnigent.tools.builtins.watch.MIN_WATCH_INTERVAL_SECONDS", 0.05)
+    monkeypatch.setattr(runner_watch, "MAX_WATCHERS_PER_SESSION", 1)
+
+    pids_file = tmp_path / "pids.json"
+    spawn_tree_cmd = (
+        f'{sys.executable} -c "'
+        f"import json, os, subprocess, sys, time; from pathlib import Path; "
+        f"grand = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+        f"Path({str(pids_file)!r}).write_text(json.dumps([os.getpid(), grand.pid])); "
+        f'time.sleep(60)"'
+    )
+
+    recorder = _WatchPostRecorder()
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(recorder), base_url="http://server"
+    ) as client:
+        # Start a watcher whose check spawns a grandchild and blocks.
         raw1 = await execute_tool(
             tool_name="sys_watch_set",
             arguments=json.dumps(
                 {
-                    "command": f"{sys.executable} -c 'print(1)'",
-                    "baseline": "1",
-                    "interval_seconds": 60,
-                    "ttl_seconds": 600,
+                    "command": spawn_tree_cmd,
+                    "mode": "on_exit_zero",
+                    "interval_seconds": 0.05,
+                    "ttl_seconds": 60,
                 }
             ),
             conversation_id="conv_watch_cap",
@@ -209,6 +377,15 @@ async def test_watch_cancel_and_session_cap(monkeypatch: pytest.MonkeyPatch) -> 
         res1 = json.loads(raw1)
         assert res1["status"] == "watching"
 
+        # Wait until the check subprocess and its grandchild are running.
+        for _ in range(100):
+            if pids_file.exists():
+                break
+            await asyncio.sleep(0.05)
+        assert pids_file.exists()
+        child_pid, grand_pid = json.loads(pids_file.read_text(encoding="utf-8"))
+
+        # Second registration hits per-session cap.
         raw2 = await execute_tool(
             tool_name="sys_watch_set",
             arguments=json.dumps(
@@ -222,10 +399,9 @@ async def test_watch_cancel_and_session_cap(monkeypatch: pytest.MonkeyPatch) -> 
             conversation_id="conv_watch_cap",
             server_client=client,
         )
-        res2 = json.loads(raw2)
-        assert "error" in res2
-        assert "active watchers" in res2["error"]
+        assert "active watchers" in json.loads(raw2)["error"]
 
+        # Cancelling must terminate both child and grandchild.
         cancel_raw = await execute_tool(
             tool_name="sys_watch_cancel",
             arguments=json.dumps({"watch_id": res1["watch_id"]}),
@@ -234,7 +410,14 @@ async def test_watch_cancel_and_session_cap(monkeypatch: pytest.MonkeyPatch) -> 
         )
         assert json.loads(cancel_raw)["status"] == "cancelled"
 
-        # Cancelling again returns not_found.
+        if os.name == "posix":
+            for _ in range(60):
+                if not _pid_alive(child_pid) and not _pid_alive(grand_pid):
+                    break
+                await asyncio.sleep(0.05)
+            assert not _pid_alive(child_pid)
+            assert not _pid_alive(grand_pid)
+
         cancel_again = await execute_tool(
             tool_name="sys_watch_cancel",
             arguments=json.dumps({"watch_id": res1["watch_id"]}),
@@ -243,7 +426,65 @@ async def test_watch_cancel_and_session_cap(monkeypatch: pytest.MonkeyPatch) -> 
         )
         assert json.loads(cancel_again)["status"] == "not_found"
 
-    # Cleanup verification.
+        # Concurrent automatic-baseline registrations at cap=1: only one succeeds.
+        slow_base = f"{sys.executable} -c 'import time; time.sleep(0.25); print(1)'"
+        r_a, r_b = await asyncio.gather(
+            execute_tool(
+                tool_name="sys_watch_set",
+                arguments=json.dumps(
+                    {"command": slow_base, "interval_seconds": 60, "ttl_seconds": 600}
+                ),
+                conversation_id="conv_watch_race",
+                server_client=client,
+            ),
+            execute_tool(
+                tool_name="sys_watch_set",
+                arguments=json.dumps(
+                    {"command": slow_base, "interval_seconds": 60, "ttl_seconds": 600}
+                ),
+                conversation_id="conv_watch_race",
+                server_client=client,
+            ),
+        )
+        parsed = [json.loads(r_a), json.loads(r_b)]
+        watching = [p for p in parsed if p.get("status") == "watching"]
+        rejected = [p for p in parsed if "active watchers" in p.get("error", "")]
+        assert len(watching) == 1
+        assert len(rejected) == 1
+        await execute_tool(
+            tool_name="sys_watch_cancel",
+            arguments=json.dumps({"watch_id": watching[0]["watch_id"]}),
+            conversation_id="conv_watch_race",
+            server_client=client,
+        )
+
+        # Session teardown during baseline capture must cancel baseline and leave no watcher.
+        baseline_started = tmp_path / "base_started"
+        slow_teardown_cmd = (
+            f'{sys.executable} -c "import time; from pathlib import Path; '
+            f"Path({str(baseline_started)!r}).write_text('1'); time.sleep(5); print('late')\""
+        )
+        reg_task = asyncio.create_task(
+            execute_tool(
+                tool_name="sys_watch_set",
+                arguments=json.dumps(
+                    {"command": slow_teardown_cmd, "interval_seconds": 60, "ttl_seconds": 600}
+                ),
+                conversation_id="conv_watch_close",
+                server_client=client,
+            )
+        )
+        for _ in range(80):
+            if baseline_started.exists():
+                break
+            await asyncio.sleep(0.05)
+        assert baseline_started.exists()
+        for tmr in runner_app._session_timers.pop("conv_watch_close", {}).values():
+            tmr.cancel()
+        teardown_res = json.loads(await reg_task)
+        assert "error" in teardown_res
+        assert not runner_app._session_timers.get("conv_watch_close")
+
     assert not runner_app._session_timers.get("conv_watch_cap")
 
 
@@ -261,86 +502,93 @@ async def test_watch_on_change_repeat_updates_baseline(
     )
 
     recorder = _WatchPostRecorder()
-    transport = httpx.MockTransport(recorder)
+    watch_id: str | None = None
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(recorder), base_url="http://server"
+    ) as client:
+        try:
+            raw = await execute_tool(
+                tool_name="sys_watch_set",
+                arguments=json.dumps(
+                    {
+                        "command": cmd,
+                        "mode": "on_change",
+                        "interval_seconds": 0.05,
+                        "ttl_seconds": 10,
+                        "repeat": True,
+                    }
+                ),
+                conversation_id="conv_watch_repeat",
+                server_client=client,
+            )
+            res = json.loads(raw)
+            assert res["status"] == "watching"
+            watch_id = res["watch_id"]
 
-    async with httpx.AsyncClient(transport=transport, base_url="http://server") as client:
-        raw = await execute_tool(
-            tool_name="sys_watch_set",
-            arguments=json.dumps(
-                {
-                    "command": cmd,
-                    "mode": "on_change",
-                    "interval_seconds": 0.05,
-                    "ttl_seconds": 10,
-                    "repeat": True,
-                }
-            ),
-            conversation_id="conv_watch_repeat",
-            server_client=client,
-        )
-        res = json.loads(raw)
-        assert res["status"] == "watching"
+            state_file.write_text("v2\n", encoding="utf-8")
+            await asyncio.wait_for(recorder.post_seen.wait(), timeout=2.0)
+            assert "v2" in recorder.posts[0]["json"]["data"]["content"][0]["text"]
 
-        state_file.write_text("v2\n", encoding="utf-8")
-        await asyncio.wait_for(recorder.post_seen.wait(), timeout=2.0)
-        assert "v2" in recorder.posts[0]["json"]["data"]["content"][0]["text"]
+            recorder.post_seen.clear()
+            await asyncio.sleep(0.15)  # custom-lint: disable=sleep-then-assert -- verify no dupe
+            assert len(recorder.posts) == 1
 
-        recorder.post_seen.clear()
-        await asyncio.sleep(0.15)  # custom-lint: disable=sleep-then-assert -- verify no dupe wake
-        assert len(recorder.posts) == 1
-
-        state_file.write_text("v3\n", encoding="utf-8")
-        await asyncio.wait_for(recorder.post_seen.wait(), timeout=2.0)
-        assert len(recorder.posts) == 2
-        assert "v3" in recorder.posts[1]["json"]["data"]["content"][0]["text"]
-
-        await execute_tool(
-            tool_name="sys_watch_cancel",
-            arguments=json.dumps({"watch_id": res["watch_id"]}),
-            conversation_id="conv_watch_repeat",
-            server_client=client,
-        )
+            state_file.write_text("v3\n", encoding="utf-8")
+            await asyncio.wait_for(recorder.post_seen.wait(), timeout=2.0)
+            assert len(recorder.posts) == 2
+            assert "v3" in recorder.posts[1]["json"]["data"]["content"][0]["text"]
+        finally:
+            if watch_id is not None:
+                await execute_tool(
+                    tool_name="sys_watch_cancel",
+                    arguments=json.dumps({"watch_id": watch_id}),
+                    conversation_id="conv_watch_repeat",
+                    server_client=client,
+                )
 
 
 @pytest.mark.asyncio
-async def test_watch_ttl_expiry_notifies_or_stops_silently(
+async def test_watch_ttl_expiry_caps_inflight_and_stops_silently(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """TTL expiry wakes once with ``expired`` when notify_on_timeout=True, else stops silently."""
+    """In-flight checks cannot trigger past TTL; silent TTL removes the watcher task."""
     monkeypatch.setattr("omnigent.tools.builtins.watch.MIN_WATCH_INTERVAL_SECONDS", 0.05)
     monkeypatch.setattr("omnigent.tools.builtins.watch.MIN_WATCH_TTL_SECONDS", 0.12)
 
-    rec_notify = _WatchPostRecorder()
+    # An in-flight check that sleeps 0.5s (past 0.18s TTL) must be cut off and expire, not trigger.
+    slow_cmd = f"{sys.executable} -c 'import time; time.sleep(0.5); print(\"late\")'"
+    rec_inflight = _WatchPostRecorder()
     async with httpx.AsyncClient(
-        transport=httpx.MockTransport(rec_notify), base_url="http://server"
+        transport=httpx.MockTransport(rec_inflight), base_url="http://server"
     ) as client:
         raw = await execute_tool(
             tool_name="sys_watch_set",
             arguments=json.dumps(
                 {
-                    "command": f"{sys.executable} -c 'print(1)'",
-                    "baseline": "1",
+                    "command": slow_cmd,
+                    "mode": "on_exit_zero",
                     "interval_seconds": 0.05,
-                    "ttl_seconds": 0.12,
+                    "timeout_seconds": 5,
+                    "ttl_seconds": 0.18,
                     "notify_on_timeout": True,
                 }
             ),
-            conversation_id="conv_watch_ttl_notify",
+            conversation_id="conv_watch_ttl_inflight",
             server_client=client,
         )
         wid = json.loads(raw)["watch_id"]
-        await asyncio.wait_for(rec_notify.post_seen.wait(), timeout=2.0)
-    assert len(rec_notify.posts) == 1
-    assert (
-        f"[System: watch {wid} expired]"
-        in rec_notify.posts[0]["json"]["data"]["content"][0]["text"]
-    )
+        await asyncio.wait_for(rec_inflight.post_seen.wait(), timeout=2.0)
+    assert len(rec_inflight.posts) == 1
+    text = rec_inflight.posts[0]["json"]["data"]["content"][0]["text"]
+    assert f"[System: watch {wid} expired]" in text
+    assert "triggered" not in text
 
+    # Silent TTL must finish and unregister the task without posting any wake.
     rec_silent = _WatchPostRecorder()
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(rec_silent), base_url="http://server"
     ) as client:
-        await execute_tool(
+        raw_s = await execute_tool(
             tool_name="sys_watch_set",
             arguments=json.dumps(
                 {
@@ -354,7 +602,12 @@ async def test_watch_ttl_expiry_notifies_or_stops_silently(
             conversation_id="conv_watch_ttl_silent",
             server_client=client,
         )
-        await asyncio.sleep(0.25)
+        wid_s = json.loads(raw_s)["watch_id"]
+        for _ in range(60):
+            if wid_s not in runner_app._session_timers.get("conv_watch_ttl_silent", {}):
+                break
+            await asyncio.sleep(0.05)
+        assert wid_s not in runner_app._session_timers.get("conv_watch_ttl_silent", {})
     assert len(rec_silent.posts) == 0
 
 

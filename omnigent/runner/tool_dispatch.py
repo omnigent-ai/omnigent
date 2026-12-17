@@ -9210,6 +9210,7 @@ async def execute_tool(
                     server_client=server_client,
                     conversation_id=conversation_id,
                     runner_workspace=runner_workspace,
+                    agent_spec=agent_spec,
                 )
             else:
                 output = await execute_watch_cancel(

@@ -1533,6 +1533,13 @@ def test_timer_tools_registered_when_enabled() -> None:
 
     assert "sys_timer_set" in names
     assert "sys_timer_cancel" in names
+    assert "sys_watch_set" in names
+    assert "sys_watch_cancel" in names
+
+    disabled = ToolManager(AgentSpec(spec_version=1, timers=False))
+    disabled_names = {schema["function"]["name"] for schema in disabled.get_tool_schemas()}
+    assert "sys_watch_set" not in disabled_names
+    assert "sys_watch_cancel" not in disabled_names
 
 
 def test_unknown_builtin_logs_warning_and_skips(caplog: pytest.LogCaptureFixture) -> None:

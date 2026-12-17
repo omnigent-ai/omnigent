@@ -59,8 +59,13 @@ def _no_guardrails_spec(
             {"message": "Check CI on PR #12.", "delay_seconds": 2700},
             PolicyAction.ASK,
         ),
+        (
+            "sys_watch_set",
+            {"command": "gh pr view 42 --json state", "interval_seconds": 60},
+            PolicyAction.ASK,
+        ),
     ],
-    ids=["add_policy_control", "create", "update", "reminder"],
+    ids=["add_policy_control", "create", "update", "reminder", "watch"],
 )
 async def test_scheduled_task_mutation_asks_without_guardrails(
     tmp_path: Path,
