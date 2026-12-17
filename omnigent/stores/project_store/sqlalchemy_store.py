@@ -775,11 +775,16 @@ class SqlAlchemyProjectStore(ProjectStore):
                 .where(SqlProject.user_id == user_id)
             )
             if after_id is not None:
-                after = session.get(SqlProject, (current_workspace_id(), after_id))
+                after = session.execute(
+                    select(SqlProject.created_at, SqlProject.user_id).where(
+                        SqlProject.workspace_id == current_workspace_id(),
+                        SqlProject.id == after_id,
+                    )
+                ).one_or_none()
                 if after is None or after.user_id != user_id:
                     raise ValueError("after must be the id of one of your projects")
                 stmt = stmt.where(
-                    tuple_(SqlProject.created_at, SqlProject.id) > (after.created_at, after.id)
+                    tuple_(SqlProject.created_at, SqlProject.id) > (after.created_at, after_id)
                 )
             stmt = stmt.order_by(asc(SqlProject.created_at), asc(SqlProject.id)).limit(limit + 1)
             rows = session.execute(stmt).scalars().all()
