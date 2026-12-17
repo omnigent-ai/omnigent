@@ -743,6 +743,8 @@ def test_get_session_activity(
     conversation_store.set_session_live_status(a.id, "waiting")
     conversation_store.set_runner_id(a.id, "runner_activity")
     conversation_store.set_pending_elicitation_count(a.id, 2)
+    conversation_store.set_blocked_on(a.id, "permission prompt")
+    conversation_store.touch_runner_liveness(["runner_activity"], 1_800_000_000)
     conversation_store.set_labels(
         a.id, {"omnigent.ui": "terminal", SCHEDULED_TASK_RUN_LABEL_KEY: "run_current"}
     )
@@ -778,6 +780,10 @@ def test_get_session_activity(
     assert result[a.id].live_status == "waiting"
     assert result[a.id].runner_id == "runner_activity"
     assert result[a.id].pending_elicitation_count == 2
+    assert result[a.id].blocked_on == "permission prompt"
+    assert result[b.id].blocked_on is None
+    assert result[a.id].runner_last_seen == 1_800_000_000
+    assert result[b.id].runner_last_seen is None
     assert result[a.id].total_cost_usd == cost
     assert result[child.id].total_cost_usd == 5.0
     # A session that never reported a status has none recorded.
@@ -9075,6 +9081,34 @@ def test_list_conversations_filters_by_project_name_dual_read(
     assert labelled.id not in unfiled_ids
 
 
+def test_unfiled_page_probes_project_membership_by_session(
+    conversation_store: SqlAlchemyConversationStore, db_uri: str
+) -> None:
+    """Unfiled should not enumerate the whole workspace's project memberships."""
+    store = conversation_store
+    filed = store.create_conversation(project_id="a" * 32)
+    labelled = store.create_conversation(labels={"omni_project": "Work"})
+    loose = [store.create_conversation() for _ in range(2)]
+    _grant_search_access(db_uri, filed.id, labelled.id, *(c.id for c in loose))
+    first = store.list_conversations(accessible_by=_SEARCHER, project="", limit=1)
+    assert first.has_more
+    with _capture_driver_sql(conversation_store) as queries:
+        second = store.list_conversations(
+            accessible_by=_SEARCHER, project="", limit=1, after=first.last_id
+        )
+    assert not second.has_more
+    assert {c.id for c in first.data + second.data} == {c.id for c in loose}
+
+    if store._conv_engine.dialect.name == "sqlite":
+        [(statement, parameters)] = [(s, p) for s, p in queries if "ORDER BY" in s]
+        plan = _explain_driver(store, statement, parameters)
+        steps = plan.split(" | ")
+        [labels] = [step for step in steps if "conversation_labels" in step]
+        [metadata] = [step for step in steps if "omnigent_conversation_metadata" in step]
+        assert all(key in labels for key in ("workspace_id=?", "conversation_id=?", "key=?")), plan
+        assert "workspace_id=? AND id=?" in metadata, plan
+
+
 @pytest.mark.parametrize("user_id", ["alice", "a" * 112])
 def test_list_conversations_filters_by_pinned_label(
     conversation_store: SqlAlchemyConversationStore,
@@ -10596,10 +10630,16 @@ def test_append_with_stable_id_is_idempotent(
     assert [i.id for i in page.data if i.id == stable] == [stable]
 
 
+@pytest.mark.parametrize("reject_ambiguous", [False, True])
 def test_get_item_returns_the_persisted_item_or_none(
     conversation_store: SqlAlchemyConversationStore,
+    reject_ambiguous: bool,
 ) -> None:
     """``get_item`` is the point lookup the native mirror path uses to spot a retry."""
+    from sqlalchemy.exc import MultipleResultsFound
+
+    from omnigent.db.db_models import SqlConversationItem, current_workspace_id
+
     conv = conversation_store.create_conversation()
     stable = "cd" * 16
     item = NewConversationItem(
@@ -10608,23 +10648,48 @@ def test_get_item_returns_the_persisted_item_or_none(
         data=MessageData(role="user", content=[{"type": "input_text", "text": "hi"}]),
         stable_id=stable,
     )
-    assert conversation_store.get_item(conv.id, stable) is None
+    assert conversation_store.get_item(conv.id, stable, reject_ambiguous=reject_ambiguous) is None
 
     [persisted] = conversation_store.append(conv.id, [item])
 
-    found = conversation_store.get_item(conv.id, stable)
+    with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
+        found = conversation_store.get_item(conv.id, stable, reject_ambiguous=reject_ambiguous)
+    [item_read] = [sql for sql in statements if "FROM conversation_items" in sql]
+    if reject_ambiguous:
+        assert "ORDER BY conversation_items.created_at" in item_read and "LIMIT" in item_read
+    else:
+        assert "ORDER BY" not in item_read and "LIMIT" not in item_read
     assert found is not None
     assert found.id == persisted.id
     assert isinstance(found.data, MessageData)
     assert found.data.content == [{"type": "input_text", "text": "hi"}]
     other = conversation_store.create_conversation()
-    assert conversation_store.get_item(other.id, stable) is None
+    assert conversation_store.get_item(other.id, stable, reject_ambiguous=reject_ambiguous) is None
     boundary = conversation_store.transcript_boundary_after_item(conv.id, stable)
     assert boundary is not None
     conversation_store.append(conv.id, [item.model_copy(update={"stable_id": None})])
     assert conversation_store.transcript_boundary_after_item(conv.id, stable) == boundary
     assert conversation_store.transcript_boundary_after_item(other.id, stable) is None
     assert conversation_store.transcript_boundary_after_item(conv.id, "ef" * 16) is None
+    with conversation_store._conv_session("test_setup") as session:
+        row = session.get(
+            SqlConversationItem,
+            (
+                current_workspace_id(),
+                conv.id,
+                stable,
+                persisted.created_at,
+            ),
+        )
+        assert row is not None
+        values = {column.key: getattr(row, column.key) for column in row.__table__.columns}
+        values["created_at"] += 1
+        session.add(SqlConversationItem(**values))
+    if reject_ambiguous:
+        assert conversation_store.get_item(conv.id, stable, reject_ambiguous=True) is None
+    else:
+        with pytest.raises(MultipleResultsFound):
+            conversation_store.get_item(conv.id, stable)
 
 
 def test_append_without_stable_id_still_duplicates(

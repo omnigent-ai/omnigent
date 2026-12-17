@@ -291,6 +291,10 @@ const RUN_FAILURES: Readonly<Record<string, RunFailure>> = {
     stage: "Schedule",
     reason: "Another run was already queued behind the previous run.",
   },
+  session_awaiting_answer: {
+    stage: "Schedule",
+    reason: "The session was waiting for an approval or an answer, so this run was skipped.",
+  },
 };
 
 /**

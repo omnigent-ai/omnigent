@@ -1,11 +1,10 @@
-"""E2E: a launcher wrapper starts once per launch step, and its banner keeps the catalog.
+"""E2E: a launcher wrapper starts once per launch, and gateway attribution still applies.
 
 Deployments can start the native app-server behind a wrapper that signs in to a
 gateway and injects its provider before exec-ing Codex. Gateway attribution must
 reuse the real app-server's ``config/read`` rather than start the wrapper again.
-Wrappers also print a banner on stdout, ahead of ``codex debug models`` output.
 
-The wrapper records each start, prints a banner and injects a provider served by
+The wrapper records each start and injects a provider served by
 a loopback recorder. Only the in-process gateway URL check is widened to the
 loopback URL; Codex itself sends the turn.
 """
@@ -58,7 +57,7 @@ def _bundled_model(codex: str, home: Path) -> dict[str, Any]:
 
 
 def _write_wrapper(path: Path, *, codex: str, base_url: str, starts: Path) -> None:
-    """Write a wrapper that signs in, prints a banner and injects its own provider."""
+    """Write a wrapper that records its start and injects its own provider."""
     provider = (
         f'{{name="Wrapper Gateway",base_url={json.dumps(base_url)},wire_api="responses",'
         'auth={command="sh",args=["-c","echo token"],timeout_ms=5000},'
@@ -69,8 +68,6 @@ def _write_wrapper(path: Path, *, codex: str, base_url: str, starts: Path) -> No
         "import os, sys\n"
         f"with open({str(starts)!r}, 'a') as log:\n"
         "    log.write(' '.join(sys.argv[1:]) + '\\n')\n"
-        "print('Connecting to the gateway', flush=True)\n"
-        "print('\\u2714 Starting Codex', flush=True)\n"
         f"os.execv({codex!r}, [{codex!r}, '-c', 'model_provider=\"wrapper\"', "
         f"'-c', {('model_providers.wrapper=' + provider)!r}, *sys.argv[1:]])\n"
     )
@@ -165,11 +162,8 @@ async def test_wrapper_launch_attributes_its_provider_without_a_second_wrapper_s
         provider_thread.join(timeout=5)
 
     wrapper_starts = starts.read_text().splitlines()
-    # One start reads the launch catalog, one serves the session.
-    assert len(wrapper_starts) == 2, wrapper_starts
-    assert any(
-        override.startswith("model_catalog_json=") for override in app_server.config_overrides
-    ), "the wrapper's banner discarded the launch's model catalog"
+    # Only the app-server that serves the session starts the wrapper.
+    assert len(wrapper_starts) == 1, wrapper_starts
     assert turn is not None and turn.get("method") == "turn/completed", app_server.recent_stderr
     assert provider.request_headers, "the turn never reached the wrapper's provider"
     for headers in provider.request_headers:

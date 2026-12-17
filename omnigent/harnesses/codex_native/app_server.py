@@ -2948,22 +2948,7 @@ class CodexNativeAppServer:
         attribute_inherited_providers = _codex_may_inherit_provider(
             self.config_overrides, self.app_server_command
         )
-        if effective_model:
-            launch_catalog = await asyncio.to_thread(
-                write_launch_model_catalog,
-                self.codex_home,
-                effective_model,
-                command=[
-                    *(self.app_server_command or (self.codex_path,)),
-                    *(arg for override in self.config_overrides for arg in ("-c", override)),
-                ],
-                env=self.env,
-                cwd=self.cwd,
-            )
-            if launch_catalog is not None:
-                self.config_overrides.append(
-                    f"model_catalog_json={json.dumps(str(launch_catalog))}"
-                )
+        await self._prepare_launch_model_catalog(effective_model)
         policy_hook_registered = False
         if codex_version is not None and not policy_hooks_supported:
             self._disable_policy_hook(
@@ -3263,6 +3248,28 @@ class CodexNativeAppServer:
         result = response.get("result")
         config = result.get("config") if isinstance(result, dict) else None
         return config if isinstance(config, dict) else None
+
+    async def _prepare_launch_model_catalog(self, model: str | None) -> None:
+        # Codex binary, not the launcher: a wrapper may be slow or lack `debug models`.
+        # But with a configured launcher, skip the probe entirely: a wrapper injects
+        # its own launch-only `model_catalog_json` with live models, and our later
+        # `-c` override would replace (not merge) it with a persisted-config-derived
+        # catalog, dropping those live-only models.
+        if not model or self.app_server_command:
+            return
+        launch_catalog = await asyncio.to_thread(
+            write_launch_model_catalog,
+            self.codex_home,
+            model,
+            command=[
+                self.codex_path,
+                *(arg for override in self.config_overrides for arg in ("-c", override)),
+            ],
+            env=self.env,
+            cwd=self.cwd,
+        )
+        if launch_catalog is not None:
+            self.config_overrides.append(f"model_catalog_json={json.dumps(str(launch_catalog))}")
 
     def _pin_effective_model_provider(self, config: Mapping[str, object]) -> None:
         """

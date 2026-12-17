@@ -177,26 +177,16 @@ def test_no_alias_when_codex_lists_the_model_or_lists_no_catalog_entry_for_it(
     assert model_catalog_with_alias(catalog, model) is None
 
 
-@pytest.mark.parametrize(
-    "banner",
-    [
-        "",
-        "Connecting to the gateway\n\u2714 Starting Codex\n",
-        'Connecting\n{"status": "ready"}\n',
-    ],
-    ids=["catalog_only", "after_wrapper_banner", "after_json_banner_line"],
-)
 def test_the_launch_catalog_is_read_through_the_launch_command(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    banner: str,
 ) -> None:
     captured: dict[str, object] = {}
 
     class _Completed:
         returncode = 0
         stderr = ""
-        stdout = banner + json.dumps(_listed_catalog())
+        stdout = json.dumps(_listed_catalog())
 
     def _run(argv: list[str], **kwargs: object) -> _Completed:
         captured["argv"] = argv

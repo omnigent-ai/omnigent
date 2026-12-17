@@ -63,18 +63,13 @@ export function automationsFiledUnder(
 
 /**
  * The automations filed under *projectId* that the caller owns or that are shared with them. Reads
- * every page of the shared list, but not past a failure, which waits for Retry.
+ * one bounded page of the project's list at a time.
  */
 function useFiledAutomations(projectId: string) {
   const sharedAvailable = sharedAutomationsListed(useServerInfo());
   const own = useScheduledTasks();
-  const shared = useSharedScheduledTasks(sharedAvailable);
+  const shared = useSharedScheduledTasks(sharedAvailable, projectId);
   const { hasNextPage, isFetching, isError, fetchNextPage } = shared;
-  // The page count re-runs this when a page lands between two renders.
-  const loadedPages = shared.data?.pages.length ?? 0;
-  useEffect(() => {
-    if (sharedAvailable && hasNextPage && !isFetching && !isError) void fetchNextPage();
-  }, [sharedAvailable, hasNextPage, isFetching, isError, loadedPages, fetchNextPage]);
   const tasks = useMemo(
     () =>
       automationsFiledUnder(projectId, [
@@ -85,11 +80,17 @@ function useFiledAutomations(projectId: string) {
   );
   return {
     tasks,
-    loading: own.isPending || (sharedAvailable && (shared.isPending || (hasNextPage && !isError))),
+    loading: own.isPending || (sharedAvailable && shared.isPending),
+    hasMore: sharedAvailable && hasNextPage,
+    loadingMore: isFetching,
+    loadMore: () => void fetchNextPage(),
     failed: own.isError || (sharedAvailable && isError),
     retry: () => {
       void own.refetch();
-      if (sharedAvailable) void shared.refetch();
+      if (sharedAvailable) {
+        if (shared.isFetchNextPageError) void shared.fetchNextPage();
+        else void shared.refetch();
+      }
     },
   };
 }
@@ -110,7 +111,8 @@ export function FactoryProjectAutomations({
   focusOnOpen: boolean;
   onClose: () => void;
 }) {
-  const { tasks, loading, failed, retry } = useFiledAutomations(projectId);
+  const { tasks, loading, failed, retry, hasMore, loadingMore, loadMore } =
+    useFiledAutomations(projectId);
   const heading = useRef<HTMLHeadingElement>(null);
   const focusHeading = useRef(focusOnOpen);
   const [creating, setCreating] = useState(false);
@@ -149,7 +151,8 @@ export function FactoryProjectAutomations({
                 ))}
               </ul>
             ) : (
-              !failed && (
+              !failed &&
+              !hasMore && (
                 <div className="flex flex-col items-start gap-3 text-sm">
                   <p className="text-muted-foreground">
                     No automations are filed in this project yet.
@@ -161,6 +164,11 @@ export function FactoryProjectAutomations({
                   )}
                 </div>
               )
+            )}
+            {hasMore && !failed && (
+              <Button variant="outline" size="sm" disabled={loadingMore} onClick={loadMore}>
+                Load more automations
+              </Button>
             )}
           </>
         )}
