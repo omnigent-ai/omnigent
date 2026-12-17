@@ -28,6 +28,7 @@ from omnigent.entities import (
     FunctionCallOutputData,
     MessageData,
     NewConversationItem,
+    PagedList,
     ReasoningData,
     ResourceEventData,
 )
@@ -3271,6 +3272,23 @@ def test_list_conversations_pagination(
     page2 = conversation_store.list_conversations(limit=2, after=page1.last_id)
     assert len(page2.data) == 2
     assert page2.has_more is False
+
+
+def test_session_summaries_preserve_custom_listing_filters(db_uri: str) -> None:
+    """An adapter may need fields absent from a summary to decide which rows to list."""
+
+    class OnlyUsedSessions(SqlAlchemyConversationStore):
+        def list_conversations(self, *args: Any, **kwargs: Any) -> PagedList[Conversation]:
+            page = super().list_conversations(*args, **kwargs)
+            page.data = [row for row in page.data if row.session_usage]
+            return page
+
+    store = OnlyUsedSessions(db_uri)
+    used = store.create_conversation()
+    store.set_session_usage(used.id, {"input_tokens": 100})
+    store.create_conversation()
+
+    assert [row.id for row in store.list_session_summaries().data] == [used.id]
 
 
 @pytest.mark.asyncio
@@ -10534,7 +10552,8 @@ def test_seeded_acl_pushdown_cursor_plans_and_deep_pagination(
                             kind="default",
                             sort_by=sort_by,
                             order=order,
-                            **{direction: cursor_id},
+                            after=cursor_id if direction == "after" else None,
+                            before=cursor_id if direction == "before" else None,
                         )
                 where = f"{sort_by}/{order}/{direction}"
                 if sort_by == "updated_at" and dialect != "mysql":
