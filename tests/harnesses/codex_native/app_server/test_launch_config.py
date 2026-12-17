@@ -713,10 +713,21 @@ async def test_start_pins_reasoning_effort_in_config(
 def test_build_codex_native_server_missing_cli_raises_harness_not_configured(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Missing codex CLI raises ``HARNESS_NOT_CONFIGURED`` instead of generic ``ImportError``."""
-    from omnigent.errors import ErrorCode, OmnigentError
+    """A host with no codex binary fails as HTTP 412 ``harness_not_configured``.
 
-    monkeypatch.setattr("omnigent.harnesses.codex_native.app_server._find_codex_cli", lambda: None)
+    Runs the real finder with nothing to find (empty PATH, no override, no global
+    install dirs), so the setup hint the user sees comes from the same path the
+    runner uses for terminal starts.
+    """
+    import omnigent._platform as platform
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.runner.native.orchestration import _native_terminal_start_error_response
+
+    empty_path = tmp_path / "empty-path"
+    empty_path.mkdir()
+    monkeypatch.setenv("PATH", str(empty_path))
+    monkeypatch.delenv("OMNIGENT_CODEX_PATH", raising=False)
+    monkeypatch.setattr(platform, "_cli_fallback_dirs", lambda: ())
 
     with pytest.raises(OmnigentError) as exc_info:
         build_codex_native_server(
@@ -730,6 +741,11 @@ def test_build_codex_native_server_missing_cli_raises_harness_not_configured(
 
     assert exc_info.value.code == ErrorCode.HARNESS_NOT_CONFIGURED
     assert "OMNIGENT_CODEX_PATH" in exc_info.value.message
+    response = _native_terminal_start_error_response(exc_info.value, "Codex", session_id="conv_1")
+    assert response.status_code == 412
+    body = json.loads(response.body)
+    assert body["error"]["code"] == ErrorCode.HARNESS_NOT_CONFIGURED
+    assert "OMNIGENT_CODEX_PATH" in body["error"]["message"]
 
 
 def test_build_codex_native_server_owns_add_dir_roots(tmp_path: Path) -> None:
