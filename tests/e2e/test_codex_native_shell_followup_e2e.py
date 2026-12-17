@@ -292,6 +292,7 @@ def test_web_prompt_during_standalone_shell_gets_model_reply(
 
 @pytest.mark.posix_only
 @pytest.mark.timeout(240)
+@pytest.mark.min_server_version("0.27.0")
 def test_prompt_steered_into_a_turn_interrupted_in_the_terminal_is_not_reported_lost(
     tmp_path: Path, mock_llm_server_url: str
 ) -> None:

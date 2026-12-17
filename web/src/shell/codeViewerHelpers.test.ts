@@ -14,6 +14,8 @@ import {
   indexToLine,
   getModelFormat,
   hasNoTextDiff,
+  hasPreviewSourceToggle,
+  hasRichPreview,
   isBinaryPath,
   isImageFile,
   isModelFile,
@@ -124,6 +126,51 @@ describe("isBinaryPath", () => {
   it("treats extension-less paths as non-binary", () => {
     expect(isBinaryPath("Dockerfile")).toBe(false);
   });
+});
+
+describe("hasRichPreview", () => {
+  const chartsOn = { chartsEnabled: true };
+  it.each([
+    ["page.html", null],
+    ["analysis.ipynb", null],
+    ["rows.csv", null],
+    ["rows.parquet", null],
+    ["book.xlsx", null],
+    ["clip.mp4", null],
+    ["guide.pdf", null],
+    ["README.md", null],
+    ["logo.svg", null],
+    ["part.stl", null],
+    ["lib.so", null],
+    ["noext", "image/png"],
+    ["chart.vl.json", null],
+  ])("previews %s (content type %s)", (path, contentType) => {
+    expect(hasRichPreview(path, contentType, chartsOn)).toBe(true);
+  });
+
+  it.each(["src/a.ts", "notes.txt", "data.json"])("leaves %s as source text", (path) => {
+    expect(hasRichPreview(path, null, chartsOn)).toBe(false);
+  });
+
+  it("previews a Vega-Lite file only while charts are on", () => {
+    expect(hasRichPreview("chart.vl.json", null, { chartsEnabled: false })).toBe(false);
+  });
+});
+
+describe("hasPreviewSourceToggle", () => {
+  it.each(["page.html", "analysis.ipynb", "rows.csv", "rows.tsv"])(
+    "gives %s a Preview/Source toggle",
+    (path) => {
+      expect(hasPreviewSourceToggle(path, { chartsEnabled: false })).toBe(true);
+    },
+  );
+
+  it.each(["README.md", "guide.pdf", "book.xlsx", "clip.mp4", "src/a.ts"])(
+    "gives %s no Preview/Source toggle",
+    (path) => {
+      expect(hasPreviewSourceToggle(path, { chartsEnabled: true })).toBe(false);
+    },
+  );
 });
 
 describe("isNotebookPath", () => {

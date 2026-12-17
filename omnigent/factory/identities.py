@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 import tarfile
+import uuid
 import zlib
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -26,6 +27,7 @@ from typing import Any
 import yaml
 from sqlalchemy.orm import Session
 
+from omnigent.db.db_models import current_workspace_id
 from omnigent.db.utils import now_epoch
 from omnigent.entities import Agent, Project
 from omnigent.errors import ErrorCode, OmnigentError
@@ -49,6 +51,12 @@ from omnigent.factory.identity_store import (
     reviewer_settings,
 )
 from omnigent.factory.project_settings import factory_settings, validate_reviewers
+from omnigent.factory.role_agents import (
+    PreparedAgent,
+    minted_role_agent_id,
+    prepare_role_agent,
+    role_agent_id,
+)
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.ticket_store import parse_id
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
@@ -174,6 +182,26 @@ def router_identity(
     return effective_router(factory_settings(project.config), [item.id for item in oldest])
 
 
+def agent_is_role_copy(project: Project, identity: ProjectIdentity) -> bool:
+    """Whether the identity's agent is the one its role was given: a copy of
+    the default the project names NOW.
+
+    The comparison is a pure derivation from the role and that current
+    default — no agent read at all — so nothing else can collide with it: a
+    chosen agent, a fork, another role's copy never carries this id. A role
+    still on its copy of a default the project has since replaced reads as a
+    choice too, which is what it runs; the view marks only the default's own
+    copy, so the board can tell the project's default, which is no choice
+    at all, from a real one.
+    """
+    configured = project.config.get("agent_id")
+    if not isinstance(configured, str) or identity.agent_id is None:
+        return False
+    return identity.agent_id == role_agent_id(
+        current_workspace_id(), project.id, identity.id, configured
+    )
+
+
 def identity_view(
     identity: ProjectIdentity,
     settings: Mapping[str, Any],
@@ -235,6 +263,7 @@ def _view(
             owner=caller.is_owner,
         ),
         **_permission_view(identity),
+        "agent_is_role_copy": agent_is_role_copy(project, identity),
     }
 
 
@@ -265,6 +294,7 @@ def list_identities(
                     owner=caller.is_owner,
                 ),
                 **_permission_view(item),
+                "agent_is_role_copy": agent_is_role_copy(project, item),
             }
             for item in page.items
         ],
@@ -309,13 +339,39 @@ def create_identity(
     session_overrides: Mapping[str, Any] | None = None,
     agent_id: object = UNCHANGED_AGENT,
 ) -> dict[str, Any]:
-    """Add an identity (Manager or more); an agent's is marked as agent-created."""
+    """Add an identity (Manager or more); an agent's is marked as agent-created.
+
+    A role no one gives an agent gets its own, a copy of the one it would run
+    anyway; a chosen agent stays by reference (see :mod:`omnigent.factory.role_agents`).
+    """
     _require_level(caller, LEVEL_MANAGE, "Adding an identity")
     factory.require_coordination(caller.source_session_id, "Adding identities")
     agent_id, session_overrides = identity_agent_input(agent_id, session_overrides)
     # Anyone else is refused the key itself by the store.
     if isinstance(agent_id, str) and _owner_in_person(caller):
         require_identity_agent(factory, caller.project, agent_id, name)
+    minted: PreparedAgent | None = None
+    # The identity's id is drawn up front so the role's own agent — whose id
+    # derives from it — can be prepared before the row exists.
+    identity_id = uuid.uuid4().hex
+    if not isinstance(agent_id, str):
+        # The role's agent bundle is copied next; refuse the create first, by
+        # every check the store makes, so no bundle is copied for a role the
+        # store is sure to refuse. The store re-runs each check under its lock.
+        factory.identities.check_identity_creation(
+            caller.project.id,
+            actor_user_id=caller.principal_id,
+            name=name,
+            instructions=instructions,
+            session_overrides=session_overrides,
+            created_by_session_id=caller.source_session_id,
+            agent_id=agent_id,
+            # The caller already holds this project; the precheck re-reads
+            # nothing it can take from the snapshot. The create re-runs every
+            # check under the project's lock.
+            project=caller.project,
+        )
+        minted = prepare_role_agent(factory, caller.project, identity_id)
     identity = factory.identities.create_identity(
         caller.project.id,
         actor_user_id=caller.principal_id,
@@ -324,8 +380,28 @@ def create_identity(
         session_overrides=session_overrides,
         created_by_session_id=caller.source_session_id,
         agent_id=agent_id,
+        identity_id=identity_id,
+        minted_agent=minted,
     )
     return _view(factory, caller, identity)
+
+
+def _own_copy_for_reset(factory: FactoryRuntime, project: Project, identity_id: str) -> str | None:
+    """The role's own copy of the default the project names NOW, for a reset
+    to "Project default".
+
+    The copy is reused when it already exists and minted when it does not, by
+    the one helper that resolves the current default, derives the role's id
+    from it and stores the copy — so a default that changed gives the role a
+    copy of the new one, never a retained copy of the old. ``None`` when the
+    project names no copyable default, or the role does not exist: the reset
+    then means plain inheritance, as it always did.
+    """
+    key = identity_key(identity_id)
+    if key is None or factory.identities.get_identity(project.id, key) is None:
+        # No role to reset; its update answers, not this.
+        return None
+    return minted_role_agent_id(factory, project, key)
 
 
 def update_identity(
@@ -368,6 +444,15 @@ def update_identity(
         if current is None:
             raise _identity_not_found()
         require_identity_agent(factory, caller.project, agent_id, current.name)
+    if agent_id is None and _owner_in_person(caller):
+        # "Project default" returns the role to its own copy of the default —
+        # the copy creation mints, re-minted here if the role's was released —
+        # so a role that ever had one keeps having one, and the label reads
+        # the default again. A project without a copyable default keeps the
+        # plain inheritance the clear always meant.
+        own_copy = _own_copy_for_reset(factory, caller.project, identity_id)
+        if own_copy is not None:
+            agent_id = own_copy
     if (
         session_overrides is not None
         and isinstance(session_overrides.get("permission_mode"), str)
@@ -404,7 +489,8 @@ def update_identity(
 def delete_identity(
     factory: FactoryRuntime, caller: FactoryCaller, identity_id: str
 ) -> dict[str, Any]:
-    """Delete a non-Lead identity (a Manager in person); its sessions stay in the project."""
+    """Delete a non-Lead identity (a Manager in person); its sessions stay in the
+    project, so its agent row stays with them."""
     _require_level(caller, LEVEL_MANAGE, "Deleting an identity", human_only=True)
     key = identity_key(identity_id)
     if key is None or not factory.identities.delete_identity(
