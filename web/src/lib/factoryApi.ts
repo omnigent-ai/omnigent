@@ -1369,7 +1369,13 @@ export interface TicketSignOffs {
     generation: number;
     available: boolean;
   }[];
-  grants?: { id: string; approval_id: string; signer_id: string; revoked: boolean }[];
+  grants?: {
+    id: string;
+    approval_id: string;
+    signer_id: string;
+    revoked: boolean;
+    target_id?: string | null;
+  }[];
   stored_commits: { key: string; sha: string; freshness: "unverified" }[];
 }
 

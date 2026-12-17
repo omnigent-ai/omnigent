@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import re
+import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import cached_property
@@ -451,8 +452,10 @@ def _room_refusal(cause: OmnigentError, lead: str, shorten: str, plain: str) -> 
     )
 
 
-def advance_approval_authority_generation(row: SqlProject) -> None:
-    """Maintain grant invalidation in the caller's already project-locked transaction."""
+def advance_approval_authority_generation(
+    row: SqlProject, *, removing_access: bool = False
+) -> None:
+    """Fence existing grants within an already project-locked share transaction."""
     config = decode_config(row.config)
     settings = factory_settings(config)
     document = settings.get(WORK_RULES_SETTING)
@@ -463,16 +466,37 @@ def advance_approval_authority_generation(row: SqlProject) -> None:
     ):
         return
     rules = project_work_rules(settings)
-    if not isinstance(rules, ApprovalWorkRules) or rules.authority_generation < 1:
+    if isinstance(rules, ApprovalWorkRules) and rules.authority_generation > 0:
+        candidate = rules.model_copy(
+            update={"authority_generation": rules.authority_generation + 1}
+        ).document()
+        try:
+            settings[WORK_RULES_SETTING] = validate_work_rules(candidate).document()
+            config[FACTORY_CONFIG_KEY] = settings
+            encoded = encode_config(config)
+        except OmnigentError as exc:
+            if not removing_access or exc.code != ErrorCode.INVALID_INPUT:
+                raise
+        else:
+            row.config = encoded
+            row.updated_at = now_epoch()
+            return
+    if not removing_access:
         raise OmnigentError(
             "Approval authority generation is unavailable", code=ErrorCode.CONFLICT
         )
-    next_document = rules.model_copy(
-        update={"authority_generation": rules.authority_generation + 1}
-    ).document()
-    settings[WORK_RULES_SETTING] = validate_work_rules(next_document).document()
+    if not isinstance(document, dict):
+        # Unreadable non-object policy stays unavailable. The only supported
+        # conversion mints a fresh policy identity rather than restoring grants.
+        return
+    # Revocation must work at capacity and on unsupported policy versions. Keep
+    # unknown fields and rotate the fixed-size history identity. A later supported
+    # reader must still reject every grant carrying the previous history identity.
+    settings[WORK_RULES_SETTING] = {**document, "policy_lineage": uuid.uuid4().hex}
     config[FACTORY_CONFIG_KEY] = settings
-    row.config = encode_config(config)
+    # Match existing bounded lifecycle maintenance: only removal may exceed the
+    # normal save cap by this history token; additions still use normal validation.
+    row.config = encode_config(config, enforce_limit=False)
     row.updated_at = now_epoch()
 
 
