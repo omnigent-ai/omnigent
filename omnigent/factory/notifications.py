@@ -364,8 +364,9 @@ def _sender_names(roles: Mapping[str, ProjectIdentity]) -> dict[str, str]:
     return {role.active_session_id: role.name for role in roles.values() if role.active_session_id}
 
 
-#: Labels whose value names a commit someone already signed off on, so it isn't a new head.
-_REVIEWED_LABELS = (APPROVED_LABEL, "gate-ok")
+#: Labels whose value names a commit the Reviewer approved, so it isn't a new head. Gate
+#: labels can move to a new head before its review, so they don't count.
+_REVIEWED_LABELS = (APPROVED_LABEL,)
 
 
 def _relay_author(

@@ -261,7 +261,8 @@ RELAY_AUTHORS: dict[RelayAuthor, str] = {
 _RELAY_REVIEW = "Re-review what it points to and post your findings."
 _RELAY_ADDRESS = "Address what it raises, then say on the ticket what changed."
 _RELAY_INFO = "It's for your information. No reply is needed."
-_SHA_LIKE = re.compile(r"\b(?=[0-9a-f]*[0-9])(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b")
+# Short or full commit hashes; 32-hex ticket and session ids don't count.
+_SHA_LIKE = re.compile(r"\b(?=[0-9a-f]*[0-9])(?=[0-9a-f]*[a-f])(?:[0-9a-f]{7,12}|[0-9a-f]{40})\b")
 _REVIEW_ASK = re.compile(
     r"\b(?:please (?:re-?)?review|ready for (?:another |a )?(?:re-?)?review|"
     r"(?:can|could) you (?:re-?)?review|review (?:it |this )?again|re-?review please|"
@@ -269,12 +270,12 @@ _REVIEW_ASK = re.compile(
     re.IGNORECASE,
 )
 _NOT_BLOCKING = re.compile(
-    r"\b(?:no|non|not|zero|nothing|without)[\s-]+(?:\w+\s+)?(?:blocking|blockers?)\b",
+    r"\b(?:no|non|not|zero|nothing|without)[\s-]+(?:\w+\s+)?(?:blocking|blocked|blockers?)\b",
     re.IGNORECASE,
 )
 _CHANGE_ASK = re.compile(
-    r"\b(?:blocking|blockers?|must fix|please (?:fix|change)|changes requested|"
-    r"request(?:ing)? changes)\b",
+    r"\b(?:blocking|blocked|blockers?|must fix|please (?:fix|change)|changes requested|"
+    r"request(?:ing)? changes|needs? changes|not approved|issues? to fix)\b",
     re.IGNORECASE,
 )
 

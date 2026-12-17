@@ -1676,15 +1676,34 @@ _WORKER = "the ticket's worker"
     ("author", "text", "relayed"),
     [
         ("worker", "CI is green at abc1234.", None),
+        ("worker", f"Status: session {'c' * 31}1 is done.", None),
         ("worker", "Pushed 4f9c2ab with the fix.", ("reviewer", _WORKER, _RE_REVIEW)),
         ("worker", "Please review the retry change.", ("reviewer", _WORKER, _RE_REVIEW)),
         ("worker", "@Reviewer the log is attached.", ("reviewer", _WORKER, _RE_REVIEW)),
         ("reviewer", "Blocking: the retry never stops.", ("worker", "the Reviewer", _ADDRESS)),
         ("reviewer", "Thanks, noted. No blockers left.", ("worker", "the Reviewer", _INFO)),
+        (
+            "reviewer",
+            "BLOCKED at abc1234: the lock is taken before the read.",
+            ("worker", "the Reviewer", _ADDRESS),
+        ),
+        ("reviewer", "Not approved yet: one issue to fix", ("worker", "the Reviewer", _ADDRESS)),
         ("reliability", "Blocking: 4f9c2ab loops.", ("reviewer", "another reviewer", _INFO)),
         ("lead", "Status: waiting on CI.", ("reviewer", "the Lead", _INFO)),
     ],
-    ids=["status", "new-head", "review-ask", "mention", "blocker", "ack", "co-reviewer", "lead"],
+    ids=[
+        "status",
+        "session-id",
+        "new-head-past-gate-ok",
+        "review-ask",
+        "mention",
+        "blocker",
+        "ack",
+        "blocked-verdict",
+        "not-approved",
+        "co-reviewer",
+        "lead",
+    ],
 )
 @pytest.mark.asyncio
 async def test_review_relays_ask_for_action_only_when_there_is_some(
@@ -1710,7 +1729,11 @@ async def test_review_relays_ask_for_action_only_when_there_is_some(
         board.person(project),
         ticket,
         stage_id="review",
-        add_labels=[{"key": "approved", "value": "abc1234" + "0" * 33}],
+        # The gate label already moved to the new head the Reviewer hasn't approved.
+        add_labels=[
+            {"key": "approved", "value": "abc1234" + "0" * 33},
+            {"key": "gate-ok", "value": "4f9c2ab" + "0" * 33},
+        ],
     )
     board.comment(project, ticket, text, by=sessions[author])
     await board.worker.run_pass()
