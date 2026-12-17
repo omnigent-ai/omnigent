@@ -3861,6 +3861,14 @@ def create_app(
     app.state.factory_forwarded_caps_enabled = lambda: app.state.feature_flags.enabled_for(
         Feature.FACTORY_FORWARDED_TURN_CAPS, None
     )
+    # The personal agent listing filters project agents out in SQL, but only
+    # while Factory is on for the owner whose agents it reads: resolved live
+    # and per owner, the same gate Factory's own runtime reads — never a
+    # "might be enabled" answer, which would run the listing's orphan
+    # recovery for owners Factory is off for. Recovery rides the same gate,
+    # since only a filtered listing can hide an agent whose project is
+    # already gone.
+    agent_store.set_factory_available(factory_enabled_for)
     # Factory's stores open lazily, only once a gated path asks for them.
     app.state.factory = (
         FactoryRuntime(

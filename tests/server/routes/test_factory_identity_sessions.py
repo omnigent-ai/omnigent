@@ -299,10 +299,14 @@ async def test_role_creation_starts_once_with_the_creators_authority(
     session = store.get_conversation(identity.active_session_id)
     assert session is not None
     assert store.get_session_owner(session.id, owner_only=True) == ALICE
+    # The role runs its own agent, a copy of the project's default minted at creation.
+    assert identity.agent_id is not None and identity.agent_id != PROJECT_AGENT_ID
+    minted = app.state.factory.agent_store.get_for_factory(identity.agent_id)
+    assert minted is not None and minted.project_id == project_id
     assert (session.project_id, session.host_id, session.agent_id, session.workspace) == (
         project_id,
         config["host_id"],
-        PROJECT_AGENT_ID,
+        identity.agent_id,
         "/work/p",
     )
     assert session.labels[PROJECT_IDENTITY_LABEL_KEY] == identity.id
@@ -5537,6 +5541,108 @@ async def test_a_sandbox_role_without_a_default_agent_requests_agent_selection(
     assert app.state.factory.conversation_store.list_conversations().data == []
 
 
+async def test_a_reset_follows_the_current_default_not_the_old_copy(
+    client_for: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ "Project default" inherits what the project runs NOW: a reset after the
+    default changed gives the role its own copy of the new default, and a reset
+    after the default was removed means plain inheritance, where a fresh
+    session resolves the native default — never a retained copy of the old."""
+    client = client_for("factory")
+    app = client._transport.app
+    created = await client.post(
+        "/v1/projects",
+        json={
+            "name": "Default moves",
+            "config": {
+                "host_type": "managed",
+                "agent_id": PROJECT_AGENT_ID,
+                "workspace": "/work/p",
+            },
+        },
+        headers=HEADERS,
+    )
+    assert created.status_code == 200, created.text
+    pid = created.json()["id"]
+    enabled = await client.put(
+        f"/v1/projects/{pid}/factory", json={"enabled": True}, headers=HEADERS
+    )
+    assert enabled.status_code == 200, enabled.text
+    role = await client.post(
+        f"/v1/projects/{pid}/identities", json={"name": "PM"}, headers=HEADERS
+    )
+    assert role.status_code == 200, role.text
+    first_copy = role.json()["agent_id"]
+    assert first_copy is not None  # a copy of the default the project named
+    assert role.json()["agent_is_role_copy"] is True
+    if session_id := role.json()["active_session_id"]:
+        assert await app.state.factory.conversation_store.delete_conversation(session_id)
+
+    # The default changes to another agent: the role keeps running its copy of
+    # the old one — which now reads as a choice, since that is what it runs.
+    moved = await client.patch(
+        f"/v1/projects/{pid}",
+        json={
+            "config": {
+                "host_type": "managed",
+                "agent_id": IDENTITY_AGENT_ID,
+                "workspace": "/work/p",
+            }
+        },
+        headers=HEADERS,
+    )
+    assert moved.status_code == 200, moved.text
+    listed = await client.get(f"/v1/projects/{pid}/identities", headers=HEADERS)
+    pm = next(item for item in listed.json()["data"] if item["name"] == "PM")
+    assert pm["agent_id"] == first_copy
+    assert pm["agent_is_role_copy"] is False
+
+    # The reset gives the role its own copy of the NEW default, and a fresh
+    # session runs that copy; the copy of the old one stays untouched.
+    reset = await client.patch(
+        f"/v1/projects/{pid}/identities/{role.json()['id']}",
+        json={"agent_id": None},
+        headers=HEADERS,
+    )
+    assert reset.status_code == 200, reset.text
+    second_copy = reset.json()["agent_id"]
+    assert second_copy is not None and second_copy != first_copy
+    assert reset.json()["agent_is_role_copy"] is True
+    assert app.state.agent_store.get(first_copy) is not None
+    _online_host(app, monkeypatch)
+    started = await _start(client, pid, role.json()["id"])
+    assert started.status_code == 200, started.text
+    session = app.state.factory.conversation_store.get_conversation(started.json()["session_id"])
+    assert session is not None and session.agent_id == second_copy
+    # A start resumes the active session, so clear it for the fresh one.
+    assert await app.state.factory.conversation_store.delete_conversation(
+        started.json()["session_id"]
+    )
+
+    # The default is removed: the reset means plain inheritance, and a fresh
+    # session resolves the native default.
+    removed = await client.patch(
+        f"/v1/projects/{pid}",
+        json={"config": {"host_type": "managed", "workspace": "/work/p"}},
+        headers=HEADERS,
+    )
+    assert removed.status_code == 200, removed.text
+    reset_again = await client.patch(
+        f"/v1/projects/{pid}/identities/{role.json()['id']}",
+        json={"agent_id": None},
+        headers=HEADERS,
+    )
+    assert reset_again.status_code == 200, reset_again.text
+    assert reset_again.json()["agent_id"] is None
+    assert reset_again.json()["agent_is_role_copy"] is False
+    started_again = await _start(client, pid, role.json()["id"])
+    assert started_again.status_code == 200, started_again.text
+    session_again = app.state.factory.conversation_store.get_conversation(
+        started_again.json()["session_id"]
+    )
+    assert session_again is not None and session_again.agent_id == NATIVE_AGENT_ID
+
+
 @pytest.mark.parametrize("saved_agent", [False, True], ids=["absent", "deleted"])
 @pytest.mark.parametrize(
     "project_default", [False, True], ids=["native-default", "project-default"]
@@ -5599,7 +5705,19 @@ async def test_role_start_distinguishes_an_absent_agent_from_a_deleted_selection
             started.json()["session_id"]
         )
         assert session is not None
-        assert session.agent_id == (PROJECT_AGENT_ID if project_default else NATIVE_AGENT_ID)
+        stored = app.state.factory.identities.get_identity(pid, role.json()["id"])
+        assert stored is not None
+        # A role created with no agent of its own runs the project's default, as a
+        # copy minted for it; one whose chosen agent was deleted falls back to the
+        # default itself, and a project without one resolves the native default.
+        expected = (
+            stored.agent_id
+            if not saved_agent and project_default
+            else PROJECT_AGENT_ID
+            if project_default
+            else NATIVE_AGENT_ID
+        )
+        assert session.agent_id == expected
 
 
 # Guards that a sandbox project's role launches its own sandbox; missed because role starts

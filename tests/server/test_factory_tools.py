@@ -52,6 +52,7 @@ from tests.server.routes.test_factory_identity_sessions import (
     HEADERS,
     IDENTITY_AGENT_ID,
     NATIVE_AGENT_ID,
+    PROJECT_AGENT_ID,
     _agent_in,
     _message,
     _project_with_identity,
@@ -1779,7 +1780,10 @@ async def test_identity_tool_accepts_agent_field_but_never_changes_it_as_an_agen
     agent = _agent_in(db_uri, project_id)
     failed, role = await _call(client, agent, "identity_create", name="Helper")
     assert not failed, role
-    assert role["agent_id"] is None
+    # An agent can't choose a role's agent, but the role still gets its own.
+    assert role["agent_id"] is not None and role["agent_id"] != PROJECT_AGENT_ID
+    minted = client._transport.app.state.factory.agent_store.get_for_factory(role["agent_id"])
+    assert minted is not None and minted.project_id == project_id
     store = SqlAlchemyProjectIdentityStore(db_uri)
     store.update_identity(
         project_id, role["id"], actor_user_id=ALICE, session_overrides={"permission_mode": "plan"}
@@ -1788,14 +1792,14 @@ async def test_identity_tool_accepts_agent_field_but_never_changes_it_as_an_agen
     assert not failed, page
     owned = next(item for item in page["data"] if item["id"] == role["id"])
     assert owned["session_overrides"] == {"permission_mode": "plan"}
-    assert "agent_id" in owned and owned["owner_set"] == ["permission_mode"]
+    assert "agent_id" in owned and owned["owner_set"] == ["agent_id", "permission_mode"]
     _share(db_uri, project_id, LEVEL_MANAGE)
     _as(db_uri, agent, BOB)
     failed, page = await _call(client, agent, "identity_list")
     assert not failed, page
     viewed = next(item for item in page["data"] if item["id"] == role["id"])
     assert viewed["session_overrides"] == {"permission_mode": "plan"} and "agent_id" in viewed
-    assert viewed["owner_set"] == ["permission_mode"]
+    assert viewed["owner_set"] == ["agent_id", "permission_mode"]
     failed, edited = await _call(
         client, agent, "identity_update", identity_id=role["id"], session_overrides={"model": "m1"}
     )
