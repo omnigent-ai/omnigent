@@ -277,7 +277,11 @@ class _RoleAgents:
             if mode is not None:
                 if not isinstance(mode, str):
                     return view
-                args = role_create_permission_args(harness, mode)
+                try:
+                    args = role_create_permission_args(harness, mode)
+                except OmnigentError:
+                    # Keep the resolved choices so the owner can replace a stale mode.
+                    return view
             else:
                 mode = (
                     spec.executor.config.get("permission_mode")

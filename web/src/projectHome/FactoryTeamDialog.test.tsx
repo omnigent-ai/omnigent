@@ -860,13 +860,13 @@ describe("a role's session settings", () => {
   });
 
   it("offers the owner the modes a role's harness accepts, and resets to inherit", async () => {
-    const supported = {
+    const incompatible = {
       ...DESIGNER,
       agent_id: "ag_claude",
-      session_overrides: { permission_mode: "plan", workspace: "/work/design" },
-      saved_permission_mode: "plan",
+      session_overrides: { permission_mode: "read-only", workspace: "/work/design" },
+      saved_permission_mode: "read-only",
       effective_harness: "claude-native",
-      effective_permission_mode: "plan",
+      effective_permission_mode: null,
       available_permission_modes: ["plan", "acceptEdits"],
     };
     const unreadable = {
@@ -889,7 +889,7 @@ describe("a role's session settings", () => {
     };
     const recorded = serve({
       owned: true,
-      identities: [cold, supported, unreadable],
+      identities: [cold, incompatible, unreadable],
       override: (_method, path, _body, _headers, search) => {
         if (path === "/v1/agents" && !search.has("scope")) {
           return [
@@ -916,6 +916,7 @@ describe("a role's session settings", () => {
     renderHome();
     const dialog = await openTeam();
     pick(dialog, "Designer");
+    expect(within(dialog).getByText(/This permission mode is not offered/)).toBeInTheDocument();
     expect(await optionsOf(dialog, "Permission mode")).toEqual([
       "Project / agent default",
       "Plan",
@@ -923,11 +924,13 @@ describe("a role's session settings", () => {
     ]);
     expect(recorded.some((call) => call.path === "/v1/agents")).toBe(true);
     await pickOption(dialog, "Permission mode", "Accept edits");
+    expect(within(dialog).queryByRole("alert")).not.toBeInTheDocument();
     fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
     await waitFor(() => expect(writes(recorded)).toHaveLength(1));
     expect(JSON.parse(writes(recorded)[0].body!)).toEqual({
       session_overrides: { permission_mode: "acceptEdits", workspace: "/work/design" },
     });
+    await within(dialog).findByTestId("factory-team-saved");
 
     await pickOption(dialog, "Permission mode", "Project / agent default");
     fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));

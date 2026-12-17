@@ -238,6 +238,27 @@ async def test_a_rename_keeps_the_id_and_names_stay_unique(
     assert len([sql for sql in statements if "FROM agents" in sql]) == 1
     assert owned.status_code == 200 and owned.json()["session_overrides"] == picked
     assert owned.json()["agent_id"] == chosen_agent
+
+    # The role kept its Codex mode when its agent switched to Claude.
+    SqlAlchemyProjectIdentityStore(db_uri).update_identity(
+        project_id, pm, actor_user_id=ALICE, session_overrides={"permission_mode": "read-only"}
+    )
+    url = _url(project_id, f"/{pm}")
+    stale = (await client.get(url, headers=AS_ALICE)).json()
+    assert stale["saved_permission_mode"] == "read-only"
+    assert stale["effective_harness"] == "claude-native"
+    assert stale["effective_permission_mode"] is None
+    assert set(stale["available_permission_modes"]) == {"default", "plan", "acceptEdits", "auto"}
+    blocked = await client.post(f"{url}/session", headers=AS_ALICE)
+    assert blocked.status_code == 400 and "read-only" in blocked.text, blocked.text
+    repaired = await client.patch(
+        url, json={"session_overrides": {"permission_mode": "acceptEdits"}}, headers=AS_ALICE
+    )
+    assert repaired.status_code == 200, repaired.text
+    assert repaired.json()["effective_permission_mode"] == "acceptEdits"
+    stored = (await client.get(url, headers=AS_ALICE)).json()
+    assert stored["saved_permission_mode"] == "acceptEdits"
+
     bypass = {"permission_mode": "bypassPermissions"}
     refused = await client.patch(
         _url(project_id, f"/{pm}"), json={"session_overrides": bypass}, headers=AS_ALICE
