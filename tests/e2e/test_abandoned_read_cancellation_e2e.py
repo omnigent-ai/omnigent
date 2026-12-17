@@ -6,20 +6,25 @@ remaining ``asyncio.to_thread`` reads waited in the shared executor queue and
 ran once the stall ended, for clients that were already gone, ahead of live
 users' requests.
 
-The server is real (uvicorn over TCP). A bootstrap wraps the conversation
-store's ``get_conversation`` so reads of one session block while a hold file
-exists, and logs when each read of that session starts. The test then:
+The server is real (uvicorn over TCP) and its store code is unchanged. A
+bootstrap stalls the database itself: a SQLAlchemy ``before_cursor_execute``
+hook blocks every SQL statement that names one session while a hold file
+exists. It logs each such statement with the time its database session (pool
+checkout) began. The test then:
 
 - opens 64 raw-socket requests for that session (``GET /v1/sessions/{id}`` or
-  its ``/stream``), which all wait on the held reads or the executor queue;
+  its ``/stream``), which all wait on the stalled statements or the executor
+  queue behind them;
 - closes every socket after 0.5 s, as a client timeout does, and gives the
   server a moment to see the disconnects;
-- releases the hold and counts reads of that session that *start* afterwards.
+- releases the hold and counts database sessions that *begin* afterwards and
+  touch that session, i.e. store calls made for the abandoned requests.
 
 Expected: none. Abandoned requests were cancelled at the disconnect, so their
-queued reads never start; only reads already running in a thread finish.
-Before the fix, every queued read ran after release. A patient request for
-another session must still answer normally.
+queued and later reads never start; a store call that was already running in a
+thread finishes its own statements. Before the fix, every abandoned request
+carried on with its reads after the stall. A patient request for another
+session must still answer normally.
 
 Run: uv run --no-sync pytest tests/e2e/test_abandoned_read_cancellation_e2e.py -v -s
 """
@@ -45,41 +50,60 @@ _CLIENT_TIMEOUT_S = 0.5
 _DISCONNECT_SETTLE_S = 1.0
 _AFTER_RELEASE_SETTLE_S = 3.0
 
-# Installed before the CLI starts. Reads of the watched session log their start
-# time; while the hold file exists they block in their worker thread, as a
-# stalled database would.
-_HELD_READS_BOOTSTRAP = """
+# Installed before the CLI starts. Statements that name the watched session log
+# their start (time, whether the database was stalled, which SQL); while the hold
+# file exists they block in their worker thread, as a stalled database would.
+_STALLED_DB_BOOTSTRAP = """
 import os
 import threading
 import time
 
-from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from sqlalchemy import event
+from sqlalchemy.engine import Engine
+from sqlalchemy.pool import Pool
 
 _WATCH = os.environ["E2E_WATCH_FILE"]
 _HOLD = os.environ["E2E_HOLD_FILE"]
-_LOG = os.environ["E2E_READ_LOG"]
+_LOG = os.environ["E2E_STATEMENT_LOG"]
 _lock = threading.Lock()
-_get_conversation = SqlAlchemyConversationStore.get_conversation
+_call = threading.local()
 
 
-def _watched(conversation_id):
+def _watched():
+    # Session ids are bound as their 16 raw bytes.
     try:
         with open(_WATCH) as watch:
-            return conversation_id == watch.read().strip()
-    except FileNotFoundError:
-        return False
+            return bytes.fromhex(watch.read().strip())
+    except (FileNotFoundError, ValueError):
+        return None
 
 
-def get_conversation(self, conversation_id, *args, **kwargs):
-    if _watched(conversation_id):
-        with _lock, open(_LOG, "a") as log:
-            log.write(f"{time.time():.6f}\\n")
-        while os.path.exists(_HOLD):
-            time.sleep(0.01)
-    return _get_conversation(self, conversation_id, *args, **kwargs)
+def _names(parameters, session_id):
+    values = parameters.values() if isinstance(parameters, dict) else parameters or ()
+    return any(
+        isinstance(value, (bytes, memoryview)) and bytes(value) == session_id for value in values
+    )
 
 
-SqlAlchemyConversationStore.get_conversation = get_conversation
+@event.listens_for(Pool, "checkout")
+def _begin(dbapi_connection, connection_record, connection_proxy):
+    # One store call's database session: its statements share this start.
+    _call.begun = time.time()
+
+
+@event.listens_for(Engine, "before_cursor_execute")
+def _stall(conn, cursor, statement, parameters, context, executemany):
+    session_id = _watched()
+    if session_id is None or executemany or not _names(parameters, session_id):
+        return
+    stalled = os.path.exists(_HOLD)
+    begun = getattr(_call, "begun", 0.0)
+    call = f"{threading.get_ident()}@{begun:.6f}"
+    with _lock, open(_LOG, "a") as log:
+        log.write(f"{time.time():.6f} {int(stalled)} {begun:.6f} {call}\\n")
+    while os.path.exists(_HOLD):
+        time.sleep(0.01)
+
 
 from omnigent.cli import main
 
@@ -106,10 +130,12 @@ def _import_session(client: httpx.Client) -> str:
     return response.json()["session_id"]
 
 
-def _read_starts(log: Path) -> list[float]:
+def _statements(log: Path) -> list[tuple[float, bool, float, str]]:
+    """(start time, stalled, its database session's start, that session) per statement."""
     if not log.exists():
         return []
-    return [float(line) for line in log.read_text().split()]
+    rows = [line.split() for line in log.read_text().splitlines() if line.strip()]
+    return [(float(at), flag == "1", float(begun), call) for at, flag, begun, call in rows]
 
 
 def _open_abandoned_request(base_url: str, path: str) -> socket.socket:
@@ -124,16 +150,16 @@ def _open_abandoned_request(base_url: str, path: str) -> socket.socket:
 
 @pytest.mark.parametrize("route", ["session", "stream"])
 def test_abandoned_reads_do_not_run_after_the_stall(tmp_path: Path, route: str) -> None:
-    watch, hold, log = tmp_path / "watch", tmp_path / "hold", tmp_path / "reads.log"
+    watch, hold, log = tmp_path / "watch", tmp_path / "hold", tmp_path / "statements.log"
     env: dict[str, str | None] = {
         "OMNIGENT_LOCAL_SINGLE_USER": "0",
         "E2E_WATCH_FILE": str(watch),
         "E2E_HOLD_FILE": str(hold),
-        "E2E_READ_LOG": str(log),
+        "E2E_STATEMENT_LOG": str(log),
     }
     with (
         isolated_local_server(
-            tmp_path / "server", env=env, bootstrap=_HELD_READS_BOOTSTRAP, cwd=_REPO
+            tmp_path / "server", env=env, bootstrap=_STALLED_DB_BOOTSTRAP, cwd=_REPO
         ) as base_url,
         httpx.Client(
             base_url=base_url, headers={"X-Forwarded-Email": _ALICE}, trust_env=False, timeout=30
@@ -153,24 +179,30 @@ def test_abandoned_reads_do_not_run_after_the_stall(tmp_path: Path, route: str) 
                     sock.shutdown(socket.SHUT_RDWR)
                 sock.close()
             time.sleep(_DISCONNECT_SETTLE_S)
-            in_flight = len(_read_starts(log))
             released_at = time.time()
         finally:
             hold.unlink(missing_ok=True)
         time.sleep(_AFTER_RELEASE_SETTLE_S)
 
-        started_after_release = sum(1 for at in _read_starts(log) if at > released_at)
+        statements = _statements(log)
+        in_flight = len({call for _, stalled, _, call in statements if stalled})
+        # A store call already running may finish its own statements after the release;
+        # a database session that begins afterwards is new work for a gone client.
+        started_after_release = len(
+            {call for _, _, begun, call in statements if begun > released_at}
+        )
         patient_started = time.monotonic()
         patient = client.get(f"/v1/sessions/{patient_session}")
         patient_ms = (time.monotonic() - patient_started) * 1000
         print(
-            f"\n[{route}] abandoned={_ABANDONED} reads in flight at release={in_flight} "
-            f"reads started after release={started_after_release} patient GET={patient_ms:.0f} ms"
+            f"\n[{route}] abandoned={_ABANDONED} store calls stalled at release={in_flight} "
+            f"store calls begun after release={started_after_release} "
+            f"patient GET={patient_ms:.0f} ms"
         )
         # The stall really held requests in the store (not an empty run).
-        assert in_flight >= 1, "no request reached the held store read"
+        assert in_flight >= 1, "no request reached the stalled database"
         assert started_after_release == 0, (
-            f"{started_after_release} reads started after the stall ended, for clients that "
-            f"had already disconnected ({in_flight} were already running in a thread)"
+            f"{started_after_release} store calls for the session began after the stall ended, "
+            f"for clients that had already disconnected ({in_flight} were already running)"
         )
         assert patient.status_code == 200, patient.text

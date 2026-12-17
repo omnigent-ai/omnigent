@@ -163,10 +163,7 @@ from omnigent.server.performance_metrics import (
 from omnigent.server.permissions import ProjectSessionAccessMiddleware, session_owner_id
 from omnigent.server.preference_requests import DEFAULT_PREFERENCE_POLICY, PreferencePolicy
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_NAME, ProactiveProvisioner
-from omnigent.server.request_cancellation import (
-    ClientDisconnectCancellationMiddleware,
-    cancel_on_disconnect_enabled,
-)
+from omnigent.server.request_cancellation import ClientDisconnectCancellationMiddleware
 from omnigent.server.routes._host_launch import routed_slice_key
 from omnigent.server.routes.builtin_agents import create_builtin_agents_router
 from omnigent.server.routes.chrome_browser_attach import create_chrome_browser_attach_router
@@ -4262,7 +4259,8 @@ def create_app(
     # Inside the metrics middleware, which books and answers it as a 499 like
     # any other request that ends without a response.
     app.add_middleware(
-        ClientDisconnectCancellationMiddleware, enabled=cancel_on_disconnect_enabled()
+        ClientDisconnectCancellationMiddleware,
+        enabled=lambda: app.state.feature_flags.enabled(Feature.CANCEL_ABANDONED_READS),
     )
     # Pure ASGI, so a streamed response's chunks go straight to the client
     # (see ``_HttpMetricsMiddleware``). ``add_middleware`` at this same position

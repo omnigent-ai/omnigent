@@ -26,28 +26,23 @@ the outer error handling behave exactly as without this middleware. A
 deployment that already cancels requests in an outer ASGI layer can wrap this
 app: the outer layer owns the disconnect and cancels the request task itself,
 and this middleware never adds a second cancellation.
+
+The ``cancel_abandoned_reads`` feature gates it. The gate is read when a request
+arrives and again when its disconnect does, so turning it off also spares reads
+already in flight: their disconnect is handed to the app, as with the gate off.
 """
 
 from __future__ import annotations
 
 import asyncio
-import os
 
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-CANCEL_ON_DISCONNECT_ENV = "OMNIGENT_CANCEL_ON_DISCONNECT"
+from omnigent.server.feature_flags import DeploymentGate, deployment_gate_enabled
+
+_GATE_NAME = "cancel_abandoned_reads"
 _READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 _DISCONNECT: Message = {"type": "http.disconnect"}
-
-
-def cancel_on_disconnect_enabled() -> bool:
-    """Whether read handlers stop when their client disconnects (default on)."""
-    return os.environ.get(CANCEL_ON_DISCONNECT_ENV, "1").strip().lower() not in {
-        "0",
-        "false",
-        "no",
-        "off",
-    }
 
 
 def _retrieve(task: asyncio.Task[None]) -> None:
@@ -59,20 +54,21 @@ class ClientDisconnectCancellationMiddleware:
     """Cancel a read request's handler when its client disconnects first.
 
     :param app: Downstream ASGI app.
-    :param enabled: ``False`` passes every request straight through.
+    :param enabled: The gate, read per request and again at the disconnect. While
+        it is off, requests pass straight through.
     """
 
-    def __init__(self, app: ASGIApp, *, enabled: bool = True) -> None:
+    def __init__(self, app: ASGIApp, *, enabled: DeploymentGate = True) -> None:
         self.app = app
         self._enabled = enabled
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         request_task = asyncio.current_task()
         if (
-            not self._enabled
-            or request_task is None
-            or scope["type"] != "http"
+            scope["type"] != "http"
             or scope.get("method") not in _READ_METHODS
+            or request_task is None
+            or not deployment_gate_enabled(self._enabled, _GATE_NAME)
         ):
             await self.app(scope, receive, send)
             return
@@ -97,11 +93,12 @@ class ClientDisconnectCancellationMiddleware:
                 # Servers also report a disconnect once a response has completed.
                 if finished or response_complete:
                     return
-                if not response_started:
+                if not response_started and deployment_gate_enabled(self._enabled, _GATE_NAME):
                     cancelled = True
                     request_task.cancel()
                     return
-                # A started (streaming) response listens for the disconnect itself.
+                # A started (streaming) response listens for the disconnect itself, and
+                # with the gate turned off the app sees it as it would without us.
                 await messages.put(message)
                 return
 

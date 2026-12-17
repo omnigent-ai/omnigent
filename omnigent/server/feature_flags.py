@@ -99,6 +99,7 @@ class Feature(StrEnum):
     GITHUB_ETAG_READS = "github_etag_reads"
     HOST_SAVED_INPUT_SCAN = "host_saved_input_scan"
     SERVING_CAPACITY = "serving_capacity"
+    CANCEL_ABANDONED_READS = "cancel_abandoned_reads"
     SAVED_MESSAGE_DELIVERY = "saved_message_delivery"
     TRANSIENT_ERROR_RETRIES = "transient_error_retries"
     INBOX_SUBAGENT_READ_ONLY = "inbox_subagent_read_only"
@@ -739,6 +740,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="web",
         review_by_release="0.33.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.CANCEL_ABANDONED_READS,
+        description=(
+            "Stop a read request's handler when its client disconnects before a response "
+            "starts, so its queued thread work never runs"
+        ),
+        owner="server",
+        review_by_release="0.33.0",
+        frontend_visible=False,
+        default_enabled=True,
     ),
 )
 

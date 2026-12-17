@@ -5,16 +5,16 @@ from __future__ import annotations
 import asyncio
 import threading
 from collections.abc import Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from starlette.types import Message, Receive, Scope, Send
 
 from omnigent.inner._subprocess_lifecycle import to_thread_joined
-from omnigent.server.request_cancellation import (
-    CANCEL_ON_DISCONNECT_ENV,
-    ClientDisconnectCancellationMiddleware,
-    cancel_on_disconnect_enabled,
-)
+from omnigent.server.feature_flags import DeploymentGate
+from omnigent.server.request_cancellation import ClientDisconnectCancellationMiddleware
+
+App = Callable[[Scope, Receive, Send], Awaitable[None]]
 
 
 class _Client:
@@ -22,6 +22,9 @@ class _Client:
 
     def __init__(self) -> None:
         self.gone = asyncio.Event()
+        # Set once the disconnect has been handed to the middleware. The watcher acts
+        # on it in that same step, so awaiting this is a deterministic sync point.
+        self.delivered = asyncio.Event()
         self.sent: list[Message] = []
         self._requested = False
 
@@ -30,10 +33,15 @@ class _Client:
             self._requested = True
             return {"type": "http.request", "body": b"", "more_body": False}
         await self.gone.wait()
+        self.delivered.set()
         return {"type": "http.disconnect"}
 
     async def send(self, message: Message) -> None:
         self.sent.append(message)
+
+    async def leave(self) -> None:
+        self.gone.set()
+        await self.delivered.wait()
 
 
 def _scope(method: str = "GET") -> Scope:
@@ -45,44 +53,36 @@ async def _respond(send: Send) -> None:
     await send({"type": "http.response.body", "body": b"ok"})
 
 
-async def _serve(
-    app: Callable[[Scope, Receive, Send], Awaitable[None]],
-    client: _Client,
-    *,
-    method: str = "GET",
-    enabled: bool = True,
+def _serve(
+    app: App, client: _Client, *, method: str = "GET", enabled: DeploymentGate = True
 ) -> asyncio.Task[None]:
     middleware = ClientDisconnectCancellationMiddleware(app, enabled=enabled)
-    task = asyncio.create_task(middleware(_scope(method), client.receive, client.send))
-    await asyncio.sleep(0)
-    return task
+    return asyncio.create_task(middleware(_scope(method), client.receive, client.send))
 
 
-async def test_disconnect_cancels_a_read_and_its_queued_thread_hop() -> None:
-    hop_ran = threading.Event()
-    cancelled = asyncio.Event()
-    entered = asyncio.Event()
+async def test_disconnect_cancels_a_read_and_its_queued_thread_job() -> None:
+    # One worker, held busy, so the handler's next thread job really is queued.
+    pool = ThreadPoolExecutor(max_workers=1)
+    busy, queued_ran = threading.Event(), threading.Event()
+    pool.submit(busy.wait, 5)
+    submitted = asyncio.Event()
 
     async def app(scope: Scope, receive: Receive, send: Send) -> None:
-        entered.set()
-        try:
-            await asyncio.sleep(3600)  # the held read
-            await asyncio.to_thread(hop_ran.set)  # a hop still waiting its turn
-        except asyncio.CancelledError:
-            cancelled.set()
-            raise
+        job = asyncio.get_running_loop().run_in_executor(pool, queued_ran.set)
+        submitted.set()
+        await job
         await _respond(send)
 
     client = _Client()
-    task = await _serve(app, client)
-    await entered.wait()
-    client.gone.set()
+    task = _serve(app, client)
+    await submitted.wait()
+    await client.leave()
     await asyncio.wait_for(task, 5)  # returns normally: our cancellation is swallowed
-    assert cancelled.is_set()
-    assert not hop_ran.is_set()
+    busy.set()
+    pool.shutdown(wait=True)
+    assert not queued_ran.is_set()
     assert client.sent == []
-    current = asyncio.current_task()
-    assert current is not None and current.cancelling() == 0
+    assert task.cancelling() == 0
 
 
 @pytest.mark.parametrize("method", ["POST", "PUT", "PATCH", "DELETE"])
@@ -90,42 +90,78 @@ async def test_a_write_keeps_running_after_its_client_leaves(method: str) -> Non
     release = asyncio.Event()
 
     async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        # A write handler never reads past its body, so the disconnect stays unread.
         await release.wait()
         await _respond(send)
 
     client = _Client()
-    task = await _serve(app, client, method=method)
+    task = _serve(app, client, method=method)
     client.gone.set()
-    await asyncio.sleep(0.05)
-    assert not task.done()
     release.set()
     await asyncio.wait_for(task, 5)
+    assert not client.delivered.is_set()
     assert [m["type"] for m in client.sent] == ["http.response.start", "http.response.body"]
 
 
-async def test_disabled_passes_reads_through() -> None:
+async def test_turning_the_gate_off_applies_to_new_and_in_flight_reads() -> None:
+    gate = {"on": True}
+    entered = asyncio.Event()
     release = asyncio.Event()
+    seen: list[str] = []
 
     async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        entered.set()
         await release.wait()
+        seen.append((await receive())["type"])
         await _respond(send)
 
-    client = _Client()
-    task = await _serve(app, client, enabled=False)
-    client.gone.set()
-    await asyncio.sleep(0.05)
-    assert not task.done()
+    middleware = ClientDisconnectCancellationMiddleware(app, enabled=lambda: gate["on"])
+
+    def serve(client: _Client) -> asyncio.Task[None]:
+        return asyncio.create_task(middleware(_scope(), client.receive, client.send))
+
+    # Off while a read waits: no cancel, and the app still gets its request message.
+    in_flight = _Client()
+    task = serve(in_flight)
+    await entered.wait()
+    gate["on"] = False
+    await in_flight.leave()
     release.set()
     await asyncio.wait_for(task, 5)
-    assert len(client.sent) == 2
+    assert len(in_flight.sent) == 2
+    assert seen == ["http.request"]
+
+    # Off for a new read: it passes straight through.
+    release.clear()
+    entered.clear()
+    passed_through = _Client()
+    task = serve(passed_through)
+    await entered.wait()
+    passed_through.gone.set()
+    release.set()
+    await asyncio.wait_for(task, 5)
+    assert len(passed_through.sent) == 2
+
+    # Back on, on the same middleware: the next abandoned read is cancelled again.
+    release.clear()
+    entered.clear()
+    gate["on"] = True
+    cancelled = _Client()
+    task = serve(cancelled)
+    await entered.wait()
+    await cancelled.leave()
+    await asyncio.wait_for(task, 5)
+    assert cancelled.sent == []
 
 
 async def test_a_started_stream_gets_the_disconnect_instead_of_a_cancel() -> None:
     seen: list[str] = []
+    streaming = asyncio.Event()
 
     async def app(scope: Scope, receive: Receive, send: Send) -> None:
         await send({"type": "http.response.start", "status": 200, "headers": []})
         await send({"type": "http.response.body", "body": b"event", "more_body": True})
+        streaming.set()
         # A streaming response's own listener reads until the disconnect.
         while (message := await receive())["type"] != "http.disconnect":
             seen.append(message["type"])
@@ -133,27 +169,32 @@ async def test_a_started_stream_gets_the_disconnect_instead_of_a_cancel() -> Non
         await send({"type": "http.response.body", "body": b"", "more_body": False})
 
     client = _Client()
-    task = await _serve(app, client)
-    await asyncio.sleep(0.01)
-    client.gone.set()
+    task = _serve(app, client)
+    await streaming.wait()
+    await client.leave()
     await asyncio.wait_for(task, 5)
     assert seen == ["http.request", "http.disconnect"]
     assert client.sent[-1] == {"type": "http.response.body", "body": b"", "more_body": False}
 
 
 async def test_work_after_a_completed_response_is_not_cancelled() -> None:
-    finished = asyncio.Event()
+    responded, finish = asyncio.Event(), asyncio.Event()
+    finished = False
 
     async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        nonlocal finished
         await _respond(send)
-        await asyncio.sleep(0.05)  # a background task after the response
-        finished.set()
+        responded.set()
+        await finish.wait()  # a background task after the response
+        finished = True
 
     client = _Client()
-    task = await _serve(app, client)
-    client.gone.set()
+    task = _serve(app, client)
+    await responded.wait()
+    await client.leave()
+    finish.set()
     await asyncio.wait_for(task, 5)
-    assert finished.is_set()
+    assert finished
 
 
 async def test_a_joined_hop_still_finishes_when_the_read_is_cancelled() -> None:
@@ -170,10 +211,9 @@ async def test_a_joined_hop_still_finishes_when_the_read_is_cancelled() -> None:
         await _respond(send)
 
     client = _Client()
-    task = await _serve(app, client)
+    task = _serve(app, client)
     await asyncio.to_thread(started.wait, 5)
-    client.gone.set()
-    await asyncio.sleep(0.05)
+    await client.leave()
     assert not task.done()  # the joined hop holds the request until it finishes
     release.set()
     await asyncio.wait_for(task, 5)
@@ -186,10 +226,10 @@ async def test_an_outer_cancellation_still_propagates() -> None:
 
     async def app(scope: Scope, receive: Receive, send: Send) -> None:
         entered.set()
-        await asyncio.sleep(3600)
+        await asyncio.Event().wait()
 
     client = _Client()
-    task = await _serve(app, client)
+    task = _serve(app, client)
     await entered.wait()
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -201,48 +241,33 @@ async def test_an_outer_layer_that_already_cancels_on_disconnect_wraps_it_cleanl
     # it reads receive itself and cancels the request task, passing inward a
     # receive that never reports the disconnect.
     cancels = 0
+    entered = asyncio.Event()
 
     async def app(scope: Scope, receive: Receive, send: Send) -> None:
         nonlocal cancels
+        entered.set()
         try:
-            await asyncio.sleep(3600)
+            await asyncio.Event().wait()
         except asyncio.CancelledError:
             cancels += 1
             raise
 
     inner = ClientDisconnectCancellationMiddleware(app)
     client = _Client()
+    handoff: asyncio.Queue[Message] = asyncio.Queue(maxsize=1)
+    application = asyncio.create_task(inner(_scope(), handoff.get, client.send))
 
-    async def outer(scope: Scope, receive: Receive, send: Send) -> None:
-        handoff: asyncio.Queue[Message] = asyncio.Queue(maxsize=1)
-        application = asyncio.create_task(inner(scope, handoff.get, send))
+    async def watch() -> None:
+        while (message := await client.receive())["type"] != "http.disconnect":
+            await handoff.put(message)
+        application.cancel()
 
-        async def watch() -> None:
-            while (message := await receive())["type"] != "http.disconnect":
-                await handoff.put(message)
-            application.cancel()
-
-        watcher = asyncio.create_task(watch())
-        try:
-            await application
-        except asyncio.CancelledError:
-            pass
-        finally:
-            watcher.cancel()
-
-    task = asyncio.create_task(outer(_scope(), client.receive, client.send))
-    await asyncio.sleep(0.01)
+    watcher = asyncio.create_task(watch())
+    await entered.wait()
     client.gone.set()
-    await asyncio.wait_for(task, 5)
+    await asyncio.wait_for(watcher, 5)
+    with pytest.raises(asyncio.CancelledError):
+        await application
+    # The outer cancellation reached the handler once and was not swallowed.
+    assert application.cancelled()
     assert cancels == 1
-
-
-@pytest.mark.parametrize(
-    ("value", "enabled"), [(None, True), ("1", True), ("0", False), ("off", False)]
-)
-def test_kill_switch(monkeypatch: pytest.MonkeyPatch, value: str | None, enabled: bool) -> None:
-    if value is None:
-        monkeypatch.delenv(CANCEL_ON_DISCONNECT_ENV, raising=False)
-    else:
-        monkeypatch.setenv(CANCEL_ON_DISCONNECT_ENV, value)
-    assert cancel_on_disconnect_enabled() is enabled
