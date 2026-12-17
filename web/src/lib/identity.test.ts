@@ -938,7 +938,15 @@ describe("authenticatedFetch", () => {
       expect(resolve).not.toHaveBeenCalled();
     });
 
-    it("keys project reads and discovery-publishing writes by the modal host", async () => {
+    it("keys Factory settings by project even without host routing", async () => {
+      const { getFactorySettings } = await import("./factoryApi");
+      fetchMock.mockResolvedValueOnce(mockJsonResponse({}));
+      await getFactorySettings("proj_1");
+      const headers = new Headers(fetchMock.mock.calls[0][1].headers);
+      expect(headers.get("X-Databricks-Omnigent-Slice-Key")).toBe("proj_1");
+    });
+
+    it("prefers the project key over the modal host for project writes", async () => {
       vi.doUnmock("./sessionHost");
       const { resolveModalHost, setSessionHost } = await import("./sessionHost");
       setSessionHost("session-a", "host_modal");
@@ -952,8 +960,6 @@ describe("authenticatedFetch", () => {
       const { authenticatedFetch } = await import("./identity");
       fetchMock.mockResolvedValue(mockJsonResponse({}));
 
-      // These writes publish projects_changed / session_added on their replica,
-      // which only the updates stream keyed by the same modal host receives.
       await authenticatedFetch("/v1/sessions/projects");
       await authenticatedFetch("/v1/projects/proj_1", {
         method: "PATCH",
@@ -970,7 +976,7 @@ describe("authenticatedFetch", () => {
       const keys = fetchMock.mock.calls.map(([, init]) =>
         new Headers((init as RequestInit).headers).get("X-Databricks-Omnigent-Slice-Key"),
       );
-      expect(keys).toEqual(["host_modal", "host_modal", "host_modal", "host_modal", "host_task"]);
+      expect(keys).toEqual(["host_modal", "proj_1", "host_modal", "host_modal", "host_task"]);
     });
 
     it("keys a session sub-path with an unknown host by the client key", async () => {

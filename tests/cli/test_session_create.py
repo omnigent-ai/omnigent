@@ -164,7 +164,7 @@ def test_a_project_supplies_its_saved_agent_and_workspace(
     result = _invoke(["--project-id", "proj_1", "--json"])
 
     assert result.exit_code == 0, result.output
-    assert project.called
+    assert project.calls.last.request.headers["X-Databricks-Omnigent-Slice-Key"] == "proj_1"
     # Absent fields let the server apply the project's saved defaults.
     assert json.loads(create.calls.last.request.content) == {
         "host_type": "external",

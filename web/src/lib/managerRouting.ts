@@ -25,7 +25,7 @@ const MANAGER_SETUP_REPLAY_HEADER = "X-Omnigent-Manager-Setup-Replay";
 export async function managerSetupFetch(path: string, init: RequestInit): Promise<Response> {
   const replayHeaders = new Headers(init.headers);
   replayHeaders.set(MANAGER_SETUP_REPLAY_HEADER, "1");
-  // Keep initial host affinity, but let this layer alone decide whether to replay.
+  // Keep initial project affinity, but let this layer alone decide whether to replay.
   const request = { ...init, headers: replayHeaders, retryRouting: false };
   const response = await authenticatedFetch(path, request);
   const refusal = await routingRefusal(response, init.method === "PATCH");

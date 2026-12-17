@@ -22,6 +22,7 @@ from typing import Literal
 import click
 import httpx
 
+from omnigent.cli_auth import project_routing_headers
 from omnigent.db.utils import builtin_agent_id
 from omnigent.native.native_coding_agents import (
     NATIVE_CODING_AGENTS,
@@ -203,7 +204,11 @@ def project_has_saved_workspace(client: httpx.Client, project_id: str) -> bool:
     :returns: ``True`` when the project's config names a workspace.
     :raises click.ClickException: When the project cannot be read.
     """
-    resp = client.get(f"/v1/projects/{project_id}", timeout=_READ_TIMEOUT)
+    resp = client.get(
+        f"/v1/projects/{project_id}",
+        headers=project_routing_headers(project_id),
+        timeout=_READ_TIMEOUT,
+    )
     if (rejection := server_rejection(resp)) is not None:
         raise ServerRejectionError(rejection)
     if resp.status_code == 404:

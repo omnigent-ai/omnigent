@@ -36,7 +36,7 @@ import {
   isHostRoutingEnabled,
   type UploadProgressListener,
 } from "./host";
-import { clientRoutingKey, SLICE_KEY_HEADER } from "./routingKey";
+import { clientRoutingKey, projectRoutingKey, SLICE_KEY_HEADER } from "./routingKey";
 import {
   clearHostKeyless,
   getSessionHost,
@@ -978,6 +978,9 @@ async function fetchWithIdentity(
   // Names no host (lists, probes, discovery writes). It is keyed by the modal
   // host, and a wrong_replica reply to it is returned as-is.
   let hostless = false;
+  // Keep explicit manager setup retries addressed to the host that requested them.
+  const projectId = projectRoutingKey(url);
+  if (projectId && !headers.has(SLICE_KEY_HEADER)) headers.set(SLICE_KEY_HEADER, projectId);
   const callerKeyed = headers.has(SLICE_KEY_HEADER);
   if (!callerKeyed && isHostRoutingEnabled()) {
     const scope = hostScopeForUrl(url);

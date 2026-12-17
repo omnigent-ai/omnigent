@@ -1,4 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { projectRoutingKey } from "./routingKey";
+
+it("distinguishes a mounted project route from collection and query paths", () => {
+  expect(projectRoutingKey("/mount/v1/projects/proj%5F1/tickets?limit=1")).toBe("proj_1");
+  expect(projectRoutingKey("/v1/projects/order")).toBeNull();
+  expect(projectRoutingKey("/v1/projects?q=/v1/projects/other")).toBeNull();
+});
 
 const STORAGE_KEY = "omnigent:routing-key";
 

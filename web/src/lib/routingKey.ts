@@ -8,6 +8,16 @@ import { randomUUID } from "./randomUUID.ts";
 export const SLICE_KEY_HEADER = "X-Databricks-Omnigent-Slice-Key";
 export const SLICE_KEY_PARAM = "omnigent_slice_key";
 
+/** A project owns its slice independently of the host running a session. */
+export function projectRoutingKey(url: string): string | null {
+  const path = url.split(/[?#]/, 1)[0];
+  const match = path.match(/\/v1\/projects\/([^/]+)/);
+  if (!match) return null;
+  const projectId = decodeURIComponent(match[1]);
+  // /projects/order is the user's ordering across projects.
+  return projectId === "order" ? null : projectId;
+}
+
 const STORAGE_KEY = "omnigent:routing-key";
 const KEY_RE = /^[0-9a-f]{32}$/;
 

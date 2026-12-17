@@ -11,7 +11,7 @@ import httpx
 from opentelemetry import metrics as otel_metrics
 from pydantic import ValidationError
 
-from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
+from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER, project_routing_headers
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.planes.api import (
     DELEGATED_ROLE_SESSION_PATH,
@@ -428,7 +428,7 @@ class HttpSessionEvents:
             async with asyncio.timeout(2):
                 response = await self._client.options(
                     f"/internal/v1/projects/{quote(project_id, safe='')}/session-events",
-                    headers={"X-Databricks-Omnigent-Slice-Key": project_id},
+                    headers=project_routing_headers(project_id),
                 )
             minor = self._minor(response)
             supported = (
@@ -450,7 +450,7 @@ class HttpSessionEvents:
             response = await self._client.post(
                 f"/internal/v1/projects/{quote(project_id, safe='')}/session-events",
                 json=request.model_dump(mode="json"),
-                headers={"X-Databricks-Omnigent-Slice-Key": project_id},
+                headers=project_routing_headers(project_id),
             )
         if response.status_code in (401, 403):
             self._auth_retry_at = self._clock() + 60.0

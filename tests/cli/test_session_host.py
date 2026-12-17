@@ -374,9 +374,11 @@ async def test_manager_setup_retries_a_named_host_only_once(
     async with httpx.AsyncClient(
         transport=SessionRoutingTransport(transport=httpx.MockTransport(respond)),
         base_url="http://localhost",
+        headers={OMNIGENT_SLICE_KEY_HEADER: "runner"},
     ) as client:
         response = await client.post(path, json={"channel_id": "C123"})
     assert len(requests) == len(refusals) + int(succeeds)
+    assert requests[0][0] == "project"
     expected_keys = refusals if succeeds else refusals[:-1]
     assert [key for key, _ in requests[1:]] == list(expected_keys)
     assert all(body == requests[0][1] for _, body in requests)

@@ -748,6 +748,11 @@ def _databricks_extra_headers() -> dict[str, str]:
     return {str(key): str(value) for key, value in parsed.items()}
 
 
+def project_routing_headers(project_id: str) -> dict[str, str]:
+    """Route a project request independently of the client's default host."""
+    return {OMNIGENT_SLICE_KEY_HEADER: project_id}
+
+
 def databricks_request_headers(
     server_url: str,
     *,
