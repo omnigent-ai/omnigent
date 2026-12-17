@@ -16,7 +16,8 @@ The contract is deliberately the common subset of what backends can do:
 * there are no versions or etags; a write replaces the entry at its path.
 
 The :class:`MemoryActor` is whose memory it is. Callers derive it from the
-authenticated user. It is never accepted from an agent or a request body.
+authenticated user, or from a Factory session the server has verified. It is
+never accepted from an agent or a request body.
 """
 
 from __future__ import annotations
@@ -36,8 +37,12 @@ if TYPE_CHECKING:
 # tables store for a user id.
 MAX_ACTOR_ID_LENGTH = 128
 ACTOR_TYPE_USER = "user"
+# A Factory role's agent, shared by every project and role that runs it.
+ACTOR_TYPE_AGENT = "agent"
+# A Factory project, read by its roles and written by its Lead.
+ACTOR_TYPE_PROJECT = "project"
 # Kinds of memory owner. A backend must keep owners of different types apart.
-ACTOR_TYPES: frozenset[str] = frozenset({ACTOR_TYPE_USER})
+ACTOR_TYPES: frozenset[str] = frozenset({ACTOR_TYPE_USER, ACTOR_TYPE_AGENT, ACTOR_TYPE_PROJECT})
 MAX_PATH_LENGTH = 512
 MAX_DESCRIPTION_LENGTH = 512
 # UTF-8 bytes before compression. Leaves headroom for zstd framing under the

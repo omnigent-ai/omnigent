@@ -24,9 +24,10 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.feature_flags import Feature
+from omnigent.server.memory_scope import factory_memory_actor, parse_memory_scope
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.session_orchestration import require_private_bound_source
-from omnigent.stores.conversation_store import ConversationStore
+from omnigent.stores.conversation_store import Conversation, ConversationStore
 from omnigent.stores.memory_store import (
     ACTOR_TYPE_USER,
     DEFAULT_PAGE_SIZE,
@@ -53,6 +54,7 @@ class MemoryWriteRequest(BaseModel):
     path: str = Field(max_length=MAX_PATH_LENGTH)
     content: str = Field(max_length=MAX_CONTENT_BYTES)
     description: str | None = Field(default=None, max_length=MAX_DESCRIPTION_LENGTH)
+    scope: str | None = Field(default=None, max_length=16)
 
 
 class MemorySearchRequest(BaseModel):
@@ -63,6 +65,7 @@ class MemorySearchRequest(BaseModel):
     query: str = Field(min_length=1, max_length=1000)
     path_prefix: str | None = Field(default=None, max_length=MAX_PATH_LENGTH)
     limit: int = Field(default=DEFAULT_SEARCH_LIMIT, ge=1, le=MAX_SEARCH_LIMIT)
+    scope: str | None = Field(default=None, max_length=16)
 
 
 class MemoryEntryResponse(BaseModel):
@@ -210,13 +213,29 @@ def create_memory_router(
     """
     router = APIRouter(route_class=_MemoryRoute)
 
-    async def resolve_actor(request: Request) -> MemoryActor:
+    async def resolve_actor(
+        request: Request, scope: str | None = None, *, writing: bool = False
+    ) -> MemoryActor:
         agent_call = bool((request.headers.get(ORCHESTRATION_SOURCE_HEADER) or "").strip())
         check_preference = agent_call and user_settings_store is not None
-        return await asyncio.to_thread(checked_actor, request, agent_call, check_preference)
+        return await asyncio.to_thread(
+            checked_actor, request, agent_call, check_preference, scope, writing=writing
+        )
 
-    def checked_actor(request: Request, agent_call: bool, check_preference: bool) -> MemoryActor:
+    def checked_actor(
+        request: Request,
+        agent_call: bool,
+        check_preference: bool,
+        scope: str | None,
+        *,
+        writing: bool,
+    ) -> MemoryActor:
+        if scope is not None and not request.app.state.feature_flags.enabled(
+            Feature.FACTORY_MEMORY
+        ):
+            raise OmnigentError("Factory memory is disabled", code=ErrorCode.NOT_FOUND)
         user_id = require_user(request, auth_provider)
+        source: Conversation | None = None
         if agent_call and user_id is not None:
             # A tool call: the session must be the owner's and private, and the
             # caller must be its bound runner. Without sharing state that cannot
@@ -226,7 +245,7 @@ def create_memory_router(
                     "Memory tool calls need session permissions on this server",
                     code=ErrorCode.FORBIDDEN,
                 )
-            require_private_bound_source(
+            source = require_private_bound_source(
                 request, user_id, conversation_store, permission_store, owner_private=True
             )
         if check_preference and user_settings_store is not None:
@@ -235,11 +254,19 @@ def create_memory_router(
                     "Managed memory use is disabled in your settings",
                     code=ErrorCode.FORBIDDEN,
                 )
-        return actor_for_user(user_id)
+        if scope is None:
+            return actor_for_user(user_id)
+        checked_scope = parse_memory_scope(scope)
+        factory = getattr(request.app.state, "factory", None)
+        if factory is None or source is None:
+            raise OmnigentError(
+                "Factory memory scopes need a Factory role's session", code=ErrorCode.FORBIDDEN
+            )
+        return factory_memory_actor(factory, source, checked_scope, writing=writing)
 
     @router.put("/memory/entry", response_model=MemoryEntryResponse)
     async def write_entry(request: Request, body: MemoryWriteRequest) -> MemoryEntryResponse:
-        actor = await resolve_actor(request)
+        actor = await resolve_actor(request, body.scope, writing=True)
         entry = await asyncio.to_thread(
             memory_store.write, actor, body.path, body.content, body.description
         )
@@ -247,9 +274,11 @@ def create_memory_router(
 
     @router.get("/memory/entry", response_model=MemoryEntryResponse)
     async def get_entry(
-        request: Request, path: Annotated[str, Query(max_length=MAX_PATH_LENGTH)]
+        request: Request,
+        path: Annotated[str, Query(max_length=MAX_PATH_LENGTH)],
+        scope: Annotated[str | None, Query(max_length=16)] = None,
     ) -> MemoryEntryResponse:
-        actor = await resolve_actor(request)
+        actor = await resolve_actor(request, scope, writing=False)
         entry = await asyncio.to_thread(memory_store.get, actor, path)
         if entry is None:
             raise OmnigentError(f"No memory at {path!r}", code=ErrorCode.NOT_FOUND)
@@ -257,9 +286,11 @@ def create_memory_router(
 
     @router.delete("/memory/entry", response_model=MemoryDeleteResponse)
     async def delete_entry(
-        request: Request, path: Annotated[str, Query(max_length=MAX_PATH_LENGTH)]
+        request: Request,
+        path: Annotated[str, Query(max_length=MAX_PATH_LENGTH)],
+        scope: Annotated[str | None, Query(max_length=16)] = None,
     ) -> MemoryDeleteResponse:
-        actor = await resolve_actor(request)
+        actor = await resolve_actor(request, scope, writing=True)
         return MemoryDeleteResponse(
             deleted=await asyncio.to_thread(memory_store.delete, actor, path)
         )
@@ -295,8 +326,9 @@ def create_memory_router(
         prefix: Annotated[str | None, Query(max_length=MAX_PATH_LENGTH)] = None,
         page_token: Annotated[str | None, Query(max_length=MAX_PATH_LENGTH)] = None,
         page_size: Annotated[int, Query(ge=1, le=MAX_PAGE_SIZE)] = DEFAULT_PAGE_SIZE,
+        scope: Annotated[str | None, Query(max_length=16)] = None,
     ) -> MemoryEntryList:
-        actor = await resolve_actor(request)
+        actor = await resolve_actor(request, scope, writing=False)
         page = await asyncio.to_thread(memory_store.list, actor, prefix, page_token, page_size)
         return MemoryEntryList(
             entries=[_entry_response(entry) for entry in page.entries],
@@ -305,7 +337,7 @@ def create_memory_router(
 
     @router.post("/memory/search", response_model=MemorySearchResponse)
     async def search_entries(request: Request, body: MemorySearchRequest) -> MemorySearchResponse:
-        actor = await resolve_actor(request)
+        actor = await resolve_actor(request, body.scope, writing=False)
         if not memory_store.supports_search:
             raise OmnigentError(MEMORY_SEARCH_UNSUPPORTED, code=ErrorCode.NOT_FOUND)
         hits = await asyncio.to_thread(

@@ -23,6 +23,7 @@ from omnigent.db.envelope import seal_text
 from omnigent.db.utils import _build_alembic_config, get_or_create_engine
 
 _REVISION = "ffeec66eadb5"
+_WIDENED = "ab5e24533c15"
 _PREVIOUS = "f7c2d8a4b901"
 _MEMORIES = SqlMemory.__table__
 _USER = MEMORY_ACTOR_TYPE["user"]
@@ -132,12 +133,39 @@ def test_memories_upgrade_and_downgrade(tmp_path: Path) -> None:
         engine.dispose()
 
 
+def test_the_widened_actor_type_check_admits_agent_and_project_owners(tmp_path: Path) -> None:
+    """Revision ab5e24533c15 lets agent and project owners in beside users."""
+    engine = sa.create_engine(f"sqlite:///{tmp_path / 'widened.db'}")
+    try:
+        _migrate(engine, _REVISION)
+        with pytest.raises(IntegrityError):
+            with engine.begin() as connection:
+                connection.execute(
+                    _MEMORIES.insert().values(**_row("/a", actor_type=MEMORY_ACTOR_TYPE["agent"]))
+                )
+
+        _migrate(engine, _WIDENED)
+        with engine.begin() as connection:
+            for owner_type in ("agent", "project"):
+                connection.execute(
+                    _MEMORIES.insert().values(
+                        **_row("/a", actor_type=MEMORY_ACTOR_TYPE[owner_type])
+                    )
+                )
+        _assert_sqlite_rejects_out_of_bound_values(engine)
+        with pytest.raises(IntegrityError):
+            with engine.begin() as connection:
+                connection.execute(_MEMORIES.insert().values(**_row("/b", actor_type=4)))
+    finally:
+        engine.dispose()
+
+
 def test_a_metadata_bootstrapped_table_matches_the_migration(tmp_path: Path) -> None:
     """Fresh CockroachDB databases are created from the models, then stamped at head."""
     migrated = sa.create_engine(f"sqlite:///{tmp_path / 'migrated.db'}")
     bootstrapped = sa.create_engine(f"sqlite:///{tmp_path / 'bootstrapped.db'}")
     try:
-        _migrate(migrated, _REVISION)
+        _migrate(migrated, _WIDENED)
         _MEMORIES.create(bootstrapped)
 
         assert _shape(bootstrapped) == _shape(migrated)

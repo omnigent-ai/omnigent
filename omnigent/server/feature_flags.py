@@ -82,6 +82,7 @@ class Feature(StrEnum):
     USER_INBOX = "user_inbox"
     PI_CLAUDE_PLUGINS = "pi_claude_plugins"
     MEMORY = "memory"
+    FACTORY_MEMORY = "factory_memory"
     QUICK_PICK_PALETTE = "quick_pick_palette"
     FLOATING_COMPOSER = "floating_composer"
     WORKSPACE_SIDEBAR_V2 = "workspace_sidebar_v2"
@@ -396,6 +397,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description="Long-term memory: the memory_* tools and the /v1/memory routes",
         owner="server",
         review_by_release="0.24.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.FACTORY_MEMORY,
+        description=(
+            "Factory memory: the scope option of the memory_* tools, for project and agent "
+            "memory. Needs the memory feature too"
+        ),
+        owner="server",
+        review_by_release="0.30.0",
         frontend_visible=False,
         default_enabled=False,
     ),
