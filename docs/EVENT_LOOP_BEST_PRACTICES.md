@@ -91,6 +91,15 @@ tree is not. Fixes:
 - encode once per message, not once per viewer;
 - move the work off the loop under rules 3 and 4.
 
+Moving a C-level parse or encode of a large payload to a worker thread does
+not free the loop. `json.loads`, `json.dumps` without `indent`, and `orjson`
+hold the GIL for the whole call, so with the call in a worker thread the loop still
+stalls for the full parse time. For those calls the fix is to parse or
+encode less: forward the bytes, drop a duplicate decode, request fewer
+fields, or skip a re-encode. An offload alone doesn't clear the finding.
+A worker thread still helps pure-Python work, such as walking parsed data,
+which yields the GIL every switch interval.
+
 ### 3. Work that grows with an unbounded collection, even off the loop (Required)
 
 No new per-request, per-connect, per-message or per-tick work that reads,
@@ -134,6 +143,20 @@ message or event hop on a hot path, for example loading the conversation in
 the route and again in a helper it calls. Pass the loaded object down, or
 reuse a request-scoped cache. A second read for a fresh value, such as one
 taken under a lock, is not a duplicate when the reason is stated.
+
+## Server background jobs (Required)
+
+Do not add server-side periodic tasks, sweeps, backfills, polling loops or
+repeated timer work, including new work on an existing scheduler poll. They add
+steady load on every replica and complicate mixed-fleet behavior and races,
+even when they run off the event loop. Prefer work inline on an existing request,
+fire or event path with an indexed or LIMIT-capped read, lazy work on access,
+or reuse of an existing mechanism. Otherwise, the PR description must include an
+explicit maintainer-approved justification; a default-off flag alone is not enough.
+
+This rule does not flag correctness-only modifications to existing jobs,
+bounded one-shot per-request tasks tied to and joined with the request or its
+teardown, or client-side and CI jobs. Other safety rules still apply.
 
 ## Remedies
 

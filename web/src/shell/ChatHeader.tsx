@@ -202,8 +202,9 @@ interface ChatHeaderProps {
    * for the default folder glyph. Shown as the breadcrumb's leading segment.
    */
   projectIcon?: string | null;
-  /** Show the authorized Factory name before its Lead's session title. */
-  showProjectName?: boolean;
+  /** Link a project team member’s chat to the authorized project home. */
+  projectLinkTo?: string;
+  leadPortrait?: ReactNode;
   /** Hide project controls for the currently gated role row. */
   projectReadOnly?: boolean;
   /**
@@ -390,7 +391,8 @@ export function ChatHeader({
   conversationTitle,
   projectName,
   projectIcon,
-  showProjectName = false,
+  projectLinkTo,
+  leadPortrait,
   projectReadOnly = false,
   titleLinkTo,
   pageTitle,
@@ -419,7 +421,7 @@ export function ChatHeader({
   const isMobile = useIsMobileViewport();
   // Phones hide the title, so their sidebar keeps listing nested agents instead.
   const nestedAgentsInTitle = useNestedAgentsPlacement() === "title" && !isMobile;
-  // Floating panes give the switch to the chat pane's own strip.
+  // A split beside the chat gives the switch to the agent pane's strip.
   const viewToggleHost = useChatPaneViewToggleHost(workspaceConversationId ?? undefined);
   const info = useServerInfo();
   const overrides = activeUiFeatureOverrides(info);
@@ -675,12 +677,6 @@ export function ChatHeader({
         !conversationId && "pointer-events-none *:pointer-events-auto",
         settingsMode && !sidebarOpen && "settings-mobile-header",
       )}
-      // Collapsed, the sidebar's toggle ends the row where its own Collapse button sits open.
-      data-corner-toggle={
-        conversationId && hasRailContent && rightPanelCollapsesItself && !rightPanelOpen && !canvas
-          ? ""
-          : undefined
-      }
     >
       {/* Left slot: sidebar toggle (when sidebar is closed) and a
           back-to-parent link (when this is a sub-agent session). The
@@ -738,7 +734,7 @@ export function ChatHeader({
             conversationTitle={conversationTitle ?? UNTITLED_CONVERSATION_LABEL}
             projectName={projectName}
             projectIcon={projectIcon}
-            showProjectName={showProjectName}
+            projectLinkTo={projectLinkTo}
             projectTag={projectTag ?? undefined}
             titleSlot={titleSlot ?? undefined}
             titleLinkTo={titleLinkTo}
@@ -1028,6 +1024,7 @@ export function ChatHeader({
           </>
         )}
       </MobileHeaderButtonGroup>
+      {leadPortrait}
     </header>
   );
 }

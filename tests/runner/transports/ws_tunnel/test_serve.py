@@ -1506,6 +1506,12 @@ async def test_serve_tunnel_once_sends_bearer_header(
     from omnigent.runner.background_titles.service import CAP_LONG_BACKGROUND_TITLE_INSTRUCTIONS
 
     assert CAP_LONG_BACKGROUND_TITLE_INSTRUCTIONS in hello.capabilities
+    from omnigent.runtime.project_instructions_notice import CAP_PROJECT_INSTRUCTION_REFRESH
+
+    assert CAP_PROJECT_INSTRUCTION_REFRESH in hello.capabilities
+    from omnigent.runner.transports.ws_tunnel.frames import CAP_REQUEST_BODY_CHUNKS
+
+    assert CAP_REQUEST_BODY_CHUNKS in hello.capabilities
 
     # A reconnect's row carries the id the loop minted, the streak position
     # and the outage it ended, measured from when the previous connection

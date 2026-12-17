@@ -3993,6 +3993,9 @@ def test_single_changed_test_file_accepts_case_only_rows(case: str, reference: s
     [
         "test_route[/v1/items]",
         "**test_route[/v1/items]**",
+        "`[dead]`",
+        "`[None]`, `[dead]`",
+        "[sign_in_pending]",
         "test_a, test_b",
         "test_route[/v1/items], test_route[/v2/items]",
     ],
@@ -4088,7 +4091,7 @@ def test_single_file_requires_exact_path_in_tests(reference: str) -> None:
         )
 
 
-@pytest.mark.parametrize("label", ["**", "` `"])
+@pytest.mark.parametrize("label", ["**", "` `", "[]", "`[ ]`"])
 def test_single_file_rejects_empty_case_label(label: str) -> None:
     review = _REVIEW.replace("tests/test_parser.py::test_empty", label).replace(
         "### Tests\n", "### Tests\nChanged file: `tests/test_parser.py`.\n"

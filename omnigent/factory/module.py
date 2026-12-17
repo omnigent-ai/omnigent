@@ -12,7 +12,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, FastAPI, Query, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
 
 from omnigent.entities import Project
@@ -42,16 +42,21 @@ from omnigent.factory.stages import (
 )
 from omnigent.factory.work_rules import WorkRules, project_work_rules
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, canonical_grantee_id
+from omnigent.server.project_text_refresh import refresh_after_project_text_edit
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes._session_create_validation import (
     validate_factory_project_runtime_config,
 )
 from omnigent.server.routes.projects import shared_project_response
+from omnigent.server.routes.scheduled_task_permissions import scheduled_task_owner_id
 from omnigent.server.session_sharing import is_reserved_grantee
 from omnigent.stores.project_store.access import MAX_LEVELS_BATCH
 
 #: Default page of ``GET /v1/factory/shared-projects``.
 SHARED_PROJECTS_PAGE = 100
+CONNECTION_TASK_PAGE = 100
+CONNECTION_TASK_SCAN_MAX = 200
+CONNECTION_SOURCES = {"Jira", "Linear", "GitHub", "PagerDuty"}
 SHARE_LEVELS = {"viewer": LEVEL_READ, "editor": LEVEL_EDIT, "manager": LEVEL_MANAGE}
 SHARE_LEVEL_NAMES = {level: name for name, level in SHARE_LEVELS.items()}
 
@@ -196,6 +201,71 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
         factory = factory_for(request, caller.project.user_id)
         return await asyncio.to_thread(_settings_response, factory, caller.project, caller)
 
+    @router.get("/projects/{project_id}/factory/connections")
+    async def get_project_connections(request: Request, caller: reader) -> dict[str, Any]:
+        """Sanitized connection metadata for anyone who can read the project."""
+        from omnigent.factory.beta.slack_link import list_links
+        from omnigent.server.scheduled.schedule import trigger_service_name
+
+        factory = factory_for(request, caller.project.user_id)
+        tasks = getattr(request.app.state, "scheduled_task_store", None)
+        counts: dict[str, int] = {}
+        states: dict[str, set[str]] = {}
+        cursor = None
+        examined = 0
+        if tasks is not None:
+            while examined < CONNECTION_TASK_SCAN_MAX:
+                page, cursor, page_examined = await asyncio.to_thread(
+                    tasks.list_owner_page,
+                    scheduled_task_owner_id(caller.project.user_id),
+                    after=cursor,
+                    limit=min(CONNECTION_TASK_PAGE, CONNECTION_TASK_SCAN_MAX - examined),
+                    kinds=("automation",),
+                )
+                examined += page_examined
+                for task in page:
+                    service = trigger_service_name(task.prompt)
+                    if (
+                        task.project_id != caller.project.id
+                        or task.session_mode != "continue"
+                        or service is None
+                        or service not in CONNECTION_SOURCES
+                    ):
+                        continue
+                    counts[service] = counts.get(service, 0) + 1
+                    states.setdefault(service, set()).add(task.state)
+                if cursor is None:
+                    break
+
+        slack_count = 0
+        slack_more = False
+        if factory.beta_ready():
+            slack_page = await asyncio.to_thread(
+                list_links, factory.beta, caller.project.id, limit=CONNECTION_TASK_PAGE
+            )
+            slack_count = len(slack_page.items)
+            slack_more = slack_page.next_cursor is not None
+        sources = [
+            {
+                "provider": service.lower(),
+                "automation_count": counts[service],
+                "states": sorted(states[service]),
+            }
+            for service in ("Jira", "Linear", "GitHub", "PagerDuty")
+            if service in counts
+        ]
+        count = sum(counts.values()) + slack_count
+        more = cursor is not None or slack_more
+        return {
+            "object": "project.connections",
+            "configured_count": count,
+            "configured_count_more": more,
+            "source_scan_complete": cursor is None,
+            "sources": sources,
+            "slack_count": slack_count,
+            "slack_count_more": slack_more,
+        }
+
     @router.put("/projects/{project_id}/factory")
     async def set_factory(request: Request, body: FactoryOptIn, caller: owner) -> dict[str, Any]:
         """Turn Factory on or off for the project; the owner only, in person.
@@ -239,29 +309,44 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
         )
         if project is None:
             raise not_found()
+        if "mandate" in changes:
+            refresh_after_project_text_edit(request.app, project)
         return await asyncio.to_thread(_settings_response, factory, project, caller)
 
     @router.put("/projects/{project_id}/factory/stages")
-    async def edit_stages(request: Request, body: StageEdit, caller: editor) -> dict[str, Any]:
+    async def edit_stages(
+        request: Request, body: StageEdit, caller: editor, background: BackgroundTasks
+    ) -> dict[str, Any]:
         """Replace the project's stages, moving removed stages' tickets (Editor or more).
 
         End stages change only in an edit that sends ``outcome``, as
         :func:`~omnigent.factory.stages.stage_change` describes.
         """
-        factory = factory_for(request, caller.project.user_id)
-        await asyncio.to_thread(
-            factory.require_coordination, caller.source_session_id, "Editing stages"
-        )
-        stages = await asyncio.to_thread(
-            factory.settings.update_stages,
-            caller.project.id,
-            actor=caller.actor,
-            actor_level=caller.level,
-            authority=caller.authority,
-            # Leave unsent fields out, so stage_change keeps completion flags and outcomes.
-            document=body.model_dump(mode="json", exclude={"moves"}, exclude_unset=True),
-            moves=body.moves,
-        )
+        # Run the edit as a ticket write, so the moved tickets' ``updated`` events are
+        # pushed after the response like any other ticket write's, not left for the outbox.
+        # They are push-only: an edit can move hundreds of tickets, and before this a stage
+        # move never reached ticket listeners or automation matching, so it still doesn't.
+        # Imported here: ticket_routes imports this module's gate.
+        from omnigent.factory.ticket_routes import run_write
+
+        def edit(factory: FactoryRuntime, caller: FactoryCaller) -> Any:
+            factory.require_coordination(caller.source_session_id, "Editing stages")
+            recorded: list[Any] = []
+            stages = factory.settings.update_stages(
+                caller.project.id,
+                actor=caller.actor,
+                actor_level=caller.level,
+                authority=caller.authority,
+                # Leave unsent fields out, so stage_change keeps completion flags and outcomes.
+                document=body.model_dump(mode="json", exclude={"moves"}, exclude_unset=True),
+                moves=body.moves,
+                recorded=recorded,
+            )
+            for event in recorded:
+                factory.ticket_events_pushed(event, (event,))
+            return stages
+
+        stages = await run_write(background, request, caller, edit)
         if stages is None:
             raise not_found()
         return stages.view()

@@ -74,6 +74,8 @@ from tests.server.helpers import (
     register_test_runner,
 )
 from tests.server.helpers import websocket_scope as _websocket_scope
+from tests.server.integration._sandbox_profile_support import _OWNER, _Launcher, _ProviderLauncher
+from tests.server.integration._sandbox_profile_support import env as env
 
 pytestmark = pytest.mark.asyncio
 
@@ -1286,6 +1288,94 @@ async def _session_released_from_laptop(env: ManagedSessionEnv, *, agent_name: s
     release = await env.client.patch(f"/v1/sessions/{session_id}", json={"runner_id": ""})
     assert release.status_code == 200, release.text
     return session_id
+
+
+@pytest.mark.parametrize(
+    "allowed_profiles",
+    [False, True, "next"],
+    ids=["unprofiled-allowed", "profiled-refused", "next-unprofiled"],
+)
+async def test_factory_move_resolves_provider_before_profile_admission(
+    env, db_uri, allowed_profiles
+):
+    # Guards Factory move admission; missed because provider selection followed capability checks.
+    from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+    from omnigent.server.sandbox_profiles import SandboxProfileCatalog
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+    def launcher(provider, profiles):
+        instance = (_ProviderLauncher if profiles else _Launcher)(
+            env.recording, env.hosts, owner=_OWNER
+        )
+        instance.provider = provider
+        return instance
+
+    deployment = replace(
+        env.app.state.sandbox_config,
+        # Guards move fallback; missed because the allowlist contained one provider.
+        factory_allowed_providers=("provider-b", "provider-a")
+        if allowed_profiles == "next"
+        else ("provider-a",),
+        configs=tuple(
+            replace(
+                env.app.state.sandbox_config.default,
+                provider=provider,
+                manages_profiles=profiles,
+                default_profile_id="build" if profiles else None,
+                launcher_factory=lambda provider=provider, profiles=profiles: launcher(
+                    provider, profiles
+                ),
+            )
+            for provider, profiles in (
+                ("provider-b", allowed_profiles is not True),
+                ("provider-a", allowed_profiles is True),
+            )
+        ),
+    )
+    env.app.state.sandbox_config = deployment
+    env.app.state.sandbox_profiles = SandboxProfileCatalog(
+        env.conversations, deployment, env.hosts
+    )
+    env.app.state.feature_flags = FeatureFlags(
+        frozenset({Feature.FACTORY, Feature.SANDBOX_PROFILES})
+    )
+    project_id = uuid.uuid4().hex
+    SqlAlchemyProjectStore(db_uri).create(project_id, "Move project", _OWNER)
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project_id, actor_user_id=_OWNER, changes={"enabled": True}
+    )
+    response = await env.client.post(
+        "/v1/sessions", json={"agent_id": env.agent_id, "project_id": project_id}
+    )
+    assert response.status_code == 201, response.text
+    session_id = response.json()["id"]
+    env.hosts.upsert_on_connect(_LAPTOP_HOST_ID, "Original host", _OWNER)
+    env.conversations.set_host_id(session_id, _LAPTOP_HOST_ID, "/workspace/previous", "topic")
+    before = env.conversations.get_conversation(session_id)
+    assert before.runner_id is None
+
+    response = await env.client.post(f"/v1/sessions/{session_id}/managed-host", json={})
+
+    if allowed_profiles is True:
+        assert response.status_code == 400, response.text
+        assert response.json()["error"]["message"] == (
+            "This sandbox provider uses sandbox profiles, so a session can't be "
+            "moved onto it. Fork the session onto it instead."
+        )
+        assert env.conversations.get_conversation(session_id) == before
+        assert env.app.state.managed_launches.get(session_id) is None
+        assert env.recording.allocations == []
+    else:
+        assert response.status_code == 202, response.text
+        launch = env.app.state.managed_launches.get(session_id)
+        if launch is not None:
+            await asyncio.wait_for(launch.settled.wait(), timeout=10)
+            assert launch.error is None, launch.error
+        moved = env.conversations.get_conversation(session_id)
+        assert moved.host_id != _LAPTOP_HOST_ID
+        assert env.hosts.get_host(moved.host_id).sandbox_provider == "provider-a"
+        assert env.recording.allocations == [None]
+    assert env.catalog.get_session_snapshot(session_id) is None
 
 
 async def test_session_moves_from_its_host_onto_a_new_managed_sandbox(
@@ -3141,6 +3231,109 @@ async def test_attach_refused_while_a_sandbox_is_already_starting(
     # Past the guard: only this server's missing "e2b" configuration refuses it.
     assert retry.status_code == 400, retry.text
     assert "not configured" in retry.json()["error"]["message"]
+
+
+@pytest.mark.parametrize(
+    ("client_holds", "launch_fails", "expected_code"),
+    [
+        (True, False, "sandbox_starting"),
+        (False, False, "runner_unavailable"),
+        (True, True, "runner_unavailable"),
+    ],
+)
+async def test_message_that_outwaits_a_sandbox_launch_is_refused_without_being_recorded(
+    managed_session_env: ManagedSessionEnv,
+    monkeypatch: pytest.MonkeyPatch,
+    client_holds: bool,
+    launch_fails: bool,
+    expected_code: str,
+) -> None:
+    """Only a client that holds sends gets sandbox_starting for a launch that is still running."""
+    env = managed_session_env
+    session_id = await _hostless_session(env, agent_name="outwaited-launch-agent")
+    monkeypatch.setattr("omnigent.server.managed_hosts.MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S", 0.2)
+    tracker = env.app.state.managed_launches
+    tracker.begin(session_id)
+    if launch_fails:
+        tracker.fail(session_id, "provider quota exceeded")
+    headers = {"x-omnigent-hold-when-host-offline": "on"} if client_holds else {}
+
+    resp = await env.client.post(
+        f"/v1/sessions/{session_id}/events",
+        headers=headers,
+        json={
+            "type": "message",
+            "data": {"role": "user", "content": [{"type": "input_text", "text": "hello"}]},
+        },
+    )
+
+    assert resp.status_code == 503, resp.text
+    assert resp.json()["error"]["code"] == expected_code
+    assert env.conv_store.list_items(session_id, type="message").data == []
+
+
+@pytest.mark.parametrize("launch_path", ["create", "relaunch"])
+@pytest.mark.parametrize("fails_during_hint", [False, True])
+async def test_sandbox_starting_refusal_keeps_the_provider_recovery_hint(
+    managed_session_env: ManagedSessionEnv,
+    monkeypatch: pytest.MonkeyPatch,
+    launch_path: str,
+    fails_during_hint: bool,
+) -> None:
+    """Provider advice accompanies an ongoing launch, never a failure that overtook the read."""
+    env = managed_session_env
+    if launch_path == "create":
+        session_id = await _hostless_session(env, agent_name="outwaited-hint-agent")
+    else:
+        agent = await create_test_agent(env.client, name="outwaited-relaunch-agent")
+        host_id = "5e1a0b1c2d3e4f5061728394a5b6c7d8"
+        # An offline managed host joins the relaunch another message started.
+        env.host_store.register_managed_host(
+            host_id=host_id,
+            name="managed-dead-sandbox",
+            user_id=RESERVED_USER_LOCAL,
+            token="tok-dead-sandbox",
+            provider="modal",
+            sandbox_id="sb-dead",
+            token_expires_at=2**31 - 1,
+        )
+        session_id = env.conv_store.create_conversation(
+            agent_id=agent["id"], host_id=host_id, workspace="/root/workspace"
+        ).id
+    monkeypatch.setattr("omnigent.server.managed_hosts.MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S", 0.2)
+    tracker = env.app.state.managed_launches
+    tracker.begin(session_id)
+    loop = asyncio.get_running_loop()
+
+    async def fail_launch() -> None:
+        tracker.fail(session_id, "provider quota exceeded")
+
+    def provider_hint() -> str:
+        if fails_during_hint:
+            # The provider callback runs off-loop; settle before its result returns.
+            asyncio.run_coroutine_threadsafe(fail_launch(), loop).result(timeout=5)
+        return "Check the sandbox's network."
+
+    tracker.get(session_id).host_online_failure_hint = provider_hint
+    resp = await env.client.post(
+        f"/v1/sessions/{session_id}/events",
+        headers={"x-omnigent-hold-when-host-offline": "on"},
+        json={
+            "type": "message",
+            "data": {"role": "user", "content": [{"type": "input_text", "text": "hello"}]},
+        },
+    )
+
+    assert resp.status_code == 503, resp.text
+    error = resp.json()["error"]
+    if fails_during_hint:
+        assert error["code"] == "runner_unavailable"
+        assert "provider quota exceeded" in error["message"]
+    else:
+        assert error["code"] == "sandbox_starting"
+        assert error["message"].endswith("Check the sandbox's network.")
+    assert env.conv_store.list_items(session_id, type="message").data == []
+    assert env.conv_store.list_pending_inputs(session_id) == []
 
 
 async def test_concurrent_sandbox_attaches_launch_one_sandbox(

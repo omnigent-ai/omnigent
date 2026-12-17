@@ -1,17 +1,19 @@
 import { useEffect, useLayoutEffect, useRef } from "react";
 import { toast } from "sonner";
-import { useNavigate, useSearchParams } from "@/lib/routing";
+import { useNavigate, useReplaceSearchParams, useSearchParams } from "@/lib/routing";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { FactoryAvatar } from "./FactoryAvatar";
 import {
   projectBoardSessionPanelSearch,
+  projectToolSearch,
   sessionPanelSurfaceChanged,
   PROJECT_LEAD_TRIGGER_ATTRIBUTE,
+  PROJECT_OPEN_LEAD_PARAM,
   PROJECT_PANEL_SESSION_PARAM,
   PROJECT_PANEL_TICKET_PARAM,
 } from "./projectHomeNavigation";
-import { useFactoryLead } from "./useFactoryLead";
+import { useFactoryLead, useFactoryLeadStart } from "./useFactoryLead";
 
 /** Whether the URL names a current team session as the project's open side panel. */
 export function isProjectSessionPanelOpen(search: URLSearchParams, sessionId: string): boolean {
@@ -96,6 +98,73 @@ export function useProjectLeadToggle(
   }
 
   return { lead, sessionId, open, toggle };
+}
+
+/**
+ * Answers a board link that asks for the Lead's chat: it opens beside the board once a fresh
+ * roster read names the Lead's session. While the Lead's session starts it waits, unless the
+ * viewer opens another panel meanwhile. A Lead with none opens the Team tool, which lists it
+ * with the way to start it, and a toast says why it isn't running.
+ */
+export function useProjectLeadRequest(projectId: string) {
+  const [search] = useSearchParams();
+  const replaceSearch = useReplaceSearchParams();
+  const requested = search.has(PROJECT_OPEN_LEAD_PARAM);
+  const roster = useFactoryLead(projectId, requested);
+  const { lead, refetch } = roster;
+  const start = useFactoryLeadStart(projectId);
+  // When the request arrived, and the side panels it found; one the viewer opens since wins.
+  const request = useRef<{ at: number; search: URLSearchParams } | null>(null);
+  const sessionId = lead?.active_session_id ?? null;
+  const name = lead?.name ?? "Lead";
+  const readAt = Math.max(roster.dataUpdatedAt, roster.errorUpdatedAt);
+  useEffect(() => {
+    if (!requested) {
+      request.current = null;
+      return;
+    }
+    if (request.current === null) {
+      request.current = { at: Date.now(), search: new URLSearchParams(search) };
+      // Read the roster afresh, as the Lead button does, so a replaced session never opens.
+      void refetch({ cancelRefetch: false });
+      return;
+    }
+    const next = new URLSearchParams(search);
+    next.delete(PROJECT_OPEN_LEAD_PARAM);
+    if (sessionPanelSurfaceChanged(request.current.search, search)) {
+      replaceSearch(next);
+      return;
+    }
+    if (start.starting || roster.isFetching || readAt < request.current.at) return;
+    const toastOptions = { id: `project-lead-request-${projectId}` };
+    if (roster.isError) {
+      toast.error(`Couldn’t open ${name} chat. Try again.`, toastOptions);
+      replaceSearch(next);
+    } else if (sessionId !== null) {
+      replaceSearch(new URLSearchParams(projectBoardSessionPanelSearch(next, sessionId)));
+    } else if (start.info) {
+      // Keep the request open for the next roster update.
+      toast.info(start.info, toastOptions);
+    } else {
+      if (start.error) toast.error(start.error.message, toastOptions);
+      else toast.info(`${name} has no session`, toastOptions);
+      replaceSearch(projectToolSearch(next, "team"));
+    }
+  }, [
+    requested,
+    search,
+    replaceSearch,
+    refetch,
+    start.starting,
+    start.info,
+    start.error,
+    roster.isFetching,
+    roster.isError,
+    readAt,
+    sessionId,
+    name,
+    projectId,
+  ]);
 }
 
 /** The phone header's Lead button, since phones don't show the board's tool rail. */

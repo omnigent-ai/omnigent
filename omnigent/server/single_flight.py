@@ -20,15 +20,28 @@ SINGLE_FLIGHT_ENV = "OMNIGENT_POLL_SINGLE_FLIGHT"
 HOT_POLL_ROUTES: tuple[re.Pattern[str], ...] = tuple(
     re.compile(pattern)
     for pattern in (
+        r"^/health$",
+        r"^/v1/hosts$",
+        r"^/v1/hosts/[^/]+$",
+        r"^/v1/hosts/[^/]+/harnesses/[^/]+/model-options$",
+        r"^/v1/hosts/[^/]+/(mcp-servers|plugins)$",
+        r"^/v1/sandbox-providers/[^/]+/harnesses/[^/]+/model-options$",
         r"^/v1/projects/[^/]+$",
         r"^/v1/projects/[^/]+/identities$",
         r"^/v1/projects/[^/]+/tickets$",
         r"^/v1/projects/[^/]+/tickets/(summary|stages|lanes|counts)$",
+        r"^/v1/scheduled-tasks/[^/]+/(runs|run-steps|run-pull-requests|run-stats)$",
+        r"^/v1/workflows/[^/]+/runs$",
+        r"^/v1/workflows/[^/]+/runs/[^/]+/descendant_runs$",
         r"^/v1/sessions$",
         r"^/v1/sessions/[^/]+$",
+        r"^/v1/sessions/[^/]+/live-mcp-servers$",
+        r"^/v1/sessions/[^/]+/(child_sessions|descendants|agent_costs)$",
         r"^/v1/sessions/[^/]+/labels$",
         r"^/v1/sessions/[^/]+/resources/environments/[^/]+/changes$",
-        r"^/v1/sessions/[^/]+/resources/github/changes$",
+        r"^/v1/sessions/[^/]+/resources/github$",
+        r"^/v1/sessions/[^/]+/resources/github/(changes|commits|review-threads)$",
+        r"^/v1/sessions/[^/]+/resources/github/review-threads/[^/]+/comments$",
     )
 )
 _MAX_SHARED_BODY_BYTES = 8 * 1024 * 1024

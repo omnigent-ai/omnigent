@@ -271,7 +271,7 @@ jobs:
 
       - name: Set up Python
         if: steps.creds.outputs.available == 'true'
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version-file: ".python-version"
 
@@ -638,7 +638,7 @@ jobs:
           - Do not assume the reader has prior knowledge. Explain and provide context when needed.
           - Format multiple sub-points as a list.
 
-          Before labeling anything **blocking**, double-check: does this issue actually exist in the diff? Verify the problem is real and present in the changed code — not inferred, speculative, or already handled elsewhere. If the issue exists, it is blocking only if it introduces a correctness bug, breaks an explicit contract (including mandatory database best practices, the Load safety gate rule and the Event-loop safety rules), creates a real security risk, or includes changes clearly unrelated to the stated goal; otherwise downgrade to non-blocking.
+          Before labeling anything **blocking**, double-check: does this issue actually exist in the diff? Verify the problem is real and present in the changed code — not inferred, speculative, or already handled elsewhere. If the issue exists, it is blocking only if it introduces a correctness bug, breaks an explicit contract (including mandatory database best practices, the Load safety gate rule, the Server background jobs rule and the Event-loop safety rules), creates a real security risk, or includes changes clearly unrelated to the stated goal; otherwise downgrade to non-blocking.
 
           **Reference policy** — treat new violations as blocking contract violations.
           Read `{reference_policy_path}` from the trusted checkout for the
@@ -721,6 +721,18 @@ jobs:
           These checks supplement the mandatory database rules. A flag doesn't waive
           bounded-query or schema-deployment requirements.
 
+          **Server background jobs (blocking)** — apply the Server background jobs
+          section of the event-loop reference, even when the work runs off the loop.
+          Flag new periodic tasks, sweeps, backfills, polling or `asyncio.create_task`
+          loops, timers, and new work on an existing scheduler poll. Ask for inline
+          work on an existing request, fire or event path with an indexed or
+          LIMIT-capped read, lazy work on access, or reuse of an existing mechanism;
+          otherwise require an explicit maintainer-approved justification in the PR
+          description. A default-off flag alone does not clear this finding. Do not
+          flag correctness-only modifications to existing jobs, bounded
+          one-shot per-request tasks tied to and joined with the request or its
+          teardown, or client-side and CI jobs under this rule.
+
           **Event-loop safety** — each server process serves every request, socket
           and stream from one asyncio event loop, so work that holds it stalls the
           whole replica. Apply the event-loop reference to changed code that runs on
@@ -747,7 +759,10 @@ jobs:
           with the evidence the reference names: a stated bound for CPU or in-memory
           work, or a test that shows the loop stays free. Suggest its
           remedies: cut the work, or move it off the loop with a bound
-          (`to_thread_joined` for writes). Never suggest a rate limit, a
+          (`to_thread_joined` for writes). Moving a large C-level JSON parse
+          or encode (`json.loads`, `orjson`) to a worker thread doesn't free the loop, because it
+          holds the GIL for the whole call; the fix is to parse or encode less,
+          and an offload alone doesn't clear it. Never suggest a rate limit, a
           throttle, a longer interval or a smaller workload.
 
           For routing changes, consider `host_id` sharding, including parent-host

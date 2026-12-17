@@ -1,5 +1,6 @@
 import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { useCallback, useSyncExternalStore } from "react";
+import { getOmnigentPollIntervals } from "@/lib/host";
 import { authenticatedFetch } from "@/lib/identity";
 import { setSessionParent } from "@/lib/sessionHost";
 import { isTempConvId } from "@/lib/tempConversationId";
@@ -11,6 +12,23 @@ import { isTempConvId } from "@/lib/tempConversationId";
  * neither fetched nor rendered.
  */
 export const MAX_TREE_DEPTH = 3;
+
+/**
+ * Optional staleness-floor poll for every child list in the Agents rail's tree,
+ * in both its list and graph views, behind the watch-set push. An embedding host
+ * can set it via OmnigentHostConfig; absent that (standalone, or the value unset)
+ * no interval is passed and pushes alone apply.
+ */
+export function treePollArgs(): [] | [number] {
+  const pollMs = treePollMs();
+  return pollMs === undefined ? [] : [pollMs];
+}
+
+/** {@link treePollArgs} as one value, for a call that passes further arguments. */
+export function treePollMs(): number | undefined {
+  const seconds = getOmnigentPollIntervals()?.childSessions;
+  return seconds && seconds > 0 ? seconds * 1000 : undefined;
+}
 
 export interface ChildSessionError {
   code: string;
@@ -254,6 +272,14 @@ export function childSessionInfoFromWire(row: ChildSessionWire): ChildSessionInf
   };
 }
 
+/** One array for every list without rows: callers compare lists by identity across renders. */
+const NO_CHILD_SESSIONS: ChildSessionInfo[] = [];
+
+/** Notes that a spawn or push named a sub-agent under a session whose list was not being read. */
+function subAgentNamedKey(parentId: string): readonly unknown[] {
+  return ["conversation", parentId, "sub_agent_named"];
+}
+
 interface UseChildSessionsResult {
   children: ChildSessionInfo[];
   isLoading: boolean;
@@ -290,29 +316,59 @@ export async function fetchChildSessions(sessionId: string): Promise<ChildSessio
  *     tab is backgrounded). The execution-logs panel passes a value
  *     here so the dropdown updates when new sub-agents spawn;
  *     callers that just need a snapshot (the rail card) can omit it.
+ * :param options.fetchWhenEmpty: ``false`` holds the list without requesting
+ *     it while it has no rows, for a tree row whose tree listing shows no
+ *     sub-agents. The list is requested once it has rows or
+ *     ``refreshChildSessions`` names a sub-agent in it, before or after
+ *     the row mounts.
  */
 export function useChildSessions(
   conversationId: string | null,
   pollMs?: number | null,
+  { fetchWhenEmpty = true }: { fetchWhenEmpty?: boolean } = {},
 ): UseChildSessionsResult {
   const sessionId = isTempConvId(conversationId) ? null : conversationId;
+  const queryClient = useQueryClient();
   const { data, isLoading, error } = useQuery({
     queryKey:
       sessionId === null
         ? ["conversation", null, "child_sessions"]
         : childSessionsQueryKey(sessionId),
     queryFn: () => fetchChildSessions(sessionId as string),
-    enabled: sessionId !== null,
+    enabled: (query) =>
+      sessionId !== null &&
+      (fetchWhenEmpty ||
+        (query.state.data?.length ?? 0) > 0 ||
+        queryClient.getQueryData(subAgentNamedKey(sessionId)) === true),
     staleTime: 60_000,
     retry: false,
     refetchOnMount: false,
     refetchInterval: pollMs ?? false,
   });
   return {
-    children: data ?? [],
+    children: data ?? NO_CHILD_SESSIONS,
     isLoading,
     error: (error as Error | null) ?? null,
   };
+}
+
+/**
+ * Refetch a parent's child list after a spawn or a pushed change to one of its rows.
+ *
+ * A tree row with no sub-agents holds its list without requesting it (see
+ * ``useChildSessions``), so invalidation alone skips that row's first sub-agent.
+ * Naming the parent first lets a row that holds the list, or mounts later,
+ * request it. The note is dropped with the cache's other idle entries.
+ *
+ * @param queryClient - The app QueryClient holding child-session caches.
+ * @param parentId - Session whose child list changed, e.g. ``"conv_parent"``.
+ */
+export function refreshChildSessions(queryClient: QueryClient, parentId: string): void {
+  const queryKey = childSessionsQueryKey(parentId);
+  if (!queryClient.getQueryCache().find({ queryKey, exact: true })?.isActive()) {
+    queryClient.setQueryData(subAgentNamedKey(parentId), true);
+  }
+  void queryClient.invalidateQueries({ queryKey });
 }
 
 /**

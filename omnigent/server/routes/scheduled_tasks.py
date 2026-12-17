@@ -35,7 +35,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from omnigent.db.account_authority import account_generation, current_account_user
-from omnigent.entities import Agent, Conversation, ScheduledTask, ScheduledTaskRun
+from omnigent.entities import Agent, Conversation, Project, ScheduledTask, ScheduledTaskRun
 from omnigent.entities.scheduled_task import (
     DEFAULT_SCHEDULED_TASK_RETRIES,
     MAX_SCHEDULED_TASK_RETRIES,
@@ -1080,6 +1080,9 @@ def create_scheduled_tasks_router(
         reasoning_effort: str | None,
         permission_mode: str | None,
         execution_target: str = "connected_host",
+        project_id: str | None = None,
+        project_assigned: bool = True,
+        authorized_projects: set[str],
         continues_session: bool = False,
         joins_session_sandbox: bool = False,
     ) -> tuple[Agent, str | None, str | None, str | None]:
@@ -1131,10 +1134,40 @@ def create_scheduled_tasks_router(
                     "managed sandboxes are not configured on this server",
                     code=ErrorCode.INVALID_INPUT,
                 )
-            # A default profile is authorized at fire time, like every launch.
-            if sandbox_config.default.manages_profiles and (
+            target = sandbox_config.default
+            if sandbox_config.factory_allowed_providers is not None:
+                factory_active = False
+                project = None
+                if project_id is not None:
+                    try:
+                        project = await _owned_project(_project_owner(owner), project_id)
+                    except OmnigentError:
+                        # A stored reference to a since-deleted project leaves the task unfiled.
+                        if project_assigned:
+                            raise
+                    project_id = project.id if project is not None else None
+                if project is not None:
+                    authorized_projects.add(project.id)
+                    factory = getattr(request.app.state, "factory", None)
+                    factory_active = (
+                        factory is not None
+                        and factory.may_be_enabled()
+                        and await asyncio.to_thread(factory.project_active, project)
+                    )
+                provider, _ = await asyncio.to_thread(
+                    sandbox_config.factory_provider,
+                    None,
+                    owner,
+                    project_id,
+                    factory_active=factory_active,
+                    catalog=getattr(request.app.state, "sandbox_profiles", None),
+                )
+                target = sandbox_config.for_provider(provider)
+                assert target is not None
+            # A default profile is authorized again at fire time.
+            if target.manages_profiles and (
                 getattr(request.app.state, "sandbox_profiles", None) is None
-                or sandbox_config.default.default_profile_id is None
+                or target.default_profile_id is None
             ):
                 raise OmnigentError(
                     "Scheduled fresh sandboxes cannot select a profile yet; "
@@ -1186,8 +1219,8 @@ def create_scheduled_tasks_router(
         # Match /v1/projects owner scoping ("local" in single-user mode).
         return None if auth_provider is None else owner
 
-    async def _owned_project_id(project_owner: str | None, project_id: str) -> str:
-        """Return *project_id* if it is one of the owner's projects, else a 404."""
+    async def _owned_project(project_owner: str | None, project_id: str) -> Project:
+        """Return the project if it is one of the owner's projects, else a 404."""
         if project_store is None:
             raise OmnigentError(
                 "projects are not available on this server", code=ErrorCode.NOT_FOUND
@@ -1195,7 +1228,11 @@ def create_scheduled_tasks_router(
         project = await asyncio.to_thread(project_store.get, project_id, user_id=project_owner)
         if project is None:
             raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
-        return project.id
+        return project
+
+    async def _owned_project_id(project_owner: str | None, project_id: str) -> str:
+        """Return *project_id* if it is one of the owner's projects, else a 404."""
+        return (await _owned_project(project_owner, project_id)).id
 
     async def _bind_agent(agent: Agent, owner_id: str | None) -> Agent:
         """A task runs another user's agent from its owner's own copy, taken now."""
@@ -1949,6 +1986,7 @@ def create_scheduled_tasks_router(
         # A reminder runs where its session does, so one in a sandbox wakes that sandbox.
         joined_sandbox = await _reminder_session_sandbox(request, body, owner)
         execution_target = "managed_sandbox" if joined_sandbox else body.execution_target
+        authorized_projects: set[str] = set()
         agent, workspace, model_override, reasoning_effort = await _validate_launch_inputs(
             request,
             owner=owner,
@@ -1959,6 +1997,8 @@ def create_scheduled_tasks_router(
             reasoning_effort=body.reasoning_effort,
             permission_mode=permission_mode,
             execution_target=execution_target,
+            project_id=body.project_id,
+            authorized_projects=authorized_projects,
             continues_session=body.session_id is not None,
             joins_session_sandbox=joined_sandbox is not None,
         )
@@ -2042,7 +2082,11 @@ def create_scheduled_tasks_router(
                 registration = lock
                 try:
                     if body.project_id is not None:
-                        project_id = await _owned_project_id(project_owner, body.project_id)
+                        project_id = (
+                            body.project_id
+                            if body.project_id in authorized_projects
+                            else await _owned_project_id(project_owner, body.project_id)
+                        )
                     if source is not None:
                         source_copy = await _copy_source_session(
                             source,
@@ -2246,7 +2290,7 @@ def create_scheduled_tasks_router(
         # Room for a timestamp and a task ID in any form the store allocates.
         after: str | None = Query(default=None, max_length=256),
     ) -> AutomationFailurePage:
-        """Latest sessionless failures; session-linked failures use the session Inbox."""
+        """Latest sessionless failures; a session-linked failure shows on its session instead."""
         owner = _owner(request)
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
         cursor = None
@@ -2458,7 +2502,7 @@ def create_scheduled_tasks_router(
         for r in runs:
             session = sessions.get(r.conversation_id) if r.conversation_id is not None else None
             if r.conversation_id is not None and session is not None:
-                last_seen, explicit_unread = _read_state_entry(viewer_id, r.conversation_id)
+                last_seen, explicit_unread, _ = _read_state_entry(viewer_id, r.conversation_id)
                 pending_approvals = pending_counts[r.conversation_id]
                 live = liveness.get(r.conversation_id)
                 # A disconnected runner's persisted count can outlive its approval requests.
@@ -2995,7 +3039,17 @@ def create_scheduled_tasks_router(
             )
         except ValueError as exc:
             raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
-        if agent_changed or {"workspace", "host_id", "execution_target"}.intersection(fields):
+        authorized_projects: set[str] = set()
+        if (
+            agent_changed
+            or {"workspace", "host_id", "execution_target"}.intersection(fields)
+            or (
+                "project_id" in fields
+                and target_execution == "managed_sandbox"
+                and (deployment := getattr(request.app.state, "sandbox_config", None)) is not None
+                and deployment.factory_allowed_providers is not None
+            )
+        ):
             # Revalidate placement against the selected agent and execution target.
             agent, workspace, _, _ = await _validate_launch_inputs(
                 request,
@@ -3009,6 +3063,9 @@ def create_scheduled_tasks_router(
                 reasoning_effort=fields.get("reasoning_effort", existing.reasoning_effort),
                 permission_mode=None,
                 execution_target=target_execution,
+                project_id=fields.get("project_id", existing.project_id),
+                project_assigned="project_id" in fields,
+                authorized_projects=authorized_projects,
                 continues_session=continues_session,
                 joins_session_sandbox=keeps_session_sandbox,
             )
@@ -3130,7 +3187,10 @@ def create_scheduled_tasks_router(
                 await require_agent_keeps_shared_target(
                     request, fields, existing, permission_store
                 )
-                if fields.get("project_id") is not None:
+                if (
+                    fields.get("project_id") is not None
+                    and fields["project_id"] not in authorized_projects
+                ):
                     fields["project_id"] = await _owned_project_id(
                         project_owner, fields["project_id"]
                     )
