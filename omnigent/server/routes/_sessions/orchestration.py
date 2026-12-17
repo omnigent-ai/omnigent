@@ -6136,6 +6136,12 @@ async def _run_managed_launch(
             )
 
         try:
+            from omnigent.factory.identity_sessions import wait_for_local_role_starts
+
+            # Create schedules this launch before Start can adopt the returned session.
+            identity_id = saved_conversation.labels.get(PROJECT_IDENTITY_LABEL_KEY)
+            if saved_conversation.project_id and identity_id:
+                await wait_for_local_role_starts(saved_conversation.project_id, identity_id)
             candidate = await asyncio.to_thread(
                 _stopped_role_sandbox,
                 stopped_session_id,

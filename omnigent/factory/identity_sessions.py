@@ -128,6 +128,13 @@ def _identity_lifecycle_lock(project_id: str, identity_id: str) -> _IdentityLife
     return lock
 
 
+async def wait_for_local_role_starts(project_id: str, identity_id: str) -> None:
+    """Let local starts adopt their session before a background sandbox handoff."""
+    lifecycle = _identity_lifecycle_locks.get((current_workspace_id(), project_id, identity_id))
+    if lifecycle is not None:
+        await lifecycle._starts_finished.wait()
+
+
 def _agent_launch_settings(agent: Agent | None) -> tuple[object, ...] | None:
     """Compare launch configuration and authority without the derived session pointer."""
     return (
@@ -336,14 +343,9 @@ async def start_identity_session(
                 target_account_scope(starter_authority.user_id, starter_authority.generation)
             )
         stack.enter_context(scope)
-        lifecycle = (
-            _identity_lifecycle_lock(
-                caller.project.id, identity_key(identity_id) or identity_id
-            ).start()
-            if getattr(request.app.state, "role_session_replace", None) is not None
-            else nullcontext()
-        )
-        async with lifecycle:
+        async with _identity_lifecycle_lock(
+            caller.project.id, identity_key(identity_id) or identity_id
+        ).start():
             return await _start_identity_session(
                 request,
                 factory,

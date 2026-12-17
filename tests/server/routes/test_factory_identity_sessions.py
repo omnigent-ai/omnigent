@@ -5921,6 +5921,27 @@ async def test_restart_stopped_role_sandbox(
             assert released == [("sb-fake-1", new.id, new.host_id)]
         assert new.labels.get(STARTUP_LABEL) != "failed"
         return
+    if state == "healthy":
+        from omnigent.factory.identity_sessions import _identity_lifecycle_lock
+
+        # Hold the create reply until the launch waits for adoption or finishes too early.
+        lifecycle = _identity_lifecycle_lock(project_id, old.labels[PROJECT_IDENTITY_LABEL_KEY])
+        wait = lifecycle._starts_finished.wait
+        reached = asyncio.Event()
+        create = app.state.role_sessions.create
+
+        async def waiting():
+            reached.set()
+            return await wait()
+
+        async def delayed_reply(request):
+            reply = await create(request)
+            launches[-1].add_done_callback(lambda _: reached.set())
+            await asyncio.wait_for(reached.wait(), budget(5))
+            return reply
+
+        monkeypatch.setattr(lifecycle._starts_finished, "wait", waiting)
+        monkeypatch.setattr(app.state.role_sessions, "create", delayed_reply)
     if state == "concurrent":
         # Two independent creators. The HTTP loser stays unarchived and launches first.
         _use_role_form(client, "http")
