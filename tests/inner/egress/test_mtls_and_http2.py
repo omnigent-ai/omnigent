@@ -77,6 +77,10 @@ def _make_bundle(yaml_text: str) -> bytes:
     return bundle_files({"config.yaml": yaml_text.encode("utf-8")})
 
 
+def _require_event(event: threading.Event, timeout: float = 5.0) -> None:
+    assert event.wait(timeout=timeout), "timed out waiting for synchronization event"
+
+
 # ------------------------------------------------------------------
 # 1. Policy & parser validation
 # ------------------------------------------------------------------
@@ -596,8 +600,10 @@ def test_mtls_context_provider_reloads_on_rotation_and_fails_closed_on_corruptio
 
 
 def test_apply_egress_env_sets_grpc_roots_and_controller_requires_auth_for_mtls(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
+    import sys
+
     env: dict[str, str] = {}
     bundle = tmp_path / "ca-bundle.pem"
     controller.apply_egress_env(env, relay_port=12345, ca_bundle_path=bundle, auth_token=None)
@@ -605,13 +611,14 @@ def test_apply_egress_env_sets_grpc_roots_and_controller_requires_auth_for_mtls(
     assert env["SSL_CERT_FILE"] == str(bundle)
     assert env["HTTPS_PROXY"] == "http://127.0.0.1:12345"
 
+    if sys.platform == "win32":
+        pytest.skip("start_egress_proxy requires POSIX")
     ca_cert, ca_key, _ = generate_mtls_ca(tmp_path)
     cert_path, key_path = issue_mtls_leaf(
         tmp_path, ca_cert, ca_key, common_name="client", client_auth=True
     )
     combined = write_combined_pem(cert_path, key_path, tmp_path / "combined.pem")
     provider = MtlsContextProvider(str(combined))
-    monkeypatch.setattr(controller, "IS_WINDOWS", False)
     with pytest.raises(ValueError, match="mTLS identities require proxy authentication"):
         controller.start_egress_proxy(
             rules=["POST cache.internal.example.com:444/**"],
@@ -713,6 +720,26 @@ def test_h2_authority_binding_and_grpc_error_formatting() -> None:
                     (b":scheme", b"https"),
                     (b":authority", b"cache.internal.example.com:444"),
                     (b":path", bad_path),
+                ],
+                connect_host="cache.internal.example.com",
+                connect_port=444,
+            )
+
+    # Regular header names/values containing CRLF, NUL, or non-token bytes are rejected
+    # independently of h2's receiver defaults before any HTTP/1.1 serialization.
+    for bad_hdr in (
+        (b"x-bad name", b"ok"),
+        (b"x-crlf", b"val\r\nX-Injected: 1"),
+        (b"x-nul", b"val\x00rest"),
+    ):
+        with pytest.raises(H2RequestRejected, match="malformed HTTP/2 header name or value"):
+            validate_h2_request_headers(
+                [
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"cache.internal.example.com:444"),
+                    (b":path", b"/allowed"),
+                    bad_hdr,
                 ],
                 connect_host="cache.internal.example.com",
                 connect_port=444,
@@ -1754,7 +1781,7 @@ async def test_proxy_h2_upstream_dial_errors_and_goaway_and_reset(
                     ("content-type", "application/grpc"),
                 ],
                 initial_window_size=0,
-                wait_before_open_window=lambda: buffered_upstream_closed.wait(timeout=5),
+                wait_before_open_window=lambda: _require_event(buffered_upstream_closed),
                 reset_code_out=buf_resets,
             )
         )
@@ -2103,11 +2130,10 @@ async def test_proxy_h2_fallback_limits_cancellation_truncation_and_window_recov
             req_path = raw_head.decode("latin-1").splitlines()[0].split(" ", 2)[1]
             if req_path == "/slow-head":
                 slow_head_started.set()
-                # Wait for the proxy to close the upstream socket after client RST_STREAM.
-                try:
-                    await asyncio.wait_for(reader.read(1), timeout=5)
-                finally:
-                    slow_head_closed.set()
+                # Verify the proxy closes the upstream socket (EOF) after client RST_STREAM.
+                eof_chunk = await asyncio.wait_for(reader.read(1), timeout=5)
+                assert eof_chunk == b""
+                slow_head_closed.set()
                 return
             if req_path == "/truncated-chunk":
                 writer.write(
@@ -2164,7 +2190,7 @@ async def test_proxy_h2_fallback_limits_cancellation_truncation_and_window_recov
                     (":authority", f"{host}:{h1_port}"),
                     (":path", "/fast-ok"),
                 ],
-                wait_before_reset=lambda: slow_head_started.wait(timeout=5),
+                wait_before_reset=lambda: _require_event(slow_head_started),
             )
         )
         await asyncio.wait_for(slow_head_closed.wait(), timeout=5)
@@ -2258,7 +2284,7 @@ async def test_proxy_h2_fallback_limits_cancellation_truncation_and_window_recov
                     ("content-type", "application/grpc"),
                 ],
                 b"u" * (32 * 1024),
-                wait_upstream_ready=lambda: upstream_zero_window_acked.wait(timeout=5),
+                wait_upstream_ready=lambda: _require_event(upstream_zero_window_acked),
             )
         )
         assert upstream_zero_window_acked.is_set()

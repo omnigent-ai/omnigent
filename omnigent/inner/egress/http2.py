@@ -33,6 +33,12 @@ _MAX_CONCURRENT_HTTP1_FALLBACK_STREAMS = 32
 _MIN_PRINTABLE_BYTE = 0x20
 _DEL_BYTE = 0x7F
 _HTTP_METHOD_TOKEN_RE = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+_HTTP_HEADER_NAME_BYTES_RE = re.compile(rb"[!#$%&'*+.^_`|~0-9a-z-]+")
+
+
+def _is_safe_header_value(value: bytes) -> bool:
+    """Reject CR, LF, NUL, and non-HTAB control bytes in HTTP header values."""
+    return all(b == 0x09 or (_MIN_PRINTABLE_BYTE <= b < _DEL_BYTE) or b >= 0x80 for b in value)
 
 
 class _H1StreamAborted(Exception):
@@ -185,6 +191,9 @@ def validate_h2_request_headers(
             continue
         if name in _HOP_BY_HOP_HEADERS:
             continue
+        if not _HTTP_HEADER_NAME_BYTES_RE.fullmatch(name) or not _is_safe_header_value(value):
+            is_grpc = bool(content_types) and all(_is_grpc_content_type(v) for v in content_types)
+            raise H2RequestRejected("malformed HTTP/2 header name or value", is_grpc=is_grpc)
         if name == b"host":
             host_headers.append(value)
             continue
