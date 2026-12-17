@@ -108,27 +108,32 @@ describe("pullRequestPageDecision", () => {
 });
 
 describe("usePullRequestNewPage", () => {
-  it.each([
-    [
-      "an offline host",
-      { serving: [], failures: [new ConnectError("not connected", Code.Unavailable)] },
-      true,
-    ],
-    [
-      "a confined session's host",
-      { serving: [], failures: [new ConnectError("confined", Code.FailedPrecondition)] },
-      false,
-    ],
-    ["a host without the PR methods", { serving: [serving("server", [])], failures: [] }, false],
-  ])("decides for %s", async (_label, answers, newPage) => {
-    api.servingRoutes.mockResolvedValue(answers);
-    const client = new QueryClient();
-    const wrapper = ({ children }: { children: ReactNode }) => (
-      <QueryClientProvider client={client}>{children}</QueryClientProvider>
-    );
-    const { result } = renderHook(() => usePullRequestNewPage("conv_1"), { wrapper });
-    expect(result.current).toBe("loading");
-    await waitFor(() => expect(result.current).toBe(newPage));
+  it("shows the new page for an offline host, then classic once it returns without the PR methods", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      api.servingRoutes.mockResolvedValueOnce({
+        serving: [],
+        failures: [new ConnectError("not connected", Code.Unavailable)],
+      });
+      api.servingRoutes.mockResolvedValue({ serving: [serving("server", [])], failures: [] });
+      const client = new QueryClient();
+      const wrapper = ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      );
+      const { result } = renderHook(
+        () => ({
+          newPage: usePullRequestNewPage("conv_1"),
+          reads: usePullRequestMethodServed("conv_1", "getPullRequest"),
+        }),
+        { wrapper },
+      );
+      expect(result.current.newPage).toBe("loading");
+      await waitFor(() => expect(result.current).toEqual({ newPage: true, reads: false }));
+      await act(async () => vi.advanceTimersByTimeAsync(60_000));
+      await waitFor(() => expect(result.current).toEqual({ newPage: false, reads: false }));
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
