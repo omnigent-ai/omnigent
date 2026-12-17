@@ -169,7 +169,10 @@ from omnigent.stores.conversation_store import (
 )
 from omnigent.stores.file_store import FileStore
 from omnigent.stores.permission_store import PermissionStore
-from omnigent.stores.session_pull_request_store import SessionPullRequestLimitError
+from omnigent.stores.session_pull_request_store import (
+    SessionPullRequestLimitError,
+    SessionPullRequests,
+)
 from omnigent.terminals.shell_inspection import ShellInspection
 
 if TYPE_CHECKING:
@@ -4276,36 +4279,34 @@ def register_resources_routes(
     # every PR from its forge, for the PR the server vouches for, and the server
     # keeps the list and last states so the tab shows them while both are offline.
 
-    async def _github_params(session_id: str, params: dict[str, Any]) -> dict[str, Any]:
+    async def _github_params(
+        session_id: str, params: dict[str, Any], *, stored: SessionPullRequests | None = None
+    ) -> dict[str, Any]:
         """Vouch for the PR a GitHub request targets, so the runner or host serves it, and
         stamp whether ``github_read_budget`` and ``github_etag_reads`` are on, so it reads
         GitHub sparingly.
 
+        :param stored: The session's links if already read to decide on this refresh.
         :raises HTTPException: 400 when the request names a PR the session doesn't link.
         """
-        vouched = await _vouched_github_params(session_id, params)
+        if stored is None and pull_request_store is not None:
+            try:
+                stored = await asyncio.to_thread(pull_request_store.read, session_id)
+            except Exception:  # Storage trouble must not break the live panel.
+                _logger.warning(
+                    "Could not read session pull requests",
+                    exc_info=True,
+                    extra={"session_id": session_id},
+                )
+        try:
+            vouched = server_prs.vouch(stored, params.get("pr_url"))
+        except server_prs.NotAssociatedError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         stamps = {
             Feature.GITHUB_READ_BUDGET.value: github_read_budget_stamp(),
             Feature.GITHUB_ETAG_READS.value: github_etag_reads_stamp(),
         }
-        return {**vouched, **{name: on for name, on in stamps.items() if on is not None}}
-
-    async def _vouched_github_params(session_id: str, params: dict[str, Any]) -> dict[str, Any]:
-        if pull_request_store is None:
-            return params
-        try:
-            stored = await asyncio.to_thread(pull_request_store.read, session_id)
-        except Exception:  # Storage trouble must not break the live panel.
-            _logger.warning(
-                "Could not read session pull requests",
-                exc_info=True,
-                extra={"session_id": session_id},
-            )
-            return params
-        try:
-            return {**params, **server_prs.vouch(stored, params.get("pr_url"))}
-        except server_prs.NotAssociatedError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {**params, **vouched, **{name: on for name, on in stamps.items() if on is not None}}
 
     async def _workspace_pull_request_vouch(
         session_id: str, pr_url: str
@@ -4405,6 +4406,7 @@ def register_resources_routes(
         *,
         allow_cached: bool = False,
         viewer: PullRequestViewer | None = None,
+        stored: SessionPullRequests | None = None,
     ) -> dict[str, Any]:
         """Read PR context through the runner or host and store what it reports.
 
@@ -4419,6 +4421,7 @@ def register_resources_routes(
                 **({"pr_url": pr_url} if pr_url else {}),
                 **({"allow_cached": True} if allow_cached else {}),
             },
+            stored=stored,
         )
         if viewer is not None:
             params = review_read_params(params, viewer)
@@ -4506,7 +4509,7 @@ def register_resources_routes(
             await _store_unlink(session_id, url)
         return await _with_server_pull_requests(session_id, result, requested_at)
 
-    async def _refresh_session_pull_requests(session_id: str) -> None:
+    async def _refresh_session_pull_requests(session_id: str, *, listed: bool = False) -> None:
         """Read a session's PR info from its runner or host, which stores what it reports."""
         conv = await _validate_session(session_id)
         if not tunnel_is_local(conv, host_registry):
@@ -4516,13 +4519,23 @@ def register_resources_routes(
             if pull_request_store is not None
             else None
         )
+        # Another read may have caught up since the listing. A turn can discover new links.
+        if (
+            listed
+            and stored is not None
+            and not server_prs.has_stale_state(stored, now=time.time())
+        ):
+            return
         # Outside a git checkout, a synced session without PRs has none to refresh.
         if conv.git_branch is None and stored is not None and stored.synced and not stored.entries:
             return
-        await _github_info(session_id, conv)
+        await _github_info(session_id, conv, stored=stored)
 
     if pull_request_refresher is not None and pull_request_store is not None:
-        pull_request_refresher.bind(_refresh_session_pull_requests)
+        pull_request_refresher.bind(
+            _refresh_session_pull_requests,
+            listed=functools.partial(_refresh_session_pull_requests, listed=True),
+        )
 
     @router.get("/sessions/{session_id}/pull-requests", response_model=SessionPullRequestList)
     async def list_session_pull_requests(

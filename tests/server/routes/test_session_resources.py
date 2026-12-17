@@ -4308,7 +4308,7 @@ async def test_a_reply_with_only_links_does_not_count_as_a_read_of_their_states(
     noted: list[str] = []
 
     class _Refresher:
-        def bind(self, _refresh: Any) -> None:
+        def bind(self, _refresh: Any, *, listed: Any) -> None:
             pass
 
         def note_read(self, session_id: str, _requested_at: float) -> None:
@@ -4405,6 +4405,7 @@ async def test_a_listed_session_is_imported_from_its_runner_in_the_background(
 ) -> None:
     """An idle session's PRs reach the server without anyone opening the session."""
     from omnigent.server.session_pull_requests import PullRequestRefresher
+    from tests._helpers.statements import recorded_statements
 
     del runner_globals_reset
     SqlAlchemyConversationStore(db_uri).create_conversation(conversation_id=_PR_SESSION)
@@ -4419,14 +4420,65 @@ async def test_a_listed_session_is_imported_from_its_runner_in_the_background(
         transport=httpx.ASGITransport(app=app), base_url="http://server"
     ) as client:
         before = (await client.get(listed)).json()
-        refresher.request(_PR_SESSION)
-        await asyncio.sleep(0)
-        while refresher._running:
+        with recorded_statements(db_uri, own_work_only=True) as statements:
+            refresher.request(_PR_SESSION)
             await asyncio.gather(*refresher._running.values())
         after = (await client.get(listed)).json()
     assert (before["data"], before["synced"]) == ([], False)
     assert [pr["url"] for pr in after["data"]] == [_FIRST_PR, _SECOND_PR]
     assert (after["synced"], after["data"][0]["state"]) == (True, "OPEN")
+    # One lookup before the runner, then the optimistic and locked reads to store its reply.
+    reads = [
+        sql
+        for sql in statements
+        if "pull_requests" in sql and sql.lstrip().upper().startswith("SELECT")
+    ]
+    assert 1 <= len(reads) <= 3, reads
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("trigger", "reply", "expected_reads"),
+    [
+        ("listing", "fresh", 1),
+        ("listing", "unchecked-secondary", 2),
+        ("turn", "fresh", 1),
+        ("turn", "before-turn", 2),
+    ],
+)
+async def test_queued_pr_refresh_rechecks_what_the_client_read_covered(
+    runner_globals_reset: None, db_uri: str, trigger: str, reply: str, expected_reads: int
+) -> None:
+    from omnigent.server.session_pull_requests import PullRequestRefresher
+
+    del runner_globals_reset
+    refresher = PullRequestRefresher(concurrency=1, turn_end_delay_s=0)
+    app = _pr_app(db_uri, pull_request_refresher=refresher)
+    app.state.test_conversation_store._conversations[_PR_SESSION].runner_id = "runner_pr"
+    info = _pr_info()
+    if reply != "unchecked-secondary":
+        info["prs"] = [_reported_pr(_FIRST_PR, 42, "created")]
+    if reply == "before-turn":
+        info["cache_age_s"] = 60.0
+    runner = _FakeRunnerClient(payload=info)
+    set_runner_router(_OnlineRunnerRouter(runner))  # type: ignore[arg-type]
+    path = f"/v1/sessions/{_PR_SESSION}/resources/github"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://server"
+    ) as client:
+        # Hold the only slot until the foreground poll has stored its answer.
+        async with refresher._semaphore:
+            if trigger == "listing":
+                refresher.request(_PR_SESSION)
+            else:
+                refresher.turn_ended(_PR_SESSION)
+            response = await client.get(path, params={"allow_cached": "true"})
+            assert response.status_code == 200, response.text
+            assert response.json()["prs"][0]["state"] == "OPEN"
+        await asyncio.gather(*refresher._running.values())
+    assert runner.calls.count(("GET", path)) == expected_reads
+    if expected_reads == 2:
+        assert (runner.get_params[-1] or {}).get("default_pr_url") == _FIRST_PR
 
 
 @pytest.mark.asyncio
