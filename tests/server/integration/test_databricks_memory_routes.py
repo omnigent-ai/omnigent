@@ -33,7 +33,6 @@ test_user_isolation = journeys.test_users_cannot_see_each_others_memory
 test_actor_is_server_derived = journeys.test_the_actor_cannot_be_supplied_by_the_request
 test_invalid_paths = journeys.test_invalid_paths_return_400
 test_search_isolation = journeys.test_a_backend_that_can_search_serves_only_the_callers_hits
-test_capability = journeys.test_info_advertises_memory
 test_feature_off = journeys.test_by_default_the_routes_and_the_capability_are_off
 test_tool_round_trip = journeys.test_memory_tools_round_trip_through_the_real_server
 test_tool_pagination = journeys.test_memory_list_pages_through_the_real_server
@@ -64,6 +63,13 @@ def memory_store_override(
             },
         },
     )
+
+
+async def test_capability(auth_client: httpx.AsyncClient) -> None:
+    info = await auth_client.get("/v1/info", headers=ALICE)
+
+    assert info.json()["memory"] is True
+    assert info.json()["memory_search"] is True
 
 
 async def test_feature_off_makes_no_managed_memory_calls(
