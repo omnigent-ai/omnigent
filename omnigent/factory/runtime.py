@@ -100,6 +100,7 @@ if TYPE_CHECKING:
     from fastapi import FastAPI, Request
     from sqlalchemy.orm import Session
 
+    from omnigent.factory.background import OwnsProject
     from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
     from omnigent.factory.file_lifecycle import FactoryFileLifecycle
     from omnigent.runtime.agent_cache import AgentCache
@@ -2118,6 +2119,7 @@ class FactoryRuntime:
         self,
         *,
         enabled: Callable[[], bool],
+        owns_project: OwnsProject | None = None,
         interval_seconds: float = BETA_RETENTION_INTERVAL_SECONDS,
     ) -> asyncio.Task[None]:
         """Start the idle retention loop even if the background gate is closed.
@@ -2125,35 +2127,41 @@ class FactoryRuntime:
         Each tick checks the gate before doing work; no user or workspace scope is needed.
         """
         return asyncio.create_task(
-            self.run_beta_retention(enabled=enabled, interval_seconds=interval_seconds)
+            self.run_beta_retention(
+                enabled=enabled, owns_project=owns_project, interval_seconds=interval_seconds
+            )
         )
 
     async def run_beta_retention(
         self,
         *,
         enabled: Callable[[], bool],
+        owns_project: OwnsProject | None = None,
         interval_seconds: float = BETA_RETENTION_INTERVAL_SECONDS,
     ) -> None:
         """Every *interval_seconds*, run the beta purge and then the deleted-project sweep.
 
         The loop always runs, but each tick does nothing while *enabled*, the server's
         background gate, is closed. The default interval is ten minutes.
-        Every process may run it: the workers' leases let one run at a time. When
-        cancelled mid-run, it lets that bounded run finish and release its lease.
+        Purge and claims always use global leases. Each pod with an ownership hook
+        walks its own project cursor. Cancellation waits for the bounded run to
+        finish and release its lease.
         """
         holder = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
         while True:
             await asyncio.sleep(interval_seconds)
             if not enabled():
                 continue
-            run = asyncio.ensure_future(asyncio.to_thread(self._retention_run, holder))
+            run = asyncio.ensure_future(
+                asyncio.to_thread(self._retention_run, holder, owns_project=owns_project)
+            )
             try:
                 await asyncio.shield(run)
             except asyncio.CancelledError:
                 await asyncio.wait([run])
                 raise
 
-    def _retention_run(self, holder: str) -> None:
+    def _retention_run(self, holder: str, *, owns_project: OwnsProject | None = None) -> None:
         from omnigent.factory.beta.workers import run_purge, run_sweep
 
         try:
@@ -2163,6 +2171,7 @@ class FactoryRuntime:
             run_sweep(
                 self.beta,
                 holder=holder,
+                owns_project=owns_project,
                 before_delete=lambda project: stop_deleted_project_managers(self, project),
             )
         except Exception:
