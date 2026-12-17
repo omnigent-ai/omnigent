@@ -3136,6 +3136,20 @@ describe("buildBubbles — routing chip rendered below its user message", () => 
       );
     });
 
+    it("restores a create chip when the matching turn chip is replaced or removed", () => {
+      const history = [verdictChip("rd_create", "session"), doneBlock("a0", "resp_0", "Ready.")];
+      const repeated = [...history, verdictChip("rd_turn", "turn")];
+      for (const changed of [
+        [...history, verdictChip("rd_turn", "turn", { applied: false })],
+        [...history, userBlock("u1", "resp_1")],
+        history,
+      ]) {
+        const cache = createBubbleCache();
+        expect(chipIds(buildBubbles(repeated, null, cache))).toEqual(["rd_turn"]);
+        expect(buildBubbles(changed, null, cache)).toEqual(buildBubbles(changed, null));
+      }
+    });
+
     it("keeps both when the turn changes the model, harness, or applied flag", () => {
       const differing: Record<string, unknown>[] = [
         { model: "databricks-claude-sonnet-5" },
@@ -4152,6 +4166,34 @@ describe("buildBubbles — incremental reuse cache", () => {
 
     // Incremental output must equal a from-scratch rebuild (no cache).
     expect(second).toEqual(buildBubbles(blocks3, streaming));
+  });
+
+  it("does not rescan settled blocks for routing decisions on each streaming delta", () => {
+    const cache = createBubbleCache();
+    const streaming: ActiveResponse = { responseId: "live", state: "streaming", error: null };
+    let inspections = 0;
+    const history = Array.from({ length: 128 }, (_, index) => [
+      userBlock(`u${index}`, `resp_${index}`),
+      doneBlock(`a${index}`, `resp_${index}`, "Done."),
+    ])
+      .flat()
+      .map(
+        (block) =>
+          new Proxy(block, {
+            get(target, property, receiver) {
+              if (property === "type") inspections += 1;
+              return Reflect.get(target, property, receiver);
+            },
+          }),
+      );
+    const before = [...history, userBlock("latest", "live"), chunk("live", "Hel")];
+    buildBubbles(before, streaming, cache);
+    inspections = 0;
+    const after = [...before, chunk("live", "lo")];
+    const bubbles = buildBubbles(after, streaming, cache);
+    // Allow boundary checks, but not a pass over settled turns.
+    expect(inspections).toBeLessThan(16);
+    expect(bubbles).toEqual(buildBubbles(after, streaming));
   });
 
   it("falls back to a full rebuild when blocks are not an append-only extension", () => {
