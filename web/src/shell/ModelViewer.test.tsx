@@ -769,6 +769,44 @@ describe("ModelViewer real GLTFLoader fixtures", () => {
     });
     expect(meshCount).toBe(1);
   });
+
+  // GLTFLoader would resolve each of these against the app origin and fetch it
+  // with the user's credentials; preview must refuse before the loader runs.
+  it.each([
+    ["a relative buffer uri", { buffers: [{ uri: "triangle.bin", byteLength: 42 }] }],
+    [
+      "an absolute https buffer uri",
+      { buffers: [{ uri: "https://example.com/a.bin", byteLength: 42 }] },
+    ],
+    [
+      "a protocol-relative buffer uri",
+      { buffers: [{ uri: "//example.com/a.bin", byteLength: 42 }] },
+    ],
+    ["a blob buffer uri", { buffers: [{ uri: "blob:https://example.com/1234", byteLength: 42 }] }],
+    ["a null buffer uri", { buffers: [{ uri: null, byteLength: 42 }] }],
+    ["a numeric buffer uri", { buffers: [{ uri: 5, byteLength: 42 }] }],
+    ["a second buffer without a uri", { extraBuffer: { byteLength: 4 } }],
+    ["an image with a relative uri", { images: [{ uri: "texture.png" }] }],
+    ["an image with neither uri nor bufferView", { images: [{ mimeType: "image/png" }] }],
+  ])("refuses a glTF with %s and fetches nothing", async (_label, change) => {
+    // A spy left from an earlier case keeps its calls; count only this one.
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    fetchSpy.mockClear();
+    const parseModel = await loadRealParser();
+    const document = JSON.parse(new TextDecoder().decode(embeddedGltfFixture())) as {
+      buffers: unknown[];
+      images?: unknown[];
+    };
+    if ("buffers" in change) document.buffers = change.buffers;
+    if ("extraBuffer" in change) document.buffers.push(change.extraBuffer);
+    if ("images" in change) document.images = change.images;
+    const bytes = new TextEncoder().encode(JSON.stringify(document)).buffer;
+
+    await expect(parseModel("gltf", bytes, modelViewerTheme("light"))).rejects.toThrow(
+      /references external files/,
+    );
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
 });
 
 describe("ModelViewer theme awareness", () => {

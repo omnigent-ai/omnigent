@@ -55,7 +55,7 @@ class ExternalGltfResourceError extends Error {
 
 interface GltfDocument {
   buffers?: { uri?: unknown }[];
-  images?: { uri?: unknown }[];
+  images?: { uri?: unknown; bufferView?: unknown }[];
 }
 
 function gltfDocument(buffer: ArrayBuffer): GltfDocument {
@@ -74,12 +74,25 @@ function gltfDocument(buffer: ArrayBuffer): GltfDocument {
   return JSON.parse(new TextDecoder().decode(jsonBytes).replace(/^\uFEFF/, "")) as GltfDocument;
 }
 
-function assertSelfContainedGltf(buffer: ArrayBuffer): void {
+function isDataUri(uri: unknown): boolean {
+  return typeof uri === "string" && /^data:/i.test(uri);
+}
+
+/**
+ * GLTFLoader resolves any other buffer or image `uri` (relative, empty, null or
+ * a number) against the app origin and fetches it with the user's credentials.
+ * Only GLB buffer 0 (the BIN chunk) and bufferView-backed images may omit one.
+ */
+function assertSelfContainedGltf(buffer: ArrayBuffer, isGlb: boolean): void {
   const document = gltfDocument(buffer);
-  const references = [...(document.buffers ?? []), ...(document.images ?? [])];
-  if (references.some(({ uri }) => typeof uri === "string" && !/^data:/i.test(uri))) {
-    throw new ExternalGltfResourceError();
-  }
+  const externalBuffer = (document.buffers ?? []).some(
+    (entry, index) => !isDataUri(entry.uri) && !(isGlb && index === 0 && entry.uri === undefined),
+  );
+  const externalImage = (document.images ?? []).some(
+    (entry) =>
+      !isDataUri(entry.uri) && !(entry.uri === undefined && entry.bufferView !== undefined),
+  );
+  if (externalBuffer || externalImage) throw new ExternalGltfResourceError();
 }
 
 function modelErrorMessage(error: unknown): string {
@@ -126,8 +139,8 @@ export async function parseModel(
     return { object: new ThreeMFLoader().parse(buffer), stlMaterial: null };
   }
   if (format === "gltf") {
-    assertSelfContainedGltf(buffer);
     const isGlb = buffer.byteLength >= 4 && new DataView(buffer).getUint32(0, true) === 0x46546c67;
+    assertSelfContainedGltf(buffer, isGlb);
     const data = isGlb ? buffer : new TextDecoder().decode(buffer);
     return new Promise((resolve, reject) => {
       new GLTFLoader().parse(
