@@ -1,16 +1,12 @@
-import { useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef } from "react";
+
+import { isSlashCommandText } from "@/components/SlashCommandMenu";
+
+const wakeRequests = new Set<(sessionId: string, onRejected?: () => void) => boolean>();
 
 /**
- * How long a session must stay open in a visible tab before its asleep
- * sandbox wakes, so stepping through sessions (⌘[ / ⌘], the recent-session
- * switcher) wakes none of the ones passed over.
- */
-export const SANDBOX_AUTO_WAKE_DWELL_MS = 1_000;
-
-const wakeRequests = new Set<(sessionId: string) => void>();
-
-/**
- * Whether opening a session may press Reconnect host for the user: its
+ * Whether an explicit host-requiring view action (such as picking Files,
+ * Changes, or Pull Requests) may press Reconnect host for the user: the
  * sandbox is asleep, no turn is running, the viewer can edit, and no launch is
  * already under way.
  */
@@ -34,15 +30,14 @@ export function requestSandboxWake(sessionId: string): void {
 }
 
 /**
- * Wake the open session's asleep sandbox once it has stayed open for
- * {@link SANDBOX_AUTO_WAKE_DWELL_MS} in a visible tab, and when a view asks via
- * {@link requestSandboxWake}. One check per opening: a session that can't be
- * woken when it opens, or sleeps again while it stays open, is left to
- * Reconnect host.
+ * Wake the open session's asleep sandbox only when an explicit host-requiring
+ * action asks via {@link requestSandboxWake} (for example picking Files,
+ * Changes, or Pull Requests). Merely opening a session to read messages leaves
+ * the sandbox asleep.
  *
- * @param canWake Whether waking is allowed now; `null` while that isn't known
- *   yet (the session or its liveness is still loading), which the opening's
- *   check waits out.
+ * @param canWake Whether waking is allowed now; `null` while the session or
+ *   its liveness is still loading, in which case an explicit request waits
+ *   until eligibility resolves for this session.
  * @param wake Starts the wake; joins one already running.
  */
 export function useSandboxAutoWake(
@@ -52,66 +47,79 @@ export function useSandboxAutoWake(
 ): void {
   const latest = useRef({ canWake, wake });
   latest.current = { canWake, wake };
-  // `dwelled`: this opening has lasted the dwell; `checked`: it has been decided.
-  const opening = useRef({ sessionId, dwelled: false, checked: false });
-  if (opening.current.sessionId !== sessionId) {
-    opening.current = { sessionId, dwelled: false, checked: false };
-  }
-
-  const check = useRef(() => {});
-  check.current = () => {
-    const current = opening.current;
-    if (!current.dwelled || current.checked || canWake === null) return;
-    // A tab hidden while the session loaded decides once it is shown again.
-    if (document.visibilityState !== "visible") return;
-    current.checked = true;
-    if (canWake) wake();
-  };
+  // Session-scoped explicit intent recorded while eligibility is still loading.
+  const pending = useRef<{ sessionId: string; onRejected: Set<() => void> } | null>(null);
 
   useEffect(() => {
     if (!sessionId) return;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const startDwell = () => {
-      if (timer !== undefined || document.visibilityState !== "visible") return;
-      timer = setTimeout(() => {
-        opening.current.dwelled = true;
-        check.current();
-      }, SANDBOX_AUTO_WAKE_DWELL_MS);
-    };
-    // A background tab dwells from when it is shown.
-    const onVisibilityChange = () => {
-      if (document.visibilityState === "visible") {
-        startDwell();
-        check.current();
-      } else if (timer !== undefined && !opening.current.dwelled) {
-        clearTimeout(timer);
-        timer = undefined;
+    const onRequest = (requested: string, onRejected?: () => void): boolean => {
+      if (requested !== sessionId) return false;
+      if (latest.current.canWake === null) {
+        pending.current ??= { sessionId, onRejected: new Set() };
+        if (onRejected) pending.current.onRejected.add(onRejected);
+        return true;
       }
-    };
-    startDwell();
-    document.addEventListener("visibilitychange", onVisibilityChange);
-    return () => {
-      document.removeEventListener("visibilitychange", onVisibilityChange);
-      clearTimeout(timer);
-    };
-  }, [sessionId]);
-
-  // A session that finishes loading after the dwell decides then.
-  useEffect(() => {
-    check.current();
-  }, [canWake]);
-
-  useEffect(() => {
-    if (!sessionId) return;
-    const onRequest = (requested: string) => {
-      if (requested !== sessionId || !latest.current.canWake) return;
-      // This is the opening's wake; the dwell mustn't send another after it.
-      opening.current.checked = true;
+      const previous = pending.current;
+      pending.current = null;
+      if (!latest.current.canWake) {
+        if (previous) for (const reject of previous.onRejected) reject();
+        return false;
+      }
       latest.current.wake();
+      return true;
     };
     wakeRequests.add(onRequest);
     return () => {
       wakeRequests.delete(onRequest);
+      if (pending.current?.sessionId === sessionId) {
+        for (const onRejected of pending.current.onRejected) onRejected();
+        pending.current = null;
+      }
     };
   }, [sessionId]);
+
+  useEffect(() => {
+    if (!sessionId || pending.current?.sessionId !== sessionId || canWake === null) return;
+    const request = pending.current;
+    pending.current = null;
+    if (canWake) latest.current.wake();
+    else for (const onRejected of request.onRejected) onRejected();
+  }, [sessionId, canWake]);
+}
+
+/** A typed prompt longer than this many characters warms its session's asleep sandbox. */
+export const SANDBOX_PREWARM_PROMPT_CHARS = 5;
+
+/**
+ * Wake the session's asleep sandbox once per draft and mounted composer when its own edit
+ * passes {@link SANDBOX_PREWARM_PROMPT_CHARS}; a restored or recalled draft or slash command
+ * doesn't. A refused request, or emptying `draftText` as a send does, lets an edit ask again.
+ */
+export function useSandboxPrewarmOnTyping(
+  sessionId: string | null,
+  draftText: string,
+): (typedText: string) => void {
+  // The session the current draft has already asked to warm.
+  const requestedFor = useRef<{ sessionId: string } | null>(null);
+  const draftEmpty = draftText.trim() === "";
+  useEffect(() => {
+    if (draftEmpty) requestedFor.current = null;
+  }, [draftEmpty]);
+  return useCallback(
+    (typedText: string) => {
+      if (!sessionId || requestedFor.current?.sessionId === sessionId) return;
+      const trimmed = typedText.trim();
+      if (trimmed.length <= SANDBOX_PREWARM_PROMPT_CHARS || isSlashCommandText(trimmed)) return;
+      const request = { sessionId };
+      requestedFor.current = request;
+      const onRejected = () => {
+        if (requestedFor.current === request) requestedFor.current = null;
+      };
+      for (const listener of wakeRequests) {
+        if (listener(sessionId, onRejected)) return;
+      }
+      onRejected();
+    },
+    [sessionId],
+  );
 }

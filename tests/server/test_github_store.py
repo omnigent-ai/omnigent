@@ -59,6 +59,9 @@ def test_upsert_and_get_with_tokens(db_uri: str) -> None:
     assert full is not None
     assert full.access_token == "ghu_a"
     assert full.refresh_token == "ghr_a"
+    # Decrypted tokens never show in the connection's repr.
+    assert "ghu_a" not in repr(full)
+    assert "ghr_a" not in repr(full)
 
 
 def test_tokens_are_encrypted_at_rest(db_uri: str) -> None:

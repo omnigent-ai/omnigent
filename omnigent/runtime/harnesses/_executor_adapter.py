@@ -16,6 +16,7 @@ import logging
 import re
 import secrets
 import time
+import traceback
 import uuid
 from collections import deque
 from collections.abc import AsyncIterator, Callable, Sequence
@@ -39,6 +40,7 @@ from omnigent.inner.executor import (
     LiveMcpHarnessNotRunning,
     LiveMcpServerStatus,
     Message,
+    ModelOptionsReported,
     ReasoningChunk,
     SubAgentCompleted,
     SubAgentStarted,
@@ -49,6 +51,7 @@ from omnigent.inner.executor import (
     TurnCancelled,
     TurnComplete,
 )
+from omnigent.inner.native_attachments import FRAMEWORK_NOTICE_BLOCK_TYPE
 from omnigent.inner.tracing import TracingContext, is_tracing_enabled
 from omnigent.native.input_diagnostics import (
     INPUT_FIELDS,
@@ -172,6 +175,7 @@ def _keep_turn_usage(event: ExecutorEvent, ctx: TurnContext) -> None:
     """
     if isinstance(event, (TurnComplete, TurnCancelled, ExecutorError)) and event.usage is not None:
         ctx.provider_usage = event.usage
+        ctx.runtime_connection = event.runtime_connection
 
 
 class InnerExecutorError(RuntimeError):
@@ -329,6 +333,11 @@ class ExecutorAdapter(HarnessApp):
             )
         if getattr(executor, "_policy_evaluator", None) is None:
             executor._policy_evaluator = self._stable_policy_evaluator  # type: ignore[attr-defined]
+        # The claude-sdk executor reports retries it waits out inside the harness.
+        if (
+            hasattr(executor, "_tool_retry_notifier") and executor._tool_retry_notifier is None  # type: ignore[attr-defined]
+        ):
+            executor._tool_retry_notifier = self._stable_tool_retry_notifier  # type: ignore[attr-defined]
         self._current_ctx = ctx
         self._current_agent = request.model
         # Clear per-turn state so stale entries from an errored prior turn don't bleed through.
@@ -367,8 +376,6 @@ class ExecutorAdapter(HarnessApp):
         _skill_calls: list[tuple[str, float]] = []
         _seen_tool_call_ids: set[str] = set()
         _turn_outcome: str | None = None
-
-        user_message = _extract_last_user_message(request.input)
 
         turn_finished = asyncio.Event()
         self._turn_finished = turn_finished
@@ -411,7 +418,7 @@ class ExecutorAdapter(HarnessApp):
                 if tctx is not None:
                     agent_span = tctx.start_agent_span(
                         agent_name=request.model or "unknown",
-                        user_message=user_message,
+                        user_message=_extract_last_user_message(request.input),
                         model=request.model_override or request.model,
                     )
 
@@ -552,8 +559,7 @@ class ExecutorAdapter(HarnessApp):
                         # ctx.provider_usage, so the response.failed event still
                         # carries context_tokens and the occupancy meter doesn't
                         # freeze at the previous turn's value.
-                        if event.usage is not None:
-                            ctx.provider_usage = event.usage
+                        _keep_turn_usage(event, ctx)
                         # Guard: empty message surfaces as "inner executor error: " with no detail.
                         detail = event.message or "no detail reported (see runner/harness logs)"
                         if event.code or event.undelivered:
@@ -1166,6 +1172,36 @@ class ExecutorAdapter(HarnessApp):
         # Dismissing a question is an answer, not a cancel: the turn continues.
         return "The user dismissed the question without answering."
 
+    def _stable_tool_retry_notifier(
+        self,
+        tool_name: str,
+        attempt: int,
+        max_attempts: int,
+        delay_seconds: float,
+        code: str,
+        message: str,
+    ) -> None:
+        """Stable bridge that shows a harness-internal tool retry as ``response.retry``.
+
+        Reads ``_current_ctx`` at call time; a retry with no active turn is not shown.
+        """
+        ctx = self._current_ctx
+        if ctx is None:
+            return
+        from omnigent.server.schemas import RetryErrorDetail, RetryEvent
+
+        ctx.emit(
+            RetryEvent(
+                type="response.retry",
+                source="tool",
+                tool_name=tool_name,
+                attempt=attempt,
+                max_attempts=max_attempts,
+                delay_seconds=delay_seconds,
+                error=RetryErrorDetail(code=code, message=message),
+            )
+        )
+
     async def _stable_policy_evaluator(
         self,
         phase: str,
@@ -1270,6 +1306,7 @@ class ExecutorAdapter(HarnessApp):
     def _translate_event(self, event: ExecutorEvent, ctx: TurnContext) -> None:
         """Translate one inner ExecutorEvent into Omnigent SSE events via ``ctx.emit``."""
         if isinstance(event, ExecutorWait):
+            ctx._input_held = True
             if ctx._hold_idle_watchdog is not None:
                 ctx._hold_idle_watchdog()
         elif isinstance(event, TextChunk):
@@ -1410,8 +1447,7 @@ class ExecutorAdapter(HarnessApp):
             if event.response is not None:
                 pass
             # Capture provider-reported usage for the response.completed payload.
-            if event.usage is not None:
-                ctx.provider_usage = event.usage
+            _keep_turn_usage(event, ctx)
             ctx.native_acceptance = event.native_acceptance
         elif isinstance(event, CompactionStarted):
             from omnigent.server.schemas import CompactionInProgressEvent
@@ -1431,6 +1467,15 @@ class ExecutorAdapter(HarnessApp):
                     summary=event.summary,
                     summary_model=event.model,
                     compacted_messages=event.compacted_messages,
+                )
+            )
+        elif isinstance(event, ModelOptionsReported):
+            from omnigent.server.schemas import HarnessModelOptionsEvent, NativeModelOption
+
+            ctx.emit(
+                HarnessModelOptionsEvent(
+                    type="harness.model_options",
+                    models=[NativeModelOption.model_validate(row) for row in event.models],
                 )
             )
         elif isinstance(event, SubAgentStarted):
@@ -1479,12 +1524,22 @@ class ExecutorAdapter(HarnessApp):
         """
         from omnigent.errors import OmnigentError
         from omnigent.inner.model_auth import ProviderAuthRequired
+        from omnigent.inner.sandbox import (
+            HarnessSandboxPreparationError,
+            HarnessSandboxValidationError,
+        )
         from omnigent.runner.launch_failure import (
             diagnose_client_update_required,
             diagnose_model_unavailable,
         )
         from omnigent.server.schemas import ErrorDetail
 
+        if isinstance(exception, (HarnessSandboxPreparationError, HarnessSandboxValidationError)):
+            # Launcher task frames can retain the entire worker state; omit locals.
+            _logger.warning(
+                "Harness sandbox setup failed:\n%s", "".join(traceback.format_exception(exception))
+            )
+            return ErrorDetail(code=type(exception).__name__, message=exception.client_message)
         if isinstance(exception, ProviderAuthRequired):
             return ErrorDetail(
                 code=exception.code,
@@ -1756,27 +1811,26 @@ def _extract_last_user_message(
     if isinstance(input_value, str):
         return input_value
     # Conversation-history shape: find last user message
-    last_user_text = ""
-    for item in input_value:
+    for item in reversed(input_value):
         role = item.get("role")
         if role == "user":
             content = item.get("content")
             if isinstance(content, str):
-                last_user_text = content
-            elif isinstance(content, list):
+                return content
+            if isinstance(content, list):
                 parts = []
                 for block in content:
                     text = block.get("text")
                     if isinstance(text, str):
                         parts.append(text)
                 if parts:
-                    last_user_text = "\n".join(parts)
+                    return "\n".join(parts)
         # Single-turn content-block shape (no role key)
         elif role is None:
             text = item.get("text")
             if isinstance(text, str):
-                last_user_text = text
-    return last_user_text
+                return text
+    return ""
 
 
 def _extract_injection_content(
@@ -1951,7 +2005,8 @@ def _normalize_message_content(
         return content
 
     has_multimodal = any(
-        isinstance(block, dict) and block.get("type") in _MULTIMODAL_BLOCK_TYPES
+        isinstance(block, dict)
+        and block.get("type") in {*_MULTIMODAL_BLOCK_TYPES, FRAMEWORK_NOTICE_BLOCK_TYPE}
         for block in content
     )
     if has_multimodal:

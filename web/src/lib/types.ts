@@ -72,6 +72,11 @@ export interface PendingInput {
   content: MessageContentBlock[];
   /** Authenticated identity of the posting actor, e.g. ``"alice@example.com"``. Absent when unknown. */
   createdBy?: string;
+  /** Ids of the transcript items saved just before an undelivered input, newest first. */
+  precedingItemIds?: string[];
+  /** Ids of the transcript items saved just after an undelivered input, oldest first. */
+  followingItemIds?: string[];
+  origin?: string;
 }
 
 /** Token usage statistics for a completed response. */
@@ -358,6 +363,8 @@ export interface Session {
    */
   backgroundAgents?: BackgroundTaskInfo[];
   createdAt: number;
+  /** Unix seconds of the last persisted change (the sidebar's sort key); absent on older servers. */
+  updatedAt?: number | null;
   /**
    * Human-readable session title, e.g. ``"researcher:auth"`` for a
    * sub-agent (the spawn tool seeds this) or a user-supplied string

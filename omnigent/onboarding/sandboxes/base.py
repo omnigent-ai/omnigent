@@ -399,9 +399,10 @@ class SandboxCapabilityError(click.ClickException, _sandbox_types.SandboxError):
 
     The only optional primitive today is
     :meth:`SandboxLauncher.forward_local_port` — providers without a
-    local-to-sandbox forwarding path (e.g. Modal) raise this, and the
-    OAuth flow surfaces the message (which should name the ``--no-auth``
-    escape hatch) to the user.
+    local-to-sandbox forwarding path (e.g. Modal) raise this, and
+    callers surface the message to the user. The OAuth flow's copy
+    names the ``--no-auth`` escape hatch; a preview caller surfacing
+    this error should use its own wording instead.
     """
 
 
@@ -638,8 +639,9 @@ class SandboxLifecycle(ABC):
     def forward_capability_error(self) -> SandboxCapabilityError:
         """
         Build the error explaining that this provider cannot forward a
-        local port into the sandbox (and therefore cannot run the
-        in-sandbox App OAuth flow).
+        local port into the sandbox (and therefore cannot run flows
+        that need a local port bridged in, such as the in-sandbox App
+        OAuth flow or a browser preview of a sandbox-local service).
 
         Single source for the message: raised both by the default
         :meth:`forward_local_port` and by the bootstrap's fail-fast
@@ -659,6 +661,9 @@ class SandboxLifecycle(ABC):
         Forward ``localhost:<port>`` on the local machine into the
         sandbox (``ssh -L`` semantics), yielding once the local port is
         bound and tearing the forward down on exit.
+
+        Not limited to the OAuth callback: any sandbox loopback port
+        can be bridged, e.g. a dev server for browser preview.
 
         Optional capability: the default implementation raises
         :class:`SandboxCapabilityError`. Providers with an inbound
@@ -1062,11 +1067,13 @@ class SandboxHostLauncher(SandboxLifecycle):
         del resolve
 
     def host_online_failure_hint(self, sandbox_id: str) -> str | None:
-        """Suggest recovery when a scheduled launch times out before registration.
+        """Suggest recovery when a provisioned sandbox's host has not registered in time.
 
-        Called off the event loop, before cancellation and teardown. Prefer
-        cached observations; bound any I/O because a caller timeout cannot stop
-        a worker thread. Return user-safe guidance, never credentials, and keep
+        Called off the event loop when a scheduled launch times out, before its
+        cancellation and teardown, and again each time a message waiting on a
+        launch or wake times out while the launch continues. Prefer cached
+        observations; bound any I/O because a caller timeout cannot stop a
+        worker thread. Return user-safe guidance, never credentials, and keep
         unconfirmed causes conditional. ``None`` preserves the generic error.
 
         :param sandbox_id: The provisioned sandbox that has not registered.
@@ -1090,6 +1097,19 @@ class SandboxHostLauncher(SandboxLifecycle):
         """
         del sandbox_id
         return None
+
+    def bind_owner(self, owner: str) -> None:
+        """
+        Bind the session owner this launcher instance acts for.
+
+        Called by the server right after it builds a launcher for a host's
+        owner, before any other method. Providers that act on the owner's
+        behalf (for example, passing it to an external API for authorization
+        or attribution) override it; the default ignores the owner.
+
+        :param owner: The host's user id, e.g. ``alice@example.com``.
+        """
+        del owner
 
     @abstractmethod
     def start_host(
@@ -1127,6 +1147,11 @@ class SandboxHostLauncher(SandboxLifecycle):
         :returns: The absolute in-sandbox workspace path — the working
             directory the host starts the agent in.
         """
+
+
+_PREPARE_WORKSPACE_COMMAND: str = (
+    '[ -z "$HOME" ] || mkdir -p "$HOME/workspace" && printf %s "$HOME"'
+)
 
 
 class ExecModelHostLauncher(SandboxHostLauncher, SandboxExecTransport):
@@ -1184,8 +1209,8 @@ class ExecModelHostLauncher(SandboxHostLauncher, SandboxExecTransport):
         """
         Start ``omnigent host`` in the sandbox and return the workspace path.
 
-        The default is the EXEC model: probe ``$HOME``, create
-        ``<HOME>/workspace``, clone each requested repo into it (via
+        The default is the EXEC model: resolve ``$HOME`` and create
+        ``<HOME>/workspace`` (one command), clone each requested repo into it (via
         :meth:`materialize_workspace`), merge any *host_config* into
         ``~/.omnigent/config.yaml``, and start the host detached
         (``setsid``-backgrounded, identity + token in the process
@@ -1243,14 +1268,15 @@ class ExecModelHostLauncher(SandboxHostLauncher, SandboxExecTransport):
                     f"sandbox provider '{self.provider}' does not support "
                     "sandbox.git_clone options"
                 )
-        home = self.run(sandbox_id, 'printf %s "$HOME"').stdout.strip()
+        # One round trip resolves $HOME and creates the workspace; an empty
+        # $HOME creates nothing and is reported below.
+        home = self.run(sandbox_id, _PREPARE_WORKSPACE_COMMAND).stdout.strip()
         if not home:
             raise click.ClickException(
                 f"could not resolve $HOME inside sandbox '{sandbox_id}' — "
                 "the configured image must provide a usable shell environment"
             )
         workspace = f"{home}/workspace"
-        self.run(sandbox_id, f"mkdir -p {shlex.quote(workspace)}")
         if repos:
             if on_stage is not None:
                 on_stage("cloning")

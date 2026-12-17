@@ -59,11 +59,13 @@ import {
   isRoutingDecisionItem,
   isSlashCommandItem,
   isTerminalCommandItem,
+  terminalCommandSubmission,
 } from "./conversationItems";
 import { nativePolicyNameForAgentName } from "./nativeCodingAgents";
 import { routingExtrasFromWire } from "./routingDecision";
 import { isClaudeAgentMessageContent, taskNotificationMarkerContent } from "./systemMessage";
 import { readSubagentActivity } from "./subagentActivity";
+import { subagentHandbackReport } from "./subagentHandback";
 import { readTaskActivity } from "./taskActivity";
 
 // Claude built-ins whose call is a question TO the user rather than work
@@ -95,15 +97,27 @@ export function itemsToBlocks(items: ConversationItem[]): AnyBlock[] {
   const blocks: AnyBlock[] = [];
   const outputs = toolOutputsByCallId(items);
   const agents = agentNamesByResponseId(items);
+  const handbacks = new Set<string>();
   for (const item of items) {
     if (!item.response_id) continue;
+    if (isFunctionCallItem(item)) {
+      const args = parsedArguments(item);
+      const report = handbackReportBlock(item, args);
+      if (report !== null) {
+        handbacks.add(item.call_id);
+        blocks.push(report);
+        continue;
+      }
+      const card = answeredElicitationBlock(item, args, outputs.get(item.call_id));
+      if (card !== null) blocks.push(card);
+      blocks.push(functionCallToBlock(item, args));
+      continue;
+    }
+    // The handback's result only confirms delivery; the report already shows.
+    if (isFunctionCallOutputItem(item) && handbacks.has(item.call_id)) continue;
     if (isSlashCommandItem(item)) {
       const echo = skillEchoBlock(item);
       if (echo !== null) blocks.push(echo);
-    }
-    if (isFunctionCallItem(item)) {
-      const card = answeredElicitationBlock(item, outputs.get(item.call_id));
-      if (card !== null) blocks.push(card);
     }
     const block = itemToBlock(item, agents.get(item.response_id));
     if (block !== null) blocks.push(block);
@@ -152,6 +166,7 @@ function toolOutputsByCallId(items: ConversationItem[]): Map<string, string> {
  * in the transcript, alongside the tool row the live stream also shows.
  *
  * @param item - The persisted ``AskUserQuestion`` / ``ExitPlanMode`` call.
+ * @param args - The parsed arguments shared with the tool row.
  * @param output - The paired tool result, or undefined when this batch of
  *   items doesn't hold it (still outstanding, or split across history
  *   pages). Without it the answer is unknown, so no card is rebuilt.
@@ -160,16 +175,11 @@ function toolOutputsByCallId(items: ConversationItem[]): Map<string, string> {
  */
 function answeredElicitationBlock(
   item: FunctionCallItem,
+  args: Record<string, unknown>,
   output: string | undefined,
 ): ElicitationBlock | null {
   if (output === undefined) return null;
   if (item.name !== ASK_USER_QUESTION_TOOL && item.name !== EXIT_PLAN_MODE_TOOL) return null;
-  let args: Record<string, unknown>;
-  try {
-    args = JSON.parse(item.arguments) as Record<string, unknown>;
-  } catch {
-    return null;
-  }
   if (item.name === EXIT_PLAN_MODE_TOOL) {
     if (exitPlanModePlan(args) === null) return null;
     return {
@@ -235,10 +245,31 @@ function answersFromToolResult(
     const at = output.indexOf(`"${question.question}${ANSWER_SEPARATOR}`);
     if (at === -1) continue;
     const from = at + question.question.length + 1 + ANSWER_SEPARATOR.length;
-    const end = output.indexOf('"', from);
-    answers[question.question] = end === -1 ? output.slice(from) : output.slice(from, end);
+    const end = answerEnd(output, from, payload.questions);
+    answers[question.question] = output.slice(from, end);
   }
   return answers;
+}
+
+/**
+ * Where the answer that starts at ``from`` ends. Answers are not escaped, so one can hold
+ * quotes of its own (a session marker's title). It ends at the next answer's
+ * ``", "<question>"=`` boundary; the last answer ends at the last quote, as the trailing
+ * sentence has none.
+ */
+function answerEnd(
+  output: string,
+  from: number,
+  questions: AskUserQuestionPayload["questions"],
+): number {
+  let next = -1;
+  for (const question of questions) {
+    const at = output.indexOf(`", "${question.question}${ANSWER_SEPARATOR}`, from);
+    if (at !== -1 && (next === -1 || at < next)) next = at;
+  }
+  if (next !== -1) return next;
+  const last = output.lastIndexOf('"');
+  return last >= from ? last : output.length;
 }
 
 function itemToBlock(item: ConversationItem, agentName?: string | null): AnyBlock | null {
@@ -283,9 +314,6 @@ function itemToBlock(item: ConversationItem, agentName?: string | null): AnyBloc
   }
   if (isMessageItem(item) && item.role === "assistant") {
     return assistantMessageToBlock(item);
-  }
-  if (isFunctionCallItem(item)) {
-    return functionCallToBlock(item);
   }
   if (isFunctionCallOutputItem(item)) {
     return functionCallOutputToBlock(item);
@@ -349,6 +377,7 @@ function userMessageToBlock(item: MessageItem): UserMessageBlock {
         { type: "input_text" | "input_image" | "input_file" }
       > => c.type === "input_text" || c.type === "input_image" || c.type === "input_file",
     ),
+    ...(typeof item.origin === "string" ? { origin: item.origin } : {}),
   };
 }
 
@@ -368,13 +397,30 @@ function assistantMessageToBlock(item: MessageItem): TextDone {
   };
 }
 
-function functionCallToBlock(item: FunctionCallItem): ToolGroup {
-  let args: Record<string, unknown>;
+function parsedArguments(item: FunctionCallItem): Record<string, unknown> {
   try {
-    args = JSON.parse(item.arguments) as Record<string, unknown>;
+    return JSON.parse(item.arguments) as Record<string, unknown>;
   } catch {
-    args = {};
+    return {};
   }
+}
+
+/** A sub-agent's handback call rendered as its final answer, or ``null``. */
+function handbackReportBlock(
+  item: FunctionCallItem,
+  args: Record<string, unknown>,
+): TextDone | null {
+  const report = subagentHandbackReport(item.name, args);
+  if (report === null) return null;
+  return {
+    type: "text_done",
+    ctx: ctxFor(item),
+    fullText: report,
+    hasCodeBlocks: report.includes("```"),
+  };
+}
+
+function functionCallToBlock(item: FunctionCallItem, args: Record<string, unknown>): ToolGroup {
   const execution: ToolExecution = {
     name: item.name,
     arguments: args,
@@ -493,6 +539,7 @@ function routingDecisionToBlock(item: RoutingDecisionItem): RoutingDecisionBlock
 function terminalCommandToBlock(item: TerminalCommandItem): TerminalCommandBlock {
   return {
     type: "terminal_command",
+    submission: terminalCommandSubmission(item.submission),
     ctx: ctxFor(item),
     kind: item.kind,
     input: item.input ?? null,

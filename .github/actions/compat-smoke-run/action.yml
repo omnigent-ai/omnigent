@@ -100,8 +100,12 @@ runs:
         venv="$RUNNER_TEMP/server-env"
         git worktree add --detach "$src" "$tag"
         uv venv --python 3.12 "$venv"
+        # Old release ranges still allow opentelemetry-api 1.46.0, whose
+        # get_logger breaks FastAPI telemetry (every request returns 500).
+        # Skip it, as pyproject.toml does.
         uv pip install --python "$venv/bin/python" \
-          -e "$src" -e "$src/sdks/python-client" -e "$src/sdks/ui"
+          -e "$src" -e "$src/sdks/python-client" -e "$src/sdks/ui" \
+          "opentelemetry-api!=1.46.0"
         "$venv/bin/omnigent" --version
         echo "OMNIGENT_COMPAT_SERVER_PYTHON=$venv/bin/python" >> "$GITHUB_ENV"
         echo "OMNIGENT_COMPAT_SERVER_VERSION=${tag#v}" >> "$GITHUB_ENV"
@@ -120,8 +124,12 @@ runs:
         venv="$RUNNER_TEMP/runner-env"
         git worktree add --detach "$src" "$tag"
         uv venv --python 3.12 "$venv"
+        # Old release ranges still allow opentelemetry-api 1.46.0, whose
+        # get_logger breaks FastAPI telemetry (every request returns 500).
+        # Skip it, as pyproject.toml does.
         uv pip install --python "$venv/bin/python" \
-          -e "$src" -e "$src/sdks/python-client" -e "$src/sdks/ui"
+          -e "$src" -e "$src/sdks/python-client" -e "$src/sdks/ui" \
+          "opentelemetry-api!=1.46.0"
         "$venv/bin/omnigent" --version
         echo "OMNIGENT_COMPAT_RUNNER_PYTHON=$venv/bin/python" >> "$GITHUB_ENV"
         echo "OMNIGENT_COMPAT_RUNNER_VERSION=${tag#v}" >> "$GITHUB_ENV"
@@ -142,6 +150,7 @@ runs:
 
     - name: Upload logs on failure
       if: ${{ failure() || cancelled() }}
+      continue-on-error: true
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
       with:
         name: compat-smoke-logs-${{ github.run_id }}${{ inputs.artifact_suffix }}

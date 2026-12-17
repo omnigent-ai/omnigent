@@ -654,7 +654,8 @@ class DatabricksSandboxLauncher(SandboxLauncher):
         self.run(
             sandbox_id,
             # `[o]` keeps the pattern from matching this very bash -c argv.
-            "pkill -f '[o]mnigent host' >/dev/null 2>&1; sleep 1; true",
+            # Wait for the old host to exit only when there was one to stop.
+            "pkill -f '[o]mnigent host' >/dev/null 2>&1 && sleep 1; true",
             check=False,
         )
         launch_envs: dict[str, str] = {}
