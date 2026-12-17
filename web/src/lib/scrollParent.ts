@@ -14,3 +14,10 @@ export function scrollToCenterWithin(element: Element, scroller: HTMLElement): v
   const elementTop = elementBox.top - scrollerBox.top - scroller.clientTop + scroller.scrollTop;
   scroller.scrollTop = elementTop - (scroller.clientHeight - elementBox.height) / 2;
 }
+
+/** Puts an element at the top of its scroll container, less its scroll-margin-top, moving only it. */
+export function scrollToStartWithin(element: Element, scroller: HTMLElement): void {
+  const margin = parseFloat(getComputedStyle(element).scrollMarginTop) || 0;
+  const offset = element.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
+  scroller.scrollTop += offset - scroller.clientTop - margin;
+}
