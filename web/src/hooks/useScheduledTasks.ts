@@ -95,10 +95,13 @@ export function useScheduledTasks({ active = true, loadIfMissing = false } = {})
  * The automations shared with the caller, a page at a time. Polls like
  * {@link useScheduledTasks} while the Shared tab or a project's Automations panel is open.
  */
-export function useSharedScheduledTasks(enabled: boolean) {
+export function useSharedScheduledTasks(enabled: boolean, projectId?: string) {
   return useInfiniteQuery({
-    queryKey: SHARED_SCHEDULED_TASKS_KEY,
-    queryFn: ({ pageParam, signal }) => listSharedScheduledTasks(pageParam, signal),
+    queryKey: projectId ? [...SHARED_SCHEDULED_TASKS_KEY, projectId] : SHARED_SCHEDULED_TASKS_KEY,
+    queryFn: ({ pageParam, signal }) =>
+      projectId
+        ? listSharedScheduledTasks(pageParam, signal, projectId)
+        : listSharedScheduledTasks(pageParam, signal),
     initialPageParam: null as string | null,
     getNextPageParam: (page) => page.nextCursor,
     enabled,

@@ -499,9 +499,11 @@ export const SHARED_SCHEDULED_TASKS_PAGE_SIZE = 50;
 export async function listSharedScheduledTasks(
   after: string | null,
   signal?: AbortSignal,
+  projectId?: string,
 ): Promise<SharedScheduledTasksPage> {
   const params = new URLSearchParams({ limit: String(SHARED_SCHEDULED_TASKS_PAGE_SIZE) });
   if (after !== null) params.set("after", after);
+  if (projectId !== undefined) params.set("project_id", projectId);
   const res = await authenticatedFetch(`/v1/scheduled-tasks/shared?${params}`, { signal });
   const body = await readJsonOrThrow<{
     scheduled_tasks?: ScheduledTaskWire[];

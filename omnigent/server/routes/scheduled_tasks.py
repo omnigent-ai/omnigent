@@ -81,6 +81,8 @@ from omnigent.server.routes.scheduled_task_permissions import (
     agent_shared_target_guard,
     display_names_or_ids,
     owns_scheduled_task,
+    project_automation_read_allowed,
+    readable_automation_project,
     register_scheduled_task_permissions_routes,
     request_from_agent,
     require_agent_keeps_shared_target,
@@ -1259,7 +1261,12 @@ def create_scheduled_tasks_router(
         # Proactive tasks stay hidden here too, as in ``_require_owned``.
         role = (
             await asyncio.to_thread(
-                scheduled_task_viewer_role, request, task, caller_id, permission_store
+                scheduled_task_viewer_role,
+                request,
+                task,
+                caller_id,
+                permission_store,
+                include_project=True,
             )
             if task is not None and not is_proactive_task(task)
             else None
@@ -2308,11 +2315,16 @@ def create_scheduled_tasks_router(
     async def list_shared_scheduled_tasks(
         request: Request,
         limit: int = Query(default=50, ge=1, le=MAX_SHARED_SCHEDULED_TASKS_PAGE_SIZE),
+        project_id: str | None = Query(default=None, max_length=64),
         after: str | None = Query(
-            default=None, max_length=64, description="Cursor: a previous page's next_cursor"
+            default=None, max_length=256, description="Cursor: a previous page's next_cursor"
         ),
     ) -> dict[str, Any]:
         """List one page of the automations other users shared with the caller.
+
+        With project_id, list the project's owner-filed automations using live project
+        read access. Each page examines at most limit physical owner rows, including
+        deleted and unrelated rows; empty pages can have a continuation.
 
         A grant to the caller or to any of their groups counts, and each automation is
         listed once, ordered by ID. Deleted automations, reminders and the caller's own
@@ -2338,20 +2350,57 @@ def create_scheduled_tasks_router(
         ):
             return {"scheduled_tasks": [], "next_cursor": None}
         assert permission_store is not None
-        try:
-            cursor = uuid.UUID(after).hex if after is not None else None
-        except ValueError as exc:
-            raise HTTPException(
-                status_code=422, detail="Invalid shared automations cursor"
-            ) from exc
-        principals = await asyncio.to_thread(permission_store.caller_principals, owner)
-        task_ids, next_cursor = await asyncio.to_thread(
-            permission_store.list_scheduled_tasks_shared_with,
-            principals,
-            limit=limit,
-            after_scheduled_task_id=cursor,
-        )
-        loaded = await asyncio.to_thread(store.get_many, task_ids)
+        if project_id is not None:
+            project = await asyncio.to_thread(
+                readable_automation_project, request, project_id, owner
+            )
+            if project is None:
+                raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+            if project.user_id == owner:
+                return {"scheduled_tasks": [], "next_cursor": None}
+            project_cursor = None
+            try:
+                if after is not None:
+                    stamp, task_id = after.split(":", 1)
+                    project_cursor = (int(stamp), _inbox_cursor_task_id(task_id))
+                    if not 0 <= project_cursor[0] <= 2**63 - 1:
+                        raise ValueError("invalid timestamp")
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=422, detail="Invalid project automations cursor"
+                ) from exc
+
+            def read_project_page() -> tuple[dict[str, ScheduledTask], str | None]:
+                with request.app.state.factory_owner_scope(project.user_id):
+                    candidates, continuation, _ = store.list_owner_page(
+                        project.user_id, after=project_cursor, limit=limit, kinds=("automation",)
+                    )
+                    loaded = {
+                        task.id: task
+                        for task in candidates
+                        if task.project_id == project.id
+                        and owns_scheduled_task(task, project.user_id)
+                        and project_automation_read_allowed(request, task)
+                    }
+                return loaded, f"{continuation[0]}:{continuation[1]}" if continuation else None
+
+            loaded, next_cursor = await asyncio.to_thread(read_project_page)
+            task_ids = list(loaded)
+        else:
+            try:
+                cursor = uuid.UUID(after).hex if after is not None else None
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=422, detail="Invalid shared automations cursor"
+                ) from exc
+            principals = await asyncio.to_thread(permission_store.caller_principals, owner)
+            task_ids, next_cursor = await asyncio.to_thread(
+                permission_store.list_scheduled_tasks_shared_with,
+                principals,
+                limit=limit,
+                after_scheduled_task_id=cursor,
+            )
+            loaded = await asyncio.to_thread(store.get_many, task_ids)
         tasks = [
             task
             for task_id in task_ids
