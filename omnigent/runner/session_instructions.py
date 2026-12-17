@@ -16,9 +16,11 @@ next change, or at the session's next launch.
 
 from __future__ import annotations
 
+import contextlib
 import itertools
 import secrets
 import threading
+from collections.abc import Iterator
 from pathlib import Path
 
 import cachetools
@@ -129,6 +131,18 @@ def launch_session_instructions(session_id: str, *, prompt_channel: bool = True)
     if nonce is not None and noted != text:
         _launch_nonce[session_id] = nonce
     return noted
+
+
+@contextlib.contextmanager
+def launch_note_install(session_id: str) -> Iterator[None]:
+    """Wrap the write that gives a launch its note; on failure the process may hold an older
+    note or none, so its prompt carries no update until the next launch."""
+    try:
+        yield
+    except BaseException:
+        _prompt_channel.discard(session_id)
+        _launch_nonce.pop(session_id, None)
+        raise
 
 
 def uses_prompt_channel(session_id: str) -> bool:

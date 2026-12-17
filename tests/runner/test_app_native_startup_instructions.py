@@ -7,11 +7,13 @@ from pathlib import Path
 import httpx
 import pytest
 
+from omnigent.runner import session_instructions as saved_instructions
 from omnigent.runner.app import (
     ResolvedSpec,
     _native_startup_instructions_from_spec,
 )
 from omnigent.runner.native.orchestration import _opencode_session_instructions_from_spec
+from omnigent.runtime.project_instructions_notice import FACTORY_PROJECT_NOTICE_HEADING
 from omnigent.runtime.prompt import WORKSPACE_IMAGE_INSTRUCTION
 from omnigent.spec.types import AgentSpec, ExecutorSpec
 
@@ -176,8 +178,17 @@ async def test_antigravity_startup_rule_is_ready_before_terminal_launch(
     labels = {bridge.ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY: "startup-bridge"}
     previous_rule = None
     if write_failure is not None:
+        for state in ("_given", "_pending", "_launch_nonce"):
+            monkeypatch.setattr(saved_instructions, state, {})
+        for state in ("_prompt_channel", "_notice_servers"):
+            monkeypatch.setattr(saved_instructions, state, set())
+        # The kept rule is an earlier launch's, which named that launch's nonce.
+        saved_instructions.remember_notice_server("sess", True)
+        latest_instructions["sess"] = FACTORY_PROJECT_NOTICE_HEADING + "\nOld mandate."
         bridge_dir = bridge.bridge_dir_for_bridge_id("startup-bridge")
-        bridge.write_agent_instructions(bridge_dir, "Keep previous startup guidance.")
+        bridge.write_agent_instructions(
+            bridge_dir, saved_instructions.launch_session_instructions("sess")
+        )
         previous_rule = (
             bridge.agy_gemini_dir(bridge_dir) / "config/rules/omnigent_instructions.md"
         ).read_text(encoding="utf-8")
@@ -244,6 +255,11 @@ async def test_antigravity_startup_rule_is_ready_before_terminal_launch(
     if write_failure is not None:
         assert captured == [previous_rule]
         assert "Could not write Antigravity startup instructions" in caplog.text
+        # The process kept the old note, so a later edit gets no block and stays pending.
+        assert not saved_instructions.uses_prompt_channel("sess")
+        assert saved_instructions.session_instructions_nonce("sess") is None
+        latest_instructions["sess"] = FACTORY_PROJECT_NOTICE_HEADING + "\nNew mandate."
+        assert saved_instructions.session_instructions_update("sess") is not None
     else:
         assert captured == [
             "---\ntrigger: always_on\n---\n\n"

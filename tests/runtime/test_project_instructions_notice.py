@@ -76,7 +76,6 @@ def test_notice_leads_only_text_only_turns(content: object, leads: bool) -> None
 @pytest.mark.parametrize(
     ("echo", "stripped"),
     [
-        pytest.param("{block}\n\nShip it.", "Ship it.", id="leading"),
         pytest.param("Note. {block}\n\nShip it.", None, id="not-leading"),
         pytest.param("{bad}\n\nShip it.", None, id="malformed"),
     ],

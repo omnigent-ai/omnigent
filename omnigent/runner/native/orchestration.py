@@ -134,6 +134,7 @@ from omnigent.runner.session_instructions import (
     claim_instructions_publication,
     latest_session_instructions,
     latest_session_skills,
+    launch_note_install,
     launch_session_instructions,
     remember_launched_instructions,
 )
@@ -2210,7 +2211,8 @@ async def _auto_create_opencode_terminal(
     agents_md = _opencode_session_instructions_from_spec(agent_spec)
     if (session_instructions := launch_session_instructions(session_id)) is not None:
         agents_md = "\n\n".join(part for part in (agents_md, session_instructions) if part)
-    instructions_path = write_opencode_instructions(xdg_config_home, agents_md)
+    with launch_note_install(session_id):
+        instructions_path = write_opencode_instructions(xdg_config_home, agents_md)
     config = build_opencode_config(
         model=model_override,
         gateway=gateway,
@@ -3174,7 +3176,8 @@ async def _auto_create_pi_terminal(
         workspace=workspace,
         memory_suppressed=memory_preference is not False,
     )
-    instructions_path = write_agent_instructions(bridge_dir, startup_instructions)
+    with launch_note_install(session_id):
+        instructions_path = write_agent_instructions(bridge_dir, startup_instructions)
     provider_args: list[str] = []
     pi_env_unset = pi_native_env_unset(os.environ)
     pi_env = {
@@ -4514,7 +4517,10 @@ async def _auto_create_devin_terminal(
         build_native_startup_instructions(None if rule_is_live else spec),
         launch_session_instructions(session_id),
     )
-    write_agent_instructions_preamble(bridge_dir, "\n\n".join(part for part in preamble if part))
+    with launch_note_install(session_id):
+        write_agent_instructions_preamble(
+            bridge_dir, "\n\n".join(part for part in preamble if part)
+        )
     if rule_is_live:
         # Record the workspace so the SessionEnd hook can remove this rule when
         # the session ends, rather than leaving it to load into a later Devin run.
@@ -7741,7 +7747,8 @@ async def _auto_create_antigravity_terminal(
         memory_suppressed=memory_preference is not False,
     )
     try:
-        await asyncio.to_thread(write_agent_instructions, bridge_dir, startup_instructions)
+        with launch_note_install(session_id):
+            await asyncio.to_thread(write_agent_instructions, bridge_dir, startup_instructions)
     except (OSError, ValueError) as error:
         _logger.warning(
             "Could not write Antigravity startup instructions (%s); terminal launch will continue",

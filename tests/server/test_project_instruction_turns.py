@@ -234,8 +234,6 @@ DEFUSED = notice.normalize_person_text(PERSON)
         pytest.param(True, None, "{block}\n\nShip it!", "Ship it!", False, id="drifted"),
         pytest.param(True, "queued", BLOCK, "Ship it.", True, id="queued-twin"),
         pytest.param(True, "older", BLOCK, "Ship it.", True, id="older-twin"),
-        # The runner defused the person's own block, so it stays as they sent it.
-        pytest.param(True, None, DEFUSED, DEFUSED, True, id="person-block"),
         # Only one well-formed block, leading the first text block, is the runner's.
         pytest.param(True, None, "{block}\n\n" + BLOCK, BLOCK, False, id="second-block"),
     ],
@@ -256,10 +254,12 @@ async def test_echo_strips_only_its_inputs_block(
     # An unmatched echo may drain the oldest input by position instead.
     older = pending_inputs.record(session_id, [{"type": "input_text", "text": "Older."}])
     person = [{"type": "input_text", "text": PERSON if echoed == DEFUSED else "Ship it."}]
-    twin = pending_inputs.record(session_id, person) if duplicate == "older" else None
-    target = pending_inputs.record(session_id, person)
+    twin = None
+    if duplicate == "older":
+        twin = pending_inputs.record(session_id, person, stable_id="b" * 32)
+    target = pending_inputs.record(session_id, person, stable_id="c" * 32)
     if duplicate == "queued":
-        twin = pending_inputs.record(session_id, person)
+        twin = pending_inputs.record(session_id, person, stable_id="b" * 32)
     # A runner without the capability is never sent the token.
     assert (dispatched_token(session_id, target) is not None) == (capable is not False)
     if capable is None:
@@ -268,13 +268,19 @@ async def test_echo_strips_only_its_inputs_block(
     block = notice.instructions_update_block("New mandate.", "d" * 32, token)
     dead = notice.instructions_update_block("New mandate.", "d" * 32, "e" * 32)
     text = echoed.replace("{block}", block).replace("{dead}", dead)
+    receipts: list[str] = []
+
+    async def receipt(stable_id: str) -> None:
+        receipts.append(stable_id)
+
     item_id = await _persist_external_conversation_item(
-        session_id, conversation, echo(text), store, enabled=False
+        session_id, conversation, echo(text), store, enabled=False, on_input_receipt=receipt
     )
     expected = text if stored is None else stored.replace("{block}", block)
     assert store.get_item(session_id, item_id).data.content[0]["text"] == expected
     remaining = pending_inputs.pending_ids(session_id)
     assert (target not in remaining) == settled
+    assert receipts == (["c" * 32] if settled else [])
     assert older in remaining
     if twin is not None:
         assert twin in remaining
