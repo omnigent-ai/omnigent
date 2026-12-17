@@ -10,6 +10,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from fastapi import FastAPI
 
@@ -165,12 +166,21 @@ class SaveMemoryBoundTest(ImportPatchTestCase):
         assert imports_module._admits_save([limit, 1], None) is False
         assert imports_module._admits_save([4 * _MiB], None) is True
 
-    def test_save_cost_counts_serialized_bytes_and_items(self) -> None:
-        assert imports_module._session_save_cost("not a list") == 0
-        item = {"a": 1}
-        serialized = len(json.dumps(item, separators=(",", ":")))
-        expected = 2 * serialized + 1700
-        assert imports_module._session_save_cost([item]) == expected
+    def test_save_cost_is_sized_by_the_received_length_and_the_item_count(self) -> None:
+        assert imports_module._session_save_cost({"items": "no", "serialized_chars": 9}) == 0
+        session = {"items": [{"a": 1}, {"b": 2}], "serialized_chars": 500}
+        assert imports_module._session_save_cost(session) == 2 * 500 + 2 * 1700
+
+    def test_a_large_single_item_is_costed_without_encoding_it_again(self) -> None:
+        """One item can hold most of a 512 MiB session, and the C encoder holds the GIL for it."""
+        big_item = {"type": "message", "data": {"content": "x" * (8 * _MiB)}}
+        received = 8 * _MiB + 200  # the host's frame, envelope included
+        session = {"items": [big_item], "serialized_chars": received}
+        with mock.patch.object(
+            imports_module.json, "dumps", side_effect=AssertionError("items re-encoded")
+        ):
+            cost = imports_module._session_save_cost(session)
+        assert cost == 2 * received + 1700
 
 
 class LazyPayloadTest(ImportPatchTestCase):
@@ -191,6 +201,11 @@ class LazyPayloadTest(ImportPatchTestCase):
         assert taken["external_session_id"] == "s0"
         # Handed over once: what is left reads as the placeholder.
         assert payload["total"] == 3 and "external_session_id" not in payload
+
+    def test_a_taken_chunked_session_carries_the_length_it_arrived_with(self) -> None:
+        text = json.dumps({"external_session_id": "s0", "items": [], "source": "claude"})
+        taken = LazyImportSessionPayload(3, text, HOST_ID).take()
+        assert taken["serialized_chars"] == len(text)
 
     def test_a_corrupt_chunked_session_reads_as_the_placeholder(self) -> None:
         payload = LazyImportSessionPayload(3, "{not json", HOST_ID)

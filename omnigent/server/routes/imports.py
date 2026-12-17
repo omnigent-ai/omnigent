@@ -425,32 +425,25 @@ def _keep_until_done(task: asyncio.Task[Any]) -> None:
     task.add_done_callback(_ABANDONED_IMPORT_TASKS.discard)
 
 
-def _session_item_bytes(raw_items: object) -> int:
-    """Approximate serialized size of one streamed session's items.
+def _session_save_cost(session: Mapping[str, Any]) -> int:
+    """Estimated in-memory cost of saving one streamed session.
 
-    Runs in a thread: a near-cap session is tens of MiB, and encoding item by item lets
-    the event loop take the GIL back between items.
+    Sized by the session's serialized length as the host sent it (``serialized_chars``)
+    and its item count, never by encoding the items again: the C encoder holds the GIL
+    for a whole large item, so re-encoding would stall the replica the estimate guards.
+    That length is at least the compact re-encode this estimate replaced, since the host
+    encodes with separators and escapes non-ASCII, and a whole-session frame's length
+    adds its envelope. A session the save rejects up front (not a list, over the item
+    cap) costs nothing.
     """
-    if not isinstance(raw_items, list) or len(raw_items) > MAX_IMPORT_ITEMS:
+    items = session.get("items")
+    if not isinstance(items, list) or len(items) > MAX_IMPORT_ITEMS:
         return 0
-    size = 0
-    for raw in raw_items:
-        try:
-            size += len(json.dumps(raw, ensure_ascii=False, separators=(",", ":"), default=str))
-        except (TypeError, ValueError):
-            continue
-    return size
-
-
-def _session_save_cost(raw_items: object) -> int:
-    """Estimated in-memory cost of saving one streamed session's items.
-
-    Anything the save rejects up front (not a list, over the item cap) costs nothing.
-    """
-    if not isinstance(raw_items, list) or len(raw_items) > MAX_IMPORT_ITEMS:
-        return 0
-    serialized = _session_item_bytes(raw_items)
-    return _IMPORT_SAVE_COST_PER_BYTE * serialized + _IMPORT_SAVE_COST_PER_ITEM * len(raw_items)
+    serialized = session.get("serialized_chars")
+    if not isinstance(serialized, int):
+        # Only a payload the tunnel built carries its size; the item count still bounds it.
+        serialized = 0
+    return _IMPORT_SAVE_COST_PER_BYTE * serialized + _IMPORT_SAVE_COST_PER_ITEM * len(items)
 
 
 def _admits_save(in_flight_costs: Iterable[int], cost: int | None) -> bool:
@@ -1753,9 +1746,7 @@ def create_imports_router(
                     if isinstance(session, LazyImportSessionPayload):
                         session = await asyncio.to_thread(session.take)
                         if max_saves > 1:
-                            waiting_cost = await asyncio.to_thread(
-                                _session_save_cost, session.get("items")
-                            )
+                            waiting_cost = _session_save_cost(session)
                     # Copies this context (request, workspace, audit) like to_thread.
                     save = loop.create_task(_import_one(session))
                     in_flight[save] = waiting_cost or 0
@@ -1822,7 +1813,7 @@ def create_imports_router(
                 waiting_cost = (
                     None
                     if isinstance(session, LazyImportSessionPayload) or max_saves == 1
-                    else await asyncio.to_thread(_session_save_cost, session.get("items"))
+                    else _session_save_cost(session)
                 )
         finally:
             # An early exit leaves saves here; each cancelled save rolls back through

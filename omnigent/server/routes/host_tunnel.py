@@ -927,8 +927,14 @@ async def _sender_loop(ws: WebSocket, conn: HostConnection) -> None:
             raise
 
 
-def _import_session_queue_payload(total: int, session: HostImportedLocalSession) -> dict[str, Any]:
-    """Build the pending-import queue payload for one streamed session."""
+def _import_session_queue_payload(
+    total: int, session: HostImportedLocalSession, serialized_chars: int
+) -> dict[str, Any]:
+    """Build the pending-import queue payload for one streamed session.
+
+    ``serialized_chars`` is the length of the session as the host sent it. The import
+    loop sizes a save by it rather than encoding the items again.
+    """
     return {
         "total": total,
         "external_session_id": session.external_session_id,
@@ -937,6 +943,7 @@ def _import_session_queue_payload(total: int, session: HostImportedLocalSession)
         "title": session.title,
         "source": session.source,
         "archived": session.archived,
+        "serialized_chars": serialized_chars,
     }
 
 
@@ -951,11 +958,13 @@ class LazyImportSessionPayload(Mapping[str, Any]):
     eagerly decoded one did. ``total`` is read without decoding.
     """
 
-    __slots__ = ("_decoded", "_host_id", "_text", "_total")
+    __slots__ = ("_decoded", "_host_id", "_serialized_chars", "_text", "_total")
 
     def __init__(self, total: int, text: str, host_id: str) -> None:
         self._total = total
         self._text: str | None = text
+        # Kept after the text is released: a save is sized by it once the session is taken.
+        self._serialized_chars = len(text)
         self._host_id = host_id
         self._decoded: dict[str, Any] | None = None
 
@@ -972,7 +981,9 @@ class LazyImportSessionPayload(Mapping[str, Any]):
                 )
                 self._decoded = {"total": self._total}
             else:
-                self._decoded = _import_session_queue_payload(self._total, session)
+                self._decoded = _import_session_queue_payload(
+                    self._total, session, self._serialized_chars
+                )
         return self._decoded
 
     def take(self) -> dict[str, Any]:
@@ -1539,7 +1550,11 @@ async def _receive_loop(
             queue = conn.pending_import_local.get(frame.request_id)
             if queue is not None:
                 queue.put_nowait(
-                    ("session", _import_session_queue_payload(frame.total, frame.session))
+                    (
+                        "session",
+                        # The frame's text, envelope included, is at least the session's own JSON.
+                        _import_session_queue_payload(frame.total, frame.session, len(raw)),
+                    )
                 )
             continue
         if isinstance(frame, HostImportLocalSessionChunkFrame):
