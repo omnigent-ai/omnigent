@@ -9,7 +9,7 @@ import {
   updateProjectFileDraft,
 } from "./projectFileDrafts";
 
-it("keeps a refused submission independent of the same revision in other scopes", async () => {
+it("keeps a refused submission independent of other scopes and newer revisions", async () => {
   const owner = "owner@example.test";
   const refused = submitProjectFileDraft("project", "file", owner, "revision", async () => false);
   const post = async () => true;
@@ -18,8 +18,9 @@ it("keeps a refused submission independent of the same revision in other scopes"
     submitProjectFileDraft("other-project", "file", owner, "revision", post),
     submitProjectFileDraft("project", "other-file", owner, "revision", post),
     submitProjectFileDraft("project", "file", "other@example.test", "revision", post),
+    submitProjectFileDraft("project", "file", owner, "newer-revision", post),
   ]);
-  expect(results).toEqual([false, true, true, true]);
+  expect(results).toEqual([false, true, true, true, true]);
 });
 
 describe("project file drafts during read refusal", () => {
