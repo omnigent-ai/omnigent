@@ -155,6 +155,48 @@ def test_resolve_audit_route_preserves_mount_matching() -> None:
     assert _resolve_audit_route(request) == ("workspace", "/workspace", None)
 
 
+@pytest.mark.asyncio
+async def test_route_templates_keep_path_converters_on_included_routes() -> None:
+    """Start row, end row and metric label agree on one template, ``:path`` intact.
+
+    fastapi 0.162 serves included routes through their original route objects
+    with the prefix-applied view riding the request; the pre-routing audit
+    row and the post-routing rows/metrics read different halves of that pair,
+    so they must be pinned to the same converter-preserving template.
+    """
+    from fastapi import APIRouter
+
+    from omnigent.server.app import request_route_template_for_metrics
+
+    template_inside_request: str | None = None
+    files = APIRouter()
+
+    @files.get("/files/{relative_path:path}")
+    async def get_file(session_id: str, relative_path: str, request: Request) -> dict[str, str]:
+        # Inside the handler, routing has set scope["route"] and the effective
+        # route context exactly as a production request would.
+        nonlocal template_inside_request
+        template_inside_request = request_route_template_for_metrics(request)
+        return {}
+
+    app = FastAPI()
+    app.include_router(files, prefix="/v1/sessions/{session_id}")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.get("/v1/sessions/abc123/files/a/b.txt")
+    assert response.status_code == 200, response.text
+
+    expected = "/v1/sessions/{session_id}/files/{relative_path:path}"
+    assert template_inside_request == expected
+    operation, start_template, session_id = _resolve_audit_route(
+        _request(app, "GET", "/v1/sessions/abc123/files/a/b.txt")
+    )
+    assert operation == "get_file"
+    assert start_template == expected
+    assert session_id == "abc123"
+
+
 def test_emit_audit_event_is_noop_when_sink_disabled() -> None:
     # Gated on the debug sink: with no sink, building/emitting is skipped
     # entirely, so nothing reaches the audit logger.
