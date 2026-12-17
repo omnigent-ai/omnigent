@@ -81,6 +81,7 @@ Canonical `executor.harness` ids:
 | Kimi Code | `kimi` | `kimi-native` |
 | Hermes | `hermes` | `hermes-native` |
 | Pi | `pi` | `pi-native` |
+| omp (oh-my-pi) | — | `omp-native` |
 | Grok Build | `grok` | — |
 | Jcode | `jcode` | — |
 | OpenAI | `openai-agents`, `open-responses` | — |
