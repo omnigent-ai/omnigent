@@ -12,6 +12,7 @@
 import { useEffect, useRef } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { authenticatedFetch } from "@/lib/identity";
+import { ApiError, apiErrorFromResponse } from "@/lib/sessionsApi";
 import { isTempConvId } from "@/lib/tempConversationId";
 import {
   useWorkspaceChangedFiles,
@@ -30,38 +31,33 @@ export interface FileDiffResponse {
   baseline_state?: "unknown";
   /** Current file content, or null for deleted files. */
   after: string | null;
+  /**
+   * Client-side: when this request started (`Date.now()`). The content is at
+   * least as new as this moment, unlike the cache's response-arrival time.
+   */
+  requestedAt?: number;
 }
 
-class FileDiffError extends Error {
-  readonly status: number;
-
-  constructor(message: string, status: number) {
-    super(message);
-    this.status = status;
-  }
-}
-
-async function fetchFileDiff(conversationId: string, path: string): Promise<FileDiffResponse> {
+/** Fetch one file's before/after content. Throws with the server's reason on failure. */
+export async function fetchFileDiff(
+  conversationId: string,
+  path: string,
+  signal?: AbortSignal,
+): Promise<FileDiffResponse> {
   // Encode each path segment individually so slashes remain structural.
   const encodedPath = path.split("/").map(encodeURIComponent).join("/");
   const url =
     `/v1/sessions/${encodeURIComponent(conversationId)}` +
     `/resources/environments/${DEFAULT_ENVIRONMENT_ID}/diff/${encodedPath}`;
-  const res = await authenticatedFetch(url);
-  if (!res.ok) {
-    // Surface the server's reason (e.g. "git status timed out after 5.0s")
-    // so the diff view shows what actually went wrong rather than a bare
-    // status code — mirroring the changed-files panel.
-    let message = `${res.status} ${res.statusText}`;
-    try {
-      const body = (await res.json()) as { error?: { message?: string } };
-      if (body?.error?.message) message = body.error.message;
-    } catch {
-      // Non-JSON body (gateway/front-door error) — keep the status line.
-    }
-    throw new FileDiffError(message, res.status);
-  }
-  return (await res.json()) as FileDiffResponse;
+  const requestedAt = Date.now();
+  const res = await authenticatedFetch(url, signal ? { signal } : undefined);
+  if (!res.ok) throw await apiErrorFromResponse(res);
+  return { ...((await res.json()) as FileDiffResponse), requestedAt };
+}
+
+/** The query key a file's diff is cached under, shared by every diff surface. */
+export function fileDiffQueryKey(conversationId: string | undefined, path: string | null) {
+  return ["file-diff", conversationId, path] as const;
 }
 
 /**
@@ -87,7 +83,7 @@ export function useFileDiff(
     previousUpdate.current = changedFiles.dataUpdatedAt;
     if (refreshed && changedFiles.isSuccess && path) {
       void queryClient.invalidateQueries({
-        queryKey: ["file-diff", conversationId, path],
+        queryKey: fileDiffQueryKey(conversationId, path),
         exact: true,
       });
     }
@@ -99,7 +95,7 @@ export function useFileDiff(
     options.requested && changedFiles.data === undefined && !changedFiles.isError;
 
   return useQuery({
-    queryKey: ["file-diff", conversationId, path],
+    queryKey: fileDiffQueryKey(conversationId, path),
     queryFn: () => fetchFileDiff(conversationId!, path!),
     enabled:
       !!conversationId &&
@@ -111,7 +107,7 @@ export function useFileDiff(
     // An old diff link may point to a now-unchanged file; don't retry its expected 404.
     ...(requestedBeforeDiscovery && {
       retry: (failureCount: number, error: Error) =>
-        !(error instanceof FileDiffError && error.status === 404) && failureCount < 3,
+        !(error instanceof ApiError && error.status === 404) && failureCount < 3,
     }),
     staleTime: 5_000,
   });

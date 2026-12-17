@@ -1,9 +1,7 @@
 import { renderSidebar } from "@/test/sidebarTestHelpers";
 import { conversation as conv, conversationPage } from "@/test/sidebarMockHelpers";
-// Behaviour tests for the mobile sidebar drawer shape: it stops short of the
-// right edge so a strip of the chat stays visible, tapping that strip dismisses
-// it (replacing the collapse toggle, which is now desktop-only), and Search /
-// Settings float at the top and bottom of the drawer.
+// Mobile drawer: a strip of chat stays visible and dismisses it on tap, Search
+// floats at the top, and Settings sits in the profile footer.
 
 import { act, cleanup, fireEvent, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -89,58 +87,59 @@ describe("mobile sidebar drawer", () => {
   it("stops the drawer short of the right edge so the chat stays reachable", () => {
     renderSidebar();
 
+    const drawer = screen.getByRole("complementary", { name: "Conversations" });
+    expect(drawer).toHaveClass(
+      "max-md:right-14",
+      "max-md:transition-transform",
+      "max-md:duration-200",
+    );
+    expect(screen.getByTestId("sidebar-scrim")).toHaveClass("duration-200");
+  });
+
+  it("keeps the peek strip and the scrim on the settings page, so its content shows", () => {
+    const onClose = vi.fn();
+    renderSidebar({ route: "/settings", onClose });
+
     expect(screen.getByRole("complementary", { name: "Conversations" })).toHaveClass(
       "max-md:right-14",
     );
+    fireEvent.click(screen.getByTestId("sidebar-scrim"));
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  it("drops the peek strip and the scrim on the settings page, where Back is the only exit", () => {
-    renderSidebar({ route: "/settings" });
-
-    expect(screen.queryByTestId("sidebar-scrim")).toBeNull();
-    expect(screen.getByRole("complementary", { name: "Conversations" })).not.toHaveClass(
-      "max-md:right-14",
-    );
-  });
-
-  it("floats Settings at the bottom and hides the desktop collapse toggle on mobile", () => {
+  it("keeps Settings in the profile footer and hides the desktop collapse toggle on mobile", async () => {
     renderSidebar();
 
-    // Search stays in the header row (top); Settings gets its own float at the
-    // bottom of the session list.
+    // Search stays in the header row (top); Settings sits in the footer below
+    // the session list, so the list needs no gutter for a floating button.
     const headerActions = screen.getByTestId("sidebar-header-actions");
     expect(within(headerActions).getByTestId("sidebar-search-button")).toBeInTheDocument();
+    expect(within(headerActions).queryByLabelText("Settings")).toBeNull();
 
-    const float = screen.getByTestId("sidebar-settings-float");
-    expect(float).toHaveAttribute("href", "/settings");
-    expect(float.closest("a, button")).toHaveClass("absolute", "bottom-4", "right-4", "md:hidden");
+    const footer = await screen.findByTestId("sidebar-server-picker-row");
+    expect(within(footer).getByTestId("sidebar-profile-settings")).toHaveAttribute(
+      "href",
+      "/settings",
+    );
+    expect(screen.getByRole("navigation")).not.toHaveClass("max-md:pb-16");
 
-    // The header-row Settings copy and the collapse toggle are desktop-only.
-    expect(screen.getByTestId("settings-button")).toHaveClass("max-md:hidden");
     expect(within(headerActions).getByRole("button", { name: "Close sidebar" })).toHaveClass(
       "max-md:hidden",
     );
   });
 
-  it("keeps both floating actions icon-only on mobile", () => {
+  it("keeps Search and Settings icon-only on mobile", async () => {
     renderSidebar();
 
     const search = screen.getByTestId("sidebar-search-button");
-    const settings = screen.getByTestId("sidebar-settings-float").closest("a, button")!;
+    const settings = await screen.findByTestId("sidebar-profile-settings");
 
     for (const button of [search, settings]) {
-      expect(button).toHaveClass("max-md:size-11", "max-md:text-foreground");
+      expect(button).toHaveClass("max-md:size-11", "text-muted-foreground");
+      expect(button).not.toHaveClass("max-md:text-foreground");
       expect(button.className).toMatch(/(?:^| )(?:max-md:)?rounded-full(?: |$)/);
       expect(button).not.toHaveClass("sidebar-glass-chip");
     }
-  });
-
-  it("gives the session list a gutter so the last row clears the floating action", () => {
-    // The action doesn't scroll, so without this it would cover the last row,
-    // hiding its title and state badge and blocking the tap target.
-    renderSidebar();
-
-    expect(screen.getByRole("navigation")).toHaveClass("max-md:pb-16");
   });
 });
 
@@ -242,7 +241,23 @@ describe("mobile sidebar drawer keyboard inset", () => {
 });
 
 /** Dispatch a touch event with `fingers` touches down on `target` at `time` ms. */
-function touch(target: Element, type: string, x: number, time: number, fingers = 1): void {
+let nextAnimationFrameId = 1;
+let pendingAnimationFrames = new Map<number, FrameRequestCallback>();
+
+function flushAnimationFrames(time: number): void {
+  const callbacks = [...pendingAnimationFrames.values()];
+  pendingAnimationFrames.clear();
+  for (const callback of callbacks) callback(time);
+}
+
+function touch(
+  target: Element,
+  type: string,
+  x: number,
+  time: number,
+  fingers = 1,
+  flushFrames = true,
+): void {
   const event = new Event(type, { bubbles: true, cancelable: true });
   Object.defineProperty(event, "touches", {
     value:
@@ -253,17 +268,162 @@ function touch(target: Element, type: string, x: number, time: number, fingers =
   Object.defineProperty(event, "timeStamp", { value: time });
   act(() => {
     target.dispatchEvent(event);
+    if (flushFrames) flushAnimationFrames(time);
   });
 }
 
-function stubMobileLayout(mobile: boolean): void {
+function stubMobileLayout(mobile: boolean, sideBySide = false): void {
+  nextAnimationFrameId = 1;
+  pendingAnimationFrames = new Map();
+  vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+    const id = nextAnimationFrameId++;
+    pendingAnimationFrames.set(id, callback);
+    return id;
+  });
+  vi.stubGlobal("cancelAnimationFrame", (id: number) => pendingAnimationFrames.delete(id));
   vi.stubGlobal("matchMedia", (query: string) => ({
-    matches: mobile && query.includes("max-width"),
+    matches:
+      mobile &&
+      query.includes("max-width") &&
+      (!query.includes("min-width") || (sideBySide && query.includes("min-aspect-ratio"))),
     media: query,
     addEventListener: () => {},
     removeEventListener: () => {},
   }));
 }
+
+describe("mobile side-by-side sidebar swipe", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  function renderSideBySide(open: boolean) {
+    stubMobileLayout(true, true);
+    const onOpen = vi.fn();
+    const onClose = vi.fn();
+    const view = renderSidebar({ open, onOpen, onClose });
+    view.container.classList.add("app-shell");
+    const sidebar = view.container.querySelector<HTMLElement>('aside[aria-label="Conversations"]')!;
+    sidebar.getBoundingClientRect = () => ({ width: 320 }) as DOMRect;
+    return { ...view, onOpen, onClose, sidebar };
+  }
+
+  it("slides while its width pushes the page on button-triggered open and close", () => {
+    const { setOpen, sidebar } = renderSideBySide(true);
+
+    expect(sidebar).toHaveClass(
+      "max-md:w-[var(--sidebar-width)]",
+      "max-md:transition-[margin-right,opacity,transform]",
+      "max-md:duration-150",
+      "max-md:ease-out",
+      "max-md:transform-gpu",
+      "max-md:will-change-transform",
+    );
+    expect(sidebar).toHaveAttribute("data-side-by-side", "true");
+    expect(sidebar).not.toHaveClass("max-md:transition-transform");
+    expect(sidebar.style.transform).toBe("translateX(0px)");
+    expect(sidebar.style.marginRight).toBe("0px");
+
+    setOpen(false);
+    expect(sidebar).toHaveClass("max-md:w-[var(--sidebar-width)]", "max-md:opacity-0");
+    expect(sidebar.style.transform).toBe("translateX(-320px)");
+    expect(sidebar.style.marginRight).toBe("-320px");
+    expect(sidebar).not.toHaveClass("-translate-x-full");
+
+    setOpen(true);
+    expect(sidebar.style.transform).toBe("translateX(0px)");
+    expect(sidebar.style.marginRight).toBe("0px");
+  });
+
+  it("follows a leftward swipe by shrinking, then closes past the threshold", () => {
+    const { onClose, sidebar } = renderSideBySide(true);
+
+    touch(sidebar, "touchstart", 300, 0);
+    touch(sidebar, "touchmove", 250, 60);
+    touch(sidebar, "touchmove", 140, 180);
+
+    expect(sidebar.style.width).toBe("");
+    expect(sidebar.style.opacity).toBe("0.5");
+    expect(sidebar.style.transition).toBe("none");
+    expect(sidebar.style.transform).toBe("translateX(-160px)");
+    expect(sidebar.style.marginRight).toBe("-160px");
+    expect(onClose).not.toHaveBeenCalled();
+
+    touch(sidebar, "touchend", 140, 400);
+
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(sidebar.style.width).toBe("");
+  });
+
+  it("follows a rightward swipe by growing, then opens past the threshold", () => {
+    const { onOpen, sidebar } = renderSideBySide(false);
+    const surface = sidebar.closest(".app-shell")!;
+
+    touch(surface, "touchstart", 100, 0);
+    touch(surface, "touchmove", 150, 60);
+    touch(surface, "touchmove", 260, 180);
+
+    expect(sidebar.style.width).toBe("");
+    expect(sidebar.style.opacity).toBe("0.5");
+    expect(sidebar.style.transform).toBe("translateX(-160px)");
+    expect(sidebar.style.marginRight).toBe("-160px");
+    expect(sidebar.style.transition).toBe("none");
+    expect(sidebar).toHaveAttribute("aria-hidden", "false");
+    expect(onOpen).not.toHaveBeenCalled();
+
+    touch(surface, "touchend", 260, 400);
+
+    expect(onOpen).toHaveBeenCalledTimes(1);
+    expect(sidebar.style.width).toBe("");
+  });
+
+  it("restores the resting styles after a short drag", () => {
+    const { onClose, sidebar } = renderSideBySide(true);
+
+    touch(sidebar, "touchstart", 300, 0);
+    touch(sidebar, "touchmove", 270, 100);
+    touch(sidebar, "touchend", 270, 400);
+
+    expect(onClose).not.toHaveBeenCalled();
+    expect(sidebar.style.transform).toBe("translateX(0px)");
+    expect(sidebar.style.marginRight).toBe("0px");
+    expect(sidebar.style.opacity).toBe("");
+    expect(sidebar.style.transition).toBe("");
+  });
+
+  it("applies the latest progress when moves share an animation frame", () => {
+    const { sidebar } = renderSideBySide(true);
+
+    touch(sidebar, "touchstart", 300, 0);
+    touch(sidebar, "touchmove", 260, 60, 1, false);
+    touch(sidebar, "touchmove", 220, 100, 1, false);
+    act(() => flushAnimationFrames(100));
+
+    expect(sidebar.style.opacity).toBe("0.75");
+    expect(sidebar.style.transform).toBe("translateX(-80px)");
+    expect(sidebar.style.marginRight).toBe("-80px");
+
+    touch(sidebar, "touchend", 220, 400);
+  });
+
+  it("restores styles when interrupted before the first animation frame", () => {
+    const { onClose, setOpen, sidebar } = renderSideBySide(true);
+
+    touch(sidebar, "touchstart", 300, 0);
+    touch(sidebar, "touchmove", 270, 100, 1, false);
+    touch(sidebar, "touchstart", 270, 120, 2);
+
+    expect(onClose).not.toHaveBeenCalled();
+    expect(sidebar.style.transform).toBe("translateX(0px)");
+    expect(sidebar.style.marginRight).toBe("0px");
+    expect(sidebar.style.opacity).toBe("");
+    expect(sidebar.style.transition).toBe("");
+
+    setOpen(false);
+    expect(sidebar.style.transform).toBe("translateX(-320px)");
+    expect(sidebar.style.marginRight).toBe("-320px");
+  });
+});
 
 // A leftward swipe on the open drawer slides it shut under the finger, the
 // reverse of the iOS shell's left-edge swipe that opens it.
@@ -283,16 +443,17 @@ describe("mobile sidebar drawer swipe to close", () => {
   it("follows the finger and closes once released past a third of its width", () => {
     stubMobileLayout(true);
     const { onClose, drawer } = renderDrawer();
+    const row = screen.getByRole("link", { name: "conv_a" });
 
-    touch(drawer, "touchstart", 300, 0);
-    touch(drawer, "touchmove", 250, 60);
-    touch(drawer, "touchmove", 100, 120);
+    touch(row, "touchstart", 300, 0);
+    touch(row, "touchmove", 250, 60);
+    touch(row, "touchmove", 100, 120);
 
     expect(drawer.style.transform).toBe("translateX(-50%)");
     expect(screen.getByTestId("sidebar-scrim").style.opacity).toBe("0.5");
     expect(onClose).not.toHaveBeenCalled();
 
-    touch(drawer, "touchend", 0, 400);
+    touch(row, "touchend", 0, 400);
 
     expect(onClose).toHaveBeenCalledTimes(1);
     expect(drawer.style.transform).toBe("");
@@ -382,21 +543,86 @@ describe("mobile sidebar drawer swipe to close", () => {
   });
 
   it.each([
-    ["the desktop layout", { mobile: false }, ""],
-    ["Settings", { mobile: true, route: "/settings" }, ""],
+    [
+      "the desktop layout",
+      { mobile: false, sideBySide: false },
+      { transform: "", marginRight: "", opacity: "" },
+    ],
     // The native edge swipe owns the drawer while its progress is live.
-    ["a native edge swipe", { mobile: true, dragProgress: 0.5 }, "translateX(-50%)"],
-  ])("ignores the swipe during %s", (_label, { mobile, ...props }, transform) => {
-    stubMobileLayout(mobile);
+    [
+      "a native edge swipe",
+      { mobile: true, sideBySide: false, dragProgress: 0.5 },
+      { transform: "translateX(-50%)", marginRight: "", opacity: "" },
+    ],
+    [
+      "a docked native edge swipe",
+      { mobile: true, sideBySide: true, dragProgress: 0.5 },
+      { transform: "translateX(-160px)", marginRight: "-160px", opacity: "0.5" },
+    ],
+  ])("ignores the swipe during %s", (_label, { mobile, sideBySide, ...props }, expectedStyles) => {
+    stubMobileLayout(mobile, sideBySide);
     const { onClose, drawer } = renderDrawer(props);
 
     touch(drawer, "touchstart", 300, 0);
     touch(drawer, "touchmove", 250, 80);
     touch(drawer, "touchmove", 100, 160);
-    expect(drawer.style.transform).toBe(transform);
+    expect(drawer.style.transform).toBe(expectedStyles.transform);
+    expect(drawer.style.marginRight).toBe(expectedStyles.marginRight);
+    expect(drawer.style.opacity).toBe(expectedStyles.opacity);
     touch(drawer, "touchend", 0, 400);
 
-    expect(drawer.style.transform).toBe(transform);
+    expect(drawer.style.transform).toBe(expectedStyles.transform);
+    expect(drawer.style.marginRight).toBe(expectedStyles.marginRight);
+    expect(drawer.style.opacity).toBe(expectedStyles.opacity);
     expect(onClose).not.toHaveBeenCalled();
+  });
+});
+
+// Opening the drawer by swipe leaves focus where it was; a still-focused chat
+// composer would keep the iOS soft keyboard up over the open drawer.
+describe("mobile sidebar drawer keyboard dismissal", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    document.body.querySelectorAll("textarea[data-test-composer]").forEach((el) => el.remove());
+  });
+
+  function focusComposer(): HTMLTextAreaElement {
+    const composer = document.createElement("textarea");
+    composer.dataset.testComposer = "";
+    document.body.appendChild(composer);
+    composer.focus();
+    return composer;
+  }
+
+  it("blurs a focused composer outside the drawer when the drawer opens", () => {
+    stubMobileLayout(true);
+    const { setOpen } = renderSidebar({ open: false });
+    const composer = focusComposer();
+    expect(composer).toHaveFocus();
+
+    setOpen(true);
+
+    expect(composer).not.toHaveFocus();
+  });
+
+  it("keeps the composer focused when the window narrows with the sidebar open", () => {
+    stubMobileLayout(false);
+    const { setOpen } = renderSidebar({ open: true });
+    const composer = focusComposer();
+
+    stubMobileLayout(true);
+    setOpen(true);
+
+    expect(composer).toHaveFocus();
+  });
+
+  it("keeps the composer focused when the drawer opens on the desktop layout", () => {
+    stubMobileLayout(false);
+    const { setOpen } = renderSidebar({ open: false });
+    const composer = focusComposer();
+
+    setOpen(true);
+
+    expect(composer).toHaveFocus();
   });
 });

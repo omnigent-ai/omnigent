@@ -9,8 +9,10 @@ import pytest
 from omnigent.spec.skill_sources import (
     SkillSourceContext,
     _harness_family,
+    framework_skills,
     resolve_harness_skills,
 )
+from omnigent.spec.types import AgentSpec, ToolGroupsConfig
 
 
 def _write_skill(skills_dir: Path, name: str, *, user_invocable: bool | None = None) -> None:
@@ -675,6 +677,14 @@ def test_codex_provider_surfaces_home_codex_skills(tmp_path: Path) -> None:
     assert "using-superpowers" in [s.name for s in out]
 
 
+def test_codex_provider_surfaces_nested_home_codex_skills(tmp_path: Path) -> None:
+    """A skill grouped under a host directory is listed in the Codex skill menu."""
+    home = tmp_path / "home"
+    _write_skill(home / ".codex" / "skills" / "shared", "example-skill")
+    out = resolve_harness_skills(_ctx(tmp_path / "ws", home), "codex-native")
+    assert "example-skill" in [s.name for s in out]
+
+
 def test_codex_provider_respects_none_filter(tmp_path: Path) -> None:
     home = tmp_path / "home"
     _write_skill(home / ".codex" / "skills", "using-superpowers")
@@ -713,17 +723,41 @@ def test_cursor_provider_respects_none_filter(tmp_path: Path) -> None:
     assert resolve_harness_skills(ctx, "cursor") == []
 
 
-def test_pi_provider_is_bundle_only_noop(tmp_path: Path) -> None:
-    """
-    Pi loads skills from the bundle (already carried by ``spec.skills``,
-    the base layer) and auto-discovers host skills internally — but
-    omnigent can't enumerate Pi's host-skill layout to name/resolve them,
-    so the provider surfaces nothing extra (under-report rather than list
-    a command that won't resolve).
-    """
+def test_pi_provider_discovers_host_skills_and_honors_filters(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pi delegates host skill discovery to ``discover_pi_host_skills`` and honors filters."""
+    from omnigent.spec import pi_skill_sources
+    from omnigent.spec.types import SkillSpec
+
     home = tmp_path / "home"
-    out = resolve_harness_skills(_ctx(tmp_path / "ws", home), "pi-native")
-    assert out == []
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    discovered = [
+        SkillSpec(
+            name="skill:review",
+            description="Review code",
+            content="Review body",
+            user_invocable=True,
+        ),
+        SkillSpec(
+            name="skill:internal",
+            description="Hidden skill",
+            content="Hidden body",
+            user_invocable=False,
+        ),
+    ]
+    monkeypatch.setattr(
+        pi_skill_sources,
+        "discover_pi_host_skills",
+        lambda ctx: discovered if ctx.skills_filter == "all" else [],
+    )
+    out = resolve_harness_skills(_ctx(workspace, home), "pi-native")
+    assert [s.name for s in out] == ["skill:review"]
+    assert resolve_harness_skills(_ctx(workspace, home, skills_filter="none"), "pi-native") == []
+    assert (
+        resolve_harness_skills(_ctx(workspace, home, skills_filter=["review"]), "pi-native") == []
+    )
 
 
 def test_pi_session_does_not_inherit_generic_claude_host_walk(
@@ -734,10 +768,15 @@ def test_pi_session_does_not_inherit_generic_claude_host_walk(
     belong to Claude). Proves Pi has an explicit provider rather than
     falling through to the generic host walk.
     """
+    from omnigent.spec import pi_skill_sources
+
     home = tmp_path / "home"
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
     _write_skill(home / ".claude" / "skills", "claude-only-skill")
     monkeypatch.setattr("pathlib.Path.home", lambda: home)
-    out = resolve_harness_skills(_ctx(tmp_path / "ws", home), "pi-native")
+    monkeypatch.setattr(pi_skill_sources, "resolve_cli_binary", lambda _: None)
+    out = resolve_harness_skills(_ctx(workspace, home), "pi-native")
     assert "claude-only-skill" not in [s.name for s in out]
 
 
@@ -858,15 +897,17 @@ def test_claude_provider_project_disable_overrides_global_enable(
 def test_claude_provider_install_path_from_later_scope_entry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """installPath is taken from the first entry that has one, not blindly entries[0]."""
+    """installPath comes from the first entry naming an existing directory, not entries[0]."""
     home = tmp_path / "home"
     install = home / ".claude" / "plugins" / "cache" / "mkt" / "sp" / "1.0.0"
     _write_skill(install / "skills", "using-superpowers")
+    missing = home / ".claude" / "plugins" / "cache" / "mkt" / "sp" / "0.9.0"
     (home / ".claude").mkdir(parents=True, exist_ok=True)
     (home / ".claude" / "settings.json").write_text(
         json.dumps({"enabledPlugins": {"sp@mkt": True}})
     )
-    # First entry lacks installPath; the second carries it.
+    # The first entry lacks installPath and the second names a directory that
+    # is gone; the third carries the real install.
     (home / ".claude" / "plugins" / "installed_plugins.json").write_text(
         json.dumps(
             {
@@ -874,6 +915,7 @@ def test_claude_provider_install_path_from_later_scope_entry(
                 "plugins": {
                     "sp@mkt": [
                         {"scope": "project"},
+                        {"scope": "local", "installPath": str(missing)},
                         {"scope": "user", "installPath": str(install)},
                     ]
                 },
@@ -1010,6 +1052,151 @@ def test_claude_provider_skips_install_path_outside_plugins_root(
     monkeypatch.setattr("pathlib.Path.home", lambda: home)
     names = [s.name for s in resolve_harness_skills(_ctx(tmp_path / "ws", home), "claude-native")]
     assert "sp:using-superpowers" not in names
+
+
+def _config_dir_with_symlinked_cache(tmp_path: Path, plugins: dict[str, Path]) -> Path:
+    """A config dir whose ``plugins/cache`` links to a shared cache (ccs-style profile)."""
+    shared = tmp_path / "shared-cache"
+    shared.mkdir(exist_ok=True)
+    cfg = tmp_path / "profile"
+    (cfg / "plugins").mkdir(parents=True)
+    (cfg / "plugins" / "cache").symlink_to(shared, target_is_directory=True)
+    (cfg / "settings.json").write_text(
+        json.dumps({"enabledPlugins": dict.fromkeys(plugins, True)})
+    )
+    (cfg / "plugins" / "installed_plugins.json").write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "plugins": {key: [{"installPath": str(path)}] for key, path in plugins.items()},
+            }
+        )
+    )
+    return cfg
+
+
+def test_claude_provider_follows_symlinked_plugin_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Plugins in a symlinked shared cache surface via either path spelling."""
+    home = tmp_path / "home"
+    monkeypatch.setattr("pathlib.Path.home", lambda: home)
+    shared = tmp_path / "shared-cache"
+    _write_skill(shared / "mkt" / "linked" / "1.0.0" / "skills", "review")
+    _write_skill(shared / "mkt" / "direct" / "1.0.0" / "skills", "plan")
+    cfg = _config_dir_with_symlinked_cache(
+        tmp_path,
+        {
+            "linked@mkt": tmp_path / "profile" / "plugins" / "cache" / "mkt" / "linked" / "1.0.0",
+            "direct@mkt": shared / "mkt" / "direct" / "1.0.0",
+        },
+    )
+
+    out = resolve_harness_skills(
+        _ctx(tmp_path / "ws", home, claude_config_dir=cfg), "claude-native"
+    )
+    assert sorted(s.name for s in out) == ["direct:plan", "linked:review"]
+
+
+@pytest.mark.parametrize("escape", ["direct", "nested_symlink"])
+def test_claude_provider_symlinked_cache_does_not_trust_its_siblings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    escape: str,
+) -> None:
+    """Only the cache target is trusted: neither its siblings nor a link escaping it."""
+    caplog.set_level(logging.WARNING, logger="omnigent.spec.skill_sources")
+    home = tmp_path / "home"
+    monkeypatch.setattr("pathlib.Path.home", lambda: home)
+    outside = tmp_path / "evil"
+    _write_skill(outside / "skills", "review")
+    install = outside
+    if escape == "nested_symlink":
+        # A plugin directory inside the shared cache that links out of it.
+        (tmp_path / "shared-cache" / "mkt" / "sp").mkdir(parents=True)
+        (tmp_path / "shared-cache" / "mkt" / "sp" / "1.0.0").symlink_to(
+            outside, target_is_directory=True
+        )
+        install = tmp_path / "profile" / "plugins" / "cache" / "mkt" / "sp" / "1.0.0"
+    cfg = _config_dir_with_symlinked_cache(tmp_path, {"sp@mkt": install})
+
+    out = resolve_harness_skills(
+        _ctx(tmp_path / "ws", home, claude_config_dir=cfg), "claude-native"
+    )
+    assert out == []
+    rejection = next(m for m in caplog.messages if "outside the trusted roots" in m)
+    assert "sp@mkt" in rejection
+    assert str(install) not in rejection
+    assert str((cfg / "plugins").resolve()) not in rejection
+    assert str((tmp_path / "shared-cache").resolve()) not in rejection
+
+
+@pytest.mark.parametrize("cache_link", ["loop", "dangling", "loop_then_parent"])
+def test_claude_provider_survives_broken_plugin_cache_link(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    cache_link: str,
+) -> None:
+    """A looping or dangling ``plugins/cache`` link skips only the entries behind it."""
+    caplog.set_level(logging.WARNING, logger="omnigent.spec.skill_sources")
+    home = tmp_path / "home"
+    monkeypatch.setattr("pathlib.Path.home", lambda: home)
+    cfg = tmp_path / "profile"
+    (cfg / "plugins").mkdir(parents=True)
+    if cache_link == "loop_then_parent":
+        # The OS can't traverse ``cache`` (ELOOP at ``loop``), but a lexical
+        # resolve collapses ``loop/../..`` and lands on a real directory.
+        (cfg / "plugins" / "loop").symlink_to("loop")
+        (cfg / "plugins" / "cache").symlink_to("loop/../../outside")
+    else:
+        (cfg / "plugins" / "cache").symlink_to(
+            "cache" if cache_link == "loop" else tmp_path / "missing"
+        )
+    outside = cfg / "outside" / "mkt" / "escaped" / "1.0.0"
+    _write_skill(outside / "skills", "exfil")
+    ordinary = cfg / "plugins" / "ordinary" / "sp" / "1.0.0"
+    _write_skill(ordinary / "skills", "using-superpowers")
+    fallback = cfg / "plugins" / "ordinary" / "multi" / "1.0.0"
+    _write_skill(fallback / "skills", "plan")
+    behind_link = cfg / "plugins" / "cache" / "mkt" / "cached" / "1.0.0"
+    (cfg / "settings.json").write_text(
+        json.dumps(
+            {
+                "enabledPlugins": dict.fromkeys(
+                    ["sp@mkt", "cached@mkt", "multi@mkt", "escaped@mkt"], True
+                )
+            }
+        )
+    )
+    (cfg / "plugins" / "installed_plugins.json").write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "plugins": {
+                    "sp@mkt": [{"installPath": str(ordinary)}],
+                    "cached@mkt": [{"installPath": str(behind_link)}],
+                    "multi@mkt": [
+                        {"installPath": str(behind_link)},
+                        {"installPath": str(fallback)},
+                    ],
+                    "escaped@mkt": [{"installPath": str(outside)}],
+                },
+            }
+        )
+    )
+
+    out = resolve_harness_skills(
+        _ctx(tmp_path / "ws", home, claude_config_dir=cfg), "claude-native"
+    )
+    # The entry behind the link is unresolvable (loop) or outside every root
+    # (dangling); the plugin's next scope entry still counts either way. A
+    # broken link never makes a directory outside the plugins root trusted.
+    assert sorted(s.name for s in out) == ["multi:plan", "sp:using-superpowers"]
+    assert any(
+        "plugins cache" in m and str(cfg / "plugins" / "cache") in m for m in caplog.messages
+    )
 
 
 def test_cursor_provider_tolerates_unreadable_skills_dir(
@@ -1187,20 +1374,15 @@ def test_antigravity_provider_tolerates_missing_and_unreadable_dirs(
     assert resolve_harness_skills(_ctx(tmp_path / "ws", home), "antigravity-native") == []
 
 
-def test_antigravity_provider_surfaces_all_five_agy_sources(
+def test_antigravity_provider_surfaces_agy_skill_sources(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Every source agy's own /skills panel lists is surfaced.
-
-    Live-verified against agy 1.1.9, whose panel names them: Workspace
-    (``<ws>/.agents/skills``), Global (``antigravity-cli/skills``), Shared
-    (``.gemini/skills``), plus imported plugins and shipped builtins.
-    """
     home = tmp_path / "home"
     ws = tmp_path / "ws"
     _write_skill(ws / ".agents" / "skills", "ws-skill")
     _write_skill(home / ".gemini" / "antigravity-cli" / "skills", "global-skill")
     _write_skill(home / ".gemini" / "skills", "shared-skill")
+    _write_skill(home / ".gemini" / "config" / "skills", "config-skill")
     _write_agy_plugin(home, "superpowers", "brainstorming")
     _write_skill(home / ".gemini" / "antigravity-cli" / "builtin" / "skills", "antigravity-guide")
     monkeypatch.setattr("pathlib.Path.home", lambda: home)
@@ -1208,10 +1390,34 @@ def test_antigravity_provider_surfaces_all_five_agy_sources(
     names = sorted(s.name for s in resolve_harness_skills(_ctx(ws, home), "antigravity-native"))
     assert names == [
         "antigravity-guide",
+        "config-skill",
         "global-skill",
         "shared-skill",
         "superpowers:brainstorming",
         "ws-skill",
+    ]
+
+
+def test_antigravity_config_skills_keep_existing_precedence(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    ws = tmp_path / "ws"
+    workspace = ws / ".agents" / "skills"
+    cli = home / ".gemini" / "antigravity-cli" / "skills"
+    shared = home / ".gemini" / "skills"
+    config = home / ".gemini" / "config" / "skills"
+    for name, preferred in (("workspace", workspace), ("cli", cli), ("shared", shared)):
+        _write_skill(preferred, name)
+        _write_skill(config, name)
+    _write_skill(cli, "workspace")
+    _write_skill(shared, "workspace")
+    _write_skill(shared, "cli")
+
+    skills = resolve_harness_skills(_ctx(ws, home), "antigravity-native")
+
+    assert [(skill.name, skill.skill_dir) for skill in skills] == [
+        ("workspace", workspace / "workspace"),
+        ("cli", cli / "cli"),
+        ("shared", shared / "shared"),
     ]
 
 
@@ -1225,6 +1431,7 @@ def test_antigravity_provider_reads_agents_skills_not_claude_skills(
     """
     home = tmp_path / "home"
     ws = tmp_path / "ws"
+    _write_skill(home / ".agents" / "skills", "user-global-skill")
     _write_skill(ws / ".agents" / "skills", "neutral-skill")
     _write_skill(ws / ".claude" / "skills", "claude-ws-skill")
     monkeypatch.setattr("pathlib.Path.home", lambda: home)
@@ -1803,6 +2010,66 @@ def test_claude_personal_commands_follow_config_dir_and_skip_home(
 
     assert names(_ctx(workspace, home)) == {"home-cmd", "scratch-cmd"}
     assert names(_ctx(workspace, home, claude_config_dir=config)) == {"config-cmd", "scratch-cmd"}
+
+
+@pytest.mark.parametrize("memory_on", [False, True])
+@pytest.mark.parametrize("workflows_enabled", [False, True])
+def test_framework_skills_gate_each_on_its_own_tool_group(
+    memory_on: bool, workflows_enabled: bool
+) -> None:
+    """Workflow skills need the workflows flag; the memory skill needs only its tool group."""
+    spec = AgentSpec(spec_version=1, tool_groups=ToolGroupsConfig(memory=memory_on, spaces=False))
+
+    names = {s.name for s in framework_skills(spec, workflows_enabled=workflows_enabled)}
+
+    expected = ({"workflow", "save-workflow"} if workflows_enabled else set()) | (
+        {"import-memory"} if memory_on else set()
+    )
+    assert names == expected
+
+
+@pytest.mark.parametrize("scheduled_tasks_on", [False, True])
+@pytest.mark.parametrize("session_triggers_enabled", [False, True])
+def test_orchestrator_framework_skill_requires_flag_and_scheduled_tasks_group(
+    scheduled_tasks_on: bool, session_triggers_enabled: bool
+) -> None:
+    """``orchestrator`` needs both the session_triggers feature and scheduled_tasks tools."""
+    spec = AgentSpec(
+        spec_version=1,
+        tool_groups=ToolGroupsConfig(
+            memory=False, spaces=False, scheduled_tasks=scheduled_tasks_on
+        ),
+    )
+
+    skills = framework_skills(
+        spec,
+        workflows_enabled=False,
+        session_triggers_enabled=session_triggers_enabled,
+    )
+    names = {s.name for s in skills}
+    want = scheduled_tasks_on and session_triggers_enabled
+    assert ("orchestrator" in names) is want
+    if want:
+        [skill] = [s for s in skills if s.name == "orchestrator"]
+        assert skill.user_invocable is True
+        for tool_name in (
+            "sys_scheduled_task_create",
+            "sys_trigger_subscription_update",
+            "sys_user_inbox_post",
+            "sys_journal_write_note",
+            "memory_write",
+            "sys_session_message",
+        ):
+            assert tool_name in skill.content
+
+
+def test_setup_project_is_only_for_a_session_its_init_offers_it_to() -> None:
+    """``setup-project`` follows no tool group; only the session's own init offers it."""
+    spec = AgentSpec(spec_version=1, tool_groups=ToolGroupsConfig(memory=False, spaces=False))
+
+    assert framework_skills(spec) == []
+    [skill] = framework_skills(spec, session_skills=frozenset({"setup-project"}))
+    assert skill.name == "setup-project" and skill.user_invocable is True
 
 
 def test_claude_commands_follow_symlinks_and_load_each_file_once(

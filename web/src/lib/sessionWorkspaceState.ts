@@ -6,6 +6,7 @@
 // Shell tabs restore to whichever terminals still exist — the AppShell prune
 // effect drops keys whose PTY has gone away once the terminal list loads.
 
+import type { ChromeBrowserTab } from "@/components/ChromeBrowserPane/chromeBrowserProtocol";
 import type { RightRailTab } from "@/shell/railTabs";
 import { parseTerminalSplitState, type TerminalSplitState } from "./terminalSplitLayout";
 import type { DefaultWorkspaceTab } from "./workspaceTabPreferences";
@@ -14,13 +15,16 @@ const WORKSPACE_PANEL_TABS: readonly DefaultWorkspaceTab[] = [
   "files",
   "changes",
   "github",
+  "tasks",
   "subagents",
 ];
 const RAIL_TABS: readonly RightRailTab[] = [
   ...WORKSPACE_PANEL_TABS,
   "browser",
+  "chrome-browser",
   "sidechat",
   "content-search",
+  "space",
 ];
 
 export interface SessionWorkspaceState {
@@ -42,6 +46,16 @@ export interface SessionWorkspaceState {
   selectedTerminalKey?: string | null;
   openBrowsers?: string[];
   selectedBrowserId?: string | null;
+  /** Whether the Chrome browser tab is open in the rail's tab strip. */
+  chromeBrowserOpen?: boolean;
+  /** The session's Chrome tabs as the host last listed them, each a rail tab. */
+  chromeBrowserTabs?: SavedChromeBrowserTab[];
+  /** The Chrome tab the host showed last. */
+  shownChromeBrowserTab?: string | null;
+  /** Chrome tabs closed from the rail whose close the host hasn't confirmed yet. */
+  closingChromeBrowserTabs?: string[];
+  /** Last page of each open browser tab, keyed by tab ID, for restoring its address and label. */
+  browserPages?: Record<string, SavedBrowserPage>;
   /** Ordered list of open side-chat tabs (child conversation ids). */
   openSideChats?: string[];
   /** Side chats closed on this device; discovery must not reopen them. */
@@ -50,8 +64,61 @@ export interface SessionWorkspaceState {
   openSubagentTabs?: string[];
   /** The active side-chat tab (null = a file/scope/other view is active). */
   selectedSideChatId?: string | null;
+  /** The active space tab (`space:<id>`), restored once the session's spaces load. */
+  selectedSpaceKey?: string | null;
   /** Split panes of the main terminal view; absent while unsplit. */
   terminalSplit?: TerminalSplitState;
+}
+
+/** One of the session's Chrome tabs, as the host listed it. */
+export type SavedChromeBrowserTab = ChromeBrowserTab;
+
+// Bounds what a stored Chrome tab list may hold; addresses and titles share Browser pages' limits.
+const MAX_SAVED_CHROME_TABS = 100;
+
+/** A tab's title as saved: Chrome titles an untitled page with its address, kept only if safe. */
+function savedChromeTabTitle(title: string): string {
+  const trimmed = title.trim();
+  // A web address is checked even with spaces in it, as Chrome shows a query's spaces.
+  if (/^https?:\/\//i.test(trimmed) && !isPersistableBrowserUrl(trimmed.replace(/\s/g, "%20"))) {
+    return "";
+  }
+  // Otherwise an address has no spaces, so "Re: meeting notes" stays a title; one with or
+  // without a scheme is kept only as Browser pages keep addresses.
+  if (trimmed !== "" && !/\s/.test(trimmed)) {
+    const address = /^[a-z][a-z0-9+.-]*:/i.test(trimmed) ? trimmed : `https://${trimmed}`;
+    if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed) || /[./?#;]/.test(trimmed)) {
+      if (URL.canParse(address) && !isPersistableBrowserUrl(address)) return "";
+    }
+  }
+  return title.slice(0, MAX_BROWSER_TITLE_LENGTH);
+}
+
+function sanitizeSavedChromeBrowserTabs(value: unknown): SavedChromeBrowserTab[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const tabs: SavedChromeBrowserTab[] = [];
+  for (const raw of value.slice(0, MAX_SAVED_CHROME_TABS)) {
+    if (typeof raw !== "object" || raw === null) continue;
+    const { id, title, url } = raw as Record<string, unknown>;
+    if (typeof id !== "string" || id === "" || tabs.some((tab) => tab.id === id)) continue;
+    // Like Browser pages, an address that may carry a credential isn't kept, nor the title of
+    // its page, which Chrome may have made from the address.
+    const keepUrl = isPersistableBrowserUrl(url);
+    tabs.push({
+      id,
+      title: keepUrl && typeof title === "string" ? savedChromeTabTitle(title) : "",
+      url: keepUrl ? url : "",
+    });
+  }
+  return tabs;
+}
+
+/** A browser tab's last http(s) page. */
+export interface SavedBrowserPage {
+  url: string;
+  title?: string;
+  /** The signed-in user who visited it; only they may see or reopen it. */
+  owner: string;
 }
 
 export const SESSION_WORKSPACE_STATE_KEY = "omnigent:session-workspace-state";
@@ -63,6 +130,19 @@ const MAX_SESSIONS = 100;
 // through many files can't bloat the store. Tabs are appended in open order, so
 // the most-recent (tail) entries are kept.
 export const MAX_OPEN_TABS = 20;
+const MAX_BROWSER_URL_LENGTH = 8192;
+const MAX_BROWSER_TITLE_LENGTH = 512;
+// Recognized credential names, including authentication compounds. Generic suffixes
+// such as country_code and sort_key are ordinary page state. This remains a heuristic.
+const CREDENTIAL_PARAM_PART = new RegExp(
+  [
+    "token|secret|passw|signature|credential|verifier|api[-_]?key|sess(ion)?[-_]?id",
+    "saml(request|response|art)",
+    "(access|auth(?:orization)?|oauth|login|pass|private|secure|signing)[-_.]?(code|key|pwd|sig|ticket)",
+  ].join("|"),
+  "i",
+);
+const CREDENTIAL_PARAM_NAME = /^(auth|authorization|code|jwt|key|otp|pass|pwd|sid|sig|ticket)$/i;
 
 function isValidWidth(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value > 0;
@@ -93,6 +173,69 @@ function uniqueIds(values: unknown[]): string[] {
       values.filter((value): value is string => typeof value === "string" && value !== ""),
     ),
   ];
+}
+
+function isCredentialParam(name: string): boolean {
+  return CREDENTIAL_PARAM_PART.test(name) || CREDENTIAL_PARAM_NAME.test(name);
+}
+
+function decodeCredentialUrlPart(value: string): string {
+  // Credential names and delimiters are ASCII; unrelated malformed escapes can stay literal.
+  return value.replace(/%([0-7][0-9a-f])/gi, (_match, hex: string) =>
+    String.fromCharCode(Number.parseInt(hex, 16)),
+  );
+}
+
+function carriesCredential({ username, password, pathname, search, hash }: URL): boolean {
+  if (username !== "" || password !== "") return true;
+  // Some servers rewrite session credentials into semicolon-delimited path parameters.
+  const pathParams = decodeCredentialUrlPart(pathname)
+    .split("/")
+    .flatMap((segment) => segment.split(";").slice(1));
+  // Hash routes can carry query or semicolon-delimited path parameters.
+  const fragmentQueries = decodeCredentialUrlPart(hash.slice(1))
+    .split(/[?;]/)
+    .filter((part) => part.includes("="));
+  const params = [search, ...fragmentQueries, ...pathParams].flatMap((query) => [
+    ...new URLSearchParams(query.replaceAll(";", "&")).keys(),
+  ]);
+  return params.some(isCredentialParam);
+}
+
+/** Whether an address may be retained for saving once its owner is known. */
+export function isPersistableBrowserUrl(url: unknown): url is string {
+  if (typeof url !== "string" || url.length > MAX_BROWSER_URL_LENGTH) return false;
+  try {
+    const parsed = new URL(url);
+    return (
+      (parsed.protocol === "http:" || parsed.protocol === "https:") && !carriesCredential(parsed)
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** A saved page, or null without an owner or for an invalid URL or recognized credential. */
+export function sanitizeSavedBrowserPage(value: unknown): SavedBrowserPage | null {
+  if (typeof value !== "object" || value === null) return null;
+  const { url, title, owner } = value as Record<string, unknown>;
+  if (typeof owner !== "string" || owner === "" || !isPersistableBrowserUrl(url)) return null;
+  const page: SavedBrowserPage = { url, owner };
+  if (typeof title === "string" && title.trim() !== "") {
+    page.title = title.slice(0, MAX_BROWSER_TITLE_LENGTH);
+  }
+  return page;
+}
+
+function sanitizeSavedBrowserPages(value: unknown): Record<string, SavedBrowserPage> | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  // Tab IDs come from storage, so a `__proto__` key must stay an ordinary entry.
+  const pages: Record<string, SavedBrowserPage> = Object.create(null);
+  for (const [tabId, raw] of Object.entries(value)) {
+    const page = sanitizeSavedBrowserPage(raw);
+    if (tabId !== "" && page) pages[tabId] = page;
+  }
+  return pages;
 }
 
 function sanitize(entry: unknown): SessionWorkspaceState {
@@ -129,9 +272,22 @@ function sanitize(entry: unknown): SessionWorkspaceState {
     state.selectedTerminalKey = record.selectedTerminalKey;
   }
   if (Array.isArray(record.openBrowsers)) state.openBrowsers = uniqueIds(record.openBrowsers);
+  if (typeof record.chromeBrowserOpen === "boolean") {
+    state.chromeBrowserOpen = record.chromeBrowserOpen;
+  }
+  const chromeBrowserTabs = sanitizeSavedChromeBrowserTabs(record.chromeBrowserTabs);
+  if (chromeBrowserTabs) state.chromeBrowserTabs = chromeBrowserTabs;
+  if (record.shownChromeBrowserTab === null || typeof record.shownChromeBrowserTab === "string") {
+    state.shownChromeBrowserTab = record.shownChromeBrowserTab;
+  }
+  if (Array.isArray(record.closingChromeBrowserTabs)) {
+    state.closingChromeBrowserTabs = uniqueIds(record.closingChromeBrowserTabs);
+  }
   if (record.selectedBrowserId === null || typeof record.selectedBrowserId === "string") {
     state.selectedBrowserId = record.selectedBrowserId;
   }
+  const browserPages = sanitizeSavedBrowserPages(record.browserPages);
+  if (browserPages) state.browserPages = browserPages;
   if (Array.isArray(record.openSideChats)) state.openSideChats = uniqueIds(record.openSideChats);
   if (Array.isArray(record.closedSideChats))
     state.closedSideChats = uniqueIds(record.closedSideChats);
@@ -139,6 +295,9 @@ function sanitize(entry: unknown): SessionWorkspaceState {
     state.openSubagentTabs = uniqueIds(record.openSubagentTabs);
   if (record.selectedSideChatId === null || typeof record.selectedSideChatId === "string") {
     state.selectedSideChatId = record.selectedSideChatId;
+  }
+  if (record.selectedSpaceKey === null || typeof record.selectedSpaceKey === "string") {
+    state.selectedSpaceKey = record.selectedSpaceKey;
   }
   const terminalSplit = parseTerminalSplitState(record.terminalSplit);
   if (terminalSplit) state.terminalSplit = terminalSplit;
@@ -171,8 +330,24 @@ function writeStore(store: Store): boolean {
   try {
     window.localStorage.setItem(SESSION_WORKSPACE_STATE_KEY, JSON.stringify(store));
     return true;
+  } catch (error) {
+    if (
+      !(error instanceof DOMException) ||
+      error.name !== "QuotaExceededError" ||
+      !store.some(({ state }) => state.browserPages || state.chromeBrowserTabs)
+    ) {
+      return false;
+    }
+  }
+  // Page metadata is expendable when it prevents workspace settings from being saved.
+  for (const { state } of store) {
+    delete state.browserPages;
+    delete state.chromeBrowserTabs;
+  }
+  try {
+    window.localStorage.setItem(SESSION_WORKSPACE_STATE_KEY, JSON.stringify(store));
+    return true;
   } catch {
-    // Storage quota/access errors must not break panel interactions.
     return false;
   }
 }
@@ -192,6 +367,15 @@ export function saveSessionWorkspaceState(
   const existingIdx = store.findIndex((e) => e.id === conversationId);
   const prev = existingIdx >= 0 ? store[existingIdx].state : {};
   const next = { ...prev, ...patch };
+  // What the host reported goes through the same checks a read applies.
+  if (patch.chromeBrowserTabs) {
+    next.chromeBrowserTabs = sanitizeSavedChromeBrowserTabs(patch.chromeBrowserTabs);
+  }
+  if (patch.closingChromeBrowserTabs) {
+    next.closingChromeBrowserTabs = uniqueIds(patch.closingChromeBrowserTabs).slice(
+      -MAX_SAVED_CHROME_TABS,
+    );
+  }
   // Keep only the most-recent open-file tabs (tabs are appended in open order).
   if (next.openFiles && next.openFiles.length > MAX_OPEN_TABS) {
     next.openFiles = next.openFiles.slice(-MAX_OPEN_TABS);
@@ -204,6 +388,14 @@ export function saveSessionWorkspaceState(
   // runtime cap; this keeps the persisted rail from growing without bound.
   if (next.openBrowsers && next.openBrowsers.length > MAX_OPEN_TABS) {
     next.openBrowsers = next.openBrowsers.slice(-MAX_OPEN_TABS);
+  }
+  // A closed tab forgets its page. Only a tab-list write prunes: with the agent browser
+  // tools on, a newly opened tab's page can be saved before main's tab list reaches here.
+  if (patch.openBrowsers && next.browserPages) {
+    const open = new Set(next.openBrowsers ?? []);
+    next.browserPages = Object.fromEntries(
+      Object.entries(next.browserPages).filter(([tabId]) => open.has(tabId)),
+    );
   }
   // Same bound for side-chat tabs (also appended in open order).
   if (next.openSideChats && next.openSideChats.length > MAX_OPEN_TABS) {
@@ -239,6 +431,7 @@ export function resetSessionWorkspaceTabSelections(): void {
     delete state.selectedTerminalKey;
     delete state.selectedBrowserId;
     delete state.selectedSideChatId;
+    delete state.selectedSpaceKey;
   }
   writeStore(store);
 }

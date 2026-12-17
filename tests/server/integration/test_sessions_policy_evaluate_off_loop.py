@@ -1,9 +1,9 @@
 """
 Integration test: ``POST /policies/evaluate`` keeps synchronous store work off the event loop.
 
-Native harnesses call this endpoint once per tool call. The agent lookup, bundle load and
-policy-engine build all make synchronous store reads, so running them on the event loop
-stalls every other request the server is handling.
+Native harnesses call this endpoint once per tool call. The agent lookup, bundle load,
+no-policy check and policy-engine build all make synchronous store reads, so running them
+on the event loop stalls every other request the server is handling.
 
 Uses the shared ``auth_client`` / ``db_uri`` fixtures from ``tests/server/conftest.py``.
 """
@@ -102,6 +102,45 @@ async def test_policy_engine_builds_run_off_the_event_loop(
     assert len(build_threads) == 2
     # The ASGI app runs on this test's event loop, i.e. this thread.
     assert threading.current_thread() not in build_threads
+
+
+async def test_no_policy_check_runs_off_the_event_loop(
+    auth_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    The no-policy fast path reads the policy store whenever its short-lived caches miss.
+
+    Every session misses on its first call after a server restart, and again whenever its
+    cached policy lists expire.
+    """
+    agent = await create_test_agent(auth_client, user=OWNER)
+    resp = await auth_client.post(
+        "/v1/sessions",
+        json={"agent_id": agent["id"]},
+        headers={"X-Forwarded-Email": OWNER},
+    )
+    assert resp.status_code == 201, resp.text
+    session_id = resp.json()["id"]
+
+    check_threads: list[threading.Thread] = []
+    real_check = routes_hooks.any_policies_apply
+
+    def recording_check(**kwargs: Any) -> bool:
+        check_threads.append(threading.current_thread())
+        return real_check(**kwargs)
+
+    monkeypatch.setattr(routes_hooks, "any_policies_apply", recording_check)
+
+    resp = await auth_client.post(
+        f"/v1/sessions/{session_id}/policies/evaluate",
+        json=policy_tool_call_request("Bash"),
+        headers={"X-Forwarded-Email": OWNER},
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["result"] == "POLICY_ACTION_ALLOW"
+    assert len(check_threads) == 1
+    assert threading.current_thread() not in check_threads
 
 
 def _allow(event: dict[str, Any]) -> dict[str, Any]:

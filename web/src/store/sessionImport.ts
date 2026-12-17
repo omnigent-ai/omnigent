@@ -28,8 +28,8 @@ interface SessionImportState {
   start: (request: SessionImportRequest, queryClient: QueryClient) => Promise<void>;
 }
 
-// The server persists each session as its frame arrives, so the sidebar list
-// is refreshed on this cadence while the import is in flight.
+// The server persists each session before its frame, so batches can refresh
+// the sidebar without polling while the host is scanning or waiting.
 const LIST_REFRESH_MS = 5000;
 
 export const useSessionImportStore = create<SessionImportState>((set, get) => ({
@@ -41,11 +41,29 @@ export const useSessionImportStore = create<SessionImportState>((set, get) => ({
   start: async (request, queryClient) => {
     if (get().importing) return;
     set({ importing: true, importedCount: 0, request, result: null, error: null });
-    const refreshList = () => void queryClient.invalidateQueries({ queryKey: ["conversations"] });
-    const refresh = setInterval(refreshList, LIST_REFRESH_MS);
+    let refresh: ReturnType<typeof setTimeout> | undefined;
+    let refreshing = false;
+    let dirty = false;
+    let settled = false;
+    const scheduleRefresh = () => {
+      if (settled || refreshing || refresh !== undefined || !dirty) return;
+      refresh = setTimeout(() => {
+        refresh = undefined;
+        dirty = false;
+        refreshing = true;
+        void queryClient.invalidateQueries({ queryKey: ["conversations"] }).finally(() => {
+          refreshing = false;
+          scheduleRefresh();
+        });
+      }, LIST_REFRESH_MS);
+    };
     try {
       const { hostId, source, limit, sessionId } = request;
-      const onSession = () => set((state) => ({ importedCount: state.importedCount + 1 }));
+      const onSession = () => {
+        set((state) => ({ importedCount: state.importedCount + 1 }));
+        dirty = true;
+        scheduleRefresh();
+      };
       const result =
         sessionId !== undefined
           ? await importLocalSessions(hostId, source, limit, onSession, sessionId)
@@ -54,7 +72,8 @@ export const useSessionImportStore = create<SessionImportState>((set, get) => ({
     } catch (e) {
       set({ error: e instanceof Error ? e.message : "Import failed. Try again." });
     } finally {
-      clearInterval(refresh);
+      settled = true;
+      clearTimeout(refresh);
       set({ importing: false });
     }
     // Newly imported sessions land in the sidebar list.

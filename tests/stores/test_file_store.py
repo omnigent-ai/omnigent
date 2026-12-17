@@ -2,9 +2,16 @@
 
 from __future__ import annotations
 
-import pytest
+import uuid
+from typing import Any
 
-from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+import pytest
+from sqlalchemy import event
+
+from omnigent.db.db_models import workspace_scope
+from omnigent.db.utils import run_write_transaction
+from omnigent.entities import StoredFile
+from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore, merge_file_metadata
 
 # Files are always listed per session, so pagination/ordering tests
 # scope their fixtures to a single session id.
@@ -88,17 +95,109 @@ def test_delete(file_store: SqlAlchemyFileStore) -> None:
     assert file_store.delete(f.id) is False
 
 
-def test_list_pagination(file_store: SqlAlchemyFileStore) -> None:
-    for i in range(4):
-        file_store.create(filename=f"f{i}.txt", bytes=i, session_id=_SID)
+@pytest.mark.parametrize("order", ["asc", "desc"])
+def test_list_pagination(
+    file_store: SqlAlchemyFileStore, monkeypatch: pytest.MonkeyPatch, order: str
+) -> None:
+    monkeypatch.setattr("omnigent.stores.file_store.sqlalchemy_store.now_epoch", lambda: 1_000)
+    metadata = {"width": 6000, "details": "x" * 8192}
+    files = [
+        file_store.create(filename=f"f{i}.txt", bytes=i, session_id=_SID, source_metadata=metadata)
+        for i in range(4)
+    ]
 
-    page1 = file_store.list(session_id=_SID, limit=2)
+    page1 = file_store.list(session_id=_SID, limit=2, order=order)
     assert len(page1.data) == 2
     assert page1.has_more is True
 
-    page2 = file_store.list(session_id=_SID, limit=2, after=page1.last_id)
+    statements: list[tuple[str, Any]] = []
+    cursor_columns: list[tuple[str, ...]] = []
+
+    def capture(_conn: Any, cursor: Any, statement: str, params: Any, *_args: Any) -> None:
+        if statement.startswith("SELECT files."):
+            if "LIMIT" in statement:
+                statements.append((statement, params))
+            else:
+                cursor_columns.append(tuple(column[0] for column in cursor.description))
+
+    event.listen(file_store._engine, "after_cursor_execute", capture)
+    try:
+        page2 = file_store.list(session_id=_SID, limit=2, after=page1.last_id, order=order)
+        previous = file_store.list(session_id=_SID, limit=2, before=page2.first_id, order=order)
+        same_cursor = file_store.list(
+            session_id=_SID, after=page1.last_id, before=page1.last_id, order=order
+        )
+    finally:
+        event.remove(file_store._engine, "after_cursor_execute", capture)
     assert len(page2.data) == 2
     assert page2.has_more is False
+    assert previous.data == page1.data
+    assert previous.has_more is False
+    assert page1.data + page2.data == sorted(
+        files, key=lambda item: item.id, reverse=order == "desc"
+    )
+    assert same_cursor.data == [] and same_cursor.has_more is False
+    # The repeated cursor reuses its identity-map entry, without a second lookup.
+    assert [
+        tuple(column.removeprefix("files_") for column in columns) for columns in cursor_columns
+    ] == [("workspace_id", "id", "created_at")] * 3
+    assert len(statements) == 3
+    for boundary in ("before", "after"):
+        assert file_store.list(session_id=_SID, **{boundary: "0" * 32}).data == []
+    if file_store._engine.dialect.name == "sqlite":
+        with file_store._engine.connect() as connection:
+            for statement, params in statements:
+                plan = str(
+                    connection.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, params).all()
+                )
+                assert "ix_files_session_id_created_at" in plan and "(created_at,id)" in plan, plan
+
+
+@pytest.mark.parametrize("order", ["asc", "desc"])
+@pytest.mark.parametrize("include_unscoped", [False, True])
+def test_list_cursors_remain_workspace_scoped(
+    file_store: SqlAlchemyFileStore,
+    monkeypatch: pytest.MonkeyPatch,
+    order: str,
+    include_unscoped: bool,
+) -> None:
+    monkeypatch.setattr("omnigent.stores.file_store.sqlalchemy_store.now_epoch", lambda: 1_000)
+    other_session = "bfcc6c068875253adf2f20bf30a19015"
+    files = [
+        file_store.create(f"f{i}.txt", i, session_id=session_id, file_id=f"{i:031x}a")
+        for i, session_id in enumerate(
+            (_SID, None, other_session, _SID, None, other_session, _SID), start=1
+        )
+    ]
+    with workspace_scope(42):
+        foreign = file_store.create("foreign.txt", 10, session_id=_SID)
+        file_store.create("collision.txt", 10, session_id=_SID, file_id=files[2].id)
+    visible = sorted(
+        [
+            item
+            for item in files
+            if item.session_id == _SID or (include_unscoped and item.session_id is None)
+        ],
+        key=lambda item: item.id,
+        reverse=order == "desc",
+    )
+    for cursor in files:
+        for boundary in ("after", "before"):
+            page = file_store.list(
+                session_id=_SID,
+                order=order,
+                include_unscoped=include_unscoped,
+                **{boundary: str(uuid.UUID(cursor.id)).upper()},
+            )
+            expect_lower = (boundary == "after") == (order == "desc")
+            assert page.data == [
+                item
+                for item in visible
+                if item.id != cursor.id and (item.id < cursor.id) == expect_lower
+            ]
+            assert page.has_more is False
+    for boundary in ("after", "before"):
+        assert file_store.list(session_id=_SID, **{boundary: foreign.id}).data == []
 
 
 def test_list_order_asc(file_store: SqlAlchemyFileStore) -> None:
@@ -337,3 +436,79 @@ def test_delete_all_for_session_returns_only_orphaned_blobs(
     # Deleting the fork finally orphans the shared blob.
     orphaned_after = file_store.delete_all_for_session(fork_session)
     assert set(orphaned_after) == {shared.blob_key}
+
+
+def test_delete_session_files_batch_bounds_each_transaction(
+    file_store: SqlAlchemyFileStore,
+) -> None:
+    """Each batch deletes at most *limit* rows and returns their blob keys, shared or not."""
+    src_session = "5f03c6b1d1ff7ec4a985a0d5b4a966b6"
+    fork_session = "b0f9bb9c7fa0a7fe5b17dc99d044819d"
+    shared, *solo = [file_store.create(f"f{i}.txt", 1, session_id=src_session) for i in range(3)]
+    file_store.create("f0.txt", 1, session_id=fork_session, blob_key=shared.blob_key)
+
+    batches = [file_store.delete_session_files_batch(src_session, limit=2) for _ in range(3)]
+
+    assert [deleted for deleted, _ in batches] == [2, 1, 0]
+    returned = sorted(key for _, keys in batches for key in keys)
+    assert returned == sorted([shared.id, *(f.id for f in solo)])
+    assert file_store.list(src_session).data == []
+    assert file_store.is_blob_key_orphaned(shared.id) is False
+    assert all(file_store.is_blob_key_orphaned(f.id) for f in solo)
+    with pytest.raises(ValueError):
+        file_store.delete_session_files_batch(src_session, limit=0)
+
+
+def _merge(file_store: SqlAlchemyFileStore, *args: Any, **kwargs: Any) -> StoredFile | None:
+    """Run the transaction-level merge helper in its own write transaction."""
+    return run_write_transaction(
+        file_store._session_immediate,
+        "merge_file_metadata",
+        lambda session: merge_file_metadata(session, *args, **kwargs),
+    )
+
+
+def test_merge_file_metadata_changes_one_nested_dict_of_a_session_file(
+    file_store: SqlAlchemyFileStore,
+) -> None:
+    """Merging keeps other keys and the session, drops ``None`` values, and checks size."""
+    session_id = "6a14d7c2e3a0f8b5c1d9e7f6a5b4c3d2"
+    other_session = "7b25e8d3f4b1a9c6d2e0f8a7b6c5d4e3"
+    saved = file_store.create(
+        "notes.md",
+        5,
+        session_id=session_id,
+        source_metadata={"factory": {"kind": "upload", "folder": "old"}, "width": 3},
+    )
+
+    moved = _merge(
+        file_store, saved.id, session_id, "factory", {"folder": "design/research"}, max_bytes=1_000
+    )
+    assert moved is not None and moved.session_id == session_id
+    assert moved.source_metadata == {
+        "factory": {"kind": "upload", "folder": "design/research"},
+        "width": 3,
+    }
+    top = _merge(file_store, saved.id, session_id, "factory", {"folder": None}, max_bytes=1_000)
+    assert top is not None and top.source_metadata == {"factory": {"kind": "upload"}, "width": 3}
+    assert file_store.get(saved.id) == top
+
+    # Another session's file, or a missing one, is left alone.
+    assert (
+        _merge(file_store, saved.id, other_session, "factory", {"folder": "x"}, max_bytes=1_000)
+        is None
+    )
+    assert (
+        _merge(
+            file_store,
+            "0017bdafc0b60ad65aff5ea44c8e294d",
+            session_id,
+            "factory",
+            {},
+            max_bytes=1_000,
+        )
+        is None
+    )
+    with pytest.raises(ValueError, match="too large"):
+        _merge(file_store, saved.id, session_id, "factory", {"folder": "x" * 100}, max_bytes=50)
+    assert file_store.get(saved.id) == top
