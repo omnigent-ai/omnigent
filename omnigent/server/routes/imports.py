@@ -1705,28 +1705,47 @@ def create_imports_router(
 
         max_saves = max(1, concurrency)
         loop = asyncio.get_running_loop()
-        # Each save task and the estimated memory of the session it holds.
-        in_flight: dict[asyncio.Task[ImportedSessionRef | None], int] = {}
+        # Each save task and the estimated memory of the session it holds. None when the save
+        # started while overlap was not allowed, so no estimate was taken.
+        in_flight: dict[asyncio.Task[ImportedSessionRef | None], int | None] = {}
+
+        def _overlap_allowed() -> bool:
+            """Whether a save may run beside the saves in flight right now.
+
+            The deployment must allow several saves, and the live import_concurrent_saves gate,
+            read at each admission, must be on. Turning the gate off admits nothing new beside
+            the saves already running.
+            """
+            return max_saves > 1 and import_concurrent_saves_enabled()
+
+        def _admission_cost(session: Any) -> int | None:
+            """A waiting session's estimated cost, taken only while a save may overlap.
+
+            None when overlap is not allowed, so no estimate is taken, and for a session still
+            undecoded (lazy), which counts as the most expensive.
+            """
+            if not _overlap_allowed() or isinstance(session, LazyImportSessionPayload):
+                return None
+            return _session_save_cost(session)
 
         def _may_start_save(cost: int | None) -> bool:
-            """Whether the waiting session may start a save now.
+            """Whether a waiting session may start a save now, given the saves in flight.
 
-            A save starts beside others only while the live import_concurrent_saves gate is
-            on, read at each such admission, so turning it off admits nothing new beside the
-            saves already running.
+            Nothing in flight admits it. Beside a save it needs overlap to be allowed and the
+            estimates to fit. A save that started with no estimate has an unknown cost, so
+            nothing joins it.
             """
             if not in_flight:
                 return True
-            return (
-                max_saves > 1
-                and import_concurrent_saves_enabled()
-                and _admits_save(in_flight.values(), cost)
-            )
+            known = [estimate for estimate in in_flight.values() if estimate is not None]
+            if not _overlap_allowed() or len(known) < len(in_flight):
+                return False
+            return _admits_save(known, cost)
 
         next_frame: asyncio.Task[Any] | None = None
-        # A session read but not yet admitted, and its cost (None: undecoded).
+        # A session read but not yet admitted. A lazy one is decoded only when it is about to
+        # start, so it is held undecoded until then.
         waiting_session: Any = None
-        waiting_cost: int | None = None
         # Reading more frames; ``stream_open`` stays set until the stream itself has
         # finished (ended or raised), which a deadline cut doesn't do.
         streaming = True
@@ -1741,15 +1760,23 @@ def create_imports_router(
         )
         try:
             while streaming or in_flight or waiting_session is not None:
-                if waiting_session is not None and _may_start_save(waiting_cost):
-                    session, waiting_session = waiting_session, None
+                if waiting_session is not None and _may_start_save(
+                    _admission_cost(waiting_session)
+                ):
+                    session = waiting_session
                     if isinstance(session, LazyImportSessionPayload):
+                        # Decoding runs off the loop, and the live gate can turn off while it does.
                         session = await asyncio.to_thread(session.take)
-                        if max_saves > 1:
-                            waiting_cost = _session_save_cost(session)
-                    # Copies this context (request, workspace, audit) like to_thread.
-                    save = loop.create_task(_import_one(session))
-                    in_flight[save] = waiting_cost or 0
+                    # Admission is checked again now the session is decoded. Nothing is awaited
+                    # between this check and the task, so no other save can be admitted in between.
+                    cost = _admission_cost(session)
+                    if _may_start_save(cost):
+                        waiting_session = None
+                        # Copies this context (request, workspace, audit) like to_thread.
+                        save = loop.create_task(_import_one(session))
+                        in_flight[save] = cost
+                    else:
+                        waiting_session = session
                 if (
                     streaming
                     and next_frame is None
@@ -1810,11 +1837,6 @@ def create_imports_router(
                     total = session["total"]
                     counts["total"] = total
                 waiting_session = session
-                waiting_cost = (
-                    None
-                    if isinstance(session, LazyImportSessionPayload) or max_saves == 1
-                    else _session_save_cost(session)
-                )
         finally:
             # An early exit leaves saves here; each cancelled save rolls back through
             # _persist_import's shielded path. Nothing is awaited, since this also runs

@@ -14,6 +14,7 @@ from unittest import mock
 
 from fastapi import FastAPI
 
+from omnigent.host import frames as frames_module
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
 from omnigent.server.feature_flags import Feature
@@ -181,6 +182,127 @@ class SaveMemoryBoundTest(ImportPatchTestCase):
         ):
             cost = imports_module._session_save_cost(session)
         assert cost == 2 * received + 1700
+
+
+class LiveOffAdmissionTest(ImportPatchTestCase):
+    def test_a_session_decoded_after_the_gate_turns_off_waits_for_the_save_beside_it(
+        self,
+    ) -> None:
+        # Sessions this small are streamed in chunks, so they arrive as lazy payloads.
+        self.setattr(frames_module, "IMPORT_SESSION_CHUNK_CHARS", 64)
+        first_saving = threading.Event()
+        second_decoded = threading.Event()
+        second_saving = threading.Event()
+        release_first = threading.Event()
+        log: list[tuple[str, str]] = []
+        lock = threading.Lock()
+        flags: set[Feature] = {Feature.IMPORT_CONCURRENT_SAVES}
+        takes = [0]
+
+        def on_append(_conversation_id: str, items: list[Any]) -> None:
+            label = items[0].data.content[0]["text"].split()[0]
+            with lock:
+                log.append(("start", label))
+            if label == "first":
+                first_saving.set()
+                release_first.wait(timeout=10)  # bounded, so a failing run cannot hang
+            if label == "second":
+                second_saving.set()
+            with lock:
+                log.append(("end", label))
+
+        original_take = LazyImportSessionPayload.take
+
+        def take(payload: LazyImportSessionPayload) -> dict[str, Any]:
+            takes[0] += 1
+            if takes[0] == 1:
+                return original_take(payload)
+            # The second session is decoded while the first one is saving, and the live
+            # gate turns off during that decode.
+            first_saving.wait(timeout=10)
+            flags.discard(Feature.IMPORT_CONCURRENT_SAVES)
+            try:
+                return original_take(payload)
+            finally:
+                second_decoded.set()
+
+        async def scenario() -> tuple[list[dict[str, Any]], bool]:
+            # A run of its own database, so an earlier run's sessions are not already there.
+            stores = ImportStores()
+            self.addCleanup(stores.close)
+            store = stores.conversation_store()
+            store.on_append = on_append
+            pair = TunnelPair()
+            app = imports_app(store, host_registry=pair.registry, host=host_record())
+            app.state.import_save_concurrency = lambda: 4
+            # The host reads the oldest session first, which is the last one listed here.
+            sessions = {
+                "s1": local_session("s1", text="second"),
+                "s0": local_session("s0", text="first"),
+            }
+            with (
+                serving_features(flags),
+                mock.patch.object(LazyImportSessionPayload, "take", take),
+                patch_local_sessions(sessions),
+            ):
+                async with pair:
+                    async with client(app) as http:
+                        request = asyncio.ensure_future(
+                            http.post("/v1/imports/local/stream", json=_body())
+                        )
+                        assert await asyncio.to_thread(second_decoded.wait, 10)
+                        # Bounded: the second save must not start while the first is held.
+                        second_started = await asyncio.to_thread(second_saving.wait, 1.0)
+                        release_first.set()
+                        response = await request
+            assert response.status_code == 200, response.text
+            return ndjson(response), second_started
+
+        events, second_started = asyncio.run(scenario())
+        assert second_started is False
+        assert log == [
+            ("start", "first"),
+            ("end", "first"),
+            ("start", "second"),
+            ("end", "second"),
+        ]
+        assert events[-1]["event"] == "done" and events[-1]["imported"] == 2
+
+
+class LiveOffEstimateTest(ImportPatchTestCase):
+    def test_once_the_gate_turns_off_mid_import_no_further_save_is_estimated(self) -> None:
+        # The gate is on when the import starts, so its deployment concurrency is read as 4.
+        flags: set[Feature] = {Feature.IMPORT_CONCURRENT_SAVES}
+        real_cost = imports_module._session_save_cost
+        estimates_before_off: list[int] = []
+        estimates_after_off: list[int] = []
+
+        def estimate(session: Any) -> int:
+            if Feature.IMPORT_CONCURRENT_SAVES in flags:
+                # The first estimate turns the gate off, so every later one is after live-off.
+                estimates_before_off.append(1)
+                flags.discard(Feature.IMPORT_CONCURRENT_SAVES)
+            else:
+                estimates_after_off.append(1)
+            return real_cost(session)
+
+        async def scenario() -> list[dict[str, Any]]:
+            pair = TunnelPair()
+            app = imports_app(self.new_store(), host_registry=pair.registry, host=host_record())
+            app.state.import_save_concurrency = lambda: 4
+            sessions = {f"s{i}": local_session(f"s{i}", text=f"t{i}") for i in range(3)}
+            with (
+                serving_features(flags),
+                mock.patch.object(imports_module, "_session_save_cost", side_effect=estimate),
+                patch_local_sessions(sessions),
+            ):
+                async with pair:
+                    return await _stream(app)
+
+        events = asyncio.run(scenario())
+        assert events[-1]["event"] == "done" and events[-1]["imported"] == 3
+        assert estimates_before_off
+        assert estimates_after_off == []
 
 
 class LazyPayloadTest(ImportPatchTestCase):
