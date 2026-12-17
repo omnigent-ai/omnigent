@@ -12797,6 +12797,8 @@ async def _evaluate_policy_with_fresh_engine(
     # Most tool calls meet no policy. Skip the engine build (a spawn-tree walk and
     # fresh label, state and usage reads) when none can fire, as
     # ``POST /policies/evaluate`` does; the check keeps the approval guards' tools.
+    # A spec that declares guardrail labels always takes the full build: it seeds their
+    # initial values and validates them there, and the shortcut does neither.
     if not await asyncio.to_thread(
         any_policies_apply,
         spec=spec,
@@ -12806,11 +12808,14 @@ async def _evaluate_policy_with_fresh_engine(
         phase=ctx.phase,
         tool_name=ctx.tool_name,
         conversation=conv,
-    ):
+    ) and not (spec.guardrails and spec.guardrails.labels):
         # With no policies the engine allows and writes nothing, so its state is unused.
         # The full build refuses a session deleted after the caller loaded it
-        # (builder's "disappeared" check); keep that one bounded existence read.
-        if await asyncio.to_thread(conversation_store.get_conversation, session_id) is None:
+        # (builder's "disappeared" check); keep that one existence read, loading no labels.
+        if (
+            await asyncio.to_thread(conversation_store.get_conversation, session_id, label_keys=())
+            is None
+        ):
             raise OmnigentError(
                 f"Conversation {session_id!r} disappeared while evaluating policy; "
                 "refusing to authorize from a stale snapshot.",
@@ -12821,7 +12826,7 @@ async def _evaluate_policy_with_fresh_engine(
             label_defs={},
             ask_timeout=0,
             conversation_id=session_id,
-            initial_labels=dict(conv.labels or {}),
+            initial_labels={},
             conversation_store=conversation_store,
             root_conversation_id=conv.root_conversation_id,
         )

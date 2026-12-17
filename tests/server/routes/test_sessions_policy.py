@@ -33,8 +33,9 @@ from omnigent.server.routes.sessions import (
 )
 from omnigent.server.schemas import SessionEventInput
 from omnigent.spec import AgentSpec
-from omnigent.spec.types import Phase, PolicySpec
+from omnigent.spec.types import GuardrailsSpec, LabelDef, Phase, PolicySpec
 from omnigent.stores.conversation_store import DeliveryClaim
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 
 
 @pytest.fixture(autouse=True)
@@ -235,7 +236,7 @@ async def test_no_policy_fast_path_refuses_a_session_deleted_after_it_was_loaded
 
     @dataclass
     class _DeletedConversationStore(_FakeConversationStore):
-        def get_conversation(self, conversation_id: str) -> None:
+        def get_conversation(self, conversation_id: str, **_kwargs: object) -> None:
             return None
 
     loaded = _FakeConversationStore().get_conversation("sess_deleted")
@@ -251,6 +252,34 @@ async def test_no_policy_fast_path_refuses_a_session_deleted_after_it_was_loaded
         )
     assert raised.value.code == ErrorCode.CONFLICT
 
+
+@pytest.mark.asyncio
+async def test_label_defaults_are_persisted_when_no_policy_applies(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A spec that declares label defaults still seeds them on the no-policy path."""
+    monkeypatch.setattr(orchestration, "any_policies_apply", lambda **_kwargs: False)
+    store = SqlAlchemyConversationStore(db_uri)
+    store.create_conversation(conversation_id=_LABELLED_SESSION, agent_id=_LABELLED_AGENT)
+    conv = store.get_conversation(_LABELLED_SESSION)
+    assert conv is not None
+    spec = AgentSpec(
+        spec_version=1,
+        name="test-agent",
+        guardrails=GuardrailsSpec(labels={"review_state": LabelDef(initial="pending")}),
+    )
+    ctx = EvaluationContext(phase=Phase.TOOL_CALL, content={}, tool_name="tool")
+
+    await _evaluate_policy_with_fresh_engine(_LABELLED_SESSION, spec, store, conv, ctx)
+
+    persisted = store.get_conversation(_LABELLED_SESSION)
+    assert persisted is not None
+    assert persisted.labels == {"review_state": "pending"}
+
+
+# The SQL store takes 32-char hex ids.
+_LABELLED_SESSION = "9f1c2e3d4a5b6c7d8e9f0a1b2c3d4e5f"
+_LABELLED_AGENT = "d8bcd98f49134936af9546041ce5a555"
 
 _CACHE_PATCH = "omnigent.server.routes.sessions.get_agent_cache"
 _ENGINE_PATCH = "omnigent.server.routes.sessions.build_policy_engine"
