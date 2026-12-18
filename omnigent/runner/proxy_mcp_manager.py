@@ -22,10 +22,11 @@ When to use each implementation:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 from time import monotonic
@@ -42,7 +43,7 @@ from omnigent.runner.mcp_execution_registry import (
     RUNNER_MCP_EXECUTION_DETACHED_CODE,
     McpExecutionRegistry,
 )
-from omnigent.runner.mcp_manager import McpSchemasResult
+from omnigent.runner.mcp_manager import McpSchemasResult, compute_spec_hash
 from omnigent.runner.tool_dispatch import MCP_PROXY_CALL_TIMEOUT_S
 from omnigent.runtime.tool_call_deadline import cover_tool_call_deadline
 from omnigent.spec.types import AgentSpec
@@ -147,6 +148,62 @@ def _json_object_list(value: object) -> list[_JsonObject]:
 _PROXY_RATE_LIMIT_BUDGET_S = 60.0
 
 
+# Long enough for a turn's relay and turn passes to share one listing; short enough
+# that a changed tool list or policy shows up within a minute.
+_DISCOVERY_REUSE_S = 60.0
+
+_DiscoveryKey = tuple[str, str, str | None]
+
+
+class McpDiscoveryCache:
+    """Share each session route's ``tools/list`` between overlapping and recent passes.
+
+    Only successful listings are reused, so an unavailable service is retried by the
+    next pass.
+
+    :param reuse_s: Seconds a successful listing is reused, e.g. ``60.0``.
+    """
+
+    def __init__(self, reuse_s: float = _DISCOVERY_REUSE_S) -> None:
+        self._reuse_s = reuse_s
+        self._listed: dict[_DiscoveryKey, tuple[float, McpSchemasResult]] = {}
+        self._pending: dict[_DiscoveryKey, asyncio.Future[McpSchemasResult]] = {}
+
+    async def listing(
+        self, key: _DiscoveryKey, list_route: Callable[[], Awaitable[McpSchemasResult]]
+    ) -> McpSchemasResult:
+        """Return a recent listing for *key*, join one in flight, or start *list_route*."""
+        listed = self._listed.get(key)
+        if listed is not None and monotonic() - listed[0] < self._reuse_s:
+            return listed[1]
+        pending = self._pending.get(key)
+        if pending is None:
+            pending = asyncio.ensure_future(list_route())
+            self._pending[key] = pending
+            pending.add_done_callback(lambda done: self._settle(key, done))
+        # A cancelled caller must not cancel the listing other callers are waiting for.
+        return await asyncio.shield(pending)
+
+    def _settle(self, key: _DiscoveryKey, done: asyncio.Future[McpSchemasResult]) -> None:
+        if self._pending.get(key) is not done:
+            return
+        del self._pending[key]
+        if done.cancelled() or done.exception() is not None or done.result().failures:
+            return
+        now = monotonic()
+        self._listed = {
+            listed_key: listed
+            for listed_key, listed in self._listed.items()
+            if now - listed[0] < self._reuse_s
+        }
+        self._listed[key] = (now, done.result())
+
+    def forget(self, session_id: str) -> None:
+        """Drop a session's listings, including any still in flight, e.g. on delete."""
+        self._listed = {key: v for key, v in self._listed.items() if key[0] != session_id}
+        self._pending = {key: v for key, v in self._pending.items() if key[0] != session_id}
+
+
 @dataclass(frozen=True)
 class McpTurnContext:
     """The response and persisted input that opened it, captured before dispatch."""
@@ -197,6 +254,7 @@ class ProxyMcpManager:
         reattach_client_factory: Callable[[], httpx.AsyncClient] | None = None,
         compaction_admission_guard: Callable[[], bool] | None = None,
         turn_context: McpTurnContext | None = None,
+        discovery_cache: McpDiscoveryCache | None = None,
     ) -> None:
         """Create a proxy manager bound to one session.
 
@@ -215,6 +273,8 @@ class ProxyMcpManager:
         :param compaction_admission_guard: Check the originating request after policy
             evaluation, before a deferred self-compaction request is admitted.
         :param turn_context: Immutable opening input identity, retained across retries.
+        :param discovery_cache: Shares ``schemas_for`` listings with the session's
+            other discovery callers; ``None`` lists every route on each pass.
         """
         self._session_id = session_id
         self._omnigent_client = ap_client
@@ -223,6 +283,7 @@ class ProxyMcpManager:
         self._reattach_client_factory = reattach_client_factory
         self._compaction_admission_guard = compaction_admission_guard
         self._turn_context = turn_context
+        self._discovery_cache = discovery_cache
         self._registry_services: set[str] = set()
 
     @property
@@ -246,8 +307,20 @@ class ProxyMcpManager:
         # The whole pass waits out a rate limit for one budget, so a sustained limit can't
         # hold up turn start once per service. Past it, a refused list fails open at once.
         deadline = monotonic() + _PROXY_RATE_LIMIT_BUDGET_S
-        for service in routes:
-            result = await self._schemas_at(service, budget_s=deadline - monotonic())
+        cache = self._discovery_cache
+        spec_hash = compute_spec_hash(list(spec.mcp_servers)) if cache is not None else ""
+
+        async def list_route(service: str | None) -> McpSchemasResult:
+            budget_s = deadline - monotonic()
+            if cache is None:
+                return await self._schemas_at(service, budget_s=budget_s)
+            return await cache.listing(
+                (self._session_id, spec_hash, service),
+                lambda: self._schemas_at(service, budget_s=budget_s),
+            )
+
+        results = await asyncio.gather(*(list_route(service) for service in routes))
+        for service, result in zip(routes, results, strict=True):
             for schema in result.schemas:
                 name = schema.get("name")
                 if not isinstance(name, str):
