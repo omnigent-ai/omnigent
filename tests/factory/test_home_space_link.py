@@ -5,7 +5,9 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+import sqlalchemy as sa
 
+from omnigent.db.utils import get_or_create_engine
 from omnigent.errors import OmnigentError
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.home_space import link_home_space
@@ -13,7 +15,7 @@ from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore, fa
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.server.accounts_store import SqlAlchemyAccountStore
-from omnigent.server.auth import LEVEL_MANAGE
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE
 from omnigent.spaces.access import account_space_registration
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
@@ -120,3 +122,63 @@ def test_only_a_space_of_the_owners_current_registration_links(
     assert _linked(runtime, project_id) is None
     _link(runtime, project_id, owner, spaces, current.id, registration)
     assert _linked(runtime, project_id) == current.id
+
+
+def test_a_change_the_owner_commits_before_the_write_is_what_gets_replaced(
+    db_uri: str, runtime: FactoryRuntime, spaces: LocalSpaceStore
+) -> None:
+    """A project read while A was linked, then the owner's own change to B: the receipt
+    names B, the Space the write actually replaced."""
+    project_id = _project(db_uri, OWNER)
+    first, owner_pick, chosen = (_space(spaces, name, owner=OWNER) for name in "abc")
+    settings = SqlAlchemyFactorySettingsStore(db_uri)
+    settings.update(project_id, actor_user_id=OWNER, changes={"home_space_id": first})
+    stale = runtime.project(project_id)
+    settings.update(project_id, actor_user_id=OWNER, changes={"home_space_id": owner_pick})
+    caller = FactoryCaller(
+        user_id=OWNER, project=stale, level=LEVEL_MANAGE, source_session_id=uuid.uuid4().hex
+    )
+    result = link_home_space(
+        runtime,
+        caller,
+        stale,
+        space_id=chosen,
+        space_store=spaces,
+        spaces_on=True,
+        registration=None,
+    )
+    assert result["previous_home_space_id"] == owner_pick
+    assert _linked(runtime, project_id) == chosen
+
+
+def test_a_project_others_can_edit_is_refused(
+    db_uri: str, runtime: FactoryRuntime, spaces: LocalSpaceStore
+) -> None:
+    project_id = _project(db_uri, OWNER)
+    project = runtime.project(project_id)
+    assert project is not None
+    SqlProjectShareProvider(db_uri).grant(project, "bob@example.test", LEVEL_EDIT, actor=OWNER)
+    with pytest.raises(OmnigentError, match="others can edit"):
+        _link(runtime, project_id, OWNER, spaces, _space(spaces, owner=OWNER), None)
+    assert _linked(runtime, project_id) is None
+
+
+def test_a_failed_grant_read_refuses(
+    db_uri: str, runtime: FactoryRuntime, spaces: LocalSpaceStore
+) -> None:
+    """The database fails when the real sharing provider reads grants."""
+    project_id = _project(db_uri, OWNER)
+    space = _space(spaces, owner=OWNER)
+    engine = get_or_create_engine(db_uri)
+
+    def fail_grant_reads(_conn: object, _cursor: object, statement: str, *_rest: object) -> None:
+        if "project_shares" in statement:
+            raise RuntimeError("database unavailable")
+
+    sa.event.listen(engine, "before_cursor_execute", fail_grant_reads)
+    try:
+        with pytest.raises(OmnigentError, match="couldn't be checked"):
+            _link(runtime, project_id, OWNER, spaces, space, None)
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", fail_grant_reads)
+    assert _linked(runtime, project_id) is None

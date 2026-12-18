@@ -8,16 +8,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-import sqlalchemy as sa
 
 from omnigent import debug_logging as dl
-from omnigent.db.utils import get_or_create_engine
-from omnigent.factory.access import FactoryCaller
-from omnigent.factory.home_space import link_home_space
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, ROUTER_SETTING
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore, factory_settings
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
+from omnigent.server.auth import LEVEL_READ
 from omnigent.spaces.documents import ImmutableDocumentStore, StoreLimits
 from omnigent.stores.conversation_store import SIDE_CHAT_SOURCE_LABEL_KEY
 from omnigent.stores.space_store.local import LocalSpaceStore
@@ -141,39 +137,6 @@ async def test_the_lead_links_and_replaces_the_owners_published_space_and_the_ca
     assert {a["source_session_id"] for a in audited} == {lead[ORCHESTRATION_SOURCE_HEADER]}
 
 
-async def test_a_change_the_owner_commits_before_the_write_is_what_gets_replaced(
-    client_for: Any,  # noqa: F811
-    db_uri: str,
-    tmp_path: Path,
-) -> None:
-    """A project read while A was linked, then the owner's own change to B: the receipt
-    names B, the Space the write actually replaced."""
-    client, project_id, lead, store = await _lead_with_spaces(client_for, db_uri, tmp_path)
-    first, owner_pick, chosen = _space(store, "a"), _space(store, "b"), _space(store, "c")
-    factory = client._transport.app.state.factory
-    settings = SqlAlchemyFactorySettingsStore(db_uri)
-    settings.update(project_id, actor_user_id=ALICE, changes={"home_space_id": first})
-    stale = factory.project(project_id)
-    settings.update(project_id, actor_user_id=ALICE, changes={"home_space_id": owner_pick})
-    caller = FactoryCaller(
-        user_id=ALICE,
-        project=stale,
-        level=LEVEL_MANAGE,
-        source_session_id=lead[ORCHESTRATION_SOURCE_HEADER],
-    )
-    result = link_home_space(
-        factory,
-        caller,
-        stale,
-        space_id=chosen,
-        space_store=store,
-        spaces_on=True,
-        registration=None,
-    )
-    assert result["previous_home_space_id"] == owner_pick
-    assert _linked(client, project_id) == chosen
-
-
 async def test_the_call_reads_the_project_once_before_the_locked_write(
     client_for: Any,  # noqa: F811
     db_uri: str,
@@ -255,44 +218,6 @@ async def test_the_person_the_session_acts_for_must_be_the_owner(
     _as(db_uri, lead, BOB)
     failed, message = await _call(client, lead, "home_space_set", parse_json=False, space_id=space)
     assert failed, message
-    assert _linked(client, project) is None
-
-
-async def test_a_project_others_can_edit_is_refused(
-    client_for: Any,  # noqa: F811
-    db_uri: str,
-    tmp_path: Path,
-) -> None:
-    client, project, lead, store = await _lead_with_spaces(client_for, db_uri, tmp_path)
-    space = _space(store)
-    _share(db_uri, project, LEVEL_EDIT)
-    failed, message = await _call(client, lead, "home_space_set", parse_json=False, space_id=space)
-    assert failed and "others can edit" in message, message
-    assert _linked(client, project) is None
-
-
-async def test_a_failed_grant_read_refuses(
-    client_for: Any,  # noqa: F811
-    db_uri: str,
-    tmp_path: Path,
-) -> None:
-    """The database fails when the real sharing provider reads grants."""
-    client, project, lead, store = await _lead_with_spaces(client_for, db_uri, tmp_path)
-    space = _space(store)
-    engine = get_or_create_engine(db_uri)
-
-    def fail_grant_reads(_conn: Any, _cursor: Any, statement: str, *_rest: Any) -> None:
-        if "project_shares" in statement:
-            raise RuntimeError("database unavailable")
-
-    sa.event.listen(engine, "before_cursor_execute", fail_grant_reads)
-    try:
-        failed, message = await _call(
-            client, lead, "home_space_set", parse_json=False, space_id=space
-        )
-    finally:
-        sa.event.remove(engine, "before_cursor_execute", fail_grant_reads)
-    assert failed and "couldn't be checked" in message, message
     assert _linked(client, project) is None
 
 

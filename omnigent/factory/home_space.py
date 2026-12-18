@@ -65,6 +65,8 @@ def link_home_space(
         raise _refused("Spaces aren't available here")
     if home_space_id_or_none(space_id) is None:
         raise OmnigentError("space_id must be a space id", code=ErrorCode.INVALID_INPUT)
+    # Before the lock on purpose: Home stays owner-only and linking grants no access to the
+    # Space, so a grant landing in the window only links the owner's own Space.
     try:
         shared = factory.project_has_other_editors(project)
     except Exception as exc:
