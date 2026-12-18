@@ -15,10 +15,11 @@ const {
 
 /** A connection whose Chrome side is `chrome`: `sent()` parses what the app wrote, `write` feeds bytes back. */
 function pipePair(options = {}) {
-  const toChrome = new PassThrough();
+  const toChrome = new PassThrough(options.toChrome);
   const fromChrome = new PassThrough();
   const written = [];
-  toChrome.on("data", (chunk) => written.push(chunk));
+  // `reading: false` stands in for a Chrome that stopped reading its pipe.
+  if (options.reading !== false) toChrome.on("data", (chunk) => written.push(chunk));
   const transport = createPipeTransport({
     writable: toChrome,
     readable: fromChrome,
@@ -37,7 +38,7 @@ function pipePair(options = {}) {
     send: (message) => fromChrome.write(`${JSON.stringify(message)}\0`),
     end: () => fromChrome.end(),
   };
-  return { connection, transport, chrome };
+  return { connection, transport, chrome, toChrome, fromChrome };
 }
 
 const tick = () =>
@@ -240,6 +241,137 @@ describe("macChromeCdp — page sessions", () => {
     chrome.send({ id: 2, result: {} });
     await detaching;
     assert.equal(session.isAttached(), false);
+    connection.close();
+  });
+});
+
+describe("macChromeCdp — framing edge cases", () => {
+  it("delivers nothing more once a listener closes the transport on a message spanning chunks", async () => {
+    const toChrome = new PassThrough();
+    const fromChrome = new PassThrough();
+    const transport = createPipeTransport({ writable: toChrome, readable: fromChrome });
+    const received = [];
+    transport.onMessage((text) => {
+      received.push(text);
+      transport.close();
+    });
+    fromChrome.write("A-first-");
+    await tick();
+    fromChrome.write("half\0B\0");
+    await tick();
+    assert.deepEqual(received, ["A-first-half"]);
+  });
+
+  it("enforces the size cap on the chunk that ends a message", async () => {
+    const { connection, chrome } = pipePair({ transport: { maxMessageBytes: 16 } });
+    const pending = connection.send("Big");
+    chrome.write("x".repeat(10));
+    await tick();
+    chrome.write(`${"x".repeat(10)}\0`);
+    await assert.rejects(pending, /oversized DevTools message/);
+  });
+
+  it("enforces the size cap on a whole message inside one chunk", async () => {
+    const { connection, chrome } = pipePair({ transport: { maxMessageBytes: 16 } });
+    const pending = connection.send("Big");
+    chrome.write(`${"x".repeat(32)}\0`);
+    await assert.rejects(pending, /oversized DevTools message/);
+  });
+
+  it("destroys both streams when Chrome ends the pipe", async () => {
+    const { connection, chrome, toChrome, fromChrome } = pipePair();
+    const closed = new Promise((resolve) => {
+      connection.once("close", resolve);
+    });
+    chrome.end();
+    await closed;
+    assert.equal(toChrome.destroyed, true);
+    assert.equal(fromChrome.destroyed, true);
+  });
+
+  it("fails a command instead of queuing without bound behind a Chrome that stopped reading", async () => {
+    const { connection } = pipePair({
+      reading: false,
+      toChrome: { highWaterMark: 16 },
+      transport: { maxWriteBufferBytes: 64 },
+    });
+    connection.send("First.command", { padding: "x".repeat(100) }).catch(() => {});
+    await assert.rejects(connection.send("Second.command"), /not reading its DevTools pipe/);
+    connection.close();
+  });
+});
+
+describe("macChromeCdp — session edge cases", () => {
+  async function attachedSession() {
+    const pair = pipePair();
+    const attaching = pair.connection.attachToTarget("T1");
+    await tick();
+    pair.chrome.send({ id: 1, result: { sessionId: "S1" } });
+    return { ...pair, session: await attaching };
+  }
+
+  it("still delivers replies and closes when a detach listener throws", async () => {
+    const { connection, chrome, session } = await attachedSession();
+    session.on("detach", () => {
+      throw new Error("listener bug");
+    });
+    const pending = connection.send("After.detach");
+    // The detach event and the reply in one chunk.
+    chrome.write(
+      `${JSON.stringify({ method: "Target.detachedFromTarget", params: { sessionId: "S1" } })}\0${JSON.stringify({ id: 2, result: { ok: true } })}\0`,
+    );
+    assert.deepEqual(await pending, { ok: true });
+    const closed = new Promise((resolve) => {
+      connection.once("close", resolve);
+    });
+    chrome.end();
+    assert.match(await closed, /closed its DevTools pipe/);
+  });
+
+  it("refuses a session Chrome dropped before its attach reply was handled", async () => {
+    const { connection, chrome } = pipePair();
+    const attaching = connection.attachToTarget("T1");
+    await tick();
+    chrome.write(
+      `${JSON.stringify({ method: "Target.detachedFromTarget", params: { sessionId: "S9" } })}\0${JSON.stringify({ id: 1, result: { sessionId: "S9" } })}\0`,
+    );
+    await assert.rejects(attaching, new RegExp(PAGE_SESSION_GONE_ERROR));
+    assert.equal(connection.sessions.size, 0);
+    connection.close();
+  });
+
+  it("takes Electron's sessionId as sendCommand's third argument, limited to this page's sessions", async () => {
+    const { connection, chrome, session } = await attachedSession();
+    session.sendCommand("Page.reload", {}, "S1").catch(() => {});
+    await tick();
+    assert.equal(chrome.sent().at(-1).sessionId, "S1");
+    await assert.rejects(
+      session.sendCommand("Page.reload", {}, "OTHER"),
+      /does not belong to this page/,
+    );
+
+    // A child session this page attached (an iframe) is addressable, and its events reach the page.
+    const events = [];
+    session.on("message", (_event, method, _params, sessionId) => events.push([method, sessionId]));
+    chrome.send({
+      method: "Target.attachedToTarget",
+      params: { sessionId: "CHILD", targetInfo: { type: "iframe" } },
+      sessionId: "S1",
+    });
+    chrome.send({ method: "Runtime.executionContextCreated", params: {}, sessionId: "CHILD" });
+    await tick();
+    assert.deepEqual(events, [
+      ["Target.attachedToTarget", "S1"],
+      ["Runtime.executionContextCreated", "CHILD"],
+    ]);
+    session.sendCommand("Runtime.enable", {}, "CHILD").catch(() => {});
+    await tick();
+    assert.equal(chrome.sent().at(-1).sessionId, "CHILD");
+
+    chrome.send({ method: "Target.detachedFromTarget", params: { sessionId: "CHILD" } });
+    await tick();
+    assert.equal(session.isAttached(), true, "a child detaching leaves the page attached");
+    await assert.rejects(session.sendCommand("Runtime.enable", {}, "CHILD"), /does not belong/);
     connection.close();
   });
 });

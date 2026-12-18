@@ -10,7 +10,11 @@ const { EventEmitter } = require("node:events");
 const DEFAULT_COMMAND_TIMEOUT_MS = 30000;
 // A full-page PNG at 2x can run to tens of MB of base64; a frame larger than this is garbage.
 const MAX_PIPE_MESSAGE_BYTES = 256 * 1024 * 1024;
+// Chrome drains commands as fast as it reads them; a backlog this large means it stopped reading.
+const MAX_PIPE_WRITE_BUFFER_BYTES = 64 * 1024 * 1024;
 const PAGE_SESSION_GONE_ERROR = "The page's debugging session has ended";
+// Sessions Chrome dropped before their attach reply was handled; bounded, as only a race fills it.
+const MAX_EARLY_DETACHES = 64;
 
 class CdpError extends Error {
   constructor(method, error) {
@@ -22,14 +26,28 @@ class CdpError extends Error {
   }
 }
 
+// Listener faults must not stop the reader, the other listeners or the lifecycle that emitted them.
+function emitSafely(emitter, event, ...args) {
+  try {
+    emitter.emit(event, ...args);
+  } catch {
+    /* a listener's own bug */
+  }
+}
+
 /**
  * Frame CDP messages over Chrome's debugging pipe: Chrome reads commands from
  * `writable` (its fd 3) and writes replies and events to `readable` (its fd 4).
  *
  * @param {{ writable: import("node:stream").Writable, readable: import("node:stream").Readable,
- *   maxMessageBytes?: number }} pipe
+ *   maxMessageBytes?: number, maxWriteBufferBytes?: number }} pipe
  */
-function createPipeTransport({ writable, readable, maxMessageBytes = MAX_PIPE_MESSAGE_BYTES }) {
+function createPipeTransport({
+  writable,
+  readable,
+  maxMessageBytes = MAX_PIPE_MESSAGE_BYTES,
+  maxWriteBufferBytes = MAX_PIPE_WRITE_BUFFER_BYTES,
+}) {
   const messageListeners = [];
   const closeListeners = [];
   let pending = [];
@@ -37,44 +55,64 @@ function createPipeTransport({ writable, readable, maxMessageBytes = MAX_PIPE_ME
   let closed = false;
 
   const deliver = (text) => {
-    for (const listener of messageListeners) listener(text);
+    for (const listener of messageListeners) {
+      if (closed) return;
+      listener(text);
+    }
   };
   const finish = (reason) => {
     if (closed) return;
     closed = true;
     pending = [];
+    pendingBytes = 0;
     readable.removeListener("data", onData);
+    // Whatever ended the transport, release both ends of the pipe.
+    writable.destroy();
+    readable.destroy();
     for (const listener of closeListeners) listener(reason);
   };
+  const oversized = () => finish("Chrome sent an oversized DevTools message");
+
   // Split on NUL bytes without copying whole chunks: only a message spanning chunks is concatenated.
   function onData(chunk) {
+    if (closed) return;
     let start = 0;
     let end = chunk.indexOf(0);
     if (end === -1) {
       pending.push(chunk);
       pendingBytes += chunk.length;
-      if (pendingBytes > maxMessageBytes) finish("Chrome sent an oversized DevTools message");
+      if (pendingBytes > maxMessageBytes) oversized();
       return;
     }
     if (pending.length > 0) {
+      if (pendingBytes + end > maxMessageBytes) {
+        oversized();
+        return;
+      }
       pending.push(chunk.subarray(0, end));
       const message = Buffer.concat(pending).toString("utf8");
       pending = [];
       pendingBytes = 0;
       deliver(message);
+      if (closed) return;
       start = end + 1;
       end = chunk.indexOf(0, start);
     }
     while (end !== -1) {
+      if (end - start > maxMessageBytes) {
+        oversized();
+        return;
+      }
       deliver(chunk.toString("utf8", start, end));
       // A listener may have closed the transport.
       if (closed) return;
       start = end + 1;
       end = chunk.indexOf(0, start);
     }
-    if (start < chunk.length && !closed) {
+    if (start < chunk.length) {
       pending.push(chunk.subarray(start));
       pendingBytes = chunk.length - start;
+      if (pendingBytes > maxMessageBytes) oversized();
     }
   }
 
@@ -87,13 +125,14 @@ function createPipeTransport({ writable, readable, maxMessageBytes = MAX_PIPE_ME
   return {
     send(text) {
       if (closed) throw new Error("The DevTools pipe is closed");
+      // Fail the command rather than queue without bound behind a Chrome that stopped reading.
+      if (writable.writableLength > maxWriteBufferBytes) {
+        throw new Error("Chrome is not reading its DevTools pipe");
+      }
       writable.write(`${text}\0`);
     },
     close() {
-      if (closed) return;
       finish("closed");
-      writable.destroy();
-      readable.destroy();
     },
     onMessage(listener) {
       messageListeners.push(listener);
@@ -106,10 +145,12 @@ function createPipeTransport({ writable, readable, maxMessageBytes = MAX_PIPE_ME
 }
 
 /**
- * One attached page target, shaped like Electron's `webContents.debugger` so
- * `browserInput.js` and `agentBrowserActions.js` can drive it unchanged:
- * `sendCommand`, `on("message", (event, method, params, sessionId))`,
+ * One attached page target, with the debugger surface of Electron's
+ * `webContents.debugger`: `sendCommand(method, params, sessionId?)`,
+ * `on("message", (event, method, params, sessionId))`,
  * `on("detach", (event, reason))`, `isAttached`, `attach` and `detach`.
+ * `browserInput.js` and `agentBrowserActions.js` take a webContents, so they
+ * also need a webContents facade (page scripts, navigation events) around it.
  */
 class CdpPageSession extends EventEmitter {
   constructor(connection, sessionId, targetId) {
@@ -118,12 +159,18 @@ class CdpPageSession extends EventEmitter {
     this.sessionId = sessionId;
     this.targetId = targetId;
     this.attached = true;
+    // Sessions this page attached itself (iframes, workers), which `sendCommand` may address.
+    this.childSessions = new Set();
   }
 
-  sendCommand(method, params = {}, options) {
+  /** As in Electron, `sessionId` names one of this page's child sessions; it defaults to the page. */
+  sendCommand(method, params = {}, sessionId) {
     if (!this.attached) return Promise.reject(new Error(PAGE_SESSION_GONE_ERROR));
-    const timeoutMs = options && typeof options === "object" ? options.timeoutMs : undefined;
-    return this.connection.send(method, params, { sessionId: this.sessionId, timeoutMs });
+    const target = sessionId || this.sessionId;
+    if (target !== this.sessionId && !this.childSessions.has(target)) {
+      return Promise.reject(new Error(`Session ${target} does not belong to this page`));
+    }
+    return this.connection.send(method, params, { sessionId: target });
   }
 
   isAttached() {
@@ -148,7 +195,9 @@ class CdpPageSession extends EventEmitter {
     if (!this.attached) return;
     this.attached = false;
     this.connection.sessions.delete(this.sessionId);
-    this.emit("detach", {}, reason);
+    for (const child of this.childSessions) this.connection.childOwners.delete(child);
+    this.childSessions.clear();
+    emitSafely(this, "detach", {}, reason);
   }
 }
 
@@ -164,6 +213,9 @@ class CdpConnection extends EventEmitter {
     this.nextId = 1;
     this.pending = new Map();
     this.sessions = new Map();
+    // Child session id → the page session that owns it.
+    this.childOwners = new Map();
+    this.earlyDetaches = new Set();
     this.closed = false;
     this.closeReason = null;
     transport.onMessage((text) => this.receive(text));
@@ -199,9 +251,10 @@ class CdpConnection extends EventEmitter {
   /** Attach to a page target with a flattened session on this connection. */
   async attachToTarget(targetId) {
     const { sessionId } = await this.send("Target.attachToTarget", { targetId, flatten: true });
-    // The target may have closed between the reply and now.
-    const existing = this.sessions.get(sessionId);
-    if (existing) return existing;
+    // Chrome may drop the session (the tab closed) before this reply was handled.
+    if (this.earlyDetaches.delete(sessionId) || this.closed) {
+      throw new Error(PAGE_SESSION_GONE_ERROR);
+    }
     const session = new CdpPageSession(this, sessionId, targetId);
     this.sessions.set(sessionId, session);
     return session;
@@ -226,22 +279,34 @@ class CdpConnection extends EventEmitter {
     }
     if (typeof message.method !== "string") return;
     const { method, params = {}, sessionId } = message;
-    // Listener faults must not stop the reader or the other listeners.
-    try {
-      this.emit("event", method, params, sessionId);
-    } catch {
-      /* a listener's own bug */
+    emitSafely(this, "event", method, params, sessionId);
+    const owner = sessionId
+      ? (this.sessions.get(sessionId) ?? this.childOwners.get(sessionId))
+      : null;
+    if (owner) emitSafely(owner, "message", {}, method, params, sessionId);
+    if (method === "Target.attachedToTarget" && owner && params.sessionId) {
+      owner.childSessions.add(params.sessionId);
+      this.childOwners.set(params.sessionId, owner);
+    } else if (method === "Target.detachedFromTarget" && params.sessionId) {
+      this.dropSession(params.sessionId);
     }
-    const session = sessionId ? this.sessions.get(sessionId) : null;
-    if (session) {
-      try {
-        session.emit("message", {}, method, params, sessionId);
-      } catch {
-        /* a listener's own bug */
-      }
+  }
+
+  dropSession(sessionId) {
+    const page = this.sessions.get(sessionId);
+    if (page) {
+      page.markDetached("target_closed");
+      return;
     }
-    if (method === "Target.detachedFromTarget") {
-      this.sessions.get(params.sessionId)?.markDetached("target_closed");
+    const owner = this.childOwners.get(sessionId);
+    if (owner) {
+      owner.childSessions.delete(sessionId);
+      this.childOwners.delete(sessionId);
+      return;
+    }
+    this.earlyDetaches.add(sessionId);
+    if (this.earlyDetaches.size > MAX_EARLY_DETACHES) {
+      this.earlyDetaches.delete(this.earlyDetaches.values().next().value);
     }
   }
 
@@ -255,7 +320,7 @@ class CdpConnection extends EventEmitter {
     }
     this.pending.clear();
     for (const session of [...this.sessions.values()]) session.markDetached("chrome_exited");
-    this.emit("close", reason);
+    emitSafely(this, "close", reason);
   }
 
   close() {
