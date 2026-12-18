@@ -1,3 +1,4 @@
+// Guards Reply on a project Home space: its quote reaches the space session's own draft there.
 import { act, cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { queueSpaceComposerQuote, resetSpaceComposerQuotes } from "@/lib/spaceComposerQuotes";

@@ -28,6 +28,7 @@ import {
   type SpaceComposerScrollBudget,
   useSpaceComposerDock,
 } from "@/lib/spaceComposerDock";
+import { Link } from "@/lib/routing";
 import { exitSpaceRailFullScreen, useSpaceRailRequest } from "@/lib/spaceRailTabs";
 import { cn } from "@/lib/utils";
 import { useSessionControlSlotRef } from "@/shell/MobileHeaderControlsSlot";
@@ -110,9 +111,20 @@ export function HostedSpaceComposerPopover({
   areaRef: RefObject<HTMLElement | null>;
   Composer: HostedSpaceComposer;
 }) {
-  const sessionId = useSpaceComposerDock((state) =>
-    state.open && state.spaceId === spaceId ? state.sessionId : null,
+  // The session it last opened for, kept while closed so a failed send can bring it back.
+  const dockSession = useSpaceComposerDock((state) =>
+    state.spaceId === spaceId ? state.sessionId : null,
   );
+  const open = useSpaceComposerDock((state) => state.open && state.spaceId === spaceId);
+  // Sending closes the popover before an upload can fail; a failure opens it again, with its notice.
+  const failures = useConversationEntryState(dockSession).failedUploads.length;
+  const knownFailures = useRef(failures);
+  useEffect(() => {
+    if (dockSession !== null && failures > knownFailures.current) {
+      reopenSpaceComposerDock(dockSession, spaceId);
+    }
+    knownFailures.current = failures;
+  }, [dockSession, failures, spaceId]);
   // Leaving the page while it's open closes it, after a tick, as the session popover does.
   useEffect(
     () => () => {
@@ -122,11 +134,21 @@ export function HostedSpaceComposerPopover({
     },
     [spaceId],
   );
-  if (sessionId === null) return null;
+  if (!open || dockSession === null) return null;
+  const sessionId = dockSession;
   return (
     <PopoverFrame
       sessionId={sessionId}
       areaRef={areaRef}
+      // Its Retry and Remove are in the session's transcript.
+      retryAction={
+        <Link
+          to={`/c/${sessionId}`}
+          className="font-medium text-destructive underline-offset-4 hover:underline"
+        >
+          Open session to retry
+        </Link>
+      }
       headerAction={
         <Button
           type="button"
@@ -167,10 +189,13 @@ function PopoverFrame({
   sessionId,
   areaRef,
   headerAction,
+  retryAction,
   children,
 }: {
   sessionId: string;
   areaRef: RefObject<HTMLElement | null>;
+  /** Replaces Leave full screen to retry, for a send that couldn't upload. */
+  retryAction?: ReactNode;
   /** Replaces the Exit full screen button, for a space shown outside a session. */
   headerAction?: ReactNode;
   /** The composer to hold; without it, the session page renders its own into the body. */
@@ -180,9 +205,7 @@ function PopoverFrame({
   const isMobile = useIsMobileViewport();
   // On iOS the docked keyboard covers the bottom of the layout; the sheet sits above it.
   const keyboardInset = useIOSNativeKeyboardInset(isMobile);
-  // A held composer shows its own send failures.
-  const parked =
-    useConversationEntryState(sessionId).failedUploads.length > 0 && children === undefined;
+  const parked = useConversationEntryState(sessionId).failedUploads.length > 0;
   const frameRef = useRef<HTMLDivElement>(null);
   const [area, setArea] = useState({ width: 0, height: 0 });
   const [size, setSize] = useState({ width: WIDTH, height: 0 });
@@ -320,16 +343,18 @@ function PopoverFrame({
           {parked ? (
             <span role="alert" className="text-destructive">
               Couldn’t send a message ·{" "}
-              <Button
-                type="button"
-                variant="link"
-                size="xs"
-                className="h-auto p-0 text-destructive"
-                componentId="spaces.composer_popover.retry_after_exit"
-                onClick={() => exitSpaceRailFullScreen(sessionId)}
-              >
-                Leave full screen to retry
-              </Button>
+              {retryAction ?? (
+                <Button
+                  type="button"
+                  variant="link"
+                  size="xs"
+                  className="h-auto p-0 text-destructive"
+                  componentId="spaces.composer_popover.retry_after_exit"
+                  onClick={() => exitSpaceRailFullScreen(sessionId)}
+                >
+                  Leave full screen to retry
+                </Button>
+              )}
             </span>
           ) : null}
         </span>

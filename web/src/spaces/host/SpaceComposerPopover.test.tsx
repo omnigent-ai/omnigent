@@ -1,5 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { createRef } from "react";
+import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { stubIOSKeyboard } from "@/test/iosKeyboard";
 import {
@@ -441,6 +442,31 @@ describe("a session's composer over a space shown outside any session", () => {
     act(() => openSpaceComposerDock(sessionId, "g1", anchor));
     fireEvent.click(screen.getByRole("button", { name: "Close, keeping the draft" }));
     expect(screen.queryByTestId("space-composer-popover")).toBeNull();
+  });
+
+  it("opens again when a send it closed for can't upload, offering the session's Retry", () => {
+    const area = createRef<HTMLDivElement>();
+    const hosted = () => (
+      <MemoryRouter>
+        <div ref={area}>
+          <HostedSpaceComposerPopover spaceId="g1" areaRef={area} Composer={HeldComposer} />
+        </div>
+      </MemoryRouter>
+    );
+    const view = render(hosted());
+    act(() => openSpaceComposerDock(sessionId, "g1", anchor));
+    fireEvent.click(screen.getByRole("button", { name: `Send to ${sessionId}` }));
+    expect(screen.queryByTestId("space-composer-popover")).toBeNull();
+
+    // The upload fails after the popover closed: the message is parked in the session.
+    entry.failedUploads = [{ id: "upload" }];
+    view.rerender(hosted());
+    expect(screen.getByRole("alert")).toHaveTextContent("Couldn’t send a message");
+    expect(screen.getByRole("link", { name: "Open session to retry" })).toHaveAttribute(
+      "href",
+      `/c/${sessionId}`,
+    );
+    expect(screen.queryByRole("button", { name: "Leave full screen to retry" })).toBeNull();
   });
 
   it("closes when the page showing the space goes", async () => {
