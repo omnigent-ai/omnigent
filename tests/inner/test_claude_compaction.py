@@ -114,10 +114,17 @@ def test_abandoned_boundary_does_not_drop_later_retained_messages(resumption: st
     ]
 
 
+@pytest.mark.parametrize("resumed", [False, True])
 @pytest.mark.parametrize("id_field", ["uuids", "all_uuids"])
-def test_unstreamed_retained_records_do_not_block_the_checkpoint(id_field: str) -> None:
-    """Retained IDs include hook summaries and attachments the CLI never streams."""
-    transcript = ClaudeCompactionTranscript()
+def test_unstreamed_retained_records_do_not_block_the_checkpoint(
+    id_field: str, resumed: bool
+) -> None:
+    """Retained IDs include hook summaries and attachments the CLI never streams.
+
+    A resumed client's context also holds messages from before it started, so
+    there an unobserved record withholds the checkpoint instead.
+    """
+    transcript = ClaudeCompactionTranscript(resumed=resumed)
     transcript.observe({"type": "user", "uuid": "seen", "message": {"content": "Read @file.txt"}})
     transcript.observe({"type": "assistant", "uuid": "reply", "message": {"content": "done"}})
     preserved = {"anchor_uuid": "summary", "uuids": ["seen"]}
@@ -133,6 +140,9 @@ def test_unstreamed_retained_records_do_not_block_the_checkpoint(id_field: str) 
     transcript.observe(
         {"type": "user", "uuid": "summary", "isSynthetic": True, "message": {"content": "summary"}}
     )
+    if resumed:
+        assert transcript.checkpoint_since(0) is None
+        return
     assert transcript.checkpoint_since(0) == [
         {"type": "message", "role": "user", "content": "summary"},
         {"type": "message", "role": "user", "content": "Read @file.txt"},

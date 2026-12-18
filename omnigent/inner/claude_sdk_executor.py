@@ -99,6 +99,11 @@ from .claude_gateway_shim import (
 )
 from .claude_model_access import ClaudeModelAccess, resolve_claude_model_access
 from .claude_sdk_key_file import PrivateStaticKeyFile
+from .claude_sdk_resume import (
+    clear_resume_record,
+    record_claude_session,
+    resumable_claude_session,
+)
 from .datamodel import OSEnvSandboxSpec, OSEnvSpec
 from .egress.controller import EgressProxyHandle, apply_egress_env, start_egress_proxy
 from .egress.proxy import RequestBodyTransform
@@ -3208,7 +3213,9 @@ class ClaudeSDKExecutor(Executor):
                     original_stderr(line)
 
             options.stderr = _tee_stderr
-            transcript = ClaudeCompactionTranscript()
+            transcript = ClaudeCompactionTranscript(
+                resumed=getattr(options, "resume", None) is not None
+            )
             key_file = None
             try:
                 if static_api_key is not None:
@@ -4630,20 +4637,23 @@ class ClaudeSDKExecutor(Executor):
 
         session_key = self._session_key(messages)
         await self._evict_terminated_client(session_key)
+        history = messages
         resume_session = session_key in self._clients
-        # A live client already holds earlier turns, so only new input is delivered.
-        messages = await self._deliver_large_text_uploads(
-            messages, tools, cfg, latest_only=resume_session
-        )
-        prompt = (
-            self._build_prompt(
+        claude_session_to_resume: str | None = None
+        if resume_session:
+            # A live client already holds earlier turns, so only new input is delivered.
+            messages = await self._deliver_large_text_uploads(
+                messages, tools, cfg, latest_only=True
+            )
+            prompt = self._build_prompt(
                 messages,
                 resume_session=True,
                 after_interrupt=self._clients[session_key].interruption_marker_pending,
             )
-            if resume_session
-            else await self._fresh_session_prompt(messages, cfg)
-        )
+        else:
+            messages, prompt, claude_session_to_resume = await self._new_client_prompt(
+                session_key, history, tools, cfg
+            )
         if not prompt:
             # Resumed sessions can have nothing new to say; signal turn
             # completion with no assistant text instead of an empty string.
@@ -4669,8 +4679,9 @@ class ClaudeSDKExecutor(Executor):
             if rebuild:
                 await self._close_live_client(session_key, expected_client=state.client)
                 resume_session = False
-                messages = await self._deliver_large_text_uploads(messages, tools, cfg)
-                prompt = await self._fresh_session_prompt(messages, cfg)
+                messages, prompt, claude_session_to_resume = await self._new_client_prompt(
+                    session_key, history, tools, cfg
+                )
 
         from omnigent.harnesses.claude_native.bridge import (
             MANAGED_MCP_RELAY_MISSING_WARNING,
@@ -4831,9 +4842,9 @@ class ClaudeSDKExecutor(Executor):
         # NOT passed: bare mode skips CLAUDE.md auto-discovery,
         # plugin sync, and auto-memory — exactly the host config
         # users expect to leak through to a ``claude-sdk`` harness
-        # they explicitly opted into. ``no-session-persistence``
-        # stays because omnigent owns conversation persistence
-        # via its own conversation store.
+        # they explicitly opted into. Claude Code persists its session
+        # so a new client can resume it; a sandboxed CLI keeps
+        # ``no-session-persistence`` and replays history instead.
         # Skill interpolation needs Bash, contained with the entire CLI.
         base_tools: list[str] = self._base_tools(sdk)
         if (
@@ -4876,7 +4887,9 @@ class ClaudeSDKExecutor(Executor):
             "include_partial_messages": True,
             "skills": resolved.skills,
             "plugins": bundle_plugins,
-            "extra_args": {"no-session-persistence": None, "replay-user-messages": None},
+            "extra_args": {"replay-user-messages": None}
+            if self._persists_claude_sessions()
+            else {"no-session-persistence": None, "replay-user-messages": None},
             "max_buffer_size": _CLI_STDOUT_LINE_LIMIT_BYTES,
         }
         if self._system_prompt_preset == "claude_code":
@@ -4896,6 +4909,8 @@ class ClaudeSDKExecutor(Executor):
         # branch).
         if resolved.setting_sources is not None:
             options_kwargs["setting_sources"] = resolved.setting_sources
+        if claude_session_to_resume is not None:
+            options_kwargs["resume"] = claude_session_to_resume
         if reasoning_effort is not None:
             options_kwargs["effort"] = reasoning_effort
         if (
@@ -5017,6 +5032,9 @@ class ClaudeSDKExecutor(Executor):
                 compacted_messages=compacted_messages,
             )
 
+        # The record describes the last completed turn; this one makes it stale until it
+        # completes, and a resume that fails to start must not be retried.
+        await self._clear_claude_resume_record(session_key)
         mcp_relay = None
         cli_launcher = None
         # Freeze the full turn environment before a new contained CLI starts.
@@ -5089,6 +5107,7 @@ class ClaudeSDKExecutor(Executor):
             client_state.safety_check_denied_keys.clear()
             client_state.safety_check_retried_ids.clear()
             client_state.safety_check_failure = None
+        claude_session_id: str | None = None
         try:
             try:
                 sdk_prompt: str | AsyncIterator[_JsonObject]
@@ -5362,6 +5381,9 @@ class ClaudeSDKExecutor(Executor):
 
                     elif isinstance(message, sdk.ResultMessage):
                         result_msg = cast(_ResultMessageObj, message)
+                        reported_session = getattr(result_msg, "session_id", None)
+                        if isinstance(reported_session, str) and reported_session:
+                            claude_session_id = reported_session
                         logger.info(
                             "Claude CLI result received (is_error=%s)",
                             getattr(result_msg, "is_error", None),
@@ -5706,6 +5728,9 @@ class ClaudeSDKExecutor(Executor):
             if compaction_event is not None:
                 yield compaction_event
 
+        if claude_session_id is not None and not compaction_occurred:
+            # Compaction rewrites the server's history, so it cannot match this record.
+            await self._record_claude_session(session_key, history, claude_session_id)
         logger.info("ClaudeSDKExecutor: turn complete")
         yield TurnComplete(
             response=response_text, usage=turn_usage, runtime_connection=runtime_connection
@@ -5725,6 +5750,74 @@ class ClaudeSDKExecutor(Executor):
                 )
             return self._resolved_default_model
         return self._model_override
+
+    def _persists_claude_sessions(self) -> bool:
+        """Whether the CLI keeps its session for resume; a sandboxed CLI cannot write it."""
+        return self._prepared_cli is None or not self._prepared_cli.sandboxed
+
+    def _resumes_claude_session(self, session_key: str) -> bool:
+        """Whether *session_key* may resume; unkeyed turns share ``"default"``."""
+        return session_key != "default" and self._persists_claude_sessions()
+
+    def _claude_session_cwd(self) -> pathlib.Path:
+        """The resolved directory the CLI runs in, which keys its transcripts."""
+        return pathlib.Path(self._cwd or os.getcwd()).resolve()
+
+    async def _new_client_prompt(
+        self,
+        session_key: str,
+        history: list[Message],
+        tools: list[ToolSpec],
+        cfg: ExecutorConfig,
+    ) -> tuple[list[Message], str | list[_JsonObject], str | None]:
+        """
+        Build a new client's first prompt, resuming its Claude Code session when possible.
+
+        :param session_key: Omnigent session id, e.g. ``"conv_abc123"``.
+        :param history: The turn's full history as inner :class:`Message` dicts.
+        :param tools: The turn's Omnigent tool schemas.
+        :param cfg: The turn's executor config.
+        :returns: The delivered messages, the prompt, and the Claude Code session
+            id to resume, or ``None`` when the prompt replays history.
+        """
+        claude_session = None
+        if self._resumes_claude_session(session_key):
+            try:
+                claude_session = await run_sync_on_thread(
+                    resumable_claude_session, session_key, history, self._claude_session_cwd()
+                )
+            except OSError:
+                logger.warning("Could not check the claude-sdk resume record", exc_info=True)
+        messages = await self._deliver_large_text_uploads(
+            history, tools, cfg, latest_only=claude_session is not None
+        )
+        if claude_session is not None:
+            logger.info("ClaudeSDKExecutor: resuming Claude session %s", claude_session)
+            return messages, self._build_prompt(messages, resume_session=True), claude_session
+        return messages, await self._fresh_session_prompt(messages, cfg), None
+
+    async def _clear_claude_resume_record(self, session_key: str) -> None:
+        try:
+            await run_sync_on_thread(clear_resume_record, session_key)
+        except OSError:
+            logger.warning("Could not clear the claude-sdk resume record", exc_info=True)
+
+    async def _record_claude_session(
+        self, session_key: str, history: list[Message], claude_session_id: str
+    ) -> None:
+        """Remember the Claude Code session that completed a turn on *history*."""
+        if not self._resumes_claude_session(session_key):
+            return
+        try:
+            await run_sync_on_thread(
+                record_claude_session,
+                session_key,
+                history,
+                claude_session_id,
+                self._claude_session_cwd(),
+            )
+        except OSError:
+            logger.warning("Could not store the claude-sdk resume record", exc_info=True)
 
     async def _fresh_session_prompt(
         self, messages: list[Message], cfg: ExecutorConfig

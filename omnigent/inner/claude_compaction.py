@@ -23,9 +23,14 @@ class ClaudeCompactionTranscript:
     Raw frames preserve content that the SDK's message parser drops, including
     image blocks and the synthetic-summary marker. The cache belongs to one
     client and shrinks to the retained context at each compaction boundary.
+
+    :param resumed: The client resumed a Claude session, so its context holds
+        messages this stream never carried; a checkpoint that retains any
+        unobserved record is withheld rather than exported without it.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, resumed: bool = False) -> None:
+        self._resumed = resumed
         self.generation = 0
         self.token_count = 0
         self._messages: dict[str, Message] = {}
@@ -115,6 +120,8 @@ class ClaudeCompactionTranscript:
         # shortcut: an unstreamed retained message is dropped too; require the IDs once
         # the CLI marks which ones are conversation messages.
         unobserved = [uuid for uuid in uuids if uuid not in self._messages]
+        if unobserved and self._resumed:
+            return None
         if unobserved:
             logger.info(
                 "Claude compaction retained %d records absent from the CLI stream (boundary=%s).",
