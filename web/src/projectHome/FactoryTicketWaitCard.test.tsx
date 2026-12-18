@@ -17,25 +17,28 @@ function WaitCard({ waiting }: { waiting?: string }) {
   );
 }
 
-it("shows recorded wait text with every named ticket reference navigable", () => {
-  render(<WaitCard waiting="  until T-55 and T-46 / #17264 merge  " />);
+it.each(["  until T-55 and T-46 / #17264 merge  ", "\n until T-55 and T-46 / #17264 merge\n"])(
+  "shows trimmed recorded wait text with every named ticket reference navigable",
+  (waiting) => {
+    render(<WaitCard waiting={waiting} />);
 
-  const card = screen.getByRole("region", { name: "Recorded wait" });
-  expect(within(card).getByRole("link", { name: "T-55" }).parentElement?.textContent).toBe(
-    "  until T-55 and T-46 / #17264 merge  ",
-  );
-  expect(
-    within(card)
-      .getAllByRole("link")
-      .map((link) => [link.textContent, link.getAttribute("href")]),
-  ).toEqual([
-    ["T-55", "/projects/project%20with%20spaces/T-55"],
-    ["T-46", "/projects/project%20with%20spaces/T-46"],
-  ]);
-  expect(within(card).queryByRole("link", { name: "#17264" })).toBeNull();
-  expect(card).toHaveTextContent("Waiting: until T-55");
-  expect(within(card).queryByRole("button")).toBeNull();
-});
+    const card = screen.getByRole("region", { name: "Recorded wait" });
+    expect(within(card).getByRole("link", { name: "T-55" }).parentElement?.textContent).toBe(
+      "until T-55 and T-46 / #17264 merge",
+    );
+    expect(
+      within(card)
+        .getAllByRole("link")
+        .map((link) => [link.textContent, link.getAttribute("href")]),
+    ).toEqual([
+      ["T-55", "/projects/project%20with%20spaces/T-55"],
+      ["T-46", "/projects/project%20with%20spaces/T-46"],
+    ]);
+    expect(within(card).queryByRole("link", { name: "#17264" })).toBeNull();
+    expect(card).toHaveTextContent("Waiting: until T-55");
+    expect(within(card).queryByRole("button")).toBeNull();
+  },
+);
 
 it("updates and removes the card with the recorded wait", () => {
   const view = render(<WaitCard waiting="Waiting for T-7" />);
@@ -94,4 +97,23 @@ it.each([
     "aria-expanded",
     "false",
   );
+});
+
+it.each([
+  ["x".repeat(240), "x".repeat(120)],
+  [`${"x".repeat(150)} done`, "x".repeat(150)],
+  [`T-7 ${"x".repeat(111)} T-1234567890/${"x".repeat(60)}`, `T-7 ${"x".repeat(111)} T-12`],
+  [`T-7 ${"x".repeat(113)} T-123456789012345 more`, `T-7 ${"x".repeat(113)} T-123456789012345`],
+])("caps previews without linking partial ticket references", (waiting, preview) => {
+  render(<WaitCard waiting={waiting} />);
+  const card = screen.getByRole("region", { name: "Recorded wait" });
+  const showMore = within(card).getByRole("button", { name: "Show more" });
+  const content = document.getElementById(showMore.getAttribute("aria-controls")!)!;
+  expect(content.textContent).toBe(`Waiting: ${preview}…`);
+  expect(preview.length).toBeLessThanOrEqual(160);
+  for (const link of within(content).queryAllByRole("link")) {
+    expect(waiting).toMatch(new RegExp(`\\b${link.textContent}\\b`));
+  }
+  fireEvent.click(showMore);
+  expect(content.textContent).toBe(`Waiting: ${waiting}`);
 });
