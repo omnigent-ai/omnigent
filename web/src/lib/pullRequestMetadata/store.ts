@@ -39,6 +39,8 @@ interface StoredNamespace {
   userId: string;
   generation: string;
   effectiveReaders: Record<string, EffectiveReader>;
+  /** By the scheduler's reader key: when each of its calls in the last minute was sent. */
+  rateWindow?: Record<string, number[]>;
   revokedAt?: number;
 }
 
@@ -321,6 +323,44 @@ export class PullRequestMetadataStore {
     )) as StoredNamespace | undefined;
     await done;
     return { entries: found, effectiveReaders: validEffectiveReaders(record?.effectiveReaders) };
+  }
+
+  /**
+   * Count a call about to be sent for `readerKey`, unless `cap` calls went in the last
+   * `windowMs`: in one transaction, so every tab and a new leader share the same window.
+   *
+   * @returns Whether the call may go now.
+   */
+  async reserveCall(
+    readerKey: string,
+    now: number,
+    cap: number,
+    windowMs: number,
+  ): Promise<boolean> {
+    const transaction = this.database.transaction([NAMESPACES], "readwrite");
+    const done = transactionDone(transaction);
+    const namespaces = transaction.objectStore(NAMESPACES);
+    const record = (await requestResult(namespaces.get(this.namespace.id))) as
+      StoredNamespace | undefined;
+    if (!record || record.revokedAt !== undefined) {
+      transaction.abort();
+      await done.catch(() => {});
+      return false;
+    }
+    const windows: Record<string, number[]> = {};
+    // Keep only the last minute of every reader's sends, and only well-formed times.
+    for (const [key, times] of Object.entries(record.rateWindow ?? {})) {
+      const recent = Array.isArray(times)
+        ? times.filter((time) => typeof time === "number" && now - time < windowMs)
+        : [];
+      if (recent.length) windows[key] = recent;
+    }
+    const sent = windows[readerKey] ?? [];
+    const allowed = sent.length < cap;
+    if (allowed) windows[readerKey] = [...sent, now];
+    namespaces.put({ ...record, rateWindow: windows } satisfies StoredNamespace);
+    await done;
+    return allowed;
   }
 
   /**
