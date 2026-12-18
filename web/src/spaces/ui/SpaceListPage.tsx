@@ -51,6 +51,7 @@ import { MAX_SPACE_NAME_LENGTH } from "./SpaceTemplateGallery";
 import { appPathFromUrl, spaceErrorMessage } from "./spaceNavigation";
 import {
   invalidateSpaces,
+  useLinkedSpacesSync,
   usePinSpace,
   useRenameSpace,
   useSharedSpaces,
@@ -378,6 +379,8 @@ function EmptyState({ onCreate }: { onCreate: () => void }) {
 
 export function SpaceListPage() {
   const spaces = useSpaces();
+  // A row's space opens beside a session, which must list it before the page moves there.
+  useLinkedSpacesSync();
   // Leaving the list cancels a Resume still waiting on the server.
   useEffect(() => cancelPendingResume, []);
   const info = useServerInfo();

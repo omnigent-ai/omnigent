@@ -13,6 +13,7 @@ import {
 } from "@/hooks/useUnseenConversations";
 import { SERVER_INFO_OFFLINE_FALLBACK } from "@/lib/bootCapabilities";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
+import { Link } from "@/lib/routing";
 import { setMutedProjects } from "@/lib/sessionMute";
 import {
   noteSpaceHandoffCover,
@@ -105,9 +106,96 @@ describe("Space in the sidebar", () => {
     });
     renderWithSpaces(<SpaceSidebarNav active={false} />, { path: "/c/another" });
     const pinned = await screen.findByRole("list", { name: "Pinned spaces" });
-    fireEvent.click(within(pinned).getByRole("link", { name: "KPI story" }), { metaKey: true });
+    const kpi = within(pinned).getByRole("link", { name: "KPI story" });
+    // The browser keeps the click: nothing prevents it, and the link still names the space.
+    expect(fireEvent.click(kpi, { metaKey: true })).toBe(true);
+    expect(kpi).toHaveAttribute("href", "/space/kpi");
     expect(getSpace).not.toHaveBeenCalled();
     expect(getSpaceSession).not.toHaveBeenCalledWith("kpi");
+  });
+
+  describe("opens that overlap or are left behind", () => {
+    const answers = new Map<string, (sessionId: string) => void>();
+    beforeEach(() => {
+      answers.clear();
+      vi.mocked(getSpaceShelf).mockResolvedValue({
+        pinned: [
+          { id: "board", name: "Launch board" },
+          { id: "kpi", name: "KPI story" },
+        ],
+        hasOwned: true,
+      });
+      vi.mocked(getSpace).mockImplementation(async (spaceId) => spaceFixture({ id: spaceId }));
+      vi.mocked(getSpaceSession).mockImplementation(
+        (spaceId) =>
+          new Promise<string>((resolve) => {
+            answers.set(spaceId, resolve);
+          }),
+      );
+      vi.mocked(linkSpaceToSession).mockResolvedValue([]);
+    });
+    const clickPin = async (name: string) => {
+      const pinned = await screen.findByRole("list", { name: "Pinned spaces" });
+      fireEvent.click(within(pinned).getByRole("link", { name }));
+    };
+
+    it.each([
+      ["the first", ["board", "kpi"]],
+      ["the last", ["kpi", "board"]],
+    ])("opens only the last space chosen when %s one's session answers first", async (_, order) => {
+      renderWithSpaces(<SpaceSidebarNav active={false} />, { path: "/c/another" });
+      await clickPin("Launch board");
+      await clickPin("KPI story");
+      await waitFor(() => expect(answers.size).toBe(2));
+      const [first, second] = order;
+      await act(async () => answers.get(first)?.(`session-${first}`));
+      await act(async () => answers.get(second)?.(`session-${second}`));
+      const location = screen.getByLabelText("location");
+      await waitFor(() => expect(location).toHaveTextContent("/c/session-kpi?space=kpi"));
+      // The first choice opens nothing, even after the second has.
+      await act(async () => {});
+      expect(location).toHaveTextContent("/c/session-kpi?space=kpi");
+      expect(linkSpaceToSession).toHaveBeenCalledWith("kpi", "session-kpi", true, {});
+    });
+
+    it("leaves a viewer who went elsewhere during the lookup there", async () => {
+      renderWithSpaces(
+        <>
+          <SpaceSidebarNav active={false} />
+          <Link to="/c/elsewhere">Elsewhere</Link>
+        </>,
+        { path: "/c/another" },
+      );
+      await clickPin("KPI story");
+      await waitFor(() => expect(answers.has("kpi")).toBe(true));
+      fireEvent.click(screen.getByRole("link", { name: "Elsewhere" }));
+      const location = screen.getByLabelText("location");
+      expect(location).toHaveTextContent(/^\/c\/elsewhere$/);
+      await act(async () => answers.get("kpi")?.("session-kpi"));
+      expect(location).toHaveTextContent(/^\/c\/elsewhere$/);
+    });
+
+    it("doesn't show the space's page after a failure once the viewer went elsewhere", async () => {
+      let fail: (error: Error) => void = () => {};
+      vi.mocked(getSpace).mockImplementation(
+        () =>
+          new Promise((_, reject) => {
+            fail = reject;
+          }),
+      );
+      renderWithSpaces(
+        <>
+          <SpaceSidebarNav active={false} />
+          <Link to="/c/elsewhere">Elsewhere</Link>
+        </>,
+        { path: "/c/another" },
+      );
+      await clickPin("KPI story");
+      await waitFor(() => expect(getSpace).toHaveBeenCalledWith("kpi", expect.anything()));
+      fireEvent.click(screen.getByRole("link", { name: "Elsewhere" }));
+      await act(async () => fail(new Error("gone")));
+      expect(screen.getByLabelText("location")).toHaveTextContent(/^\/c\/elsewhere$/);
+    });
   });
 
   it("shows a pinned space's own page when it can't be opened", async () => {
