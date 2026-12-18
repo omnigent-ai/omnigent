@@ -332,6 +332,13 @@ async def test_recover_real_body_retry_resolves_healed_runner() -> None:
                 raise LookupError(f"runner {runner_id} offline")
             return types.SimpleNamespace(client=live_client)
 
+        def runner_owner(self, _runner_id: str) -> str | None:
+            # Registered without an owner (single-user), so the heal proceeds.
+            return None
+
+        def runner_is_online(self, _runner_id: str) -> bool:
+            return True
+
     try:
         # tunnel_registry=None → skip the liveness wait and exercise the real
         # rebind + forward + resolver path.
@@ -351,3 +358,217 @@ async def test_recover_real_body_retry_resolves_healed_runner() -> None:
     # ...and the retry forwarded via the CHILD id, which the resolver — reading
     # the freshly healed runner_id — routed to the live runner.
     assert posted == ["/v1/sessions/conv_child/events"]
+
+
+class _OwnershipStore:
+    def __init__(
+        self,
+        conversations: list[Any],
+        owners: dict[str, str],
+        shares: dict[str, str] | None = None,
+    ) -> None:
+        self.conversations = {conversation.id: conversation for conversation in conversations}
+        self.owners = owners
+        self.shares = shares or {}
+        self.rebinds: list[tuple[str, str]] = []
+
+    def get_conversation(self, session_id: str) -> Any | None:
+        return self.conversations.get(session_id)
+
+    def get_session_owner(self, session_id: str, *, owner_only: bool = False) -> str | None:
+        return self.owners.get(session_id) or (None if owner_only else self.shares.get(session_id))
+
+    def list_conversations_by_runner_id(self, runner_id: str) -> list[Any]:
+        return [conv for conv in self.conversations.values() if conv.runner_id == runner_id]
+
+    def replace_runner_id(self, session_id: str, runner_id: str) -> Any:
+        self.rebinds.append((session_id, runner_id))
+        self.conversations[session_id].runner_id = runner_id
+        return self.conversations[session_id]
+
+
+def _owner_router(owner: str | None, *, online: bool = True) -> Any:
+    return types.SimpleNamespace(
+        runner_owner=lambda _runner_id: owner,
+        runner_is_online=lambda _runner_id: online,
+    )
+
+
+@pytest.mark.parametrize(
+    ("child_owner", "root_owner", "runner_owner", "online", "starting_runner", "allowed"),
+    [
+        ("editor", "owner", "owner", True, "old", False),
+        ("owner", "owner", "owner", True, "old", True),
+        (None, "owner", "owner", True, "old", True),
+        (None, None, "owner", True, "old", False),
+        (None, None, "owner", True, "live", True),
+        ("owner", "owner", None, False, "old", False),
+        (None, "owner", None, True, "old", True),
+        (None, None, "local", True, "old", True),
+        ("editor", "owner", "local", True, "old", False),
+    ],
+)
+async def test_heal_runner_checks_session_owner(
+    monkeypatch: pytest.MonkeyPatch,
+    child_owner: str | None,
+    root_owner: str | None,
+    runner_owner: str | None,
+    online: bool,
+    starting_runner: str,
+    allowed: bool,
+) -> None:
+    from omnigent.server.routes._sessions import orchestration
+
+    parent = _conv("root", runner_id="live")
+    child = _conv("child", runner_id=starting_runner, parent_id="root")
+    owners = {key: owner for key, owner in (("root", root_owner), ("child", child_owner)) if owner}
+    store = _OwnershipStore([parent, child], owners)
+    client = object()
+
+    async def wait(*_args: Any, **_kwargs: Any) -> Any:
+        return client
+
+    monkeypatch.setattr(orchestration, "_wait_for_runner_client", wait)
+    result = await orchestration._heal_subagent_runner_binding_via_parent(
+        child,
+        _owner_router(runner_owner, online=online),
+        object(),
+        store,  # type: ignore[arg-type]
+    )
+    assert result is (client if allowed else None)
+    assert store.rebinds == ([("child", "live")] if allowed and starting_runner != "live" else [])
+
+
+async def test_heal_resolves_the_nearest_owner_in_a_nested_lineage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.server.routes._sessions import orchestration
+
+    root = _conv("root", runner_id="live")
+    parent = _conv("parent", runner_id=None, parent_id="root")
+    child = _conv("child", runner_id="old", parent_id="parent", root_id="root")
+    store = _OwnershipStore([root, parent, child], {"root": "owner", "parent": "editor"})
+
+    async def wait(*_args: Any, **_kwargs: Any) -> Any:
+        return object()
+
+    monkeypatch.setattr(orchestration, "_wait_for_runner_client", wait)
+    result = await orchestration._heal_subagent_runner_binding_via_parent(
+        child,
+        _owner_router("owner"),
+        object(),
+        store,  # type: ignore[arg-type]
+    )
+    assert result is None
+    assert store.rebinds == []
+
+
+async def test_heal_refuses_router_without_owner_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
+    from omnigent.server.routes._sessions import orchestration
+
+    parent = _conv("root", runner_id="live")
+    child = _conv("child", runner_id="old", parent_id="root")
+    store = _OwnershipStore([parent, child], {"root": "owner"})
+
+    async def wait(*_args: Any, **_kwargs: Any) -> Any:
+        return object()
+
+    monkeypatch.setattr(orchestration, "_wait_for_runner_client", wait)
+    result = await orchestration._heal_subagent_runner_binding_via_parent(
+        child,
+        types.SimpleNamespace(),
+        object(),
+        store,  # type: ignore[arg-type]
+    )
+    assert result is None
+    assert store.rebinds == []
+
+
+async def test_offline_runner_inheritance_uses_the_launch_session_owner() -> None:
+    from omnigent.server.routes._sessions import helpers
+
+    root = _conv("root", runner_id="live")
+    parent = _conv("parent", runner_id="live", parent_id="root")
+    store = _OwnershipStore([root, parent], {"root": "owner", "parent": "editor"})
+    router = _owner_router(None, online=False)
+    for user, expected in (("owner", "live"), ("editor", None), (None, "live")):
+        assert (
+            await helpers._inheritable_parent_runner_id(
+                parent,
+                user_id=user,
+                runner_router=router,
+                conversation_store=store,  # type: ignore[arg-type]
+            )
+            == expected
+        )
+    del store.owners["root"]
+    assert (
+        await helpers._inheritable_parent_runner_id(
+            parent,
+            user_id="editor",
+            runner_router=router,
+            conversation_store=store,  # type: ignore[arg-type]
+        )
+        is None
+    )
+    assert (
+        await helpers._inheritable_parent_runner_id(
+            parent,
+            user_id="editor",
+            runner_router=_owner_router("editor"),
+            conversation_store=store,  # type: ignore[arg-type]
+        )
+        == "live"
+    )
+    assert (
+        await helpers._inheritable_parent_runner_id(
+            parent,
+            user_id="editor",
+            runner_router=_owner_router("owner"),
+            conversation_store=store,  # type: ignore[arg-type]
+        )
+        is None
+    )
+    assert (
+        await helpers._inheritable_parent_runner_id(
+            parent,
+            user_id="editor",
+            runner_router=None,
+            conversation_store=store,  # type: ignore[arg-type]
+        )
+        == "live"
+    )
+
+
+def test_lineage_owner_is_bounded_and_fails_closed() -> None:
+    from omnigent.server.routes._sessions import helpers
+
+    root = _conv("root", runner_id="live")
+    conversations = [root]
+    parent_id = "root"
+    for index in range(40):
+        child = _conv(f"child-{index}", runner_id=None, parent_id=parent_id)
+        conversations.append(child)
+        parent_id = child.id
+    store = _OwnershipStore(conversations, {"root": "owner"})
+    assert helpers._lineage_session_owner(store, conversations[3]) == "owner"  # type: ignore[arg-type]
+    assert helpers._lineage_session_owner(store, conversations[-1]) is None  # type: ignore[arg-type]
+    conversations[-1].parent_conversation_id = conversations[-1].id
+    assert helpers._lineage_session_owner(store, conversations[-1]) is None  # type: ignore[arg-type]
+
+
+def test_runner_owner_uses_the_launch_session_and_not_colocated_children() -> None:
+    from omnigent.server.app import _runner_owner_from_bound_sessions
+
+    root = _conv("root", runner_id="live")
+    child = _conv("child", runner_id="live", parent_id="root")
+    separate = _conv("separate", runner_id="separate-runner", parent_id="root")
+    store = _OwnershipStore(
+        [child, separate, root], {"root": "owner", "child": "editor", "separate": "editor"}
+    )
+    assert _runner_owner_from_bound_sessions(store, "live") == "owner"
+    assert _runner_owner_from_bound_sessions(store, "separate-runner") == "editor"
+    store.owners.clear()
+    store.shares.update({"root": "editor", "separate": "editor"})
+    assert _runner_owner_from_bound_sessions(store, "live") == "editor"
+    assert _runner_owner_from_bound_sessions(store, "separate-runner") is None

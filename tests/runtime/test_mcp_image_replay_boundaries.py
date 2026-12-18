@@ -77,8 +77,41 @@ def test_binary_redaction_of_envelope_keeps_text_and_never_emits_invalid_images(
         (_TINY_WEBP_BASE64, "image/webp"),
     ],
 )
-def test_container_validation_preserves_supported_image_bytes(data: str, media_type: str) -> None:
-    assert native_image_payload(data, media_type) == data
+@pytest.mark.parametrize("spelling", ["canonical", "wrapped", "unpadded"])
+def test_container_validation_preserves_supported_image_bytes(
+    data: str, media_type: str, spelling: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Native delivery canonicalizes supported images with one strict base64 decode."""
+    payload = data
+    if spelling == "wrapped":
+        payload = "\n".join(data[index : index + 20] for index in range(0, len(data), 20))
+    elif spelling == "unpadded":
+        payload = data.rstrip("=")
+    original_decode = base64.b64decode
+    decodes: list[bool] = []
+
+    def decode(value: str, *, validate: bool = False) -> bytes:
+        decodes.append(validate)
+        return original_decode(value, validate=validate)
+
+    monkeypatch.setattr(base64, "b64decode", decode)
+    assert native_image_payload(payload, media_type) == data
+    assert decodes == [True]
+
+
+@pytest.mark.parametrize("headroom", [-1, 0])
+def test_native_validation_enforces_encoded_byte_limit(
+    headroom: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.runtime import content_resolver
+
+    monkeypatch.setattr(
+        content_resolver,
+        "MAX_IMAGE_UPLOAD_BYTES",
+        len(_TINY_PNG_BASE64) // 4 * 3 + headroom,
+    )
+    expected = _TINY_PNG_BASE64 if headroom == 0 else None
+    assert native_image_payload(_TINY_PNG_BASE64, "image/png") == expected
 
 
 def test_native_validation_rejects_decompression_warning_without_allocating_large_image(
