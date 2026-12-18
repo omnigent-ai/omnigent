@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import {
   skipToken,
   useInfiniteQuery,
@@ -285,6 +285,7 @@ export function FactoryProjectSpendBreakdown({
   active: boolean;
 }) {
   const [dimension, setDimension] = useState<SpendDimension>("role");
+  const buildDescriptionId = useId();
   const client = useQueryClient();
   const refusal = useQuery({
     queryKey: spendKeys.refusal(projectId),
@@ -351,6 +352,7 @@ export function FactoryProjectSpendBreakdown({
             variant="outline"
             size="sm"
             disabled={!active || build.isPending}
+            aria-describedby={buildDescriptionId}
             onClick={() => build.mutate(days)}
           >
             {status.data?.building ? "Continue building" : "Build spend breakdown"}
@@ -358,9 +360,9 @@ export function FactoryProjectSpendBreakdown({
         )}
       </div>
       {canEditBoard(permissionLevel) && (
-        <p className="text-sm text-muted-foreground">
-          Works out this window's spend by role and by ticket. On a large project it can take a few
-          clicks to finish.
+        <p id={buildDescriptionId} className="text-sm text-muted-foreground">
+          Works out the selected window's spend by role and by ticket. Each click runs one step, so
+          keep clicking Continue building until it finishes. Larger projects take more steps.
         </p>
       )}
       {status.data?.building && (

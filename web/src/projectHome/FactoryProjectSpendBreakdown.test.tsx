@@ -253,6 +253,16 @@ it.each([
     expect(screen.queryByRole("button", { name: "Build spend breakdown" }) !== null).toBe(
       level === LEVEL_EDIT,
     );
+    const buildDescription =
+      "Works out the selected window's spend by role and by ticket. Each click runs one step, so keep clicking Continue building until it finishes. Larger projects take more steps.";
+    if (level === LEVEL_EDIT) {
+      expect(screen.getByText(buildDescription)).toBeVisible();
+      expect(
+        screen.getByRole("button", { name: "Build spend breakdown" }),
+      ).toHaveAccessibleDescription(buildDescription);
+    } else {
+      expect(screen.queryByText(buildDescription)).toBeNull();
+    }
   } else {
     const money = "$90.00";
     expect((await screen.findAllByText(money))[0]).toBeVisible();
