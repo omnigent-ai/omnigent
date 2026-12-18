@@ -4015,7 +4015,9 @@ def _run_configure_harnesses_interactive() -> None:
     from omnigent.onboarding.copilot_auth import (
         COPILOT_EXTRA,
         COPILOT_TOKEN_ENV_VARS,
+        copilot_cli_login_present,
         copilot_databricks_provider_for_default_model,
+        copilot_github_host,
         copilot_github_token_configured,
         copilot_sdk_installed,
     )
@@ -4509,6 +4511,8 @@ def _run_configure_harnesses_interactive() -> None:
             os.environ.get(v) for v in COPILOT_TOKEN_ENV_VARS
         ):
             rows.append((COPILOT_KEY, "Copilot", "GitHub token", "ready", ""))
+        elif copilot_cli_login_present(copilot_github_host(config)):
+            rows.append((COPILOT_KEY, "Copilot", "copilot login", "ready", ""))
         elif not copilot_sdk_installed():
             rows.append(
                 (

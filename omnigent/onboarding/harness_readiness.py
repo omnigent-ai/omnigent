@@ -299,6 +299,7 @@ def _harness_availability_core(harness: str) -> HarnessAvailability:
             COPILOT_BACKEND_GITHUB,
             COPILOT_TOKEN_ENV_VARS,
             copilot_backend,
+            copilot_cli_login_present,
             copilot_databricks_default_provider,
             copilot_github_host,
             copilot_github_token_configured,
@@ -318,9 +319,10 @@ def _harness_availability_core(harness: str) -> HarnessAvailability:
             )
         if copilot_backend() != COPILOT_BACKEND_GITHUB and _databricks_workspace_configured():
             return True
-        # A ``gh auth login`` session is a usable Copilot credential, so a
-        # logged-in user is ready without pasting a token into setup.
-        return gh_cli_github_token(copilot_github_host()) is not None
+        # A ``copilot login`` or ``gh auth login`` session is a usable Copilot
+        # credential, so a logged-in user is ready without pasting a token.
+        host = copilot_github_host()
+        return copilot_cli_login_present(host) or gh_cli_github_token(host) is not None
     if (
         canonical not in _HARNESS_FAMILY
         and canonical not in _PI_HARNESSES

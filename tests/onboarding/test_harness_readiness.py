@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shlex
@@ -47,6 +48,7 @@ def _isolate_cli_credentials(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) ->
     under these tests. Antigravity similarly accepts ``GEMINI_API_KEY``.
     """
     monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setenv("COPILOT_HOME", str(tmp_path / "copilot-home"))
     monkeypatch.delenv("CURSOR_API_KEY", raising=False)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     for var in ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"):
@@ -729,6 +731,20 @@ def test_copilot_ready_via_databricks_workspace_profile(
     databrickscfg = tmp_path / "databrickscfg"
     databrickscfg.write_text("[ws]\nhost = https://workspace.example.com\ntoken = fixture\n")
     monkeypatch.setattr(_dbc, "_DATABRICKSCFG_PATH", databrickscfg)
+    assert configured_harness_map()["copilot"] is True
+
+
+def test_copilot_ready_via_copilot_cli_login(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A ``copilot login`` session alone makes copilot ready, without any token."""
+    _all_clis_installed(monkeypatch)
+    assert configured_harness_map()["copilot"] is False
+
+    home = tmp_path / "copilot-home"
+    home.mkdir()
+    user = {"host": "https://github.com", "login": "someone"}
+    (home / "config.json").write_text(json.dumps({"lastLoggedInUser": user}), encoding="utf-8")
     assert configured_harness_map()["copilot"] is True
 
 
