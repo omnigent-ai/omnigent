@@ -2649,6 +2649,7 @@ def create_app(
     session_events: "SessionEvents | None" = None,
     role_sessions: "RoleSessions | None" = None,
     chrome_browser_profile_setup: ChromeBrowserProfileSetup | None = None,
+    chrome_browser_profile_setup_enabled: DeploymentGate = True,
     mount_factory_gateway: bool = False,
     import_save_concurrency: int | Callable[[], int] | None = None,
 ) -> FastAPI:
@@ -2719,6 +2720,12 @@ def create_app(
         needs a managed sign-in, sent to capable hosts while the ``chrome_browser``
         feature is on. ``None`` reads ``OMNIGENT_CHROME_BROWSER_PROFILE_SETUP``
         (JSON); unset or invalid sends nothing, so hosts use their own variable.
+    :param chrome_browser_profile_setup_enabled: Static or callable deployment gate,
+        invoked per request and per host connection. The callable must be cheap and
+        non-blocking (no network, database or filesystem work). Errors disable the
+        deployment setting. GET/PUT use the current gate, while connected hosts retain
+        their connection's setting until reconnecting; after a flip, the reported
+        deployment setting and save restriction can differ from what a host applies.
     :param import_save_concurrency: Saves one local-session import runs at once, a value or
         a callable read per request (clamped to 1..32). Takes effect only while the
         ``import_concurrent_saves`` release feature is on; otherwise imports save one at a
@@ -5706,6 +5713,7 @@ def create_app(
             auth_provider=auth_provider,
             permission_store=permission_store,
             deployment_profile_setup=chrome_browser_profile_setup or configured_profile_setup(),
+            chrome_browser_profile_setup_enabled=chrome_browser_profile_setup_enabled,
         ),
         prefix="/v1",
         tags=["chrome-browser"],
@@ -7134,6 +7142,7 @@ def create_app(
                     if resolved_feature_flags.enabled(Feature.CHROME_BROWSER)
                     else None
                 ),
+                chrome_browser_profile_setup_enabled=chrome_browser_profile_setup_enabled,
             ),
             prefix="/v1",
             tags=["hosts"],
