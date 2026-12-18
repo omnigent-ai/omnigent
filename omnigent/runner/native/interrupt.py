@@ -129,8 +129,7 @@ class _UniformInterrupt:
         ``"pi_native_interrupt_failed"``.
     :param context: The ``_client_safe_error_detail`` context label.
     :param error_types: Exception types the inject call may raise that map to a
-        503 (pi raises ``OSError``; the TUI harnesses raise ``RuntimeError``, and
-        qwen also ``OSError`` when tmux can't run).
+        503 (pi raises ``OSError``; the TUI harnesses raise ``RuntimeError``).
     :param with_timeout: Whether the inject call takes a ``timeout_s=`` kwarg
         (the TUI harnesses do; pi's ``enqueue_interrupt`` does not).
     :param log_on_error: Whether to log a warning before the 503 — only pi's
@@ -164,7 +163,7 @@ class _UniformStop:
 
 # The eight uniform interrupt harnesses (claude/codex are special-cased). pi uses
 # enqueue_interrupt + OSError and no timeout; the rest inject_interrupt +
-# RuntimeError (qwen: also OSError) + timeout_s.
+# RuntimeError + timeout_s.
 _UNIFORM_INTERRUPT: dict[str, _UniformInterrupt] = {
     "pi": _UniformInterrupt(
         "omnigent.harnesses.pi_native.bridge",
@@ -220,7 +219,7 @@ _UNIFORM_INTERRUPT: dict[str, _UniformInterrupt] = {
         "inject_interrupt",
         "qwen_native_interrupt_failed",
         "qwen-native interrupt",
-        (RuntimeError, OSError),
+        (RuntimeError,),
         True,
     ),
     "devin": _UniformInterrupt(

@@ -62,11 +62,7 @@ from pathlib import Path
 
 import httpx
 
-from omnigent.harnesses.qwen_native.bridge import (
-    clear_turn_interrupted,
-    events_file_path,
-    take_turn_interrupted,
-)
+from omnigent.harnesses.qwen_native.bridge import events_file_path
 from omnigent.inner.native_attachments import ATTACHMENT_MARKER_STRIP_PATTERN
 
 _logger = logging.getLogger(__name__)
@@ -126,9 +122,6 @@ class _ForwardState:
     # ``None`` means no assistant message is awaiting its ``message_stop``;
     # ``""`` represents qwen's JSON null/missing terminal stop reason.
     last_assistant_stop_reason: str | None = None
-    # Whether each turn end not yet delivered was interrupted, decided once per uuid
-    # so a retry can't take an interrupt meant for a later turn.
-    turn_end_interrupted: dict[str, bool] | None = None
 
 
 def _read_state(bridge_dir: Path) -> _ForwardState:
@@ -153,13 +146,6 @@ def _read_state(bridge_dir: Path) -> _ForwardState:
             if isinstance(data.get("last_assistant_stop_reason"), str)
             else None
         ),
-        turn_end_interrupted={
-            uuid: flag
-            for uuid, flag in (data.get("turn_end_interrupted") or {}).items()
-            if isinstance(uuid, str) and isinstance(flag, bool)
-        }
-        if isinstance(data.get("turn_end_interrupted"), dict)
-        else {},
     )
 
 
@@ -179,7 +165,6 @@ def _write_state(bridge_dir: Path, state: _ForwardState) -> bool:
                     "seen_uuids": seen,
                     "last_assistant_text": state.last_assistant_text,
                     "last_assistant_stop_reason": state.last_assistant_stop_reason,
-                    "turn_end_interrupted": state.turn_end_interrupted or {},
                 }
             ),
             encoding="utf-8",
@@ -193,7 +178,6 @@ def _write_state(bridge_dir: Path, state: _ForwardState) -> bool:
 
 def clear_qwen_bridge_state(bridge_dir: Path) -> None:
     """Remove the persisted forward cursor so a re-created terminal starts clean."""
-    clear_turn_interrupted(bridge_dir)
     with contextlib.suppress(OSError):
         (bridge_dir / _STATE_FILE).unlink()
 
@@ -216,8 +200,6 @@ class _TerminalStatus:
     status: str
     output: str | None
     response_id: str
-    #: Byte offset in the events file where this record starts.
-    offset: int = 0
 
 
 def _text_from_content(content: object) -> str:
@@ -370,10 +352,8 @@ def _read_new_forward_events(
     new_offset = offset + len(consumed)
     actions: list[_MirrorItem | _TerminalStatus] = []
     encountered = set(seen)
-    line_start = offset
-    for line in consumed.split(b"\n"):
-        record_offset, line_start = line_start, line_start + len(line) + 1
-        raw = line.strip()
+    for raw in consumed.split(b"\n"):
+        raw = raw.strip()
         if not raw:
             continue
         try:
@@ -393,14 +373,7 @@ def _read_new_forward_events(
             encountered.add(item.uuid)
             last_assistant_text = _assistant_text_after_action(last_assistant_text, item)
             continue
-        if item is None and assistant_stop_reason is not None:
-            # A thinking-only / tool-only assistant message carries no prose, so
-            # this turn's final answer is empty. Clear the buffer so a trailing
-            # reasoning-only message can't restate an earlier line as the output.
-            last_assistant_text = ""
         terminal = _event_to_terminal(event, last_assistant_text, last_assistant_stop_reason)
-        if terminal is not None:
-            terminal.offset = record_offset
         if terminal is not None and terminal.uuid not in encountered:
             actions.append(terminal)
             encountered.add(terminal.uuid)
@@ -444,27 +417,14 @@ async def _post_conversation_item(
 
 
 async def _post_external_session_status(
-    client: httpx.AsyncClient,
-    *,
-    session_id: str,
-    terminal: _TerminalStatus,
-    interrupted: bool = False,
+    client: httpx.AsyncClient, *, session_id: str, terminal: _TerminalStatus
 ) -> None:
-    """POST one authoritative qwen terminal edge.
-
-    Qwen's turn-end records are confirmed completions, so an idle edge sends its
-    own output (empty for a thinking-only turn) instead of letting the server
-    backfill an earlier assistant line from the store. A turn the user
-    interrupted is not a confirmed completion, so its edge stays unconfirmed.
-    """
+    """POST one authoritative qwen terminal edge."""
     data: dict[str, object] = {
         "status": terminal.status,
         "response_id": terminal.response_id,
     }
-    if terminal.status == "idle" and not interrupted:
-        data["turn_completed"] = True
-        data["output"] = terminal.output or ""
-    elif terminal.output is not None:
+    if terminal.output is not None:
         data["output"] = terminal.output
     resp = await client.post(
         f"/v1/sessions/{session_id}/events",
@@ -487,22 +447,7 @@ async def _deliver_forward_actions(
         if isinstance(action, _MirrorItem):
             await _post_conversation_item(client, session_id=session_id, item=action)
         else:
-            # Decided once per turn end, from where Qwen wrote it relative to each Stop,
-            # so neither a backlog nor a retry can take a later turn's interrupt.
-            decided = state.turn_end_interrupted if state.turn_end_interrupted else {}
-            interrupted = decided.get(action.uuid)
-            if interrupted is None:
-                interrupted = take_turn_interrupted(bridge_dir, record_offset=action.offset)
-                state.turn_end_interrupted = {**decided, action.uuid: interrupted}
-                _write_state(bridge_dir, state)
-            await _post_external_session_status(
-                client, session_id=session_id, terminal=action, interrupted=interrupted
-            )
-            state.turn_end_interrupted = {
-                uuid: flag
-                for uuid, flag in (state.turn_end_interrupted or {}).items()
-                if uuid != action.uuid
-            }
+            await _post_external_session_status(client, session_id=session_id, terminal=action)
         seen[action.uuid] = None
         state.seen_uuids = list(seen)
         state.last_assistant_text = _assistant_text_after_action(state.last_assistant_text, action)

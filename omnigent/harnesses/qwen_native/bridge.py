@@ -85,6 +85,7 @@ _QWEN_SYNTH_VERSION = "0.18.2"
 #: ``contextWindowSize`` stamped on synthesized assistant records. Informational
 #: only — the live resume uses the resolved model's real window.
 _QWEN_SYNTH_CONTEXT_WINDOW = 131072
+
 #: Env var Qwen Code reads for its *System*-scope settings file, whose values
 #: have the highest merge precedence (above the user's ``~/.qwen`` and workspace).
 QWEN_SYSTEM_SETTINGS_ENV_VAR = "QWEN_CODE_SYSTEM_SETTINGS_PATH"
@@ -858,46 +859,6 @@ def _run_tmux(socket_path: str, *args: str) -> None:
         raise RuntimeError(f"tmux command failed (rc={proc.returncode}): {detail}")
 
 
-# Per bridge dir, the events-file sizes at which Stops were sent and not yet
-# matched to a turn end. A turn end Qwen writes at or past a Stop's offset is the
-# turn that Stop interrupted. In memory: the interrupt and the forwarder share
-# the runner process; equal offsets collapse, so repeated Stops on an idle
-# session stay one entry.
-_INTERRUPTED_TURNS: dict[str, set[int]] = {}
-
-
-def mark_turn_interrupted(bridge_dir: Path) -> None:
-    """Record a Stop at the events file's current end (one ``stat``)."""
-    try:
-        offset = events_file_path(bridge_dir).stat().st_size
-    except OSError:
-        offset = 0
-    _INTERRUPTED_TURNS.setdefault(str(bridge_dir), set()).add(offset)
-
-
-def take_turn_interrupted(bridge_dir: Path, *, record_offset: int) -> bool:
-    """Consume every Stop sent before the turn end at *record_offset*.
-
-    :returns: ``True`` when at least one Stop belongs to that turn.
-    """
-    key = str(bridge_dir)
-    stops = _INTERRUPTED_TURNS.get(key)
-    if not stops:
-        return False
-    hit = {stop for stop in stops if stop <= record_offset}
-    if not hit:
-        return False
-    stops -= hit
-    if not stops:
-        del _INTERRUPTED_TURNS[key]
-    return True
-
-
-def clear_turn_interrupted(bridge_dir: Path) -> None:
-    """Forget every pending Stop, e.g. when the session is torn down."""
-    _INTERRUPTED_TURNS.pop(str(bridge_dir), None)
-
-
 def inject_interrupt(bridge_dir: Path, *, timeout_s: float = _TMUX_READY_TIMEOUT_S) -> None:
     """Cancel the in-flight qwen turn by sending ``Escape`` to the pane.
 
@@ -908,13 +869,8 @@ def inject_interrupt(bridge_dir: Path, *, timeout_s: float = _TMUX_READY_TIMEOUT
     in-process cancel floor can't reach the turn.
 
     :raises RuntimeError: If the tmux target is not advertised or send-keys fails.
-    :raises OSError: If tmux itself cannot be run.
     """
     info = _wait_for_tmux_info(bridge_dir, timeout_s=timeout_s)
-    # Marked first, so a turn end Qwen writes right after Escape is never confirmed.
-    # A failed send keeps the mark: it can't tell whether another Stop got through,
-    # and a spare mark only leaves the next turn end unconfirmed.
-    mark_turn_interrupted(bridge_dir)
     # No ``-l``: tmux must interpret ``Escape`` as a key name.
     _run_tmux(info["socket_path"], "send-keys", "-t", info["tmux_target"], "Escape")
 
@@ -929,7 +885,6 @@ def kill_session(bridge_dir: Path, *, timeout_s: float = _TMUX_READY_TIMEOUT_S) 
     """
     info = _wait_for_tmux_info(bridge_dir, timeout_s=timeout_s)
     _run_tmux(info["socket_path"], "kill-session", "-t", info["tmux_target"])
-    clear_turn_interrupted(bridge_dir)
 
 
 def native_input_ready(session_id: str, instance: TerminalInstance) -> bool:
