@@ -199,6 +199,8 @@ def _read_state(bridge_dir: Path) -> _ForwardState:
         data = json.loads(raw)
     except (OSError, ValueError):
         return _ForwardState(offset=0, seen_uuids=[])
+    if not isinstance(data, dict):
+        return _ForwardState(offset=0, seen_uuids=[])
     offset = data.get("offset")
     seen = data.get("seen_uuids")
     interrupted = data.get("turn_end_interrupted")
@@ -267,12 +269,14 @@ def clear_qwen_bridge_state(bridge_dir: Path) -> None:
     the new terminal's first idle edge clears it rather than omitting the field.
     """
     owed = _read_state(bridge_dir).background_reported_count
-    with contextlib.suppress(OSError):
-        (bridge_dir / _STATE_FILE).unlink()
     if owed > 0:
+        # Replaced atomically, so no crash window can lose the owed zero.
         _write_state(
             bridge_dir, _ForwardState(offset=0, seen_uuids=[], background_reported_count=owed)
         )
+    else:
+        with contextlib.suppress(OSError):
+            (bridge_dir / _STATE_FILE).unlink()
     clear_turn_interrupted(bridge_dir)
 
 

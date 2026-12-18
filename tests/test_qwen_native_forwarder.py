@@ -1519,6 +1519,15 @@ def test_stop_marks_and_takes_from_two_threads_need_the_lock(tmp_path: Path) -> 
     assert errors == []
 
 
+def test_a_relaunch_survives_a_state_file_that_is_not_an_object(tmp_path: Path) -> None:
+    """A state file holding a JSON list or number must not block the bridge reset."""
+    (tmp_path / fwd._STATE_FILE).write_text("[1, 2]")
+
+    fwd.clear_qwen_bridge_state(tmp_path)
+
+    assert fwd._read_state(tmp_path).offset == 0
+
+
 async def test_a_relaunch_clears_a_background_count_the_server_still_shows(tmp_path: Path) -> None:
     """After a relaunch resets the bridge, the first shell-free idle edge sends an explicit 0."""
     events = events_file_path(tmp_path)
