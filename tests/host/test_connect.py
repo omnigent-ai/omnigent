@@ -11071,6 +11071,49 @@ async def test_handle_model_options_claude_sdk_rides_the_probe_when_endpoints_li
     _cleanup_host(host)
 
 
+async def test_handle_model_options_claude_sdk_shares_the_claude_check_and_its_backoff(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A subscription SDK launch whose CLI probe fails says why and backs off.
+
+    The SDK rides claude-native's probe, so it shares that check: the failure
+    carries a reason and retry delay, and neither harness re-probes during it.
+    """
+    from omnigent.models.model_catalog import ModelListing
+
+    def _fake_listing(spec: object, harness: str) -> ModelListing:
+        return ModelListing(source="static", verified=False, models=(), note="no listing")
+
+    monkeypatch.setattr("omnigent.models.model_catalog.list_models_for_worker", _fake_listing)
+    host = _make_host_process()
+    probe_calls: list[int] = []
+
+    async def _failed_probe() -> None:
+        probe_calls.append(1)
+
+    monkeypatch.setattr(host, "_probed_claude_model_options", _failed_probe)
+
+    sdk = await host._handle_model_options(
+        HostModelOptionsFrame(request_id="req_sdk", harness="claude-sdk", accepts_pending=True),
+    )
+    native = await host._handle_model_options(
+        HostModelOptionsFrame(
+            request_id="req_native", harness="claude-native", accepts_pending=True
+        ),
+    )
+
+    assert (sdk.status, sdk.error, sdk.reason) == (
+        "failed",
+        "Couldn't load models.",
+        "probe_failed",
+    )
+    assert sdk.retry_after_s is not None and sdk.retry_after_s >= 1.0
+    assert (native.status, native.reason) == ("failed", "probe_failed")
+    assert probe_calls == [1]
+    await host._model_checks.shutdown()
+    _cleanup_host(host)
+
+
 @pytest.mark.parametrize("stale", [False, True], ids=["fresh", "stale"])
 async def test_handle_model_options_claude_sdk_serves_the_replayed_store_rows(
     stale: bool, monkeypatch: pytest.MonkeyPatch, tmp_path: Path

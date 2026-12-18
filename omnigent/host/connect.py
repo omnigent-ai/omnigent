@@ -5551,14 +5551,20 @@ class HostProcess:
                 # Subscription / CLI-login providers list nothing endpoint-side.
                 # The SDK drives the claude CLI, so the CLI's own probed rows
                 # (its aliases resolve inside the harness) are the truth here.
-                probed = await self._probed_claude_model_options()
-                if probed is not None:
-                    return HostModelOptionsResultFrame(
-                        request_id=frame.request_id,
-                        status="ok",
-                        models=with_source(probed.models),
-                        routable_models=probed.routable_models,
-                    )
+                # It is the same probe as claude-native, so it shares that check:
+                # a slow probe answers "still checking" and a failed one backs off.
+                answer = await self._model_checks.answer(
+                    "claude-native", self._claude_model_check, **self._model_check_request(frame)
+                )
+                probed = answer.value
+                if probed is None:
+                    return self._model_check_failed(frame, answer)
+                return HostModelOptionsResultFrame(
+                    request_id=frame.request_id,
+                    status="ok",
+                    models=with_source(probed.models),
+                    routable_models=probed.routable_models,
+                )
             return HostModelOptionsResultFrame(
                 request_id=frame.request_id,
                 status="ok",
