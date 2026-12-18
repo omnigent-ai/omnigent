@@ -766,11 +766,13 @@ def framework_text_notice_block(text: str) -> dict[str, object]:
     return {"type": FRAMEWORK_NOTICE_BLOCK_TYPE, "context": text}
 
 
-def framework_notices(content: object, *, written: bool = True) -> list[str]:
+def framework_notices(
+    content: object, *, written: bool = True, attachments: bool = True
+) -> list[str]:
     """Extract transient framework notices from structured content.
 
-    :param written: Include server-written notices, such as the sender; ``False``
-        keeps only attachment notices.
+    :param written: Include server-written notices, such as the sender.
+    :param attachments: Include notices derived from attachment metadata.
     """
     if not isinstance(content, list):
         return []
@@ -782,6 +784,8 @@ def framework_notices(content: object, *, written: bool = True) -> list[str]:
         if isinstance(server_text, str):
             if written:
                 notices.append(server_text)
+            continue
+        if not attachments:
             continue
         text = resize_notice(block.get("source_metadata"))
         if text:

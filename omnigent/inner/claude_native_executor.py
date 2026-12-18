@@ -369,16 +369,15 @@ class ClaudeNativeExecutor(Executor):
         self._require_active_session()
         # Every injection queues an entry, even with no note, so a same-text prompt from
         # someone else can't take this one's note. The hook only runs once Claude takes it.
-        notices = framework_notices(content)
         entry_id = secrets.token_hex(16)
         try:
             await to_thread_joined(
                 add_pending_framework_context,
                 self._bridge_dir,
                 text,
-                "\n\n".join(notices),
+                "\n\n".join(framework_notices(content, attachments=False)),
                 entry_id,
-                attachment_only=notices == framework_notices(content, written=False),
+                attachment_notice="\n\n".join(framework_notices(content, written=False)),
             )
         except BaseException:
             # Nothing was typed yet; runs after the write, even if a cancel landed during it.

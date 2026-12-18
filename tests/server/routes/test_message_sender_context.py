@@ -29,7 +29,12 @@ from omnigent.harnesses.claude_native.bridge import (
 from omnigent.harnesses.claude_native.forwarder import _external_conversation_item_event
 from omnigent.harnesses.claude_native.main import _claude_transcript_records_from_session_items
 from omnigent.inner.claude_native_executor import _content_to_text
-from omnigent.inner.native_attachments import framework_notices, framework_text_notice_block
+from omnigent.inner.native_attachments import (
+    framework_notice_block,
+    framework_notices,
+    framework_text_notice_block,
+    resize_notice,
+)
 from omnigent.native.native_cost_popup import wait_for_tmux_client
 from omnigent.runner.app import _prompt_wait_expired_failure
 from omnigent.runtime import pending_inputs
@@ -581,12 +586,18 @@ async def test_claude_native_names_queued_and_idle_senders(
                     assert await asyncio.to_thread(
                         attach_client, terminal, control=submission == "control_attach"
                     )
+                dimensions = {"width": 6000, "height": 4000}
                 turn = runner_message_content(
-                    [{"type": "input_text", "text": "ship"}], BOB, "claude-native"
+                    [{"type": "input_text", "text": "ship"}, framework_notice_block(dimensions)],
+                    BOB,
+                    "claude-native",
                 )
                 async for _ in executor.run_turn([{"role": "user", "content": turn}], [], ""):
                     pass
-                expected = None if submission == "tty_attach" else sender_notice(BOB)
+                expected = resize_notice(dimensions)
+                assert expected is not None
+                if submission != "tty_attach":
+                    expected += "\n\n" + sender_notice(BOB)
                 assert take_pending_framework_context(bridge_dir, "ship") == expected
                 assert take_pending_framework_context(bridge_dir, "ship") is None
             else:

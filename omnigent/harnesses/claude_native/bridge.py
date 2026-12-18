@@ -232,7 +232,7 @@ def clear_pending_framework_context(bridge_dir: Path) -> None:
 
 
 def add_pending_framework_context(
-    bridge_dir: Path, prompt: str, notice: str, entry_id: str, *, attachment_only: bool = False
+    bridge_dir: Path, prompt: str, bound_notice: str, entry_id: str, *, attachment_notice: str = ""
 ) -> None:
     """Keep attribution out of the text-matched notice field read by older hooks."""
     with _framework_context_lock(bridge_dir):
@@ -241,8 +241,8 @@ def add_pending_framework_context(
             {
                 "id": entry_id,
                 "prompt": _prompt_digest(prompt),
-                "notice": notice if attachment_only else "",
-                "bound_notice": "" if attachment_only else notice,
+                "notice": attachment_notice,
+                "bound_notice": bound_notice,
             }
         )
         _write_pending_framework_context(bridge_dir, entries)
@@ -283,7 +283,7 @@ def take_pending_framework_context(bridge_dir: Path, prompt: str | None) -> str 
         matches = [entry for entry in entries if entry["prompt"] == digest]
         # Only independent attachment notices can survive a different submission.
         remaining = [
-            entry
+            {**entry, "bound_notice": ""}
             for entry in entries
             if entry["prompt"] != digest and entry["notice"] and "bound_notice" in entry
         ]
@@ -295,8 +295,8 @@ def take_pending_framework_context(bridge_dir: Path, prompt: str | None) -> str 
         if not isinstance(bound, str):
             # Older entries can contain a sender in the unverified notice field.
             return None
-        if bound:
-            return bound if _submitted_entry(bridge_dir) == entry["id"] else None
+        if bound and _submitted_entry(bridge_dir) == entry["id"]:
+            return "\n\n".join(filter(None, (entry["notice"], bound)))
         return entry["notice"] or None
 
 
