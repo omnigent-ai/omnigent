@@ -288,7 +288,9 @@ export interface OmnigentHostConfig {
    * requests can attribute everything the task does, notably the requests it
    * sends through `fetcher`, to that cause. Otherwise that work would run with
    * no caller context, or with a stale one inherited from whatever armed the
-   * timer. When omitted, the task runs directly.
+   * timer. Work the task schedules asynchronously, such as a batched refetch,
+   * belongs to that cause only when the host carries its context across async
+   * boundaries, for example with a zone. When omitted, the task runs directly.
    */
   runBackgroundTask?: (kind: OmnigentBackgroundTaskKind, task: () => void) => void;
 }
