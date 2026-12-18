@@ -46,9 +46,13 @@ from omnigent.session_import import (
     title_from_items,
 )
 from omnigent.session_import.errors import (
+    SKIPPED_IMPORT_CODES,
     ImportErrorCode,
     LocalImportError,
     import_code_is_retryable,
+    mentions_missing_sqlite,
+    missing_sqlite_error,
+    reports_empty_session,
 )
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.conversation_store import ConversationAlreadyExistsError
@@ -248,7 +252,9 @@ class ImportFailureRef(BaseModel):
     ``external_session_id`` / ``source`` name the source session when known (a
     host that reports only a count leaves them ``None``); ``reason`` explains the
     failure so the UI can show it instead of an anonymous "N failed". Also the
-    shape of each ``{"event": "failed", ...}`` line on the stream endpoint.
+    shape of each ``{"event": "failed", ...}`` line on the stream endpoint, and of
+    each skipped session (``{"event": "skipped", ...}``, code ``session_empty``): one
+    that wasn't imported because it has no history.
     """
 
     external_session_id: str | None = None
@@ -261,6 +267,9 @@ class ImportFailureRef(BaseModel):
     # Correlates an ``internal`` failure with the server log line; clients show
     # it as a detail. ``None`` for every classified failure.
     error_id: str | None = None
+    # Why the host couldn't read a ``session_unreadable`` session (a
+    # ``SessionReadFailure``); ``None`` when the host didn't say (older hosts).
+    read_failure: str | None = None
 
 
 class LocalImportResponse(BaseModel):
@@ -276,6 +285,10 @@ class LocalImportResponse(BaseModel):
     sessions: list[ImportedSessionRef]
     # One entry per failed session (with a reason); its length equals ``failed``.
     failures: list[ImportFailureRef] = Field(default_factory=list)
+    # Sessions with no history, reported as skipped rather than failed; its length
+    # equals ``skipped``.
+    skipped: int = 0
+    skipped_sessions: list[ImportFailureRef] = Field(default_factory=list)
 
 
 class _IncompleteImportError(LocalImportError):
@@ -552,13 +565,25 @@ async def _stream_local_sessions_from_host(
                 yield data
             else:  # "done"
                 if data.get("status") != "ok":
-                    # Re-running reads the same files, so it isn't retryable. The
-                    # host's text can name local paths, so it is logged, not shown.
-                    _logger.warning(
-                        "The host could not read its local sessions: %s", data.get("error")
+                    host_error = data.get("error")
+                    # Re-running reads the same files, so it isn't retryable. The host's
+                    # text can name local paths, so it is logged; it is shown only when the
+                    # host classified it with an import code.
+                    _logger.warning("The host could not read its local sessions: %s", host_error)
+                    if data.get("import_code") == ImportErrorCode.HOST_PYTHON_MISSING_SQLITE or (
+                        mentions_missing_sqlite(host_error)
+                    ):
+                        # Older hosts send the raw missing-module text instead of a code.
+                        raise missing_sqlite_error()
+                    shown_error = (
+                        host_error
+                        if data.get("import_code") == ImportErrorCode.HOST_READ_FAILED
+                        and isinstance(host_error, str)
+                        and host_error.strip()
+                        else "The machine couldn't read its local sessions."
                     )
                     raise LocalImportError(
-                        "The machine couldn't read its local sessions.",
+                        shown_error,
                         import_code=ImportErrorCode.HOST_READ_FAILED,
                         code=ErrorCode.INTERNAL_ERROR,
                     )
@@ -639,12 +664,18 @@ def _interrupted_import_error(
 def _host_failure_code(entry: dict[str, Any]) -> str:
     """The import code for one host-reported per-session failure.
 
-    Newer hosts send a ``code`` for the kinds they classify; older hosts send
-    only a reason, which means the transcript couldn't be read.
+    Newer hosts send a ``code`` for the kinds they classify. Older hosts send only a
+    reason, which says the session is empty, that its SQLite module is missing, or
+    (otherwise) that the transcript couldn't be read.
     """
     code = entry.get("code")
     if isinstance(code, str) and code:
         return code
+    reason = entry.get("reason")
+    if mentions_missing_sqlite(reason):
+        return ImportErrorCode.HOST_PYTHON_MISSING_SQLITE
+    if reports_empty_session(reason):
+        return ImportErrorCode.SESSION_EMPTY
     return ImportErrorCode.SESSION_UNREADABLE
 
 
@@ -682,11 +713,12 @@ def _log_import_outcome(
     outcome = "error" if error is not None else ("partial" if failures else "ok")
     log = _logger.warning if error is not None else _logger.info
     log(
-        "Local session import finished (%s): imported=%d already_imported=%d failed=%d",
+        "Local session import finished (%s): imported=%d already_imported=%d failed=%d skipped=%d",
         outcome,
         counts.get("imported", 0),
         counts.get("already_imported", 0),
         counts.get("failed", 0),
+        counts.get("skipped", 0),
         extra=debug_event(
             "import_local_finished",
             route=route,
@@ -695,6 +727,7 @@ def _log_import_outcome(
             imported=counts.get("imported", 0),
             already_imported=counts.get("already_imported", 0),
             failed=counts.get("failed", 0),
+            skipped=counts.get("skipped", 0),
             total=counts.get("total"),
             code=error.import_code if error is not None else None,
             error_id=(error.error_id or None) if error is not None else None,
@@ -1167,6 +1200,7 @@ def create_imports_router(
         host_conn: HostConnection,
         counts: dict[str, int],
         failures: list[ImportFailureRef],
+        skipped_sessions: list[ImportFailureRef],
         request_headers: Mapping[str, str],
         project_id: str | None = None,
         *,
@@ -1193,6 +1227,7 @@ def create_imports_router(
         counts["imported"] = 0
         counts["already_imported"] = 0
         counts["failed"] = 0
+        counts["skipped"] = 0
 
         def _fail(
             external_session_id: object,
@@ -1200,6 +1235,7 @@ def create_imports_router(
             reason: str,
             code: str = ImportErrorCode.SESSION_UNREADABLE,
             error_id: str | None = None,
+            read_failure: str | None = None,
         ) -> None:
             counts["failed"] += 1
             failures.append(
@@ -1212,11 +1248,31 @@ def create_imports_router(
                     code=code,
                     retryable=import_code_is_retryable(code),
                     error_id=error_id,
+                    read_failure=read_failure,
+                )
+            )
+
+        def _skip(external_session_id: object, source: object, reason: str, code: str) -> None:
+            counts["skipped"] += 1
+            skipped_sessions.append(
+                ImportFailureRef(
+                    external_session_id=(
+                        external_session_id if isinstance(external_session_id, str) else None
+                    ),
+                    source=source if isinstance(source, str) else None,
+                    reason=reason,
+                    code=code,
+                    retryable=import_code_is_retryable(code),
                 )
             )
 
         def _processed() -> int:
-            return counts["imported"] + counts["already_imported"] + counts["failed"]
+            return (
+                counts["imported"]
+                + counts["already_imported"]
+                + counts["failed"]
+                + counts["skipped"]
+            )
 
         # Set by the stream to the sessions the host couldn't read (no frame
         # arrives for them): a count (every host) plus per-session reasons (newer
@@ -1369,11 +1425,18 @@ def create_imports_router(
         host_failures = stats.get("host_failures") or []
         if host_failures:
             for entry in host_failures:
+                code = _host_failure_code(entry)
+                reason = str(entry.get("reason") or "This session could not be read on the host.")
+                if code in SKIPPED_IMPORT_CODES:
+                    _skip(entry.get("external_session_id"), entry.get("source"), reason, code)
+                    continue
+                read_failure = entry.get("read_failure")
                 _fail(
                     entry.get("external_session_id"),
                     entry.get("source"),
-                    str(entry.get("reason") or "This session could not be read on the host."),
-                    _host_failure_code(entry),
+                    reason,
+                    code,
+                    read_failure=read_failure if isinstance(read_failure, str) else None,
                 )
         else:
             for _ in range(int(stats.get("host_failed", 0))):
@@ -1416,6 +1479,7 @@ def create_imports_router(
         counts: dict[str, int] = {}
         sessions: list[ImportedSessionRef] = []
         failures: list[ImportFailureRef] = []
+        skipped_sessions: list[ImportFailureRef] = []
         started_at = time.monotonic()
 
         def _finish(error: _ImportFailureReport | None) -> None:
@@ -1442,6 +1506,7 @@ def create_imports_router(
                 host_conn,
                 counts,
                 failures,
+                skipped_sessions,
                 request.headers,
                 project_id,
                 host=host,
@@ -1469,6 +1534,8 @@ def create_imports_router(
             failed=counts.get("failed", 0),
             sessions=sessions,
             failures=failures,
+            skipped=counts.get("skipped", 0),
+            skipped_sessions=skipped_sessions,
         )
 
     @router.post(
@@ -1514,6 +1581,7 @@ def create_imports_router(
         async def _events() -> AsyncIterator[bytes]:
             counts: dict[str, int] = {}
             failures: list[ImportFailureRef] = []
+            skipped_sessions: list[ImportFailureRef] = []
             error: _ImportFailureReport | None = None
             started_at = time.monotonic()
             try:
@@ -1523,6 +1591,7 @@ def create_imports_router(
                     host_conn,
                     counts,
                     failures,
+                    skipped_sessions,
                     request.headers,
                     project_id,
                     host=host,
@@ -1562,6 +1631,8 @@ def create_imports_router(
             # caller can name each one, not just count them.
             for failure in failures:
                 yield _import_event_line({"event": "failed", **failure.model_dump()})
+            for skipped in skipped_sessions:
+                yield _import_event_line({"event": "skipped", **skipped.model_dump()})
             if error is not None:
                 yield _import_event_line(error.stream_event())
             total = counts.get("total")
@@ -1572,6 +1643,8 @@ def create_imports_router(
                     "already_imported": counts.get("already_imported", 0),
                     "failed": counts.get("failed", 0),
                     "failures": [failure.model_dump() for failure in failures],
+                    "skipped": counts.get("skipped", 0),
+                    "skipped_sessions": [skipped.model_dump() for skipped in skipped_sessions],
                     "total": total if isinstance(total, int) else None,
                     "complete": error is None,
                 }

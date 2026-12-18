@@ -2098,6 +2098,23 @@ def register_events_routes(
             )
             == "claude-sdk"
         )
+        # Archiving keeps the session's grants, so only its owner can pick an
+        # archived session back up; other collaborators wait for a restore.
+        if (
+            human_input
+            and conv.archived
+            and not await asyncio.to_thread(
+                _is_session_owner,
+                user_id,
+                conv,
+                auth_provider=auth_provider,
+                permission_store=permission_store,
+            )
+        ):
+            raise OmnigentError(
+                "This session is archived; only its owner can send messages to it.",
+                code=ErrorCode.FORBIDDEN,
+            )
         # Checked and marked with no await between, so an input and a
         # ``/clear`` moving the session cannot both proceed. Covers saved
         # startup inputs too, which are dispatched without ``in_flight``.

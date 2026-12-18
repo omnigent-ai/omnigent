@@ -33,6 +33,7 @@ from sqlalchemy import (
     select,
     text,
     tuple_,
+    type_coerce,
     update,
 )
 from sqlalchemy.engine import CursorResult, Row
@@ -61,6 +62,7 @@ from omnigent.db.db_models import (
     SqlUser,
     SqlUserDailyCost,
     current_workspace_id,
+    id_bytes_to_hex,
     uuid_to_bytes,
 )
 from omnigent.db.enum_codecs import (
@@ -900,7 +902,8 @@ _SELECT_LABELS_WITH_KEYS = _SELECT_LABELS.where(
     _CONVERSATION_LABELS.c.key.in_(bindparam("keys", expanding=True))
 )
 _SELECT_BULK_LABELS = select(
-    _CONVERSATION_LABELS.c.conversation_id,
+    # Raw bytes, converted once per conversation instead of once per label row.
+    type_coerce(_CONVERSATION_LABELS.c.conversation_id, LargeBinary),
     _CONVERSATION_LABELS.c.key,
     _CONVERSATION_LABELS.c.value,
 ).where(
@@ -1055,14 +1058,14 @@ def _fetch_labels_bulk(
         statement = _SELECT_BULK_LABELS_WITH_KEYS
         params["keys"] = list(keys)
     rows = session.execute(statement, params).all()
-    out: dict[str, dict[str, str]] = {}
-    for conv_id, key, value in rows:
+    by_raw_id: dict[bytes, dict[str, str]] = {}
+    for raw_id, key, value in rows:
         # Recovery pages opt into the expiry count; ordinary reads keep it private.
         if not key.startswith(RECOVERY_LABEL_PREFIX) or (
             key == EXPIRED_AUTOMATIC_LABEL and keys is not None and key in keys
         ):
-            out.setdefault(conv_id, {})[key] = value
-    return out
+            by_raw_id.setdefault(raw_id, {})[key] = value
+    return {cast(str, id_bytes_to_hex(raw_id)): labels for raw_id, labels in by_raw_id.items()}
 
 
 def _read_session_recovery(session: Session, conversation_id: str) -> SessionRecovery | None:
