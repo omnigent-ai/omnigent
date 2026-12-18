@@ -5994,10 +5994,14 @@ async def _auto_create_codex_terminal(
             # A workspace listing is not Codex's model/list, so only Codex rows seed the launch.
             _codex_catalog, _codex_catalog_was_stale = _launch_models.rows, _launch_models.stale
         if _codex_launch.model is None and _codex_launch.profile is None and _codex_catalog:
-            # A Default resume keeps its reported model while a fresh list offers it;
-            # a stale list may still name a model retired since it was cached.
+            # A Default resume keeps its reported model while a fresh list offers it,
+            # or its unique namesake across the system.ai boundary; a stale list may
+            # still name a model retired since it was cached.
             _resumed_slug = (
-                codex_reachable_model_slug(launch_config.reported_model, _codex_catalog)
+                (
+                    codex_reachable_model_slug(launch_config.reported_model, _codex_catalog)
+                    or qualified_codex_namesake(launch_config.reported_model, _codex_catalog)
+                )
                 if launch_config.reported_model
                 and launch_config.external_session_id is not None
                 and launch_config.model_override is None
