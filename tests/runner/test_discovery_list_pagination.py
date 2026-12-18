@@ -863,24 +863,45 @@ async def test_sys_session_list_created_by_this_session_finds_workers_in_one_cal
 
 @pytest.mark.asyncio
 async def test_sys_session_list_created_by_this_session_stops_at_the_scan_limit() -> None:
-    """A huge account gets a cursor after the scan limit, and continuing finds the rest."""
+    """A huge account gets a cursor after the scan limit, and continuing finds the rest.
+
+    A capability probe failing mid-scan can't switch the call to wider older-server
+    reads past the limit; the next call continues under the older-server scope.
+    """
     scan_limit = tool_dispatch._CREATED_SESSIONS_SCAN_LIMIT
+    read_limit = tool_dispatch._CREATED_SESSIONS_READ_LIMIT
     rows = _worker_rows(scan_limit + 10, {scan_limit + 5})
     requests: list[tuple[str, dict[str, str]]] = []
-    handler = _archive_scope_server(rows, requests, scoped_archives=True)
+    server = _archive_scope_server(rows, requests, scoped_archives=True)
+    info_probes = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal info_probes
+        if request.url.path == "/v1/info":
+            info_probes += 1
+            if info_probes > 1:
+                return httpx.Response(503)
+        return await server(request)
 
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(handler), base_url="http://server"
     ) as client:
         arguments: dict[str, object] = {"include_archived": True, "created_by_this_session": True}
         first = await _call_session(client, arguments)
+        first_reads = [params for path, params in requests if path == "/v1/sessions"]
+        requests.clear()
         second = await _call_session(client, {**arguments, "cursor": first["page"]["next_cursor"]})
+        second_reads = [params for path, params in requests if path == "/v1/sessions"]
 
     assert first["sessions"] == []
     assert first["page"]["has_more"] == {"sessions": True}
-    assert len([path for path, _ in requests if path == "/v1/sessions"]) == (
-        scan_limit // tool_dispatch._CREATED_SESSIONS_READ_LIMIT + 1
-    )
+    assert [(read["visibility"], read["limit"]) for read in first_reads] == [
+        ("mine", str(read_limit))
+    ] * (scan_limit // read_limit)
+    assert [(read["visibility"], read["limit"]) for read in second_reads] == [
+        ("all", str(read_limit))
+    ]
+    assert info_probes == 2
     assert [row["session_id"] for row in second["sessions"]] == [f"conv_{scan_limit + 5:04d}"]
 
 

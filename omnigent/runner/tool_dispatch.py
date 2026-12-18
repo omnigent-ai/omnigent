@@ -8127,6 +8127,12 @@ async def _collect_created_sessions(
     matches: list[_JsonObject] = []
     scanned = 0
     deadline = _created_sessions_scan_clock() + _CREATED_SESSIONS_SCAN_BUDGET_S
+    # One probe per scan keeps every read in it the same scope and size.
+    scopes_archives = (
+        await _server_scopes_archives(server_client)
+        if include_archived and visibility != "all"
+        else None
+    )
     while True:
         page = await _collect_global_sessions(
             server_client,
@@ -8137,6 +8143,7 @@ async def _collect_created_sessions(
             after=after,
             limit=_CREATED_SESSIONS_READ_LIMIT,
             local_scope_limit=_CREATED_SESSIONS_READ_LIMIT,
+            scopes_archives=scopes_archives,
         )
         if page.failed:
             # A failed read can't prove a worker is absent, so never report "none".
@@ -8402,6 +8409,7 @@ async def _collect_global_sessions(
     after: str | None,
     limit: int,
     local_scope_limit: int = _AGENT_LIST_PAGE_LIMIT,
+    scopes_archives: bool | None = None,
 ) -> _DiscoveryPage:
     """
     Fetch the global session list via ``GET /v1/sessions``.
@@ -8432,6 +8440,8 @@ async def _collect_global_sessions(
     :param limit: Maximum number of source rows to fetch.
     :param local_scope_limit: Source rows to fetch instead when the scope is
         applied locally, which drops rows from each page.
+    :param scopes_archives: The caller's earlier
+        :func:`_server_scopes_archives` answer; ``None`` probes the server.
     :returns: Projected global session entries and continuation metadata.
     """
     server_visibility = visibility
@@ -8440,7 +8450,11 @@ async def _collect_global_sessions(
     if (
         include_archived
         and visibility != "all"
-        and not await _server_scopes_archives(server_client)
+        and not (
+            await _server_scopes_archives(server_client)
+            if scopes_archives is None
+            else scopes_archives
+        )
     ):
         # An older server drops archived rows under mine/shared, which would
         # hide a trigger manager's archived workers. List every accessible
