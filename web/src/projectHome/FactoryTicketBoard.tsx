@@ -2041,7 +2041,7 @@ function LanePageLoader({
   query: UseInfiniteQueryResult<InfiniteData<LanePage>>;
   scrollRoot: RefObject<HTMLDivElement | null>;
 }) {
-  // Each scroll toward the end permits one page, even if the sentinel stays visible.
+  // Each user scroll toward the end permits one page, even if the sentinel stays visible.
   const budget = useRef<AutoLoadBudget>({ scope: "lane", count: 0 });
   const [scrollEpoch, setScrollEpoch] = useState(0);
   const [scrollMeasurement, setScrollMeasurement] = useState<{
@@ -2079,15 +2079,29 @@ function LanePageLoader({
     const root = scrollRoot.current;
     if (!root || !query.hasNextPage || query.isError) return;
     let previousScrollTop = root.scrollTop;
+    let userInputPending = false;
+    const inputEvents = ["wheel", "touchstart", "pointerdown", "keydown"] as const;
+    const recordUserInput = () => {
+      userInputPending = true;
+    };
     const resumeLoading = () => {
       const movedTowardEnd = root.scrollTop > previousScrollTop;
       previousScrollTop = root.scrollTop;
-      if (!movedTowardEnd || query.isFetching || budget.current.count === 0) return;
+      if (!movedTowardEnd) return;
+      const followsUserInput = userInputPending;
+      userInputPending = false;
+      if (!followsUserInput || query.isFetching || budget.current.count === 0) return;
       budget.current.count = 0;
       setScrollEpoch((value) => value + 1);
     };
+    for (const event of inputEvents) {
+      root.addEventListener(event, recordUserInput, { passive: true });
+    }
     root.addEventListener("scroll", resumeLoading, { passive: true });
-    return () => root.removeEventListener("scroll", resumeLoading);
+    return () => {
+      for (const event of inputEvents) root.removeEventListener(event, recordUserInput);
+      root.removeEventListener("scroll", resumeLoading);
+    };
   }, [scrollRoot, query.hasNextPage, query.isError, query.isFetching]);
   return (
     <>

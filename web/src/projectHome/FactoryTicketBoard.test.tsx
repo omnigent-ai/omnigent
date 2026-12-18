@@ -10509,7 +10509,7 @@ describe("Factory board retained state", () => {
       });
       expect(screen.queryByRole("link", { name: /Second card/ })).toBeNull();
       expect(pageRequests()).toHaveLength(3);
-      await approachEnd(filteredScroll);
+      await approachEnd(filteredScroll, false);
       await waitFor(() => expect(pageRequests()).toHaveLength(4));
       expect(pageRequests()[3].path).toContain("after=filtered-next");
       expect(pageRequests()[3].path).toContain("owner=sam%40example.test");
@@ -10520,6 +10520,14 @@ describe("Factory board retained state", () => {
       );
       expect(within(filteredLane).queryByRole("status")).toBeNull();
       expect(within(filteredLane).queryByRole("button", { name: "Show more" })).toBeNull();
+      // Scroll restoration can raise the offset repeatedly after a lane remounts.
+      await act(async () => {
+        fireEvent.scroll(filteredScroll, { target: { scrollTop: filteredScroll.scrollTop + 100 } });
+      });
+      await approachEnd(filteredScroll, false);
+      await act(async () => {
+        fireEvent.scroll(filteredScroll, { target: { scrollTop: filteredScroll.scrollTop + 100 } });
+      });
       await approachEnd(filteredScroll, false);
       expect(pageRequests()).toHaveLength(4);
       await approachEnd(filteredScroll);
