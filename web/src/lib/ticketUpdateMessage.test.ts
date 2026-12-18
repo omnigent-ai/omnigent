@@ -276,9 +276,9 @@ describe("routed ticket comments", () => {
     `Session \`${from}\`, ${role}, commented on ticket \`${ticketId}\`, which is in review.\n\n${fence(`session ${from}`, "Fixed in abc.")}\n\n${then}${ending}`;
   const info = "It's for your information. No reply is needed.";
   const reviewerThen =
-    'Address what it raises. Then say on the ticket what changed: if you changed something, include the new commit SHA or write "Ready for re-review".';
+    'Address what it raises. Then reply on the ticket with what you changed or why no change is needed, ending with "Ready for re-review"; include the new commit SHA if you changed something.';
   const readThen =
-    "Read it and act on anything it asks for; no reply is needed if it asks for nothing.";
+    'Read it and act on anything it asks for. If it asks for work, reply on the ticket with what you changed or why no change is needed, ending with "Ready for re-review"; include the new commit SHA if you changed something. If it asks for nothing, no reply is needed.';
 
   it.each([
     [
@@ -296,6 +296,15 @@ describe("routed ticket comments", () => {
     [
       "the Reviewer's comment in review",
       relay("the Reviewer", "Address what it raises, then say on the ticket what changed."),
+      "The Reviewer",
+      "Fixed in abc.",
+    ],
+    [
+      "the Reviewer's comment with the address wording from earlier builds",
+      relay(
+        "the Reviewer",
+        'Address what it raises. Then say on the ticket what changed: if you changed something, include the new commit SHA or write "Ready for re-review".',
+      ),
       "The Reviewer",
       "Fixed in abc.",
     ],

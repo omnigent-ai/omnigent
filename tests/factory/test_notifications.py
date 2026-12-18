@@ -641,8 +641,9 @@ def _card_event(
                     "the_reviewer",
                     "address",
                     "the Reviewer",
-                    "Address what it raises. Then say on the ticket what changed: if you changed "
-                    'something, include the new commit SHA or write "Ready for re-review". '
+                    "Address what it raises. Then reply on the ticket with what you changed or "
+                    'why no change is needed, ending with "Ready for re-review"; include the new '
+                    "commit SHA if you changed something. "
                     "Reply with omnigent_factory__ticket_comment.",
                 ),
                 (
@@ -650,8 +651,11 @@ def _card_event(
                     "co_reviewer",
                     "read",
                     "another reviewer",
-                    "Read it and act on anything it asks for; no reply is needed if it asks "
-                    "for nothing. Reply with omnigent_factory__ticket_comment.",
+                    "Read it and act on anything it asks for. If it asks for work, reply on the "
+                    'ticket with what you changed or why no change is needed, ending with "Ready '
+                    'for re-review"; include the new commit SHA if you changed something. If it '
+                    "asks for nothing, no reply is needed. "
+                    "Reply with omnigent_factory__ticket_comment.",
                 ),
                 (
                     "lead-info",
@@ -1686,8 +1690,9 @@ async def test_listed_reviewers_are_left_out_of_the_worker_relay(board: _Board) 
 
 _RE_REVIEW = "Re-review what it points to and post your findings."
 _ADDRESS = (
-    "Address what it raises. Then say on the ticket what changed: if you changed something, "
-    'include the new commit SHA or write "Ready for re-review".'
+    "Address what it raises. Then reply on the ticket with what you changed or why no change is "
+    'needed, ending with "Ready for re-review"; include the new commit SHA if you changed '
+    "something."
 )
 _INFO = "It's for your information. No reply is needed."
 _WORKER = "the ticket's worker"
@@ -1785,10 +1790,13 @@ async def test_review_relays_ask_for_action_only_when_there_is_some(
             "read",
         ),
         ("the_reviewer", "Approved once you fix the off-by-one in paging.", "read"),
+        ("the_reviewer", "Thanks. Remove the retry loop.", "read"),
         ("worker", "Status: session " + "c" * 31 + "1 is done.", "info"),
+        ("worker", "Status: request 123e4567-e89b-12d3-a456-426614174000 is done.", "info"),
         ("worker", "Not ready yet. Pushed 9d8e7f6.", "review"),
         ("worker", "Re-review this patch.", "review"),
         ("worker", "Review this patch, please.", "review"),
+        ("worker", "Fixed both findings. Ready for Re-Review.", "review"),
         ("worker", "Review notes: none.", "info"),
         ("reviewer", "Pushed 4f9c2ab with the fix.", "review"),
         ("worker", "Not ready for re-review; CI is still running", "info"),
@@ -1799,10 +1807,20 @@ def test_relay_ask_reads_the_request_in_a_comment(author: str, text: str, ask: s
     assert relay_ask(text, author=author) == ask
 
 
+@pytest.mark.parametrize(
+    "fix_reply",
+    [
+        "Fixed both findings and pushed 9d8e7f6.",
+        "The retry is capped by max_attempts=3, so I changed nothing. Ready for re-review.",
+    ],
+    ids=["changed", "no-change"],
+)
 @pytest.mark.asyncio
-async def test_a_blocker_is_addressed_and_the_fix_wakes_the_reviewer(board: _Board) -> None:
-    """The worker is told to cite its new commit or ask for a re-review, and the reply that
-    does wakes the Reviewer."""
+async def test_a_blocker_is_addressed_and_the_fix_wakes_the_reviewer(
+    board: _Board, fix_reply: str
+) -> None:
+    """The worker's reply wakes the Reviewer when it cites a new commit or asks for a re-review,
+    even when it changed nothing."""
     project = board.project()
     reviewer = board.role(project, "Reviewer")
     board.factory.settings.update(
@@ -1822,7 +1840,7 @@ async def test_a_blocker_is_addressed_and_the_fix_wakes_the_reviewer(board: _Boa
     _handoff, address = board.sent.turns
     assert address.session_id == worker
     assert address.text.endswith(_ADDRESS + " Reply with omnigent_factory__ticket_comment.")
-    board.comment(project, ticket, "Fixed both findings and pushed 9d8e7f6.", by=worker)
+    board.comment(project, ticket, fix_reply, by=worker)
     await board.worker.run_pass()
     rereview = board.sent.turns[-1]
     assert rereview.session_id == reviewer.active_session_id

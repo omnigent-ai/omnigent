@@ -266,11 +266,18 @@ RELAY_AUTHORS: dict[RelayAuthor, str] = {
 }
 _RELAY_REVIEW = "Re-review what it points to and post your findings."
 _RELAY_ADDRESS = (
-    "Address what it raises. Then say on the ticket what changed: if you changed something, "
-    'include the new commit SHA or write "Ready for re-review".'
+    "Address what it raises. Then reply on the ticket with what you changed or why no change is "
+    'needed, ending with "Ready for re-review"; include the new commit SHA if you changed '
+    "something."
 )
-_RELAY_READ = "Read it and act on anything it asks for; no reply is needed if it asks for nothing."
+_RELAY_READ = (
+    "Read it and act on anything it asks for. If it asks for work, reply on the ticket with what "
+    'you changed or why no change is needed, ending with "Ready for re-review"; include the new '
+    "commit SHA if you changed something. If it asks for nothing, no reply is needed."
+)
 _RELAY_INFO = "It's for your information. No reply is needed."
+# A whole UUID is an identifier, even when its first group looks like a short commit hash.
+_UUID = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b")
 # Short or full commit hashes; 32-hex ticket and session ids don't count.
 _SHA_LIKE = re.compile(r"\b(?=[0-9a-f]*[0-9])(?=[0-9a-f]*[a-f])(?:[0-9a-f]{7,12}|[0-9a-f]{40})\b")
 # A negated clause, up to its punctuation, so "not ready for re-review" isn't a review ask.
@@ -294,15 +301,23 @@ _CHANGE_ASK = re.compile(
     r"request(?:ing)? changes|needs? changes|not approved|issues? to fix)\b",
     re.IGNORECASE,
 )
-_APPROVAL = re.compile(
-    r"\b(?:approved|lgtm|looks good|thanks|thank you|ack(?:ed|nowledged)?)\b", re.IGNORECASE
-)
-# Words that make an approval or thanks conditional, negated or a request.
-_APPROVAL_CUE = re.compile(
-    r"\b(?:please|fix|add|change|still|but|once|if|after|when|need|should|must|not|never|yet)\b"
-    r"|n't\b|\?",
+# Approval, thanks and acknowledgement phrases; "approved at <commit>" takes its commit too.
+_ACKNOWLEDGEMENT = re.compile(
+    r"\b(?:approved(?: at [0-9a-f]{7,40})?|lgtm|looks good|thanks|thank you|noted|"
+    r"ack(?:ed|nowledged)?|no blockers?(?: left| remaining)?|nothing blocking|non-?blocking)\b",
     re.IGNORECASE,
 )
+# Filler that can sit around an acknowledgement without asking for anything.
+_FILLER = re.compile(
+    r"\b(?:a|an|the|it|is|this|that|so|and|yes|ok|okay|good|great|nice|all)\b", re.IGNORECASE
+)
+
+
+def _is_acknowledgement_only(text: str) -> bool:
+    """True when *text* holds an approval or thanks and nothing else a reader must act on."""
+    if not _ACKNOWLEDGEMENT.search(text):
+        return False
+    return not re.search(r"[\w?]", _FILLER.sub(" ", _ACKNOWLEDGEMENT.sub(" ", text)))
 
 
 def relay_ask(
@@ -318,14 +333,13 @@ def relay_ask(
     if author in _TO_WORKER:
         if mentioned or _CHANGE_ASK.search(_NOT_BLOCKING.sub("", text)):
             return "address"
-        approval_only = _APPROVAL.search(text) and not _APPROVAL_CUE.search(text)
-        return "info" if approval_only else "read"
+        return "info" if _is_acknowledgement_only(text) else "read"
     if mentioned or _REVIEW_ASK.search(_NEGATED_CLAUSE.sub("", text)):
         return "review"
     signed = [sha.lower() for sha in reviewed if _SHA_LIKE.fullmatch(sha.lower())]
     unreviewed = any(
         not any(sha.startswith(cited) or cited.startswith(sha) for sha in signed)
-        for cited in _SHA_LIKE.findall(text.lower())
+        for cited in _SHA_LIKE.findall(_UUID.sub(" ", text.lower()))
     )
     return "review" if unreviewed else "info"
 
