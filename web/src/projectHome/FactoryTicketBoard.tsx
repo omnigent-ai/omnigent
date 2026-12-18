@@ -938,7 +938,6 @@ function FactoryProjectHome({
                     key={projectId}
                     projectId={projectId}
                     permissionLevel={level}
-                    owner={owner}
                     active={summaryOpen && mainAreaVisible}
                   />
                 ) : null

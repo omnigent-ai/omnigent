@@ -161,7 +161,6 @@ export function FactoryProjectRules({
                     projectId={projectId}
                     access={teamAccess(owner, settings.permission_level)}
                     active={viewActive}
-                    betaAvailable={settings.beta_available === true}
                     focusOnEntry={focusTeamEntry}
                     initialSelection={teamSelection}
                     reviewWorkflow={reviewWorkflow}
