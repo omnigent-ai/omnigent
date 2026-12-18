@@ -1,6 +1,9 @@
 // Checks on a catalog entry read back from IndexedDB, whose contents any script on the origin
 // could have written: every field is held to the caps the host applies, or the record is dropped.
 
+import { parseCodeHostPullRequestUrl } from "@/lib/codeHosts";
+import { pullRequestKey } from "@/lib/pullRequestReference";
+
 import {
   CATALOG_FIELDS,
   type CatalogEntry,
@@ -153,6 +156,18 @@ function validValidators(group: ValidatorGroup, value: unknown): value is GroupV
   );
 }
 
+/** Whether `data` names the pull request `pr` keys, on the reader's GitHub host. */
+function samePullRequest(data: PullRequestMetadata, pr: string, githubHost: string): boolean {
+  const parsed = parseCodeHostPullRequestUrl(data.url, [githubHost]);
+  return (
+    parsed !== null &&
+    parsed.host === githubHost.toLowerCase() &&
+    pullRequestKey(parsed.url) === pr &&
+    parsed.repository.toLowerCase() === data.repository.toLowerCase() &&
+    parsed.number === data.number
+  );
+}
+
 /** The entry `value` holds, or null when any part of it isn't one the catalog could write. */
 export function parseStoredEntry(value: unknown): CatalogEntry | null {
   const entry = record(value);
@@ -160,6 +175,8 @@ export function parseStoredEntry(value: unknown): CatalogEntry | null {
   const key = record(entry.key);
   if (!key || !isString(key.pr) || !validReader(key.reader)) return null;
   if (!validData(entry.data)) return null;
+  if (!samePullRequest(entry.data, key.pr as string, (key.reader as CatalogReader).githubHost))
+    return null;
   const setAt = record(entry.setAt);
   if (
     !setAt ||
