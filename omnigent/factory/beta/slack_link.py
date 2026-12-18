@@ -514,10 +514,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         curation = state.picker_curation
 
         def available(candidate: Agent) -> bool:
-            if candidate.name in getattr(state, "suppressed_agent_names", ()) or (
-                curation.restrict_to_agent_names
-                and candidate.name not in curation.restrict_to_agent_names
-            ):
+            if candidate.name in getattr(state, "suppressed_agent_names", ()):
                 return False
             if not placement.configured_harnesses:
                 return True
@@ -572,6 +569,10 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                         item.session_id is None
                         and item.project_id is None
                         and (item.kind == "server" or item.created_by == caller.user_id)
+                        and (
+                            not curation.restrict_to_agent_names
+                            or item.name in curation.restrict_to_agent_names
+                        )
                         and available(item)
                     ):
                         return await validate(item.id)

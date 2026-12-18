@@ -265,6 +265,7 @@ async def test_link_prepares_an_unfiled_manager_with_automatic_review(make: Any)
     "scenario",
     [
         "devin-first",
+        "project-outside-picker",
         "deployment-default",
         "missing-default",
         "private",
@@ -297,13 +298,24 @@ async def test_link_selects_watcher_agent(make: Any, scenario: str) -> None:
     }
     app.state.picker_curation = replace(
         app.state.picker_curation,
-        restrict_to_agent_names=(devin.name, claude.name),
+        restrict_to_agent_names=(devin.name,)
+        if scenario == "project-outside-picker"
+        else (devin.name, claude.name),
         default_agent_name=default.get(scenario),
     )
-    if scenario in ("project-harness-unavailable", "unavailable", "blocked"):
+    if scenario in (
+        "project-outside-picker",
+        "project-harness-unavailable",
+        "unavailable",
+        "blocked",
+    ):
         (host_id,) = app.state.host_registry.online
         app.state.host_store.update_harness_readiness(
-            host_id, {"devin-native": False, "claude-native": scenario != "blocked"}
+            host_id,
+            {
+                "devin-native": scenario == "project-outside-picker",
+                "claude-native": scenario != "blocked",
+            },
         )
     if scenario not in ("unavailable", "blocked"):
         configured = devin if scenario == "project-harness-unavailable" else claude
