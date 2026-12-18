@@ -907,7 +907,7 @@ export function PullRequestChangesTab({
     width: sidebarWidth,
     containerRef: bodyRef,
     handleProps: sidebarHandleProps,
-  } = useResizableColumn(192, 140, 560);
+  } = useResizableColumn(192, 140, 560, true, "list");
 
   // A revealed file collapses on its first toggle, so the reader can always close it.
   const toggleOne = useCallback(
