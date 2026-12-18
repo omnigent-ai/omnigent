@@ -323,9 +323,22 @@ describe("the session's composer over a full screen space", () => {
 
 describe("moving the composer over the space", () => {
   // jsdom lays nothing out: the space is 1000 × 700 and the popover 576 × 200.
-  const AREA = { width: 1000, height: 700 };
+  let AREA = { width: 1000, height: 700 };
   const SIZE = { width: 576, height: 200 };
+  // The popover re-measures on its observers; a test resizes the space through them.
+  let resized: () => void = () => {};
   beforeEach(() => {
+    AREA = { width: 1000, height: 700 };
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(callback: () => void) {
+          resized = callback;
+        }
+        observe() {}
+        disconnect() {}
+      },
+    );
     vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(() => AREA.width);
     vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(() => AREA.height);
     vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(function (
@@ -366,8 +379,15 @@ describe("moving the composer over the space", () => {
     dragFrom(handle(), { x: 120, y: 200 });
     expect(at()).toEqual({ left: "128px", top: "286px" });
     // Past the space's edges it stops at the margin.
-    dragFrom(handle(), { x: 5000, y: -5000 });
-    expect(at()).toEqual({ left: `${AREA.width - SIZE.width - 8}px`, top: "8px" });
+    dragFrom(handle(), { x: 5000, y: 5000 });
+    expect(at()).toEqual({
+      left: `${AREA.width - SIZE.width - 8}px`,
+      top: `${AREA.height - SIZE.height - 8}px`,
+    });
+    // The space shrinks: the moved popover is kept inside it still.
+    AREA = { width: 800, height: 500 };
+    act(() => resized());
+    expect(at()).toEqual({ left: "216px", top: "292px" });
   });
 
   it("moves by its grip too, but not from the row's other controls", () => {
