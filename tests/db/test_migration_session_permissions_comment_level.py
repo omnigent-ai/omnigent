@@ -16,7 +16,7 @@ from omnigent.db.utils import _build_alembic_config, get_or_create_engine
 _TABLE = "session_permissions"
 _CHECK = "ck_session_permissions_level"
 _TEMP_TABLE = f"_alembic_tmp_{_TABLE}"
-_PREVIOUS = "oe1a2b3c4d5f"
+_PREVIOUS = "c41f7a92d5b6"
 _REVISION = "mn1a2b3c4d5e"
 _MIGRATION = "omnigent.db.migrations.versions.mn1a2b3c4d5e_session_permissions_comment_level"
 _CONVERSATION = bytes([7]) * 16

@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
+from collections.abc import Mapping
 from typing import Any
 
 from fastapi import APIRouter, Query, Request
@@ -25,6 +26,7 @@ from omnigent.db.envelope import EnvelopeCipherUnavailableError, EnvelopeDecodeE
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.project_settings import factory_enabled, project_config_view
+from omnigent.factory.session_overlay import auto_compact_window_value
 from omnigent.server.auth import AuthProvider
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes._session_create_validation import (
@@ -134,7 +136,12 @@ def _opens_settings(request: Request, user_id: str | None) -> bool:
 
 def shared_project_response(project: Project, level: int) -> dict[str, Any]:
     """A project shared with the caller, without its owner's session defaults."""
-    return {**_to_response(project, config={}), "shared": True, "permission_level": level}
+    return {
+        **_to_response(project, config={}),
+        "shared": True,
+        "permission_level": level,
+        "owner_id": project.user_id,
+    }
 
 
 async def _shared_projects(
@@ -157,6 +164,15 @@ async def _shared_page(
         return None, None
     shared, cursor = await asyncio.to_thread(factory.shared_projects_page, user_id)
     return [shared_project_response(project, level) for project, level in shared], cursor
+
+
+def _check_auto_compact_window(config: Mapping[str, Any] | None) -> None:
+    """Refuse a saved project ``auto_compact_window`` the identity override would refuse.
+
+    :raises OmnigentError: ``INVALID_INPUT`` for a value outside the allowed range.
+    """
+    if config is not None and "auto_compact_window" in config:
+        auto_compact_window_value(config["auto_compact_window"])
 
 
 def create_projects_router(
@@ -213,6 +229,7 @@ def create_projects_router(
         """
         user_id = require_user(request, auth_provider)
         await _require_private_source(request, user_id)
+        _check_auto_compact_window(body.config)
         if body.factory_enabled:
             await _validate_factory_runtime(request, user_id, body.config)
         project = await asyncio.to_thread(
@@ -359,6 +376,7 @@ def create_projects_router(
         user_id = require_user(request, auth_provider)
         await _require_private_source(request, user_id)
         expected_runtime_config: dict[str, Any] | None = None
+        _check_auto_compact_window(body.config)
         if body.config is not None:
             factory_enabled_for = getattr(request.app.state, "factory_enabled_for", None)
             if callable(factory_enabled_for) and factory_enabled_for(user_id):
@@ -436,6 +454,11 @@ def create_projects_router(
             if not deleted:
                 raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
             if factory is not None and project is not None:
+                # The project is committed: its agents return to their owner
+                # here, bounded and best-effort, never inside the deletion's
+                # transaction — a deletion that failed above left them
+                # project-scoped, exactly where they were.
+                await asyncio.to_thread(factory.detach_deleted_project_agents, project)
                 # The project is committed; collect cleanup failures without leaking their content.
                 (cleanup,) = await asyncio.gather(
                     asyncio.to_thread(

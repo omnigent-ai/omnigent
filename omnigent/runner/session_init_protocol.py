@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
+from enum import Enum
 from typing import Literal, TypeAlias
 from uuid import uuid4
 
@@ -10,6 +12,10 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from omnigent.entities import Conversation
 from omnigent.runner.identity import EXECUTION_SOURCES
+from omnigent.stores.conversation_store import (
+    AUTO_COMPACT_WINDOW_LABEL_KEY,
+    PROJECT_IDENTITY_LABEL_KEY,
+)
 
 SessionInitProtocolVersion: TypeAlias = Literal[2]
 SESSION_INIT_PROTOCOL_VERSION: SessionInitProtocolVersion = 2
@@ -96,6 +102,9 @@ class RunnerSessionInitEnvelope(BaseModel):  # type: ignore[explicit-any]  # Pyd
     # the text, or "" to clear it. It leaves the field out when a provider read fails, and
     # older servers never send it; either way, the runner keeps the text it already has.
     session_instructions: str | None = None
+    # The framework skills a registered feature offers this session, e.g. ["setup-project"]
+    # for a Factory project's Lead; kept and cleared like ``session_instructions``.
+    session_skills: list[str] | None = None
     # The session's provenance from the server's ancestry walk. Left out by older
     # servers and by the builder; the runner reads its absence as "unknown".
     execution_source: str | None = None
@@ -110,6 +119,60 @@ class RunnerSessionInitEnvelope(BaseModel):  # type: ignore[explicit-any]  # Pyd
         if value is None:
             return None
         return value if isinstance(value, str) and value in EXECUTION_SOURCES else "unknown"
+
+
+def _launch_labels(conversation: Conversation, auto_compact_window: int | None) -> dict[str, str]:
+    """The labels the runner launches with, with only an identity session's window set.
+
+    A stored window label on any other session, copied by a fork or set by an older
+    server, is dropped, so it never applies. An identity session without a resolved
+    window keeps its stored label.
+    """
+    labels = dict(conversation.labels)
+    if auto_compact_window is not None:
+        labels[AUTO_COMPACT_WINDOW_LABEL_KEY] = str(auto_compact_window)
+    elif PROJECT_IDENTITY_LABEL_KEY not in labels:
+        labels.pop(AUTO_COMPACT_WINDOW_LABEL_KEY, None)
+    return labels
+
+
+class LaunchWindowState(Enum):
+    """How a session's launch window was read: not read, resolved, or explicitly off."""
+
+    UNREAD = "unread"
+    RESOLVED = "resolved"
+    DISABLED = "disabled"
+
+
+@dataclass
+class SessionInitLaunch:
+    """Launch settings a provider resolves in the same read as its instructions."""
+
+    state: LaunchWindowState = LaunchWindowState.UNREAD
+    auto_compact_window: int | None = None
+
+
+def with_launch_window(payload: dict[str, object], launch: SessionInitLaunch) -> dict[str, object]:
+    """*payload* with its snapshot labels set to the launch's window, or stripped when off.
+
+    A launch that wasn't read keeps the labels the payload was built with, so a failed
+    lookup falls back to the stored window.
+    """
+    envelope = payload.get(SESSION_INIT_PAYLOAD_KEY)
+    if launch.state is LaunchWindowState.UNREAD or not isinstance(envelope, dict):
+        return payload
+    snapshot = envelope.get("snapshot")
+    if not isinstance(snapshot, dict):
+        return payload
+    labels = dict(snapshot.get("labels", {}))
+    if launch.state is LaunchWindowState.DISABLED or launch.auto_compact_window is None:
+        labels.pop(AUTO_COMPACT_WINDOW_LABEL_KEY, None)
+    else:
+        labels[AUTO_COMPACT_WINDOW_LABEL_KEY] = str(launch.auto_compact_window)
+    return {
+        **payload,
+        SESSION_INIT_PAYLOAD_KEY: {**envelope, "snapshot": {**snapshot, "labels": labels}},
+    }
 
 
 def build_runner_session_init_payload(
@@ -168,7 +231,7 @@ def build_runner_session_init_payload(
             created_at=conversation.created_at,
             updated_at=conversation.updated_at,
             workspace=conversation.workspace,
-            labels=conversation.labels,
+            labels=_launch_labels(conversation, None),
             reasoning_effort=conversation.reasoning_effort,
             model_override=conversation.model_override,
             harness_override=conversation.harness_override,
@@ -190,7 +253,7 @@ def build_runner_session_init_payload(
         # the field when a provider is registered.
         SESSION_INIT_PAYLOAD_KEY: envelope.model_dump(
             mode="json",
-            exclude={"session_instructions", "execution_source"}
+            exclude={"session_instructions", "session_skills", "execution_source"}
             | ({"agent_revision"} if agent_revision is None else set()),
         ),
     }

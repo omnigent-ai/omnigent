@@ -13,10 +13,12 @@ import sqlalchemy as sa
 from fastapi import FastAPI
 
 from omnigent.db.account_authority import account_authority_scope, current_account_user
+from omnigent.db.db_models import DEFAULT_WORKSPACE_ID, workspace_scope
 from omnigent.factory.beta import (
     hooks,
     tools,
 )
+from omnigent.factory.beta import pr_metrics as metrics
 from omnigent.factory.beta.tools import BetaTool, BetaToolCall
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.runtime import FactoryRuntime, SessionTurnEnd
@@ -57,6 +59,8 @@ def beta_app(
     people: bool = False,
     local_owner: bool = False,
     plane: str = "all",
+    auth_provider: UnifiedAuthProvider | None = None,
+    account_store: Any = None,
 ) -> FastAPI:
     """A server with Factory's stores; *people* signs callers in by header, with permissions."""
     artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
@@ -70,6 +74,12 @@ def beta_app(
         if local_owner
         else {}
     )
+    if auth_provider is not None:
+        accounts.update(
+            auth_provider=auth_provider,
+            account_store=account_store,
+            permission_store=SqlAlchemyPermissionStore(db_uri),
+        )
     return create_app(
         agent_store=SqlAlchemyAgentStore(db_uri),
         file_store=SqlAlchemyFileStore(db_uri),
@@ -97,14 +107,28 @@ async def make(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIterator
         people: bool = False,
         local_owner: bool = False,
         plane: str = "all",
+        auth_provider: UnifiedAuthProvider | None = None,
+        account_store: Any = None,
+        headers: dict[str, str] | None = None,
     ) -> tuple[FastAPI, httpx.AsyncClient, str, str]:
         app = beta_app(
-            db_uri, tmp_path, features, people=people, local_owner=local_owner, plane=plane
+            db_uri,
+            tmp_path,
+            features,
+            people=people,
+            local_owner=local_owner,
+            plane=plane,
+            auth_provider=auth_provider,
+            account_store=account_store,
         )
         client = httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app),
             base_url="http://test",
-            headers={"X-Forwarded-Email": ALICE} if people else {},
+            headers=headers
+            if headers is not None
+            else {"X-Forwarded-Email": ALICE}
+            if people
+            else {},
         )
         opened.append((app, client))
         project = (await client.post("/v1/projects", json={"name": "Board"})).json()["id"]
@@ -665,3 +689,28 @@ async def test_ticket_cost_viewer_scope_and_missing_snapshot(make: Any, db_uri: 
     assert (await client.get(path.replace(ticket["id"], "a" * 32))).status_code == 404
     app.state.factory.settings.update(project, actor_user_id=ALICE, changes={"enabled": False})
     assert (await client.get(path)).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_merged_pr_rebuild_flags_an_unbuilt_list_and_a_busy_refresh(make: Any) -> None:
+    """An unbuilt list says whether a build runs, and a held refresh lease gets its own code."""
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    path = f"/v1/projects/{project}/factory/beta/merged-prs"
+    unbuilt = await client.get(path)
+    assert unbuilt.status_code == 409
+    assert unbuilt.json()["error"]["building"] is False
+    with workspace_scope(DEFAULT_WORKSPACE_ID):
+        held = app.state.factory.beta.acquire_lease(
+            metrics._writer_name(project), "other-holder", 60
+        )
+    assert held is not None
+    busy = await client.post(f"{path}/refresh")
+    assert busy.status_code == 409
+    assert busy.json()["error"]["code"] == "refresh_busy"
+    with workspace_scope(DEFAULT_WORKSPACE_ID):
+        app.state.factory.beta.put_doc(
+            project, "merged_prs_refresh", "refresh", {"v": 1, "complete": False, "building": True}
+        )
+    building = await client.get(path)
+    assert building.status_code == 409
+    assert building.json()["error"]["building"] is True

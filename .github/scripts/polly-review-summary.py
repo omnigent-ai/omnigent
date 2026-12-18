@@ -284,6 +284,11 @@ def compose_review(review: str, stats: dict) -> str:
     # A quoted case may have explanatory text; plain labels may group cases.
     def is_case_only(row: str) -> bool:
         label = row.strip("* ")
+        # A table can use just pytest parameter IDs when its introduction names the file.
+        parameter = r"\[[^\[\]\s][^\[\]]*\]"
+        case = rf"(?:`{parameter}`|{parameter})"
+        if re.fullmatch(rf"{case}(?:\s*,\s*{case})*", label):
+            return True
         if not label or label.startswith("["):
             return False
         if label.startswith("`"):

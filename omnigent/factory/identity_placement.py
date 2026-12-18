@@ -27,6 +27,7 @@ from omnigent.factory.identity_store import (
 )
 from omnigent.factory.module import gate
 from omnigent.factory.project_settings import factory_settings
+from omnigent.factory.role_agents import effective_native_copy, split_agent_reference
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.session_defaults import _validate_model
 from omnigent.factory.session_overlay import (
@@ -98,11 +99,19 @@ class PlacementChoices:
         self.host_store = getattr(request.app.state, "host_store", None)
         self.hosts: dict[str, Host | None] = {}
         self.agents: dict[str, Agent | None] = {}
-        self.project_agent = (
-            self._agent(project.config["agent_id"])
-            if project.config.get("agent_id")
-            else default_project_agent(request, factory)
-        )
+        host_id = self.effective(identity.session_overrides).get("host_id")
+        host = self.get_host(host_id) if host_id and host_id != SANDBOX_HOST_CHOICE else None
+        if project.config.get("agent_id"):
+            self.project_agent = self._agent(project.config["agent_id"])
+        else:
+            self.project_agent, _ = default_project_agent(
+                request,
+                factory,
+                host_id,
+                configured_harnesses=(
+                    host.configured_harnesses if host is not None and self._owned(host) else None
+                ),
+            )
         if self.project_agent is not None:
             self.agents[self.project_agent.id] = self.project_agent
         self.agent_next_after: str | None = None
@@ -133,11 +142,12 @@ class PlacementChoices:
                         **self._placement(source.session_overrides),
                     }
                 )
-            if source.agent_id:
+            source_explicit, _ = split_agent_reference(project, source.id, source.agent_id)
+            if source_explicit:
                 self._add_agent(
                     {"from": "identity", "identity_id": source_id},
                     f"The {source.name}'s agent",
-                    source.agent_id,
+                    source_explicit,
                 )
         if list_server_agents and factory.agent_store is not None:
             page = factory.agent_store.list(limit=100, after=agent_after)
@@ -163,6 +173,46 @@ class PlacementChoices:
             and host.user_id == self.project.user_id
             and host.sandbox_provider is None
         )
+
+    def _effective_agent(
+        self, identity_id: str, stored: str | None
+    ) -> tuple[str | None, Agent | None, bool]:
+        """A role's agent id, agent, and whether it is the role's own, as Start runs it.
+
+        An automatic native copy is judged by the same rule Start uses, against the host's
+        default this view resolved. Nothing is minted here.
+        """
+        explicit, automatic = split_agent_reference(self.project, identity_id, stored)
+        if automatic is not None and not self.project.config.get("agent_id"):
+            agent = effective_native_copy(
+                self.project, identity_id, automatic, self.project_agent, self._agent(automatic)
+            )
+            if agent is not None and agent.id == automatic:
+                return automatic, agent, True
+            return None, agent, False
+        agent_id = explicit or self.project.config.get("agent_id")
+        agent = self._agent(agent_id) if agent_id else self.project_agent
+        return agent_id, agent, explicit is not None
+
+    def _shown_agent(
+        self,
+        identity_id: str,
+        stored: str | None,
+        agent_id: str | None,
+        agent: Agent | None,
+        is_role_agent: bool,
+    ) -> tuple[str | None, Agent | None, bool]:
+        """The agent the view names. An automatic copy is named as the unset role it inherits,
+        the host's native default, as before a role had a copy; it is still judged by *agent*.
+        """
+        _, automatic = split_agent_reference(self.project, identity_id, stored)
+        if (
+            automatic is not None
+            and not self.project.config.get("agent_id")
+            and self.project_agent
+        ):
+            return None, self.project_agent, False
+        return agent_id, agent, is_role_agent
 
     def _agent(self, agent_id: str | None) -> Agent | None:
         if not agent_id:
@@ -212,14 +262,21 @@ class PlacementChoices:
                 unavailable["host"] = (
                     "The owner's host is offline. Connect a host before starting."
                 )
-        agent_id = self.identity.agent_id or self.project.config.get("agent_id")
-        agent = self._agent(agent_id) if agent_id else self.project_agent
-        label = "The role's agent" if self.identity.agent_id else "The project's agent"
+        agent_id, agent, is_role_agent = self._effective_agent(
+            self.identity.id, self.identity.agent_id
+        )
+        # Named as an unset role is, which is how it read before a role had its own copy.
+        shown_id, shown, shown_is_role = self._shown_agent(
+            self.identity.id, self.identity.agent_id, agent_id, agent, is_role_agent
+        )
+        label = "The role's agent" if shown_is_role else "The project's agent"
         if agent is None or not usable_by_identities(agent, self.project):
             unavailable["agent"] = "The owner's agent is unavailable. Ask the owner to change it."
-        elif agent.operator_authored or agent.created_by == self.caller.user_id:
-            label = agent.name
-        if not agent_id and agent is not None:
+        elif shown is not None and (
+            shown.operator_authored or shown.created_by == self.caller.user_id
+        ):
+            label = shown.name
+        if not shown_id and shown is not None:
             label = f"{label} (server default)"
         if agent is not None and usable_by_identities(agent, self.project):
             try:
@@ -320,10 +377,9 @@ class PlacementChoices:
                     overrides[key] = changes[key]
         effective = self.effective(overrides)
         self.validate_runtime(effective)
-        agent_id = changes.get("agent_id", self.identity.agent_id) or self.project.config.get(
-            "agent_id"
+        agent_id, agent, _ = self._effective_agent(
+            self.identity.id, changes.get("agent_id", self.identity.agent_id)
         )
-        agent = self._agent(agent_id) if agent_id else self.project_agent
         if agent_id and (agent is None or not usable_by_identities(agent, self.project)):
             raise _unlisted()
         if agent is not None:
