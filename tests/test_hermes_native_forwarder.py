@@ -227,6 +227,8 @@ def test_isolated_discovery_waits_for_transcript(tmp_path: Path) -> None:
         )
     assert f._discover_session_id(db, str(tmp_path), 999.0, require_messages=True) is None
     assert f._discover_session_id(db, str(tmp_path), 999.0) is None
+    assert f._is_unused_root_session(db, "startup")
+    assert not f._is_unused_root_session(db, "helper")
 
     with sqlite3.connect(db) as con:
         con.execute("INSERT INTO sessions VALUES ('chat', 'local', 1002.0, NULL)")
@@ -234,6 +236,7 @@ def test_isolated_discovery_waits_for_transcript(tmp_path: Path) -> None:
             "INSERT INTO messages(session_id, role, content) VALUES ('chat', 'assistant', 'Hello')"
         )
     assert f._discover_session_id(db, str(tmp_path), 999.0, require_messages=True) == "chat"
+    assert not f._is_unused_root_session(db, "chat")
 
     with sqlite3.connect(db) as con:
         con.execute("INSERT INTO sessions VALUES ('other', 'local', 1003.0, NULL)")
@@ -732,6 +735,9 @@ async def test_forward_loop_repins_to_child_after_compaction(tmp_path, monkeypat
 
     async def _fake_post(_client, *, session_id, item):
         posted.append(item)
+        # A re-pin skips the poll sleep, so bouncing back to the parent never reaches it.
+        if len(posted) > 2:
+            raise asyncio.CancelledError
 
     monkeypatch.setattr(f, "_post_conversation_item", _fake_post)
     monkeypatch.setattr(f, "_persist_hermes_compaction_item", lambda *a, **k: _noop())

@@ -438,7 +438,7 @@ def _discover_session_id(
     :param workspace: The terminal's working directory (realpath-normalized).
     :param launch_epoch_s: Wall-clock seconds when this terminal launched.
     :param excluded: Hermes session ids already claimed by a live sibling.
-    :param require_messages: Restrict isolated-store discovery to root sessions with messages.
+    :param require_messages: Only consider root sessions that already have messages.
     :returns: The matching ``sessions.id``, or ``None``.
     """
     con = _connect_ro(db_path)
@@ -489,6 +489,35 @@ def _discover_session_id(
         if len(candidates) == 1:
             return candidates[0][0]
     return None
+
+
+def _is_unused_root_session(db_path: Path, hermes_session_id: str) -> bool:
+    """Whether *hermes_session_id* is a root session with no messages yet.
+
+    Hermes can record an empty startup session before the session that receives
+    the chat, so only such a binding may be replaced. A compaction child or a
+    session with messages is the live transcript. Returns ``False`` on any error.
+    """
+    con = _connect_ro(db_path)
+    if con is None:
+        return False
+    root_filter = (
+        " AND parent_session_id IS NULL"
+        if "parent_session_id" in _table_columns(con, "sessions")
+        else ""
+    )
+    try:
+        row = con.execute(
+            f"SELECT 1 FROM sessions WHERE id = ?{root_filter}"
+            " AND NOT EXISTS (SELECT 1 FROM messages WHERE session_id = sessions.id)",
+            (hermes_session_id,),
+        ).fetchone()
+    except sqlite3.Error as exc:
+        _warn_sqlite_once("startup session check", exc)
+        return False
+    finally:
+        con.close()
+    return row is not None
 
 
 def _discover_child_session(db_path: Path, parent_session_id: str) -> str | None:
@@ -1107,7 +1136,6 @@ async def forward_hermes_store_to_session(
     db = db_path or default_state_db()
     persisted = _read_state(bridge_dir)
     hermes_session_id: str | None = persisted.hermes_session_id
-    isolated_store = db.resolve() == (bridge_dir / "hermes_home" / "state.db").resolve()
     last_id = persisted.last_id if hermes_session_id is not None else 0
     # A row whose mirroring failed partway, and how many of its items already
     # posted; both ``0`` when ``last_id`` is a clean fully-mirrored high-water mark.
@@ -1131,7 +1159,14 @@ async def forward_hermes_store_to_session(
         compaction_persisted = False
         while True:
             try:
-                if isolated_store and last_id == 0 and partial_row_id == 0:
+                if (
+                    last_id == 0
+                    and partial_row_id == 0
+                    and (
+                        hermes_session_id is None
+                        or await asyncio.to_thread(_is_unused_root_session, db, hermes_session_id)
+                    )
+                ):
                     # Keep the startup binding available to clients that wait
                     # for a session ID, then follow the real chat once it speaks.
                     populated = await asyncio.to_thread(
