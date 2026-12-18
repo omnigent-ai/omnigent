@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -268,7 +268,14 @@ def test_run_mcp_command_on_a_transcript_reported_late_skips_its_older_identical
     bridge_dir = tmp_path / "bridge"
     bridge_dir.mkdir(mode=0o700)
     transcript = tmp_path / "resumed.jsonl"
-    _append(transcript, _command_record("disable docs"), _stdout_record("from an earlier run"))
+    recent_timestamp = (
+        (datetime.now(UTC) - timedelta(seconds=1)).isoformat().replace("+00:00", "Z")
+    )
+    _append(
+        transcript,
+        _command_record("disable docs", timestamp=recent_timestamp),
+        _stdout_record("from an earlier run"),
+    )
     fresh_timestamp = datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
     def fake_inject(_target: Path, **_kwargs: Any) -> None:
@@ -291,7 +298,11 @@ def test_run_mcp_command_on_a_transcript_reported_late_skips_its_older_identical
         )
 
     monkeypatch.setattr(mcp_controls, "inject_slash_command", fake_inject_with_reply)
-    reply = run_mcp_command(
-        bridge_dir, "disable", "docs", reply_timeout_s=2.0, ready_timeout_s=1.0
-    )
-    assert reply.text == 'MCP server "docs" disabled'
+    with pytest.raises(McpCommandUnconfirmed):
+        run_mcp_command(bridge_dir, "disable", "docs", reply_timeout_s=2.0, ready_timeout_s=1.0)
+
+    # A known path without a file has no reliable byte cursor either.
+    transcript.unlink()
+    (bridge_dir / "state.json").write_text(json.dumps({"transcript_path": str(transcript)}))
+    with pytest.raises(McpCommandUnconfirmed):
+        run_mcp_command(bridge_dir, "disable", "docs", reply_timeout_s=2.0, ready_timeout_s=1.0)

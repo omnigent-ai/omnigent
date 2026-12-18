@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import weakref
 from collections.abc import Callable
 from pathlib import Path
@@ -16,11 +17,12 @@ from omnigent.harnesses.claude_native.mcp_controls import (
     McpAction,
     McpCommandReply,
     McpCommandUnconfirmed,
+    McpPaneBusy,
     McpServerNameInvalid,
     read_disabled_mcp_servers,
     run_mcp_command,
 )
-from omnigent.inner._subprocess_lifecycle import to_thread_joined
+from omnigent.inner._subprocess_lifecycle import await_cleanup_task, await_joined, to_thread_joined
 from omnigent.runner.app_support import _client_safe_error_detail
 from omnigent.runner.native import (
     _claude_native_bridge_id_for_session,
@@ -58,11 +60,13 @@ class ClaudeNativeMcpControls:
         native_pane_status: dict[str, str],
         resource_registry: SessionResourceRegistry,
         server_client: httpx.AsyncClient,
+        admit_input: Callable[[str], contextlib.AbstractAsyncContextManager[bool]],
     ) -> None:
         self._session_harness_name = session_harness_name
         self._native_pane_status = native_pane_status
         self._resource_registry = resource_registry
         self._server_client = server_client
+        self._admit_input = admit_input
         # Weak values drop idle sessions, so a holder must keep its lock in a local.
         self._locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
         # Servers this session has listed or confirmed, kept after they are re-enabled
@@ -92,10 +96,9 @@ class ClaudeNativeMcpControls:
             if bridge_dir is None:
                 return JSONResponse({"error": "harness_not_running"}, status_code=409)
             # Mid-turn, Claude applies the command but shows the reply only in its footer.
-            if self._native_pane_status.get(session_id) in _BUSY_STATUSES:
-                return JSONResponse(
-                    {"error": "harness_busy", "detail": _BUSY_DETAIL}, status_code=409
-                )
+            epoch = self._resource_registry.session_activity_epoch(session_id)
+            if self._is_busy(session_id, epoch):
+                return _busy_response()
             reply_timeout_s = (
                 _RECONNECT_REPLY_TIMEOUT_S if action == "reconnect" else _TOGGLE_REPLY_TIMEOUT_S
             )
@@ -105,15 +108,11 @@ class ClaudeNativeMcpControls:
                 self._known_servers.setdefault(session_id, set()).update(before or ())
             reply: McpCommandReply | None
             try:
-                # Keep the session locked until a cancelled command finishes using the pane.
-                reply = await to_thread_joined(
-                    run_mcp_command,
-                    bridge_dir,
-                    action,
-                    name,
-                    reply_timeout_s=reply_timeout_s,
-                    ready_timeout_s=_PROMPT_WAIT_S,
+                reply = await self._run_admitted_command(
+                    session_id, bridge_dir, action, name, epoch, reply_timeout_s
                 )
+            except McpPaneBusy:
+                return _busy_response()
             except McpServerNameInvalid as exc:
                 return JSONResponse(
                     {"error": "invalid_request", "detail": str(exc)}, status_code=400
@@ -134,6 +133,69 @@ class ClaudeNativeMcpControls:
                     status_code=503,
                 )
             return await self._answer(session_id, bridge_dir, action, name, reply)
+
+    def _is_busy(self, session_id: str, epoch: int) -> bool:
+        return (
+            self._native_pane_status.get(session_id) in _BUSY_STATUSES
+            or self._resource_registry.session_turn_is_active(session_id)
+            or self._resource_registry.session_activity_epoch(session_id) != epoch
+        )
+
+    async def _run_admitted_command(
+        self,
+        session_id: str,
+        bridge_dir: Path,
+        action: McpAction,
+        name: str,
+        epoch: int,
+        reply_timeout_s: float,
+    ) -> McpCommandReply:
+        def ensure_idle() -> None:
+            if self._is_busy(session_id, epoch):
+                raise McpPaneBusy()
+
+        command: asyncio.Task[McpCommandReply] | None = None
+        try:
+            async with self._admit_input(session_id) as admitted:
+                if not admitted:
+                    raise McpPaneBusy()
+                ensure_idle()
+                loop = asyncio.get_running_loop()
+                input_finished: asyncio.Future[None] = loop.create_future()
+
+                def mark_finished() -> None:
+                    if not input_finished.done():
+                        input_finished.set_result(None)
+
+                def input_done() -> None:
+                    loop.call_soon_threadsafe(mark_finished)
+
+                command = asyncio.create_task(
+                    to_thread_joined(
+                        run_mcp_command,
+                        bridge_dir,
+                        action,
+                        name,
+                        reply_timeout_s=reply_timeout_s,
+                        ready_timeout_s=_PROMPT_WAIT_S,
+                        before_input=ensure_idle,
+                        on_input_finished=input_done,
+                    )
+                )
+                command.add_done_callback(lambda _task: mark_finished())
+                try:
+                    await asyncio.shield(input_finished)
+                except asyncio.CancelledError:
+                    # Keep the input ticket until the worker stops typing.
+                    await await_cleanup_task(input_finished)
+                    raise
+            # The input ticket is free while Claude connects, but the control lock stays held.
+            return await await_joined(command)
+        except asyncio.CancelledError:
+            if command is not None:
+                with contextlib.suppress(Exception):
+                    await await_cleanup_task(command)
+            raise
 
     async def _answer(
         self,
@@ -209,6 +271,10 @@ class ClaudeNativeMcpControls:
             session_id=session_id,
         )
         return bridge_dir
+
+
+def _busy_response() -> JSONResponse:
+    return JSONResponse({"error": "harness_busy", "detail": _BUSY_DETAIL}, status_code=409)
 
 
 def _snapshot_response(

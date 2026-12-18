@@ -191,6 +191,8 @@ def _claude_native_controls(
     pane_status: dict[str, str] | None = None,
     harness: str = "claude-native",
 ) -> tuple[Any, _TerminalRegistry]:
+    from collections.abc import AsyncIterator
+    from contextlib import asynccontextmanager
     from types import SimpleNamespace
 
     from omnigent.runner import claude_native_mcp_controls as controls_module
@@ -205,11 +207,22 @@ def _claude_native_controls(
     monkeypatch.setattr(controls_module, "run_mcp_command", claude.run)
     monkeypatch.setattr(controls_module, "read_disabled_mcp_servers", claude.read_disabled)
     registry = _TerminalRegistry(pane)
+
+    @asynccontextmanager
+    async def admit_input(_session_id: str) -> AsyncIterator[bool]:
+        # Route-only tests do not create the runner's message queue.
+        yield True
+
     controls = controls_module.ClaudeNativeMcpControls(
         session_harness_name=lambda _session: harness,
         native_pane_status=pane_status if pane_status is not None else {},
-        resource_registry=SimpleNamespace(terminal_registry=registry),  # type: ignore[arg-type]
+        resource_registry=SimpleNamespace(
+            terminal_registry=registry,
+            session_activity_epoch=lambda _session: 0,
+            session_turn_is_active=lambda _session: False,
+        ),  # type: ignore[arg-type]
         server_client=None,  # type: ignore[arg-type]
+        admit_input=admit_input,
     )
     return controls, registry
 
@@ -398,6 +411,196 @@ async def test_cancelled_reconnect_finishes_before_the_next_reconnect(
         release_first.set()
         first_recorded.set()
         await asyncio.gather(first, *(task for task in (second,) if task), return_exceptions=True)
+
+
+async def test_claude_native_toggle_refuses_when_a_turn_starts_during_config_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import uuid
+    from unittest.mock import AsyncMock
+
+    from omnigent.harnesses.claude_native.mcp_controls import McpCommandReply
+    from omnigent.runner import app as runner_app
+    from omnigent.runner import claude_native_mcp_controls as controls_module
+    from tests.runner.conftest import _build_app_for_spec, _runner_client
+    from tests.runner.native_helpers import _harness_spec
+
+    reading = threading.Event()
+    resume_read = threading.Event()
+    injected: list[str] = []
+    turn_started = asyncio.Event()
+
+    def read_choices(_bridge_dir: Path) -> frozenset[str]:
+        reading.set()
+        assert resume_read.wait(10)
+        return frozenset({"docs"})
+
+    def run_command(_bridge_dir: Path, _action: str, name: str, **_kwargs: Any) -> McpCommandReply:
+        injected.append(name)
+        return McpCommandReply('MCP server "docs" enabled')
+
+    async def bridge_dir(_self: Any, _session_id: str) -> Path:
+        return tmp_path
+
+    monkeypatch.setattr(runner_app, "_launch_native_terminal", AsyncMock(return_value=True))
+    monkeypatch.setattr(controls_module.ClaudeNativeMcpControls, "_live_bridge_dir", bridge_dir)
+    monkeypatch.setattr(controls_module, "read_disabled_mcp_servers", read_choices)
+    monkeypatch.setattr(controls_module, "run_mcp_command", run_command)
+    app, _ = await _build_app_for_spec(_harness_spec("claude-native"))
+    session_id = uuid.uuid4().hex
+    async with _runner_client(app) as client:
+        created = await client.post(
+            "/v1/sessions", json={"session_id": session_id, "agent_id": uuid.uuid4().hex}
+        )
+        assert created.status_code == 201, created.text
+        registry = app.state.session_resource_registry
+        registry.note_external_session_status(session_id, "idle")
+        app.state.native_pane_status[session_id] = "idle"
+        original_start = registry.note_session_turn_started
+
+        def record_start(sid: str) -> None:
+            original_start(sid)
+            turn_started.set()
+
+        monkeypatch.setattr(registry, "note_session_turn_started", record_start)
+        control = asyncio.create_task(
+            client.post(
+                f"/v1/sessions/{session_id}/live-mcp-servers/enabled",
+                json={"name": "docs", "enabled": True},
+            )
+        )
+        message = None
+        try:
+            assert await asyncio.to_thread(reading.wait, 5)
+            message = asyncio.create_task(
+                client.post(
+                    f"/v1/sessions/{session_id}/events",
+                    json={"type": "message", "content": [{"type": "input_text", "text": "hi"}]},
+                )
+            )
+            await asyncio.wait_for(turn_started.wait(), 5)
+            resume_read.set()
+            response = await asyncio.wait_for(control, 5)
+            assert response.status_code == 409, response.text
+            assert response.json()["error"] == "harness_busy"
+            assert injected == []
+            assert (await asyncio.wait_for(message, 5)).status_code == 202
+        finally:
+            resume_read.set()
+            await asyncio.gather(
+                control, *(task for task in (message,) if task), return_exceptions=True
+            )
+
+
+async def test_claude_native_message_can_start_while_reconnect_waits_for_reply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import uuid
+    from unittest.mock import AsyncMock
+
+    from omnigent.harnesses.claude_native.mcp_controls import McpCommandReply
+    from omnigent.runner import app as runner_app
+    from omnigent.runner import claude_native_mcp_controls as controls_module
+    from tests.runner.conftest import _build_app_for_spec, _runner_client
+    from tests.runner.native_helpers import _harness_spec
+
+    submitted = threading.Event()
+    release_reply = threading.Event()
+
+    def run_command(_path: Path, _action: str, _name: str, **kwargs: Any) -> McpCommandReply:
+        kwargs["before_input"]()
+        kwargs["on_input_finished"]()
+        submitted.set()
+        assert release_reply.wait(10)
+        return McpCommandReply("Successfully reconnected to docs")
+
+    async def bridge_dir(_self: Any, _session_id: str) -> Path:
+        return tmp_path
+
+    monkeypatch.setattr(runner_app, "_launch_native_terminal", AsyncMock(return_value=True))
+    monkeypatch.setattr(controls_module.ClaudeNativeMcpControls, "_live_bridge_dir", bridge_dir)
+    monkeypatch.setattr(controls_module, "read_disabled_mcp_servers", lambda _path: frozenset())
+    monkeypatch.setattr(controls_module, "run_mcp_command", run_command)
+    app, _ = await _build_app_for_spec(_harness_spec("claude-native"))
+    session_id = uuid.uuid4().hex
+    async with _runner_client(app) as client:
+        created = await client.post(
+            "/v1/sessions", json={"session_id": session_id, "agent_id": uuid.uuid4().hex}
+        )
+        assert created.status_code == 201, created.text
+        app.state.session_resource_registry.note_external_session_status(session_id, "idle")
+        app.state.native_pane_status[session_id] = "idle"
+        control = asyncio.create_task(
+            client.post(
+                f"/v1/sessions/{session_id}/live-mcp-servers/reconnect", json={"name": "docs"}
+            )
+        )
+        try:
+            assert await asyncio.to_thread(submitted.wait, 5)
+            message = await asyncio.wait_for(
+                client.post(
+                    f"/v1/sessions/{session_id}/events",
+                    json={"type": "message", "content": [{"type": "input_text", "text": "hi"}]},
+                ),
+                5,
+            )
+            assert message.status_code == 202, message.text
+            assert not control.done()
+        finally:
+            release_reply.set()
+            await asyncio.gather(control, return_exceptions=True)
+        assert control.result().status_code == 200
+
+
+async def test_claude_native_rechecks_activity_after_prompt_readiness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.harnesses.claude_native import bridge, mcp_controls
+    from omnigent.runner import claude_native_mcp_controls as controls_module
+
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    transcript = tmp_path / "session.jsonl"
+    transcript.touch()
+    (bridge_dir / "state.json").write_text(json.dumps({"transcript_path": str(transcript)}))
+    waiting = threading.Event()
+    resume = threading.Event()
+    typed: list[str] = []
+
+    def wait_for_prompt(*_args: Any, **_kwargs: Any) -> None:
+        waiting.set()
+        assert resume.wait(5)
+
+    async def live_bridge(_session_id: str) -> Path:
+        return bridge_dir
+
+    pane_status = {SESSION: "idle"}
+    controls, _ = _claude_native_controls(
+        monkeypatch, _ClaudeCode({}), pane=_Pane(True), pane_status=pane_status
+    )
+    monkeypatch.setattr(controls, "_live_bridge_dir", live_bridge)
+    monkeypatch.setattr(controls_module, "run_mcp_command", mcp_controls.run_mcp_command)
+    # Simulate readiness without a terminal so the guard runs in the real injector.
+    monkeypatch.setattr(
+        bridge,
+        "_wait_for_tmux_info",
+        lambda *_a, **_k: {"socket_path": "test", "tmux_target": "test"},
+    )
+    monkeypatch.setattr(bridge, "_reclaim_and_wait_for_prompt", wait_for_prompt)
+    monkeypatch.setattr(bridge, "has_pending_user_prompt", lambda _bridge: False)
+    monkeypatch.setattr(bridge, "_clear_composer", lambda *_a, **_k: typed.append("clear"))
+    command = asyncio.create_task(_call_native(controls, "POST", RECONNECT, json={"name": "docs"}))
+    try:
+        assert await asyncio.to_thread(waiting.wait, 5)
+        pane_status[SESSION] = "running"
+        resume.set()
+        response = await asyncio.wait_for(command, 5)
+        assert response.status_code == 409, response.text
+        assert response.json()["error"] == "harness_busy"
+        assert typed == []
+    finally:
+        resume.set()
+        await asyncio.gather(command, return_exceptions=True)
 
 
 async def test_claude_native_toggle_outcome_is_the_saved_choice(

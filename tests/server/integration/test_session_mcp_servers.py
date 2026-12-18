@@ -656,13 +656,44 @@ async def test_live_mcp_enabled_forwards_the_choice_and_maps_refusals(
     assert answers == []
 
 
+async def test_live_mcp_enabled_decodes_success_once(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner_response = httpx.Response(
+        200, json={"running": True, "servers": [{"name": "docs", "status": "disabled"}]}
+    )
+    decode = runner_response.json
+    reads = 0
+
+    def counted_json(**kwargs: Any) -> Any:
+        nonlocal reads
+        reads += 1
+        return decode(**kwargs)
+
+    async def runner_request(*_args: Any, **_kwargs: Any) -> httpx.Response:
+        return runner_response
+
+    monkeypatch.setattr(runner_response, "json", counted_json)
+    monkeypatch.setattr(mcp_routes, "_live_mcp_runner_request", runner_request)
+    session = await create_test_session(client, name="live-mcp-decode-agent")
+    response = await client.post(
+        f"/v1/sessions/{session['id']}/live-mcp-servers/enabled",
+        json={"name": "docs", "enabled": False},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["servers"][0]["status"] == "disabled"
+    assert reads == 1
+
+
 class _LiveMcpRouter:
     """Routes one conversation to a fake runner, or raises the offline error."""
 
     def __init__(self, routed: Any) -> None:
         self.routed = routed
 
-    def client_for_existing_conversation(self, conversation_id: str) -> Any:
+    def client_for_existing_conversation(
+        self, conversation_id: str, *, conversation: Any = None
+    ) -> Any:
         if isinstance(self.routed, Exception):
             raise self.routed
         return self.routed

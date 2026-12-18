@@ -56,6 +56,7 @@ from omnigent.stores.permission_store import PermissionStore
 from omnigent.util.ssrf import host_is_internal
 
 if TYPE_CHECKING:
+    from omnigent.entities import Conversation
     from omnigent.runner.routing import RunnerRouter
 
 _logger = logging.getLogger(__name__)
@@ -197,14 +198,17 @@ def create_session_mcp_servers_router(
             ],
         }
 
-    async def _authorize(request: Request, session_id: str, required_level: int) -> None:
+    async def _authorize(
+        request: Request, session_id: str, required_level: int, *, read_conversation: bool = False
+    ) -> Conversation | None:
         user_id = get_user_id(request, auth_provider)
-        await require_access(
+        return await require_access(
             user_id,
             session_id,
             required_level,
             permission_store,
             conversation_store,
+            read_conversation=read_conversation,
         )
 
     @router.get("/sessions/{session_id}/live-mcp-servers")
@@ -290,13 +294,14 @@ def create_session_mcp_servers_router(
         claude-native runs Claude Code's own ``/mcp enable|disable``, which saves
         the choice for the session's project folder.
         """
-        await _authorize(request, session_id, LEVEL_EDIT)
+        conversation = await _authorize(request, session_id, LEVEL_EDIT, read_conversation=True)
         add_audit_attrs(server_name=body.name)
         return await _live_mcp_action(
             runner_router,
             session_id,
             "live-mcp-servers/enabled",
             {"name": body.name, "enabled": body.enabled},
+            conversation=conversation if conversation and conversation.id == session_id else None,
             server_name=body.name,
             unsupported="This session's agent can't enable or disable MCP servers.",
             failed=f"The session's agent could not {'enable' if body.enabled else 'disable'} it.",
@@ -656,6 +661,7 @@ async def _live_mcp_runner_request(
     *,
     timeout: float,
     json: dict[str, Any] | None = None,
+    conversation: Conversation | None = None,
 ) -> httpx.Response | None:
     """Send a live-MCP request to the session's runner; ``None`` when no runner holds it.
 
@@ -663,7 +669,9 @@ async def _live_mcp_runner_request(
     """
     if runner_router is None:
         return None
-    routed = await asyncio.to_thread(runner_router.client_for_existing_conversation, session_id)
+    routed = await asyncio.to_thread(
+        runner_router.client_for_existing_conversation, session_id, conversation=conversation
+    )
     if routed is None:
         return None
     return await routed.client.request(
@@ -701,6 +709,7 @@ async def _live_mcp_action(
     server_name: str,
     unsupported: str,
     failed: str,
+    conversation: Conversation | None = None,
 ) -> SessionLiveMCPServers:
     """Send one live-MCP control to the session's runner and translate its answer.
 
@@ -715,6 +724,7 @@ async def _live_mcp_action(
             path,
             json=payload,
             timeout=_LIVE_MCP_RECONNECT_TIMEOUT_S,
+            conversation=conversation,
         )
     except httpx.TimeoutException as exc:
         raise OmnigentError(_HARNESS_BUSY_MESSAGE, code=ErrorCode.RUNNER_UNAVAILABLE) from exc
@@ -722,7 +732,11 @@ async def _live_mcp_action(
         raise OmnigentError(
             "Could not reach the session's host.", code=ErrorCode.RUNNER_UNAVAILABLE
         ) from exc
-    if response is not None and _runner_error_code(response) == "harness_busy":
+    if (
+        response is not None
+        and response.status_code == status.HTTP_409_CONFLICT
+        and _runner_error_code(response) == "harness_busy"
+    ):
         raise OmnigentError(
             _runner_error_detail(response) or "The session's agent is busy. Try again soon.",
             code=ErrorCode.CONFLICT,

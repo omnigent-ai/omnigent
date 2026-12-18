@@ -393,3 +393,54 @@ async def test_live_mcp_reads_need_read_and_controls_need_edit(
     assert forwarded == (["GET"] if level == LEVEL_READ else ["GET", "POST", "POST"])
     outsider = await client.get(url, headers={"X-Forwarded-Email": "outsider@example.com"})
     assert outsider.status_code in (403, 404), outsider.text
+
+
+async def test_live_mcp_toggle_reuses_authorized_conversation_for_routing(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
+
+    session_id, headers = await _create_session(client, db_uri, _bundle(), LEVEL_OWNER)
+    store = SqlAlchemyConversationStore(db_uri)
+    assert store.set_runner_id(session_id, "runner-test")
+    router = app.state.runner_router
+    router._registry.register(
+        "runner-test",
+        object(),
+        HelloFrame(
+            runner_version="0.1.0-test",
+            frame_protocol_version=1,
+            harnesses=["claude-sdk"],
+            envs=["os_sandbox"],
+            capabilities=[],
+        ),
+    )
+    original_read = SqlAlchemyConversationStore.get_conversation
+    reads = 0
+
+    def counted_read(self: SqlAlchemyConversationStore, key: str, **kwargs: Any) -> Any:
+        nonlocal reads
+        if key == session_id:
+            reads += 1
+        return original_read(self, key, **kwargs)
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "get_conversation", counted_read)
+    # Replace the runner transport while retaining the real router and access check.
+    async with httpx.AsyncClient(
+        base_url="http://runner.example.invalid",
+        transport=httpx.MockTransport(
+            lambda _request: httpx.Response(200, json={"running": True, "servers": []})
+        ),
+    ) as runner_client:
+        monkeypatch.setattr(router, "_client_for_runner", lambda _runner_id: runner_client)
+        response = await client.post(
+            f"/v1/sessions/{session_id}/live-mcp-servers/enabled",
+            headers=headers,
+            json={"name": "service", "enabled": False},
+        )
+    assert response.status_code == 200, response.text
+    assert response.json()["live"] is True
+    assert reads == 1

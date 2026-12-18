@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -33,12 +33,14 @@ McpAction = Literal["enable", "disable", "reconnect"]
 MCP_LAUNCH_CONTEXT_FILE = "mcp-launch-context.json"
 _MAX_SERVER_NAME_LENGTH = 256
 _RESULT_POLL_S = 0.2
-# Tolerates Claude Code's timestamps lagging the runner's clock on the same host.
-_COMMAND_CLOCK_SKEW_S = 2.0
 
 
 class McpServerNameInvalid(ValueError):
     """The name cannot be typed safely as one ``/mcp`` argument."""
+
+
+class McpPaneBusy(RuntimeError):
+    """A turn started before the command could be typed."""
 
 
 class McpCommandUnconfirmed(RuntimeError):
@@ -130,6 +132,8 @@ def run_mcp_command(
     *,
     reply_timeout_s: float,
     ready_timeout_s: float,
+    before_input: Callable[[], None] | None = None,
+    on_input_finished: Callable[[], None] | None = None,
 ) -> McpCommandReply:
     """Type ``/mcp <action> <name>`` into the pane and wait for Claude Code's reply.
 
@@ -138,6 +142,8 @@ def run_mcp_command(
     :param name: Claude Code's name for the server, e.g. ``"plugin:tools:docs"``.
     :param reply_timeout_s: Seconds to wait for the transcript reply, e.g. ``45.0``.
     :param ready_timeout_s: Cap on waiting for the input box, e.g. ``9.0``.
+    :param before_input: Optional guard checked after the input box becomes ready.
+    :param on_input_finished: Called when the pane injection finishes or fails.
     :raises McpServerNameInvalid: For a name that cannot be typed safely.
     :raises McpCommandUnconfirmed: When no reply was recorded in time, e.g. the
         command ran mid-turn, where Claude Code shows it only in the footer.
@@ -146,35 +152,36 @@ def run_mcp_command(
     """
     validate_mcp_server_name(name)
     transcript_path = read_transcript_path(bridge_dir)
-    # Without a known transcript (e.g. before Claude's first hook), a resumed
-    # session's older identical command is told apart by its timestamp instead.
-    offset = _transcript_size(transcript_path) if transcript_path is not None else 0
-    not_before = None if transcript_path is not None else time.time() - _COMMAND_CLOCK_SKEW_S
-    inject_slash_command(
-        bridge_dir,
-        command=f"/mcp {action} {name}",
-        timeout_s=1.0,
-        ready_timeout_s=ready_timeout_s,
-    )
+    offset = _transcript_size(transcript_path) if transcript_path is not None else None
+    try:
+        inject_slash_command(
+            bridge_dir,
+            command=f"/mcp {action} {name}",
+            timeout_s=1.0,
+            ready_timeout_s=ready_timeout_s,
+            before_input=before_input,
+        )
+    finally:
+        if on_input_finished is not None:
+            on_input_finished()
+    # A late-discovered transcript may contain a recent identical command.
+    if transcript_path is None or offset is None:
+        raise McpCommandUnconfirmed(f"Claude Code did not report a result for /mcp {action}")
     deadline = time.monotonic() + reply_timeout_s
     while True:
-        transcript_path = transcript_path or read_transcript_path(bridge_dir)
-        if transcript_path is not None:
-            reply = find_mcp_command_reply(
-                transcript_path, f"{action} {name}", offset=offset, not_before=not_before
-            )
-            if reply is not None:
-                return reply
+        reply = find_mcp_command_reply(transcript_path, f"{action} {name}", offset=offset)
+        if reply is not None:
+            return reply
         if time.monotonic() >= deadline:
             raise McpCommandUnconfirmed(f"Claude Code did not report a result for /mcp {action}")
         time.sleep(_RESULT_POLL_S)
 
 
-def _transcript_size(transcript_path: Path) -> int:
+def _transcript_size(transcript_path: Path) -> int | None:
     try:
         return transcript_path.stat().st_size
     except FileNotFoundError:
-        return 0
+        return None
 
 
 def find_mcp_command_reply(
