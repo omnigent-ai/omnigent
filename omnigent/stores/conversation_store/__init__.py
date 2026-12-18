@@ -665,6 +665,20 @@ class ConversationAlreadyExistsError(Exception):
     """Raised when a caller-supplied conversation id is already in use."""
 
 
+class ConversationCreateIncompleteError(RuntimeError):
+    """A create failed after committing its conversation, and that commit couldn't be undone.
+
+    Either undoing it failed too, or the failed metadata write had in fact committed, so
+    the conversation is kept whole for an ordinary delete. :attr:`conversation_id` is
+    left behind. The error is raised from the cleanup's failure when there was one, and
+    otherwise from the create's.
+    """
+
+    def __init__(self, conversation_id: str) -> None:
+        super().__init__(f"a failed create left unpublished conversation {conversation_id}")
+        self.conversation_id = conversation_id
+
+
 class NameAlreadyExistsError(Exception):
     """
     Raised by ``create_conversation`` when the requested

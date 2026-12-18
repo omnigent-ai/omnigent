@@ -160,6 +160,30 @@ is saved.
   schedulers still share the database. Off, such a startup fails
   `launch_failed` and its host isn't asked about the runner; a deferred try
   already waiting still starts.
+- **Throttled dependencies.** With the same feature, a startup that a throttled
+  store or service stopped before its prompt send began is deferred the same
+  way, as `rate_limited`, when the throttle hits the session create, the owner
+  grant, the record of a continue task's first session, or the launch and
+  dispatch, or escapes those steps (such as a continued session's reads). A
+  failure that another step records under its own code, such as a continued
+  session's cost cap, keeps that code. A throttle is an error, or one it was
+  raised from or while handling, with `dependency_throttled = True`, or one
+  that `app.state.dependency_throttle_classifier(exc)` accepts, for a
+  deployment whose clients raise errors it can't mark. A session the try
+  created is deleted first when a later create step (such as a source copy's
+  host binding or file rows), its owner grant, or the record of a continue
+  task's first session was throttled, as for any failure there; the run is
+  deferred only once that delete succeeds, and otherwise fails as before. The
+  same holds inside the create: a store whose create fails after committing
+  the conversation (including while undoing an admission error) undoes it,
+  and raises `ConversationCreateIncompleteError` when it can't, which fails
+  the try as before. A source copy that fails inside the fork may have left
+  a copy the run can't name, so it fails as before too. So does a throttle
+  whose new runner the host didn't confirm stopping. A throttle that escapes after the run kept a new session isn't
+  deferred: recovery settles that run, so a retry never adds a second. A new
+  session's runner that already started is stopped, since the deferred try
+  launches its own. Off, these fail as before (`session_create_failed`,
+  `owner_grant_failed`, `session_record_failed`, `launch_failed`).
 - **Proof that a prompt was not sent.** A claim sets the run's `prompt_dispatch`
   to `not_started`. `StartupLease.begin_dispatch` sets it to `started` under the
   live lease, and the built-in executor calls it just before it sends the prompt

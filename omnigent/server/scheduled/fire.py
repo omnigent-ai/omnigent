@@ -227,6 +227,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_POLICIES_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
+    ConversationCreateIncompleteError,
     ConversationNotFoundError,
     muted_labels,
     runner_seen_is_fresh,
@@ -250,6 +251,9 @@ class _PromptSendProgress:
     started: bool = False
     # A failure a retry would only repeat, such as a wake the server is backing off from.
     retry_would_repeat: bool = False
+    # A runner this try launched may still be running: it wasn't stopped, or the stop wasn't
+    # confirmed.
+    runner_left: bool = False
 
     async def begin(self) -> None:
         """Record the dispatch, then mark the send as begun."""
@@ -1217,6 +1221,7 @@ async def _run_fire_for_task(
     await recorder.check()
     # Before this run provisions its sandbox, so the new sandbox gets quota an earlier one freed.
     await _free_earlier_run_sandboxes(deps, task, recorder.run_id)
+    rollback = _Rollback()
     try:
         start_fire_stage("session_create")
         effective, agent = await _own_task_agent(deps, effective)
@@ -1235,6 +1240,7 @@ async def _run_fire_for_task(
                 **({SCHEDULED_TASK_POLICIES_LABEL_KEY: task.id} if task.policies else {}),
             },
             workflow=workflow,
+            rollback=rollback,
         )
         log_session_created(conv.id)
     except _CannotLaunchScheduledFire as exc:
@@ -1243,27 +1249,28 @@ async def _run_fire_for_task(
         if exc.error_code == "workflow_missing":
             await asyncio.to_thread(deps.scheduled_task_store.update, task.id, state="paused")
         return
-    except Exception:
+    except Exception as exc:
         _logger.exception("scheduled fire: failed to create session for task %s", task.id)
-        await recorder.finish(
-            "failed", error="session creation failed", error_code="session_create_failed"
-        )
+        failure = {"error": "session creation failed", "error_code": "session_create_failed"}
+        # Deferred only if no session this try made was left behind.
+        if not rollback.session_left:
+            failure = await _throttled_start(deps, exc) or failure
+        await recorder.finish("failed", **failure)
         return
     try:
         start_fire_stage("owner_grant", session_id=conv.id)
         await _grant_owner(deps, effective, conv.id)
-    except Exception:
+    except Exception as exc:
         _logger.exception(
             "scheduled fire: owner grant failed for task %s (session %s)",
             task.id,
             conv.id,
         )
-        await _discard_session(deps, conv)
-        await recorder.finish(
-            "failed",
-            error="owner grant failed",
-            error_code="owner_grant_failed",
-        )
+        failure = {"error": "owner grant failed", "error_code": "owner_grant_failed"}
+        # Deferred only once the session is gone, so a retry never leaves another behind.
+        if await _discard_session(deps, conv):
+            failure = await _throttled_start(deps, exc) or failure
+        await recorder.finish("failed", **failure)
         return
     try:
         if task.policies:
@@ -1301,13 +1308,14 @@ async def _run_fire_for_task(
         return
     except _SessionNotRecorded as exc:
         # Running anyway would put this run's work in a session later runs never see.
-        if exc.certain:
-            await _discard_session(deps, conv)
-        await recorder.finish(
-            "failed",
-            error="could not record the session this automation continues",
-            error_code="session_record_failed",
-        )
+        failure = {
+            "error": "could not record the session this automation continues",
+            "error_code": "session_record_failed",
+        }
+        # Once nothing of this run is left, a throttled write is deferred like a start.
+        if exc.certain and await _discard_session(deps, conv):
+            failure = await _throttled_start(deps, exc) or failure
+        await recorder.finish("failed", **failure)
         return
     await recorder.session_created(conv.id)
 
@@ -1352,7 +1360,8 @@ async def _run_fire_for_task(
             task.id,
             conv.id,
         )
-        await recorder.finish("failed", conversation_id=conv.id, **_launch_failure(exc))
+        failure = await _throttled_start(deps, exc) or _launch_failure(exc)
+        await recorder.finish("failed", conversation_id=conv.id, **failure)
         return
 
     if hand_off:
@@ -1777,7 +1786,8 @@ async def _continue_session(
             )
         # A retry wakes the same session, which the server refuses while it backs off.
         progress.retry_would_repeat = _relaunch_backing_off(deps, session_id)
-        await recorder.finish("failed", conversation_id=session_id, **_launch_failure(exc))
+        failure = await _throttled_start(deps, exc) or _launch_failure(exc)
+        await recorder.finish("failed", conversation_id=session_id, **failure)
         return
     else:
         await _settle_run_label(deps, session_id, recorder.run_id, stamp, sent=True)
@@ -2830,6 +2840,13 @@ def _session_labels(
     return labels
 
 
+@dataclass
+class _Rollback:
+    """What a failed session creation's rollback couldn't remove."""
+
+    session_left: bool = False
+
+
 async def _create_session(
     deps: FireDeps,
     task: ScheduledTask,
@@ -2839,6 +2856,7 @@ async def _create_session(
     manager_project: Project | None = None,
     manager_project_active: bool = False,
     agent: Agent | None = None,
+    rollback: _Rollback | None = None,
 ) -> Conversation:
     # Host operations and database threads can commit after caller cancellation.
     creation = asyncio.create_task(
@@ -2850,6 +2868,7 @@ async def _create_session(
             manager_project=manager_project,
             manager_project_active=manager_project_active,
             agent=agent,
+            rollback=rollback,
         )
     )
     try:
@@ -2881,6 +2900,7 @@ async def _create_session_resources(
     manager_project: Project | None = None,
     manager_project_active: bool = False,
     agent: Agent | None = None,
+    rollback: _Rollback | None = None,
 ) -> Conversation:
     """Create a conversation bound to the task's agent, carrying the stored spec.
 
@@ -2979,6 +2999,7 @@ async def _create_session_resources(
                 workspace=workspace,
                 git_branch=worktree.branch if worktree else None,
                 project_id=project.id if project else None,
+                rollback=rollback,
             )
         else:
             conv = await asyncio.to_thread(
@@ -3019,10 +3040,14 @@ async def _create_session_resources(
         if workflow is not None:
             await _start_workflow_run(deps, task, conv, workflow)
         return conv
-    except Exception:
+    except Exception as exc:
         if conv is not None:
-            await _discard_session(deps, conv)
-        elif worktree is not None:
+            if not await _discard_session(deps, conv) and rollback is not None:
+                rollback.session_left = True
+        elif rollback is not None and _in_chain(exc, ConversationCreateIncompleteError):
+            # The create committed its conversation and couldn't undo it.
+            rollback.session_left = True
+        if conv is None and worktree is not None:
             from omnigent.server.routes._sessions.helpers import (
                 _remove_session_worktree_best_effort,
             )
@@ -3051,6 +3076,7 @@ async def _copy_source_session_for_run(
     workspace: str | None,
     git_branch: str | None,
     project_id: str | None,
+    rollback: _Rollback | None = None,
 ) -> Conversation:
     """Start a run's session as a copy of the task's source session.
 
@@ -3145,7 +3171,14 @@ async def _copy_source_session_for_run(
         ) from exc
     except SourceCopyIncompleteError as exc:
         # The run never receives this copy, so its cleanup can't delete it.
-        await _discard_session(deps, exc.copy)
+        if not await _discard_session(deps, exc.copy) and rollback is not None:
+            rollback.session_left = True
+        raise
+    except Exception:
+        # A fork commits the copy before its metadata, so a copy that fails may have left
+        # one this run can't name; a deferred try could leave another.
+        if rollback is not None:
+            rollback.session_left = True
         raise
     if task.host_id is not None:
         try:
@@ -3154,7 +3187,8 @@ async def _copy_source_session_for_run(
             )
         except Exception:
             # The caller never receives this session, so its cleanup can't delete it.
-            await _discard_session(deps, conv)
+            if not await _discard_session(deps, conv) and rollback is not None:
+                rollback.session_left = True
             raise
     return conv
 
@@ -3566,11 +3600,14 @@ async def _raise_if_runner_alive(deps: FireDeps, host_conn: Any, runner_id: str 
 
 async def _stop_unused_runner(
     deps: FireDeps, session_id: str, host_id: str, runner_id: str
-) -> None:
-    """Stop the runner a run launched for its own new session that never got the prompt."""
+) -> bool:
+    """Stop the runner a run launched for its own new session that never got the prompt.
+
+    :returns: Whether the host confirmed the stop.
+    """
     from omnigent.server.routes.sessions import _stop_session_host_runner
 
-    await _stop_session_host_runner(session_id, host_id, runner_id, deps.host_registry)
+    return await _stop_session_host_runner(session_id, host_id, runner_id, deps.host_registry)
 
 
 class _SessionUnreachableError(RuntimeError):
@@ -3582,6 +3619,73 @@ def _is_unreachable_session(exc: Exception) -> bool:
     return isinstance(exc, _SessionUnreachableError) or (
         isinstance(exc, OmnigentError) and exc.code == ErrorCode.RUNNER_UNAVAILABLE
     )
+
+
+_THROTTLED_START_ERROR = (
+    "a service the run needs was too busy to start it (throttled); "
+    "the run starts again once it can"
+)
+
+
+def _in_chain(exc: BaseException, kind: type[BaseException]) -> bool:
+    """Whether *exc*, or an error it was raised from or while handling, is a *kind*."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        if isinstance(current, kind):
+            return True
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    return False
+
+
+def _is_dependency_throttle(
+    exc: BaseException, classify: Callable[[BaseException], bool] | None
+) -> bool:
+    """Whether *exc*, or an error it was raised from or while handling, is a throttle.
+
+    A throttle has ``dependency_throttled = True``, or *classify* accepts it.
+    """
+    seen: set[int] = set()
+    pending: list[BaseException] = [exc]
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if getattr(current, "dependency_throttled", False) is True or (
+            classify is not None and classify(current)
+        ):
+            return True
+        pending.extend(e for e in (current.__cause__, current.__context__) if e is not None)
+    return False
+
+
+async def _throttled_start(deps: FireDeps, exc: BaseException) -> dict[str, str] | None:
+    """The error and code that defer a start a throttled dependency stopped, else ``None``.
+
+    A store marks such an error ``dependency_throttled = True``; a deployment can also set
+    ``app_state.dependency_throttle_classifier`` for errors it can't mark. Never deferred
+    once the prompt send began, nor with ``automation_deferred_starts`` off, when the
+    classifier isn't consulted at all.
+    """
+    progress = _PROMPT_SEND_PROGRESS.get()
+    if progress is not None and (
+        progress.started or progress.retry_would_repeat or progress.runner_left
+    ):
+        return None
+    if not await asyncio.to_thread(_deferred_starts_enabled, deps):
+        return None
+    classify = getattr(deps.app_state, "dependency_throttle_classifier", None)
+    try:
+        throttled = _is_dependency_throttle(exc, classify)
+    except Exception:
+        # The failure being recorded stands; a broken classifier must not replace it.
+        _logger.exception("scheduled fire: the dependency throttle classifier failed")
+        return None
+    if not throttled:
+        return None
+    return {"error": _THROTTLED_START_ERROR, "error_code": RATE_LIMITED_STARTUP_ERROR_CODE}
 
 
 def _launch_failure(exc: Exception) -> dict[str, str]:
@@ -3638,29 +3742,55 @@ def _make_connected_host_dispatch(deps: FireDeps) -> LaunchDispatch:
             if attempt.error is not None:
                 raise RuntimeError(f"host launch failed: {attempt.error}")
 
-            runner_client = await _wait_for_runner_client(
-                conv.id,
-                deps.runner_router,
-                deps.tunnel_registry,
-                runner_id=attempt.runner_id,
-                timeout_s=_RUNNER_CONNECT_TIMEOUT_S,
-            )
-            if runner_client is None:
-                try:
-                    await _raise_if_runner_alive(deps, target.conn, attempt.runner_id)
-                except RunnerConnectRateLimited:
-                    # A deferred try launches its own runner, so stop this one, which never
-                    # got the prompt, rather than leave it redialing through the limit.
-                    await _stop_unused_runner(deps, conv.id, host_id, attempt.runner_id)
-                    raise
-                raise RuntimeError("runner did not connect before timeout")
+            # From here on the runner exists: a throttle that defers the start stops it.
+            try:
+                runner_client = await _wait_for_runner_client(
+                    conv.id,
+                    deps.runner_router,
+                    deps.tunnel_registry,
+                    runner_id=attempt.runner_id,
+                    timeout_s=_RUNNER_CONNECT_TIMEOUT_S,
+                )
+                if runner_client is None:
+                    try:
+                        await _raise_if_runner_alive(deps, target.conn, attempt.runner_id)
+                    except RunnerConnectRateLimited:
+                        # A deferred try launches its own runner, so stop this one, which never
+                        # got the prompt, rather than leave it redialing through the limit.
+                        await _stop_unused_runner(deps, conv.id, host_id, attempt.runner_id)
+                        raise
+                    raise RuntimeError("runner did not connect before timeout")
 
-            # Re-read the row: the launch wrote runner_id, and the session-init
-            # handshake wants the current agent binding.
-            fresh = await asyncio.to_thread(deps.conversation_store.get_conversation, conv.id)
-        await _send_prompt(deps, fresh or conv, runner_client, task)
+                # Re-read the row: the launch wrote runner_id, and the session-init
+                # handshake wants the current agent binding.
+                fresh = await asyncio.to_thread(deps.conversation_store.get_conversation, conv.id)
+            except Exception as exc:
+                await _stop_runner_if_deferred(deps, exc, conv.id, host_id, attempt.runner_id)
+                raise
+        try:
+            await _send_prompt(deps, fresh or conv, runner_client, task)
+        except Exception as exc:
+            await _stop_runner_if_deferred(deps, exc, conv.id, host_id, attempt.runner_id)
+            raise
 
     return _dispatch
+
+
+async def _stop_runner_if_deferred(
+    deps: FireDeps, exc: BaseException, session_id: str, host_id: str, runner_id: str
+) -> None:
+    """Stop a new session's runner that never got the prompt when *exc* defers the start.
+
+    The deferred try launches its own runner, as for one a rate limit kept from connecting.
+    """
+    if await _throttled_start(deps, exc) is None or not await _stop_unused_runner(
+        deps, session_id, host_id, runner_id
+    ):
+        # A deferred try would launch another runner beside this one, so it fails as before,
+        # even if the flag turns on before the failure is recorded.
+        progress = _PROMPT_SEND_PROGRESS.get()
+        if progress is not None:
+            progress.runner_left = True
 
 
 # The first run records its session a moment before it starts the sandbox
@@ -4146,6 +4276,10 @@ class _ClaimedRunRecorder:
         self._task = task
         self._lease = lease
         self._registration_timeout_s = registration_timeout_s
+        # Set once a step picks the run's outcome, even if recording it then fails.
+        self.outcome_chosen = False
+        # Set once the run's new session is kept, even if attaching it then fails.
+        self.session_made = False
 
     @property
     def run_id(self) -> str:
@@ -4159,6 +4293,7 @@ class _ClaimedRunRecorder:
         await self._lease.check()
 
     async def session_created(self, conversation_id: str) -> None:
+        self.session_made = True
         set_current_session_id(conversation_id)
         await self._lease.attach_session(conversation_id)
 
@@ -4180,6 +4315,7 @@ class _ClaimedRunRecorder:
         error_code: str | None = None,
         prompt_may_be_taken: bool = False,
     ) -> None:
+        self.outcome_chosen = True
         progress = _PROMPT_SEND_PROGRESS.get()
         await self._lease.finish(
             status,
@@ -4190,8 +4326,13 @@ class _ClaimedRunRecorder:
             retryable=error_code in RETRYABLE_STARTUP_ERROR_CODES
             and not prompt_may_be_taken
             and (progress is None or not (progress.started or progress.retry_would_repeat)),
+            # A deferred start may have stopped at any step, so it reports the one it reached.
             failure_stage=(
-                (startup_failure_stage(error_code) if error_code != "launch_failed" else None)
+                (
+                    startup_failure_stage(error_code)
+                    if error_code not in ("launch_failed", RATE_LIMITED_STARTUP_ERROR_CODE)
+                    else None
+                )
                 or current_fire_stage()
             )
             if status == "failed"
@@ -4659,13 +4800,36 @@ class ClaimedRunExecutor:
             deps = self._deps
             if original_trigger_key(lease.run.trigger_key or "").startswith("manual:"):
                 deps = replace(deps, host_reconnect_grace_s=0)
-            await _run_fire_for_task(
-                deps,
-                task,
-                self._fire_dispatch,
-                recorder,
-                authorized_session_id=manual_session_id(lease.run.trigger_key),
-            )
+            try:
+                await _run_fire_for_task(
+                    deps,
+                    task,
+                    self._fire_dispatch,
+                    recorder,
+                    authorized_session_id=manual_session_id(lease.run.trigger_key),
+                )
+            except Exception as exc:
+                # A throttle no step records, such as one reading the session a run continues.
+                # Not once a step chose an outcome, the run kept a new session, or the lease
+                # shows the prompt began to leave; recovery settles those runs.
+                throttled = None
+                if (
+                    not recorder.outcome_chosen
+                    and not recorder.session_made
+                    and lease.run.status == "starting"
+                    and lease.run.prompt_dispatch == "not_started"
+                ):
+                    throttled = await _throttled_start(deps, exc)
+                if throttled is None:
+                    raise
+                _logger.warning(
+                    "scheduled fire: task %s was throttled before it started",
+                    task.id,
+                    exc_info=True,
+                )
+                await recorder.finish(
+                    "failed", error=throttled["error"], error_code=throttled["error_code"]
+                )
 
     async def _fail_revoked_fire(self, task: ScheduledTask, recorder: _FireRecorder) -> None:
         # A deleted owner's identity is revoked too; disable the task as the
