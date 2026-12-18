@@ -3,6 +3,15 @@
 // what was never seen and revalidates the rest, within 6 calls a minute per reader across tabs.
 
 import { PullRequestListField } from "@/gen/omnigent/api/workspace/v1alpha1/workspace_pb";
+import {
+  automaticReadsAllowed,
+  automaticReadsResumeAt,
+  type AutomaticReadPacers,
+} from "@/lib/githubAutomaticReads";
+import { githubCooldownKey, githubCooldowns } from "@/lib/githubCooldown";
+import { githubPollFocus } from "@/lib/githubPollFocus";
+import { githubReadBudgets } from "@/lib/githubReadBudget";
+import { parseCodeHostPullRequestUrl } from "@/lib/codeHosts";
 
 import {
   answerRows,
@@ -18,7 +27,6 @@ import {
   browserChannel,
   memoryRateWindow,
   RATE_WINDOW_MS,
-  storeRateWindow,
   type ChannelFactory,
   type LeaderLocks,
   type RateWindow,
@@ -46,6 +54,10 @@ const FORWARDED_TTL_MS = 2 * RATE_WINDOW_MS;
 /** A cold fill that failed or was deferred is tried again no sooner than this. */
 const COLD_RETRY_MS = 60_000;
 export const SCHEDULER_CHANNEL = "omnigent-pr-metadata-scheduler";
+/** Wants made within this long of each other go in one pass, as a page first paints. */
+export const FIRST_COALESCE_MS = 50;
+/** And within this long, after the first pass. */
+export const COALESCE_MS = 250;
 /** A hidden tab that hasn't heard a leader for this long may lead. */
 const LEADER_SILENCE_MS = 30_000;
 
@@ -79,15 +91,22 @@ export interface SchedulerOptions {
   now?: () => number;
   /** This tab's id among the namespace's tabs. */
   tabId?: string;
+  /** GitHub's budgets, cooldowns and the unfocused pause; by default the app's own. */
+  pacers?: AutomaticReadPacers;
 }
 
 type Mode = "cold_fill" | "revalidate";
 
 interface TargetState {
   target: Target;
+  /** `owner/repo`, which names the reader a cooldown is kept for. */
+  repository: string | null;
   needs: Map<number, Need>;
-  /** Forwarded by another tab, until it expires unless resent. */
-  forwarded?: { need: Need; expiresAt: number };
+  /**
+   * Forwarded by another tab, until it expires unless resent, with the metadata capabilities
+   * that tab's route for the session lists: this tab may never have opened the session.
+   */
+  forwarded?: { need: Need; expiresAt: number; served: ReadonlySet<string> };
   prefetch?: Need;
   refresh: boolean;
   refreshWaiters: (() => void)[];
@@ -104,7 +123,7 @@ interface HostState {
   clock?: { bootId: string; hostId: string; maxReadAt: number };
 }
 
-type ForwardedKey = Target & { need: Need; refresh: boolean };
+type ForwardedKey = Target & { need: Need; refresh: boolean; served: string[] };
 
 type ChannelMessage =
   | { type: "leader"; namespace: string; tabId: string; visible: boolean }
@@ -120,6 +139,23 @@ const FIELD_REQUESTS: Partial<Record<CatalogField, PullRequestListField>> = {
   labels: PullRequestListField.LABELS,
   ci: PullRequestListField.REQUIRED_CHECKS,
 };
+
+/** A host answer's `rate_limit` as the read budget keeps it: per resource, reset in epoch ms. */
+function rateLimitBudgets(
+  value: unknown,
+): { resource: "core" | "graphql"; limit: number; remaining: number; resetAt: number }[] {
+  if (typeof value !== "object" || value === null) return [];
+  const budgets = [];
+  for (const resource of ["core", "graphql"] as const) {
+    const item = (value as Record<string, unknown>)[resource] as
+      Record<string, unknown> | undefined;
+    const { limit, remaining, reset } = item ?? {};
+    if (typeof limit === "number" && typeof remaining === "number" && typeof reset === "number")
+      // GitHub's reset is in epoch seconds.
+      budgets.push({ resource, limit, remaining, resetAt: reset * 1000 });
+  }
+  return budgets;
+}
 
 function targetKey(target: Target): string {
   return JSON.stringify([
@@ -178,7 +214,9 @@ export class PullRequestMetadataScheduler {
   /** Repositories whose REST and GraphQL rollups disagreed, by session host and name. */
   private readonly graphqlOnly = new Set<string>();
   private readonly memoryWindow: RateWindow;
-  private sharedWindow: RateWindow | null = null;
+  private readonly pacers: AutomaticReadPacers;
+  private coalesceTimer: ReturnType<typeof setTimeout> | null = null;
+  private passes = 0;
   private role: "leader" | "forwarder" | "solo";
   private release: ReleaseLock | null = null;
   private channel: SchedulerChannel | null = null;
@@ -192,6 +230,7 @@ export class PullRequestMetadataScheduler {
   private closed = false;
   private nextNeed = 1;
   private readonly stopActivity: () => void;
+  private readonly stopPacers: () => void;
   private readonly hostListeners = new Set<() => void>();
 
   constructor(options: SchedulerOptions) {
@@ -210,17 +249,46 @@ export class PullRequestMetadataScheduler {
     if (locks) this.channel = (options.channel ?? browserChannel)(SCHEDULER_CHANNEL);
     if (this.channel) this.channel.onmessage = (event) => void this.receive(event.data);
     this.stopActivity = this.activity.subscribe(() => this.onActivity());
+    this.pacers = options.pacers ?? {
+      budgets: githubReadBudgets,
+      cooldowns: githubCooldowns,
+      focus: githubPollFocus,
+      now: Date.now,
+    };
+    // A budget refilling, a cooldown ending or the window regaining focus lets held keys go.
+    const stops = [
+      this.pacers.budgets.subscribe(() => this.schedule()),
+      this.pacers.cooldowns.subscribe(() => this.schedule()),
+      this.pacers.focus.subscribe(() => this.schedule()),
+    ];
+    this.stopPacers = () => {
+      for (const stop of stops) stop();
+    };
   }
 
   /**
-   * The leader's window lives in the namespace's IndexedDB record once the catalog has loaded,
-   * so every tab and a new leader share it; a tab on its own, or memory only, counts alone.
+   * Count a call for `key` in the namespace's IndexedDB record, which every tab and a new leader
+   * share, read from the client's store as it is now. A tab on its own, a memory-only catalog,
+   * a store another tab closed, or a reservation that throws counts in this tab's window.
    */
-  private rateWindow(): RateWindow {
+  private async reserve(key: string): Promise<boolean> {
     const store = this.client.persistentStore;
-    if (this.role === "solo" || !store) return this.memoryWindow;
-    this.sharedWindow ??= storeRateWindow(store, CALLS_PER_READER_PER_MINUTE);
-    return this.sharedWindow;
+    if (this.role !== "solo" && store && !store.isClosed) {
+      try {
+        const allowed = await store.reserveCall(
+          key,
+          this.now(),
+          CALLS_PER_READER_PER_MINUTE,
+          RATE_WINDOW_MS,
+        );
+        // Counted here too, so falling back to this tab's window keeps the minute's count.
+        if (allowed) await this.memoryWindow.reserve(key, this.now());
+        return allowed;
+      } catch {
+        // Fall through: the call still counts, here.
+      }
+    }
+    return this.memoryWindow.reserve(key, this.now());
   }
 
   private get namespace(): string {
@@ -255,7 +323,8 @@ export class PullRequestMetadataScheduler {
           state.refreshWaiters.push(resolve);
         }),
     );
-    this.schedule();
+    // The user asked: no coalescing wait.
+    this.schedule(true);
     return Promise.all(done).then(() => undefined);
   }
 
@@ -274,7 +343,10 @@ export class PullRequestMetadataScheduler {
     this.closed = true;
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
+    if (this.coalesceTimer) clearTimeout(this.coalesceTimer);
+    this.coalesceTimer = null;
     this.stopActivity();
+    this.stopPacers();
     this.channel?.close();
     this.channel = null;
     this.release?.();
@@ -287,7 +359,15 @@ export class PullRequestMetadataScheduler {
     const key = targetKey(target);
     let state = this.targets.get(key);
     if (!state) {
-      state = { target, needs: new Map(), refresh: false, refreshWaiters: [], inFlight: false };
+      const parsed = parseCodeHostPullRequestUrl(target.url, [target.githubHost]);
+      state = {
+        target,
+        repository: parsed?.repository ?? null,
+        needs: new Map(),
+        refresh: false,
+        refreshWaiters: [],
+        inFlight: false,
+      };
       this.targets.set(key, state);
     }
     return state;
@@ -310,9 +390,25 @@ export class PullRequestMetadataScheduler {
   }
 
   /** Run a pass now, after the current task; never more than one at a time. */
-  private schedule(): void {
+  /**
+   * Run a pass soon, coalescing what's asked meanwhile: 50 ms for the first, as a page paints,
+   * and 250 ms after. `now` runs it after the current task, as a wake or a forwarded key needs:
+   * a hidden tab's timers are throttled.
+   */
+  private schedule(now = false): void {
     if (this.closed) return;
-    queueMicrotask(() => void this.pump());
+    if (now) {
+      queueMicrotask(() => void this.pump());
+      return;
+    }
+    if (this.coalesceTimer) return;
+    this.coalesceTimer = setTimeout(
+      () => {
+        this.coalesceTimer = null;
+        void this.pump();
+      },
+      this.passes === 0 ? FIRST_COALESCE_MS : COALESCE_MS,
+    );
   }
 
   private onActivity(): void {
@@ -347,17 +443,23 @@ export class PullRequestMetadataScheduler {
         this.stepDownIfIdle();
       }
     } else if (message.type === "stepped-down") {
+      // A tab that steps down is heard too: until another leads, a hidden tab waits its turn.
+      this.leaderHeardAt = this.now();
       if (this.role === "forwarder" && this.activity.current().visible) await this.tryLead();
     } else if (message.type === "keys" && this.role === "leader") {
       for (const key of message.keys) this.acceptForwarded(key);
       // A hidden leader's timers are throttled: forwarded keys go as soon as a slot is free.
-      this.schedule();
+      this.schedule(true);
     }
   }
 
   private acceptForwarded(key: ForwardedKey): void {
     const state = this.state(key);
-    state.forwarded = { need: key.need, expiresAt: this.now() + FORWARDED_TTL_MS };
+    state.forwarded = {
+      need: key.need,
+      expiresAt: this.now() + FORWARDED_TTL_MS,
+      served: new Set(Array.isArray(key.served) ? key.served : []),
+    };
     if (key.refresh) state.refresh = true;
   }
 
@@ -413,6 +515,10 @@ export class PullRequestMetadataScheduler {
         ...state.target,
         need: need ?? { fields: [], visibility: "visible" },
         refresh: state.refresh,
+        // The leader may never have opened this session: say what its host lists here.
+        served: [REVALIDATE_CAPABILITY, COLD_FILL_CAPABILITY].filter((capability) =>
+          this.options.transport.serves(state.target.sessionId, capability),
+        ),
       });
       if (state.refresh) {
         // This tab can't see the leader's answer arrive: the request is handed over.
@@ -458,8 +564,16 @@ export class PullRequestMetadataScheduler {
       state.target.url,
     );
     const mode: Mode = entry ? "revalidate" : "cold_fill";
+    // The user asked: a refresh reads anyway, as the app's other reads do.
     if (state.refresh) return { at: now, mode, priority: 3 };
     if (!need || need.visibility === "background") return null;
+    // Not while the reader's budget is nearly spent, GitHub has it waiting, or the window has
+    // been unfocused a while: wake when what holds it ends, or when the pacers change.
+    const cooldownKey = this.cooldownKey(state);
+    if (!automaticReadsAllowed(cooldownKey, this.pacers)) {
+      const resumeAt = automaticReadsResumeAt(cooldownKey, this.pacers);
+      return resumeAt === null ? null : { at: Math.max(resumeAt, now + 1), mode, priority: 0 };
+    }
     if (!entry) {
       const retryAt = state.coldTriedAt === undefined ? now : state.coldTriedAt + COLD_RETRY_MS;
       return { at: retryAt, mode, priority: need.visibility === "visible" ? 2 : 1 };
@@ -470,6 +584,24 @@ export class PullRequestMetadataScheduler {
     if (interval === null) return null;
     const at = state.askedAt === undefined ? now : roundDue(state.askedAt + interval);
     return { at, mode, priority: 2 };
+  }
+
+  /** Whether the session's host lists `capability`, here or in the tab that forwarded the key. */
+  private serves(state: TargetState, capability: string, now: number): boolean {
+    if (this.options.transport.serves(state.target.sessionId, capability)) return true;
+    const forwarded = state.forwarded;
+    return forwarded !== undefined && forwarded.expiresAt > now && forwarded.served.has(capability);
+  }
+
+  /** The cooldown of the login that reads this key's repository, once one has answered. */
+  private cooldownKey(state: TargetState): string | null {
+    if (!state.repository) return null;
+    const reader = this.client.effectiveReader(
+      state.target.sessionId,
+      state.target.githubHost,
+      state.repository,
+    );
+    return reader ? githubCooldownKey(state.target.githubHost, reader.login) : null;
   }
 
   private async pump(): Promise<void> {
@@ -494,6 +626,7 @@ export class PullRequestMetadataScheduler {
 
   private async pass(): Promise<void> {
     if (this.closed || !this.options.enabled()) return;
+    this.passes += 1;
     if (this.role === "forwarder" && !(this.mayLead() && (await this.tryLead()))) {
       this.forward();
       this.wakeAt(this.nextDue(this.now()));
@@ -511,7 +644,7 @@ export class PullRequestMetadataScheduler {
       }
       const capability = due.mode === "revalidate" ? REVALIDATE_CAPABILITY : COLD_FILL_CAPABILITY;
       // A host that doesn't list the mode gets nothing; its surfaces read as before.
-      if (!this.options.transport.serves(state.target.sessionId, capability)) continue;
+      if (!this.serves(state, capability, now)) continue;
       const key = readerKey(state.target);
       const list = byReader.get(key) ?? [];
       list.push({ state, mode: due.mode, priority: due.priority });
@@ -543,7 +676,7 @@ export class PullRequestMetadataScheduler {
       .filter((item) => item.mode === mode)
       .slice(0, MAX_PULL_REQUESTS_PER_CALL)
       .map((item) => item.state);
-    if (!(await this.rateWindow().reserve(key, this.now()))) {
+    if (!(await this.reserve(key))) {
       // The minute's calls are spent: try again when the window can have room.
       return roundDue(this.now() + DUE_STEP_MS);
     }
@@ -565,7 +698,7 @@ export class PullRequestMetadataScheduler {
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
     if (time === null || this.closed) return;
-    this.timer = setTimeout(() => this.schedule(), Math.max(0, time - this.now()));
+    this.timer = setTimeout(() => this.schedule(true), Math.max(0, time - this.now()));
   }
 
   private validators(
@@ -660,7 +793,8 @@ export class PullRequestMetadataScheduler {
       this.drop(state);
     }
     this.stepDownIfIdle();
-    this.schedule();
+    // The reader's next batch goes as soon as this one answered.
+    this.schedule(true);
   }
 
   private recordAnswer(
@@ -708,6 +842,7 @@ export class PullRequestMetadataScheduler {
       state.askedAt = this.now();
       if (mode === "cold_fill") state.coldTriedAt = this.now();
     }
+    this.notePacing(githubHost, mode, answer, rows);
     const host = this.host(sessionId);
     if (outcomes.some((outcome) => outcome === "recorded" || outcome === "missing"))
       host.strikes = 0;
@@ -715,6 +850,43 @@ export class PullRequestMetadataScheduler {
       host.strikes += 1;
       if (host.strikes >= UNRESOLVED_STRIKES) this.disableHost(sessionId);
     }
+  }
+
+  /**
+   * Tell the app's pacers what GitHub said: a rate-limited row puts its login in a cooldown,
+   * until GitHub's reset where the answer gives one; an answered one ends it. The budget an
+   * answer reports is kept for its login, where every row was read as that one login.
+   */
+  private notePacing(
+    githubHost: string,
+    mode: Mode,
+    answer: unknown,
+    rows: Record<string, unknown>[],
+  ): void {
+    const body = answer as { rate_limit?: unknown };
+    const resource = mode === "revalidate" ? "core" : "graphql";
+    const budgets = rateLimitBudgets(body.rate_limit);
+    const logins = new Set<string>();
+    for (const row of rows) {
+      const login = typeof row.login === "string" ? row.login : null;
+      if (!login) continue;
+      logins.add(login.toLowerCase());
+      const key = githubCooldownKey(githubHost, login);
+      if (row.rate_limited === true) {
+        const budget = budgets.find((item) => item.resource === resource);
+        const retryAt = budget && budget.remaining === 0 ? budget.resetAt : null;
+        this.pacers.cooldowns.rateLimited(key, retryAt, {
+          kind: "primary",
+          resource,
+          ...(retryAt === null ? {} : { resetAt: retryAt }),
+        });
+      } else if (row.status === "found" || row.status === "missing") {
+        this.pacers.cooldowns.answered(key);
+      }
+    }
+    if (logins.size !== 1) return;
+    const key = githubCooldownKey(githubHost, [...logins][0]);
+    for (const budget of budgets) this.pacers.budgets.observe(key, budget);
   }
 
   /**
