@@ -46,6 +46,7 @@ from omnigent.factory.role_agents import (
     native_copy_id,
     native_default_source_id,
     native_role_copy_source,
+    role_agent_id,
 )
 from omnigent.factory.runtime import FactoryRuntime, IdentityStart
 from omnigent.factory.session_overlay import (
@@ -694,6 +695,10 @@ async def _start_identity_session(
 
     sandbox_providers = server_sandbox_providers(request)
 
+    # One default-agent resolution per host for this start: refreshing settings after a
+    # claim, and preparing the session, read the same host's natives again otherwise.
+    native_defaults: dict[tuple[str | None, str], tuple[Agent | None, list[str]]] = {}
+
     def host_native_agent(identity: ProjectIdentity, *, keep_on_miss: bool) -> Agent | None:
         """The native default the identity's host resolves.
 
@@ -725,12 +730,13 @@ async def _start_identity_session(
                 f"Connect a host to start the {identity.name}",
                 code=ErrorCode.FACTORY_ROLE_AGENT_REQUIRED,
             )
-        agent, blocked_harnesses = default_project_agent(
-            request,
-            factory,
-            saved_host,
-            configured_harnesses=host.configured_harnesses if host else None,
-        )
+        harnesses = host.configured_harnesses if host else None
+        memo_key = (saved_host, repr(sorted(harnesses.items())) if harnesses else "")
+        if memo_key not in native_defaults:
+            native_defaults[memo_key] = default_project_agent(
+                request, factory, saved_host, configured_harnesses=harnesses
+            )
+        agent, blocked_harnesses = native_defaults[memo_key]
         if agent is None:
             if keep_on_miss:
                 return None
@@ -782,16 +788,27 @@ async def _start_identity_session(
         claim: _CopyClaim | None = None
         # An automatic native copy is inherited: a project with no default follows the
         # host's native default, and a project that names one gives the role its copy of it.
+        # A copy of the named default is checked first: its id can equal a native default's.
+        configured = project.config.get("agent_id")
         follows_native_copy = identity.agent_id is not None and (
             native_role_copy_source(project, identity.id, identity.agent_id) is not None
         )
-        if project.config.get("agent_id"):
-            default = default_role_agent(factory, project) if follows_native_copy else None
-            if default is not None:
-                # Run the default by reference until the start claims the role's copy of it.
-                fields["agent_id"] = default.id
-                agent = default
-                claim = _CopyClaim(default, default.id)
+        if isinstance(configured, str):
+            named_copy_id = role_agent_id(
+                current_workspace_id(), project.id, identity.id, configured
+            )
+            copies_named = identity.agent_id == named_copy_id
+            if (copies_named or follows_native_copy) and not (
+                copies_named and agent is not None and agent.id == named_copy_id
+            ):
+                # A usable copy of the named default is reused as it is; a missing one, or an
+                # automatic native copy, is replaced by the role's copy of the named default.
+                default = default_role_agent(factory, project)
+                if default is not None:
+                    # Run the default by reference until the start claims the role's copy of it.
+                    fields["agent_id"] = default.id
+                    agent = default
+                    claim = _CopyClaim(default, default.id)
         elif identity.agent_id is None or follows_native_copy:
             host_native = host_native_agent(identity, keep_on_miss=identity.agent_id is not None)
             # A usable copy of the host's default is reused as it is; a missing one is minted

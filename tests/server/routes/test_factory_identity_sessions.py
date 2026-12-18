@@ -6619,8 +6619,11 @@ async def test_a_copy_holding_role_pinned_to_an_offline_host_is_refused(
 
 
 @pytest.mark.parametrize(
-    ("moves", "expect_conflict"),
-    [(["codex"], False), (["codex", "claude"], True)],
+    ("moves", "expect_conflict", "resolved"),
+    [
+        (["codex"], False, ["claude", "codex"]),
+        (["codex", "claude"], True, ["claude", "codex"]),
+    ],
     ids=["one-move", "moved-back"],
 )
 async def test_a_host_change_during_a_copy_never_runs_the_new_hosts_native_by_reference(
@@ -6629,6 +6632,7 @@ async def test_a_host_change_during_a_copy_never_runs_the_new_hosts_native_by_re
     monkeypatch: pytest.MonkeyPatch,
     moves: list[str],
     expect_conflict: bool,
+    resolved: list[str],
 ) -> None:
     """The owner moves a role to another host while a copy is being made, at the copy's
     artifact boundary. The role then runs its copy of the new host's default, or the
@@ -6689,7 +6693,20 @@ async def test_a_host_change_during_a_copy_never_runs_the_new_hosts_native_by_re
         return original_copy(*args, **kwargs)
 
     monkeypatch.setattr(role_agents, "copy_agent_bundle", copy_at_the_boundary)
+    # Each host's default is resolved once per start: a refresh after a claim resolves only a
+    # host the start has not yet seen.
+    from omnigent.factory import identity_sessions
+
+    resolutions: list[str] = []
+    resolve_default = identity_sessions.default_project_agent
+
+    def counting_resolution(request: Any, factory: Any, host_id: Any, **kwargs: Any) -> Any:
+        resolutions.append(next(name for name, host in hosts.items() if host == host_id))
+        return resolve_default(request, factory, host_id, **kwargs)
+
+    monkeypatch.setattr(identity_sessions, "default_project_agent", counting_resolution)
     started = await _start(client, project_id, pm)
+    assert resolutions == resolved, resolutions
     if expect_conflict:
         assert started.status_code == 409, started.text
         assert started.json()["error"]["code"] == "conflict", started.text
@@ -6702,3 +6719,60 @@ async def test_a_host_change_during_a_copy_never_runs_the_new_hosts_native_by_re
     assert (session.host_id, session.agent_id) == (host_codex, codex_copy)
     assert session.agent_id != codex_agent_id
     assert identities.get_identity(project_id, pm).agent_id == codex_copy
+
+
+@pytest.mark.parametrize("named", [True, False], ids=["named-default", "automatic-copy"])
+async def test_a_role_on_its_copy_of_the_canonical_native_default_starts_again(
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, named: bool
+) -> None:
+    """Production seeds native agents under their built-in ids, so a role's copy of one can
+    carry the id an automatic native copy has. Such a role starts again and again on that
+    copy, with no conflict and no agent writes after its first start."""
+    import re
+
+    from omnigent.db.utils import builtin_agent_id
+
+    canonical = builtin_agent_id(CLAUDE_NATIVE_AGENT_NAME)
+    monkeypatch.delitem(AGENT_SPECS, NATIVE_AGENT_ID)
+    monkeypatch.setitem(
+        AGENT_SPECS, canonical, (CLAUDE_NATIVE_AGENT_NAME, "harness: claude-native")
+    )
+    client = client_for("factory")
+    app = client._transport.app
+    created = await client.post("/v1/projects", json={"name": "Canonical"}, headers=HEADERS)
+    assert created.status_code == 200, created.text
+    pid = created.json()["id"]
+    config: dict[str, Any] = {"workspace": "/work/p"}
+    if named:
+        config["agent_id"] = canonical
+    patched = await client.patch(f"/v1/projects/{pid}", json={"config": config}, headers=HEADERS)
+    assert patched.status_code == 200, patched.text
+    app.state.factory.settings.update(pid, actor_user_id=ALICE, changes={"enabled": True})
+    role = await client.post(
+        f"/v1/projects/{pid}/identities", json={"name": "Developer"}, headers=HEADERS
+    )
+    assert role.status_code == 200, role.text
+    role_id = role.json()["id"]
+    copy_id = _native_copy_id(pid, role_id, CLAUDE_NATIVE_AGENT_NAME)
+    assert role.json()["agent_id"] == (copy_id if named else None)
+    _online_host(app, monkeypatch)
+    store = app.state.factory.conversation_store
+    agent_rows: set[str] = set()
+    for attempt in range(3):
+        with recorded_statements(db_uri) as statements:
+            started = await _start(client, pid, role_id)
+        assert started.status_code == 200, started.text
+        session = store.get_conversation(started.json()["session_id"])
+        assert session is not None and session.agent_id == copy_id
+        agent_writes = [
+            statement
+            for statement in statements
+            if is_write_statement(statement) and re.search(r"\bagents\b", statement)
+        ]
+        if attempt:
+            assert agent_writes == [], agent_writes
+        agent_rows = {
+            item.id for item in app.state.agent_store.list_project_agents(ALICE, pid).data
+        }
+        assert await store.delete_conversation(started.json()["session_id"])
+    assert copy_id in agent_rows
