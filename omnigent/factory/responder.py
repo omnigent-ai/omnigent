@@ -278,7 +278,11 @@ _NEGATED_CLAUSE = re.compile(r"\b(?:not|never|no need to|\w+n't)\b[^.;,!?\n]*", 
 _REVIEW_ASK = re.compile(
     r"\b(?:please (?:re-?)?review|ready for (?:another |a )?(?:re-?)?review|"
     r"(?:can|could) you (?:re-?)?review|review (?:it |this )?again|re-?review please|"
-    r"request(?:ing)? (?:a |another )?(?:re-?)?review|ptal)\b",
+    r"request(?:ing)? (?:a |another )?(?:re-?)?review|ptal|review (?:this|that|these|those|it))\b"
+    # A clause that opens with an imperative review: "Re-review this patch.", "Review, please."
+    r"|(?:^|[.!?;,:\n])\s*(?:re-?)?review\b(?=\s+(?:this|that|these|those|it|again|now|please)\b)"
+    # "Review this patch, please."
+    r"|(?:^|[.!?;,:\n])\s*(?:re-?)?review\b[^.;!?\n]*,\s*please\b",
     re.IGNORECASE,
 )
 _NOT_BLOCKING = re.compile(
@@ -318,8 +322,6 @@ def relay_ask(
         return "info" if approval_only else "read"
     if mentioned or _REVIEW_ASK.search(_NEGATED_CLAUSE.sub("", text)):
         return "review"
-    if author == "reviewer":
-        return "info"
     signed = [sha.lower() for sha in reviewed if _SHA_LIKE.fullmatch(sha.lower())]
     unreviewed = any(
         not any(sha.startswith(cited) or cited.startswith(sha) for sha in signed)

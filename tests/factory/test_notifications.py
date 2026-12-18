@@ -1697,9 +1697,7 @@ _WORKER = "the ticket's worker"
     ("author", "text", "relayed"),
     [
         ("worker", "CI is green at abc1234.", None),
-        ("worker", f"Status: session {'c' * 31}1 is done.", None),
         ("worker", "Pushed 4f9c2ab with the fix.", ("reviewer", _WORKER, _RE_REVIEW)),
-        ("worker", "Not ready yet. Pushed 9d8e7f6.", ("reviewer", _WORKER, _RE_REVIEW)),
         ("worker", "@Reviewer the log is attached.", ("reviewer", _WORKER, _RE_REVIEW)),
         ("preview", "Pushed 9d8e7f6 with the fix.", ("reviewer", _WORKER, _RE_REVIEW)),
         (
@@ -1712,9 +1710,7 @@ _WORKER = "the ticket's worker"
     ],
     ids=[
         "status",
-        "session-id",
         "new-head-past-gate-ok",
-        "not-ready-new-head",
         "mention",
         "preview-engineer",
         "mention-of-worker",
@@ -1782,7 +1778,6 @@ async def test_review_relays_ask_for_action_only_when_there_is_some(
     ("author", "text", "ask"),
     [
         ("the_reviewer", "Not approved yet: one issue to fix", "address"),
-        ("the_reviewer", "Consider a regression test for the retry.", "read"),
         ("the_reviewer", "Thanks, noted. No blockers left.", "info"),
         (
             "the_reviewer",
@@ -1790,7 +1785,12 @@ async def test_review_relays_ask_for_action_only_when_there_is_some(
             "read",
         ),
         ("the_reviewer", "Approved once you fix the off-by-one in paging.", "read"),
-        ("worker", "Fixed both findings. Ready for Re-Review.", "review"),
+        ("worker", "Status: session " + "c" * 31 + "1 is done.", "info"),
+        ("worker", "Not ready yet. Pushed 9d8e7f6.", "review"),
+        ("worker", "Re-review this patch.", "review"),
+        ("worker", "Review this patch, please.", "review"),
+        ("worker", "Review notes: none.", "info"),
+        ("reviewer", "Pushed 4f9c2ab with the fix.", "review"),
         ("worker", "Not ready for re-review; CI is still running", "info"),
         ("worker", "Don't review this again yet", "info"),
     ],
