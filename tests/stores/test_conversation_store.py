@@ -419,10 +419,12 @@ def test_fork_of_a_closed_child_is_open(
     fork = conversation_store.fork_conversation(child.id)
 
     assert fork.labels["kept"] == "yes"
-    assert not is_session_closed(fork.labels, fork.title)
+    assert not is_session_closed(fork.labels, fork.title, conversation_id=fork.id)
     assert fork.title == "Fork of researcher:auth"
     saved = conversation_store.get_conversation(child.id)
-    assert saved is not None and is_session_closed(saved.labels, saved.title)
+    assert saved is not None and is_session_closed(
+        saved.labels, saved.title, conversation_id=saved.id
+    )
 
 
 def test_fork_drops_per_repo_sandbox_labels(

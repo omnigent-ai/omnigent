@@ -46,7 +46,7 @@ def _unusable_session_error(
     identifier: str, session: Conversation, unusable: Conversation
 ) -> OmnigentError:
     """Tell the owner that the session, or one it belongs to, is closed or archived."""
-    closed = is_session_closed(unusable.labels, unusable.title)
+    closed = is_session_closed(unusable.labels, unusable.title, conversation_id=unusable.id)
     if unusable.id == session.id:
         subject = f"Session {identifier} is {'closed' if closed else 'archived'}"
         remedy = "use another session" if closed else "unarchive it or use another session"
@@ -113,7 +113,8 @@ def require_owned_session(
         if current.id in seen or len(seen) >= 32:
             break
         if unusable is None and (
-            current.archived or is_session_closed(current.labels, current.title)
+            current.archived
+            or is_session_closed(current.labels, current.title, conversation_id=current.id)
         ):
             unusable = current
         seen.add(current.id)
