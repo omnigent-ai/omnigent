@@ -36,7 +36,7 @@ import time
 import uuid
 import weakref
 from collections.abc import Awaitable, Callable, Iterator, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, Protocol, cast
@@ -8028,19 +8028,15 @@ async def _session_list_via_rest(
         if cursor_state["sessions"][0] == _DISCOVERY_END:
             sessions_page = _DiscoveryPage([], False)
         elif created_by_this_session:
-            # Matches are filtered locally, so a trimmed page resumes from a row id.
-            sessions_page = replace(
-                await _collect_created_sessions(
-                    conversation_id,
-                    server_client,
-                    agent_name,
-                    include_archived=include_archived,
-                    visibility=visibility,
-                    project=project,
-                    after=cursor_state["sessions"][1],
-                    limit=page_limit,
-                ),
-                row_cursors=True,
+            sessions_page = await _collect_created_sessions(
+                conversation_id,
+                server_client,
+                agent_name,
+                include_archived=include_archived,
+                visibility=visibility,
+                project=project,
+                after=cursor_state["sessions"][1],
+                limit=page_limit,
             )
         else:
             sessions_page = await _collect_global_sessions(
@@ -8089,8 +8085,9 @@ async def _collect_created_sessions(
 
     Pages ``GET /v1/sessions`` in large source pages here, so a trigger manager
     makes one call instead of following a cursor through every session it owns.
-    Stops after more than ``limit`` matches, at the end of the listing, or once
-    :data:`_CREATED_SESSIONS_SCAN_LIMIT` rows were scanned.
+    Stops after ``limit`` matches when more remain, at the end of the listing, or
+    once :data:`_CREATED_SESSIONS_SCAN_LIMIT` rows were scanned. The returned
+    cursor is always one the server issued.
 
     :param conversation_id: The caller; rows whose ``created_by_session_id`` is
         this id are kept, e.g. ``"conv_manager"``.
@@ -8100,35 +8097,59 @@ async def _collect_created_sessions(
     :param visibility: The server's ownership filter, e.g. ``"mine"``.
     :param project: Optional project-name filter.
     :param after: Server cursor to resume from, if any.
-    :param limit: Rows the caller asked for; one extra match proves more remain.
+    :param limit: Most rows returned.
     :returns: The matching rows and the source continuation state.
     """
-    matches: list[_JsonObject] = []
-    scanned = 0
-    while True:
-        page = await _collect_global_sessions(
+
+    async def _read(page_after: str | None, page_limit: int) -> _DiscoveryPage:
+        return await _collect_global_sessions(
             server_client,
             agent_name,
             include_archived=include_archived,
             visibility=visibility,
             project=project,
-            after=after,
-            limit=_AGENT_LIST_PAGE_LIMIT,
+            after=page_after,
+            limit=page_limit,
         )
+
+    def _match_indexes(page: _DiscoveryPage) -> list[int]:
+        return [
+            index
+            for index, row in enumerate(page.rows)
+            if row.get("created_by_session_id") == conversation_id
+        ]
+
+    matches: list[_JsonObject] = []
+    scanned = 0
+    while True:
+        page = await _read(after, _AGENT_LIST_PAGE_LIMIT)
         if page.failed:
             # A failed read can't prove a worker is absent, so never report "none".
             return _DiscoveryPage(matches, True, after, failed=not matches)
-        matches += [
-            row for row in page.rows if row.get("created_by_session_id") == conversation_id
-        ]
+        indexes = _match_indexes(page)
         scanned += _AGENT_LIST_PAGE_LIMIT
-        if (
-            not page.has_more
-            or page.next_after is None
-            or len(matches) > limit
-            or scanned >= _CREATED_SESSIONS_SCAN_LIMIT
-        ):
+        kept = limit - len(matches)
+        if len(indexes) > kept:
+            if kept == 0:
+                # The next continuation starts with this page.
+                return _DiscoveryPage(matches, True, after, row_cursors=page.row_cursors)
+            if page.row_cursors:
+                # The older-server fallback reads fixed-size pages keyed by row id.
+                matches += [page.rows[index] for index in indexes[:kept]]
+                last_id = _optional_string(matches[-1].get("session_id"))
+                return _DiscoveryPage(matches, True, last_id, row_cursors=True)
+            # A server cursor marks the end of the page it was issued with, so read
+            # this page again ending at the last kept match.
+            page = await _read(after, indexes[kept - 1] + 1)
+            if page.failed:
+                return _DiscoveryPage(matches, True, after, failed=not matches)
+            matches += [page.rows[index] for index in _match_indexes(page)]
             return _DiscoveryPage(matches, page.has_more, page.next_after)
+        matches += [page.rows[index] for index in indexes]
+        if not page.has_more or page.next_after is None or scanned >= _CREATED_SESSIONS_SCAN_LIMIT:
+            return _DiscoveryPage(
+                matches, page.has_more, page.next_after, row_cursors=page.row_cursors
+            )
         after = page.next_after
 
 

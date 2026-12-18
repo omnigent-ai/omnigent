@@ -701,13 +701,14 @@ def _archive_scope_server(
     *,
     scoped_archives: bool,
     me: dict[str, Any] | None = None,
+    page: Callable[[httpx.Request, list[dict[str, object]]], httpx.Response] = _server_page,
 ) -> Callable[[httpx.Request], Coroutine[None, None, httpx.Response]]:
     """A ``/v1/sessions`` fake with current or older archive semantics.
 
     An older server ignores ``include_archived`` unless ``visibility=all`` and
     does not advertise ``session_list_scoped_archives``. ``me`` holds the
     ``/v1/me`` answer as ``{"status": ..., "body": ...}`` and may change between
-    calls; omitted, the caller is signed in.
+    calls; omitted, the caller is signed in. ``page`` serves the scoped rows.
     """
 
     async def handler(request: httpx.Request) -> httpx.Response:
@@ -739,7 +740,7 @@ def _archive_scope_server(
                 if (archived or not row["archived"])
                 and (visibility == "all" or (row["owner"] == _VIEWER) == (visibility == "mine"))
             ]
-            return _server_page(request, scoped)
+            return page(request, scoped)
         raise AssertionError(f"unexpected path {path}")
 
     return handler
@@ -881,6 +882,55 @@ async def test_sys_session_list_created_by_this_session_stops_at_the_scan_limit(
         scan_limit // tool_dispatch._AGENT_LIST_PAGE_LIMIT + 1
     )
     assert [row["session_id"] for row in second["sessions"]] == [f"conv_{scan_limit + 5:04d}"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [1, 3, 8, None])
+@pytest.mark.parametrize(
+    ("scoped_archives", "page"),
+    [(True, _opaque_token_page), (False, _server_page)],
+    ids=["opaque-token-server", "older-row-id-server"],
+)
+async def test_sys_session_list_created_by_this_session_pages_through_every_worker(
+    scoped_archives: bool,
+    page: Callable[[httpx.Request, list[dict[str, object]]], httpx.Response],
+    limit: int | None,
+) -> None:
+    """A worker listing continues to the next workers instead of repeating its cursor.
+
+    Workers cluster within one source page and straddle page boundaries, so pages
+    end mid-source-page and exactly at one; without a ``limit`` the output budget
+    trims the page. Continuations send only cursors the server issued: an
+    opaque-token server rejects a session id as ``after``.
+    """
+    workers = {*range(9), 999, 1_000, 1_700, 2_499}
+    rows = _worker_rows(2_500, workers)
+    for index in workers:
+        rows[index]["title"] = f"{'x' * 10_000}{index}"
+    requests: list[tuple[str, dict[str, str]]] = []
+    handler = _archive_scope_server(rows, requests, scoped_archives=scoped_archives, page=page)
+
+    listed: list[str] = []
+    arguments: dict[str, object] = {"include_archived": True, "created_by_this_session": True}
+    if limit is not None:
+        arguments["limit"] = limit
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://server"
+    ) as client:
+        for _ in range(len(workers) + 1):
+            payload = await _call_session(client, arguments)
+            assert "error" not in payload
+            assert 0 < len(payload["sessions"]) <= (limit or len(workers) - 1)
+            listed += [row["session_id"] for row in payload["sessions"]]
+            if not payload["page"]["has_more"]["sessions"]:
+                break
+            assert payload["page"]["next_cursor"] != arguments.get("cursor")
+            arguments = {**arguments, "cursor": payload["page"]["next_cursor"]}
+
+    assert listed == [f"conv_{index:04d}" for index in sorted(workers)]
+    if scoped_archives:
+        afters = [params.get("after") for path, params in requests if path == "/v1/sessions"]
+        assert all(after is None or after.startswith("token-") for after in afters)
 
 
 @pytest.mark.asyncio
