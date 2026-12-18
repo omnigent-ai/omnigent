@@ -616,9 +616,15 @@ async def test_a_rejected_catch_up_can_be_retried(
     offset = _shifted_clock(monkeypatch)
     owner = _Ownership(True)
     app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://test"
-    ) as client:
+    other_app = _app(stores, tmp_path / "other", features="spaces")
+    async with (
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client,
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=other_app), base_url="http://test"
+        ) as other,
+    ):
         space, base, record = await _published_record(client)
         await _notified(owner.notify_acquired, space["id"])
         offset[0] += 46
@@ -637,6 +643,10 @@ async def test_a_rejected_catch_up_can_be_retried(
         fetched = await client.post(base, json=get, headers=_as(ALICE))
         assert fetched.status_code == 200, fetched.text
         assert _gate_bookkeeping(app)["acquired_at"] == 0
+        replaced = await _replace(other, space, record, record["version"], "v2", "r2")
+        assert replaced.status_code == 200, replaced.text
+        cached = await client.post(base, json=get, headers=_as(ALICE))
+        assert cached.json()["result"]["value"] == {"title": "v1"}
 
 
 async def test_a_catch_up_cancelled_before_its_job_starts_still_releases_its_reservation(
@@ -2452,22 +2462,27 @@ async def test_repeated_cancellation_of_an_uncached_request_still_lets_cached_se
         loop.set_exception_handler(lambda _loop, context: unobserved.append(context))
         try:
             await _reached(stalled, reading)  # the write is stalled in the store
-            reading.cancel()
-            await asyncio.sleep(0.05)
-            reading.cancel()  # a second cancellation while the request settles
+            assert reading.cancel()
+
+            def finish_tasks() -> list[asyncio.Task[Any]]:
+                return [
+                    task
+                    for task in asyncio.all_tasks()
+                    if getattr(task.get_coro(), "__name__", None) == "_finish_request"
+                ]
+
+            await poll_until_async(lambda: bool(finish_tasks()), timeout_s=5, interval_s=0.01)
+            [finishing] = finish_tasks()
+            assert not reading.done()
+            assert reading.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(reading, 5)
+            assert not finishing.done()
             release.set()
-            with contextlib.suppress(asyncio.CancelledError):
-                await reading
-            # The request has ended; its shielded finish may still be settling the worker.
-            finishing = [
-                task
-                for task in asyncio.all_tasks()
-                if getattr(task.get_coro(), "__name__", None) == "_finish_request"
-            ]
-            settled, _ = await asyncio.wait(finishing, timeout=10) if finishing else (set(), None)
-            assert len(settled) == len(finishing)
+            await asyncio.wait_for(asyncio.shield(finishing), 10)
             gc.collect()  # an unretrieved worker failure is reported when its task is freed
         finally:
+            release.set()
             loop.set_exception_handler(previous_handler)
         # The worker's failure was retrieved while the cancelled request settled.
         assert [context.get("message") for context in unobserved] == []

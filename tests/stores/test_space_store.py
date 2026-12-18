@@ -246,6 +246,21 @@ def test_unsafe_paths_are_refused(case: SpaceStoreCase, store: SpaceStore, path:
     assert sorted(str(entry.relative_to(case.root)) for entry in case.root.rglob("*")) == before
 
 
+def test_cached_root_file_still_requires_a_relative_path(local_store: LocalSpaceStore) -> None:
+    from omnigent.stores.space_store.cache import SpaceCache
+
+    space = local_store.create(ALICE, "Board")
+    files = local_store.space_files(space.id)
+    files.create_json("x.json", {"warm": True})
+    cached = SpaceCache().files(files, space.id, "shared")
+    assert cached.read_json("x.json") == {"warm": True}
+    # Both names split into the same directory and filename. The cache must validate
+    # before looking up that key, even though a hit would never reach the store.
+    with pytest.raises(InvalidInput):
+        cached.read_json("/x.json")
+    assert files.read_json("x.json") == {"warm": True}
+
+
 def test_a_symlink_cannot_lead_a_scope_outside_itself(
     local_store: LocalSpaceStore, tmp_path: Path
 ) -> None:
