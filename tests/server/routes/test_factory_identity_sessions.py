@@ -95,6 +95,7 @@ from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.access import DefaultProjectAccessProvider
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from tests._helpers.polling import poll_until_async
 from tests._helpers.session import bundle_files
 from tests._helpers.statements import is_write_statement, recorded_statements
@@ -168,6 +169,7 @@ async def client_for(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIt
         *,
         conversations: SqlAlchemyConversationStore | None = None,
         permissions: SqlAlchemyPermissionStore | None = None,
+        scheduled_tasks: SqlAlchemyScheduledTaskStore | None = None,
         plane: str = "all",
         authenticated: bool = True,
         auth_provider: UnifiedAuthProvider | None = None,
@@ -197,6 +199,7 @@ async def client_for(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIt
                 (permissions or SqlAlchemyPermissionStore(db_uri)) if authenticated else None
             ),
             project_store=SqlAlchemyProjectStore(db_uri),
+            scheduled_task_store=scheduled_tasks,
             host_store=HostStore(db_uri),
             auth_provider=(auth_provider or UnifiedAuthProvider(source="header"))
             if authenticated
@@ -4936,20 +4939,34 @@ CODEX_NEVER_ASK_EDITS: list[dict[str, Any]] = [
 
 
 # An agent's skip-mode edits are refused outside role sessions too.
-@pytest.mark.parametrize("actor", ["agent", "agent-child", "person", "agent-factory-off"])
-async def test_an_agent_in_factory_never_switches_a_session_to_a_mode_that_skips_approval(
-    client_for: Any, db_uri: str, actor: str
+@pytest.mark.parametrize(
+    ("actor", "operation"),
+    [
+        ("agent", "session-edit"),
+        ("agent-child", "session-edit"),
+        ("agent-child", "automation-create"),
+        ("agent-child", "automation-patch"),
+        ("person", "session-edit"),
+        ("agent-factory-off", "session-edit"),
+    ],
+)
+async def test_an_agent_in_factory_never_sets_a_mode_that_skips_approval(
+    client_for: Any, db_uri: str, actor: str, operation: str
 ) -> None:
-    """An agent filed in a Factory project can't switch any session to skip approval."""
-    client = client_for("factory")
+    """An agent filed in a Factory project can't select a mode that skips approval."""
+    is_automation = operation.startswith("automation-")
+    client = client_for(
+        "factory",
+        scheduled_tasks=SqlAlchemyScheduledTaskStore(db_uri) if is_automation else None,
+    )
     project_id, _ = await _project_with_identity(
         client, db_uri, factory_on=actor != "agent-factory-off"
     )
     target = SqlAlchemyConversationStore(db_uri).create_conversation(
         title="Ordinary",
-        agent_id=IDENTITY_AGENT_ID,
+        agent_id=NATIVE_AGENT_ID if is_automation else IDENTITY_AGENT_ID,
         project_id=project_id,
-        harness_override="codex-native",
+        harness_override="claude-native" if is_automation else "codex-native",
     )
     SqlAlchemyPermissionStore(db_uri).grant(ALICE, target.id, LEVEL_OWNER)
     headers = HEADERS if actor == "person" else _agent_in(db_uri, project_id)
@@ -4961,6 +4978,33 @@ async def test_an_agent_in_factory_never_switches_a_session_to_a_mode_that_skips
         SqlAlchemyConversationStore(db_uri).set_conversation_project(
             headers[ORCHESTRATION_SOURCE_HEADER], None
         )
+    if is_automation:
+        automation = {
+            "name": "Daily check",
+            "prompt": "Check progress",
+            "rrule": "FREQ=DAILY;BYHOUR=9",
+            "agent_id": NATIVE_AGENT_ID,
+            "session_mode": "continue",
+            "session_id": target.id,
+        }
+        skip_mode = {"permission_mode": "bypassPermissions"}
+        if operation == "automation-create":
+            response = await client.post(
+                "/v1/scheduled-tasks", json={**automation, **skip_mode}, headers=headers
+            )
+        else:
+            created = await client.post(
+                "/v1/scheduled-tasks",
+                json={**automation, "permission_mode": "default"},
+                headers=headers,
+            )
+            assert created.status_code == 200, created.text
+            response = await client.patch(
+                f"/v1/scheduled-tasks/{created.json()['id']}", json=skip_mode, headers=headers
+            )
+        assert response.status_code == 400, response.text
+        assert "An agent can't set an automation to a mode that skips approval" in response.text
+        return
     conversations = SqlAlchemyConversationStore(db_uri)
     for edit in [*APPROVAL_SKIPPING_EDITS, *CODEX_NEVER_ASK_EDITS]:
         before = conversations.get_conversation(target.id)
