@@ -8698,6 +8698,12 @@ async def test_auto_create_claude_terminal_maps_pick_to_real_shape_namesake(
 
 _RESUMED_CLAUDE_SESSION = "6f9619ff-8b86-4d01-b42d-00cf4fc964ff"
 _REAL_SHAPE_OPUS = "my_catalog.my_schema.claude-opus-5-5"
+# Claude Code reports a Claude model without [1m] but keeps it on other models, so a
+# 1M Claude row matches by its bare wire model and this row by its marked one.
+_GLM_1M_ROW = {
+    "id": "my_catalog.my_schema.glm-5-3[1m]",
+    "model": "my_catalog.my_schema.glm-5-3[1m]",
+}
 
 
 @pytest.mark.asyncio
@@ -8709,11 +8715,19 @@ _REAL_SHAPE_OPUS = "my_catalog.my_schema.claude-opus-5-5"
             _RESUMED_CLAUDE_SESSION,
             "my_catalog.my_schema.claude-haiku-5-5",
         ),
+        (
+            "my_catalog.my_schema.claude-sonnet-5-5",
+            _RESUMED_CLAUDE_SESSION,
+            "my_catalog.my_schema.claude-sonnet-5-5",
+        ),
+        (_GLM_1M_ROW["model"], _RESUMED_CLAUDE_SESSION, _GLM_1M_ROW["model"]),
+        # A same-family model no row lists is not a match.
+        ("claude-opus-4-8", _RESUMED_CLAUDE_SESSION, _REAL_SHAPE_OPUS),
         ("other_catalog.other_schema.claude-retired-1", _RESUMED_CLAUDE_SESSION, _REAL_SHAPE_OPUS),
         # A new session keeps the catalog default even with a reported model.
         ("my_catalog.my_schema.claude-haiku-5-5", None, _REAL_SHAPE_OPUS),
     ],
-    ids=["listed", "unlisted", "new-session"],
+    ids=["listed", "1m-claude", "1m-other", "same-family", "unlisted", "new-session"],
 )
 async def test_auto_create_claude_terminal_default_resume_keeps_the_reported_model(
     reported_model: str,
@@ -8741,7 +8755,7 @@ async def test_auto_create_claude_terminal_default_resume_keeps_the_reported_mod
         "omnigent.harnesses.claude_native.main._CLAUDE_CODE_MANAGED_SETTINGS_PATHS",
         (managed_settings,),
     )
-    _seed_claude_catalog(_REAL_SHAPE_CATALOG, None, stale=False)
+    _seed_claude_catalog([*_REAL_SHAPE_CATALOG, _GLM_1M_ROW], None, stale=False)
     _use_real_claude_catalog(monkeypatch, outcome=None)
     transcript = tmp_path / f"{_RESUMED_CLAUDE_SESSION}.jsonl"
     transcript.write_text('{"type": "user", "message": {"role": "user"}}\n')
@@ -8787,47 +8801,6 @@ async def test_auto_create_claude_terminal_default_resume_keeps_the_reported_mod
     args = captured["spec"].args
     assert args[args.index("--model") + 1] == expected_model
     await fake_client.aclose()
-
-
-_OPUS_BASE_ROW = {"id": "opus", "model": "claude-opus-5"}
-_OPUS_1M_ROW = {"id": "opus[1m]", "model": "claude-opus-5[1m]"}
-_HAIKU_DEFAULT_ROW = {"id": "haiku", "model": "claude-haiku-5", "isDefault": True}
-
-
-@pytest.mark.parametrize(
-    ("rows", "reported", "expected"),
-    [
-        # An exact row wins, so a reported 1M model keeps its 1M row.
-        (
-            [_HAIKU_DEFAULT_ROW, _OPUS_BASE_ROW, _OPUS_1M_ROW],
-            "claude-opus-5[1m]",
-            "claude-opus-5[1m]",
-        ),
-        ([_HAIKU_DEFAULT_ROW, _OPUS_BASE_ROW, _OPUS_1M_ROW], "claude-opus-5", "claude-opus-5"),
-        # Two rows match without [1m] and neither exactly: the default one wins.
-        (
-            [
-                {"id": "opus", "model": "databricks-claude-opus-5[1m]", "isDefault": True},
-                {"id": "opus-alt", "model": "system.ai.claude-opus-5[1m]"},
-            ],
-            "claude-opus-5",
-            "databricks-claude-opus-5[1m]",
-        ),
-        # A unique non-default row matched without [1m].
-        ([_HAIKU_DEFAULT_ROW, _OPUS_1M_ROW], "claude-opus-5", "claude-opus-5[1m]"),
-        # A same-family model no row lists is not a match.
-        ([_HAIKU_DEFAULT_ROW, _OPUS_BASE_ROW], "claude-opus-4-8", None),
-        ([_HAIKU_DEFAULT_ROW, _OPUS_BASE_ROW], "system.ai.claude-opus-5", "claude-opus-5"),
-    ],
-    ids=["exact-1m", "exact-base", "1m-default", "unique-1m", "same-family", "gateway-prefix"],
-)
-def test_claude_resumed_catalog_model(
-    rows: list[dict[str, object]], reported: str, expected: str | None
-) -> None:
-    """The reported model maps onto a row the catalog offers, or onto nothing."""
-    from omnigent.runner.native.orchestration import _claude_resumed_catalog_model
-
-    assert _claude_resumed_catalog_model(rows, reported) == expected
 
 
 @pytest.mark.asyncio

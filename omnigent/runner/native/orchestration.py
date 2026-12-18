@@ -10205,58 +10205,6 @@ def _snapshot_reported_model(snapshot: Mapping[str, object]) -> str | None:
     return concrete_reported_model(snapshot.get("reported_model"))
 
 
-def _claude_resumed_catalog_model(rows: list[dict[str, object]], reported: str) -> str | None:
-    """
-    Return the catalog's launch model for the model a resumed Claude session reported.
-
-    A row that names the reported model exactly wins. Otherwise rows are compared
-    without ``[1m]``, and the catalog default wins when it matches, keeping the
-    launch a Default pin would have made.
-
-    :param rows: Catalog rows, e.g. ``[{"id": "opus[1m]", "model": "claude-opus-5"}]``.
-    :param reported: The reported model, e.g. ``"claude-opus-5[1m]"``.
-    :returns: The matching row's launch model, or ``None`` when no row, or several
-        different rows, offer the model.
-    """
-    from omnigent.models.claude_model_vocabulary import prefix_folded_model_id
-    from omnigent.models.model_catalog_store import default_row
-
-    def folded(model: object, *, drop_1m: bool) -> str | None:
-        if not isinstance(model, str) or not model.strip():
-            return None
-        model = prefix_folded_model_id(model)
-        return model.removesuffix("[1m]") if drop_1m else model
-
-    def launch_model(row: dict[str, object]) -> str | None:
-        return str(row.get("model") or row.get("id") or "") or None
-
-    def unique_launch_model(matches: list[dict[str, object]]) -> str | None:
-        launch_models = {model for row in matches if (model := launch_model(row)) is not None}
-        return launch_models.pop() if len(launch_models) == 1 else None
-
-    exact = folded(reported, drop_1m=False)
-    exact_matches = [
-        row
-        for row in rows
-        if exact is not None
-        and exact
-        in (folded(row.get("id"), drop_1m=False), folded(row.get("model"), drop_1m=False))
-    ]
-    if exact_matches:
-        return unique_launch_model(exact_matches)
-    base = folded(reported, drop_1m=True)
-    base_matches = [
-        row
-        for row in rows
-        if base is not None
-        and base in (folded(row.get("id"), drop_1m=True), folded(row.get("model"), drop_1m=True))
-    ]
-    default = default_row(rows)
-    if default is not None and any(row is default for row in base_matches):
-        return launch_model(default)
-    return unique_launch_model(base_matches)
-
-
 async def _auto_create_claude_terminal(
     session_id: str,
     resource_registry: SessionResourceRegistry,
@@ -10937,7 +10885,7 @@ async def _auto_create_claude_terminal(
             # while the catalog still offers it: the catalog default can name
             # another model. A stale catalog still counts, as for an explicit pick.
             resumed_model = (
-                _claude_resumed_catalog_model(launch_catalog, launch_metadata.reported_model)
+                claude_catalog_launch_spelling(launch_catalog, launch_metadata.reported_model)
                 if launch_metadata.reported_model
                 and session_external_id is not None
                 and not session_model_override
