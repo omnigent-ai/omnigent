@@ -6695,29 +6695,49 @@ async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
     elif fail_launch:
         app.state.startup_inputs = app.state.session_inputs
     elif placement == "cancel-bind":
+        from tests.server.routes.test_projects_crud import _collect_discovery_events
+
         app.state.startup_inputs = app.state.session_inputs
-        session_create = app.state.session_create
+        paused, release, committed = threading.Event(), threading.Event(), threading.Event()
+        set_labels = store.set_labels
 
-        async def cancel_after_bind(context, *args, **kwargs):
-            bind_role = context.state.bind_role_session
+        def pause_startup_write(conversation_id, updates, updated_at=None):
+            if STARTUP_LABEL in updates:
+                paused.set()
+                assert release.wait(budget(10))
+            set_labels(conversation_id, updates, updated_at)
+            if STARTUP_LABEL in updates:
+                committed.set()
 
-            async def cancel(session_id):
-                assert await bind_role(session_id)
-                raise asyncio.CancelledError
-
-            context.state.bind_role_session = cancel
-            return await session_create(context, *args, **kwargs)
-
-        monkeypatch.setattr(app.state, "session_create", cancel_after_bind)
-        cancelled = await _start(client, pid, "orchestrator", headers)
-        assert not cancelled.is_success, cancelled.text
-        launch_task.assert_not_called()
-        candidate = bind.call_args.args[2]
+        monkeypatch.setattr(store, "set_labels", pause_startup_write)
+        notifications = []
+        monkeypatch.setattr(
+            routes_core.session_triggers,
+            "notify",
+            lambda event_type, session_id, **_: notifications.append((event_type, session_id)),
+        )
+        async with _collect_discovery_events(ALICE) as events:
+            start = asyncio.create_task(_start(client, pid, "orchestrator", headers))
+            try:
+                assert await asyncio.to_thread(paused.wait, budget(10))
+                [candidate] = store.list_conversations().data
+                assert app.state.permission_store.list_for_session(candidate.id)[0]
+                closing = asyncio.create_task(app.state.role_session_create.aclose())
+                # Give an unjoined shutdown time to delete the row before the write starts.
+                await asyncio.wait({closing}, timeout=budget(0.5))
+            finally:
+                release.set()
+            await closing
+            cancelled = await start
+            assert not cancelled.is_success, cancelled.text
+            assert await asyncio.to_thread(committed.wait, budget(10))
         assert identities.get_identity(pid, LEAD_IDENTITY_UUID).active_session_id is None
-        assert store.get_conversation(candidate) is None
-        assert app.state.permission_store.list_for_session(candidate)[0] == []
-        pending = (PROJECT_IDENTITY_PENDING_LABEL_KEY, STARTUP_LABEL)
-        assert store.get_labels(candidate, pending) == {}
+        assert store.get_conversation(candidate.id) is None
+        assert app.state.permission_store.list_for_session(candidate.id)[0] == []
+        assert store.get_labels(candidate.id, (*candidate.labels, STARTUP_LABEL)) == {}
+        assert ("session.created", candidate.id) not in notifications
+        assert {"type": "session_added", "session_id": candidate.id} not in events
+        assert launches == []
         return
     elif placement in {"lost-bind", "shared-lost-bind"}:
         winner = store.create_conversation(

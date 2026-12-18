@@ -1217,6 +1217,8 @@ def register_core_routes(
         session_id = unreturned.session_id
         steps: list[tuple[str, Callable[[], Awaitable[None]]]] = []
         if session_id is not None:
+            # A cancelled managed launch can still be writing labels for this session.
+            await _join_move_writes(session_id)
             if unreturned.terminal_pending:
                 # Otherwise the flag stays set for a session that no longer exists.
                 _publish_terminal_pending(session_id, False)
@@ -1646,11 +1648,14 @@ def register_core_routes(
             f"{MANAGED_REPO_LABEL_KEY}."
         )
 
-    # Store writes a move started, per session, until they land; a rollback
-    # waits for them so a write that outlives its cancelled request isn't missed.
+    # Managed launches and moves share these writes until they settle.
     _move_writes: dict[str, set[asyncio.Future[Any]]] = {}
     # Rollbacks finishing after their request was cancelled.
     _detached_rollbacks: set[asyncio.Task[None]] = set()
+
+    async def _join_move_writes(session_id: str) -> None:
+        if writes := _move_writes.get(session_id):
+            await asyncio.gather(*writes, return_exceptions=True)
 
     async def _settled_write(
         session_id: str, call: Callable[..., Any], *args: Any, **kwargs: Any
@@ -7405,8 +7410,7 @@ def register_core_routes(
         except BaseException as exc:
 
             async def roll_back() -> None:
-                # Writes the cancelled request left running land before the undo.
-                await asyncio.gather(*_move_writes.get(session_id, ()), return_exceptions=True)
+                await _join_move_writes(session_id)
                 await _roll_back_sandbox_move(
                     request,
                     session_id,
