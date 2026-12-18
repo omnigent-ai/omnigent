@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -317,6 +318,33 @@ def test_override_file_is_checked_in_a_worker_thread(
     assert source().classes == {"automated"}
     assert len(io_threads) == 2  # one stat, one read
     assert all(thread is not loop_thread for thread in io_threads)
+
+
+def test_a_check_cancelled_while_queued_still_runs_and_later_checks_continue(
+    tmp_path: Path, clock: _Clock
+) -> None:
+    override = tmp_path / "shed"
+    source = traffic_shed_from_config({"traffic_shed": {"override_file": str(override)}})
+    assert isinstance(source, traffic_shed._OverrideFileSource)
+
+    async def cancel_a_queued_check() -> None:
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        release = threading.Event()
+        busy_worker = loop.run_in_executor(None, release.wait)
+        refresh = asyncio.create_task(source.refresh())
+        await asyncio.sleep(0.05)  # the check is now queued behind the busy worker
+        refresh.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await refresh
+        await busy_worker
+
+    asyncio.run(cancel_a_queued_check())
+    _write(override, "automated\n", 1_000)
+    clock.now += 1.0
+    assert source.refresh_due()
+    assert _checked(source).classes == {"automated"}
 
 
 def test_oversized_override_revision_keeps_the_last_good_policy(

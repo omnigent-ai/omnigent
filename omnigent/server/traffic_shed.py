@@ -39,7 +39,6 @@ callable returning one; a callable is read on every request, so keep it cheap.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import re
@@ -54,6 +53,7 @@ from starlette._utils import get_route_path
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from omnigent.debug_logging import debug_event
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN
 from omnigent.telemetry.surface import resolve_client_surface
 
@@ -216,7 +216,8 @@ class _OverrideFileSource:
             return
         self._checking = True
         self._next_check = _monotonic() + _OVERRIDE_CHECK_INTERVAL_S
-        await asyncio.to_thread(self._check)
+        # Joined, so a cancelled request still lets a queued check run and clear the flag.
+        await to_thread_joined(self._check)
 
     def _check(self) -> None:
         try:
