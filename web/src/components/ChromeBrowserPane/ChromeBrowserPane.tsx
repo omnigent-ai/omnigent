@@ -1473,6 +1473,9 @@ export function ChromeBrowserPane({
       if (op === "revoke") {
         forgetAgentUsesThisMacChrome(session);
         setNotice("This session's agent asks again before it uses your Mac's Chrome.");
+      } else if (answer !== true) {
+        // Declined again, or asked again too soon after a "Don't Allow".
+        setNotice("This session's agent still can't use your Mac's Chrome. Try again in a moment.");
       }
     } catch {
       setNotice("That didn't work. Try again.");
