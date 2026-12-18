@@ -8851,7 +8851,9 @@ async def _session_close_via_rest(
     parsed = _parse_session_title(_optional_string(target_snap.get("title")), target_id)
     if parsed.agent is None or parsed.title is None:
         return json.dumps({"error": "session_not_a_sub_agent", "conversation_id": target_id})
-    new_title = f"{parsed.agent}:{parsed.title}{_CLOSED_TITLE_INFIX}{target_id}"
+    # The server's own id spelling, so every reader finds this row's suffix.
+    canonical_id = _optional_string(target_snap.get("id")) or target_id
+    new_title = f"{parsed.agent}:{parsed.title}{_CLOSED_TITLE_INFIX}{canonical_id}"
     try:
         patch = await server_client.patch(
             f"{_session_url(target_id)}",

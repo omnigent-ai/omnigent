@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
+from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
+
 CLOSED_LABEL_KEY = "omnigent.closed"
 CLOSED_LABEL_VALUE = "true"
 CLOSED_TITLE_INFIX = ":closed:"
@@ -17,6 +19,32 @@ def closed_title_marker(conversation_id: str) -> str:
     :returns: The suffix the close path appends, e.g. ``":closed:conv_abc123"``.
     """
     return f"{CLOSED_TITLE_INFIX}{conversation_id}"
+
+
+def _same_id(left: str, right: str) -> bool:
+    """Whether two id spellings (bare, dashed, ``conv_``-prefixed, any case) name one row."""
+    if left == right:
+        return True
+    try:
+        return uuid_to_bytes(left) == uuid_to_bytes(right)
+    except InvalidUuidError:
+        return False
+
+
+def _closed_marker_start(title: str | None, conversation_id: str | None) -> int | None:
+    """
+    Where the row's own closed suffix starts in *title*, or ``None`` without one.
+
+    The suffix is ``":closed:"`` followed by this row's id in any spelling it has
+    been written with, e.g. ``conv_<hex>`` before the id migration. Any other text
+    after ``":closed:"`` is user text.
+    """
+    if not title or not conversation_id:
+        return None
+    start = title.rfind(CLOSED_TITLE_INFIX)
+    if start < 0:
+        return None
+    return start if _same_id(title[start + len(CLOSED_TITLE_INFIX) :], conversation_id) else None
 
 
 def title_without_closed_marker(title: str | None, *, conversation_id: str | None) -> str | None:
@@ -39,9 +67,8 @@ def title_without_closed_marker(title: str | None, *, conversation_id: str | Non
         ``"researcher:auth"``, or the original value when no marker
         is present.
     """
-    if title is None or not conversation_id:
-        return title
-    return title.removesuffix(closed_title_marker(conversation_id))
+    start = _closed_marker_start(title, conversation_id)
+    return title if start is None or title is None else title[:start]
 
 
 def has_closed_title_marker(title: str | None, *, conversation_id: str | None) -> bool:
@@ -54,9 +81,7 @@ def has_closed_title_marker(title: str | None, *, conversation_id: str | None) -
         An unknown (``None``) id never matches.
     :returns: ``True`` when the title ends with this row's closed suffix.
     """
-    if not title or not conversation_id:
-        return False
-    return title.endswith(closed_title_marker(conversation_id))
+    return _closed_marker_start(title, conversation_id) is not None
 
 
 def closed_title(title: str, session_id: str, max_chars: int) -> str:

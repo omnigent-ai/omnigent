@@ -106,7 +106,12 @@ from omnigent.runtime.prompt import (
 )
 from omnigent.server.schemas import CreateResponseRequest as _CreateResponseRequest
 from omnigent.spec.types import AgentSpec, ExecutorSpec, SharePolicy, ToolsConfig
-from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
+from omnigent.util.session_lifecycle import (
+    CLOSED_LABEL_KEY,
+    CLOSED_LABEL_VALUE,
+    has_closed_title_marker,
+    title_without_closed_marker,
+)
 from tests._helpers.polling import poll_until_async
 from tests._helpers.providers import isolate_provider_resolution
 from tests.runner.conftest import (
@@ -9165,6 +9170,52 @@ async def test_session_close_patches_tombstoned_title(stored_title: str, bare_ti
         "agent": "researcher",
         "title": bare_title,
     }
+
+
+@pytest.mark.asyncio
+async def test_session_close_via_id_alias_tombstones_with_the_canonical_id() -> None:
+    """A close addressed by ``conv_<hex>`` writes the server's own id, so readers strip it."""
+    from omnigent.runner.tool_dispatch import _execute_session_query_tool
+
+    canonical_id = "0123456789abcdef0123456789abcdef"
+    alias_id = f"conv_{canonical_id}"
+    patched: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{alias_id}":
+            return httpx.Response(
+                200,
+                json={
+                    "id": canonical_id,
+                    "title": "researcher:auth",
+                    "root_conversation_id": "conv_root",
+                    "parent_session_id": "conv_caller",
+                },
+            )
+        if request.method == "GET" and request.url.path == "/v1/sessions/conv_caller":
+            return httpx.Response(
+                200,
+                json={"id": "conv_caller", "root_conversation_id": "conv_root"},
+            )
+        if request.method == "PATCH" and request.url.path == f"/v1/sessions/{alias_id}":
+            patched.update(json.loads(request.content))
+            return httpx.Response(200, json={"id": canonical_id})
+        raise AssertionError(f"unexpected {request.method} {request.url.path}")
+
+    async with _session_query_client(handler) as client:
+        await _execute_session_query_tool(
+            "sys_session_close",
+            json.dumps({"conversation_id": alias_id}),
+            conversation_id="conv_caller",
+            server_client=client,
+        )
+
+    assert patched["title"] == f"researcher:auth:closed:{canonical_id}"
+    assert has_closed_title_marker(patched["title"], conversation_id=canonical_id)
+    assert (
+        title_without_closed_marker(patched["title"], conversation_id=canonical_id)
+        == "researcher:auth"
+    )
 
 
 @pytest.mark.asyncio
