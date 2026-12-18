@@ -291,7 +291,7 @@ _CLAUSE_BREAK_TEXT = r"[.;,!?:\n\u2013\u2014]|\s-+\s|\b(?:and|but|or|so|then)\b"
 _CLAUSE_BREAK = re.compile(_CLAUSE_BREAK_TEXT, re.IGNORECASE)
 _CLAUSE_OPENING = re.compile(rf"(?:{_CLAUSE_BREAK_TEXT})?\s*", re.IGNORECASE)
 _REVIEW_ASK = re.compile(
-    r"\b(?:please (?:re-?)?review|ready for (?:another |a )?(?:re-?)?review|"
+    r"\b(?:please (?:re-?)?review|ready for (?:another |a |your |my |the |final )*(?:re-?)?review|"
     r"(?:can|could) you (?:re-?)?review|re-?review please|"
     r"request(?:ing)? (?:a |another )?(?:re-?)?review|ptal)\b"
     # A clause that opens with an imperative review: "Fixed it and review now.", "Review, please."
@@ -303,6 +303,7 @@ _REVIEW_ASK = re.compile(
 )
 _NOT_BLOCKING = re.compile(
     r"\b(?:no|non|not|zero|nothing|without)[\s-]+(?:\w+\s+)?(?:blocking|blocked|blockers?)\b"
+    r"|\bno (?:further |more )?(?:changes?|fix(?:es)?) (?:requested|needed)\b"
     # An empty blocker summary: "Blocking: none.", "Blockers - n/a".
     r"|\b(?:blocking|blockers?)(?:\s+issues?)?(?:\s*[:=\-\u2013\u2014])?\s*(?:none|nothing|n/a|0)"
     r"(?=\s*(?:[.;,!?)\n]|$))",

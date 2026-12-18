@@ -1845,6 +1845,8 @@ async def test_review_relays_ask_for_action_only_when_there_is_some(
         ("worker", "I didn't change anything \u2013 Ready for re-review", "review"),
         ("worker", "I didn't change anything - ready for re-review", "review"),
         ("the_reviewer", "Blocking: none. LGTM.", "info"),
+        ("worker", "Ready for your review.", "review"),
+        ("the_reviewer", "Approved. No changes requested.", "info"),
         ("the_reviewer", "Blocking: none. One blocking finding: the retry loops.", "address"),
         ("the_reviewer", "Blocking: none of the retry paths back off.", "address"),
         ("the_reviewer", "Blocking: nothing retries after a 503.", "address"),
