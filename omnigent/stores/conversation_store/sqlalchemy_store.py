@@ -9154,6 +9154,10 @@ class SqlAlchemyConversationStore(ConversationStore):
         ``conversation_id``. The public method generates a fresh id; this seam
         lets a subclass inject one (MAS's WHS-homed store injects the WHS node id
         so a forked session keeps a single identity across storage backends)."""
+        from omnigent.server.feature_flags import bounded_fork_copy_enabled
+
+        # Paging adds reads and commits per page, so it waits for its own gate.
+        bounded_copy = bounded_fork_copy_enabled()
         now = now_epoch()
         new_conv_id = conversation_id
         creating_clone = cloned_agent_bundle_location is not None
@@ -9308,7 +9312,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             # Copy through the tail as of now, so items appended while the chunks
             # copy stay with the source.
             copy_through = cutoff_position
-            if copy_items and copy_through is None:
+            if copy_items and copy_through is None and bounded_copy:
                 copy_through = (
                     source.next_position - 1
                     if source.next_position is not None
@@ -9730,9 +9734,35 @@ class SqlAlchemyConversationStore(ConversationStore):
                 raise LookupError(f"conversation not found: {source_conversation_id!r}")
             new_conv = SqlConversation(**new_conv_values)
             session.add(new_conv)
+            if whole_copy_rows:
+                # Flush the parent conversation before the item copies so the
+                # parent-before-items write order holds regardless of autoflush.
+                session.flush()
+                insert_item_chunk(session, whole_copy_rows, whole_copy_fts_rows)
             if fork_labels:
                 _upsert_labels(session, new_conv_id, fork_labels, now)
             return new_conv
+
+        # Off, the whole history rides the publish transaction, as before.
+        whole_copy_rows: list[dict[str, Any]] = []
+        whole_copy_fts_rows: list[tuple[str, str, str]] = []
+
+        def copy_items_whole() -> int:
+            """Read the whole history in one read and prepare it for the publish."""
+            if not copy_items:
+                return 0
+            with self._conv_session("read_fork_source_items") as read_sess:
+                source_items = (
+                    read_sess.execute(
+                        source_items_query(read_sess).order_by(SqlConversationItem.position)
+                    )
+                    .scalars()
+                    .all()
+                )
+                rows, fts_rows = prepare_chunk(read_sess, source_items, 0)
+            whole_copy_rows.extend(rows)
+            whole_copy_fts_rows.extend(fts_rows)
+            return len(source_items)
 
         # Exactly what this attempt staged, so cleanup never touches another writer's rows.
         staged_item_keys: list[tuple[str, int]] = []
@@ -9753,8 +9783,9 @@ class SqlAlchemyConversationStore(ConversationStore):
                 SqlConversationItem.workspace_id == current_workspace_id(),
                 SqlConversationItem.conversation_id == source_conversation_id,
                 SqlConversationItem.response_id != PENDING_INPUT_RESPONSE_ID,
-                SqlConversationItem.position <= cast(int, copy_through),
             )
+            if copy_through is not None:
+                query = query.where(SqlConversationItem.position <= copy_through)
             if read_sess.get_bind().dialect.driver == "mysqldb":
                 # mysqlclient's buffered cursor holds the whole native result while it
                 # builds the rows; streamed, a read peaks at its own size.
@@ -9848,7 +9879,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         try:
             # The clone copies its items at dense positions 0..N-1, so its position
             # allocator starts at N, not at the source row's counter.
-            new_conv_values["next_position"] = copy_items_in_chunks()
+            new_conv_values["next_position"] = (
+                copy_items_in_chunks() if bounded_copy else copy_items_whole()
+            )
             if journal_through == []:
                 copy_journal = False
             if copy_journal:
@@ -10377,7 +10410,9 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
             )
 
-        for keys in batched(item_keys, _item_key_batch_size(self._conv_engine.dialect.name)):
+        # Primary-key order within the fixed workspace and conversation: (id, created_at).
+        ordered_keys = sorted(item_keys)
+        for keys in batched(ordered_keys, _item_key_batch_size(self._conv_engine.dialect.name)):
             run_write_transaction(
                 self._conv_session_immediate,
                 "discard_fork_item_chunk",

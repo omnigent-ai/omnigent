@@ -80,6 +80,12 @@ class _CommitSerializationFailure(Exception):
     sqlstate = "40001"
 
 
+@pytest.fixture(autouse=True)
+def bounded_fork_copy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fork with paging on; the off-path test turns it back off."""
+    monkeypatch.setattr("omnigent.server.feature_flags.bounded_fork_copy_enabled", lambda: True)
+
+
 class _RetryOnceMaker:
     """Wrap a real maker and inject one failure before its first commit."""
 
@@ -6998,6 +7004,51 @@ def _search_rows(store: SqlAlchemyConversationStore, conversation_ids: list[str]
             ),
             {f"id{index}": value for index, value in enumerate(conversation_ids)},
         ).scalar_one()
+
+
+def test_fork_with_paging_off_reads_once_and_publishes_with_its_items(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Off, a fork reads its history once and commits it with the fork, as before."""
+    import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
+
+    monkeypatch.setattr("omnigent.server.feature_flags.bounded_fork_copy_enabled", lambda: False)
+    monkeypatch.setattr(store_mod, "_FORK_COPY_CHUNK_SIZE", 2)
+    source = conversation_store.create_conversation()
+    conversation_store.append(source.id, [_user_message(f"item {index}") for index in range(5)])
+    engine = conversation_store._conv_engine
+    inserted_per_commit: list[set[str]] = [set()]
+
+    def note_insert(conn, cursor, statement, parameters, context, executemany) -> None:
+        match = re.match(r"\s*INSERT INTO (\w+)", statement, re.IGNORECASE)
+        if match:
+            inserted_per_commit[-1].add(match[1])
+
+    def next_commit(conn) -> None:
+        inserted_per_commit.append(set())
+
+    event.listen(engine, "after_cursor_execute", note_insert)
+    event.listen(engine, "commit", next_commit)
+    try:
+        with recorded_statements(engines=[engine]) as statements:
+            fork = conversation_store.fork_conversation(source.id)
+    finally:
+        event.remove(engine, "after_cursor_execute", note_insert)
+        event.remove(engine, "commit", next_commit)
+
+    history_reads = [
+        s
+        for s in statements
+        if s.lstrip().startswith("SELECT conversation_items.")
+        and "conversation_items.response_id !=" in s
+    ]
+    assert len(history_reads) == 1
+    assert "LIMIT" not in history_reads[0]
+    assert not [s for s in statements if "conversation_items.position = " in s]
+    item_commits = [tables for tables in inserted_per_commit if "conversation_items" in tables]
+    assert len(item_commits) == 1 and "conversations" in item_commits[0]
+    assert _stored_positions(conversation_store, fork.id) == list(range(5))
 
 
 def test_fork_whose_cleanup_fails_stays_hidden_and_keeps_its_id(
