@@ -35,11 +35,13 @@ import subprocess
 import time
 import uuid
 from collections.abc import Callable
+from pathlib import Path
 
 import httpx
 import pytest
 from playwright.sync_api import Page, expect
 
+from tests._helpers.polling import poll_until
 from tests.e2e.conftest import get_mock_requests
 from tests.e2e_ui.conftest import _server_state, reset_mock_llm, set_fallback_mock_llm
 
@@ -841,8 +843,16 @@ def test_native_claude_lost_message_does_not_duplicate_the_next_one(
         _send(page, _turn_prompt(2, lost_marker, lost_token))
     assert posted.value.ok, f"the frozen-TUI message was refused: {posted.value.status}"
     expect(page.locator(_USER, has_text=lost_marker)).to_have_count(1)
+    # Persistence precedes the runner's paste/submit. Kill only after the frozen
+    # TUI's blind submit has returned, leaving an accepted but unrecorded message.
+    server_log = Path(str(_server_state["server_process_log"]))
+    dispatch_message = f"Claude Code terminal message dispatched for session={session_id}"
+    poll_until(
+        lambda: server_log.read_text().count(dispatch_message) >= 2,
+        timeout_s=_QUEUED_INPUT_TIMEOUT_S,
+    )
     _wait_for_queued_input(page, base_url, session_id, lost_marker)
-    _log.info("server holds the lost message as a queued input")
+    _log.info("runner accepted the lost message; the server still holds its queued input")
 
     # The host goes away: Claude Code, its tmux server, and the runner all die.
     _signal_each(pane_pids, signal.SIGKILL)
