@@ -3,7 +3,7 @@
   "app": {"id": "preview-overview", "name": "Sample overview"},
   "capabilities": ["tickets.read"],
   "tickets": {
-    "stages": [{"id": "open", "name": "Open"}, {"id": "working", "name": "Working"}, {"id": "done", "name": "Done", "outcome": "done"}],
+    "stages": [{"id": "open", "name": "Open"}, {"id": "in_progress", "name": "Working"}, {"id": "done", "name": "Done", "outcome": "done"}],
     "items": []
   }
 }

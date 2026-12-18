@@ -1,7 +1,8 @@
-"""The Factory Home starter page, run under Node against a small fake DOM and a fake SDK client.
+"""The Factory Home starter page, run under Node against a fake DOM and manual clock, with the real
+SDK runtime and the preview's stand-in host behind it (over a MessageChannel).
 
-The page's states (populated, empty project, empty section, quiet retry, error by code, shown
-again) are checked on the rendered text and on which timers the page arms."""
+Request budgets, pagination, visibility and errors therefore come from the SDK and the host, not
+from replacements in the harness."""
 
 from __future__ import annotations
 
@@ -15,154 +16,209 @@ import pytest
 
 from omnigent.spec.skill_sources import framework_skills
 from omnigent.spec.types import AgentSpec, ToolGroupsConfig
+from tests.spaces.test_space_preview import _context, _render
 
 SKILL_DIR = Path(__file__).resolve().parents[2] / "omnigent" / "resources" / "skills" / "space"
+SCRIPTS_DIR = SKILL_DIR / "scripts"
 PAGE = SKILL_DIR / "references" / "project-overview-page.html"
 KIT_CSS = (
     Path(__file__).resolve().parents[2] / "web" / "src" / "spaces" / "sdk" / "spaceDesignKit.ts"
 )
-
 HARNESS = Path(__file__).resolve().parent / "project_overview_harness.cjs"
 
 STAGES = [
-    {"id": "open", "name": "Open", "count": 1},
-    {"id": "working", "name": "Working", "count": 2},
-    {"id": "done", "name": "Done", "outcome": "done", "count": 1},
+    {"id": "open", "name": "Open"},
+    {"id": "in_progress", "name": "Working"},
+    {"id": "review", "name": "Review"},
+    {"id": "done", "name": "Done", "outcome": "done"},
 ]
 
 
-def _page_script() -> str:
-    match = re.search(r"<script>(.*)</script>", PAGE.read_text(), re.DOTALL)
-    assert match is not None
-    return match.group(1)
+def _seed(items: list[dict], stages: list[dict] | None = None, **extra: object) -> dict:
+    return {
+        "capabilities": ["tickets.read"],
+        "tickets": {"stages": stages or STAGES, "items": items},
+        **extra,
+    }
 
 
-def _run(tmp_path: Path, scenario: dict) -> dict[str, dict]:
+def _ticket(stage: str, title: str, **fields: object) -> dict:
+    return {"stageId": stage, "title": title, **fields}
+
+
+def _run(
+    tmp_path: Path,
+    seed: dict,
+    actions: list | None = None,
+    legacy: bool = False,
+    page_text: str | None = None,
+    failures: list | None = None,
+) -> dict:
     node = shutil.which("node")
     if node is None:
         pytest.skip("node is needed to run the starter page's script")
-    (tmp_path / "page.js").write_text(_page_script())
+    assets = _render()
+    scenario = {
+        "scriptsDir": str(SCRIPTS_DIR),
+        "contract": json.loads(assets["frame_contract.json"]),
+        "runtime": assets["sdk_runtime.js"],
+        "context": _context(seed),
+        "seed": seed,
+        "page": str(tmp_path / "page.js"),
+        "actions": actions or [],
+        "legacyHost": legacy,
+        "failures": failures or [],
+    }
+    match = re.search(r"<script>(.*)</script>", page_text or PAGE.read_text(), re.DOTALL)
+    assert match is not None
+    (tmp_path / "page.js").write_text(match.group(1))
     (tmp_path / "scenario.json").write_text(json.dumps(scenario))
     result = subprocess.run(
-        [node, str(HARNESS), "page.js", "scenario.json"],
-        cwd=tmp_path,
+        [node, str(HARNESS), str(tmp_path / "scenario.json")],
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=90,
         check=True,
     )
     return {step["label"]: step for step in json.loads(result.stdout)}
 
 
-def test_a_populated_board_shows_counts_and_the_configured_sections(tmp_path: Path) -> None:
+def test_a_populated_board_shows_counts_sections_and_review_tickets(tmp_path: Path) -> None:
     items = [
-        {"stageId": "working", "title": "Sample task one", "needsInput": True},
-        {"stageId": "working", "title": "Sample task two"},
-        {"stageId": "done", "title": "Sample shipped", "ago": 3600},
+        _ticket("in_progress", "Sample task one", needsInput=True),
+        _ticket("review", "Sample in review"),
+        _ticket("done", "Sample shipped", updatedAgoSeconds=3600),
     ]
-    seen = _run(tmp_path, {"reads": [{"stages": STAGES}], "items": items})["first"]
-    assert seen["tiles"] == 3
-    assert seen["sections"] >= 4
+    seen = _run(tmp_path, _seed(items))["first"]
+    assert seen["tiles"] == ["0 Open", "1 Working", "1 Review", "1 Done"]
     for expected in (
         "Needs you",
-        "In progress",
-        "Shipped this week",
         "Sample task one",
         "Question open",
+        "Sample in review",
+        "Sample shipped",
     ):
         assert expected in seen["text"], expected
     assert not seen["skeleton"]
     assert seen["timers"] == 1  # the next refresh is armed
 
 
-def test_an_empty_section_says_so_and_never_leaves_a_bare_heading(tmp_path: Path) -> None:
-    items = [{"stageId": "working", "title": "Sample task"}]
-    seen = _run(tmp_path, {"reads": [{"stages": STAGES}], "items": items})["first"]
-    assert "You're all caught up" in seen["text"]
-    assert "Nothing shipped this week" in seen["text"]
+def test_empty_sections_unsupported_pages_and_empty_projects_render_their_own_state(
+    tmp_path: Path,
+) -> None:
+    quiet = _run(tmp_path, _seed([_ticket("in_progress", "Sample task")]))["first"]
+    assert "You're all caught up" in quiet["text"] and "Nothing shipped this week" in quiet["text"]
+    empty = _run(tmp_path, _seed([]))["first"]
+    assert "Your board is empty" in empty["text"] and "Ask the Lead in chat" in empty["text"]
+    assert empty["sections"] == 0
+    outside = _run(tmp_path, _seed([_ticket("open", "Sample")], ticketsAvailable=False))["first"]
+    assert "Open this on the project's Home tab" in outside["text"]
+    assert outside["timers"] == 0
 
 
-def test_an_empty_project_shows_the_first_run_guide(tmp_path: Path) -> None:
-    empty = [{**stage, "count": 0} for stage in STAGES]
-    seen = _run(tmp_path, {"reads": [{"stages": empty}]})["first"]
-    assert "Your board is empty" in seen["text"]
-    assert "Ask the Lead in chat" in seen["text"]
-    assert seen["sections"] == 0
+def test_a_board_with_nine_queried_stages_loads_within_the_request_budget(tmp_path: Path) -> None:
+    stages = [{"id": f"s{n}", "name": f"Stage {n}"} for n in range(8)]
+    stages.append({"id": "done", "name": "Done", "outcome": "done"})
+    items = [_ticket(f"s{n}", f"Sample ticket {n}") for n in range(8)]
+    seed = _seed(items, stages)
+    # Every stage is queried, as on a large board.
+    page = PAGE.read_text().replace('stages: ["Working", "Review"]', 'stages: "all"')
+    assert page != PAGE.read_text()
+    seen = _run(tmp_path, seed, page_text=page)["first"]
+    assert "Couldn't reach" not in seen["text"] and not seen["skeleton"]
+    assert len(seen["tiles"]) == 9
+    assert "Sample ticket 0" in seen["text"]
+    assert seen["reads"] == 10  # the summary and nine stage lists
+
+
+def test_a_match_beyond_the_first_page_is_never_reported_as_all_clear(tmp_path: Path) -> None:
+    # 51 tickets, newest created first: the only open question is the oldest-created one.
+    items = [_ticket("open", f"Sample ticket {n}") for n in range(50)]
+    items.append(_ticket("open", "Sample old question", needsInput=True))
+    seen = _run(tmp_path, _seed(items), [{"click": "Check older tickets"}])
+    first = seen["first"]
+    assert "You're all caught up" not in first["text"]
+    assert "No match in the newest 50 tickets" in first["text"]
+    assert "Check older tickets" in first["text"]
+    after = seen["click#0"]
+    assert "Sample old question" in after["text"] and "No match in the newest" not in after["text"]
+    assert after["reads"] > first["reads"]  # one more page read, only because the viewer asked
+
+
+def test_a_recently_updated_old_ticket_beyond_the_first_page_can_be_found(tmp_path: Path) -> None:
+    items = [
+        _ticket("done", f"Sample finished {n}", updatedAgoSeconds=86400 * 30) for n in range(50)
+    ]
+    items.append(_ticket("done", "Sample old but touched today", updatedAgoSeconds=60))
+    seen = _run(tmp_path, _seed(items), [{"click": "Check older tickets"}])
+    assert "Nothing shipped this week" not in seen["first"]["text"]
+    assert "Sample old but touched today" in seen["click#0"]["text"]
 
 
 def test_a_read_refused_while_hidden_waits_quietly_then_loads(tmp_path: Path) -> None:
-    unavailable = {"error": "UNAVAILABLE"}
+    unavailable = {"method": "tickets.v1.summary", "code": "UNAVAILABLE", "count": 2}
     result = _run(
         tmp_path,
-        {
-            "reads": [unavailable, unavailable, {"stages": STAGES}],
-            "items": [{"stageId": "working", "title": "Sample task"}],
-            "actions": ["fire", "fire"],
-        },
+        _seed([_ticket("in_progress", "Sample task")]),
+        ["fire", "fire"],
+        legacy=True,
+        failures=[unavailable],
     )
-    assert result["first"]["skeleton"] and "Couldn't" not in result["first"]["text"]
-    assert result["fire#0"]["skeleton"] and "Couldn't" not in result["fire#0"]["text"]
+    assert result["first"]["skeleton"] or "Sample task" in result["first"]["text"]
+    assert "Couldn't" not in result["first"]["text"] and "Couldn't" not in result["fire#0"]["text"]
     assert "Sample task" in result["fire#1"]["text"]
-    assert result["first"]["timers"] == 1  # a failed first read still retries
+    assert result["first"]["timers"] == 1  # a failed or finished first read arms the next one
 
 
 def test_repeated_failures_say_the_board_could_not_be_reached_without_naming_a_cause(
     tmp_path: Path,
 ) -> None:
-    seen = _run(
+    failing = {"method": "tickets.v1.summary", "code": "UNAVAILABLE", "count": 9}
+    result = _run(
         tmp_path,
-        {"reads": [{"error": "network"}], "actions": ["fire", "fire"]},
+        _seed([_ticket("open", "Sample")]),
+        ["fire", "fire", "fire"],
+        legacy=True,
+        failures=[failing],
     )
-    final = seen["fire#1"]
-    assert "Couldn't reach the board" in final["text"]
-    assert "Try again" in final["text"]
-    assert "Home tab" not in final["text"]
+    final = result["fire#2"]
+    assert "Couldn't reach the board" in final["text"] and "Try again" in final["text"]
+    assert "Home tab" not in final["text"] and "hidden" not in final["text"]
     assert final["timers"] == 1
 
 
 def test_a_declined_prompt_offers_to_ask_again_and_stops_polling(tmp_path: Path) -> None:
-    seen = _run(tmp_path, {"reads": [{"error": "PERMISSION_DENIED"}]})["first"]
+    seen = _run(tmp_path, _seed([_ticket("open", "Sample")], ticketConsent="denied"))["first"]
     assert "needs your OK" in seen["text"] and "Ask again" in seen["text"]
     assert seen["timers"] == 0
 
 
-def test_a_page_outside_a_project_home_explains_itself(tmp_path: Path) -> None:
-    seen = _run(tmp_path, {"reads": [{"stages": STAGES}], "canRead": False})["first"]
-    assert "Open this on the project's Home tab" in seen["text"]
-    assert seen["timers"] == 0
-
-
-def test_showing_the_page_again_reads_after_a_failure(tmp_path: Path) -> None:
-    result = _run(
-        tmp_path,
-        {
-            "reads": [{"error": "UNAVAILABLE"}, {"stages": STAGES}],
-            "items": [{"stageId": "working", "title": "Sample task"}],
-            "actions": ["hide", "show"],
-        },
-    )
-    assert result["first"]["skeleton"]
-    assert "Sample task" in result["show#1"]["text"]
-
-
-def test_with_the_visibility_api_a_hidden_page_reads_nothing_and_a_shown_one_reads_at_once(
+def test_with_the_visibility_api_a_hidden_page_reads_nothing_and_a_shown_one_reads_again(
     tmp_path: Path,
 ) -> None:
     result = _run(
         tmp_path,
-        {
-            "visibilityApi": True,
-            "reads": [{"stages": STAGES}],
-            "items": [{"stageId": "working", "title": "Sample task"}],
-            "actions": ["hostHide", "fire", "hostShow"],
-        },
+        _seed([_ticket("in_progress", "Sample task")]),
+        [
+            "hostHide",
+            "fire",
+            {"host": {"hidden": False}},
+            "fire",
+        ],
     )
-    assert result["first"]["timers"] == 1
-    assert result["hostHide#0"]["timers"] == 1  # armed before hiding; it fires and stays quiet
+    first = result["first"]
+    assert "Sample task" in first["text"] and first["reads"] >= 2
+    hidden = result["hostHide#0"]
+    assert hidden["reads"] == first["reads"] and hidden["text"] == first["text"]
     quiet = result["fire#1"]
-    assert quiet["timers"] == 0 and "Couldn't" not in quiet["text"]
-    assert result["reads"]["count"] == 1  # nothing was read while hidden
-    assert result["hostShow#2"]["timers"] == 1  # shown: read again, refresh armed
+    assert (
+        quiet["reads"] == first["reads"]
+        and quiet["timers"] == 0
+        and "Couldn't" not in quiet["text"]
+    )
+    shown = result["host#2"]
+    assert shown["reads"] > first["reads"], "showing the page reads again"
+    assert "Sample task" in shown["text"] and shown["timers"] == 1
 
 
 def test_a_page_hidden_from_the_start_waits_without_an_error_and_reads_when_shown(
@@ -170,31 +226,26 @@ def test_a_page_hidden_from_the_start_waits_without_an_error_and_reads_when_show
 ) -> None:
     result = _run(
         tmp_path,
-        {
-            "visibilityApi": True,
-            "startHidden": True,
-            "reads": [{"stages": STAGES}],
-            "items": [{"stageId": "working", "title": "Sample task"}],
-            "actions": ["hostShow"],
-        },
+        _seed([_ticket("in_progress", "Sample task")], hidden=True),
+        [{"host": {"hidden": False}}],
     )
-    assert result["first"]["skeleton"] and result["first"]["timers"] == 0
+    assert result["first"]["skeleton"] and result["first"]["reads"] == 0
     assert "Couldn't" not in result["first"]["text"]
-    assert result["reads"]["count"] == 1  # the only read happened on show
-    assert "Sample task" in result["hostShow#0"]["text"]
+    assert "Sample task" in result["host#0"]["text"]
 
 
-def test_without_the_visibility_api_the_page_falls_back_to_the_backoff(tmp_path: Path) -> None:
+def test_without_the_visibility_api_a_failed_read_recovers_when_the_document_is_shown(
+    tmp_path: Path,
+) -> None:
+    failing = {"method": "tickets.v1.summary", "code": "UNAVAILABLE", "count": 1}
     result = _run(
         tmp_path,
-        {
-            "reads": [{"error": "UNAVAILABLE"}, {"stages": STAGES}],
-            "items": [{"stageId": "working", "title": "Sample task"}],
-            "actions": ["fire"],
-        },
+        _seed([_ticket("in_progress", "Sample task")]),
+        ["hide", "show"],
+        legacy=True,
+        failures=[failing],
     )
-    assert result["first"]["timers"] == 1
-    assert "Sample task" in result["fire#0"]["text"]
+    assert "Sample task" in result["show#1"]["text"]
 
 
 def test_the_starter_page_uses_only_design_kit_classes_beyond_its_own() -> None:

@@ -114,7 +114,8 @@ A JSON object. Every field is optional; defaults in brackets.
 - `tickets`: `{"stages": [{"id", "name", "outcome"}], "items": [...]}`, which turns on `client.tickets`
   (`canRead`). Each item has `stageId`, `title` and optionally `id`, `number`, `needsInput`,
   `assignee` (`{"id", "name"}`), `ownedByViewer` and `updatedAgoSeconds` (age, so the page's
-  "2 h ago" stays stable). Counts and pages come from the items, newest first. Also
+  "2 h ago" stays stable) and `createdAgoSeconds` (creation order; seed order stands in for it).
+  Counts and pages come from the items, newest created first like the server, at most 50 a page. Also
   `ticketsAvailable` (defaults to true when `tickets` is present), `ticketProjectsAvailable`,
   `ticketConsent: "denied"` (reads fail `PERMISSION_DENIED`) and `hidden: true` (the space starts off
   screen). `references/project-overview-page.html` runs against this.

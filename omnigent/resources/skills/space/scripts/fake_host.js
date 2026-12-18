@@ -8,6 +8,8 @@
   // Keys come from callers (collection names, idempotency keys, action names), so the maps have no
   // prototype: a key such as "constructor" is an ordinary entry, not an inherited property.
   var PAGE_LIMIT = 100;
+  // Tickets come 50 at most per page, as from the server.
+  var TICKET_PAGE_LIMIT = 50;
   function table() {
     return Object.create(null);
   }
@@ -385,8 +387,12 @@
       out.ownerKey = out.ownerKey || null;
       out.updatedAt = stamp - (out.updatedAgoSeconds || 0);
       delete out.updatedAgoSeconds;
+      // Pages are newest-created first, as the server's are; seed order stands in for creation
+      // order unless an item gives createdAgoSeconds.
+      out.createdOrder = out.createdAgoSeconds === undefined ? index : out.createdAgoSeconds;
+      delete out.createdAgoSeconds;
       return out;
-    }).sort(function (a, b) { return b.updatedAt - a.updatedAt; });
+    }).sort(function (a, b) { return a.createdOrder - b.createdOrder; });
     if (method === 'tickets.v1.summary') {
       return { result: { stages: (seeded.stages || []).map(function (stage) {
         return {
@@ -398,9 +404,14 @@
     }
     var matching = items.filter(function (item) { return !params.stageId || item.stageId === params.stageId; });
     var start = params.cursor ? Number(params.cursor) : 0;
-    var limit = params.limit || PAGE_LIMIT;
+    var limit = Math.min(params.limit || TICKET_PAGE_LIMIT, TICKET_PAGE_LIMIT);
     var next = start + limit < matching.length ? String(start + limit) : null;
-    return { result: { items: matching.slice(start, start + limit), nextCursor: next } };
+    var page = matching.slice(start, start + limit).map(function (item) {
+      var out = clone(item);
+      delete out.createdOrder;
+      return out;
+    });
+    return { result: { items: page, nextCursor: next } };
   }
 
   function writeOrRead(method, params) {

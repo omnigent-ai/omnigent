@@ -1006,7 +1006,12 @@ def test_seeded_tickets_are_counted_paged_and_refused_while_hidden(tmp_path: Pat
     seed = json.loads((SCRIPTS_DIR / "starter-seed.json").read_text())
     node_steps = [
         {"request": {"method": "tickets.v1.summary"}},
-        {"request": {"method": "tickets.v1.list", "params": {"stageId": "working", "limit": 1}}},
+        {
+            "request": {
+                "method": "tickets.v1.list",
+                "params": {"stageId": "in_progress", "limit": 1},
+            }
+        },
         {"control": "hidden", "hidden": True},
         {"request": {"method": "tickets.v1.summary"}},
         {"control": "hidden", "hidden": False},
@@ -1034,7 +1039,7 @@ def test_seeded_tickets_are_counted_paged_and_refused_while_hidden(tmp_path: Pat
     assert outcome["init"]["ticketsAvailable"] is True
     summary, page, refused, shown = outcome["responses"]
     counts = {stage["id"]: stage["count"] for stage in summary["result"]["stages"]}
-    assert counts == {"open": 2, "working": 2, "review": 1, "done": 2}
+    assert counts == {"open": 2, "in_progress": 2, "review": 1, "done": 2}
     assert len(page["result"]["items"]) == 1 and page["result"]["nextCursor"] == "1"
     assert refused["error"]["code"] == "UNAVAILABLE"
     assert shown["result"]["stages"]

@@ -81,6 +81,8 @@ How it behaves (keep this when you adapt it):
   .ov-empty { display: flex; align-items: center; gap: 1rem; padding: 0.9rem 1rem 1.1rem; border-top: 1px solid var(--omni-border); color: var(--omni-text-muted); }
   .ov-empty svg { width: 3.75rem; height: 3.75rem; flex: none; }
   .ov-empty p { margin: 0; }
+  .ov-empty .omni-button { margin-top: 0.6rem; }
+  .ov-older { padding: 0.65rem 1rem; border-top: 1px solid var(--omni-border); }
   .ov-empty strong { display: block; color: var(--omni-text); font-weight: 600; }
 
   .ov-first { display: flex; flex-direction: column; align-items: center; text-align: center; gap: 0.5rem; padding: 2.5rem 1.25rem; background: var(--omni-surface); border: 1px dashed var(--omni-border); border-radius: var(--omni-radius); }
@@ -131,7 +133,9 @@ How it behaves (keep this when you adapt it):
      tone     "warning" | "info" | "success" | "danger" | "" for the dot beside the heading.
      stages   which board stages to read: "open" (every stage that is not an end stage), "done"
               (end stages with outcome "done"), "all", or a list of stage names or ids,
-              for example ["Working", "In review"]. Names match without regard to case.
+              for example ["Working", "Review"]. Names match without regard to case. A Factory
+              project's default stages are Open (open), Working (in_progress), Review (review)
+              and Done (done).
      filter   keeps a ticket when it returns true (optional). Tickets have: id, number, title,
               stageId, needsInput, updatedAt (Unix seconds), assignee {id, name} or null,
               ownedByViewer, ownerKey. There are no labels (see the note at the top).
@@ -150,7 +154,7 @@ const SECTIONS = [
   },
   {
     title: "In progress", hint: "Being worked on now", tone: "info",
-    stages: ["Working", "In review"], skipShown: true, art: "tray",
+    stages: ["Working", "Review"], skipShown: true, art: "tray",
     empty: ["Nothing in progress", "Tickets show here while they are being worked on or reviewed."],
   },
   {
@@ -179,7 +183,8 @@ const FIRST_RUN = {
 const REFRESH_MS = 30000;      // re-read this often while the page is visible
 const RETRY_MS = [2000, 4000, 8000, 15000, 30000]; // after a failed read, in order
 const QUIET_FAILURES = 2;      // failed reads before the page says so (the Home tab may be off screen)
-const LIST_LIMIT = 50;         // tickets read per stage
+const LIST_LIMIT = 50;         // tickets per page; a page read is also the server's largest
+const READ_POOL = 3;           // stage reads in flight at once; the SDK allows 8 requests at a time
 
 /* ------------------------------------------------------------------------------------------
    Everything below is the page. Edit it only to change how the page behaves or looks.
@@ -198,6 +203,8 @@ const LIST_LIMIT = 50;         // tickets read per stage
   const hostVisibility = typeof client.ui.onVisibilityChange === "function";
   const isHidden = () => (hostVisibility ? !client.ui.visible : document.visibilityState !== "visible");
   const expanded = new Set();
+  const olderFailed = new Set();
+  let paging = false;
 
   /* ---- small helpers ---- */
   function h(tag, props, ...children) {
@@ -234,6 +241,7 @@ const LIST_LIMIT = 50;         // tickets read per stage
     tray: `<svg class="ov-art" viewBox="0 0 64 64" aria-hidden="true"><path class="fill" d="M10 34l7-16h30l7 16v12a4 4 0 0 1-4 4H14a4 4 0 0 1-4-4z"/><path class="line" d="M10 34l7-16h30l7 16v12a4 4 0 0 1-4 4H14a4 4 0 0 1-4-4z"/><path class="line" d="M10 34h14l3 6h10l3-6h14"/><path class="soft" d="M25 26h14M28 21h8"/></svg>`,
     spark: `<svg class="ov-art" viewBox="0 0 64 64" aria-hidden="true"><rect class="fill" x="12" y="30" width="40" height="22" rx="4"/><rect class="line" x="12" y="30" width="40" height="22" rx="4"/><path class="line" d="M32 30V52M12 40h40"/><path class="accent-line" d="M32 30c-8 0-12-4-9-8s9-1 9 8c0-9 6-12 9-8s-1 8-9 8z"/><path class="soft" d="M10 14l2 4M54 12l-2 4M32 6v4"/></svg>`,
     board: `<svg class="ov-art" viewBox="0 0 240 150" aria-hidden="true"><rect class="fill" x="14" y="16" width="212" height="118" rx="12"/><rect class="line" x="14" y="16" width="212" height="118" rx="12"/><path class="soft" d="M85 28v94M156 28v94"/><rect class="line" x="26" y="34" width="48" height="22" rx="5" stroke-dasharray="4 5"/><rect class="soft" x="97" y="34" width="48" height="22" rx="5" stroke-dasharray="4 5"/><rect class="soft" x="168" y="34" width="48" height="22" rx="5" stroke-dasharray="4 5"/><rect class="accent" x="26" y="64" width="48" height="22" rx="5" opacity="0.12"/><rect class="accent" x="26" y="92" width="30" height="22" rx="5" opacity="0.06"/><path class="accent-line" d="M44 45h12M50 39v12"/><circle class="accent" cx="198" cy="102" r="3"/><circle class="accent" cx="188" cy="102" r="3" opacity="0.5"/><circle class="accent" cx="178" cy="102" r="3" opacity="0.25"/></svg>`,
+    search: `<svg class="ov-art" viewBox="0 0 64 64" aria-hidden="true"><circle class="fill" cx="32" cy="32" r="26"/><circle class="line" cx="29" cy="29" r="11"/><path class="line" d="M37 37l10 10"/><path class="accent-line" d="M24 29h10"/></svg>`,
     plug: `<svg class="ov-art" viewBox="0 0 64 64" aria-hidden="true"><circle class="fill" cx="32" cy="32" r="26"/><path class="line" d="M24 26v-6M40 26v-6M20 26h24v6a12 12 0 0 1-24 0zM32 44v8"/><path class="accent-line" d="M46 14l4-4M52 22h5"/></svg>`,
     lock: `<svg class="ov-art" viewBox="0 0 64 64" aria-hidden="true"><circle class="fill" cx="32" cy="32" r="26"/><rect class="line" x="21" y="30" width="22" height="16" rx="3"/><path class="line" d="M25 30v-5a7 7 0 0 1 14 0v5"/><circle class="accent" cx="32" cy="38" r="2.5"/></svg>`,
   };
@@ -251,16 +259,30 @@ const LIST_LIMIT = 50;         // tickets read per stage
   async function readBoard() {
     const summary = await client.tickets.summary();
     const stages = summary.stages;
-    const needed = new Set();
-    for (const section of SECTIONS) stagesFor(section, stages).forEach((s) => needed.add(s.id));
+    const needed = [];
+    for (const section of SECTIONS) {
+      for (const stage of stagesFor(section, stages)) if (!needed.includes(stage.id)) needed.push(stage.id);
+    }
     const tickets = {};
-    const more = {};
-    await Promise.all([...needed].map(async (id) => {
-      const page = await client.tickets.list({ stageId: id, limit: LIST_LIMIT });
-      tickets[id] = page.items;
-      more[id] = page.nextCursor != null;
-    }));
-    return { stages, tickets, more, at: Date.now() / 1000 };
+    const cursors = {};
+    let next = 0;
+    let failed = false;
+    // A small pool, not one request per stage: the SDK refuses calls past its in-flight budget.
+    async function worker() {
+      while (!failed && next < needed.length) {
+        const id = needed[next++];
+        try {
+          const page = await client.tickets.list({ stageId: id, limit: LIST_LIMIT });
+          tickets[id] = page.items;
+          cursors[id] = page.nextCursor || null;
+        } catch (error) {
+          failed = true;
+          throw error;
+        }
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(READ_POOL, needed.length) }, worker));
+    return { stages, tickets, cursors, at: Date.now() / 1000 };
   }
 
   // Maps a failed read to what the page says. It never names a cause it cannot know.
@@ -332,8 +354,8 @@ const LIST_LIMIT = 50;         // tickets read per stage
 
   function shown() {
     if (isHidden()) return;
-    const stale = !board || Date.now() / 1000 - board.at > 5 || failures > 0;
-    if (stale) { failures = 0; load(); } else { render(); schedule(); }
+    failures = 0;
+    load(); // the SDK shares identical reads made within a few seconds
   }
   document.addEventListener("visibilitychange", shown);
   if (hostVisibility) client.ui.onVisibilityChange((visible) => { if (visible) shown(); });
@@ -388,13 +410,42 @@ const LIST_LIMIT = 50;         // tickets read per stage
     let truncated = false;
     for (const stage of stages) {
       for (const t of board.tickets[stage.id] || []) items.push({ t, stage });
-      if (board.more[stage.id]) truncated = true;
+      if (board.cursors[stage.id]) truncated = true;
     }
     items.sort((a, b) => b.t.updatedAt - a.t.updatedAt);
     if (section.recentDays) items = items.filter((x) => x.t.updatedAt >= now - section.recentDays * 86400);
     if (section.filter) items = items.filter((x) => section.filter(x.t));
     if (section.skipShown) items = items.filter((x) => !shown.has(x.t.id));
     return { items, truncated };
+  }
+
+  // One more page for each of the section's stages that has one, only when the viewer asks.
+  async function loadOlder(index) {
+    if (paging || !board) return;
+    const current = board;
+    paging = true;
+    olderFailed.delete(index);
+    render();
+    try {
+      for (const stage of stagesFor(SECTIONS[index], current.stages)) {
+        const cursor = current.cursors[stage.id];
+        if (!cursor) continue;
+        const page = await client.tickets.list({ stageId: stage.id, limit: LIST_LIMIT, cursor });
+        current.tickets[stage.id] = (current.tickets[stage.id] || []).concat(page.items);
+        current.cursors[stage.id] = page.nextCursor || null;
+      }
+      expanded.add(index);
+    } catch (error) {
+      olderFailed.add(index);
+    } finally {
+      paging = false;
+      render();
+    }
+  }
+
+  function olderButton(index) {
+    return h("button", { type: "button", class: "omni-button omni-button--secondary", disabled: paging, onclick: () => loadOlder(index) },
+      olderFailed.has(index) ? "Couldn't load, try again" : paging ? "Checking…" : "Check older tickets");
   }
 
   function sectionCard(section, shown, index) {
@@ -411,13 +462,19 @@ const LIST_LIMIT = 50;         // tickets read per stage
       section.hint && h("span", { class: "ov-hint" }, section.hint));
     let body;
     if (items.length === 0) {
-      const [headline, sentence] = section.empty || ["Nothing here", ""];
-      body = h("div", { class: "ov-empty" }, svg(ART[section.art] || ART.tray), h("p", {}, h("strong", {}, headline), sentence));
+      // Only the newest tickets were read when more remain, so an empty list is not "nothing".
+      const [headline, sentence] = truncated
+        ? ["No match in the newest " + LIST_LIMIT + " tickets", "Older tickets may still match."]
+        : section.empty || ["Nothing here", ""];
+      body = h("div", { class: "ov-empty" }, svg(truncated ? ART.search : ART[section.art] || ART.tray),
+        h("div", {}, h("p", {}, h("strong", {}, headline), sentence), truncated && olderButton(index)));
     } else {
       body = [
         h("ul", { class: "ov-rows" }, visible.map((x) => ticketRow(x.t, section.stages === "open" || section.stages === "all" ? x.stage : null))),
-        items.length > limit && h("button", { type: "button", class: "ov-more", onclick: () => { open ? expanded.delete(index) : expanded.add(index); render(); } },
-          open ? "Show fewer" : "Show " + (items.length - limit) + " more"),
+        !open && items.length > limit && h("button", { type: "button", class: "ov-more", onclick: () => { expanded.add(index); render(); } },
+          "Show " + (items.length - limit) + " more"),
+        (open || items.length <= limit) && truncated && h("div", { class: "ov-older" }, olderButton(index)),
+        open && !truncated && items.length > limit && h("button", { type: "button", class: "ov-more", onclick: () => { expanded.delete(index); render(); } }, "Show fewer"),
       ];
     }
     return h("section", { class: "ov-section", "aria-labelledby": id }, head, body);

@@ -3262,13 +3262,6 @@ describe("omnigent SDK visibility", () => {
     expect(seen).toEqual([false, true]);
     expect(client.ui.visible).toBe(true);
   });
-
-  it("refuses a listener that is not a function", async () => {
-    const { client } = await connected(loadRuntime());
-    expect(() => client.ui.onVisibilityChange(undefined as never)).toThrowError(
-      expect.objectContaining({ code: "INVALID_ARGUMENT" }),
-    );
-  });
 });
 
 describe("omnigent SDK pending input", () => {

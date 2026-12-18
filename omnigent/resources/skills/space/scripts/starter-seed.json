@@ -6,13 +6,13 @@
   "tickets": {
     "stages": [
       {"id": "open", "name": "Open"},
-      {"id": "working", "name": "Working"},
-      {"id": "review", "name": "In review"},
+      {"id": "in_progress", "name": "Working"},
+      {"id": "review", "name": "Review"},
       {"id": "done", "name": "Done", "outcome": "done"}
     ],
     "items": [
-      {"stageId": "working", "title": "Add retry to the sample importer", "needsInput": true, "assignee": {"id": "r1", "name": "Builder"}, "ownedByViewer": true, "updatedAgoSeconds": 600},
-      {"stageId": "working", "title": "Draft the sample onboarding guide", "assignee": {"id": "r2", "name": "Writer"}, "updatedAgoSeconds": 5400},
+      {"stageId": "in_progress", "title": "Add retry to the sample importer", "needsInput": true, "assignee": {"id": "r1", "name": "Builder"}, "ownedByViewer": true, "updatedAgoSeconds": 600},
+      {"stageId": "in_progress", "title": "Draft the sample onboarding guide", "assignee": {"id": "r2", "name": "Writer"}, "updatedAgoSeconds": 5400},
       {"stageId": "review", "title": "Rename the sample config keys", "assignee": {"id": "r3", "name": "Reviewer"}, "updatedAgoSeconds": 86400},
       {"stageId": "open", "title": "Investigate slow sample export", "updatedAgoSeconds": 172800},
       {"stageId": "open", "title": "Sample dashboard colours", "needsInput": true, "updatedAgoSeconds": 7200},
