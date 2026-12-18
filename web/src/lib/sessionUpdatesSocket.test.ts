@@ -884,13 +884,24 @@ describe("sharing the updates socket between tabs", () => {
     const root = latestWs();
     expect(new URL(root.url).pathname).toBe("/v1/factory/updates");
     root.open();
+    root.close(1006);
     leave();
-    const close = showFactoryProject("second");
-    vi.advanceTimersByTime(500);
-    expect(root.closeCount).toBe(1);
-    expect(new URL(latestWs().url).pathname).toBe("/v1/projects/second/factory/updates");
+    const leaveSecond = showFactoryProject("second");
+    vi.advanceTimersByTime(499);
+    expect(latestWs()).toBe(root);
+    vi.advanceTimersByTime(1);
+    const second = latestWs();
+    expect(new URL(second.url).pathname).toBe("/v1/projects/second/factory/updates");
+
+    second.close(1013, '{"code":"rate_limited","limit":"ws_connect","retry_after_s":8}');
+    leaveSecond();
+    const leaveThird = showFactoryProject("third");
+    vi.advanceTimersByTime(7_999);
+    expect(latestWs()).toBe(second);
+    vi.advanceTimersByTime(1 + 8_000 * RATE_LIMIT_WAIT_JITTER);
+    expect(new URL(latestWs().url).pathname).toBe("/v1/projects/third/factory/updates");
     unwatch();
-    close();
+    leaveThird();
   });
 
   it("gives the Factory socket the same late join, in a group of its own", async () => {
