@@ -2038,15 +2038,15 @@ class TerminalInstance:
                 ]
             )
         if self.name == "claude":
-            # Count writes from launch. The bridge accounts for its own writes in
-            # the same tmux command sequence. Interactive clients can type directly.
+            # Control clients type through send-keys. Only a TTY can bypass the input hooks.
             count_write = 'set-option -gF @other_writes "#{e|+:#{@other_writes},1}"'
+            count_tty_attach = f"if-shell -F '#{{client_control_mode}}' '' '{count_write}'"
             option_commands.extend(
                 [
                     ["set-option", "-g", "@other_writes", "0"],
                     ["set-hook", "-g", "after-send-keys", count_write],
                     ["set-hook", "-g", "after-paste-buffer", count_write],
-                    ["set-hook", "-g", "client-attached[1]", count_write],
+                    ["set-hook", "-g", "client-attached[1]", count_tty_attach],
                     ["set-option", "-g", "@track_input", "1"],
                 ]
             )

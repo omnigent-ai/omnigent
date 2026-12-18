@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
+import os
 import shutil
+import subprocess
 import sys
 from collections import Counter
 from collections.abc import AsyncIterator
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +30,7 @@ from omnigent.harnesses.claude_native.forwarder import _external_conversation_it
 from omnigent.harnesses.claude_native.main import _claude_transcript_records_from_session_items
 from omnigent.inner.claude_native_executor import _content_to_text
 from omnigent.inner.native_attachments import framework_notices, framework_text_notice_block
+from omnigent.native.native_cost_popup import wait_for_tmux_client
 from omnigent.runner.app import _prompt_wait_expired_failure
 from omnigent.runtime import pending_inputs
 from omnigent.runtime.prompt import (
@@ -42,6 +47,7 @@ from omnigent.server.routes._sessions.orchestration import (
 from omnigent.server.schemas import SessionEventInput
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.live_server import terminate_process
 from tests._helpers.native_bridge import isolated_subprocess_bridge_root
 from tests._helpers.statements import recorded_statements
 from tests.server.test_factory_access import _app, _set_opt_in
@@ -491,7 +497,10 @@ def test_identical_prompts_need_unambiguous_senders(tmp_path: Path, first: str) 
 
 
 @pytest.mark.skipif(shutil.which("tmux") is None, reason="requires a real tmux binary")
-@pytest.mark.parametrize("submission", ["injected", "interrupt_and_model", "edited", "discarded"])
+@pytest.mark.parametrize(
+    "submission",
+    ["injected", "interrupt_and_model", "control_attach", "tty_attach", "edited", "discarded"],
+)
 async def test_claude_native_names_queued_and_idle_senders(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, submission: str
 ) -> None:
@@ -510,6 +519,24 @@ async def test_claude_native_names_queued_and_idle_senders(
             (text for text in ("review", "ship", model_command) if pane.count(text) % 2), ""
         )
         return f"──────────────────────────────\n❯ {draft}\n──────────────────────────────\n"
+
+    def attach_client(terminal: TerminalInstance, *, control: bool) -> bool:
+        args = terminal._tmux_base_cmd()
+        with ExitStack() as cleanup:
+            if control:
+                args.append("-C")
+                stdin, stdout = subprocess.PIPE, subprocess.DEVNULL
+            else:
+                master, slave = os.openpty()
+                cleanup.callback(os.close, master)
+                cleanup.callback(os.close, slave)
+                stdin = stdout = slave
+            command = [*args, "attach", "-t", terminal.tmux_target]
+            client = cleanup.enter_context(subprocess.Popen(command, stdin=stdin, stdout=stdout))
+            cleanup.callback(terminate_process, client)
+            return wait_for_tmux_client(
+                str(terminal.socket_path), terminal.tmux_target, timeout_s=5
+            )
 
     monkeypatch.setattr(bridge, "_capture_pane", composer)
     with isolated_subprocess_bridge_root(monkeypatch) as directory:
@@ -542,18 +569,25 @@ async def test_claude_native_names_queued_and_idle_senders(
                 (bridge_dir / bridge.CLAUDE_FRAMEWORK_CONTEXT_FILE).read_text()
             )["entries"]
             assert "review" in pane and pending["id"] not in pane and "Message sender" not in pane
-            if submission in ("injected", "interrupt_and_model"):
+            if submission in ("injected", "interrupt_and_model", "control_attach", "tty_attach"):
                 assert take_pending_framework_context(bridge_dir, "review") == sender_notice(ALICE)
                 if submission == "interrupt_and_model":
                     bridge.inject_interrupt(bridge_dir)
                     bridge.inject_slash_command(bridge_dir, command=model_command)
                     assert bridge._submitted_entry(bridge_dir) is None
+                elif submission in ("control_attach", "tty_attach"):
+                    monkeypatch.delenv("TMUX", raising=False)
+                    monkeypatch.setenv("TERM", "xterm-256color")
+                    assert await asyncio.to_thread(
+                        attach_client, terminal, control=submission == "control_attach"
+                    )
                 turn = runner_message_content(
                     [{"type": "input_text", "text": "ship"}], BOB, "claude-native"
                 )
                 async for _ in executor.run_turn([{"role": "user", "content": turn}], [], ""):
                     pass
-                assert take_pending_framework_context(bridge_dir, "ship") == sender_notice(BOB)
+                expected = None if submission == "tty_attach" else sender_notice(BOB)
+                assert take_pending_framework_context(bridge_dir, "ship") == expected
                 assert take_pending_framework_context(bridge_dir, "ship") is None
             else:
                 if submission == "edited":
