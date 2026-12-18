@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 import uuid
 from contextlib import closing
@@ -531,3 +532,53 @@ def test_access_changes_remove_open_tickets_without_a_rescan(
         }
     finally:
         socket.__exit__(None, None, None)
+
+
+@pytest.mark.usefixtures("factory_fast_rescan")
+def test_a_cancelled_factory_off_still_removes_open_tickets(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The client leaves while the disable is committing; its hint must still go out.
+    import anyio
+
+    from tests._helpers.asgi import cancel_request_task
+
+    app, client, project, ticket = board
+    _shares(db_uri, project, LEVEL_READ)
+    app.state.factory_updates_rescan_seconds = lambda: -1
+    settings = app.state.factory.settings
+    update = settings.update
+    held, release = threading.Event(), threading.Event()
+
+    def held_update(*args: Any, **kwargs: Any) -> Any:
+        held.set()
+        assert release.wait(10)
+        return update(*args, **kwargs)
+
+    monkeypatch.setattr(settings, "update", held_update)
+    socket, _initial = _watching(client, project, ticket)
+    try:
+        with anyio.from_thread.start_blocking_portal() as portal:
+            client.portal = portal
+            try:
+                cancel_request_task(
+                    client,
+                    f"/v1/projects/{project}/factory",
+                    method="PUT",
+                    json={"enabled": False},
+                    held=held,
+                    release=release,
+                    headers=AS_ALICE,
+                )
+            finally:
+                client.portal = None
+        assert _next_ticket(socket, deadline=time.monotonic() + 5) == {
+            "type": "ticket_removed",
+            "project_id": project,
+            "ticket_id": ticket,
+        }
+    finally:
+        socket.__exit__(None, None, None)
+    # The cancelled request's disable committed: the project now reads as Factory off.
+    view = client.get(f"/v1/projects/{project}/factory", headers=AS_ALICE)
+    assert view.status_code == 404, view.text
