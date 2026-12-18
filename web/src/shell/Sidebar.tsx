@@ -4752,7 +4752,7 @@ function ConversationList({
                                   "flex items-center text-foreground",
                                   temporarySharedProject
                                     ? "w-full pr-36 mobile-app:pr-2"
-                                    : "w-full pr-10 mobile-app:pr-2",
+                                    : "w-full pr-10 md:pr-2 mobile-app:pr-2",
                                   sharedProjectHomeActive(project) && SIDEBAR_ACTIVE_HIGHLIGHT,
                                 )}
                                 onClick={(event) => {
@@ -4773,7 +4773,7 @@ function ConversationList({
                                 {!temporarySharedProject && (
                                   <UsersIcon
                                     aria-label="Shared project"
-                                    className="ml-auto size-3.5 shrink-0 text-muted-foreground"
+                                    className="ml-auto size-3.5 shrink-0 text-muted-foreground transition-opacity md:group-hover/header:opacity-0 md:group-has-[[data-header-controls]_:focus-visible]/header:opacity-0 md:group-has-[[data-state=open]]/header:opacity-0"
                                   />
                                 )}
                               </Link>
