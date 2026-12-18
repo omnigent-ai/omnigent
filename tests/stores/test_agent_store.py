@@ -1477,7 +1477,7 @@ def test_get_by_name_reads_at_most_two_rows_and_refuses_a_duplicate(
                 " updated_at, workspace_id, kind, created_by, project_id FROM agents"
                 " WHERE name = :name"
             ),
-            {"new_id": uuid.uuid4().hex, "name": "shared-native"},
+            {"new_id": uuid.uuid4().bytes, "name": "shared-native"},
         )
     with recorded_statements(db_uri) as statements:
         with pytest.raises(sa.exc.MultipleResultsFound):
