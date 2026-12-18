@@ -492,6 +492,12 @@ _browser_action_claims: dict[str, str] = {}
 _browser_action_claim_events: dict[str, asyncio.Event] = {}
 
 
+# -> device a ``mac_chrome`` claim must come from (``None``: unbound); present only for an
+# eligible action issued while agent tools for the desktop Chrome browser were on.
+# custom-lint: disable-next=workspace-scoped-cache -- server-minted action_id
+_browser_action_mac_chrome_devices: dict[str, str | None] = {}
+
+
 # The Electron relay claims before doing browser work, so this only budgets
 # event delivery plus the claim round-trip. Keep it short enough that a generic
 # stream subscriber cannot recreate the old 30-second no-renderer stall.
@@ -1363,6 +1369,7 @@ __all__ = [
     "_RunnerStatusProbeBackoff",
     "_browser_action_claim_events",
     "_browser_action_claims",
+    "_browser_action_mac_chrome_devices",
     "_browser_action_owners",
     "_browser_action_registry",
     "_catalog_prefetch_tasks",
