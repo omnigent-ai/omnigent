@@ -585,7 +585,10 @@ async def test_watch_uses_configured_os_env_cwd_when_runner_workspace_is_none(
             sandbox=OSEnvSandboxSpec(type="none"),
         ),
     )
-    cmd = f"{sys.executable} -c \"from pathlib import Path; print(Path('status.txt').read_text().strip())\""
+    cmd = (
+        f'{sys.executable} -c "from pathlib import Path; '
+        f"print(Path('status.txt').read_text().strip())\""
+    )
     inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
     recorder = _WatchPostRecorder()
     async with httpx.AsyncClient(
