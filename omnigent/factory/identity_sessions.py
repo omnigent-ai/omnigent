@@ -792,17 +792,14 @@ async def _start_identity_session(
             native_role_copy_source(project, identity.id, identity.agent_id) is not None
         )
         if isinstance(configured, str):
-            named_copy_id = role_agent_id(
-                current_workspace_id(), project.id, identity.id, configured
-            )
-            copies_named = identity.agent_id == named_copy_id
-            if (copies_named or follows_native_copy) and not (
-                copies_named and agent is not None and agent.id == named_copy_id
-            ):
-                # A usable copy of the named default is reused as it is; a missing one, or an
-                # automatic native copy, is replaced by the role's copy of the named default.
+            if follows_native_copy:
+                # An automatic copy moves to the project's named default.
+                # identity_session_settings has loaded that default already when the copy
+                # itself did not resolve.
+                named_copy_id = role_agent_id(
+                    current_workspace_id(), project.id, identity.id, configured
+                )
                 if agent is not None and agent.id == configured:
-                    # identity_session_settings has loaded the named default already.
                     default = agent if usable_by_identities(agent, project) else None
                 else:
                     default = default_role_agent(factory, project)
