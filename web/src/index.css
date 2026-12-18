@@ -1751,7 +1751,7 @@ html[data-electron-mac] .breadcrumb-folder {
 /* Wide settings pages scroll under the status bar; hide that band. The mask
  * makes the scroller a stacking context, which would trap the fixed phone
  * title beneath the header, so phones extend the header backdrop instead. */
-@media (width >= 73.8125rem) {
+@media (width >= 1181px) {
   :is([data-ios-native], [data-android-native]) .settings-page-scroll {
     mask-image: linear-gradient(
       to bottom,
@@ -1782,7 +1782,7 @@ html[data-electron-mac] .breadcrumb-folder {
   }
 }
 
-@media (width < 73.8125rem) {
+@media (width < 1181px) {
   /* The header sits below the status bar; reach its backdrop up over it. */
   :is([data-ios-native], [data-android-native]) .settings-mobile-header::before {
     --header-offset: max(0px, calc(var(--omnigent-safe-top) - 0.5rem));
