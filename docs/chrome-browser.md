@@ -236,7 +236,8 @@ server or the host. The Mac needs the desktop app and Google Chrome in
   host's ports arrive through its existing forward; never other private or
   metadata addresses. Once the agent has used a tab, that tab's rule holds for
   your own browsing in it too, and the tab says when it blocked a page.
-  Agents with a limited network keep using the embedded Browser.
+  Agents with a limited network, and a session you share with others, always use
+  the app's own browser.
 - **Whose Chrome.** Only the session's owner sees it: anyone else, or a desktop
   that couldn't read the session's binding, gets the usual message instead.
   Each account signed in to a server has its own profile on the Mac.
