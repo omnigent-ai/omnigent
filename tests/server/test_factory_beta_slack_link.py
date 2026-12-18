@@ -261,6 +261,112 @@ async def test_link_prepares_an_unfiled_manager_with_automatic_review(make: Any)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "devin-first",
+        "project-outside-picker",
+        "deployment-default",
+        "missing-default",
+        "private",
+        "project-harness-unavailable",
+        "unavailable",
+        "blocked",
+    ],
+)
+async def test_link_selects_watcher_agent(make: Any, scenario: str) -> None:
+    from omnigent.harness_plugins import CLAUDE_NATIVE_CODING_AGENT, DEVIN_NATIVE_CODING_AGENT
+    from omnigent.server.bundles import bundle_location
+    from tests.server.helpers import build_agent_bundle
+
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    agents = app.state.agent_store
+    candidates = []
+    for index, native in enumerate((DEVIN_NATIVE_CODING_AGENT, CLAUDE_NATIVE_CODING_AGENT), 1):
+        agent_id = uuid.UUID(int=index).hex
+        bundle = build_agent_bundle(
+            native.agent_name, executor={"config": {"harness": native.harness}}
+        )
+        location = bundle_location(agent_id, bundle)
+        app.state.factory.artifact_store.put(location, bundle)
+        candidates.append(agents.create(agent_id, native.agent_name, location))
+    devin, claude = candidates
+    default = {
+        "deployment-default": devin.name,
+        "missing-default": "missing",
+        "private": devin.name,
+    }
+    app.state.picker_curation = replace(
+        app.state.picker_curation,
+        restrict_to_agent_names=(devin.name,)
+        if scenario == "project-outside-picker"
+        else (devin.name, claude.name),
+        default_agent_name=default.get(scenario),
+    )
+    if scenario in (
+        "project-outside-picker",
+        "project-harness-unavailable",
+        "unavailable",
+        "blocked",
+    ):
+        (host_id,) = app.state.host_registry.online
+        app.state.host_store.update_harness_readiness(
+            host_id,
+            {
+                "devin-native": scenario == "project-outside-picker",
+                "claude-native": scenario != "blocked",
+            },
+        )
+    if scenario not in ("unavailable", "blocked"):
+        configured = devin if scenario == "project-harness-unavailable" else claude
+        if scenario == "private":
+            configured = agents.create_user_agent(
+                uuid.uuid4().hex, claude.name, claude.bundle_location, BOB
+            )
+        app.state.factory._project_store.update(
+            project, user_id=ALICE, config={"agent_id": configured.id}
+        )
+
+    response = await _link(client, project)
+    assert response.status_code == 200, response.text
+    binding = response.json()
+    if scenario == "blocked":
+        assert binding["manager_reason"] == "Choose a default agent before linking Slack"
+        assert "manager_task_id" not in binding
+        return
+    task = app.state.scheduled_task_store.get(binding["manager_task_id"])
+    assert task.agent_id == (devin.id if scenario == "private" else claude.id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("saved", ["wrong", "correct"])
+async def test_repair_selects_watcher_agent(make: Any, saved: str) -> None:
+    app, client, project, binding, original = await _manager(make)
+    agents = app.state.agent_store
+    selected = agents.get(original.agent_id)
+    app.state.picker_curation = replace(
+        app.state.picker_curation, default_agent_name=selected.name
+    )
+    if saved == "wrong":
+        selected = agents.create(uuid.uuid4().hex, "project-agent", selected.bundle_location)
+    app.state.factory._project_store.update(
+        project, user_id=ALICE, config={"agent_id": selected.id}
+    )
+    claim = _claim(app)
+    response = await client.post(f"{_links(project)}/{binding['id']}/repair")
+    assert response.status_code == 200, response.text
+    assert response.json()["id"] == binding["id"] and _claim(app) == claim
+    task = app.state.scheduled_task_store.get(response.json()["manager_task_id"])
+    assert task.id != original.id
+    assert task.session_id != original.session_id
+    assert task.agent_id == selected.id
+    assert (
+        app.state.factory.conversation_store.get_conversation(task.session_id).agent_id
+        == selected.id
+    )
+
+
+@pytest.mark.asyncio
 async def test_only_the_owner_changes_links_and_a_manager_is_refused(
     make: Any, db_uri: str
 ) -> None:
