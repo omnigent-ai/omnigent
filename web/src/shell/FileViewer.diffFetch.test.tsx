@@ -240,6 +240,16 @@ describe("FileViewer — diff fetch for files it never diffs", () => {
     expect(await diffRequests(queryClient)).toEqual([diffUrl("notes.txt")]);
   });
 
+  it("still requests the diff for a changed binary file, which keeps its diff view", async () => {
+    const queryClient = openChangedFile({
+      kind: "binary",
+      path: "bundle.zip",
+      content_type: "application/zip",
+      encoding: "base64",
+    });
+    expect(await diffRequests(queryClient)).toEqual([diffUrl("bundle.zip")]);
+  });
+
   it("still requests the diff for a deleted changed text file", async () => {
     // The viewer never reads a deleted file's content, so that query stays pending
     // without loading; the diff must still be fetched against its previous contents.

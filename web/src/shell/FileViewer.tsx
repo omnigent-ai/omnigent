@@ -1590,9 +1590,10 @@ function FileViewerBody({
   const isChangedFile = comparisonListing
     ? comparisonListing.changed
     : (changedFiles.data?.data.some((f) => f.path === path) ?? false);
+  // Types the viewer never shows as a text diff; they get no Δ button and fetch no diff.
+  const hasNoDiffView = isImage || isPdf || isVideo || isModel || isSpreadsheet;
   // Show Δ button only for a changed file that has a text diff to show.
-  const isDiffAvailable =
-    !isImage && !isPdf && !isVideo && !isModel && !isSpreadsheet && isChangedFile;
+  const isDiffAvailable = !hasNoDiffView && isChangedFile;
   // A page with a Changes review shows a changed file's changes there, media included. A
   // deleted file already opens in its diff.
   const showsChangesAction =
@@ -1641,14 +1642,7 @@ function FileViewerBody({
     linkedFileRef.current?.path === path;
   // Fetch only a diff the viewer can show, once the file's type is known: until its content
   // loads, the type checks see only the extension.
-  const skipsLastCommitDiff =
-    !!comparisonListing ||
-    isImage ||
-    isPdf ||
-    isVideo ||
-    isModel ||
-    isSpreadsheet ||
-    fileQuery.isLoading;
+  const skipsLastCommitDiff = !!comparisonListing || hasNoDiffView || fileQuery.isLoading;
   const lastCommitDiff = useFileDiff(conversationId, skipsLastCommitDiff ? null : path, {
     requested: linkedDiff,
   });
