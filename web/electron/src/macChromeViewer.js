@@ -121,9 +121,19 @@ async function attachMacChromeViewer({ connection, targetId, port, log = () => {
   const ackThrough = (through) => {
     while (unacked.length > 0 && unacked[0].seq <= through) {
       const { ackId } = unacked.shift();
+      stats.acks += 1;
       cdp("Page.screencastFrameAck", { sessionId: ackId }).catch(() => {});
     }
   };
+  // POC: frames and acks per second, logged while frames flow.
+  const stats = { frames: 0, acks: 0, bytes: 0, since: Date.now() };
+  const statsTimer = setInterval(() => {
+    const seconds = (Date.now() - stats.since) / 1000;
+    if (stats.frames > 0) {
+      log(`Mac Chrome viewer ${(stats.frames / seconds).toFixed(1)} fps sent, ${(stats.acks / seconds).toFixed(1)} fps drawn, ${Math.round(stats.bytes / stats.frames / 1024)} KB/frame`);
+    }
+    Object.assign(stats, { frames: 0, acks: 0, bytes: 0, since: Date.now() });
+  }, 5000);
   // A pane that never draws (hidden) must not stall Chrome for good.
   const ackTimer = setInterval(() => {
     if (unacked.length > 0 && Date.now() - unacked[0].at > ACK_TIMEOUT_MS) {
@@ -199,6 +209,8 @@ async function attachMacChromeViewer({ connection, targetId, port, log = () => {
       seq += 1;
       unacked.push({ seq, ackId: params.sessionId, at: Date.now() });
       const metadata = params.metadata ?? {};
+      stats.frames += 1;
+      stats.bytes += Math.floor((params.data?.length ?? 0) * 0.75);
       post(
         encodeFrame(
           seq,
@@ -297,6 +309,7 @@ async function attachMacChromeViewer({ connection, targetId, port, log = () => {
     post({ __close: true, code, reason });
     closed = true;
     clearInterval(ackTimer);
+    clearInterval(statsTimer);
     try {
       port.close();
     } catch {

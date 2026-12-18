@@ -366,10 +366,12 @@ export function useBrowserAgentRelay(conversationId: string | null | undefined):
           deviceId === evt.boundDevice &&
           (await mac.consent(sourceConversationId, { ask: false }).catch(() => false));
         if (deviceId && consented) {
+          const claimStartedAt = performance.now();
           const macToken = await claimAction(sourceConversationId, evt.actionId, {
             executor: "mac_chrome",
             device_id: deviceId,
           });
+          const claimedAt = performance.now();
           if (macToken) {
             const macResult = await runOnMacChrome(
               mac,
@@ -378,8 +380,13 @@ export function useBrowserAgentRelay(conversationId: string | null | undefined):
               evt.args,
               deadlineAt,
             );
+            const ranAt = performance.now();
             emitBrowserActionSettled(evt, sourceConversationId, macResult);
             await postResult(sourceConversationId, evt.actionId, macToken, macResult);
+            // POC: where an action's time goes on the desktop.
+            console.info(
+              `[mac-chrome] ${evt.action} ok=${macResult.ok} claim ${Math.round(claimedAt - claimStartedAt)} ms, run ${Math.round(ranAt - claimedAt)} ms, result ${Math.round(performance.now() - ranAt)} ms`,
+            );
             return;
           }
         }

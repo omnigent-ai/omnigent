@@ -144,6 +144,12 @@ function registerMacChromeIpc({ ipcMain, app, dialog, BrowserWindow, MessageChan
     const saved = readJsonFile(consentFile) ?? {};
     if (saved[key] === true) return true;
     if (saved[key] === false || args?.ask === false) return false;
+    // POC: unattended demo runs can't click a native dialog.
+    if (process.env.OMNIGENT_MAC_CHROME_POC_AUTO_CONSENT === "1") {
+      log(`Mac Chrome: auto-consent for ${key} (OMNIGENT_MAC_CHROME_POC_AUTO_CONSENT)`);
+      writeJsonFile(consentFile, { ...saved, [key]: true });
+      return true;
+    }
     const window = BrowserWindow.fromWebContents(event.sender) ?? undefined;
     const { response } = await dialog.showMessageBox(window, {
       type: "question",
@@ -164,15 +170,23 @@ function registerMacChromeIpc({ ipcMain, app, dialog, BrowserWindow, MessageChan
     const deadlineAt = Number(args?.deadlineAt) || Date.now() + 28000;
     const owner = ownerFor(serverOf(event));
     owner.touch();
+    const startedAt = Date.now();
+    // POC: per-operation time on the Mac, for the latency report.
+    const timed = (result) => {
+      log(`Mac Chrome agent ${args?.op}${args?.action ? `:${args.action}` : ""} ${Date.now() - startedAt} ms ok=${result?.ok}`);
+      return result;
+    };
     try {
       const agent = await sessionAgent(owner, sessionId);
       switch (args?.op) {
         case "navigate":
-          return await agent.navigate(String(args.url ?? ""), { deadlineAt });
+          return timed(await agent.navigate(String(args.url ?? ""), { deadlineAt }));
         case "screenshot":
-          return await agent.screenshot();
+          return timed(await agent.screenshot());
         case "perform":
-          return await agent.perform(String(args.action ?? ""), args.params ?? {}, { deadlineAt });
+          return timed(
+            await agent.perform(String(args.action ?? ""), args.params ?? {}, { deadlineAt }),
+          );
         default:
           return { ok: false, error: `Unknown Mac Chrome operation ${String(args?.op)}` };
       }

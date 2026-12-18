@@ -5516,11 +5516,21 @@ async def _execute_browser_tool(
         and not agent_network_restricted(agent_spec)
         and harness not in DESKTOP_BROWSER_ONLY_HARNESSES
     )
+    import time as _poc_time
+
+    _poc_started = _poc_time.monotonic()
     try:
         resp = await server_client.post(
             f"{_session_url(conversation_id)}/browser/action_request",
             json={"action": action, "args": args, "mac_chrome_eligible": mac_chrome_eligible},
             timeout=_BROWSER_ACTION_TIMEOUT,
+        )
+        # POC: the agent-perceived latency of one desktop browser action.
+        _logger.warning(
+            "POC browser action %s (mac_chrome_eligible=%s) took %.0f ms",
+            action,
+            mac_chrome_eligible,
+            (_poc_time.monotonic() - _poc_started) * 1000,
         )
     except httpx.ReadTimeout:
         # The server should return its own clean timeout JSON well before this
