@@ -414,6 +414,34 @@ def test_hiding_during_an_older_page_read_is_no_failure_and_a_real_failure_clear
         "won't keep trying" in terminal["text"]
         and "Couldn't load, try again" not in terminal["text"]
     )
+    later = _run(
+        tmp_path,
+        _seed(items),
+        [{"host": {"failures": [refused]}}, {"click": "Check older tickets"}, "fire"],
+    )
+    assert later["fire#2"]["reads"] == later["click#1"]["reads"], (
+        "no refresh after a terminal error"
+    )
+    assert later["fire#2"]["timers"] == 0
+
+
+def test_a_summary_that_arrives_after_the_page_is_hidden_starts_no_more_reads(
+    tmp_path: Path,
+) -> None:
+    items = [_ticket("in_progress", "Sample task")]
+    result = _run(
+        tmp_path,
+        _seed(items),
+        ["hide", {"wait": 800}, "show", {"wait": 800}],
+        legacy=True,  # the document is the only visibility source; the host stays active
+        latency_ms=300,
+    )
+    assert result["first"]["skeleton"] and result["first"]["reads"] == 1
+    paused = result["wait#1"]
+    assert paused["reads"] == 1, "the summary answered, but no stage read started while hidden"
+    assert paused["skeleton"] and "Couldn't" not in paused["text"] and paused["timers"] == 0
+    shown = result["wait#3"]
+    assert "Sample task" in shown["text"] and shown["reads"] > 1
 
 
 def test_a_page_hidden_from_the_start_waits_without_an_error_and_reads_when_shown(

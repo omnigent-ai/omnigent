@@ -1013,6 +1013,12 @@ def test_seeded_tickets_are_counted_paged_and_refused_while_hidden(tmp_path: Pat
                 "params": {"stageId": "in_progress", "limit": 1},
             }
         },
+        {
+            "request": {
+                "method": "tickets.v1.list",
+                "params": {"stageId": "in_progress", "limit": 1, "cursor": "1"},
+            }
+        },
         {"control": "hidden", "hidden": True},
         {"request": {"method": "tickets.v1.summary"}},
         {"control": "hidden", "hidden": False},
@@ -1020,10 +1026,14 @@ def test_seeded_tickets_are_counted_paged_and_refused_while_hidden(tmp_path: Pat
     ]
     outcome = _hold_scenario(tmp_path, node_steps, seed)
     assert outcome["init"]["ticketsAvailable"] is True
-    summary, page, refused, shown = outcome["responses"]
+    summary, page, next_page, refused, shown = outcome["responses"]
     counts = {stage["id"]: stage["count"] for stage in summary["result"]["stages"]}
     assert counts == {"open": 2, "in_progress": 2, "review": 1, "done": 2}
     assert len(page["result"]["items"]) == 1 and page["result"]["nextCursor"] == "1"
+    # The cursor leads to the next ticket with no repeat, and then to the end.
+    first, second = page["result"]["items"][0], next_page["result"]["items"][0]
+    assert first["id"] != second["id"] and first["title"] != second["title"]
+    assert len(next_page["result"]["items"]) == 1 and next_page["result"]["nextCursor"] is None
     assert refused["error"]["code"] == "UNAVAILABLE"
     assert shown["result"]["stages"]
     assert any(event.get("event") == "ui.visibility" for event in outcome["events"])

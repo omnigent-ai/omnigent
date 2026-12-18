@@ -294,8 +294,13 @@ const READ_POOL = 3;           // stage reads in flight at once; the SDK allows 
     return stages.filter((s) => wanted.includes(s.id.toLowerCase()) || wanted.includes(s.name.toLowerCase()));
   }
 
+  // Thrown to stop a read quietly when the page was hidden while it ran; the last board stays.
+  const PAUSED = { paused: true };
+
   async function readBoard() {
+    if (isHidden()) throw PAUSED; // the queue may have held this read while the page was hidden
     const summary = await client.tickets.summary();
+    if (isHidden()) throw PAUSED;
     const stages = summary.stages;
     const needed = [];
     for (const section of SECTIONS) {
@@ -309,14 +314,14 @@ const READ_POOL = 3;           // stage reads in flight at once; the SDK allows 
     // A small pool, not one request per stage: the SDK refuses calls past its in-flight budget.
     async function worker() {
       // A failure stops new work. The worker returns, so every started request settles first.
-      while (!failed && next < needed.length) {
+      while (!failed && !isHidden() && next < needed.length) {
         const id = needed[next++];
         try {
           let page = await client.tickets.list({ stageId: id, limit: LIST_LIMIT });
           let items = page.items;
           let cursor = page.nextCursor || null;
           // A refresh reads as deep as the viewer asked, one page after another, up to the cap.
-          for (let n = 0; n < Math.min(depth.get(id) || 0, MAX_EXTRA_PAGES) && cursor && !failed; n += 1) {
+          for (let n = 0; n < Math.min(depth.get(id) || 0, MAX_EXTRA_PAGES) && cursor && !failed && !isHidden(); n += 1) {
             page = await client.tickets.list({ stageId: id, limit: LIST_LIMIT, cursor });
             items = items.concat(page.items);
             cursor = page.nextCursor || null;
@@ -333,6 +338,7 @@ const READ_POOL = 3;           // stage reads in flight at once; the SDK allows 
     // the gate open, and a retry can't stack on reads still in flight.
     await Promise.all(Array.from({ length: Math.min(READ_POOL, needed.length) }, worker));
     if (failed) throw firstError;
+    if (isHidden()) throw PAUSED; // part of the board is missing: keep the last one, read on show
     return { stages, tickets, cursors, at: Date.now() / 1000 };
   }
 
@@ -383,7 +389,7 @@ const READ_POOL = 3;           // stage reads in flight at once; the SDK allows 
         failures = 0;
       } catch (error) {
         // A read refused as the page was hidden is no failure: it is read again when shown.
-        if (hostVisibility && isHidden()) return;
+        if (error === PAUSED || (hostVisibility && isHidden())) return;
         failures += 1;
         const info = describe(error);
         // A retryable failure is shown only after a few tries: the Home tab may just be off screen.
@@ -497,6 +503,7 @@ const READ_POOL = 3;           // stage reads in flight at once; the SDK allows 
       const current = board;
       try {
         for (const stage of stagesFor(SECTIONS[index], current.stages)) {
+          if (isHidden()) return; // asked again after the page is shown
           const cursor = current.cursors.get(stage.id);
           if (!cursor) continue;
           const page = await client.tickets.list({ stageId: stage.id, limit: LIST_LIMIT, cursor });
@@ -511,7 +518,7 @@ const READ_POOL = 3;           // stage reads in flight at once; the SDK allows 
           const info = describe(error);
           // Retryable failures offer "try again" beside the button; the rest end the page's reads.
           if (info.kind === "retry") olderFailed.add(index);
-          else failure = info;
+          else { failure = info; schedule(); } // no refresh follows an error that would repeat
         }
       } finally {
         paging = false;
