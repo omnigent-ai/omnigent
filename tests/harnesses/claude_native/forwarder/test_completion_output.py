@@ -125,9 +125,7 @@ async def test_stop_delivers_final_output_before_transcript_catches_up(
                 state=hook_state,
                 retry_tracker=forwarder._PostRetryTracker(),
                 dedupe=dedupe,
-                task_subjects={},
-                task_statuses={},
-                task_order=[],
+                task_list=forwarder.ClaudeTaskList(),
                 response_id=state.current_response_id,
             )
 

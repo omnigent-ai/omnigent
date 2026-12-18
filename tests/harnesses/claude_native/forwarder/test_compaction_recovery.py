@@ -982,9 +982,7 @@ async def test_standalone_hook_persist_failure_holds_cursor_for_retry(
                 state=state,
                 retry_tracker=forwarder._PostRetryTracker(),
                 dedupe=forwarder._ForwardDedupeState(),
-                task_subjects={},
-                task_statuses={},
-                task_order=[],
+                task_list=forwarder.ClaudeTaskList(),
             )
 
     # Poll 1: persist fails → cursor is held BEFORE the compaction hook record,
@@ -1100,9 +1098,7 @@ async def test_snapshot_failure_backoff_does_not_repeat_read(
                 state=state,
                 retry_tracker=tracker,
                 dedupe=forwarder._ForwardDedupeState(),
-                task_subjects={},
-                task_statuses={},
-                task_order=[],
+                task_list=forwarder.ClaudeTaskList(),
             )
 
         for _ in range(3):
@@ -1217,9 +1213,7 @@ async def test_exhausted_snapshot_uses_fallback_and_next_cycle_recovers(
             retry_tracker=hook_tracker,
             compaction_retry_tracker=tracker,
             dedupe=dedupe,
-            task_subjects={},
-            task_statuses={},
-            task_order=[],
+            task_list=forwarder.ClaudeTaskList(),
         )
 
     with (
@@ -1433,9 +1427,7 @@ async def test_failed_items_get_does_not_mark_boundary_delivered(
                 state=forwarder.HookForwardState(event_cursor=0, byte_offset=0),
                 retry_tracker=tracker,
                 dedupe=forwarder._ForwardDedupeState(),
-                task_subjects={},
-                task_statuses={},
-                task_order=[],
+                task_list=forwarder.ClaudeTaskList(),
             )
             assert hook_state.event_cursor == 0
     state = forwarder._read_compaction_state(bridge_dir)

@@ -86,6 +86,7 @@ from omnigent.native._native_supersession import (
 from omnigent.native._native_supersession import (
     post_clear_supersession as _post_clear_supersession,
 )
+from omnigent.native.claude_task_list import ClaudeTaskList
 from omnigent.native.failure_telemetry import (
     FailureContext,
     failure_log_attributes,
@@ -1608,12 +1609,10 @@ async def forward_claude_transcript_to_session(
     # monotonic time before which the mirror is not attempted again.
     external_session_id_failures = 0
     external_session_id_retry_at = 0.0
-    # Native task system state: maps and ordered list accumulated from
-    # TaskCreated / TaskCompleted / PostToolUse/TaskUpdate hook events.
-    # Reset on /clear and /fork rotations alongside other session state.
-    task_subjects: dict[str, str] = {}
-    task_statuses: dict[str, str] = {}
-    task_order: list[str] = []
+    # Native task list accumulated from TaskCreated / TaskCompleted /
+    # PostToolUse/TaskUpdate hook events. Reset on /clear and /fork rotations
+    # alongside other session state.
+    task_list = ClaudeTaskList()
     subagent_task: asyncio.Task[SubagentForwardState] | None = None
     observer_stderr_offset = 0
     transcript_diagnostics = _TranscriptDiscoveryDiagnostics(started_at=time.monotonic())
@@ -1721,9 +1720,7 @@ async def forward_claude_transcript_to_session(
                         external_session_id_mirrored = False
                         external_session_id_failures = 0
                         external_session_id_retry_at = 0.0
-                        task_subjects = {}
-                        task_statuses = {}
-                        task_order = []
+                        task_list = ClaudeTaskList()
                         transcript_diagnostics = _TranscriptDiscoveryDiagnostics(
                             started_at=time.monotonic()
                         )
@@ -1767,9 +1764,7 @@ async def forward_claude_transcript_to_session(
                         external_session_id_mirrored = False
                         external_session_id_failures = 0
                         external_session_id_retry_at = 0.0
-                        task_subjects = {}
-                        task_statuses = {}
-                        task_order = []
+                        task_list = ClaudeTaskList()
                         transcript_diagnostics = _TranscriptDiscoveryDiagnostics(
                             started_at=time.monotonic()
                         )
@@ -1826,9 +1821,7 @@ async def forward_claude_transcript_to_session(
                             retry_tracker=status_retries,
                             compaction_retry_tracker=compaction_retries,
                             dedupe=dedupe,
-                            task_subjects=task_subjects,
-                            task_statuses=task_statuses,
-                            task_order=task_order,
+                            task_list=task_list,
                             response_id=state.current_response_id if state is not None else None,
                             diagnostic_health=diagnostic_health,
                             hooks_cutoff_byte_offset=None,
@@ -1887,9 +1880,7 @@ async def forward_claude_transcript_to_session(
                             retry_tracker=status_retries,
                             compaction_retry_tracker=compaction_retries,
                             dedupe=dedupe,
-                            task_subjects=task_subjects,
-                            task_statuses=task_statuses,
-                            task_order=task_order,
+                            task_list=task_list,
                             # The turn-end edges (Stop→idle / StopFailure→failed)
                             # carry the turn's response id so ap-web can CLOSE the
                             # streaming ``activeResponse`` opened by the turn-start
@@ -4841,9 +4832,7 @@ async def _forward_available_status_events(
     state: HookForwardState,
     retry_tracker: _PostRetryTracker,
     dedupe: _ForwardDedupeState,
-    task_subjects: dict[str, str],
-    task_statuses: dict[str, str],
-    task_order: list[str],
+    task_list: ClaudeTaskList,
     compaction_retry_tracker: _PostRetryTracker | None = None,
     response_id: str | None = None,
     diagnostic_health: Callable[[], FailureContext] | None = None,
@@ -4862,8 +4851,7 @@ async def _forward_available_status_events(
     Also forwards native task state changes (``TaskCreated``,
     ``TaskCompleted``, ``PostToolUse``/``TaskUpdate``) and
     ``PostToolUse``/``TodoWrite`` todo updates as
-    ``external_session_todos`` events. The ``task_subjects``,
-    ``task_statuses``, and ``task_order`` dicts are mutated in-place
+    ``external_session_todos`` events. ``task_list`` is mutated in-place
     to accumulate per-session task state across polls.
 
     :param client: Omnigent HTTP client.
@@ -4877,16 +4865,9 @@ async def _forward_available_status_events(
     :param dedupe: Mutable per-session baseline; turn-end edges record
         the ended turn's id on it as a pending settle (scheduled-wake
         detection — see :func:`_promote_pending_settle`).
-    :param task_subjects: Mutable map of task_id → subject text for the
-        native task system, e.g. ``{"1": "Create folder 'abc'"}``.
-        Updated in-place from ``TaskCreated`` hook events.
-    :param task_statuses: Mutable map of task_id → status string for the
-        native task system, e.g. ``{"1": "in_progress", "2": "pending"}``.
-        Updated in-place from ``TaskCreated``, ``TaskCompleted``, and
-        ``PostToolUse``/``TaskUpdate`` hook events.
-    :param task_order: Mutable ordered list of task ids in creation order,
-        e.g. ``["1", "2", "3"]``. Appended in-place from ``TaskCreated``
-        events. Used to render the task list in a stable order.
+    :param task_list: The session's native task list, updated in-place from
+        ``TaskCreated``, ``TaskCompleted`` and ``PostToolUse``/``TaskUpdate``
+        hook events.
     :param response_id: Active turn's response id, stamped on the
         ``Stop``→``idle`` / ``StopFailure``→``failed`` edges so ap-web
         closes the streaming ``activeResponse`` opened by the matching
@@ -5230,18 +5211,14 @@ async def _forward_available_status_events(
                 await _write_hook_state_async(bridge_dir, durable)
                 continue
             # Handle native task system events (TaskCreated, TaskCompleted,
-            # PostToolUse/TaskUpdate). Mutate the caller-owned maps in-place
-            # so task state accumulates across multiple polls within a session.
+            # PostToolUse/TaskUpdate). The caller-owned task list accumulates
+            # task state across multiple polls within a session.
             native_todos_changed = False
             if record.event_name == "TaskCreated" and record.task_id is not None:
-                if record.task_id not in task_subjects:
-                    task_order.append(record.task_id)
-                if record.task_subject is not None:
-                    task_subjects[record.task_id] = record.task_subject
-                task_statuses[record.task_id] = "pending"
+                task_list.created(record.task_id, record.task_subject)
                 native_todos_changed = True
             elif record.event_name == "TaskCompleted" and record.task_id is not None:
-                task_statuses[record.task_id] = "completed"
+                task_list.set_status(record.task_id, "completed")
                 native_todos_changed = True
             elif (
                 record.event_name == "PostToolUse"
@@ -5249,8 +5226,8 @@ async def _forward_available_status_events(
                 and record.task_status is not None
             ):
                 # PostToolUse/TaskUpdate — update status only; subject
-                # already in map from the TaskCreated event.
-                task_statuses[record.task_id] = record.task_status
+                # already in the list from the TaskCreated event.
+                task_list.set_status(record.task_id, record.task_status)
                 native_todos_changed = True
 
             # Forward todo updates from PostToolUse/TodoWrite hook events.
@@ -5259,22 +5236,8 @@ async def _forward_available_status_events(
             todos_to_post: list[dict[str, object]] | None = None
             if record.todos is not None:
                 todos_to_post = record.todos
-            elif native_todos_changed and task_order:
-                todos_to_post = [
-                    {
-                        # Claude's task ID keeps a renamed task the same task.
-                        "id": tid,
-                        "content": task_subjects.get(tid, tid),
-                        "status": task_statuses.get(tid, "pending"),
-                        # activeForm is the gerund form used by Claude's TodoWrite tool.
-                        # Native task hooks don't provide it, so we intentionally
-                        # reuse the content string here. TodoPanel reads activeForm
-                        # for in-progress items when it differs from content, so
-                        # keeping them equal suppresses duplicate rendering.
-                        "activeForm": task_subjects.get(tid, tid),
-                    }
-                    for tid in task_order
-                ]
+            elif native_todos_changed:
+                todos_to_post = task_list.todos()
             if todos_to_post is not None:
                 try:
                     await _post_external_session_todos(

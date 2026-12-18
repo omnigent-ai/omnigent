@@ -369,9 +369,7 @@ async def test_scheduled_wake_forwards_marker_under_a_new_turn_id(
             state=forwarder.HookForwardState(event_cursor=0, byte_offset=0),
             retry_tracker=forwarder._PostRetryTracker(),
             dedupe=dedupe,
-            task_subjects={},
-            task_statuses={},
-            task_order=[],
+            task_list=forwarder.ClaudeTaskList(),
             response_id=turn_one_id,
         )
         assert hooks.event_cursor == 1
@@ -576,9 +574,7 @@ async def test_failed_settle_checkpoint_leaves_hook_available_for_retry(
                     state=forwarder.HookForwardState(event_cursor=0, byte_offset=0),
                     retry_tracker=forwarder._PostRetryTracker(),
                     dedupe=forwarder._ForwardDedupeState(),
-                    task_subjects={},
-                    task_statuses={},
-                    task_order=[],
+                    task_list=forwarder.ClaudeTaskList(),
                     response_id="resp_ended",
                 )
                 if fail_write:
@@ -760,9 +756,7 @@ class _Forwarder:
                     state=self.hook_state,
                     retry_tracker=self._hook_retry_tracker,
                     dedupe=self.dedupe,
-                    task_subjects={},
-                    task_statuses={},
-                    task_order=[],
+                    task_list=forwarder.ClaudeTaskList(),
                     response_id=self.state.current_response_id,
                     hooks_cutoff_byte_offset=hooks_cutoff,
                 )

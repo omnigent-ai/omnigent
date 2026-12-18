@@ -697,9 +697,7 @@ async def test_rejected_hook_status_keeps_delivery_failure_identity(tmp_path: Pa
                     state=state,
                     retry_tracker=retry_tracker,
                     dedupe=forwarder._ForwardDedupeState(),
-                    task_subjects={},
-                    task_statuses={},
-                    task_order=[],
+                    task_list=forwarder.ClaudeTaskList(),
                     response_id="resp_synthetic",
                 )
                 assert state.event_cursor == attempt
@@ -758,9 +756,7 @@ async def test_undeliverable_subagent_result_drops_hook_status_without_failing(
                 state=state,
                 retry_tracker=retry_tracker,
                 dedupe=forwarder._ForwardDedupeState(),
-                task_subjects={},
-                task_statuses={},
-                task_order=[],
+                task_list=forwarder.ClaudeTaskList(),
                 response_id="resp_synthetic",
             )
 
