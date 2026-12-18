@@ -229,9 +229,13 @@ server or the host. The Mac needs the desktop app and Google Chrome in
   session, on its first browser action. **⋯** > **Stop this session's agent
   using this Chrome** takes that back, and the agent's next browser action asks
   again; after a "Don't Allow", **⋯** > **Let this session's agent use this
-  Chrome…** asks again at once. Agents can open http(s) pages only, never the
-  Mac's own `localhost` or private addresses; once the agent has used a tab, that
-  holds for your own browsing in it too, and the tab says when it blocked a page.
+  Chrome…** asks again at once. Agents open http(s) pages only. As in the app's
+  own browser, they can open this Mac's `localhost` (`127.0.0.1`, `[::1]`,
+  `*.localhost`) only when the session runs on this Mac or on a host you allowed
+  (a managed remote host, a trusted remote host, an allowed SSH preview host), where a remote
+  host's ports arrive through its existing forward; never other private or
+  metadata addresses. Once the agent has used a tab, that tab's rule holds for
+  your own browsing in it too, and the tab says when it blocked a page.
   Agents with a limited network keep using the embedded Browser.
 - **Whose Chrome.** Only the session's owner sees it: anyone else, or a desktop
   that couldn't read the session's binding, gets the usual message instead.
