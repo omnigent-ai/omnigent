@@ -4625,14 +4625,9 @@ def test_an_agent_connection_is_refused_while_the_owner_s_own_socket_works(
     assert read.json()["result"]["value"] == {"title": "Ship"}
 
 
-async def test_encoding_a_frame_of_the_admitted_size_leaves_the_event_loop_running() -> None:
-    # A snapshot of the 2,000 records a subscribe may ask for, with the longest IDs and versions,
-    # is a few hundred kilobytes. Encoded on a worker, it must leave the event loop running: the
-    # C encoder holds the interpreter for the whole frame, so the loop could not tick until it
-    # ended. A short switch interval and the best of three ratios tell the two encoders apart; this
-    # is a regression check on the encoder, not a measure of loop latency at default settings.
-    import sys
-
+async def test_encoding_a_frame_of_the_admitted_size_leaves_the_event_loop_running(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from omnigent.server.spaces import SPACE_UPDATES_MAX_SNAPSHOT_ITEMS, _encode_frame
 
     records = [
@@ -4641,43 +4636,23 @@ async def test_encoding_a_frame_of_the_admitted_size_leaves_the_event_loop_runni
     ]
     frame = {"type": "snapshot", "incarnation": "i", "collections": {"cards": records}}
 
-    async def longest_stall_share() -> float:
-        ticks: list[float] = []
-        window: dict[str, float] = {}
+    # Require the loop to make progress between actual encoder chunks. The one-shot
+    # C encoder produces a single chunk, so it cannot satisfy this handshake.
+    loop = asyncio.get_running_loop()
+    advanced = threading.Event()
+    chunks = json.JSONEncoder.iterencode
 
-        def encode() -> str:
-            window["start"] = time.perf_counter()
-            try:
-                return _encode_frame(frame)
-            finally:
-                window["end"] = time.perf_counter()
+    def observe(encoder: json.JSONEncoder, value: Any, _one_shot: bool = False) -> Iterator[str]:
+        for index, chunk in enumerate(chunks(encoder, value, _one_shot)):
+            if value is frame and index == 1:
+                loop.call_soon_threadsafe(advanced.set)
+                assert advanced.wait(5)
+            yield chunk
 
-        async def ticker() -> None:
-            while True:
-                ticks.append(time.perf_counter())
-                await asyncio.sleep(0)
-
-        ticking = asyncio.create_task(ticker())
-        await asyncio.sleep(0)
-        try:
-            encoded = await asyncio.to_thread(encode)
-        finally:
-            ticking.cancel()
-        assert json.loads(encoded) == frame
-        inside = [tick for tick in ticks if window["start"] < tick < window["end"]]
-        edges = [window["start"], *inside, window["end"]]
-        longest = max(later - earlier for earlier, later in itertools.pairwise(edges))
-        return longest / (window["end"] - window["start"])
-
-    previous = sys.getswitchinterval()
-    sys.setswitchinterval(0.0005)
-    try:
-        shares = [await longest_stall_share() for _ in range(3)]
-    finally:
-        sys.setswitchinterval(previous)
-
-    # The loop ticked all through the encode: no stall close to its whole length.
-    assert min(shares) < 0.5, shares
+    monkeypatch.setattr(json.JSONEncoder, "iterencode", observe)
+    encoded = await asyncio.to_thread(_encode_frame, frame)
+    assert advanced.is_set()
+    assert json.loads(encoded) == frame
 
 
 @pytest.mark.parametrize(
@@ -5327,36 +5302,51 @@ def test_a_viewer_scoped_write_reaches_only_its_own_socket(
 def test_a_socket_closes_with_4409_at_its_lifetime_bound(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str
 ) -> None:
-    # At its lifetime bound a socket closes with 4409. When its heartbeat, finding the flag off,
-    # ends it at the same moment, it still closes once, with the first of the two codes in task
-    # order (the heartbeat's 4404), and the handler raises nothing. Unlike a flag-off heartbeat
-    # alone, both deadlines have passed when it closes. Both are far past the snapshot, so the
-    # flag is off before either comes.
+    # Exercise the real lifetime timer alone. For the tie, release both sleepers in one
+    # loop turn on an idle socket. A sender finishing a snapshot can also observe disable,
+    # so subscribing would race the very timers this case is intended to exercise.
     from omnigent.server import spaces as spaces_routes
 
     together = ending != "alone"
     deadline = 1.0 if together else 0.05
     monkeypatch.setattr(spaces_routes, "SPACE_UPDATES_MAX_LIFETIME_SECONDS", deadline)
     monkeypatch.setattr(spaces_routes, "SPACE_UPDATES_LIFETIME_JITTER_SECONDS", 0.0)
-    if together:
-        monkeypatch.setattr(spaces_routes, "SPACE_UPDATES_HEARTBEAT_SECONDS", deadline)
     off = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces"})
     with _one_loop_client(stores, tmp_path, features="spaces,space_owner_cache") as client:
         space = _published_sync(client)
+        if together:
+            monkeypatch.setattr(spaces_routes, "SPACE_UPDATES_HEARTBEAT_SECONDS", deadline)
+            sleeping = threading.Event()
+            resume = asyncio.Event()
+            real_sleep = asyncio.sleep
+            arrivals: set[str] = set()
+
+            async def hold_timers(delay: float, result: Any = None) -> Any:
+                task = asyncio.current_task()
+                name = getattr(task.get_coro(), "__name__", "") if task else ""
+                if name in {"keepalive", "expire"} and delay == deadline:
+                    arrivals.add(name)
+                    if len(arrivals) == 2:
+                        sleeping.set()
+                    await resume.wait()
+                    return result
+                return await real_sleep(delay, result)
+
+            monkeypatch.setattr(asyncio, "sleep", hold_timers)
         started = time.monotonic()
         with pytest.raises(WebSocketDisconnect) as closed:
             with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
-                socket.send_json(_subscribe(space))
-                assert socket.receive_json()["type"] == "snapshot"
                 if together:
-                    flipped_at = time.monotonic()
+                    assert sleeping.wait(10)
                     client.app.state.feature_flags = off
+                    assert client.portal is not None
+                    client.portal.call(resume.set)
+                else:
+                    socket.send_json(_subscribe(space))
+                    assert socket.receive_json()["type"] == "snapshot"
                 socket.receive_json()
-        closed_at = time.monotonic()
-
-    if together:
-        assert flipped_at - started < deadline / 2  # off well before either deadline
-        assert closed_at - started >= deadline  # closed once both deadlines had come
+        if not together:
+            assert time.monotonic() - started >= deadline
     assert closed.value.code == (4404 if together else 4409)
 
 

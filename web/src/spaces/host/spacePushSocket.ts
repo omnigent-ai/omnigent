@@ -3,7 +3,7 @@
 import { resolveWebSocketUrl } from "@/lib/host";
 import { nextReconnectDelay } from "@/lib/reconnectBackoff";
 
-import { spaceRoutingKey } from "../api/spaceApi";
+import { noteRoutingKey, spaceRoutingKey } from "../api/spaceApi";
 
 /** One record a push frame names: its ID, its version, and whether it was deleted. */
 export interface SpacePushEntry {
@@ -431,6 +431,7 @@ export class SpacePushHub {
       clearTimeout(channel.heartbeatTimer);
       channel.heartbeatTimer = null;
     }
+    if (code === SPACE_MOVED_CLOSE_CODE) noteRoutingKey(channel.appId, reason);
     this.setLive(channel, false);
     if (REFUSED_CLOSE_CODES.has(code)) {
       this.refuse(channel);

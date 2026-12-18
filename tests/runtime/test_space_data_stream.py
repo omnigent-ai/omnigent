@@ -50,8 +50,7 @@ async def test_a_change_from_another_thread_reaches_the_space_log_in_order(scope
         assert bob.space.entries == cursor.space.entries
         assert not bob.viewer.entries
     else:
-        # A viewer change reaches its own log only, and never the shared log; the space's
-        # head still advances, so every socket on it is woken to look.
+        # A viewer change reaches its own log only.
         assert not bob.viewer.entries and not cursor.space.entries
         assert not bob.space.entries
     # The space's head still advances, so every socket on it is woken to look.

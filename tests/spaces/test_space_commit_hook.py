@@ -1,5 +1,4 @@
-"""The document store's commit hook, through the service to a watching socket: each committed
-change reaches it once, a replay reaches it never, and what it announces is in storage."""
+"""Service writes reach the hub log at document commit. Replays add no entries."""
 
 from __future__ import annotations
 

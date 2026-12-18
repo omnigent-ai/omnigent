@@ -1275,7 +1275,7 @@ def test_ending_a_user_s_account_or_sessions_closes_their_space_sockets(
         built.close()
 
 
-@pytest.mark.parametrize("ending", ["reset", "change"])
+@pytest.mark.parametrize("ending", ["delete", "reset", "change"])
 def test_an_account_ended_while_its_socket_is_admitted_gets_no_snapshot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, db_uri: str, ending: str
 ) -> None:
@@ -1343,7 +1343,9 @@ def test_an_account_ended_while_its_socket_is_admitted_gets_no_snapshot(
         watched.append(space["id"])
         with client.websocket_connect(f"/v1/spaces/{space['id']}/updates", headers=bob) as socket:
             assert held.wait(10)
-            if ending == "reset":
+            if ending == "delete":
+                ended = client.delete("/auth/users/bob", headers=admin)
+            elif ending == "reset":
                 ended = client.post("/auth/users/bob/reset", headers=admin)
             else:
                 ended = client.post(

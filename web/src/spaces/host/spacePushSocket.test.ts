@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // Guards shared Space push subscriptions, recovery, and terminal shutdown. The owner key and URL are injected.
-vi.mock("../api/spaceApi", () => ({ spaceRoutingKey: () => undefined }));
+vi.mock("../api/spaceApi", () => ({ spaceRoutingKey: () => undefined, noteRoutingKey: vi.fn() }));
 vi.mock("@/lib/host", () => ({ resolveWebSocketUrl: (path: string) => path }));
 
+import { noteRoutingKey } from "../api/spaceApi";
 import {
   HEARTBEAT_DEAD_MS,
   PARK_AFTER_HIDDEN_MS,
@@ -555,7 +556,7 @@ describe("SpacePushHub", () => {
     visible?.release();
   });
 
-  it("reconnects at once with the same key and collections when the space moved, then backs off if that fails", async () => {
+  it("reconnects at once with the new key and same collections when the space moved, then backs off if that fails", async () => {
     const subscription = hub.subscribe(
       "app-1",
       { revisionId: "r1", hidden: false },
@@ -566,10 +567,13 @@ describe("SpacePushHub", () => {
     first.open();
     first.receive({ type: "snapshot", collections: {} });
 
-    first.drop(4409);
+    vi.mocked(noteRoutingKey).mockImplementationOnce((appId, key) => {
+      if (typeof key === "string") keys[appId] = key;
+    });
+    first.drop(4409, KEY_B);
     await vi.advanceTimersByTimeAsync(500);
     expect(opened).toHaveLength(2);
-    expect(opened[1]?.url).toBe(`ws://test/app-1?key=${KEY}`);
+    expect(opened[1]?.url).toBe(`ws://test/app-1?key=${KEY_B}`);
     const moved = lastSocket();
     moved.open();
     expect(moved.sent).toEqual([

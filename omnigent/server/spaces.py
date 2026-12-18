@@ -2982,8 +2982,7 @@ def create_spaces_router(
                         # snapshot reports the failure.
                         raise _Close(CLOSE_MOVED)
                     await reauthorize()
-                    # The cursor retreats to the reconciliation's own frontier, so changes
-                    # that committed while the shared re-read ran are still delivered.
+                    # A joiner retreats to the shared re-read's head to replay later changes.
                     reconciled_through = min(reconciled_through, reload_frontier)
                     await raced(
                         send(
