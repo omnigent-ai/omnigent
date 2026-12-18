@@ -30,6 +30,7 @@ from omnigent.factory.identity_store import (
 )
 from omnigent.factory.instructions import FactoryInstructionsProvider
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+from omnigent.factory.role_agents import role_agent_id
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.session_overlay import (
     identity_create_fields,
@@ -5685,6 +5686,37 @@ async def test_a_reset_follows_the_current_default_not_the_old_copy(
         pid, role.json()["id"], CLAUDE_NATIVE_AGENT_NAME
     )
 
+    # A default named after the role started on its native copy: the role inherits the
+    # named default, as a role with no agent does, and its native copy is kept.
+    native_copy = session_again.agent_id
+    assert await app.state.factory.conversation_store.delete_conversation(
+        started_again.json()["session_id"]
+    )
+    named = await client.patch(
+        f"/v1/projects/{pid}",
+        json={
+            "config": {
+                "host_type": "managed",
+                "agent_id": IDENTITY_AGENT_ID,
+                "workspace": "/work/p",
+            }
+        },
+        headers=HEADERS,
+    )
+    assert named.status_code == 200, named.text
+    started_named = await _start(client, pid, role.json()["id"])
+    assert started_named.status_code == 200, started_named.text
+    session_named = app.state.factory.conversation_store.get_conversation(
+        started_named.json()["session_id"]
+    )
+    assert session_named is not None
+    named_copy = role_agent_id(current_workspace_id(), pid, role.json()["id"], IDENTITY_AGENT_ID)
+    assert session_named.agent_id == named_copy
+    listed_named = await client.get(f"/v1/projects/{pid}/identities", headers=HEADERS)
+    pm_named = next(item for item in listed_named.json()["data"] if item["name"] == "PM")
+    assert pm_named["agent_id"] == named_copy and pm_named["agent_is_role_copy"] is True
+    assert app.state.factory.agent_store.get_for_factory(native_copy) is not None
+
 
 @pytest.mark.parametrize("saved_agent", [False, True], ids=["absent", "deleted"])
 @pytest.mark.parametrize(
@@ -6499,6 +6531,21 @@ async def test_roles_without_a_project_default_run_their_own_copies_of_the_host_
     assert identities.get_identity(project_id, pm).agent_id == copy_of(pm, CODEX_NATIVE_AGENT_NAME)
     assert agents.get_for_factory(claude_pm) is not None
 
+    # The codex copy is deleted from under the role: its next start recreates the same copy,
+    # and the session runs it.
+    codex_copy = copy_of(pm, CODEX_NATIVE_AGENT_NAME)
+    assert await store.delete_conversation(moved.json()["session_id"])
+    removed = await client.delete(
+        f"/v1/agents/{codex_copy}", params={"force": "true"}, headers=HEADERS
+    )
+    assert removed.status_code == 200, removed.text
+    assert agents.get_for_factory(codex_copy) is None
+    recreated = await _start(client, project_id, pm)
+    assert recreated.status_code == 200, recreated.text
+    session = store.get_conversation(recreated.json()["session_id"])
+    assert session is not None and session.agent_id == codex_copy
+    assert agents.get_for_factory(codex_copy) is not None
+
 
 async def test_concurrent_first_starts_of_a_role_share_one_copy(
     client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
@@ -6569,3 +6616,89 @@ async def test_a_copy_holding_role_pinned_to_an_offline_host_is_refused(
     assert refused.json()["error"]["code"] == "factory_role_agent_required", refused.text
     assert refused.json()["error"]["message"] == "Connect a host to start the Reviewer"
     assert len(store.list_conversations().data) == sessions_before
+
+
+@pytest.mark.parametrize(
+    ("moves", "expect_conflict"),
+    [(["codex"], False), (["codex", "claude"], True)],
+    ids=["one-move", "moved-back"],
+)
+async def test_a_host_change_during_a_copy_never_runs_the_new_hosts_native_by_reference(
+    client_for: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    moves: list[str],
+    expect_conflict: bool,
+) -> None:
+    """The owner moves a role to another host while a copy is being made, at the copy's
+    artifact boundary. The role then runs its copy of the new host's default, or the
+    start is refused with a retryable conflict, and never runs that default by reference
+    while the role holds the old copy."""
+    from omnigent.factory import role_agents
+
+    codex_agent_id = uuid.uuid4().hex
+    monkeypatch.setitem(
+        AGENT_SPECS, codex_agent_id, (CODEX_NATIVE_AGENT_NAME, "harness: codex-native")
+    )
+    client = client_for("factory")
+    app = client._transport.app
+    store = app.state.factory.conversation_store
+    identities = SqlAlchemyProjectIdentityStore(db_uri)
+    project_id, pm = await _project_without_agents(client, db_uri)
+    host_claude = _online_host(app, monkeypatch)
+    # A second online host of the owner's: host names are unique per owner, so it is
+    # registered by hand rather than through the helper that names every host alike.
+    from omnigent.host.frames import HostHelloFrame
+
+    host_codex = uuid.uuid4().hex
+    app.state.host_store.upsert_on_connect(
+        host_codex,
+        "Codex host",
+        ALICE,
+        configured_harnesses={"claude-native": "binary-missing", "codex-native": True},
+    )
+    app.state.host_registry.register(
+        host_codex,
+        type("FakeWS", (), {"send_text": lambda self, d: None, "receive_text": lambda self: ""})(),
+        HostHelloFrame(version="0.1.0", frame_protocol_version=1, name=host_codex),
+        owner=ALICE,
+    )
+    identities.update_identity(
+        project_id,
+        pm,
+        actor_user_id=ALICE,
+        session_overrides={"workspace": "/work/reviewer", "host_id": host_claude},
+    )
+    hosts = {"claude": host_claude, "codex": host_codex}
+
+    def move_host(target: str) -> None:
+        identities.update_identity(
+            project_id,
+            pm,
+            actor_user_id=ALICE,
+            session_overrides={"workspace": "/work/reviewer", "host_id": hosts[target]},
+        )
+
+    pending_moves = [lambda target=target: move_host(target) for target in moves]
+    original_copy = role_agents.copy_agent_bundle
+
+    def copy_at_the_boundary(*args: Any, **kwargs: Any) -> Any:
+        # Runs inside each copy, after its bundle is read and before the copy is stored.
+        if pending_moves:
+            pending_moves.pop(0)()
+        return original_copy(*args, **kwargs)
+
+    monkeypatch.setattr(role_agents, "copy_agent_bundle", copy_at_the_boundary)
+    started = await _start(client, project_id, pm)
+    if expect_conflict:
+        assert started.status_code == 409, started.text
+        assert started.json()["error"]["code"] == "conflict", started.text
+        assert store.list_conversations().data == []
+        return
+    assert started.status_code == 200, started.text
+    session = store.get_conversation(started.json()["session_id"])
+    assert session is not None
+    codex_copy = _native_copy_id(project_id, pm, CODEX_NATIVE_AGENT_NAME)
+    assert (session.host_id, session.agent_id) == (host_codex, codex_copy)
+    assert session.agent_id != codex_agent_id
+    assert identities.get_identity(project_id, pm).agent_id == codex_copy

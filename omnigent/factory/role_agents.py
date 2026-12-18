@@ -245,17 +245,22 @@ def prepare_role_agent(
         return None
 
 
-def native_copy_id(project_id: str, identity_id: str, native_default: Agent) -> str:
-    """The id of a role's copy of *native_default*, a native agent's row.
+def native_default_source_id(native_default: Agent) -> str:
+    """The id a native default's copies derive from: the built-in id of its name.
 
     Derived from the native's name, not the row's id, so a copy names the same
     native default on every server, whatever id its row was seeded under.
     """
+    return builtin_agent_id(native_default.name)
+
+
+def native_copy_id(project_id: str, identity_id: str, native_default: Agent) -> str:
+    """The id of a role's copy of *native_default*, a native agent's row."""
     return role_agent_id(
         current_workspace_id(),
         project_id,
         identity_id,
-        builtin_agent_id(native_default.name),
+        native_default_source_id(native_default),
     )
 
 
@@ -297,23 +302,20 @@ def mint_role_agent(factory: RoleAgentSource, project: Project, identity_id: str
     return _mint_copy_of(factory, project, identity_id, source, source.id)
 
 
-def mint_native_role_agent(
-    factory: RoleAgentSource, project: Project, identity_id: str, native_default: Agent
+def mint_role_copy(
+    factory: RoleAgentSource, project: Project, identity_id: str, source: Agent, source_id: str
 ) -> Agent | None:
-    """Store a role's copy of the native default its session's host resolves.
+    """Store a role's copy of *source* when a session starts, the id deriving from
+    *source_id*: an existing copy is reused, a missing one is minted again under the
+    same id.
 
-    Run when a session starts, for a project that names no default. A failure
-    of any kind returns ``None``, and the session runs the native default by
-    reference, as it did before roles had copies: a copy never fails a start.
+    A failure of any kind returns ``None``: the session then runs *source* by
+    reference, and a copy never fails a start.
     """
     try:
-        return _mint_copy_of(
-            factory, project, identity_id, native_default, builtin_agent_id(native_default.name)
-        )
+        return _mint_copy_of(factory, project, identity_id, source, source_id)
     except Exception:
-        _logger.warning(
-            "Could not give the role its own copy of the native default", exc_info=True
-        )
+        _logger.warning("Could not give the role its own copy of a default", exc_info=True)
         return None
 
 

@@ -23,8 +23,9 @@ from omnigent.factory.identity_store import (
 )
 from omnigent.factory.role_agents import (
     mint_lead_agent,
-    mint_native_role_agent,
+    mint_role_copy,
     native_copy_id,
+    native_default_source_id,
     role_agent_id,
 )
 from omnigent.factory.runtime import FactoryRuntime
@@ -615,8 +616,8 @@ def test_a_role_claims_its_copy_of_a_native_default_once(
 
     pm = _role(factory, owner, "PM")
     assert pm["agent_id"] is None
-    first = mint_native_role_agent(factory, project, pm["id"], native)
-    again = mint_native_role_agent(factory, project, pm["id"], native)
+    first = mint_role_copy(factory, project, pm["id"], native, native_default_source_id(native))
+    again = mint_role_copy(factory, project, pm["id"], native, native_default_source_id(native))
     assert first is not None and again is not None and first.id == again.id
     assert first.id == native_copy_id(project_id, pm["id"], native)
     assert first.project_id == project_id and first.name == CLAUDE_NATIVE_AGENT_NAME
@@ -639,7 +640,7 @@ def test_a_role_claims_its_copy_of_a_native_default_once(
     agents.create_user_agent(chosen_id, "chosen", f"{chosen_id}/bundle", owner=OWNER)
     qa = _role(factory, owner, "QA")
     identities.update_identity(factory, owner, qa["id"], agent_id=chosen_id)
-    qa_copy = mint_native_role_agent(factory, project, qa["id"], native)
+    qa_copy = mint_role_copy(factory, project, qa["id"], native, native_default_source_id(native))
     assert qa_copy is not None
     lost = factory.identities.claim_role_agent(
         project_id, qa["id"], expected_agent_id=None, agent_id=qa_copy.id
@@ -649,5 +650,8 @@ def test_a_role_claims_its_copy_of_a_native_default_once(
     # An uncopyable default is not copied: the role keeps running it by reference.
     reviewer = _role(factory, owner, "Reviewer")
     monkeypatch.setattr(role_agents, "_loads_like_the_copy", lambda bundle: False)
-    assert mint_native_role_agent(factory, project, reviewer["id"], native) is None
+    assert (
+        mint_role_copy(factory, project, reviewer["id"], native, native_default_source_id(native))
+        is None
+    )
     assert agents.get_for_factory(native_copy_id(project_id, reviewer["id"], native)) is None

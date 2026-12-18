@@ -41,8 +41,10 @@ from omnigent.factory.identity_store import (
 from omnigent.factory.module import gate
 from omnigent.factory.notifications import TurnActor, turn_level
 from omnigent.factory.role_agents import (
-    mint_native_role_agent,
+    default_role_agent,
+    mint_role_copy,
     native_copy_id,
+    native_default_source_id,
     native_role_copy_source,
 )
 from omnigent.factory.runtime import FactoryRuntime, IdentityStart
@@ -153,18 +155,30 @@ async def wait_for_local_role_starts(project_id: str, identity_id: str) -> None:
             )
 
 
+class _CopyClaim(NamedTuple):
+    """A role copy the start must give its role: *source* is copied under an id that
+    derives from *source_id*, the same id a copy of it has always had."""
+
+    source: Agent
+    source_id: str
+
+
+#: Claim rounds a start may run. A host change during a copy may need one more round;
+#: a start that still needs a claim after these is refused rather than run unclaimed.
+_ROLE_COPY_CLAIM_ROUNDS = 2
+
+
 class _RoleSettings(NamedTuple):
     """A role's start settings, resolved against the host it starts on.
 
     :param start: The create fields and the identity's active session.
     :param agent: The agent the session runs.
-    :param claim: For a project with no default, the native default the host
-        resolves when the role must be given its own copy of it, or ``None``.
+    :param claim: The role copy this start must claim before it runs, or ``None``.
     """
 
     start: IdentityStart
     agent: Agent | None
-    claim: Agent | None
+    claim: _CopyClaim | None
 
 
 def _agent_launch_settings(agent: Agent | None) -> tuple[object, ...] | None:
@@ -765,24 +779,32 @@ async def _start_identity_session(
             provider = project.config.get("sandbox_provider")
             if isinstance(provider, str) and provider in sandbox_providers:
                 fields["sandbox_provider"] = provider
-        claim: Agent | None = None
-        # A project with no default leaves its roles to the native default their host
-        # resolves. Such a role gets its own copy of it, and follows the host: a copy
-        # of a native default the host lacks is switched, never run there.
-        follows_host = not project.config.get("agent_id") and (
-            identity.agent_id is None
-            or native_role_copy_source(project, identity.id, identity.agent_id) is not None
+        claim: _CopyClaim | None = None
+        # An automatic native copy is inherited: a project with no default follows the
+        # host's native default, and a project that names one gives the role its copy of it.
+        follows_native_copy = identity.agent_id is not None and (
+            native_role_copy_source(project, identity.id, identity.agent_id) is not None
         )
-        if follows_host:
+        if project.config.get("agent_id"):
+            default = default_role_agent(factory, project) if follows_native_copy else None
+            if default is not None:
+                # Run the default by reference until the start claims the role's copy of it.
+                fields["agent_id"] = default.id
+                agent = default
+                claim = _CopyClaim(default, default.id)
+        elif identity.agent_id is None or follows_native_copy:
             host_native = host_native_agent(identity, keep_on_miss=identity.agent_id is not None)
-            if host_native is not None:
-                if identity.agent_id is None or identity.agent_id != native_copy_id(
-                    project.id, identity.id, host_native
-                ):
-                    # Run it by reference until the start claims the role's copy of it.
-                    fields["agent_id"] = host_native.id
-                    agent = host_native
-                    claim = host_native
+            # A usable copy of the host's default is reused as it is; a missing one is minted
+            # again under the same id.
+            if host_native is not None and not (
+                agent is not None
+                and agent.id == identity.agent_id
+                and identity.agent_id == native_copy_id(project.id, identity.id, host_native)
+            ):
+                # Run it by reference until the start claims the role's copy of it.
+                fields["agent_id"] = host_native.id
+                agent = host_native
+                claim = _CopyClaim(host_native, native_default_source_id(host_native))
         if not (fields.get("agent_id") or project.config.get("agent_id")):
             # A chosen agent that is gone or unusable, with no project default to fall back on.
             raise OmnigentError(
@@ -812,17 +834,16 @@ async def _start_identity_session(
             require_agent_keeps_approval(factory, settings.agent, snapshot.name)
         return settings
 
-    def claim_native_copy(identity: ProjectIdentity, native: Agent) -> ProjectIdentity | None:
-        """Give the role its own copy of *native*, the default its host resolves.
+    def claim_role_copy(identity: ProjectIdentity, claim: _CopyClaim) -> ProjectIdentity | None:
+        """Give the role its copy of *claim*'s source, or ``None`` when no copy is made.
 
-        The copy is made outside the role's row lock, and the claim writes only if
-        the role still runs what this snapshot read, so an agent the owner chose
-        meanwhile stands. Either way the start goes on from the role as now stored,
-        so the claim itself never makes the start a CONFLICT. ``None`` leaves the
-        role running *native* by reference, as it did before roles had copies.
+        The copy is made outside the role's row lock, and the claim writes only if the
+        role still runs what this snapshot read, so an agent the owner chose meanwhile
+        stands. The start goes on from the role as stored now, so the claim itself is
+        never a CONFLICT.
         """
         try:
-            copy = mint_native_role_agent(factory, project, identity.id, native)
+            copy = mint_role_copy(factory, project, identity.id, claim.source, claim.source_id)
             if copy is None:
                 return None
             return factory.identities.claim_role_agent(
@@ -832,20 +853,29 @@ async def _start_identity_session(
                 agent_id=copy.id,
             )
         except Exception:
-            _logger.warning(
-                "Could not claim the role's own copy of a native default", exc_info=True
-            )
+            _logger.warning("Could not claim the role's copy of a default", exc_info=True)
             return None
 
     # Artifact reads can block on remote storage. Only database revalidation belongs
     # inside the start snapshot transaction, after the selected artifact has been checked.
     validated = await asyncio.to_thread(resolve_settings)
-    if validated is not None and validated.claim is not None:
-        # Claimed before the prepare check, so its snapshot already names the copy.
-        claimed = await asyncio.to_thread(claim_native_copy, snapshot, validated.claim)
-        if claimed is not None:
-            snapshot = claimed
-            validated = await asyncio.to_thread(resolve_settings)
+    copy_failed = False
+    for _ in range(_ROLE_COPY_CLAIM_ROUNDS):
+        if validated is None or validated.claim is None:
+            break
+        # Each claimed snapshot is refreshed before the prepare check, so it names the copy.
+        claimed = await asyncio.to_thread(claim_role_copy, snapshot, validated.claim)
+        if claimed is None:
+            copy_failed = True
+            break
+        snapshot = claimed
+        validated = await asyncio.to_thread(resolve_settings)
+    if validated is not None and validated.claim is not None and not copy_failed:
+        # The host moved while copies were made, and each round's claim left another to make.
+        raise OmnigentError(
+            "The role's host changed while its agent was being copied; retry",
+            code=ErrorCode.CONFLICT,
+        )
     client_surface = resolve_session_surface(request.headers)
     browser_labels = (
         browser_agent_tools_creation_labels(request.headers) if started_by is None else {}
