@@ -93,10 +93,286 @@ it("records the explicit requirement snapshot and refreshes it after success", a
     }
     return [200, signed ? { ...initial, snapshot: "b".repeat(64), pending: [] } : initial];
   });
-  fireEvent.click(await screen.findByRole("button", { name: "Give risk-ok" }));
+  expect(await screen.findByRole("region", { name: "Your sign-off is needed" })).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Give risk-ok" }));
   expect(await screen.findByText("Sign-off recorded.")).toBeVisible();
   await waitFor(() => expect(screen.queryByRole("button", { name: "Give risk-ok" })).toBeNull());
   expect(requests).toEqual(["GET", "POST", "GET"]);
+});
+
+it("highlights an eligible configured requirement without an ordinary ask", async () => {
+  setup(() => [
+    200,
+    {
+      ...initial,
+      satisfied: false,
+      requirements: [
+        {
+          ...requirement,
+          name: "Risk acceptance",
+          status: "pending",
+          authority: {
+            owner_included: false,
+            member_ids: [],
+            project_roles: ["manager"],
+            actor_kind: "human",
+          },
+        },
+      ],
+    },
+  ]);
+  const card = await screen.findByRole("region", { name: "Your sign-off is needed" });
+  expect(card).toHaveAttribute("data-testid", "factory-ticket-signoff-attention");
+  expect(screen.getByText("You can give this sign-off.")).toBeVisible();
+  expect(screen.getByRole("button", { name: "Give Risk acceptance" })).toBeEnabled();
+});
+
+it("names selected approvers without offering an unauthorized viewer an action", async () => {
+  setup(() => [
+    200,
+    {
+      ...initial,
+      satisfied: false,
+      requirements: [
+        {
+          ...requirement,
+          name: "Legal review",
+          status: "pending",
+          eligible: false,
+          action: null,
+          unavailable_reason: "Project sharing is paused",
+          authority: {
+            owner_included: true,
+            member_ids: ["manager@example.test", "counsel@example.test"],
+            project_roles: ["manager"],
+            actor_kind: "human",
+          },
+        },
+      ],
+    },
+  ]);
+  expect(await screen.findByRole("region", { name: "Sign-offs are needed" })).toBeVisible();
+  expect(screen.getByText(/You are selected, but can’t sign off now/)).toHaveTextContent(
+    "Project sharing is paused",
+  );
+  expect(screen.getByText(/Named members/)).toHaveTextContent("counsel@example.test");
+  expect(screen.getByText(/Exact project roles/)).toHaveTextContent("manager");
+  expect(screen.queryByRole("button", { name: /Give Legal review/ })).toBeNull();
+});
+
+it("keeps remaining blockers highlighted after a partial success", async () => {
+  let signed = false;
+  setup((method) => {
+    if (method === "POST") signed = true;
+    const legal = {
+      ...requirement,
+      key: "legal-review",
+      name: "Legal review",
+      status: signed ? ("satisfied" as const) : ("pending" as const),
+      action: signed ? null : ("approve" as const),
+      giver: signed ? "manager@example.test" : null,
+    };
+    const risk = {
+      ...requirement,
+      name: "Risk acceptance",
+      status: "pending" as const,
+      eligible: false,
+      action: null,
+      authority: {
+        owner_included: true,
+        member_ids: [],
+        project_roles: [],
+        actor_kind: "human" as const,
+      },
+    };
+    return [
+      200,
+      {
+        ...initial,
+        snapshot: signed ? "b".repeat(64) : initial.snapshot,
+        satisfied: false,
+        requirements: [legal, risk],
+      },
+    ];
+  });
+  fireEvent.click(await screen.findByRole("button", { name: "Give Legal review" }));
+  expect(await screen.findByText("Sign-off recorded.")).toBeVisible();
+  expect(await screen.findByRole("region", { name: "Sign-offs are needed" })).toBeVisible();
+  expect(screen.getByText("Risk acceptance · pending")).toBeVisible();
+});
+
+it("removes action emphasis when every requirement is satisfied", async () => {
+  setup(() => [
+    200,
+    {
+      ...initial,
+      satisfied: true,
+      requirements: [
+        {
+          ...requirement,
+          name: "Legal review",
+          status: "satisfied",
+          eligible: false,
+          action: null,
+          giver: "counsel@example.test",
+        },
+      ],
+    },
+  ]);
+  expect(await screen.findByRole("region", { name: "Formal sign-offs" })).toBeVisible();
+  expect(screen.getByText("All required sign-offs are satisfied.")).toBeVisible();
+  expect(screen.queryByTestId("factory-ticket-signoff-attention")).toBeNull();
+});
+
+it("treats stale grants as unsatisfied", async () => {
+  setup(() => [
+    200,
+    {
+      ...initial,
+      satisfied: false,
+      requirements: [
+        {
+          ...requirement,
+          name: "Legal review",
+          status: "stale",
+        },
+      ],
+    },
+  ]);
+  expect(await screen.findByRole("region", { name: "Your sign-off is needed" })).toBeVisible();
+  expect(screen.getByText("Legal review · stale")).toBeVisible();
+});
+
+it("shows unknown approval state without inventing an approver action", async () => {
+  setup(() => [
+    200,
+    {
+      ...initial,
+      satisfied: false,
+      requirements: [
+        {
+          ...requirement,
+          name: "Legal review",
+          status: "unknown",
+          eligible: false,
+          action: null,
+          unavailable_reason: "Approval evaluation is paused or unavailable",
+          authority: {
+            owner_included: true,
+            member_ids: [],
+            project_roles: [],
+            actor_kind: "human",
+          },
+        },
+      ],
+    },
+  ]);
+  expect(await screen.findByRole("region", { name: "Sign-offs need attention" })).toBeVisible();
+  expect(screen.getByText("Approval status is unavailable.")).toBeVisible();
+  expect(screen.queryByText(/Waiting for/)).toBeNull();
+  expect(screen.queryByRole("button", { name: /Give Legal review/ })).toBeNull();
+});
+
+it("preserves a server-authorized replacement action for an unavailable prior signer", async () => {
+  setup(() => [
+    200,
+    {
+      ...initial,
+      satisfied: false,
+      requirements: [
+        {
+          ...requirement,
+          name: "Legal review",
+          status: "unknown",
+          eligible: true,
+          action: "approve",
+          unavailable_reason: null,
+        },
+      ],
+    },
+  ]);
+  expect(await screen.findByRole("region", { name: "Your sign-off is needed" })).toBeVisible();
+  expect(screen.getByText(/earlier sign-off can’t be verified/)).toBeVisible();
+  expect(screen.getByRole("button", { name: "Give Legal review" })).toBeEnabled();
+});
+
+it("highlights missing custom approval types from the authoritative response", async () => {
+  setup(() => [
+    200,
+    {
+      ...initial,
+      pending: [],
+      requirements: [],
+      satisfied: false,
+      invalid_references: ["legal-review"],
+    },
+  ]);
+  expect(await screen.findByRole("region", { name: "Sign-offs need attention" })).toBeVisible();
+  expect(screen.getByText("Missing approval type: legal-review")).toBeVisible();
+  expect(screen.getByText(/project owner needs to repair/)).toBeVisible();
+});
+
+it("keeps loading state unknown instead of showing a blocker", async () => {
+  setup(
+    () =>
+      new Promise<[number, unknown]>(() => {
+        // The request stays pending for this initial-loading assertion.
+      }),
+  );
+  expect(await screen.findByRole("status")).toHaveTextContent("Loading sign-offs");
+  expect(screen.queryByTestId("factory-ticket-signoff-attention")).toBeNull();
+});
+
+it("keeps known blocker emphasis while a manual reload refreshes actions", async () => {
+  let requests = 0;
+  let finishReload: ((value: [number, unknown]) => void) | undefined;
+  setup(() => {
+    requests += 1;
+    if (requests === 1) return [200, initial];
+    return new Promise<[number, unknown]>((resolve) => {
+      finishReload = resolve;
+    });
+  });
+  const card = await screen.findByRole("region", { name: "Your sign-off is needed" });
+  fireEvent.click(screen.getByRole("button", { name: "Reload sign-offs" }));
+  expect(await screen.findByText("Refreshing sign-offs…")).toBeVisible();
+  expect(card).toHaveAttribute("aria-busy", "true");
+  expect(screen.getByRole("button", { name: "Give risk-ok" })).toBeDisabled();
+  finishReload?.([200, initial]);
+  await waitFor(() => expect(card).not.toHaveAttribute("aria-busy"));
+});
+
+it("does not invent a blocker when evaluation is unavailable with no requirements", async () => {
+  setup(() => [
+    200,
+    {
+      ...initial,
+      pending: [],
+      requirements: [],
+      satisfied: false,
+      policy_state: "configured",
+    },
+  ]);
+  expect(await screen.findByRole("region", { name: "Formal sign-offs" })).toBeVisible();
+  expect(screen.getByText(/Approval requirement status is unavailable/)).toBeVisible();
+  expect(screen.queryByText(/No configured approval requirements apply/)).toBeNull();
+  expect(screen.queryByTestId("factory-ticket-signoff-attention")).toBeNull();
+});
+
+it("keeps an explicitly empty policy truthful without an unavailable warning", async () => {
+  setup(() => [
+    200,
+    {
+      ...initial,
+      pending: [],
+      requirements: [],
+      satisfied: false,
+      policy_state: "explicit_empty",
+    },
+  ]);
+  expect(await screen.findByText("The owner chose no approval requirements.")).toBeVisible();
+  expect(screen.queryByText(/Approval requirement status is unavailable/)).toBeNull();
+  expect(screen.queryByTestId("factory-ticket-signoff-attention")).toBeNull();
 });
 
 it("shows custom non-Git approval scope, giver and explicit authority", async () => {
@@ -315,4 +591,5 @@ it("hides cached action controls after a failed read and never equates a stored 
   await client.invalidateQueries({ queryKey: factoryKeys.ticket("project", "ticket") });
   expect(await screen.findByRole("alert")).toHaveTextContent("Sign-offs unavailable");
   expect(screen.queryByRole("button", { name: "Give risk-ok" })).toBeNull();
+  expect(screen.queryByTestId("factory-ticket-signoff-attention")).toBeNull();
 });
