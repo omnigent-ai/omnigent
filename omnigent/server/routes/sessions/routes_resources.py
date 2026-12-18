@@ -4432,10 +4432,9 @@ def register_resources_routes(
             {
                 **({"pr_url": pr_url} if pr_url else {}),
                 **({"allow_cached": True} if allow_cached else {}),
+                **({"summary": True} if summary else {}),
             },
         )
-        if summary:
-            params = {**params, "summary": True}
         if viewer is not None:
             params = review_read_params(params, viewer)
         requested_at = time.time()

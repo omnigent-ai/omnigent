@@ -541,7 +541,9 @@ describe("computePullRequestPollInterval", () => {
     it("polls an untracked session as the plain poll does", () => {
       const pending = ready({ pr: { ...ready().pr!, checks: checks({ total: 2, pending: 1 }) } });
       for (const info of [undefined, ready(), pending, ready({ pr: null })]) {
-        expect(computePanelPullRequestPollInterval(info)).toBe(computePullRequestPollInterval(info));
+        expect(computePanelPullRequestPollInterval(info)).toBe(
+          computePullRequestPollInterval(info),
+        );
       }
       expect(computePanelPullRequestPollInterval(pending)).toBe(5_000);
     });
