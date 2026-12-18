@@ -590,13 +590,21 @@ def qwen_system_settings_path(bridge_dir: Path) -> Path:
     return bridge_dir / _QWEN_SETTINGS_FILE
 
 
-def qwen_default_system_settings_path() -> Path:
-    """Return the System settings file Qwen Code reads when no env var names one."""
+def _platform_system_settings_path() -> Path:
     if sys.platform == "darwin":
         return Path("/Library/Application Support/QwenCode/settings.json")
     if sys.platform == "win32":
         return Path("C:\\ProgramData\\qwen-code\\settings.json")
     return Path("/etc/qwen-code/settings.json")
+
+
+#: The System settings file Qwen Code reads when no env var names one.
+_DEFAULT_SYSTEM_SETTINGS_PATH = _platform_system_settings_path()
+
+
+def qwen_default_system_settings_path() -> Path:
+    """Return the System settings file Qwen Code reads when no env var names one."""
+    return _DEFAULT_SYSTEM_SETTINGS_PATH
 
 
 def write_qwen_system_settings(

@@ -4796,8 +4796,8 @@ def _qwen_settings_env_inherited(agent_os_env: OSEnvSpec | None) -> dict[str, st
     """Return the Qwen settings variables the launched Qwen process would inherit.
 
     An active sandbox passes a parent variable only when ``env_passthrough``
-    names it (see :func:`omnigent.inner.os_env.build_helper_env`); ``type: none``
-    passes everything.
+    names it (see :func:`omnigent.inner.os_env.build_helper_env`). With no sandbox
+    spec, or ``type: none``, the terminal copies the runner's whole environment.
 
     :param agent_os_env: The agent's os_env, or ``None`` for the platform sandbox.
     :returns: e.g. ``{"QWEN_CODE_SYSTEM_SETTINGS_PATH": "/etc/ci/settings.json"}``.
@@ -4808,7 +4808,7 @@ def _qwen_settings_env_inherited(agent_os_env: OSEnvSpec | None) -> dict[str, st
     )
 
     sandbox = agent_os_env.sandbox if agent_os_env is not None else None
-    unsandboxed = sandbox is not None and sandbox.type == "none"
+    unsandboxed = sandbox is None or sandbox.type == "none"
     passthrough = set((sandbox.env_passthrough or []) if sandbox is not None else [])
     return {
         name: os.environ[name]

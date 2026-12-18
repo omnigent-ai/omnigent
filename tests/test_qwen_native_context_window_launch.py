@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from omnigent.harnesses.qwen_native import bridge as qwen_bridge
 from omnigent.harnesses.qwen_native import main as qn_main
 from omnigent.harnesses.qwen_native.bridge import (
     QWEN_SYSTEM_DEFAULTS_ENV_VAR,
@@ -40,8 +41,13 @@ class _FakeRegistry:
         raise _CapturedLaunch()
 
 
+_NO_OS_ENV = object()
+
+
 def _launch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sandbox: OSEnvSandboxSpec
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sandbox: OSEnvSandboxSpec | object | None,
 ) -> dict[str, str]:
     """Run the qwen auto-create path up to the terminal spec; return its env overrides."""
     workspace = tmp_path / "ws"
@@ -55,7 +61,9 @@ def _launch(
 
     monkeypatch.setattr(orch, "_fetch_native_launch_snapshot", _fake_snapshot)
     registry = _FakeRegistry()
-    agent = SimpleNamespace(os_env=OSEnvSpec(type="caller_process", sandbox=sandbox))
+    agent = SimpleNamespace(
+        os_env=None if sandbox is _NO_OS_ENV else OSEnvSpec(type="caller_process", sandbox=sandbox)  # type: ignore[arg-type]
+    )
 
     async def _run() -> None:
         with pytest.raises(_CapturedLaunch):
@@ -78,6 +86,10 @@ def bridge_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     root = tmp_path / "bridges"
     root.mkdir(mode=0o700)
     isolate_native_bridge_roots(root, monkeypatch)
+    # Never read the host's own Qwen System settings.
+    monkeypatch.setattr(
+        qwen_bridge, "_DEFAULT_SYSTEM_SETTINGS_PATH", tmp_path / "platform" / "settings.json"
+    )
     return root
 
 
@@ -99,6 +111,8 @@ def _with_window(settings: dict[str, object]) -> dict[str, object]:
 @pytest.mark.parametrize(
     ("sandbox", "child_sees_ci_file"),
     [
+        pytest.param(_NO_OS_ENV, True, id="no-agent-os-env"),
+        pytest.param(None, True, id="os-env-without-sandbox"),
         pytest.param(OSEnvSandboxSpec(type="none"), True, id="unsandboxed"),
         pytest.param(
             OSEnvSandboxSpec(type="linux_bwrap", env_passthrough=[QWEN_SYSTEM_SETTINGS_ENV_VAR]),
@@ -112,7 +126,7 @@ def test_qwen_native_launch_adds_the_window_to_the_settings_qwen_would_load(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     bridge_root: Path,
-    sandbox: OSEnvSandboxSpec,
+    sandbox: OSEnvSandboxSpec | object | None,
     child_sees_ci_file: bool,
 ) -> None:
     """The System-scope file starts from what the launched Qwen would read, plus the window."""
