@@ -9402,6 +9402,7 @@ async def _forward_event_to_runner(
     agent_revision: str | None = None,
     startup_input_id: str | None = None,
     notice_sender: str | None = None,
+    sender_context: bool = False,
 ) -> str:
     """
     Persist a user event and forward it to the runner.
@@ -9903,7 +9904,12 @@ async def _forward_event_to_runner(
     # The runner's sessions-native POST returns 202 immediately
     # and starts the turn as a background task. No streaming
     # response to drain — events flow through GET /stream.
-    if notice_sender and body.type == "message" and isinstance(runner_body.get("content"), list):
+    if (
+        notice_sender
+        and sender_context
+        and body.type == "message"
+        and isinstance(runner_body.get("content"), list)
+    ):
         runner_body["content"] = runner_message_content(
             runner_body["content"], notice_sender, _effective_harness or _resolve_harness(conv)
         )
@@ -10368,6 +10374,7 @@ async def _dispatch_session_event_to_runner_impl(
     factory: FactoryRuntime | None = None,
     notice_sender: str | None = None,
     sender_context: bool = False,
+    sdk_sender_context: bool | None = None,
 ) -> _SessionEventDispatchResult:
     """
     Forward an item-event to the runner with harness-aware dispatch.
@@ -10855,6 +10862,7 @@ async def _dispatch_session_event_to_runner_impl(
         agent_revision=agent_revision,
         startup_input_id=startup_input.input_id if startup_input is not None else None,
         notice_sender=notice_sender,
+        sender_context=sender_context if sdk_sender_context is None else sdk_sender_context,
     )
     return _SessionEventDispatchResult(item_id=item_id, pending_id=None)
 

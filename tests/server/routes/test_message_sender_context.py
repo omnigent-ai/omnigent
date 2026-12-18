@@ -97,6 +97,7 @@ async def sender_session(
 
 
 @pytest.mark.parametrize("harness", ["openai-agents", "claude-sdk", "codex-native"])
+@pytest.mark.parametrize("sender_context", [False, True], ids=["ordinary", "factory"])
 @pytest.mark.parametrize("author", [ALICE, BOB, None])
 # Typed text that looks like, or is, a sender line must never become sender metadata.
 @pytest.mark.parametrize(
@@ -111,6 +112,7 @@ async def test_delivery_names_the_sender_without_changing_typed_text(
     sender_session: Any,
     tmp_path: Path,
     harness: str,
+    sender_context: bool,
     author: str | None,
     text: str,
 ) -> None:
@@ -131,9 +133,11 @@ async def test_delivery_names_the_sender_without_changing_typed_text(
         created_by=author,
         native_terminal_ready=True,
         notice_sender=author,
+        sender_context=False,
+        sdk_sender_context=sender_context,
     )
     message = sent[-1]["content"]
-    if harness == "codex-native" or author is None:
+    if harness == "codex-native" or author is None or not sender_context:
         assert message == typed
     else:
         assert message == with_notice(typed, author)
@@ -473,6 +477,7 @@ async def test_server_only_change_keeps_legacy_native_sender_delivery(
         native_terminal_ready=True,
         notice_sender=notice_sender,
         sender_context=sender_context,
+        sdk_sender_context=True,
     )
     assert framework_notices(sent[-1]["content"]) == expected_notices
     failure = _prompt_wait_expired_failure(sent[-1])
@@ -861,7 +866,9 @@ async def test_route_names_only_verified_senders(
     from tests.server.routes.test_factory_identity_sessions import _message
 
     app, store, parent, _, sent = sender_session
-    child = store.create_conversation(parent_conversation_id=parent.id)
+    child = store.create_conversation(
+        parent_conversation_id=parent.id, project_id=parent.project_id
+    )
     if queued:
         store.set_labels(child.id, {"omnigent.startup": "pending"})
     store.update_conversation(child.id, harness_override="openai-agents")
@@ -915,5 +922,58 @@ async def test_route_names_only_verified_senders(
         if claim == "workflow-person":
             expected = [sender_notice(person_sender(ALICE))]
         assert framework_notices(sent[-1]["content"]) == expected
+    finally:
+        await runner.aclose()
+
+
+async def test_verified_parent_keeps_native_sender_gate_off(
+    sender_session: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
+    from tests.server.integration.test_sessions_web_send_stable_id import _stub_runner
+    from tests.server.routes.test_factory_identity_sessions import _message
+
+    app, store, parent, _, sent = sender_session
+    child = store.create_conversation(
+        parent_conversation_id=parent.id, project_id=parent.project_id
+    )
+    store.update_conversation(child.id, harness_override="claude-native")
+    token = "runner-token"
+    store.set_runner_id(parent.id, token_bound_runner_id(token))
+    store.set_runner_id(child.id, token_bound_runner_id(token))
+    event = _message("review")
+    event["from_session_id"] = parent.id
+    dispatch = AsyncMock(
+        return_value=SimpleNamespace(item_id="item", pending_id=None, accepted=True, rejected=None)
+    )
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.routes_events._ensure_runner_relay_ready", AsyncMock()
+    )
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.routes_events._ensure_runner_session_initialized",
+        AsyncMock(return_value=True),
+    )
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.routes_events._dispatch_session_event_to_runner",
+        dispatch,
+    )
+    runner = _stub_runner(monkeypatch, sent)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://server"
+        ) as client:
+            response = await client.post(
+                f"/v1/sessions/{child.id}/events",
+                json=event,
+                headers={"X-Forwarded-Email": ALICE, RUNNER_TUNNEL_TOKEN_HEADER: token},
+            )
+        assert response.is_success, response.text
+        kwargs = dispatch.await_args.kwargs
+        assert kwargs["sender_context"] is False
+        assert kwargs["sdk_sender_context"] is True
+        assert kwargs["notice_sender"].startswith(f"session {parent.id}")
     finally:
         await runner.aclose()

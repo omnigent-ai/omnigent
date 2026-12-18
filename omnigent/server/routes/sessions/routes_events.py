@@ -5034,6 +5034,7 @@ def register_events_routes(
                 "queued": True,
                 "pending_id": pending_inputs.make_pending_id(session_id, saved.id),
             }
+        project_sender_context = await session_sender_context(request.app, conv)
         dispatch = await _dispatch_session_event_to_runner(
             session_id,
             conv,
@@ -5062,9 +5063,11 @@ def register_events_routes(
             native_terminal=native_terminal,
             factory=getattr(request.app.state, "factory", None),
             notice_sender=notice_sender,
-            # Native sender handling remains separately gated by project state.
+            # Native runner posts remain uncredited; SDK delivery can use the
+            # separately verified notice sender inside an active Factory.
             sender_context=not _has_runner_created_by_authority(request, conv)
-            and await session_sender_context(request.app, conv),
+            and project_sender_context,
+            sdk_sender_context=project_sender_context,
         )
         if pending_background_title is not None:
             pending_background_title.schedule(expected_seed_title=conv.title)
