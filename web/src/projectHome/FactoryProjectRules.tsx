@@ -18,7 +18,7 @@ import { FactoryReviewerStatus } from "./FactoryReviewerStatus";
 const sections = [
   { key: "mandate", label: "Mandate", icon: FileTextIcon },
   { key: "stages", label: "Stages", icon: ListOrderedIcon },
-  { key: "approvals", label: "Who approves what", icon: BadgeCheckIcon },
+  { key: "approvals", label: "Approvals", icon: BadgeCheckIcon },
   { key: "team", label: "Agent teams", icon: BotIcon },
   { key: "people", label: "Ownership & access", icon: UsersIcon },
   { key: "advanced", label: "Advanced", icon: Settings2Icon },

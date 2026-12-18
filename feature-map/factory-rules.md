@@ -3,12 +3,12 @@
 Factory projects with explicit beta availability show Rules beside Board and
 Summary. Board stays the default. Rules reads existing settings and bounded
 identity/share pages. Only project owners can edit work rules inline under
-**Who approves what**.
+**Approvals**.
 
 ## Sub-features
 
 - `navigation`: `tab=rules` selects Rules. Its five sections are Mandate (the
-  default), Stages, Who approves what, Ownership & access, and Advanced. The
+  default), Stages, Approvals, Ownership & access, and Advanced. The
   `rules_section` values are `mandate`, `stages`, `approvals`, `people`, and
   `advanced`; the legacy `tools` value opens Advanced, and absent/unknown values
   select Mandate. There is no Project tools tab. This key is independent of
@@ -21,7 +21,7 @@ identity/share pages. Only project owners can edit work rules inline under
   chat messages and ticket drafts, Summary window and board scroll. Phone ticket overlays
   cover the main view. Rules scroll is retained per project and section.
 - `contents`: Only the selected section is visible. Mandate shows the agent
-  instructions; Stages shows the stages/review stage; Who approves what shows
+  instructions; Stages shows the stages/review stage; Approvals shows
   configured ticket kinds, start guidance, landing profiles and team routing.
   Ownership & access shows the caller's access and permitted sharing details;
   Advanced holds Session defaults: Managers pick Default model and Default effort
@@ -63,8 +63,14 @@ identity/share pages. Only project owners can edit work rules inline under
   (`rulesDialog` and `teamDialogMember`), and the header’s ⋯ menu also opens Share.
   Rules hosts the existing Stages, project settings and dedicated Mandate
   dialogs. The header also opens the Mandate dialog.
-- Only owners can use **Rules → Who approves what → Edit work rules**.
-  Once saved, tighter filing, landing and sign-off requirements cannot be undone.
+- In **Rules → Approvals → Approval rules**, the owner can edit, disable
+  or remove any approval and add custom ones. All filters within a condition
+  must match. Alternatives are combined with OR. Empty rules require nothing.
+- **Approvals** on a ticket shows applicable rules and recorded decisions.
+  Custom approvals belong to the project owner and survive edits until withdrawn.
+  Landing guidance does not block Done or confer permission to merge.
+- Only owners can use **Edit work rules**. Previously saved filing restrictions
+  and blocked landing profiles remain protected.
 - `refusals`: An identities 401/403/404 hides cached Rules values and latches an unavailable
   state until reload. Sharing refusals hide only cached shared access and refresh
   the caller's access; an unsupported sharing route also hides only shared access. Other
@@ -79,7 +85,7 @@ identity/share pages. Only project owners can edit work rules inline under
 Open an enabled Factory project and select Rules. Choose a section in Rules'
 navigation, or use Copy URL in Ownership & access to share that section. A role's
 **Edit** on the Lead's team card in chat opens that role in Agent teams.
-Under **Who approves what**, owners can choose **Edit work rules**. Switch views with an
+Under **Approvals**, owners can choose **Edit work rules**. Switch views with an
 unsent ticket comment or chat message, then return: the open panel and draft remain.
 Use ticket search in the board controls row to return to matching tickets on Board.
 

@@ -2378,6 +2378,7 @@ async def _auto_create_opencode_terminal(
                     server.auth_secret,
                     xdg_data_home=server.xdg_data_home,
                     xdg_config_home=server.xdg_config_home,
+                    xdg_state_home=server.xdg_state_home,
                 ),
                 scrollback=100_000,
                 tmux_allow_passthrough=True,
@@ -2749,7 +2750,9 @@ async def _rehydrate_opencode_session_from_transcript(
         "it as history; do not re-run prior actions.]\n\n" + transcript
     )
     try:
-        await opencode_client.seed_context(opencode_session_id, text)
+        await opencode_client.seed_context(
+            opencode_session_id, text, description="Earlier conversation restored as context"
+        )
     except Exception:
         _logger.warning(
             "opencode resume: rehydration seed failed for %s", omnigent_session_id, exc_info=True

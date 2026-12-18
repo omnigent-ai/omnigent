@@ -7729,8 +7729,12 @@ function ConversationRowImpl({
 
   if (isEditing) {
     return (
-      <li ref={rowRef}>
+      <li ref={rowRef} className={cn(familyIndented && "ml-6")}>
         <SidebarEditRow
+          // Same gutter as the row's title: pl-7 + the input's px-1 match the row's pl-8.
+          className={cn(
+            (familyExpanded !== undefined || (alignTitleWithFamilies && !familyIndented)) && "pl-7",
+          )}
           // Prefer the just-committed name so a rename reopened before the
           // prop catches up starts from what the row shows.
           initialTitle={pendingTitle ?? conversation.title ?? ""}
