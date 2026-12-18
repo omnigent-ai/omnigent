@@ -1564,6 +1564,10 @@ class HostProcess:
         # One switch at a time, so Chrome's state and config.yaml always agree.
         self._chrome_browser_switch_lock = asyncio.Lock()
         self._identity = identity
+        from omnigent.runner import pull_request_metadata
+
+        # Every pull request metadata stamp names the host that read it.
+        pull_request_metadata.set_host_id(identity.host_id)
         self._server_url = server_url.rstrip("/")
         self._server_still_ours = server_still_ours
         # One reader per workspace, so its registry keeps state between
