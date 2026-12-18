@@ -2356,7 +2356,6 @@ def create_scheduled_tasks_router(
                         host_id = picked.host_id
                 else:
                     bound = await _bind_agent(agent, owner_id)
-                    bound = await _bind_agent(agent, owner_id)
                 project_id = project.id if project else None
                 source_copy: Conversation | None = None
                 # Acquired before the save, so the commit and the registration
