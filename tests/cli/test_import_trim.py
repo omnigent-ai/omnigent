@@ -218,8 +218,8 @@ class CliTrimTest(LoaderTrimTestCase):
         result = _import_from(self.home, "--harness", "claude", "--last", "1")
         assert result.exit_code == 1, result.output
         assert (
-            f"Failed {_CLAUDE_ID}: Couldn't read Claude Code session {_CLAUDE_ID}: its transcript "
-            "couldn't be read from disk (SessionReadBudgetError)." in result.output
+            f"Failed {_CLAUDE_ID}: Couldn't read Claude Code session {_CLAUDE_ID}: its history "
+            "starts past how much of a transcript this import reads." in result.output
         )
         assert "Run the same command again" not in result.output
         post.assert_not_called()

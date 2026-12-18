@@ -7645,10 +7645,13 @@ def _unreadable_session_message(harness: str, session_id: str, exc: BaseExceptio
     The exception text can hold local paths and parser internals, so only its kind is
     named.
     """
-    from omnigent.session_import.models import IMPORT_SOURCE_LABELS
+    from omnigent.session_import.models import IMPORT_SOURCE_LABELS, SessionReadBudgetError
 
     label = IMPORT_SOURCE_LABELS.get(harness, harness)
-    if isinstance(exc, UnicodeDecodeError):
+    if isinstance(exc, SessionReadBudgetError):
+        # The file reads fine; the budget ends the read before any history.
+        reason = "its history starts past how much of a transcript this import reads"
+    elif isinstance(exc, UnicodeDecodeError):
         reason = "its transcript isn't valid UTF-8"
     elif isinstance(exc, (FileNotFoundError, PermissionError)):
         reason = f"its transcript file couldn't be opened ({type(exc).__name__})"
