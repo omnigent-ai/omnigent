@@ -1639,7 +1639,17 @@ function FileViewerBody({
     requestedDiff &&
     linkedFileRef.current?.conversationId === conversationId &&
     linkedFileRef.current?.path === path;
-  const lastCommitDiff = useFileDiff(conversationId, isVideo || comparisonListing ? null : path, {
+  // Fetch only a diff the viewer can show, once the file's type is known: until its content
+  // loads, the type checks see only the extension.
+  const skipsLastCommitDiff =
+    !!comparisonListing ||
+    isImage ||
+    isPdf ||
+    isVideo ||
+    isModel ||
+    isSpreadsheet ||
+    fileQuery.isLoading;
+  const lastCommitDiff = useFileDiff(conversationId, skipsLastCommitDiff ? null : path, {
     requested: linkedDiff,
   });
   const diffQuery = comparisonListing ? comparisonListing.query : lastCommitDiff;
