@@ -305,7 +305,7 @@ _NOT_BLOCKING = re.compile(
     r"\b(?:no|non|not|zero|nothing|without)[\s-]+(?:\w+\s+)?(?:blocking|blocked|blockers?)\b"
     # An empty blocker summary: "Blocking: none.", "Blockers - n/a".
     r"|\b(?:blocking|blockers?)(?:\s+issues?)?\s*[:=\-\u2013\u2014]?\s*(?:none|nothing|n/a|0)"
-    r"(?![\w/])",
+    r"(?=\s*(?:[.;,!?)\n]|$))",
     re.IGNORECASE,
 )
 _CHANGE_ASK = re.compile(

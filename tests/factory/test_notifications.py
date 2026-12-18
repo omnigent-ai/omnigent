@@ -1844,6 +1844,9 @@ async def test_review_relays_ask_for_action_only_when_there_is_some(
         ("worker", "The failure happens when you review it again.", "info"),
         ("the_reviewer", "Blocking: none. LGTM.", "info"),
         ("the_reviewer", "Blocking: none. One blocking finding: the retry loops.", "address"),
+        ("the_reviewer", "Blocking: none of the retry paths back off.", "address"),
+        ("the_reviewer", "Blocking: nothing retries after a 503.", "address"),
+        ("the_reviewer", "Blocker: 0-byte uploads are dropped.", "address"),
     ],
 )
 def test_relay_ask_reads_the_request_in_a_comment(author: str, text: str, ask: str) -> None:
