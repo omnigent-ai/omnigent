@@ -1,5 +1,11 @@
-import { ExternalLinkIcon, LinkIcon, MoreHorizontalIcon, UploadIcon } from "lucide-react";
-import { useEffect, useRef, useState, type RefObject } from "react";
+import {
+  ExternalLinkIcon,
+  LinkIcon,
+  MoreHorizontalIcon,
+  Trash2Icon,
+  UploadIcon,
+} from "lucide-react";
+import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import {
   useMutation,
   useQueryClient,
@@ -7,6 +13,15 @@ import {
   type InfiniteData,
   type QueryClient,
 } from "@tanstack/react-query";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { useWorkspaceDraftOwner } from "@/lib/workspaceDraftOwner";
+import { saveProjectFileDraft } from "./projectFileDrafts";
 import { Button } from "@/components/ui/button";
 import { type AutoLoadBudget, useLoadMoreWhenVisible } from "@/components/InfiniteScrollSentinel";
 import { factoryFileAccept } from "@/lib/attachments";
@@ -14,6 +29,7 @@ import { WorkspaceFileIcon } from "@/shell/WorkspaceFileIcon";
 import { formatBytes } from "@/shell/fileStatusUtils";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
 import {
+  deleteProjectFile,
   factoryKeys,
   uploadProjectFile,
   writeErrorMessage,
@@ -69,6 +85,16 @@ export function refreshProjectFileLists(client: QueryClient, projectId: string) 
     client.invalidateQueries({ queryKey: factoryKeys.fileList(projectId) }),
     client.invalidateQueries({ queryKey: factoryKeys.folders(projectId) }),
   ]);
+}
+
+export function refreshProjectFileReferences(
+  client: QueryClient,
+  projectId: string,
+  file: ProjectFile,
+) {
+  void refreshProjectFileLists(client, projectId);
+  if (file.ticket_id)
+    void client.invalidateQueries({ queryKey: factoryKeys.ticket(projectId, file.ticket_id) });
 }
 
 export function FileError({ error }: { error: unknown }) {
@@ -258,11 +284,113 @@ export function ProjectFileUpload({
   );
 }
 
+interface DeleteFileProps {
+  projectId: string;
+  file: ProjectFile;
+  onDeleted: (id: string) => void;
+}
+
+export function ProjectFileDelete({
+  iconOnly = false,
+  disabled,
+  ...props
+}: DeleteFileProps & { iconOnly?: boolean; disabled?: boolean }) {
+  const [trigger, setTrigger] = useState<HTMLButtonElement | null>(null);
+  const label = `Delete ${props.file.filename}`;
+  return (
+    <>
+      <Button
+        type="button"
+        variant={iconOnly ? "ghost" : "destructive"}
+        size={iconOnly ? "icon-sm" : "default"}
+        title={iconOnly ? label : undefined}
+        aria-label={iconOnly ? label : undefined}
+        aria-haspopup="dialog"
+        disabled={disabled}
+        onClick={(event) => setTrigger(event.currentTarget)}
+      >
+        {iconOnly ? <Trash2Icon aria-hidden className="size-4" /> : "Delete file…"}
+      </Button>
+      {trigger && (
+        <DeleteFileDialog {...props} trigger={trigger} onClose={() => setTrigger(null)} />
+      )}
+    </>
+  );
+}
+
+function DeleteFileDialog({
+  projectId,
+  file,
+  onDeleted,
+  trigger,
+  onClose,
+}: DeleteFileProps & { trigger: HTMLButtonElement; onClose: () => void }) {
+  const client = useQueryClient();
+  const owner = useWorkspaceDraftOwner();
+  // Lock the dialog before Escape can race the mutation observer's next render.
+  const [deleting, setDeleting] = useState(false);
+  const mutation = useMutation({
+    mutationKey: [...factoryKeys.file(projectId, file.id), "write"],
+    mutationFn: () => deleteProjectFile(projectId, file.id),
+    onError: () => setDeleting(false),
+    onSuccess: () => {
+      saveProjectFileDraft(projectId, file.id, null, owner);
+      onClose();
+      onDeleted(file.id);
+      refreshProjectFileReferences(client, projectId, file);
+    },
+  });
+  return (
+    <Dialog
+      open
+      onOpenChange={(open) => {
+        if (!open && !deleting) onClose();
+      }}
+    >
+      <DialogContent
+        className="max-h-[85dvh] overflow-y-auto"
+        showCloseButton={!deleting}
+        onCloseAutoFocus={(event) => {
+          event.preventDefault();
+          trigger.focus();
+        }}
+      >
+        <DialogHeader>
+          <DialogTitle>Permanently delete this file?</DialogTitle>
+          <DialogDescription className="[overflow-wrap:anywhere]">
+            {file.filename} will be permanently deleted. This cannot be undone.
+          </DialogDescription>
+        </DialogHeader>
+        {mutation.error && <FileError error={mutation.error} />}
+        <Button disabled={deleting} onClick={onClose}>
+          Cancel
+        </Button>
+        <Button
+          variant="destructive"
+          disabled={deleting}
+          loading={deleting}
+          aria-label="Delete permanently"
+          onClick={() => {
+            setDeleting(true);
+            mutation.mutate();
+          }}
+        >
+          Delete permanently
+        </Button>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 export function ProjectFileList({
+  projectId,
+  onDeleted,
   files,
   onOpen,
   canEdit = false,
 }: {
+  projectId: string;
+  onDeleted: (id: string) => void;
   files: ProjectFile[];
   onOpen: (id: string, action?: ProjectFileAction) => void;
   canEdit?: boolean;
@@ -270,7 +398,11 @@ export function ProjectFileList({
   return (
     <ul className="divide-y rounded-lg border">
       {files.map((file) => (
-        <ProjectFileRow key={file.id} file={file} onOpen={onOpen} canEdit={canEdit} />
+        <ProjectFileRow key={file.id} file={file} onOpen={onOpen} canEdit={canEdit}>
+          {canEdit && file.type !== "link" && (
+            <ProjectFileDelete iconOnly projectId={projectId} file={file} onDeleted={onDeleted} />
+          )}
+        </ProjectFileRow>
       ))}
     </ul>
   );
@@ -279,11 +411,13 @@ export function ProjectFileList({
 export function ProjectFileRow({
   file,
   onOpen,
+  children,
   showTicketLink = true,
   canEdit = false,
 }: {
   file: ProjectFile;
   onOpen: (id: string, action?: ProjectFileAction) => void;
+  children?: ReactNode;
   showTicketLink?: boolean;
   canEdit?: boolean;
 }) {
@@ -357,6 +491,7 @@ export function ProjectFileRow({
       {isLink && canEdit && (
         <ProjectLinkMenu name={name} onAction={(action) => onOpen(file.id, action)} />
       )}
+      {children}
     </li>
   );
 }

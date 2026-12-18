@@ -343,22 +343,20 @@ def create_inbox_items_router(
         """List the caller's items, newest first, with a bounded unread count."""
         owner = _owner(request)
         cursor = _parse_cursor(after)
-        items, next_cursor = await asyncio.to_thread(
-            lambda: store.list_for_user(
-                owner,
-                statuses=frozenset(status) if status else None,
-                created_after=created_after,
-                after=cursor,
-                limit=limit,
-            )
+        items, next_cursor, unread = await asyncio.to_thread(
+            store.list_for_user_with_unread_count,
+            owner,
+            statuses=frozenset(status) if status else None,
+            created_after=created_after,
+            after=cursor,
+            limit=limit,
         )
-        unread = await asyncio.to_thread(
-            lambda: store.count_unread(owner, limit=UNREAD_COUNT_LIMIT)
-        )
+        if unread is None:
+            unread = await asyncio.to_thread(store.count_unread, owner, limit=UNREAD_COUNT_LIMIT)
         return {
             "data": [_item_json(item) for item in items],
             "next_cursor": f"{next_cursor[0]}:{next_cursor[1]}" if next_cursor else None,
-            "unread_count": unread,
+            "unread_count": min(unread, UNREAD_COUNT_LIMIT),
             "unread_count_capped": unread >= UNREAD_COUNT_LIMIT,
         }
 

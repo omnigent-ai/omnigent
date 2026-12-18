@@ -116,10 +116,15 @@ def agent_caller(
 
     identity_id = source.labels.get(PROJECT_IDENTITY_LABEL_KEY)
     if identity_id and require_current_role:
-        identity = factory.identities.get_identity(project.id, identity_id)
+        # The role is bound in the session's own project, which an edit of another board
+        # isn't; that board's grants still come from *project* below.
+        home = project
+        if source.project_id is not None and source.project_id != project.id:
+            home = factory.project(source.project_id, refresh_gate=False)
+        identity = factory.identities.get_identity(home.id, identity_id) if home else None
         live = (
-            factory.live_identity_session(project, identity, read_only=True, conversation=source)
-            if identity
+            factory.live_identity_session(home, identity, read_only=True, conversation=source)
+            if home is not None and identity
             else None
         )
         if live is None or live.id != source.id:
@@ -352,11 +357,12 @@ def project_access(
     """Resolve project access for HTTP and browser updates, without caching grants."""
     if not cleanup and not factory.may_be_enabled():
         raise not_found()
-    project = factory.project(project_id, refresh_gate=not cleanup)
+    project = factory.project(project_id, refresh_gate=False)
+    is_active = not cleanup and factory.refresh_project_gate(project_id, project)
     if (
         project is None
         or (not cleanup and not factory.enabled_for(project.user_id))
-        or (not cleanup and active and not factory.project_active(project))
+        or (not cleanup and active and not is_active)
     ):
         raise not_found()
     if owner_only:
@@ -365,7 +371,7 @@ def project_access(
         level = (
             factory.project_cleanup_level(project, user_id)
             if cleanup
-            else factory.project_level(project, user_id)
+            else factory.project_level(project, user_id, known_active=active and is_active)
         )
     if level is None:
         raise not_found()

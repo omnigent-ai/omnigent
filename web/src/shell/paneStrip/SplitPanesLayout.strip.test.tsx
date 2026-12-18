@@ -964,9 +964,14 @@ describe("SplitPanesLayout: every pane's strip row", () => {
     expect(card.style.getPropertyValue("--border")).not.toBe("");
   });
 
-  it("keeps the terminal's colors on the chat's pane", () => {
+  it("draws the chat's pane and row in the app's colors, and the shell beside it in the terminal's", () => {
     setup({ bodyPaneKey: "a" });
-    const chatCard = row("a").parentElement!;
-    expect(chatCard.style.getPropertyValue("--background")).not.toBe("");
+    const chatPane = row("a").parentElement!;
+    expect(chatPane.style.getPropertyValue("--background")).toBe("");
+    expect(chatPane.style.getPropertyValue("--foreground")).toBe("");
+    expect(chatPane.style.colorScheme).toBe("");
+    const shellPane = row("b").parentElement!;
+    expect(shellPane.style.getPropertyValue("--background")).not.toBe("");
+    expect(shellPane.style.getPropertyValue("--foreground")).not.toBe("");
   });
 });
