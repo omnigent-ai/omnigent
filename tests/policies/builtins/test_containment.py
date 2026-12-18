@@ -43,6 +43,16 @@ _OTHER_SESSION = "9a8b7c6d5e4f40302010a0b0c0d0e0f0"
         ("sys_timer_set", {"seconds": 60, "repeat": True}, "allow_scheduled_task_changes"),
         ("mcp__omnigent__sys_timer_set", {"seconds": 60}, "allow_scheduled_task_changes"),
         (
+            "sys_watch_set",
+            {"command": "echo ok", "interval_seconds": 60},
+            "allow_scheduled_task_changes",
+        ),
+        (
+            "mcp__omnigent__sys_watch_set",
+            {"command": "echo ok", "interval_seconds": 60},
+            "allow_scheduled_task_changes",
+        ),
+        (
             "sys_trigger_subscription_update",
             {"muted_events": ["session.completed"]},
             "allow_scheduled_task_changes",
@@ -75,6 +85,7 @@ def test_each_group_is_denied_until_its_parameter_allows_it(
     [
         ("sys_scheduled_task_list", {}),
         ("sys_timer_cancel", {"timer_id": "t1"}),
+        ("sys_watch_cancel", {"watch_id": "watch_1"}),
         # With no session named, the journal tool reads the session's own.
         ("sys_journal_read", {}),
         ("sys_journal_read", {"kind": "plan"}),
@@ -218,3 +229,45 @@ def test_the_registry_offers_the_policy() -> None:
     assert validate_factory_params(_HANDLER, None) is None
     assert validate_factory_params(_HANDLER, {"allow_memory_writes": True}) is None
     assert validate_factory_params(_HANDLER, {"allow_everything": True}) is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "guard_path",
+    [
+        "omnigent.policies.builtins.safety.ask_on_scheduled_task_change",
+        "omnigent.policies.builtins.safety.check_scheduled_task_change",
+    ],
+)
+async def test_containment_denies_watch_set_composed_with_scheduling_guard(
+    db_uri: str, guard_path: str
+) -> None:
+    """Containment denies ``sys_watch_set`` even when composed with skip-approval guard."""
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation()
+    containment_spec = FunctionPolicySpec(
+        name="contained", on=None, function=FunctionRef(path=_HANDLER, arguments={})
+    )
+    guard_spec = FunctionPolicySpec(
+        name="sched_guard", on=None, function=FunctionRef(path=guard_path, arguments=None)
+    )
+    engine = PolicyEngine(
+        policies=[resolve_function_policy(containment_spec), resolve_function_policy(guard_spec)],
+        label_defs={},
+        ask_timeout=30,
+        conversation_id=conv.id,
+        initial_labels={},
+        initial_session_state={},
+        conversation_store=store,
+    )
+    result = await engine.evaluate(
+        EvaluationContext(
+            phase=Phase.TOOL_CALL,
+            content={
+                "name": "sys_watch_set",
+                "arguments": {"command": "echo ok", "interval_seconds": 60},
+            },
+            tool_name="sys_watch_set",
+        )
+    )
+    assert result.action == PolicyAction.DENY

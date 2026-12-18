@@ -797,6 +797,9 @@ async def execute_watch_set(
                 )
             }
         )
+    if _monotonic() >= deadline:
+        _unregister_if_owned(conversation_id, watch_id, probe_task)
+        return json.dumps({"error": "watcher registration exceeded ttl_seconds"})
 
     baseline_digest: str | None = None
     if validated.mode == "on_change":
