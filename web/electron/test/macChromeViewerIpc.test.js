@@ -10,6 +10,7 @@ const path = require("node:path");
 const { EventEmitter } = require("node:events");
 
 const { MacChrome } = require("../src/macChrome");
+const { MacChromeTabs } = require("../src/macChromeTabs");
 const { VIEWER_CLOSE } = require("../src/macChromeViewer");
 const {
   MAC_CHROME_VIEWER_CHANNELS: CHANNELS,
@@ -18,8 +19,6 @@ const {
 } = require("../src/macChromeViewerIpc");
 
 const FAKE_CHROME = path.join(__dirname, "fixtures", "fakeChrome.js");
-// The fake's only tab.
-const TAB = "A".repeat(32);
 const owners = [];
 
 afterEach(async () => {
@@ -52,14 +51,6 @@ function fakeChromeOwner() {
   return owner;
 }
 
-function fakeTabs() {
-  const tabs = new EventEmitter();
-  tabs.sessionTabs = () => [{ targetId: TAB }];
-  tabs.ensureSessionTab = async () => TAB;
-  tabs.setShownTab = () => {};
-  return tabs;
-}
-
 function fakePort() {
   const port = new EventEmitter();
   port.posted = [];
@@ -74,11 +65,22 @@ function ipcHarness(owner) {
   const handlers = new Map();
   const handed = [];
   const channels = [];
+  const tabsByConnection = new WeakMap();
   // macChromeHost.js's surface: the sender's server and Chrome, and that Chrome's tabs.
   const host = {
-    ownerFor: () => owner,
+    events: new EventEmitter(),
+    ownerFor: (_event, user) => {
+      owner.askedFor = user;
+      return owner;
+    },
     serverOf: () => "https://omnigent.example.com",
-    tabsFor: async (chromeOwner) => ({ connection: await chromeOwner.ensure(), tabs: fakeTabs() }),
+    tabsFor: async (chromeOwner) => {
+      const connection = await chromeOwner.ensure();
+      const tabs = tabsByConnection.get(connection) ?? new MacChromeTabs(connection);
+      tabsByConnection.set(connection, tabs);
+      await tabs.start();
+      return { connection, tabs };
+    },
   };
   const ipc = registerMacChromeViewerIpc(host, {
     ipcMain: { handle: (channel, handler) => handlers.set(channel, handler) },
@@ -90,11 +92,14 @@ function ipcHarness(owner) {
       }
     },
   });
-  const event = {
-    sender: { postMessage: (channel, message, ports) => handed.push({ channel, message, ports }) },
-  };
+  // A webContents: it posts ports, and navigates, crashes or closes.
+  const sender = new EventEmitter();
+  sender.postMessage = (channel, message, ports) => handed.push({ channel, message, ports });
+  const event = { sender };
   return {
     ipc,
+    host,
+    sender,
     handed,
     channels,
     invoke: (channel, args) => handlers.get(channel)(event, args),
@@ -133,6 +138,39 @@ describe("macChromeViewerIpc", () => {
     assert.equal(owner.holds, 1);
     port.emit("close");
     assert.equal(owner.holds, 0);
+  });
+
+  it("opens the profile of the account the page is signed in as", async () => {
+    const owner = fakeChromeOwner();
+    const harness = ipcHarness(owner);
+    await harness.invoke(CHANNELS.attach, { sessionId: "conv_1", userId: "user-1" });
+    assert.equal(owner.askedFor, "user-1");
+    await harness.invoke(CHANNELS.signInStatus, {});
+    assert.equal(owner.askedFor, "local");
+  });
+
+  it("says in the session's viewers why a page in an agent's tab didn't load", async () => {
+    const owner = fakeChromeOwner();
+    const harness = ipcHarness(owner);
+    await harness.invoke(CHANNELS.attach, { sessionId: "conv_1" });
+    const port = harness.channels[0].port1;
+    harness.host.events.emit("agent-tab-blocked", {
+      server: "https://omnigent.example.com",
+      sessionId: "conv_1",
+      url: "http://intranet.example.test/wiki",
+      error: "private_address",
+    });
+    harness.host.events.emit("agent-tab-blocked", {
+      server: "https://omnigent.example.com",
+      sessionId: "conv_2",
+      url: "http://other.example.test/",
+    });
+    const notices = port.posted
+      .filter((data) => typeof data === "string")
+      .map((data) => JSON.parse(data))
+      .filter((message) => message.type === "notice");
+    assert.equal(notices.length, 1);
+    assert.match(notices[0].message, /^intranet\.example\.test didn't load/);
   });
 
   it("refuses a malformed session id", async () => {
@@ -176,6 +214,103 @@ describe("macChromeViewerIpc", () => {
       status: "setting_up",
     });
     assert.equal(owner.holds, 0);
+  });
+
+  it("refuses an attach whose Chrome turned into the sign-in window meanwhile", async () => {
+    const owner = fakeChromeOwner();
+    const harness = ipcHarness(owner);
+    const { tabsFor } = harness.host;
+    let headed = false;
+    owner.status = () => ({ state: "running", headed });
+    // The sign-in window opens while this attach is reaching Chrome.
+    harness.host.tabsFor = async (...args) => {
+      const reached = await tabsFor(...args);
+      headed = true;
+      return reached;
+    };
+    assert.deepEqual(await harness.invoke(CHANNELS.attach, { sessionId: "conv_1" }), {
+      status: "setting_up",
+    });
+    assert.equal(harness.handed.length, 0);
+    assert.equal(owner.holds, 0);
+  });
+
+  it("closes a viewer that finished attaching after the sign-in window opened", async () => {
+    const owner = fakeChromeOwner();
+    const harness = ipcHarness(owner);
+    let headed = false;
+    owner.status = () => ({ state: "running", headed });
+    const { tabsFor } = harness.host;
+    harness.host.tabsFor = async (...args) => {
+      const reached = await tabsFor(...args);
+      // The window opens just as the viewer picks its tab.
+      const agentTab = reached.tabs.agentTab.bind(reached.tabs);
+      reached.tabs.agentTab = async (sessionId) => {
+        headed = true;
+        return agentTab(sessionId);
+      };
+      return reached;
+    };
+    assert.deepEqual(await harness.invoke(CHANNELS.attach, { sessionId: "conv_1" }), {
+      status: "setting_up",
+    });
+    const port = harness.channels[0].port1;
+    assert.deepEqual(port.posted.at(-1), {
+      macChromeClose: true,
+      code: VIEWER_CLOSE.settingUp,
+      reason: "Signing in",
+    });
+    assert.equal(owner.holds, 0);
+  });
+
+  it("drops a window's viewers when it navigates or closes", async () => {
+    const owner = fakeChromeOwner();
+    const harness = ipcHarness(owner);
+    await harness.invoke(CHANNELS.attach, { sessionId: "conv_1" });
+    harness.sender.emit("did-start-navigation", { isMainFrame: true, isSameDocument: true });
+    assert.equal(owner.holds, 1);
+    harness.sender.emit("did-start-navigation", { isMainFrame: true, isSameDocument: false });
+    assert.equal(owner.holds, 0);
+    await harness.invoke(CHANNELS.attach, { sessionId: "conv_1" });
+    assert.equal(owner.holds, 1);
+    harness.sender.emit("destroyed");
+    assert.equal(owner.holds, 0);
+  });
+
+  it("releases Chrome when the window can't take the port", async () => {
+    const owner = fakeChromeOwner();
+    const harness = ipcHarness(owner);
+    harness.sender.postMessage = () => {
+      throw new Error("Object has been destroyed");
+    };
+    assert.equal((await harness.invoke(CHANNELS.attach, { sessionId: "conv_1" })).status, "error");
+    assert.equal(owner.holds, 0);
+  });
+
+  it("runs a copy and a reset of one Chrome one at a time", async () => {
+    const owner = fakeChromeOwner();
+    const harness = ipcHarness(owner);
+    const order = [];
+    let finishReset;
+    owner.reset = () =>
+      new Promise((resolve) => {
+        order.push("reset started");
+        finishReset = () => {
+          order.push("reset done");
+          resolve();
+        };
+      });
+    owner.ensure = async () => {
+      order.push("copy reached Chrome");
+      throw new Error("stopped");
+    };
+    const reset = harness.invoke(CHANNELS.reset);
+    const copy = harness.invoke(CHANNELS.copy, { domains: ["example.com"] });
+    await until(() => order.length > 0);
+    finishReset();
+    await reset;
+    await copy;
+    assert.deepEqual(order.slice(0, 2), ["reset started", "reset done"]);
   });
 
   it("resets: closes viewers so they reattach, and deletes the profile", async () => {

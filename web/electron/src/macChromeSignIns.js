@@ -38,20 +38,89 @@ function signInStartUrl(raw) {
   }
 }
 
-/** Unique, normalized site names, or null when one isn't a site. */
+const DOMAIN_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const SINGLE_LABEL_DOMAINS = new Set(["localhost"]);
+// The host's `_SHARED_SUFFIXES` (chrome_browser_profile.py): unrelated sites live under these.
+const SHARED_SUFFIXES = new Set([
+  "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "ltd.uk", "plc.uk", "net.uk",
+  "com.au", "net.au", "org.au", "edu.au", "gov.au",
+  "co.nz", "org.nz", "co.jp", "ne.jp", "or.jp", "ac.jp", "co.kr", "or.kr",
+  "co.in", "net.in", "org.in", "co.za", "org.za", "co.il", "org.il",
+  "com.br", "net.br", "org.br", "com.cn", "net.cn", "org.cn", "com.mx",
+  "com.sg", "com.hk", "com.tw", "com.tr", "com.ar", "com.co", "com.my",
+  "github.io", "gitlab.io", "herokuapp.com", "appspot.com", "blogspot.com",
+  "azurewebsites.net", "cloudfront.net", "firebaseapp.com", "web.app",
+  "netlify.app", "vercel.app", "pages.dev", "workers.dev", "s3.amazonaws.com",
+]); // prettier-ignore
+
+/**
+ * `value` as a lowercase bare domain, by the host's `normalize_sign_in_domain`: no scheme,
+ * port, path or wildcard; two labels at least (`localhost` aside); not a shared suffix such
+ * as `co.uk`; a complete IPv4 address; encoded as Chrome stores names (UTS #46).
+ */
+function normalizeSignInDomain(value) {
+  const raw = String(value ?? "")
+    .trim()
+    .toLowerCase();
+  if (!raw) throw new Error("A site is empty.");
+  if (/:\/\/|[/*:@?#\s]/.test(raw)) throw new Error(`${raw} isn't a bare domain like example.com.`);
+  // Checked before parsing, which would complete a short address such as 10.0.0.
+  const rawLabels = raw.split(".");
+  if (rawLabels.every((label) => /^\d+$/.test(label))) {
+    if (rawLabels.length !== 4 || rawLabels.some((label) => Number(label) > 255)) {
+      throw new Error(`${raw} isn't a complete IPv4 address.`);
+    }
+    return rawLabels.map(Number).join(".");
+  }
+  let domain;
+  try {
+    // The URL parser applies UTS #46, as Chrome does for cookie hosts.
+    domain = new URL(`http://${raw}/`).hostname;
+  } catch {
+    throw new Error(`${raw} isn't a valid domain.`);
+  }
+  const labels = domain.split(".");
+  if (domain.length > 253 || !labels.every((label) => DOMAIN_LABEL_RE.test(label))) {
+    throw new Error(`${raw} isn't a valid domain.`);
+  }
+  if (labels.length < 2 && !SINGLE_LABEL_DOMAINS.has(domain)) {
+    throw new Error(`${raw} is a top-level domain; give a site's domain.`);
+  }
+  if (SHARED_SUFFIXES.has(domain)) {
+    throw new Error(`${raw} is shared by many sites; give a site's own domain.`);
+  }
+  return domain;
+}
+
+/** The sites to copy, normalized and unique, or why they can't be copied. */
 function copyDomains(raw) {
-  if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_COPY_DOMAINS) return null;
+  if (!Array.isArray(raw) || raw.length === 0) return { error: "Choose at least one site." };
   const domains = [];
   for (const entry of raw) {
-    let domain;
     try {
-      domain = cookieStore.normalizeHost(entry);
-    } catch {
-      return null;
+      const domain = normalizeSignInDomain(entry);
+      if (!domains.includes(domain)) domains.push(domain);
+    } catch (error) {
+      return { error: error.message };
     }
-    if (!domains.includes(domain)) domains.push(domain);
   }
-  return domains;
+  if (domains.length > MAX_COPY_DOMAINS)
+    return { error: `Copy at most ${MAX_COPY_DOMAINS} sites.` };
+  return { domains };
+}
+
+/**
+ * Whether a cookie with `hostKey` applies within the site `domain`, as the host's
+ * `cookie_in_site`: the site, its subdomains, and domain cookies of its parents.
+ */
+function cookieInSite(hostKey, domain) {
+  if (/^[\d.]+$/.test(domain)) return hostKey === domain;
+  if (cookieStore.cookieAppliesToScope(hostKey, domain)) return true;
+  const labels = domain.split(".");
+  for (let index = 1; index < labels.length - 1; index += 1) {
+    if (hostKey === `.${labels.slice(index).join(".")}`) return true;
+  }
+  return false;
 }
 
 /** A Chrome row and its plaintext as a DevTools `Network.CookieParam`, as the host's `devtools_cookie`. */
@@ -147,10 +216,9 @@ async function copySignInsToMacChrome({
   nowMs = Date.now(),
   log = () => {},
 }) {
-  const domains = copyDomains(rawDomains);
-  if (domains === null) {
-    return emptyCopyResult("invalid", { error: "Enter sites such as example.com." });
-  }
+  const parsed = copyDomains(rawDomains);
+  if (parsed.error) return emptyCopyResult("invalid", { error: parsed.error });
+  const { domains } = parsed;
   const profile = await everydayChromeProfile({ rootDir, fsImpl });
   if (!profile) {
     return emptyCopyResult("refused", { reason: "no_source", domains });
@@ -166,15 +234,18 @@ async function copySignInsToMacChrome({
   } catch (error) {
     return emptyCopyResult("failed", { error: error.message, domains });
   }
+  // Each row counts for every listed site it applies to, parents' domain cookies included.
+  const live = rows.filter((row) => {
+    const expires = cookieStore.chromeExpirySeconds(row.expiresUtc);
+    return expires === undefined || expires > nowMs / 1000;
+  });
   const selected = new Map();
-  const without = [];
-  for (const domain of domains) {
-    const inSite = cookieStore
-      .selectCookiesForScope(rows, domain, nowMs)
-      .filter((row) => cookieStore.cookieAppliesToScope(row.hostKey, domain));
-    if (inSite.length === 0) without.push(domain);
-    for (const row of inSite) selected.set(row, domain);
+  for (const row of live) {
+    const sitesOfRow = domains.filter((domain) => cookieInSite(row.hostKey, domain));
+    if (sitesOfRow.length > 0) selected.set(row, sitesOfRow);
   }
+  const covered = new Set([...selected.values()].flat());
+  const without = domains.filter((domain) => !covered.has(domain));
   const base = {
     domains,
     domains_without_cookies: without,
@@ -191,10 +262,10 @@ async function copySignInsToMacChrome({
   const cookies = [];
   const sites = [];
   let skipped = 0;
-  for (const [row, domain] of selected) {
+  for (const [row, sitesOfRow] of selected) {
     try {
       cookies.push(devtoolsCookie(row, cookieStore.decodeCookieValue(row, key)));
-      sites.push(domain);
+      sites.push(sitesOfRow);
     } catch {
       skipped += 1;
     }
@@ -218,8 +289,8 @@ async function copySignInsToMacChrome({
         "Your Mac's Chrome stopped answering while the cookies were added, so some may not have been copied. Try again.",
     });
   }
-  const copiedSites = new Set(sites.filter((_, index) => kept[index]));
-  const rejected = [...new Set(sites.filter((_, index) => !kept[index]))].sort();
+  const copiedSites = new Set(sites.filter((_, index) => kept[index]).flat());
+  const rejected = [...new Set(sites.filter((_, index) => !kept[index]).flat())].sort();
   const copied = kept.filter(Boolean).length;
   log(`Mac Chrome: copied ${copied} of ${cookies.length} cookies for ${domains.length} sites`);
   return emptyCopyResult("ok", {
@@ -233,7 +304,7 @@ async function copySignInsToMacChrome({
 
 /** What a copy would read from: the everyday Chrome profile, or why there's none. */
 async function previewCopySignInsToMacChrome({ domains = [], rootDir, fsImpl } = {}) {
-  const listed = copyDomains(domains) ?? [];
+  const listed = copyDomains(domains).domains ?? [];
   const profile = await everydayChromeProfile({ rootDir, fsImpl });
   if (!profile) return emptyCopyResult("refused", { reason: "no_source", domains: listed });
   return emptyCopyResult("ok", { domains: listed, source_profile: profile.name });
@@ -331,9 +402,11 @@ module.exports = {
   DEFAULT_SIGN_IN_URL,
   MAX_COPY_DOMAINS,
   MacChromeSignInWindow,
+  cookieInSite,
   copyDomains,
   copySignInsToMacChrome,
   devtoolsCookie,
+  normalizeSignInDomain,
   previewCopySignInsToMacChrome,
   resetMacChromeProfile,
   signInStartUrl,

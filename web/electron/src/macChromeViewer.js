@@ -19,8 +19,6 @@ const ACK_TIMEOUT_MS = 1000;
 const MIN_VIEWPORT = 200;
 const MAX_VIEWPORT_WIDTH = 3840;
 const MAX_VIEWPORT_HEIGHT = 2160;
-// Cross-process navigations reset the surface size; reapplying it more often only restarts frames.
-const NAVIGATION_VIEWPORT_THROTTLE_MS = 1000;
 const MAX_INPUTS_IN_FLIGHT = 64;
 const MAX_INSERT_TEXT_BYTES = 64 * 1024;
 const MAX_KEY_STRING = 64;
@@ -88,6 +86,47 @@ function mouseEventParams(message) {
   return params;
 }
 
+const MODIFIER_ALT = 1;
+const MODIFIER_META = 4;
+const MODIFIER_SHIFT = 8;
+// Headless Chrome on macOS runs no editing commands for Cmd and Option chords; name them.
+const MAC_EDITING_COMMANDS = {
+  [MODIFIER_META]: {
+    a: "selectAll",
+    x: "cut",
+    c: "copy",
+    z: "undo",
+    ArrowLeft: "moveToBeginningOfLine",
+    ArrowRight: "moveToEndOfLine",
+    ArrowUp: "moveToBeginningOfDocument",
+    ArrowDown: "moveToEndOfDocument",
+    Backspace: "deleteToBeginningOfLine",
+  },
+  [MODIFIER_META | MODIFIER_SHIFT]: {
+    z: "redo",
+    ArrowLeft: "moveToBeginningOfLineAndModifySelection",
+    ArrowRight: "moveToEndOfLineAndModifySelection",
+    ArrowUp: "moveToBeginningOfDocumentAndModifySelection",
+    ArrowDown: "moveToEndOfDocumentAndModifySelection",
+  },
+  [MODIFIER_ALT]: {
+    ArrowLeft: "moveWordLeft",
+    ArrowRight: "moveWordRight",
+    Backspace: "deleteWordBackward",
+  },
+  [MODIFIER_ALT | MODIFIER_SHIFT]: {
+    ArrowLeft: "moveWordLeftAndModifySelection",
+    ArrowRight: "moveWordRightAndModifySelection",
+  },
+};
+
+/** The editing command a Mac chord stands for, if any. */
+function macEditingCommand(key, modifiers) {
+  const byKey = MAC_EDITING_COMMANDS[modifiers];
+  if (!byKey) return null;
+  return byKey[key.length === 1 ? key.toLowerCase() : key] ?? null;
+}
+
 /** The runner's `key_event_params`: a pane `key` message as `Input.dispatchKeyEvent` params. */
 function keyEventParams(message) {
   if (message?.event !== "down" && message?.event !== "up") return null;
@@ -102,6 +141,13 @@ function keyEventParams(message) {
     modifiers: smallInt(message.modifiers, 15),
   };
   if (type === "keyDown") params.text = text;
+  const command = type === "keyUp" ? null : macEditingCommand(params.key, params.modifiers);
+  if (command) {
+    // The command does the edit; the chord's own text would type a character too.
+    params.type = "rawKeyDown";
+    delete params.text;
+    params.commands = [command];
+  }
   return params;
 }
 
@@ -111,6 +157,17 @@ function insertTextParams(message) {
     return null;
   }
   return { text };
+}
+
+/** A pane size in CSS pixels, clamped to what the viewer lays a page out at; null if not one. */
+function clampViewport(width, height) {
+  const w = finite(width);
+  const h = finite(height);
+  if (w === null || h === null || w <= 0 || h <= 0) return null;
+  return [
+    Math.max(MIN_VIEWPORT, Math.min(MAX_VIEWPORT_WIDTH, Math.round(w))),
+    Math.max(MIN_VIEWPORT, Math.min(MAX_VIEWPORT_HEIGHT, Math.round(h))),
+  ];
 }
 
 /** `[u32 BE header length][JSON header][JPEG]`, as the runner's `encode_frame`. */
@@ -214,8 +271,8 @@ function openedByPageOf(listed, targetId) {
  *
  * `tabs` is the session's tab ownership on that connection (`macChromeTabs.js`):
  * `sessionTabs(sessionId)`, `ensureSessionTab(sessionId)`, `openTab(sessionId, url)`,
- * `closeTab(sessionId, targetId)`, `setShownTab(sessionId, targetId)`, optionally
- * `shownTab(sessionId)`, and `changed` events naming a session.
+ * `closeTab(sessionId, targetId)`, `setShownTab(sessionId, targetId)`,
+ * `agentTab(sessionId)`, and `changed` events naming a session.
  *
  * Emits `closed` (code, reason) once.
  */
@@ -227,6 +284,7 @@ class MacChromeViewer extends EventEmitter {
     port,
     log = () => {},
     quality = VIEWER_JPEG_QUALITY,
+    viewport = null,
     now = Date.now,
   }) {
     super();
@@ -245,14 +303,19 @@ class MacChromeViewer extends EventEmitter {
     this.unacked = [];
     this.screencasting = false;
     this.loading = false;
-    this.viewport = null;
-    this.lastNavigationViewportAt = 0;
+    // The pane's size when it attached, so the first picture is already at that size.
+    this.viewport = clampViewport(viewport?.width, viewport?.height);
+    // Stills report the screencast's own size, which counts classic scrollbars.
+    this.frameSize = null;
     this.inputsInFlight = 0;
     this.input = new ViewerInputCoalescer((method, params) => this.sendInput(method, params));
     // Restarts and stills are serialized and coalesced: a resize storm keeps at most one of each.
     this.chain = Promise.resolve();
     this.queued = new Set();
     this.stateQueued = false;
+    this.stateAgain = false;
+    // Set while this viewer switches tabs, when the shown tab is about to change under it.
+    this.showing = 0;
     this.requests = { opened: new Map(), failed: new Set() };
 
     this.onPageMessage = (_event, method, params) => this.pageEvent(method, params);
@@ -274,12 +337,8 @@ class MacChromeViewer extends EventEmitter {
     this.ackTimer = setInterval(() => this.ackStale(), ACK_TIMEOUT_MS / 2);
     // A viewer never keeps the app alive on its own.
     this.ackTimer.unref?.();
-    const shown = this.tabs.shownTab?.(this.sessionId);
-    const listed = tabIdsOf(this.tabs.sessionTabs(this.sessionId));
-    const targetId = listed.includes(shown)
-      ? shown
-      : (listed[0] ?? (await this.tabs.ensureSessionTab(this.sessionId)));
-    await this.show(targetId);
+    // The tab the agent acts in (shown, else last used, else first), so opening the pane moves neither.
+    await this.show(await this.tabs.agentTab(this.sessionId));
     this.sendJson({
       type: "ready",
       read_only: false,
@@ -310,11 +369,14 @@ class MacChromeViewer extends EventEmitter {
     return this.page.sendCommand(method, params);
   }
 
-  /** Pane input only: the three allowlisted methods, with a cap on what's in flight. */
+  /**
+   * Pane input only: the three allowlisted methods, with a cap on what's in flight. A release
+   * always goes, so nothing stays pressed in a page that stopped answering.
+   */
   sendInput(method, params) {
-    if (!VIEWER_INPUT_METHODS.includes(method) || this.inputsInFlight >= MAX_INPUTS_IN_FLIGHT) {
-      return Promise.resolve();
-    }
+    if (!VIEWER_INPUT_METHODS.includes(method)) return Promise.resolve();
+    const release = params.type === "mouseReleased" || params.type === "keyUp";
+    if (!release && this.inputsInFlight >= MAX_INPUTS_IN_FLIGHT) return Promise.resolve();
     this.inputsInFlight += 1;
     return this.cdp(method, params)
       .catch(() => {})
@@ -337,6 +399,15 @@ class MacChromeViewer extends EventEmitter {
 
   /** Show `targetId`: Chrome stalls hidden tabs' timers, so the shown one is activated. */
   async show(targetId) {
+    this.showing += 1;
+    try {
+      await this.showTab(targetId);
+    } finally {
+      this.showing -= 1;
+    }
+  }
+
+  async showTab(targetId) {
     const previous = this.page;
     this.stopScreencastState();
     if (previous) {
@@ -366,6 +437,7 @@ class MacChromeViewer extends EventEmitter {
 
   stopScreencastState() {
     this.screencasting = false;
+    this.frameSize = null;
     // Frames of a tab no longer shown are never drawn; Chrome forgets them with the session.
     this.unacked = [];
   }
@@ -399,8 +471,12 @@ class MacChromeViewer extends EventEmitter {
       format: "jpeg",
       quality: this.quality,
     });
-    const width = Math.round(metrics?.cssVisualViewport?.clientWidth ?? this.viewport?.[0] ?? 0);
-    const height = Math.round(metrics?.cssVisualViewport?.clientHeight ?? this.viewport?.[1] ?? 0);
+    const width = Math.round(
+      this.frameSize?.[0] ?? this.viewport?.[0] ?? metrics?.cssLayoutViewport?.clientWidth ?? 0,
+    );
+    const height = Math.round(
+      this.frameSize?.[1] ?? this.viewport?.[1] ?? metrics?.cssLayoutViewport?.clientHeight ?? 0,
+    );
     this.seq += 1;
     this.post(encodeFrame(this.seq, width, height, Buffer.from(shot?.data ?? "", "base64")));
   }
@@ -416,10 +492,14 @@ class MacChromeViewer extends EventEmitter {
     });
   }
 
-  /** The shown tab's state and the session's tab list, coalesced while one is being read. */
+  /** The shown tab's state and the session's tab list; a call during a read runs once after it. */
   async sendState() {
-    if (this.stateQueued) return;
+    if (this.stateQueued) {
+      this.stateAgain = true;
+      return;
+    }
     this.stateQueued = true;
+    this.stateAgain = false;
     try {
       const listed = this.tabs.sessionTabs(this.sessionId);
       const ids = tabIdsOf(listed);
@@ -454,6 +534,7 @@ class MacChromeViewer extends EventEmitter {
       if (!this.closed) this.log(`Mac Chrome viewer state: ${error.message}`);
     } finally {
       this.stateQueued = false;
+      if (this.stateAgain && !this.closed) void this.sendState();
     }
   }
 
@@ -464,6 +545,9 @@ class MacChromeViewer extends EventEmitter {
       this.seq += 1;
       this.unacked.push({ seq: this.seq, ackId: params.sessionId, at: this.now() });
       const metadata = params.metadata ?? {};
+      if (metadata.deviceWidth && metadata.deviceHeight) {
+        this.frameSize = [metadata.deviceWidth, metadata.deviceHeight];
+      }
       this.post(
         encodeFrame(
           this.seq,
@@ -479,12 +563,8 @@ class MacChromeViewer extends EventEmitter {
       void this.sendState();
     } else if (method === "Page.frameNavigated" && !params?.frame?.parentId) {
       void this.sendState();
-      if (this.now() - this.lastNavigationViewportAt > NAVIGATION_VIEWPORT_THROTTLE_MS) {
-        this.lastNavigationViewportAt = this.now();
-        void this.applyViewport()
-          .then(() => this.restart())
-          .catch(() => {});
-      }
+      // A cross-process navigation resets the surface size; the screencast keeps running.
+      void this.applyViewport().catch(() => {});
     } else if (method === "Page.loadEventFired") {
       void this.sendState();
       void this.still();
@@ -507,13 +587,12 @@ class MacChromeViewer extends EventEmitter {
   }
 
   resize(message) {
-    const width = finite(message.width);
-    const height = finite(message.height);
-    if (width === null || height === null) return;
-    this.viewport = [
-      Math.max(MIN_VIEWPORT, Math.min(MAX_VIEWPORT_WIDTH, Math.round(width))),
-      Math.max(MIN_VIEWPORT, Math.min(MAX_VIEWPORT_HEIGHT, Math.round(height))),
-    ];
+    const viewport = clampViewport(message.width, message.height);
+    if (viewport === null) return;
+    // The size the pane attached with is already applied; the ready-time resize repeats it.
+    if (this.viewport?.[0] === viewport[0] && this.viewport?.[1] === viewport[1]) return;
+    this.viewport = viewport;
+    this.frameSize = null;
     // State, then the restarted screencast, then a still at the new size.
     void this.serially("viewport", () => this.applyViewport())
       .then(() => this.sendState())
@@ -538,7 +617,11 @@ class MacChromeViewer extends EventEmitter {
   }
 
   switchTo(targetId) {
-    return this.serially(`show:${targetId}`, () => this.show(targetId));
+    // Counted from the moment it's queued, so an agent's pick seen meanwhile doesn't undo it.
+    this.showing += 1;
+    return this.serially(`show:${targetId}`, () => this.show(targetId)).finally(() => {
+      this.showing -= 1;
+    });
   }
 
   async selectTab(id) {
@@ -618,6 +701,26 @@ class MacChromeViewer extends EventEmitter {
       return;
     }
     void this.sendState();
+    // An agent that opened or picked another tab is followed, unless this viewer is switching.
+    if (this.showing > 0) return;
+    void Promise.resolve(this.tabs.agentTab(this.sessionId))
+      .then((wanted) => {
+        if (
+          !this.closed &&
+          this.showing === 0 &&
+          wanted !== this.targetId &&
+          this.ownsTab(wanted)
+        ) {
+          return this.switchTo(wanted);
+        }
+        return null;
+      })
+      .catch(() => {});
+  }
+
+  /** Say something about the page in a notice, as the runner's viewer does. */
+  notice(message) {
+    this.sendJson({ type: "notice", message });
   }
 
   pageDetached(reason) {
@@ -740,6 +843,7 @@ module.exports = {
   VIEWER_JPEG_QUALITY,
   ViewerInputCoalescer,
   attachMacChromeViewer,
+  clampViewport,
   encodeFrame,
   keyEventParams,
   mouseEventParams,

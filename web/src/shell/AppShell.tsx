@@ -1,5 +1,5 @@
-import { onEmbeddedFallback, onMacChromeAction, routedByRelay } from "@/lib/macChrome";
-import { revealChromeBrowser } from "@/lib/chromeBrowserLinks";
+import { onEmbeddedFallback, routedByRelay } from "@/lib/macChrome";
+import { useRevealChromeBrowserOnMacChrome } from "./useRevealChromeBrowserOnMacChrome";
 import { withBasePath } from "@/lib/basePath";
 import { handOffClaudeDraft } from "@/lib/claudeTerminalDraft";
 import { sessionIdAtPath } from "@/lib/sessionRoutes";
@@ -2701,17 +2701,13 @@ function AppShellImpl() {
       if (action !== "navigate") return;
       surfaceBrowserTab(sourceConversationId, agentBrowserTabId(sourceConversationId));
     });
-    // An agent navigate the Mac's Chrome actually runs shows in the session's Chrome browser tab.
-    const unsubscribeMacChrome = onMacChromeAction((sessionId, action) => {
-      if (action === "navigate" && sessionId === conversationId) revealChromeBrowser(sessionId);
-    });
     return () => {
       unsubscribeLink();
       unsubscribeAction();
       unsubscribeFallback();
-      unsubscribeMacChrome();
     };
   }, [conversationId, handleRightRailTabChange, setRightPanelOpenAnimated, revealTabsSidebar]);
+  useRevealChromeBrowserOnMacChrome(conversationId);
   // An agent opening or selecting a tab (browser_tabs) surfaces the pane.
   useRevealBrowserOnAgentTabs(conversationId, (request) => {
     if (tabsModeRef.current) {

@@ -139,6 +139,47 @@ describe("macChromeSignIns copy", { skip: !hasSqlite3 }, () => {
     }
   });
 
+  it("copies a parent domain's cookies for a subdomain, as the host does", async () => {
+    const root = everydayChrome([
+      [".google.com", "SID", "sid", true],
+      ["mail.google.com", "OSID", "osid", true],
+      ["accounts.google.com", "LSID", "lsid", true],
+      [".com", "TLD", "never", true],
+    ]);
+    const chrome = cookieChrome();
+    try {
+      const result = await copySignInsToMacChrome({
+        domains: ["mail.google.com"],
+        connect: async () => chrome,
+        rootDir: root,
+        readPassword: async () => PASSWORD,
+      });
+      assert.equal(result.copied, 2);
+      assert.deepEqual(result.domains_copied, ["mail.google.com"]);
+      assert.deepEqual(chrome.jar.map((cookie) => cookie.name).sort(), ["OSID", "SID"]);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("counts one cookie for every listed site it applies to", async () => {
+    const root = everydayChrome([[".example.com", "SID", "sid", true]]);
+    const chrome = cookieChrome();
+    try {
+      const result = await copySignInsToMacChrome({
+        domains: ["a.example.com", "b.example.com"],
+        connect: async () => chrome,
+        rootDir: root,
+        readPassword: async () => PASSWORD,
+      });
+      assert.equal(result.copied, 1);
+      assert.deepEqual(result.domains_copied, ["a.example.com", "b.example.com"]);
+      assert.deepEqual(result.domains_without_cookies, []);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("retries one cookie at a time when Chrome refuses the batch", async () => {
     const root = everydayChrome([
       [".example.com", "A", "a", true],
@@ -238,11 +279,49 @@ describe("macChromeSignIns copy checks", () => {
     }
   });
 
-  it("takes only site names, at most fifty", () => {
-    assert.deepEqual(copyDomains(["A.example.com", "a.example.com."]), ["a.example.com"]);
-    assert.equal(copyDomains(["https://example.com/path"]), null);
-    assert.equal(copyDomains([]), null);
-    assert.equal(copyDomains(Array.from({ length: 51 }, (_, index) => `s${index}.test`)), null);
+  it("takes only site names, at most fifty, by the host's rules", () => {
+    assert.deepEqual(copyDomains(["A.example.com", "a.example.com"]), {
+      domains: ["a.example.com"],
+    });
+    assert.deepEqual(copyDomains(["bücher.example"]), { domains: ["xn--bcher-kva.example"] });
+    assert.deepEqual(copyDomains(["localhost", "10.0.0.1"]), {
+      domains: ["localhost", "10.0.0.1"],
+    });
+    for (const refused of [
+      ["https://example.com/path"],
+      ["*.example.com"],
+      ["example.com:443"],
+      ["com"],
+      ["co.uk"],
+      ["github.io"],
+      ["herokuapp.com"],
+      ["10.0.0"],
+      [],
+      Array.from({ length: 51 }, (_, index) => `s${index}.test`),
+    ]) {
+      assert.ok(copyDomains(refused).error, JSON.stringify(refused));
+    }
+  });
+
+  it("refuses a copy of a shared suffix before reading any cookie", async () => {
+    let read = false;
+    const result = await copySignInsToMacChrome({
+      domains: ["example.com", "co.uk"],
+      connect: async () => cookieChrome(),
+      fsImpl: {
+        ...fs,
+        promises: {
+          ...fs.promises,
+          readFile: async () => {
+            read = true;
+            throw new Error("not reached");
+          },
+        },
+      },
+    });
+    assert.equal(result.status, "invalid");
+    assert.match(result.error, /co\.uk is shared by many sites/);
+    assert.equal(read, false);
   });
 
   it("sets host-only cookies by url and domain cookies by domain", () => {

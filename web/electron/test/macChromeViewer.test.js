@@ -7,6 +7,7 @@ const assert = require("node:assert/strict");
 const { EventEmitter } = require("node:events");
 
 const { CdpConnection } = require("../src/macChromeCdp");
+const { MacChromeTabs } = require("../src/macChromeTabs");
 const {
   ACK_TIMEOUT_MS,
   VIEWER_CLOSE,
@@ -53,6 +54,11 @@ function fakeChrome() {
         sessionsByTarget.set(params.targetId, session);
         return { sessionId: session };
       }
+      case "Target.createTarget": {
+        const targetId = `N${String(Object.keys(titles).length).padStart(31, "0")}`;
+        titles[targetId] = `Page ${targetId.slice(-1)}`;
+        return { targetId };
+      }
       case "Target.getTargets":
         return {
           targetInfos: Object.entries(titles).map(([targetId, title]) => ({
@@ -70,7 +76,11 @@ function fakeChrome() {
         };
       }
       case "Page.getLayoutMetrics":
-        return { cssVisualViewport: { clientWidth: 640, clientHeight: 480 } };
+        // Chrome reports both; the layout viewport excludes classic scrollbars, as the visual one does.
+        return {
+          cssLayoutViewport: { clientWidth: 640, clientHeight: 480 },
+          cssVisualViewport: { clientWidth: 640, clientHeight: 480 },
+        };
       case "Page.captureScreenshot":
         return { data: JPEG };
       default:
@@ -118,7 +128,7 @@ function fakeTabs(owned = [TAB_A, TAB_B]) {
   tabs.setShownTab = (_sessionId, targetId) => {
     tabs.shown = targetId;
   };
-  tabs.shownTab = () => tabs.shown;
+  tabs.agentTab = async () => tabs.shown ?? tabs.owned[0] ?? tabs.ensureSessionTab();
   return tabs;
 }
 
@@ -148,8 +158,7 @@ const settle = async (rounds = 8) => {
   }
 };
 
-async function attached({ tabs = fakeTabs(), now } = {}) {
-  const chrome = fakeChrome();
+async function attached({ tabs = fakeTabs(), now, viewport, chrome = fakeChrome() } = {}) {
   const port = fakePort();
   const viewer = await attachMacChromeViewer({
     connection: chrome.connection,
@@ -157,6 +166,7 @@ async function attached({ tabs = fakeTabs(), now } = {}) {
     sessionId: "conv_1",
     port,
     ...(now && { now }),
+    ...(viewport && { viewport }),
   });
   await settle();
   return { chrome, port, tabs, viewer };
@@ -292,6 +302,51 @@ describe("macChromeViewer input", () => {
       "Input.insertText",
     ]);
     assert.ok(sent.every((method) => VIEWER_INPUT_METHODS.includes(method)));
+  });
+
+  it("runs Mac editing commands for Cmd and Option chords", () => {
+    assert.deepEqual(
+      keyEventParams({ event: "down", key: "a", code: "KeyA", modifiers: 4, text: "a" }),
+      {
+        type: "rawKeyDown",
+        key: "a",
+        code: "KeyA",
+        windowsVirtualKeyCode: 0,
+        modifiers: 4,
+        commands: ["selectAll"],
+      },
+    );
+    assert.deepEqual(
+      keyEventParams({ event: "down", key: "Z", code: "KeyZ", modifiers: 12 }).commands,
+      ["redo"],
+    );
+    assert.deepEqual(
+      keyEventParams({ event: "down", key: "ArrowLeft", code: "ArrowLeft", modifiers: 1 }).commands,
+      ["moveWordLeft"],
+    );
+    assert.equal(keyEventParams({ event: "up", key: "a", modifiers: 4 }).commands, undefined);
+    assert.equal(
+      keyEventParams({ event: "down", key: "a", modifiers: 0, text: "a" }).commands,
+      undefined,
+    );
+  });
+
+  it("always sends a release, even with the input cap reached", async () => {
+    const { chrome, port } = await attached();
+    chrome.hold("Input.dispatchMouseEvent");
+    chrome.hold("Input.dispatchKeyEvent");
+    for (let index = 0; index < 70; index += 1) {
+      port.send({ type: "key", event: "down", key: "a", code: "KeyA", text: "a" });
+    }
+    port.send({ type: "key", event: "up", key: "a", code: "KeyA" });
+    port.send({ type: "mouse", event: "up", x: 1, y: 1, button: "left" });
+    await settle();
+    const keys = chrome.sent("Input.dispatchKeyEvent");
+    assert.equal(keys.length, 65);
+    assert.equal(keys.at(-1).params.type, "keyUp");
+    assert.equal(chrome.sent("Input.dispatchMouseEvent").at(-1).params.type, "mouseReleased");
+    chrome.release("Input.dispatchKeyEvent");
+    chrome.release("Input.dispatchMouseEvent");
   });
 
   it("maps pane messages as the runner does", () => {
@@ -451,6 +506,138 @@ describe("macChromeViewer tabs", () => {
         .at(-1).tab_id,
       TAB_B,
     );
+  });
+});
+
+describe("macChromeViewer with the real tab ownership", () => {
+  it("shows the tab the agent works in, and leaves the agent there", async () => {
+    const chrome = fakeChrome();
+    const tabs = new MacChromeTabs(chrome.connection);
+    await tabs.start();
+    const first = await tabs.ensureSessionTab("conv_1");
+    const second = await tabs.openTab("conv_1");
+    tabs.markUsed("conv_1", second);
+    assert.notEqual(first, second);
+    const { port } = await attached({ tabs, chrome });
+    assert.equal(
+      port
+        .json()
+        .filter((message) => message.type === "state")
+        .at(-1).tab_id,
+      second,
+    );
+    assert.equal(await tabs.agentTab("conv_1"), second);
+  });
+});
+
+describe("macChromeViewer following the agent", () => {
+  it("switches to the tab the agent picks", async () => {
+    const chrome = fakeChrome();
+    const tabs = new MacChromeTabs(chrome.connection);
+    await tabs.start();
+    const first = await tabs.ensureSessionTab("conv_1");
+    const { port } = await attached({ tabs, chrome });
+    assert.equal(
+      port
+        .json()
+        .filter((message) => message.type === "state")
+        .at(-1).tab_id,
+      first,
+    );
+    // The agent opens a tab and works there (macChromeAgent.js's choose()).
+    const second = await tabs.openTab("conv_1");
+    tabs.setShownTab("conv_1", second);
+    tabs.markUsed("conv_1", second);
+    await settle(30);
+    assert.equal(
+      port
+        .json()
+        .filter((message) => message.type === "state")
+        .at(-1).tab_id,
+      second,
+    );
+    assert.deepEqual(chrome.sent("Target.activateTarget").at(-1).params, { targetId: second });
+  });
+
+  it("keeps the user's own tab pick while it is under way", async () => {
+    const chrome = fakeChrome();
+    const tabs = new MacChromeTabs(chrome.connection);
+    await tabs.start();
+    const first = await tabs.ensureSessionTab("conv_1");
+    const second = await tabs.openTab("conv_1");
+    tabs.setShownTab("conv_1", first);
+    const { port } = await attached({ tabs, chrome });
+    port.send({ type: "select_tab", id: second });
+    // Something else changes the session's tabs before the pick lands.
+    tabs.emit("changed", "conv_1");
+    await settle(30);
+    assert.equal(
+      port
+        .json()
+        .filter((message) => message.type === "state")
+        .at(-1).tab_id,
+      second,
+    );
+    assert.equal(await tabs.agentTab("conv_1"), second);
+  });
+});
+
+describe("macChromeViewer layout", () => {
+  it("lays the page out at the pane's size before the first picture", async () => {
+    const { chrome, port } = await attached({ viewport: { width: 700, height: 500 } });
+    const override = chrome.commands.findIndex(
+      (command) => command.method === "Emulation.setDeviceMetricsOverride",
+    );
+    const firstStart = chrome.commands.findIndex(
+      (command) => command.method === "Page.startScreencast",
+    );
+    assert.ok(override !== -1 && override < firstStart);
+    assert.deepEqual(chrome.commands[override].params, {
+      width: 700,
+      height: 500,
+      deviceScaleFactor: 0,
+      mobile: false,
+    });
+    // The pane's resize at ready repeats that size, which restarts nothing.
+    port.send({ type: "resize", width: 700, height: 500, device_scale_factor: 2 });
+    await settle(20);
+    assert.equal(chrome.sent("Page.startScreencast").length, 1);
+  });
+
+  it("re-applies the viewport on navigation without restarting the screencast", async () => {
+    const { chrome } = await attached({ viewport: { width: 700, height: 500 } });
+    for (let round = 0; round < 2; round += 1) {
+      chrome.event("Page.frameNavigated", { frame: { id: "F" } }, chrome.sessionOf(TAB_A));
+      // oxlint-disable-next-line no-await-in-loop -- one navigation after the other, as a redirect chain
+      await settle();
+    }
+    assert.equal(chrome.sent("Emulation.setDeviceMetricsOverride").length, 3);
+    assert.equal(chrome.sent("Page.startScreencast").length, 1);
+  });
+
+  it("sizes a still as the screencast's frames, scrollbars included", async () => {
+    const { chrome, port, viewer } = await attached();
+    chrome.event(
+      "Page.screencastFrame",
+      { data: JPEG, sessionId: 1, metadata: { deviceWidth: 655, deviceHeight: 480 } },
+      chrome.sessionOf(TAB_A),
+    );
+    await settle();
+    await viewer.still();
+    await settle();
+    assert.deepEqual(frameHeader(port.frames().at(-1)), { seq: 3, width: 655, height: 480 });
+  });
+
+  it("sends state again when the tabs change during a read", async () => {
+    const { chrome, port, tabs } = await attached();
+    const before = port.json().filter((message) => message.type === "state").length;
+    chrome.hold("Target.getTargets");
+    tabs.emit("changed", "conv_1");
+    tabs.emit("changed", "conv_1");
+    await settle();
+    chrome.release("Target.getTargets");
+    await settle(20);
+    assert.equal(port.json().filter((message) => message.type === "state").length, before + 2);
   });
 });
 

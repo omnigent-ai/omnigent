@@ -105,6 +105,7 @@ function frame(seq: number): ArrayBuffer {
 }
 
 let bridge: MacChromeViewerBridge;
+let consent: ReturnType<typeof vi.fn>;
 let network = settingsRouteTable([]);
 
 function chooses(choice: MacChromeChoice) {
@@ -158,7 +159,12 @@ beforeEach(() => {
     copySignIns: reply({ status: "ok" }),
     resetBrowser: reply({ status: "ok" }),
   };
-  vi.stubGlobal("omnigentDesktop", { kind: "electron", macChrome: bridge });
+  consent = vi.fn(async (): Promise<boolean | null> => true);
+  // The agent part of the bridge (`@/lib/macChrome`) beside the viewer part.
+  vi.stubGlobal("omnigentDesktop", {
+    kind: "electron",
+    macChrome: { ...bridge, deviceId: async () => "mac-this", consent, agent: vi.fn() },
+  });
   vi.mocked(chooseMacChrome).mockReset();
   vi.mocked(takeOverOnThisMac).mockReset();
   chooses({ kind: "none" });
@@ -213,9 +219,31 @@ describe("ChromeBrowserPane on the desktop's Mac Chrome", () => {
     expect(screen.getByRole("status")).toHaveTextContent(
       "This session's Chrome runs in the Omnigent desktop app on your Mac.",
     );
+    chooses({ kind: "mac" });
     await userEvent.click(screen.getByRole("button", { name: "Use this Mac's Chrome instead" }));
     await settle();
     expect(takeOverOnThisMac).toHaveBeenCalledWith("conv_1");
+    // The host is asked first again; it still has no Chrome, so this Mac's shows.
+    expect(FakeSocket.server).toHaveLength(2);
+    await act(async () => FakeSocket.server[1].drop(4404));
+    await settle();
+    expect(FakeSocket.mac).toHaveLength(1);
+  });
+
+  it("asks the host and the server again when the binding can't be read", async () => {
+    vi.useFakeTimers();
+    chooses({ kind: "retry" });
+    await hostHasNoChrome();
+    expect(FakeSocket.mac).toHaveLength(0);
+    expect(screen.getByRole("status")).toHaveTextContent("Reconnecting to the Chrome browser…");
+    chooses({ kind: "mac" });
+    await act(async () => {
+      vi.advanceTimersByTime(30_000);
+    });
+    expect(FakeSocket.server).toHaveLength(2);
+    await act(async () => FakeSocket.server[1].drop(4404));
+    await settle();
+    expect(chooseMacChrome).toHaveBeenCalledTimes(2);
     expect(FakeSocket.mac).toHaveLength(1);
   });
 
@@ -245,6 +273,38 @@ describe("ChromeBrowserPane on the desktop's Mac Chrome", () => {
     expect(resetChromeBrowser).not.toHaveBeenCalled();
   });
 
+  it("stops this session's agent using the Mac's Chrome, so it asks again", async () => {
+    chooses({ kind: "mac" });
+    await hostHasNoChrome();
+    await goLive(FakeSocket.mac[0]);
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Browser menu" }));
+    await user.click(
+      await screen.findByRole("menuitem", { name: "Stop this session's agent using this Chrome" }),
+    );
+    expect(consent).toHaveBeenCalledWith("conv_1", "revoke", undefined);
+    expect(
+      await screen.findByText("This session's agent asks again before it uses your Mac's Chrome."),
+    ).toBeVisible();
+  });
+
+  it("asks again for a session whose agent was turned down", async () => {
+    // Turned down before: "get" says no; asking again gets a yes.
+    consent.mockImplementation(async (_session: string, op: string) => op !== "get");
+    chooses({ kind: "mac" });
+    await hostHasNoChrome();
+    await goLive(FakeSocket.mac[0]);
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Browser menu" }));
+    expect(
+      screen.queryByRole("menuitem", { name: "Stop this session's agent using this Chrome" }),
+    ).not.toBeInTheDocument();
+    await user.click(
+      await screen.findByRole("menuitem", { name: "Let this session's agent use this Chrome…" }),
+    );
+    expect(consent).toHaveBeenCalledWith("conv_1", "ask", { again: true });
+  });
+
   it("offers the server's sites to copy from the user's Chrome", async () => {
     chooses({ kind: "mac" });
     await hostHasNoChrome();
@@ -253,7 +313,10 @@ describe("ChromeBrowserPane on the desktop's Mac Chrome", () => {
     await user.click(screen.getByRole("button", { name: "Browser menu" }));
     await user.click(screen.getByRole("menuitem", { name: "Add sign-ins…" }));
     await vi.waitFor(() =>
-      expect(vi.mocked(bridge.previewCopySignIns)).toHaveBeenCalledWith(["example.com"]),
+      expect(vi.mocked(bridge.previewCopySignIns)).toHaveBeenCalledWith(
+        ["example.com"],
+        expect.objectContaining({ userId: expect.any(String) }),
+      ),
     );
     expect(await screen.findByText(/Filled in from this server's sign-in setting/)).toBeVisible();
   });

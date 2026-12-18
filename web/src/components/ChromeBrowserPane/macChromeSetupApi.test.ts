@@ -81,10 +81,12 @@ describe("macChromeSetupBackend", () => {
       closeWhenDone: true,
     });
     await backend.startSetup("conv_1");
-    expect(vi.mocked(bridge.signIn).mock.calls).toEqual([
-      ["https://chosen.example.com/"],
-      ["https://sso.example.com/"],
+    expect(vi.mocked(bridge.signIn).mock.calls.map(([url]) => url)).toEqual([
+      "https://chosen.example.com/",
+      "https://sso.example.com/",
     ]);
+    // Each call names the account, whose own Mac Chrome profile it is.
+    expect(vi.mocked(bridge.signIn).mock.calls[0][1]).toEqual({ userId: expect.any(String) });
     expect(await backend.getSetup("conv_1")).toEqual({
       status: "idle",
       setupCompletedAt: "2026-12-18T00:00:00.000Z",
@@ -95,7 +97,9 @@ describe("macChromeSetupBackend", () => {
     const bridge = fakeBridge();
     const backend = macChromeSetupBackend(bridge, setting);
     const preview = await backend.previewCopy("conv_1");
-    expect(bridge.previewCopySignIns).toHaveBeenCalledWith(["example.com"]);
+    expect(bridge.previewCopySignIns).toHaveBeenCalledWith(["example.com"], {
+      userId: expect.any(String),
+    });
     expect([preview.status, preview.domains, preview.sourceProfile]).toEqual([
       "ok",
       ["example.com"],

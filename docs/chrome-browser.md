@@ -220,10 +220,16 @@ server or the host. The Mac needs the desktop app and Google Chrome in
 - **One profile.** All of your sessions on a server share one Chrome profile on
   the Mac, so a sign-in serves them all. Each session has its own tabs.
 - **Agents.** A session's agent uses this Chrome only after you allow it for that
-  session, on its first browser action; **⋯** > **Stop this session's agent
-  using this Chrome** takes that back. Agents can open http(s) pages only, never
-  the Mac's own `localhost` or private addresses, and agents with a limited
-  network keep using the embedded Browser.
+  session, on its first browser action. **⋯** > **Stop this session's agent
+  using this Chrome** takes that back, and the agent's next browser action asks
+  again; after a "Don't Allow", **⋯** > **Let this session's agent use this
+  Chrome…** asks again at once. Agents can open http(s) pages only, never the
+  Mac's own `localhost` or private addresses; once the agent has used a tab, that
+  holds for your own browsing in it too, and the tab says when it blocked a page.
+  Agents with a limited network keep using the embedded Browser.
+- **Whose Chrome.** Only the session's owner sees it: anyone else, or a desktop
+  that couldn't read the session's binding, gets the usual message instead.
+  Each account signed in to a server has its own profile on the Mac.
 
 Sign-ins run on the Mac, from the tab's **⋯** menu:
 
@@ -233,7 +239,9 @@ Sign-ins run on the Mac, from the tab's **⋯** menu:
 - **Add sign-ins…** > **Copy from my Chrome** copies your everyday Chrome's
   cookies for the listed sites. The sites start from the server's
   `copy_sign_in_domains` (read from `GET /v1/chrome_browser/profile_setup`), and
-  you can add or remove sites for this copy. macOS asks once whether Omnigent may
+  you can add or remove sites for this copy. As on a host, a site includes its
+  subdomains and its parent domains' cookies, and whole top-level domains or
+  shared suffixes such as `co.uk` or `github.io` are refused. macOS asks once whether Omnigent may
   use "Chrome Safe Storage"; the key and the cookies stay in the desktop app.
 - **Reset browser…** deletes the shared profile, signing it out everywhere.
 
