@@ -315,9 +315,9 @@ export class SessionUpdatesSocket implements UpdatesTransport {
   refreshRouting(): void {
     if (!this.started || this.connectedUrl === buildUpdatesUrl(this.path)) return;
     this.failedProjectOpens = 0;
-    this.failedAttempts = 0;
     if (this.reconnectTimer !== null) {
       if (this.path !== FACTORY_UPDATES_PATH) return;
+      this.failedAttempts = 0;
       this.clearReconnect();
       this.redial();
       return;

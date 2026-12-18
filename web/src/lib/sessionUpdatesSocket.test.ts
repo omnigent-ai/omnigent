@@ -256,6 +256,36 @@ describe("sessionUpdatesSocket heartbeat watchdog", () => {
     }
   });
 
+  it("keeps session backoff when the modal host resolves during a pending retry", async () => {
+    vi.resetModules();
+    vi.stubEnv("VITE_OMNIGENT_HOST_ROUTING", "true");
+    const { resolveModalHost } = await import("./sessionHost");
+    const { sessionUpdatesSocket: socket } = await import("./sessionUpdatesSocket");
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    try {
+      socket.start();
+      latestWs().close(1006);
+      vi.advanceTimersByTime(RECONNECT_BASE_MS / 2);
+      latestWs().close(1006);
+
+      resolveModalHost(["host"]);
+      socket.refreshRouting();
+      vi.advanceTimersByTime(RECONNECT_BASE_MS);
+      const retry = latestWs();
+      expect(new URL(retry.url).searchParams.get("omnigent_slice_key")).toBe("host");
+
+      retry.close(1006);
+      // With minimum jitter the third failure waits twice the base delay.
+      vi.advanceTimersByTime(2 * RECONNECT_BASE_MS - 1);
+      expect(latestWs()).toBe(retry);
+      vi.advanceTimersByTime(1);
+      expect(latestWs()).not.toBe(retry);
+    } finally {
+      socket.stop();
+      vi.resetModules();
+    }
+  });
+
   it("routes by the per-client key when no modal host was picked", async () => {
     vi.resetModules();
     vi.stubEnv("VITE_OMNIGENT_HOST_ROUTING", "true");
@@ -888,7 +918,8 @@ describe("sharing the updates socket between tabs", () => {
     const dialsBeforeSwitch = FakeWebSocket.instances.length;
     leave();
     const leaveSecond = showFactoryProject("second");
-    vi.advanceTimersByTime(499);
+    const projectDebounceMs = 500;
+    vi.advanceTimersByTime(projectDebounceMs - 1);
     expect(latestWs()).toBe(root);
     vi.advanceTimersByTime(1);
     expect(FakeWebSocket.instances).toHaveLength(dialsBeforeSwitch + 1);
@@ -901,12 +932,22 @@ describe("sharing the updates socket between tabs", () => {
     const secondRetry = latestWs();
     expect(secondRetry.url).toBe(second.url);
 
-    secondRetry.close(1013, '{"code":"rate_limited","limit":"ws_connect","retry_after_s":8}');
+    const retryAfterSeconds = 8;
+    secondRetry.close(
+      1013,
+      JSON.stringify({
+        code: "rate_limited",
+        limit: "ws_connect",
+        retry_after_s: retryAfterSeconds,
+      }),
+    );
     leaveSecond();
     const leaveThird = showFactoryProject("third");
-    vi.advanceTimersByTime(7_999);
+    vi.advanceTimersByTime(projectDebounceMs);
+    const remainingMs = retryAfterSeconds * 1_000 - projectDebounceMs;
+    vi.advanceTimersByTime(remainingMs - 1);
     expect(latestWs()).toBe(secondRetry);
-    vi.advanceTimersByTime(1 + 8_000 * RATE_LIMIT_WAIT_JITTER);
+    vi.advanceTimersByTime(1 + remainingMs * RATE_LIMIT_WAIT_JITTER);
     expect(new URL(latestWs().url).pathname).toBe("/v1/projects/third/factory/updates");
     unwatch();
     leaveThird();
