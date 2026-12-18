@@ -638,8 +638,11 @@ async def test_output_policy_deny_names_the_deciding_policy(reason: object, show
     )
     with (
         patch.object(
-            helpers, "_load_agent_spec_for_session", lambda c, a: SimpleNamespace(guardrails=True)
+            helpers,
+            "_load_agent_spec_for_session",
+            lambda c, a: SimpleNamespace(guardrails=SimpleNamespace(labels=None)),
         ),
+        patch.object(helpers, "any_policies_apply", lambda **_: True),
         patch.object(helpers, "_build_policy_engine_from_spec", lambda *a: _Engine()),
     ):
         verdict = await _evaluate_output_policy("s1", None, body, None, None, None)  # type: ignore[arg-type]
