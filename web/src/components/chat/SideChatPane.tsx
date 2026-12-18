@@ -72,6 +72,7 @@ import {
 import { ComposerAttachments } from "@/components/ComposerAttachments";
 import { ComposerLocalReviewChips } from "@/components/composer/ComposerLocalReviewChips";
 import { ReplyDraftBlocks } from "@/components/composer/ReplyDraftBlocks";
+import { useComposerTokenAccent } from "@/components/composer/MentionTokenOverlay";
 import { Button } from "@/components/ui/button";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import {
@@ -1438,6 +1439,8 @@ function SideChatComposer({
     textareaNode: tailTextareaNode,
     sendContext: { ...sendContext, quotes },
   });
+  // The Markdown highlight layer tints the command; upstream's mirror would paint the text twice.
+  const commandAccent = useComposerTokenAccent(text, highlight.input.commandToken);
   usePublishComposerCommands(childId, menuCommandNames, nativeShell);
   // Like the main composer, a draft turns Interrupt into Send.
   const showInterrupt = !pending && busy && !canSend;
@@ -1698,7 +1701,8 @@ function SideChatComposer({
           onKeyDown: handleKeyDown,
           onPaste,
           ...highlight.input,
-          className: cn(quotes.length && "max-h-none overflow-y-hidden", highlight.input.className),
+          className: cn(quotes.length && "max-h-none overflow-y-hidden"),
+          accentRange: commandAccent,
         }}
         slots={{
           beforeInput: slashCompletion.open ? (
@@ -1749,7 +1753,6 @@ function SideChatComposer({
                 }}
               />
             ),
-          inputBackdrop: highlight.backdrop,
           inputHint: highlight.hint,
           attachments:
             (!pending && files.length > 0) || reviewComments.length > 0 ? (
