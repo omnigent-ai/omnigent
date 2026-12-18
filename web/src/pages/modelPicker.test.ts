@@ -133,6 +133,34 @@ describe("Codex model-list helpers", () => {
     ]);
   });
 
+  it("matches qualified catalog namesakes through either row spelling", () => {
+    const options: NativeModelOption[] = [
+      {
+        id: "alias",
+        model: "main.default.gpt-6-2-sol",
+        supportedReasoningEfforts: [{ reasoningEffort: "high" }],
+      },
+    ];
+    for (const pick of ["system.ai.gpt-6-2-sol", "gpt-6.2-sol", "other.models.gpt-6-2-sol"]) {
+      expect(findNativeModelOption(options, pick)?.id).toBe("alias");
+    }
+    expect(codexEffortLevelsForModel(options, "gpt-6.2-sol")).toEqual(["high"]);
+    expect(findNativeModelOption(options, "gpt-6-2-astra")).toBeNull();
+    expect(findNativeModelOption(options, "other-gpt-6-2-sol")).toBeNull();
+    expect(findNativeModelOption(options, "main.gpt-6-2-sol")).toBeNull();
+  });
+
+  it("prefers exact and prefix aliases before the first catalog leaf match", () => {
+    const options: NativeModelOption[] = [
+      { id: "main.default.gpt-6-2-sol" },
+      { id: "example.models.gpt-6-2-sol" },
+      { id: "databricks-gpt-6-2-sol" },
+    ];
+    expect(findNativeModelOption(options, "example.models.gpt-6-2-sol")).toBe(options[1]);
+    expect(findNativeModelOption(options, "system.ai.gpt-6-2-sol")).toBe(options[2]);
+    expect(findNativeModelOption(options.slice(0, 2), "gpt-6.2-sol")).toBe(options[0]);
+  });
+
   it("does not throw when a native row carries a null model (cursor rows)", () => {
     // Cursor picker rows arrive as { id, displayName } with model === null on
     // the wire (typed model?: string). The fold fallback must null-guard, or

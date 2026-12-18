@@ -54,6 +54,17 @@ describe("launchSelectionResets", () => {
     });
   });
 
+  it.each(["system.ai.gpt-6-2-sol", "gpt-6.2-sol"])(
+    "keeps the launch pick %s when the sandbox lists its catalog namesake",
+    (model) => {
+      const models = [{ id: "main.default.gpt-6-2-sol", model: "main.default.gpt-6-2-sol" }];
+      expect(launchSelectionResets("codex-native", models, model, null)).toEqual({
+        model: false,
+        effort: false,
+      });
+    },
+  );
+
   it("matches a provider-facing model id and leaves an empty catalog alone", () => {
     const models = [{ id: "opus", model: "system.ai.claude-opus-5" }];
     expect(launchSelectionResets("claude-native", models, "system.ai.claude-opus-5", null)).toEqual(
@@ -139,6 +150,16 @@ describe("sandbox session catalog hooks", () => {
     // Later catalog refreshes do not recheck the user's in-session choices.
     rerender({ models: [...codexModels] });
     expect(setModel).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a launched Codex pick when its namesake arrives in the live catalog", async () => {
+    const model = "system.ai.gpt-6-2-sol";
+    useChatStore.setState({ sessionModelOverride: model, sessionReasoningEffort: null });
+    const { rerender } = renderCheck("codex-native", { model, effort: null });
+    rerender({ models: [{ id: "main.default.gpt-6-2-sol", model: "main.default.gpt-6-2-sol" }] });
+    await act(async () => {});
+    expect(setModel).not.toHaveBeenCalled();
+    expect(toast.info).not.toHaveBeenCalled();
   });
 
   it("resets the model and an effort outside the harness ladder together", async () => {
