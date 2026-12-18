@@ -8,6 +8,7 @@ import { createSessionQueue } from "./sessionQueue";
 type LinkHandler = (url: string) => boolean;
 
 const handlers = new Map<string, Set<LinkHandler>>();
+const revealers = new Map<string, Set<() => boolean>>();
 const queuedLinks = createSessionQueue<string>();
 
 /** Whether this server offers the Chrome browser tab at all. */
@@ -36,6 +37,29 @@ export function registerChromeBrowserLinkHandler(
     forSession.delete(handler);
     if (forSession.size === 0) handlers.delete(conversationId);
   };
+}
+
+/** Let a workspace show its session's Chrome browser tab on request; returns an unregister. */
+export function registerChromeBrowserRevealer(
+  conversationId: string,
+  reveal: () => boolean,
+): () => void {
+  const forSession = revealers.get(conversationId) ?? new Set<() => boolean>();
+  forSession.add(reveal);
+  revealers.set(conversationId, forSession);
+  return () => {
+    forSession.delete(reveal);
+    if (forSession.size === 0) revealers.delete(conversationId);
+  };
+}
+
+/** Show the session's Chrome browser tab, as when its agent acts there. False when none can. */
+export function revealChromeBrowser(conversationId: string): boolean {
+  if (!chromeBrowserAvailable()) return false;
+  for (const reveal of revealers.get(conversationId) ?? []) {
+    if (reveal()) return true;
+  }
+  return false;
 }
 
 /** Open `url` in the session's Chrome browser tab. False when no workspace there can use it. */

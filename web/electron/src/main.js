@@ -23,6 +23,7 @@ const {
   dialog,
   globalShortcut,
   ipcMain,
+  MessageChannelMain,
   nativeImage,
   nativeTheme,
   net,
@@ -99,6 +100,7 @@ const { goBack, goForward, registerBrowserIpc } = require("./browserIpc");
 const { createMacChromeHost } = require("./macChromeHost");
 const { macChromeConsentDialog } = require("./macChromeConsent");
 const { registerMacChromeAgentIpc } = require("./macChromeAgentIpc");
+const { registerMacChromeViewerIpc } = require("./macChromeViewerIpc");
 
 // The desktop's own Chrome on the Mac, for agents of the user's sessions (macChromeHost.js).
 let macChromeHost = null;
@@ -6869,7 +6871,7 @@ function registerIpc() {
           windowAllowsLocalhost(BrowserWindow.fromWebContents(event.sender), context),
       },
       log: macChromeLog,
-    });
+    });    registerMacChromeViewerIpc(macChromeHost, { ipcMain, MessageChannelMain, log: macChromeLog });
   }
   registerBrowserIpc({
     ipcMain,

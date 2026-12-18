@@ -1,4 +1,4 @@
-/** Live canvas and input for Chrome on the session host. */
+/** Live canvas and input for Chrome on the session host, or on the desktop's own Mac. */
 
 import { ChevronLeftIcon, ChevronRightIcon, EllipsisIcon, RotateCwIcon } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -76,6 +76,7 @@ import {
   type ChromeBrowserStopReason,
 } from "./chromeBrowserProtocol";
 import {
+  type ChromeBrowserSetupBackend,
   type ChromeBrowserSetupResult,
   type CopySignInsResult,
   cancelChromeBrowserSetup,
@@ -86,6 +87,14 @@ import {
   resetChromeBrowser,
   startChromeBrowserSetup,
 } from "./chromeBrowserSetupApi";
+import { chooseMacChrome, takeOverOnThisMac } from "./macChromeChoice";
+import {
+  type ChromeBrowserSocket,
+  MacChromeLocalSocket,
+  macChromeViewerBridge,
+} from "./macChromeLocalSocket";
+import { macChromeSetupBackend } from "./macChromeSetupApi";
+import { macChromeBridge } from "@/lib/macChrome";
 import {
   actsOnPage,
   chromeBrowserDesignTabId,
@@ -102,7 +111,23 @@ type Status =
   | "offline"
   | "unroutable"
   | "setting-up"
+  /** The session's Chrome runs in the desktop app on a Mac this pane can't show. */
+  | "mac-elsewhere"
   | ChromeBrowserStopReason;
+
+/** The ⋯ menu on the session host's Chrome, through the server's setup routes. */
+const HOST_SETUP_BACKEND: ChromeBrowserSetupBackend = {
+  menuOptions: (sessionId) => chromeBrowserMenuOptions(sessionId),
+  getSetup: (sessionId) => getChromeBrowserSetup(sessionId),
+  startSetup: (sessionId, startUrl) =>
+    startUrl === undefined
+      ? startChromeBrowserSetup(sessionId)
+      : startChromeBrowserSetup(sessionId, startUrl),
+  cancelSetup: (sessionId) => cancelChromeBrowserSetup(sessionId),
+  reset: (sessionId) => resetChromeBrowser(sessionId),
+  previewCopy: (sessionId) => previewCopySignIns(sessionId),
+  copy: (sessionId, domains) => copySignIns(sessionId, domains),
+};
 
 /** Wait this long after the pane stops resizing before asking Chrome to lay out again. */
 const RESIZE_SETTLE_MS = 150;
@@ -118,6 +143,10 @@ const SETUP_FINISH_POLL_MS = 1_000;
 const LINK_WAIT_MS = 10_000;
 /** Drops without the setting-up close still read as setup, while the host stops or restarts Chrome. */
 const SETUP_PLAIN_DROPS = 2;
+/** The Mac's Chrome sends a still on attach; no picture this long after ready means it's stuck. */
+const MAC_FIRST_FRAME_MS = 2_000;
+/** How often a Mac Chrome shown while the host's runner is offline checks for the host's own. */
+const HOST_CHROME_PROBE_MS = 30_000;
 
 /** A setup started from this pane, waiting for its result. */
 interface PendingSetup {
@@ -151,13 +180,14 @@ function delay(ms: number): Promise<void> {
 
 /** The host's setup state, asked again while it still says running or the call fails. */
 async function settledSetup(
+  backend: ChromeBrowserSetupBackend,
   sessionId: string,
   pollsLeft: number,
 ): Promise<ChromeBrowserSetupResult> {
-  const setup = await getChromeBrowserSetup(sessionId);
+  const setup = await backend.getSetup(sessionId);
   if ((setup.status !== "running" && setup.status !== "error") || pollsLeft <= 1) return setup;
   await delay(SETUP_FINISH_POLL_MS);
-  return settledSetup(sessionId, pollsLeft - 1);
+  return settledSetup(backend, sessionId, pollsLeft - 1);
 }
 
 /**
@@ -192,6 +222,8 @@ const STATUS_TEXT: Record<Exclude<Status, "live" | "setting-up">, string> = {
   refused: "You don't have access to this session's Chrome browser.",
   unsupported: "This session's host needs an update to show its Chrome browser.",
   unroutable: "Can't reach this session's host from here.",
+  "mac-elsewhere":
+    "This session's Chrome runs in the Omnigent desktop app on your Mac. Open the desktop app there to see it.",
 };
 
 /** The card over the page while the profile can't open it; never for view-only viewers. */
@@ -371,8 +403,24 @@ export function ChromeBrowserPane({
   // What the dialog's copy would use, or why it can't run; null while the host is asked.
   const [copyPreview, setCopyPreview] = useState<CopySignInsResult | null>(null);
   const [copyState, setCopyState] = useState<CopyState | null>(null);
+  // Whether this pane shows the desktop's Mac Chrome rather than the host's.
+  const [onMacChrome, setOnMacChrome] = useState(false);
+  // The session runs on another Mac, and this desktop can take it over.
+  const [canTakeOver, setCanTakeOver] = useState(false);
+  // The Mac's Chrome said ready but sent no picture in time.
+  const [macStalled, setMacStalled] = useState(false);
+  const macBridge = useMemo(() => macChromeViewerBridge(), []);
+  const setupBackend = useMemo<ChromeBrowserSetupBackend>(
+    () => (onMacChrome && macBridge ? macChromeSetupBackend(macBridge) : HOST_SETUP_BACKEND),
+    [onMacChrome, macBridge],
+  );
 
-  const socketRef = useRef<WebSocket | null>(null);
+  // Read by the socket's handlers, which must not reconnect when the transport changes.
+  const setupBackendRef = useRef(setupBackend);
+  setupBackendRef.current = setupBackend;
+  // Which Chrome the next connection dials: the host's, or this desktop's Mac Chrome, and why.
+  const transportRef = useRef<"host" | "mac" | "mac-offline">("host");
+  const socketRef = useRef<ChromeBrowserSocket | null>(null);
   const addressBarRef = useRef<HTMLInputElement | null>(null);
   // As in a new browser tab, the address bar takes the first keystrokes, from empty.
   const focusEmptyAddressBar = useCallback(() => {
@@ -526,7 +574,7 @@ export function ChromeBrowserPane({
     }
   }, [send]);
 
-  const drawFrame = useCallback(async (buffer: ArrayBuffer, source: WebSocket) => {
+  const drawFrame = useCallback(async (buffer: ArrayBuffer, source: ChromeBrowserSocket) => {
     const frame = decodeFrame(buffer);
     if (!frame) return;
     try {
@@ -541,6 +589,7 @@ export function ChromeBrowserPane({
         frameMatchesImage(frame, bitmap)
       ) {
         drawnSequenceRef.current = frame.seq;
+        setMacStalled(false);
         if (canvas.width !== bitmap.width) canvas.width = bitmap.width;
         if (canvas.height !== bitmap.height) canvas.height = bitmap.height;
         canvas.getContext("2d")?.drawImage(bitmap, 0, 0);
@@ -577,6 +626,10 @@ export function ChromeBrowserPane({
     setSetupError(null);
     setSetupNotSupported(false);
     setDismissedUrl(null);
+    setOnMacChrome(false);
+    setCanTakeOver(false);
+    setMacStalled(false);
+    transportRef.current = "host";
     typedUrlRef.current = null;
     shownSinceTypedRef.current = new Set();
     pendingSetupRef.current = null;
@@ -665,7 +718,7 @@ export function ChromeBrowserPane({
     const session = conversationId;
     setSetupError(null);
     // Asks the host, so it holds across a server restart or host reconnect during setup.
-    const setup = await settledSetup(session, SETUP_FINISH_POLLS);
+    const setup = await settledSetup(setupBackendRef.current, session, SETUP_FINISH_POLLS);
     if (sessionRef.current !== session || pendingSetupRef.current !== pending) return;
     // No answer yet: keep it, so the next ready profile asks again.
     if (setup.status === "error" || setup.status === "running") return;
@@ -696,9 +749,52 @@ export function ChromeBrowserPane({
     let failedAttempts = 0;
     // Set once a keyed dial reached the wrong replica; the retry goes keyless, once.
     let keyless = false;
+    // Whether this run asked if the session has a Mac Chrome; the answer holds until the next run.
+    let macAsked = false;
+    let macFrameTimer: ReturnType<typeof setTimeout> | null = null;
+    let hostProbeTimer: ReturnType<typeof setInterval> | null = null;
+    const stopMacTimers = () => {
+      if (macFrameTimer !== null) clearTimeout(macFrameTimer);
+      if (hostProbeTimer !== null) clearInterval(hostProbeTimer);
+      macFrameTimer = null;
+      hostProbeTimer = null;
+    };
+
+    // Shown while the host's runner was offline: once it's back with a Chrome, that one wins.
+    const probeHostChrome = () => {
+      const probe = new WebSocket(attachUrl(conversationId, readOnly, keyless));
+      probe.binaryType = "arraybuffer";
+      probe.addEventListener("message", (event) => {
+        if (typeof event.data !== "string" || parseServerMessage(event.data)?.type !== "ready") {
+          return;
+        }
+        probe.close(1000);
+        if (disposed || transportRef.current !== "mac-offline") return;
+        transportRef.current = "host";
+        stopMacTimers();
+        const shown = socketRef.current;
+        socketRef.current = null;
+        shown?.close(1000);
+        setStatus("connecting");
+        connect();
+      });
+      probe.addEventListener("close", (event) => {
+        // The runner is back without a Chrome: the Mac's stays, with no more probes.
+        if (stopReasonForClose(event.code) === "not-configured" && !disposed) {
+          transportRef.current = "mac";
+          if (hostProbeTimer !== null) clearInterval(hostProbeTimer);
+          hostProbeTimer = null;
+        }
+      });
+    };
 
     const connect = () => {
-      const socket = new WebSocket(attachUrl(conversationId, readOnly, keyless));
+      const onMac = transportRef.current !== "host" && macBridge !== null;
+      const socket: ChromeBrowserSocket = onMac
+        ? new MacChromeLocalSocket(conversationId, macBridge)
+        : new WebSocket(attachUrl(conversationId, readOnly, keyless));
+      setOnMacChrome(onMac);
+      setMacStalled(false);
       socket.binaryType = "arraybuffer";
       socketRef.current = socket;
       drawnSequenceRef.current = 0;
@@ -732,6 +828,17 @@ export function ChromeBrowserPane({
           liveRef.current = !message.readOnly;
           if (message.readOnly) fallBackFromLink();
           else openLinkHere();
+          if (onMac) {
+            stopMacTimers();
+            macFrameTimer = setTimeout(() => {
+              if (socketRef.current === socket && drawnSequenceRef.current === 0) {
+                setMacStalled(true);
+              }
+            }, MAC_FIRST_FRAME_MS);
+            if (transportRef.current === "mac-offline") {
+              hostProbeTimer = setInterval(probeHostChrome, HOST_CHROME_PROBE_MS);
+            }
+          }
           // The host sends its first state before ready, so the rail hears it now; else once it
           // comes.
           reportTabs();
@@ -802,6 +909,7 @@ export function ChromeBrowserPane({
         if (disposed || socketRef.current !== socket) return;
         socketRef.current = null;
         liveRef.current = false;
+        if (onMac) stopMacTimers();
         design.disconnect();
         // Not ready until the next connection says so: rail requests wait for it meanwhile.
         railRef.current.ready = false;
@@ -821,47 +929,92 @@ export function ChromeBrowserPane({
           return;
         }
         const stopReason = stopReasonForClose(event.code, ready);
-        // Setup stops the host's Chrome, which drops the stream before attaches get the
-        // setting-up close. Neither is a failure: keep asking at a steady pace. Only a few
-        // plain drops count, so a host that never comes back falls to the usual backoff.
-        const settingUpClose = isSettingUpClose(event.code);
-        const setupDrop =
-          !settingUpClose &&
-          stopReason === null &&
-          setupSeenRef.current &&
-          setupDropsLeftRef.current > 0;
-        // A page waiting for this tab goes elsewhere when the tab can't be used soon.
-        if (stopReason !== null || isRunnerOfflineClose(event.code) || settingUpClose) {
-          fallBackFromLink();
-        }
-        if (settingUpClose || setupDrop) {
-          if (setupDrop) setupDropsLeftRef.current -= 1;
-          else noteSetupRunning();
-          setStatus("setting-up");
-          retryTimer = setTimeout(connect, SETUP_RETRY_MS);
+        // The host has no Chrome, or its runner is offline: the desktop's Mac Chrome may serve.
+        const hostReason =
+          stopReason === "not-configured"
+            ? "not-configured"
+            : isRunnerOfflineClose(event.code)
+              ? "offline"
+              : null;
+        if (!onMac && hostReason !== null && !macAsked) {
+          macAsked = true;
+          // This desktop may show its own Mac Chrome, so it waits for the answer; elsewhere the
+          // pane says what it says today, and only swaps in the card for a session on a Mac.
+          const mayShowMac = macBridge !== null && !readOnly;
+          const asked = chooseMacChrome({
+            sessionId: conversationId,
+            bridge: macBridge,
+            readOnly,
+            hostReason,
+          });
+          if (!mayShowMac) settleClose(event, stopReason);
+          void asked.then((choice) => {
+            if (disposed || socketRef.current !== null) return;
+            if (choice.kind === "mac") {
+              transportRef.current = hostReason === "offline" ? "mac-offline" : "mac";
+              setStatus("connecting");
+              connect();
+            } else if (choice.kind === "elsewhere") {
+              if (retryTimer !== null) clearTimeout(retryTimer);
+              retryTimer = null;
+              fallBackFromLink();
+              setCanTakeOver(choice.canTakeOver);
+              setStatus("mac-elsewhere");
+              dropNewTabs(true);
+            } else if (mayShowMac) {
+              settleClose(event, stopReason);
+            }
+          });
           return;
         }
-        if (stopReason !== null) {
-          setStatus(stopReason);
-          // This pane won't connect again, so nothing it waits to send will go.
-          dropNewTabs(true);
-          return;
-        }
-        failedAttempts += 1;
-        // A runner reconnecting after a host restart comes back on its own, so keep dialing, slowly.
-        const offline = isRunnerOfflineClose(event.code);
-        setStatus(offline ? "offline" : "reconnecting");
-        retryTimer = setTimeout(
-          connect,
-          offline ? offlineRedialDelay(failedAttempts) : nextReconnectDelay(failedAttempts),
-        );
+        // The Mac's own reason, e.g. Chrome isn't installed; the pane keeps trying.
+        if (onMac && !ready && event.reason) setNotice(event.reason);
+        settleClose(event, stopReason);
       });
+    };
+
+    const settleClose = (event: CloseEvent, stopReason: ChromeBrowserStopReason | null) => {
+      // Setup stops the host's Chrome, which drops the stream before attaches get the
+      // setting-up close. Neither is a failure: keep asking at a steady pace. Only a few
+      // plain drops count, so a host that never comes back falls to the usual backoff.
+      const settingUpClose = isSettingUpClose(event.code);
+      const setupDrop =
+        !settingUpClose &&
+        stopReason === null &&
+        setupSeenRef.current &&
+        setupDropsLeftRef.current > 0;
+      // A page waiting for this tab goes elsewhere when the tab can't be used soon.
+      if (stopReason !== null || isRunnerOfflineClose(event.code) || settingUpClose) {
+        fallBackFromLink();
+      }
+      if (settingUpClose || setupDrop) {
+        if (setupDrop) setupDropsLeftRef.current -= 1;
+        else noteSetupRunning();
+        setStatus("setting-up");
+        retryTimer = setTimeout(connect, SETUP_RETRY_MS);
+        return;
+      }
+      if (stopReason !== null) {
+        setStatus(stopReason);
+        // This pane won't connect again, so nothing it waits to send will go.
+        dropNewTabs(true);
+        return;
+      }
+      failedAttempts += 1;
+      // A runner reconnecting after a host restart comes back on its own, so keep dialing, slowly.
+      const offline = isRunnerOfflineClose(event.code);
+      setStatus(offline ? "offline" : "reconnecting");
+      retryTimer = setTimeout(
+        connect,
+        offline ? offlineRedialDelay(failedAttempts) : nextReconnectDelay(failedAttempts),
+      );
     };
 
     setStatus("connecting");
     connect();
     return () => {
       disposed = true;
+      stopMacTimers();
       liveRef.current = false;
       design.disconnect();
       railRef.current.ready = false;
@@ -884,6 +1037,7 @@ export function ChromeBrowserPane({
     sendRailCommands,
     dropNewTabs,
     design,
+    macBridge,
   ]);
 
   // A new pick is a new request, even of a tab the host refused before.
@@ -946,19 +1100,21 @@ export function ChromeBrowserPane({
     browser?.url ?? "",
   );
   // An older server has no setup routes, so it offers neither setup nor reset.
-  const serverHasSetup = info !== "loading" && info.chrome_browser_profile_setup === true;
+  // The Mac's sign-ins run on the desktop, so they need no setup routes on the server.
+  const serverHasSetup =
+    onMacChrome || (info !== "loading" && info.chrome_browser_profile_setup === true);
   const canAskSignIn = status === "live" && !viewOnly && !readOnly && serverHasSetup;
   // Asked each time the stream goes live, so a reconnected or upgraded host is asked again.
   useEffect(() => {
     if (!canAskSignIn) return;
     const session = conversationId;
-    void chromeBrowserMenuOptions(session).then((options) => {
+    void setupBackend.menuOptions(session).then((options) => {
       // No answer (offline, timeout) keeps what's known; the next connection asks again.
       if (sessionRef.current !== session || options === null) return;
       setSignInAvailable(options.signIn);
       setCopySignInsAvailable(options.copySignIns);
     });
-  }, [canAskSignIn, conversationId]);
+  }, [canAskSignIn, conversationId, setupBackend]);
 
   const cardProfile: ChromeBrowserProfile | null =
     runnerCardProfile ??
@@ -1179,7 +1335,8 @@ export function ChromeBrowserPane({
     setSetupBusy(true);
     setSetupError(null);
     // The last completion before this setup, to tell afterwards whether it signed in.
-    const before = await getChromeBrowserSetup(session);
+    const backend = setupBackend;
+    const before = await backend.getSetup(session);
     if (sessionRef.current !== session) return false;
     if (before.status === "error") {
       setSetupBusy(false);
@@ -1187,8 +1344,8 @@ export function ChromeBrowserPane({
       return false;
     }
     const result = await (startUrl === undefined
-      ? startChromeBrowserSetup(session)
-      : startChromeBrowserSetup(session, startUrl));
+      ? backend.startSetup(session)
+      : backend.startSetup(session, startUrl));
     if (sessionRef.current !== session) return false;
     setSetupBusy(false);
     if (result.status === "started" || result.status === "already_running") {
@@ -1229,7 +1386,7 @@ export function ChromeBrowserPane({
     setCopyPreview(null);
     // Reads only Chrome's Local State on the host; the Keychain waits for the copy itself.
     if (copySignInsAvailable) {
-      void previewCopySignIns(session).then((preview) => {
+      void setupBackend.previewCopy(session).then((preview) => {
         if (sessionRef.current === session) setCopyPreview(preview);
       });
     }
@@ -1239,7 +1396,7 @@ export function ChromeBrowserPane({
     const session = conversationId;
     setSignInOpen(false);
     setCopyState({ kind: "copying" });
-    const result = await copySignIns(session, domains);
+    const result = await setupBackend.copy(session, domains);
     if (sessionRef.current !== session) return;
     setCopyState(result.status === "ok" ? { kind: "copied", result } : { kind: "refused", result });
   };
@@ -1248,7 +1405,7 @@ export function ChromeBrowserPane({
     const session = conversationId;
     setSetupBusy(true);
     setSetupError(null);
-    const result = await cancelChromeBrowserSetup(session);
+    const result = await setupBackend.cancelSetup(session);
     if (sessionRef.current !== session) return;
     setSetupBusy(false);
     if (result.status === "ok") pendingSetupRef.current = null;
@@ -1258,7 +1415,7 @@ export function ChromeBrowserPane({
   const resetBrowser = async () => {
     const session = conversationId;
     setResetBusy(true);
-    const result = await resetChromeBrowser(session);
+    const result = await setupBackend.reset(session);
     if (sessionRef.current !== session) return;
     setResetBusy(false);
     setResetConfirmOpen(false);
@@ -1377,6 +1534,14 @@ export function ChromeBrowserPane({
             View only
           </span>
         )}
+        {onMacChrome && (status === "live" || status === "setting-up") && (
+          <span
+            title="This tab shows Omnigent's own Chrome on this Mac"
+            className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-muted-foreground text-xs"
+          >
+            This Mac
+          </span>
+        )}
         {!readOnly &&
           !viewOnly &&
           serverHasSetup &&
@@ -1394,6 +1559,24 @@ export function ChromeBrowserPane({
                     disabled={copyState?.kind === "copying"}
                   >
                     Add sign-ins…
+                  </DropdownMenuItem>
+                )}
+                {onMacChrome && macChromeBridge() !== null && (
+                  <DropdownMenuItem
+                    onSelect={() => {
+                      const session = conversationId;
+                      void macChromeBridge()
+                        ?.consent(session, "revoke")
+                        .then(() => {
+                          if (sessionRef.current !== session) return;
+                          setNotice(
+                            "This session's agent asks again before it uses your Mac's Chrome.",
+                          );
+                        })
+                        .catch(() => setNotice("That didn't work. Try again."));
+                    }}
+                  >
+                    Stop this session&apos;s agent using this Chrome
                   </DropdownMenuItem>
                 )}
                 <DropdownMenuItem
@@ -1420,6 +1603,7 @@ export function ChromeBrowserPane({
         copyAvailable={copySignInsAvailable}
         initialMethod={signInMethod ?? undefined}
         copyPreview={copyPreview}
+        onMac={onMacChrome}
         onOpenWindow={(startUrl) => void signIn(startUrl)}
         onCopy={(domains) => void copySignInsHere(domains)}
       />
@@ -1431,8 +1615,10 @@ export function ChromeBrowserPane({
           <DialogHeader>
             <DialogTitle>Sign this browser out and delete its profile?</DialogTitle>
             <DialogDescription>
-              Every session on this host loses the signed-in browser, and its open pages close. You
-              can set it up again later.
+              {onMacChrome
+                ? "Every session using your Mac's Chrome loses its sign-ins, and its open pages close."
+                : "Every session on this host loses the signed-in browser, and its open pages close."}{" "}
+              You can set it up again later.
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
@@ -1499,6 +1685,18 @@ export function ChromeBrowserPane({
           }
         />
         {startScreen && <ChromeBrowserStartScreen viewOnly={viewOnly} />}
+        {macStalled && status === "live" && (
+          <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-muted px-6 text-center text-muted-foreground text-sm">
+            <p role="status">Waiting for your Mac&apos;s Chrome to show the page…</p>
+            <button
+              type="button"
+              onClick={() => setAttempt((count) => count + 1)}
+              className="rounded-md border border-input px-2 py-1 text-foreground text-xs hover:bg-card"
+            >
+              Retry
+            </button>
+          </div>
+        )}
         {profileMessage !== null && (
           <div className="absolute inset-0 flex items-center justify-center bg-muted px-6 text-center text-muted-foreground text-sm">
             <p role="status">{profileMessage}</p>
@@ -1549,6 +1747,27 @@ export function ChromeBrowserPane({
                 sessionId={conversationId}
                 onRetry={() => setAttempt((count) => count + 1)}
               />
+            )}
+            {status === "mac-elsewhere" && canTakeOver && macBridge !== null && (
+              <button
+                type="button"
+                onClick={() => {
+                  const session = conversationId;
+                  void takeOverOnThisMac(session).then((moved) => {
+                    if (sessionRef.current !== session) return;
+                    if (!moved) {
+                      setNotice("This session couldn't move to this Mac. Try again.");
+                      return;
+                    }
+                    transportRef.current = "mac";
+                    setCanTakeOver(false);
+                    setAttempt((count) => count + 1);
+                  });
+                }}
+                className="rounded-md border border-input px-2 py-1 text-foreground text-xs hover:bg-card"
+              >
+                Use this Mac&apos;s Chrome instead
+              </button>
             )}
             {status === "offline" && (
               <button

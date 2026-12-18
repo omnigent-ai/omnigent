@@ -1,0 +1,747 @@
+"use strict";
+
+// The Chrome browser tab's local view of the desktop's Mac Chrome. It speaks the
+// runner's viewer protocol (omnigent/runner/chrome_browser.py) over an Electron
+// MessagePort instead of the server's WebSocket attach: JSON strings for text
+// messages, ArrayBuffers in the runner's binary frame layout for pictures, so
+// the pane draws them exactly as it draws the server's.
+//
+// Pacing follows SP2K's local view: JPEG q85 at the launch's 2x, Chrome acked
+// only once the pane has drawn a frame, a still after attach, load, resize and
+// tab switch, and coalesced pointer moves and wheel turns. Only three `Input.*`
+// methods, with checked fields, ever reach Chrome from the pane.
+
+const { EventEmitter } = require("node:events");
+
+const VIEWER_JPEG_QUALITY = 85;
+// A hidden or stalled pane must not stop Chrome painting for good.
+const ACK_TIMEOUT_MS = 1000;
+const MIN_VIEWPORT = 200;
+const MAX_VIEWPORT_WIDTH = 3840;
+const MAX_VIEWPORT_HEIGHT = 2160;
+// Cross-process navigations reset the surface size; reapplying it more often only restarts frames.
+const NAVIGATION_VIEWPORT_THROTTLE_MS = 1000;
+const MAX_INPUTS_IN_FLIGHT = 64;
+const MAX_INSERT_TEXT_BYTES = 64 * 1024;
+const MAX_KEY_STRING = 64;
+const COORDINATE_LIMIT = 100000;
+const TARGET_ID_RE = /^[A-Za-z0-9]{1,64}$/;
+const REQUEST_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+// Bounded per connection: a pane sends one id per tab it asks for.
+const MAX_TAB_REQUESTS = 256;
+const BLANK_URL = "about:blank";
+
+/** The only CDP methods pane input may call. */
+const VIEWER_INPUT_METHODS = Object.freeze([
+  "Input.dispatchMouseEvent",
+  "Input.dispatchKeyEvent",
+  "Input.insertText",
+]);
+
+/** Close codes the pane already knows from the server's attach. */
+const VIEWER_CLOSE = Object.freeze({
+  normal: 1000,
+  failed: 1011,
+  notConfigured: 4404,
+  settingUp: 4409,
+});
+
+const MOUSE_EVENT_TYPES = {
+  move: "mouseMoved",
+  down: "mousePressed",
+  up: "mouseReleased",
+  wheel: "mouseWheel",
+};
+const MOUSE_BUTTONS = new Set(["none", "left", "middle", "right"]);
+
+const finite = (value) =>
+  typeof value === "number" && Number.isFinite(value) && Math.abs(value) <= COORDINATE_LIMIT
+    ? value
+    : null;
+const smallInt = (value, maximum) =>
+  Number.isInteger(value) && value >= 0 && value <= maximum ? value : 0;
+const shortText = (value) =>
+  typeof value === "string" && value.length <= MAX_KEY_STRING ? value : "";
+
+/** The runner's `mouse_event_params`: a pane `mouse` message as `Input.dispatchMouseEvent` params. */
+function mouseEventParams(message) {
+  const type = MOUSE_EVENT_TYPES[message?.event];
+  const x = finite(message?.x);
+  const y = finite(message?.y);
+  const button = message?.button ?? "none";
+  if (!type || x === null || y === null || !MOUSE_BUTTONS.has(button)) return null;
+  const params = {
+    type,
+    x,
+    y,
+    button,
+    buttons: smallInt(message.buttons, 31),
+    modifiers: smallInt(message.modifiers, 15),
+  };
+  if (type === "mousePressed" || type === "mouseReleased") {
+    params.clickCount = smallInt(message.click_count, 3) || 1;
+  }
+  if (type === "mouseWheel") {
+    params.deltaX = finite(message.delta_x) ?? 0;
+    params.deltaY = finite(message.delta_y) ?? 0;
+  }
+  return params;
+}
+
+/** The runner's `key_event_params`: a pane `key` message as `Input.dispatchKeyEvent` params. */
+function keyEventParams(message) {
+  if (message?.event !== "down" && message?.event !== "up") return null;
+  const text = shortText(message.text);
+  const type = message.event === "up" ? "keyUp" : text ? "keyDown" : "rawKeyDown";
+  // No nativeVirtualKeyCode: on macOS it names another key and can fire Chrome shortcuts.
+  const params = {
+    type,
+    key: shortText(message.key),
+    code: shortText(message.code),
+    windowsVirtualKeyCode: smallInt(message.key_code, 255),
+    modifiers: smallInt(message.modifiers, 15),
+  };
+  if (type === "keyDown") params.text = text;
+  return params;
+}
+
+function insertTextParams(message) {
+  const text = message?.text;
+  if (typeof text !== "string" || Buffer.byteLength(text, "utf8") > MAX_INSERT_TEXT_BYTES) {
+    return null;
+  }
+  return { text };
+}
+
+/** `[u32 BE header length][JSON header][JPEG]`, as the runner's `encode_frame`. */
+function encodeFrame(seq, width, height, jpeg) {
+  const header = Buffer.from(JSON.stringify({ seq, width, height }), "utf8");
+  const out = new Uint8Array(4 + header.length + jpeg.length);
+  new DataView(out.buffer).setUint32(0, header.length, false);
+  out.set(header, 4);
+  out.set(jpeg, 4 + header.length);
+  return out.buffer;
+}
+
+/** A user-typed or linked page the pane may open: http(s) only. */
+function viewerNavigableUrl(raw) {
+  if (typeof raw !== "string" || raw.length > 8192) return null;
+  try {
+    const url = new URL(raw);
+    return url.protocol === "http:" || url.protocol === "https:" ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Pane input on its way to Chrome: one pointer move in flight with the newest
+ * waiting, wheel turns summed while one is in flight, and both flushed before a
+ * press, key or text so it lands where it was aimed. A port of SP2K's
+ * `sandboxInputCoalescer.ts`; `send` must not reject.
+ */
+class ViewerInputCoalescer {
+  constructor(send) {
+    this.send = send;
+    this.moves = { inFlight: false, next: null };
+    this.wheels = { inFlight: false, next: null };
+  }
+
+  mouse(params) {
+    if (params.type === "mouseMoved") return this.coalesced(this.moves, params, (_, next) => next);
+    if (params.type === "mouseWheel") {
+      return this.coalesced(this.wheels, params, (queued, next) => ({
+        ...next,
+        deltaX: queued.deltaX + next.deltaX,
+        deltaY: queued.deltaY + next.deltaY,
+      }));
+    }
+    // A press or release supersedes a waiting move; its own position is where it lands.
+    this.moves.next = null;
+    this.flushWheels();
+    return this.send("Input.dispatchMouseEvent", params);
+  }
+
+  key(params) {
+    this.flushWheels();
+    return this.send("Input.dispatchKeyEvent", params);
+  }
+
+  text(params) {
+    this.flushWheels();
+    return this.send("Input.insertText", params);
+  }
+
+  // Scrolling between a press and its release can move the target and lose the click.
+  flushWheels() {
+    const next = this.wheels.next;
+    if (!next) return;
+    this.wheels.next = null;
+    void this.send("Input.dispatchMouseEvent", next);
+  }
+
+  coalesced(slot, params, merge) {
+    if (slot.inFlight) {
+      slot.next = slot.next ? merge(slot.next, params) : params;
+      return Promise.resolve();
+    }
+    slot.inFlight = true;
+    return this.send("Input.dispatchMouseEvent", params).finally(() => {
+      slot.inFlight = false;
+      const next = slot.next;
+      slot.next = null;
+      if (next) void this.coalesced(slot, next, merge);
+    });
+  }
+}
+
+/** Tab ids from a tabs object's `sessionTabs`, which may list ids or `{ targetId }` records. */
+function tabIdsOf(listed) {
+  return (Array.isArray(listed) ? listed : [])
+    .map((entry) => (typeof entry === "string" ? entry : entry?.targetId))
+    .filter((id) => typeof id === "string" && TARGET_ID_RE.test(id));
+}
+
+function openedByPageOf(listed, targetId) {
+  const entry = (Array.isArray(listed) ? listed : []).find(
+    (candidate) => typeof candidate === "object" && candidate?.targetId === targetId,
+  );
+  return entry?.openedByPage === true;
+}
+
+/**
+ * One pane's view of one session's tabs on a Mac Chrome connection.
+ *
+ * `tabs` is the session's tab ownership on that connection (`macChromeTabs.js`):
+ * `sessionTabs(sessionId)`, `ensureSessionTab(sessionId)`, `openTab(sessionId, url)`,
+ * `closeTab(sessionId, targetId)`, `setShownTab(sessionId, targetId)`, optionally
+ * `shownTab(sessionId)`, and `changed` events naming a session.
+ *
+ * Emits `closed` (code, reason) once.
+ */
+class MacChromeViewer extends EventEmitter {
+  constructor({
+    connection,
+    tabs,
+    sessionId,
+    port,
+    log = () => {},
+    quality = VIEWER_JPEG_QUALITY,
+    now = Date.now,
+  }) {
+    super();
+    this.connection = connection;
+    this.tabs = tabs;
+    this.sessionId = sessionId;
+    this.port = port;
+    this.log = log;
+    this.quality = quality;
+    this.now = now;
+
+    this.closed = false;
+    this.page = null;
+    this.targetId = null;
+    this.seq = 0;
+    this.unacked = [];
+    this.screencasting = false;
+    this.loading = false;
+    this.viewport = null;
+    this.lastNavigationViewportAt = 0;
+    this.inputsInFlight = 0;
+    this.input = new ViewerInputCoalescer((method, params) => this.sendInput(method, params));
+    // Restarts and stills are serialized and coalesced: a resize storm keeps at most one of each.
+    this.chain = Promise.resolve();
+    this.queued = new Set();
+    this.stateQueued = false;
+    this.requests = { opened: new Map(), failed: new Set() };
+
+    this.onPageMessage = (_event, method, params) => this.pageEvent(method, params);
+    this.onPageDetach = (_event, reason) => this.pageDetached(reason);
+    this.onTabsChanged = (changedSessionId) => {
+      if (changedSessionId === this.sessionId) this.tabsChanged();
+    };
+    this.onConnectionClose = () => this.close(VIEWER_CLOSE.failed, "Mac Chrome exited");
+    this.ackTimer = null;
+  }
+
+  /** Attach to the session's shown tab and start streaming; rejects if it can't. */
+  async start() {
+    this.port.on("message", (event) => this.receive(event?.data));
+    this.port.on("close", () => this.close());
+    this.port.start();
+    this.connection.on("close", this.onConnectionClose);
+    this.tabs.on?.("changed", this.onTabsChanged);
+    this.ackTimer = setInterval(() => this.ackStale(), ACK_TIMEOUT_MS / 2);
+    // A viewer never keeps the app alive on its own.
+    this.ackTimer.unref?.();
+    const shown = this.tabs.shownTab?.(this.sessionId);
+    const listed = tabIdsOf(this.tabs.sessionTabs(this.sessionId));
+    const targetId = listed.includes(shown)
+      ? shown
+      : (listed[0] ?? (await this.tabs.ensureSessionTab(this.sessionId)));
+    await this.show(targetId);
+    this.sendJson({
+      type: "ready",
+      read_only: false,
+      tab_controls: true,
+      tab_requests: true,
+      design_ops: [],
+    });
+    // The Mac's sign-ins are the user's own to manage, so its profile never asks for setup.
+    this.sendJson({ type: "profile", status: "ready" });
+    return this;
+  }
+
+  post(data) {
+    if (this.closed) return;
+    try {
+      this.port.postMessage(data);
+    } catch (error) {
+      this.log(`Mac Chrome viewer: ${error.message}`);
+    }
+  }
+
+  sendJson(payload) {
+    this.post(JSON.stringify(payload));
+  }
+
+  cdp(method, params = {}) {
+    if (!this.page) return Promise.reject(new Error("No tab is shown"));
+    return this.page.sendCommand(method, params);
+  }
+
+  /** Pane input only: the three allowlisted methods, with a cap on what's in flight. */
+  sendInput(method, params) {
+    if (!VIEWER_INPUT_METHODS.includes(method) || this.inputsInFlight >= MAX_INPUTS_IN_FLIGHT) {
+      return Promise.resolve();
+    }
+    this.inputsInFlight += 1;
+    return this.cdp(method, params)
+      .catch(() => {})
+      .finally(() => {
+        this.inputsInFlight -= 1;
+      });
+  }
+
+  serially(kind, task) {
+    if (this.queued.has(kind)) return this.chain;
+    this.queued.add(kind);
+    this.chain = this.chain
+      .then(() => {
+        this.queued.delete(kind);
+        return this.closed ? null : task();
+      })
+      .catch((error) => this.log(`Mac Chrome viewer ${kind}: ${error.message}`));
+    return this.chain;
+  }
+
+  /** Show `targetId`: Chrome stalls hidden tabs' timers, so the shown one is activated. */
+  async show(targetId) {
+    const previous = this.page;
+    this.stopScreencastState();
+    if (previous) {
+      previous.off("message", this.onPageMessage);
+      previous.off("detach", this.onPageDetach);
+      await previous.sendCommand("Page.stopScreencast").catch(() => {});
+      await previous.detach().catch(() => {});
+    }
+    this.page = null;
+    this.targetId = targetId;
+    const page = await this.connection.attachToTarget(targetId);
+    if (this.closed || this.targetId !== targetId) {
+      await page.detach().catch(() => {});
+      return;
+    }
+    this.page = page;
+    page.on("message", this.onPageMessage);
+    page.on("detach", this.onPageDetach);
+    this.tabs.setShownTab?.(this.sessionId, targetId);
+    await this.cdp("Page.enable");
+    await this.connection.send("Target.activateTarget", { targetId }).catch(() => {});
+    await this.applyViewport();
+    await this.startScreencast();
+    await this.captureStill();
+    await this.sendState();
+  }
+
+  stopScreencastState() {
+    this.screencasting = false;
+    // Frames of a tab no longer shown are never drawn; Chrome forgets them with the session.
+    this.unacked = [];
+  }
+
+  async startScreencast() {
+    this.screencasting = true;
+    await this.cdp("Page.startScreencast", {
+      format: "jpeg",
+      quality: this.quality,
+      everyNthFrame: 1,
+    });
+  }
+
+  // A screencast's frame size is fixed when it starts, so a new size restarts it.
+  restart() {
+    return this.serially("restart", async () => {
+      this.stopScreencastState();
+      await this.cdp("Page.stopScreencast").catch(() => {});
+      await this.startScreencast();
+    });
+  }
+
+  // Screencasts emit only on repaint; a still shows the page at once. Stills aren't acked.
+  still() {
+    return this.serially("still", () => this.captureStill());
+  }
+
+  async captureStill() {
+    const metrics = await this.cdp("Page.getLayoutMetrics").catch(() => null);
+    const shot = await this.cdp("Page.captureScreenshot", {
+      format: "jpeg",
+      quality: this.quality,
+    });
+    const width = Math.round(metrics?.cssVisualViewport?.clientWidth ?? this.viewport?.[0] ?? 0);
+    const height = Math.round(metrics?.cssVisualViewport?.clientHeight ?? this.viewport?.[1] ?? 0);
+    this.seq += 1;
+    this.post(encodeFrame(this.seq, width, height, Buffer.from(shot?.data ?? "", "base64")));
+  }
+
+  async applyViewport() {
+    if (!this.viewport) return;
+    // DSF 0 keeps the launch's 2x: headless screencasts ignore an emulated scale.
+    await this.cdp("Emulation.setDeviceMetricsOverride", {
+      width: this.viewport[0],
+      height: this.viewport[1],
+      deviceScaleFactor: 0,
+      mobile: false,
+    });
+  }
+
+  /** The shown tab's state and the session's tab list, coalesced while one is being read. */
+  async sendState() {
+    if (this.stateQueued) return;
+    this.stateQueued = true;
+    try {
+      const listed = this.tabs.sessionTabs(this.sessionId);
+      const ids = tabIdsOf(listed);
+      const { targetInfos = [] } = await this.connection.send("Target.getTargets");
+      const infoById = new Map(targetInfos.map((info) => [info.targetId, info]));
+      const history = await this.cdp("Page.getNavigationHistory").catch(() => null);
+      if (this.closed) return;
+      const entries = history?.entries ?? [];
+      const index = history?.currentIndex ?? 0;
+      const shownInfo = infoById.get(this.targetId) ?? {};
+      const current = entries[index] ?? {};
+      this.sendJson({
+        type: "state",
+        url: current.url ?? shownInfo.url ?? "",
+        title: current.title ?? shownInfo.title ?? "",
+        can_go_back: index > 0,
+        can_go_forward: index < entries.length - 1,
+        loading: this.loading,
+        tab_id: this.targetId,
+        opened_by_page: openedByPageOf(listed, this.targetId),
+        tabs: ids
+          .filter((id) => infoById.has(id))
+          .map((id) => ({
+            id,
+            title: infoById.get(id).title ?? "",
+            url: infoById.get(id).url ?? "",
+          })),
+        opened_requests: Object.fromEntries(this.requests.opened),
+        failed_requests: [...this.requests.failed],
+      });
+    } catch (error) {
+      if (!this.closed) this.log(`Mac Chrome viewer state: ${error.message}`);
+    } finally {
+      this.stateQueued = false;
+    }
+  }
+
+  pageEvent(method, params) {
+    if (this.closed) return;
+    if (method === "Page.screencastFrame") {
+      if (!this.screencasting) return;
+      this.seq += 1;
+      this.unacked.push({ seq: this.seq, ackId: params.sessionId, at: this.now() });
+      const metadata = params.metadata ?? {};
+      this.post(
+        encodeFrame(
+          this.seq,
+          Math.round(metadata.deviceWidth ?? 0),
+          Math.round(metadata.deviceHeight ?? 0),
+          Buffer.from(params.data ?? "", "base64"),
+        ),
+      );
+      return;
+    }
+    if (method === "Page.frameStartedLoading" || method === "Page.frameStoppedLoading") {
+      this.loading = method === "Page.frameStartedLoading";
+      void this.sendState();
+    } else if (method === "Page.frameNavigated" && !params?.frame?.parentId) {
+      void this.sendState();
+      if (this.now() - this.lastNavigationViewportAt > NAVIGATION_VIEWPORT_THROTTLE_MS) {
+        this.lastNavigationViewportAt = this.now();
+        void this.applyViewport()
+          .then(() => this.restart())
+          .catch(() => {});
+      }
+    } else if (method === "Page.loadEventFired") {
+      void this.sendState();
+      void this.still();
+    } else if (method === "Page.navigatedWithinDocument") {
+      void this.sendState();
+    }
+  }
+
+  /** Acknowledge Chrome's frames up to `through`, which the pane has drawn. */
+  ackThrough(through) {
+    while (this.unacked.length > 0 && this.unacked[0].seq <= through) {
+      const { ackId } = this.unacked.shift();
+      this.cdp("Page.screencastFrameAck", { sessionId: ackId }).catch(() => {});
+    }
+  }
+
+  ackStale() {
+    const oldest = this.unacked[0];
+    if (oldest && this.now() - oldest.at > ACK_TIMEOUT_MS) this.ackThrough(oldest.seq);
+  }
+
+  resize(message) {
+    const width = finite(message.width);
+    const height = finite(message.height);
+    if (width === null || height === null) return;
+    this.viewport = [
+      Math.max(MIN_VIEWPORT, Math.min(MAX_VIEWPORT_WIDTH, Math.round(width))),
+      Math.max(MIN_VIEWPORT, Math.min(MAX_VIEWPORT_HEIGHT, Math.round(height))),
+    ];
+    // State, then the restarted screencast, then a still at the new size.
+    void this.serially("viewport", () => this.applyViewport())
+      .then(() => this.sendState())
+      .then(() => this.restart())
+      .then(() => this.still());
+  }
+
+  async navigateHistory(delta) {
+    const history = await this.cdp("Page.getNavigationHistory");
+    const entry = history.entries?.[history.currentIndex + delta];
+    if (entry) await this.cdp("Page.navigateToHistoryEntry", { entryId: entry.id });
+  }
+
+  failTabAction(action, tabId, message) {
+    const payload = { type: "notice", message, failed_tab_action: action };
+    if (tabId) payload.tab_id = tabId;
+    this.sendJson(payload);
+  }
+
+  ownsTab(targetId) {
+    return tabIdsOf(this.tabs.sessionTabs(this.sessionId)).includes(targetId);
+  }
+
+  switchTo(targetId) {
+    return this.serially(`show:${targetId}`, () => this.show(targetId));
+  }
+
+  async selectTab(id) {
+    if (typeof id !== "string" || !this.ownsTab(id)) {
+      this.failTabAction("select_tab", typeof id === "string" ? id : null, "That tab is gone.");
+      return;
+    }
+    if (id !== this.targetId) await this.switchTo(id);
+  }
+
+  async newTab(message) {
+    const requestId =
+      typeof message.request_id === "string" && REQUEST_ID_RE.test(message.request_id)
+        ? message.request_id
+        : null;
+    // A request asked again on this connection opens no second tab.
+    if (requestId && (this.requests.opened.has(requestId) || this.requests.failed.has(requestId))) {
+      void this.sendState();
+      return;
+    }
+    const url = message.url === undefined ? BLANK_URL : viewerNavigableUrl(message.url);
+    try {
+      if (url === null) throw new Error("Only http and https pages open here.");
+      // Tabs open blank; the page is navigated once it's shown, like a typed address.
+      const targetId = await this.tabs.openTab(this.sessionId);
+      if (requestId) this.remember(this.requests.opened, requestId, targetId);
+      await this.switchTo(targetId);
+      if (url !== BLANK_URL && this.targetId === targetId) {
+        await this.cdp("Page.navigate", { url });
+      }
+    } catch (error) {
+      if (requestId) this.remember(this.requests.failed, requestId);
+      this.failTabAction("new_tab", null, `The tab couldn't open: ${error.message}`);
+      void this.sendState();
+    }
+  }
+
+  remember(collection, requestId, targetId) {
+    if (collection.size >= MAX_TAB_REQUESTS) {
+      collection.delete(collection.keys().next().value);
+    }
+    if (collection instanceof Map) collection.set(requestId, targetId);
+    else collection.add(requestId);
+  }
+
+  async closeTab(id) {
+    if (typeof id !== "string" || !this.ownsTab(id)) {
+      this.failTabAction("close_tab", typeof id === "string" ? id : null, "That tab is gone.");
+      return;
+    }
+    try {
+      await this.tabs.closeTab(this.sessionId, id);
+    } catch (error) {
+      this.failTabAction("close_tab", id, `The tab couldn't close: ${error.message}`);
+      return;
+    }
+    if (id === this.targetId) await this.showAnother();
+    else void this.sendState();
+  }
+
+  /** The shown tab went away: show another of the session's tabs, or a fresh blank one. */
+  async showAnother() {
+    const remaining = tabIdsOf(this.tabs.sessionTabs(this.sessionId)).filter(
+      (id) => id !== this.targetId,
+    );
+    const next = remaining[0] ?? (await this.tabs.ensureSessionTab(this.sessionId));
+    await this.switchTo(next);
+  }
+
+  tabsChanged() {
+    if (this.closed) return;
+    // An agent may have closed the shown tab; else only the list changed.
+    if (this.targetId && !this.ownsTab(this.targetId)) {
+      void this.showAnother().catch((error) =>
+        this.close(VIEWER_CLOSE.failed, `Mac Chrome tab: ${error.message}`),
+      );
+      return;
+    }
+    void this.sendState();
+  }
+
+  pageDetached(reason) {
+    if (this.closed) return;
+    this.page = null;
+    this.stopScreencastState();
+    if (reason === "chrome_exited") {
+      this.close(VIEWER_CLOSE.failed, "Mac Chrome exited");
+      return;
+    }
+    void this.showAnother().catch((error) =>
+      this.close(VIEWER_CLOSE.failed, `Mac Chrome tab: ${error.message}`),
+    );
+  }
+
+  receive(data) {
+    if (this.closed || typeof data !== "string" || data.length > 2 * MAX_INSERT_TEXT_BYTES) return;
+    let message;
+    try {
+      message = JSON.parse(data);
+    } catch {
+      return;
+    }
+    if (message === null || typeof message !== "object") return;
+    this.handle(message);
+  }
+
+  handle(message) {
+    switch (message.type) {
+      case "frame_ack":
+        if (Number.isSafeInteger(message.seq)) this.ackThrough(message.seq);
+        return;
+      case "resize":
+        this.resize(message);
+        return;
+      case "mouse": {
+        const params = mouseEventParams(message);
+        if (params) void this.input.mouse(params);
+        return;
+      }
+      case "key": {
+        const params = keyEventParams(message);
+        if (params) void this.input.key(params);
+        return;
+      }
+      case "text": {
+        const params = insertTextParams(message);
+        if (params) void this.input.text(params);
+        return;
+      }
+      case "navigate": {
+        const url = viewerNavigableUrl(message.url);
+        if (url) this.cdp("Page.navigate", { url }).catch(() => {});
+        return;
+      }
+      case "back":
+        this.navigateHistory(-1).catch(() => {});
+        return;
+      case "forward":
+        this.navigateHistory(1).catch(() => {});
+        return;
+      case "reload":
+        this.cdp("Page.reload").catch(() => {});
+        return;
+      case "select_tab":
+        void this.selectTab(message.id);
+        return;
+      case "new_tab":
+        void this.newTab(message);
+        return;
+      case "close_tab":
+        void this.closeTab(message.id);
+        return;
+      default:
+    }
+  }
+
+  /** Stop streaming; tells the pane why, unless the pane itself closed the port. */
+  close(code = VIEWER_CLOSE.normal, reason = "") {
+    if (this.closed) return;
+    this.post({ macChromeClose: true, code, reason });
+    this.closed = true;
+    clearInterval(this.ackTimer);
+    this.connection.off("close", this.onConnectionClose);
+    this.tabs.off?.("changed", this.onTabsChanged);
+    try {
+      this.port.close();
+    } catch {
+      /* already closed */
+    }
+    const page = this.page;
+    this.page = null;
+    if (page) {
+      page.off("message", this.onPageMessage);
+      page.off("detach", this.onPageDetach);
+      page.sendCommand("Page.stopScreencast").catch(() => {});
+      page.detach().catch(() => {});
+    }
+    this.emit("closed", code, reason);
+  }
+}
+
+/** Attach a local view of the session's tabs to `port` (a MessagePortMain); resolves once streaming. */
+async function attachMacChromeViewer(options) {
+  const viewer = new MacChromeViewer(options);
+  try {
+    return await viewer.start();
+  } catch (error) {
+    viewer.close(VIEWER_CLOSE.failed, error.message);
+    throw error;
+  }
+}
+
+module.exports = {
+  ACK_TIMEOUT_MS,
+  MAX_INPUTS_IN_FLIGHT,
+  MacChromeViewer,
+  VIEWER_CLOSE,
+  VIEWER_INPUT_METHODS,
+  VIEWER_JPEG_QUALITY,
+  ViewerInputCoalescer,
+  attachMacChromeViewer,
+  encodeFrame,
+  keyEventParams,
+  mouseEventParams,
+  viewerNavigableUrl,
+};
