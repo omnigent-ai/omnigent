@@ -422,6 +422,37 @@ describe("macChromeSignIns window", () => {
     assert.equal(window.status().setup_completed_at, undefined);
   });
 
+  it("closes a window cancelled while it was opening", async () => {
+    const owner = fakeOwner();
+    let opened;
+    owner.signInHeaded = (url) =>
+      new Promise((resolve) => {
+        owner.headedAt.push(url);
+        opened = () => resolve(owner.connection);
+      });
+    const window = new MacChromeSignInWindow({ owner });
+    const starting = window.start("https://sso.example.com/");
+    assert.deepEqual(await window.cancel(), { status: "ok" });
+    opened();
+    assert.equal((await starting).status, "cancelled");
+    // Stopped by the cancel, and again once the late window had opened.
+    assert.deepEqual(owner.stops, ["sign_in_cancelled", "sign_in_cancelled"]);
+    assert.equal(window.status().status, "idle");
+  });
+
+  it("isn't left running when telling viewers fails", async () => {
+    const owner = fakeOwner();
+    const window = new MacChromeSignInWindow({ owner });
+    const result = await window.start("https://sso.example.com/", {
+      beforeStop: () => {
+        throw new Error("viewer gone");
+      },
+    });
+    assert.equal(result.status, "error");
+    assert.equal(window.status().status, "failed");
+    assert.equal((await window.start("https://sso.example.com/")).status, "started");
+  });
+
   it("says so when the owner can't open a window", async () => {
     const window = new MacChromeSignInWindow({ owner: { stop: async () => {} } });
     assert.equal((await window.start()).status, "not_supported");

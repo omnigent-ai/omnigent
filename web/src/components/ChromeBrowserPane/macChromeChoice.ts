@@ -88,8 +88,11 @@ export async function chooseMacChrome({
   if (typeof bound === "string" && bound !== device) {
     return { kind: "elsewhere", canTakeOver: device !== null };
   }
-  // Opening the tab here is what binds the session's agent to this Mac.
-  if (bound === null && device !== null) await bindSession(sessionId, device);
+  // Opening the tab here is what binds the session's agent to this Mac; a failed bind is retried,
+  // as the pane would otherwise show a Chrome the agent never reaches.
+  if (bound === null && device !== null && !(await bindSession(sessionId, device))) {
+    return { kind: "retry" };
+  }
   return { kind: "mac" };
 }
 

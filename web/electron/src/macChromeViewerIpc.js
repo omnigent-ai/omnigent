@@ -42,7 +42,12 @@ function errorResult(error) {
   return { status: "error", error: error?.message ?? String(error) };
 }
 
-function registerMacChromeViewerIpc(host, { ipcMain, MessageChannelMain, log = () => {} }) {
+function registerMacChromeViewerIpc(
+  host,
+  { ipcMain, MessageChannelMain, log = () => {}, maxViewersPerChrome = MAX_VIEWERS_PER_CHROME },
+) {
+  // Attaches under way, by Chrome: each holds its slot under the cap while it reaches Chrome.
+  const attachingByOwner = new WeakMap();
   // Each signed-in account of a server has its own Mac Chrome profile.
   const ownerFor = (event, args) => host.ownerFor(event, userIdOf(args));
   const viewersByOwner = new WeakMap();
@@ -121,9 +126,19 @@ function registerMacChromeViewerIpc(host, { ipcMain, MessageChannelMain, log = (
     const owner = ownerFor(event, args);
     if (signingIn(owner)) return { status: "setting_up" };
     const viewers = viewersOf(owner);
-    if (viewers.size >= MAX_VIEWERS_PER_CHROME) {
+    const attaching = attachingByOwner.get(owner) ?? 0;
+    if (viewers.size + attaching >= maxViewersPerChrome) {
       return { status: "error", error: "Too many Chrome browser tabs are open." };
     }
+    attachingByOwner.set(owner, attaching + 1);
+    try {
+      return await attachHeld(event, owner, viewers, sessionId, viewport);
+    } finally {
+      attachingByOwner.set(owner, (attachingByOwner.get(owner) ?? 1) - 1);
+    }
+  }
+
+  async function attachHeld(event, owner, viewers, sessionId, viewport) {
     const { connection, tabs } = await host.tabsFor(owner, host.serverOf(event));
     // A sign-in that started while Chrome was being reached must not be streamed.
     if (signingIn(owner)) return { status: "setting_up" };

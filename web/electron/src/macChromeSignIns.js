@@ -27,6 +27,8 @@ const SAME_SITE_FOR_DEVTOOLS = {
   strict: "Strict",
 };
 
+const CANCELLED = Object.freeze({ status: "cancelled", error: "The sign-in was cancelled." });
+
 /** An `https:` start page for the sign-in window, else the default. */
 function signInStartUrl(raw) {
   if (typeof raw !== "string" || raw.length > 8192) return DEFAULT_SIGN_IN_URL;
@@ -357,13 +359,19 @@ class MacChromeSignInWindow {
     this.lastError = null;
     const run = { connection: null, finished: false };
     this.running = run;
-    beforeStop();
     try {
+      beforeStop();
       run.connection = await this.owner.signInHeaded(url);
     } catch (error) {
+      if (this.running !== run) return CANCELLED;
       this.running = null;
       this.lastError = `The sign-in window didn't open: ${error.message}`;
       return { status: "error", error: this.lastError };
+    }
+    // Cancelled while the window was opening: it opened anyway, so it closes again.
+    if (this.running !== run) {
+      await this.owner.stop("sign_in_cancelled").catch(() => {});
+      return CANCELLED;
     }
     this.watch(run);
     return { ...this.status(), status: "started" };

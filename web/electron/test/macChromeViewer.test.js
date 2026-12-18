@@ -25,6 +25,8 @@ const JPEG = Buffer.from("jpeg-bytes").toString("base64");
 function fakeChrome() {
   const commands = [];
   const held = new Map();
+  // Targets Chrome refuses to attach to, as with a tab that closed meanwhile.
+  const refusedAttach = new Set();
   let nextSession = 1;
   let onMessage = () => {};
   let onClose = () => {};
@@ -34,8 +36,13 @@ function fakeChrome() {
     send(text) {
       const message = JSON.parse(text);
       commands.push(message);
-      const result = answer(message);
-      const deliver = () => onMessage(JSON.stringify({ id: message.id, result }));
+      const refused =
+        message.method === "Target.attachToTarget" && refusedAttach.has(message.params.targetId);
+      const result = refused ? null : answer(message);
+      const reply = refused
+        ? { id: message.id, error: { code: -32602, message: "No target with given id found" } }
+        : { id: message.id, result };
+      const deliver = () => onMessage(JSON.stringify(reply));
       if (held.has(message.method)) held.get(message.method).push(deliver);
       else queueMicrotask(deliver);
     },
@@ -95,6 +102,7 @@ function fakeChrome() {
     event: (method, params, sessionId) =>
       onMessage(JSON.stringify({ method, params, ...(sessionId && { sessionId }) })),
     hold: (method) => held.set(method, []),
+    refuseAttach: (targetId) => refusedAttach.add(targetId),
     release(method) {
       const waiting = held.get(method) ?? [];
       held.delete(method);
@@ -642,6 +650,44 @@ describe("macChromeViewer layout", () => {
     chrome.release("Target.getTargets");
     await settle(20);
     assert.equal(port.json().filter((message) => message.type === "state").length, before + 2);
+  });
+});
+
+describe("macChromeViewer recovering from a lost tab", () => {
+  it("closes for the pane to reattach when a tab can't be shown", async () => {
+    const { chrome, port } = await attached();
+    chrome.refuseAttach(TAB_B);
+    port.send({ type: "select_tab", id: TAB_B });
+    await settle(20);
+    assert.equal(port.posted.at(-1).macChromeClose, true);
+    assert.equal(port.posted.at(-1).code, VIEWER_CLOSE.failed);
+    assert.equal(port.closed, true);
+  });
+
+  it("shows another tab once when the shown one closes, however many say so", async () => {
+    const chrome = fakeChrome();
+    const tabs = new MacChromeTabs(chrome.connection);
+    await tabs.start();
+    const first = await tabs.ensureSessionTab("conv_1");
+    const second = await tabs.openTab("conv_1");
+    tabs.setShownTab("conv_1", first);
+    const { port } = await attached({ tabs, chrome });
+    const attachesOf = (targetId) =>
+      chrome.sent("Target.attachToTarget").filter((command) => command.params.targetId === targetId)
+        .length;
+    // The close, the tab list's change and the page's detach each ask for another tab.
+    port.send({ type: "close_tab", id: first });
+    await settle(5);
+    chrome.event("Target.detachedFromTarget", { sessionId: chrome.sessionOf(first) });
+    await settle(30);
+    assert.equal(attachesOf(second), 1);
+    assert.equal(
+      port
+        .json()
+        .filter((message) => message.type === "state")
+        .at(-1).tab_id,
+      second,
+    );
   });
 });
 
