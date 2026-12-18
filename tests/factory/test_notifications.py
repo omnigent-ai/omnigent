@@ -1629,7 +1629,7 @@ async def test_listed_reviewers_are_left_out_of_the_worker_relay(board: _Board) 
     """Each listed reviewer gets one review handoff; only the first gets worker relays."""
     project = board.project()
     board.lead(project)
-    first = board.role(project, "First reviewer")
+    first = board.role(project, "First reviewer", running=False)
     second = board.role(project, "Second reviewer")
     worker = board.session(project)
     board.factory.settings.update(
@@ -1637,10 +1637,14 @@ async def test_listed_reviewers_are_left_out_of_the_worker_relay(board: _Board) 
     )
     project = board.factory.project(project.id)
     assert project is not None
-    reviewing, also_listed = first.active_session_id, second.active_session_id
-    assert reviewing is not None and also_listed is not None
-    ticket = board.ticket(project, worker, reviewing, also_listed)
+    also_listed = second.active_session_id
+    assert also_listed is not None
+    ticket = board.ticket(project, worker, also_listed)
     tickets.update_ticket(board.factory, board.agent(project, worker), ticket, stage_id="review")
+    # The handoff waits for the first reviewer, then reaches both reviewers once.
+    await board.worker.run_pass()
+    assert board.sent.turns == []
+    reviewing = board.session(project, first)
     await board.worker.run_pass()
     handoffs = [(turn.session_id, turn.automatic) for turn in board.sent.turns]
     assert handoffs == [(reviewing, "ticket_update"), (also_listed, "ticket_update")]

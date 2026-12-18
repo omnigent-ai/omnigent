@@ -5,10 +5,10 @@ events in pages across workspaces and settles each one:
 
 - A person's comment goes to the roles it ``@``-mentions, or else to one responder
   (:func:`~omnigent.factory.responder.responder_order`), with the project's router last.
-- A move into the project's review stage hands the ticket to its Reviewer, the first
-  one when the project names several. While the ticket is there, an agent's comment
-  passes between that Reviewer and the worker. The other reviewers aren't workers, so
-  their comments aren't passed on and the Reviewer's comments don't go to them.
+- A move into the project's review stage hands the ticket to each of its reviewers,
+  once the first one, the Reviewer, can take it. While the ticket is there, an agent's
+  comment passes between the Reviewer and the worker. The other reviewers aren't
+  workers, so their comments aren't passed on and the Reviewer's comments don't go to them.
 - Anything else waits for the router's digest (``DIGEST_PENDING``).
 
 Each project's events are read in their workspace and as the project's owner, and only
@@ -1845,21 +1845,23 @@ class FactoryNotifications:
             return NOTIFICATION_DIGEST_PENDING
         author = event.actor.session_id
         if moved_in:
-            # Each listed reviewer gets the handoff; a single reviewer needs no role listing.
-            if len(reviewer_ids) == 1:
-                identity = self._runtime.identities.get_identity(project.id, reviewer_ids[0])
-                first = self._role_session(project, identity)
-                sessions = [first] if first is not None else []
-            else:
-                sessions = list(
-                    self._reviewer_sessions(project, reviewer_ids, load_roles).values()
-                )
+            # A single reviewer needs no role listing.
+            identity = (
+                load_roles().get(reviewer_ids[0])
+                if len(reviewer_ids) > 1
+                else self._runtime.identities.get_identity(project.id, reviewer_ids[0])
+            )
+            first = self._role_session(project, identity)
+            if first is None:
+                # The move waits for the first reviewer; the others get it in the same pass.
+                return _Plan([[]], automatic="ticket_update")
+            others = self._reviewer_sessions(project, reviewer_ids[1:], load_roles)
             deliveries = [
                 _Delivery(session, review_turn(ticket, stage.name))
-                for session in sessions
+                for session in (first, *others.values())
                 if session.id != author
             ]
-            if not deliveries and sessions:
+            if not deliveries:
                 return NOTIFICATION_DIGEST_PENDING
             return _Plan([deliveries], automatic="ticket_update")
         assert author is not None
