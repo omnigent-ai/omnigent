@@ -1259,10 +1259,8 @@ export function useWorkspaceFileExists(
       return cached ? { ...cached, truncated: true, fromCache: true } : null;
     },
     enabled: !!conversationId && parentDir !== null && serveable !== false,
-    // Longer TTL than the root/changed-files queries (5s): a referenced file's
-    // existence rarely changes mid-conversation, and this fires per inline
-    // path span, so a 30s cache keeps repeated mentions from re-listing. A kept
-    // listing goes stale once the runner is back, so the next check re-lists.
+    // 30s, as existence rarely changes and this fires per path span. A kept listing goes
+    // stale once the runner reports online and re-lists at the next natural trigger.
     staleTime: (q) => (q.state.data?.fromCache && runnerOnline === true ? 0 : 30_000),
   });
   // No candidate = the check was SKIPPED (not path-shaped and untrusted),
