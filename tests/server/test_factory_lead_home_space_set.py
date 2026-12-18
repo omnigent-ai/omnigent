@@ -16,7 +16,7 @@ from omnigent.db.utils import get_or_create_engine
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, ROUTER_SETTING
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore, factory_settings
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
-from omnigent.server.auth import LEVEL_READ
+from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.spaces.access import account_space_registration
 from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
@@ -31,10 +31,8 @@ from tests.server.routes.test_factory_identity_sessions import (
     _agent_in,
     client_for,  # noqa: F401
 )
-from tests.server.routes.test_factory_routes import _share
 from tests.server.test_factory_lead_reviewer_set import _team as _reviewer_team
-from tests.server.test_factory_tools import _as, _call, _session_of
-from tests.server.test_project_access_provider import BOB
+from tests.server.test_factory_tools import _call, _session_of
 
 pytestmark = pytest.mark.asyncio
 
@@ -125,7 +123,8 @@ async def test_the_lead_links_and_replaces_the_owners_published_space_and_the_ca
         assert reads(row) == 4, statements
         assert reads(r"FROM omnigent_conversation_metadata") == 6
         assert reads(r"FROM conversation_labels") == 6
-        assert reads(r"\bFROM projects\b") == 3
+        # The gateway gate, the caller, the session-privacy check and the locked write.
+        assert reads(r"\bFROM projects\b") == 4
         # One read of the owner's account serves registration and validity.
         assert reads(r"users\.created_at.*users\.deleted_at") == 1
         assert result == {
@@ -143,11 +142,35 @@ async def test_the_lead_links_and_replaces_the_owners_published_space_and_the_ca
             failed, _ = await _call(client, lead, "home_space_set", parse_json=False, **arguments)
             assert failed, arguments
         assert _linked(client, project) == second
+        # Each gate closes through its own input and reopens: the Spaces flag, then the
+        # deployment's beta readiness.
+        state = client._transport.app.state
+        third = published_space(
+            store, "after the gates reopen", owner=ALICE, registration=registration
+        )
+        spaces_flags, beta_ready = state.feature_flags, state.factory_beta_ready
+        for close in (
+            lambda: setattr(
+                state, "feature_flags", resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+            ),
+            lambda: setattr(state, "factory_beta_ready", lambda: False),
+        ):
+            close()
+            failed, message = await _call(
+                client, lead, "home_space_set", parse_json=False, space_id=third
+            )
+            assert failed and "Spaces aren't available" in message, message
+            assert _linked(client, project) == second
+            state.feature_flags, state.factory_beta_ready = spaces_flags, beta_ready
+        failed, result = await _call(client, lead, "home_space_set", space_id=third)
+        assert not failed, result
+        assert _linked(client, project) == third
         dl.close_debug_log_sink()
     audited = _tool_audit(rows)
     assert [(a["space_id"], a["previous_space_id"]) for a in audited] == [
         (first, ""),
         (second, first),
+        (third, second),
     ]
     assert {a["source_session_id"] for a in audited} == {lead[ORCHESTRATION_SOURCE_HEADER]}
 
@@ -209,37 +232,3 @@ async def test_the_lead_may_call_while_another_role_routes_events(
     failed, result = await _call(client, lead, "home_space_set", space_id=space)
     assert not failed, result
     assert _linked(client, project) == space
-
-
-async def test_the_person_the_session_acts_for_must_be_the_owner(
-    client_for: Any,  # noqa: F811
-    db_uri: str,
-    tmp_path: Path,
-) -> None:
-    client, project, lead, store = await _lead_with_spaces(client_for, db_uri, tmp_path)
-    space = _space(store)
-    _share(db_uri, project, LEVEL_READ)
-    _as(db_uri, lead, BOB)
-    failed, message = await _call(client, lead, "home_space_set", parse_json=False, space_id=space)
-    assert failed, message
-    assert _linked(client, project) is None
-
-
-@pytest.mark.parametrize("gate", ["spaces off", "beta closed"])
-async def test_a_closed_gate_refuses(
-    client_for: Any,  # noqa: F811
-    db_uri: str,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    gate: str,
-) -> None:
-    """Each gate closes through its own input: the Spaces flag, the deployment's beta readiness."""
-    client, project, lead, store = await _lead_with_spaces(
-        client_for, db_uri, tmp_path, spaces_on=gate != "spaces off"
-    )
-    space = _space(store)
-    if gate == "beta closed":
-        client._transport.app.state.factory_beta_ready = lambda: False
-    failed, message = await _call(client, lead, "home_space_set", parse_json=False, space_id=space)
-    assert failed and "Spaces aren't available" in message, message
-    assert _linked(client, project) is None

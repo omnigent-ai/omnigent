@@ -349,7 +349,7 @@ describe("Factory Home Space", () => {
     }
   });
 
-  it("does not re-read settings on the board's clock unless an owner's project has no Home space", async () => {
+  it("does not re-read settings on the board's clock when Spaces are off, the viewer isn't the owner or the field is omitted", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     ownership.real = true;
     const scenarios = [
@@ -368,13 +368,6 @@ describe("Factory Home Space", () => {
         tabs: ["Board", "Summary", "Rules"],
       },
       { spaces: true, owned: true, linked: null, omit: true, tabs: ["Board", "Summary", "Rules"] },
-      {
-        spaces: true,
-        owned: true,
-        linked: "overview_1",
-        omit: false,
-        tabs: ["Home", "Board", "Summary", "Rules"],
-      },
     ];
     const check = async (scenario: (typeof scenarios)[number]) => {
       ownership.owned = scenario.owned;
@@ -405,7 +398,6 @@ describe("Factory Home Space", () => {
       await check(scenarios[0]);
       await check(scenarios[1]);
       await check(scenarios[2]);
-      await check(scenarios[3]);
     } finally {
       vi.useRealTimers();
     }

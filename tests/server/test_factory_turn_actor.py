@@ -565,23 +565,31 @@ async def test_factory_turn_actor_uses_only_the_active_opening_input(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("endpoint", ["/v1/factory/mcp", f"/v1/mcp/{FACTORY_MCP_SERVICE}"])
-@pytest.mark.parametrize("opener", ["editor", "owner"])
+@pytest.mark.parametrize(
+    "case",
+    ["editor-opened", "owner-opened", "owner-opened-shared", "cold-private", "cold-shared"],
+)
 async def test_the_home_space_tool_acts_for_the_author_of_the_turns_opening_input(
     client_for: Any,  # noqa: F811
     db_uri: str,
     tmp_path: Path,
     endpoint: str,
-    opener: str,
+    case: str,
 ) -> None:
-    """A later message by the owner doesn't make an editor-opened turn the owner's call."""
+    """A later message by the owner doesn't make an editor-opened turn the owner's call, and
+    a Lead session others can edit is refused whatever proof the call carries. Cold means the
+    call carries no turn proof (another replica), leaving the latest actor, the owner."""
     client, project_id, lead, spaces = await _lead_with_spaces(client_for, db_uri, tmp_path)
     session_id, _ = _session_of(lead)
     space = published_space(spaces, owner=ALICE)
-    author = "editor@example.com" if opener == "editor" else ALICE
+    cold = case.startswith("cold")
+    shared = case in {"owner-opened-shared", "cold-shared"}
+    author = "editor@example.com" if case in {"editor-opened", "cold-shared"} else ALICE
     permissions = SqlAlchemyPermissionStore(db_uri)
-    if opener == "editor":
-        permissions.ensure_user(author)
-        permissions.grant(author, session_id, LEVEL_EDIT)
+    if author != ALICE or shared:
+        editor = "editor@example.com"
+        permissions.ensure_user(editor)
+        permissions.grant(editor, session_id, LEVEL_EDIT)
     store = SqlAlchemyConversationStore(db_uri)
     conversation = store.get_conversation(session_id)
     assert conversation is not None
@@ -623,8 +631,8 @@ async def test_the_home_space_tool_acts_for_the_author_of_the_turns_opening_inpu
         headers={
             **lead,
             "X-Omnigent-Session-Id": session_id,
-            "X-Omnigent-Turn-Id": runtime_id,
-            "X-Omnigent-Turn-Item-Id": opening_id,
+            **({} if cold else {"X-Omnigent-Turn-Id": runtime_id}),
+            **({} if cold else {"X-Omnigent-Turn-Item-Id": opening_id}),
         },
         json={
             "jsonrpc": "2.0",
@@ -637,7 +645,7 @@ async def test_the_home_space_tool_acts_for_the_author_of_the_turns_opening_inpu
     result = called.json()["result"]
     stored = client._transport.app.state.factory.project(project_id)
     linked = factory_settings(stored.config).get("home_space_id")
-    if opener == "owner":
+    if case in {"owner-opened", "cold-private"}:
         assert not result.get("isError"), result
         assert linked == space
     else:

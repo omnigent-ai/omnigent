@@ -78,6 +78,7 @@ from omnigent.stores.conversation_store import (
 if TYPE_CHECKING:
     from fastapi import Request
 
+    from omnigent.entities import Project
     from omnigent.factory.runtime import FactoryRuntime
 
 _logger = logging.getLogger(__name__)
@@ -502,6 +503,39 @@ async def _set_reviewers(call: _Call, arguments: BaseModel) -> dict[str, Any]:
     return await to_thread_joined(choose)
 
 
+def _require_owner_private_session(
+    call: _Call, source: Conversation, project: Project, permission_store: Any
+) -> None:
+    """Refuse unless the Lead's session is the owner's alone: nobody else holds a grant on
+    it and its project doesn't share input, so the turn's actor can only be the owner. The
+    same rule Spaces tools apply to an agent's call. Fails closed when it can't be answered."""
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+    from omnigent.server.session_orchestration import require_owned_session
+
+    refusal = OmnigentError(
+        "The Home space is linked only from a Lead session that is the owner's alone",
+        code=ErrorCode.FORBIDDEN,
+    )
+    owner = project.user_id
+    conversations = call.factory.conversation_store
+    if owner is None or conversations is None:
+        raise refusal
+    if permission_store is None or owner == RESERVED_USER_LOCAL:
+        return  # a server without per-user sharing has no other principal
+    try:
+        require_owned_session(
+            source.id,
+            owner,
+            conversations,
+            permission_store,
+            private=True,
+            owner_private=True,
+            conversation_cache={source.id: source},
+        )
+    except Exception as exc:
+        raise refusal from exc
+
+
 async def _set_home_space(call: _Call, arguments: BaseModel) -> dict[str, Any]:
     """Link a Space to the project's Home tab from the Lead's own session, for the owner."""
     assert isinstance(arguments, _HomeSpaceSet)
@@ -527,6 +561,8 @@ async def _set_home_space(call: _Call, arguments: BaseModel) -> dict[str, Any]:
             conversation=call.conversation,
         )
         state = request.app.state
+        permission_store = getattr(state, "permission_store", None)
+        _require_owner_private_session(call, source, project, permission_store)
         spaces_on = bool(getattr(state, "spaces_available", lambda: False)())
         space_store = getattr(state, "space_store", None)
         registration = None
