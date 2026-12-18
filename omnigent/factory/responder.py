@@ -9,7 +9,9 @@ fenced block it can't close, marked as data rather than the owner's instructions
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Iterable, Mapping
+from typing import Literal
 
 from omnigent.factory.board_scan import SYSTEM_ACTOR
 from omnigent.factory.instructions import fenced_data
@@ -247,18 +249,154 @@ def ticket_batch_turn(events: list[TicketEvent], names: Mapping[str, str] | None
     return text
 
 
-# web/src/lib/ticketUpdateMessage.ts parses this text into chat ticket cards; change both together.
-def relay_turn(ticket: Ticket, author_session_id: str, text: str, *, to_reviewer: bool) -> str:
-    """The turn that passes an agent's comment on a ticket in review to the other side."""
-    role = "the ticket's worker" if to_reviewer else "the Reviewer"
-    then = (
-        "Re-review what it points to and post your findings."
-        if to_reviewer
-        else "Address what it raises, then say on the ticket what changed."
+# `reviewer` is a reviewer-named role that isn't listed; `co_reviewer` is a listed reviewer
+# other than the first. Both are labelled as another reviewer.
+RelayAuthor = Literal["worker", "lead", "router", "reviewer", "co_reviewer", "the_reviewer"]
+RelayAsk = Literal["review", "address", "read", "info"]
+#: The authors whose comments go to the worker rather than the Reviewer.
+_TO_WORKER: frozenset[RelayAuthor] = frozenset({"co_reviewer", "the_reviewer"})
+#: How a relay names a comment's author to the other side, by kind of author.
+RELAY_AUTHORS: dict[RelayAuthor, str] = {
+    "worker": "the ticket's worker",
+    "lead": "the Lead",
+    "router": "the project's router",
+    "reviewer": "another reviewer",
+    "co_reviewer": "another reviewer",
+    "the_reviewer": "the Reviewer",
+}
+_RELAY_REVIEW = "Re-review what it points to and post your findings."
+_RELAY_ADDRESS = (
+    "Address what it raises. Then reply on the ticket with what you changed or why no change is "
+    'needed, ending with "Ready for re-review"; include the new commit SHA if you changed '
+    "something."
+)
+_RELAY_READ = (
+    "Read it and act on anything it asks for. If it asks for work, reply on the ticket with what "
+    'you changed or why no change is needed, ending with "Ready for re-review"; include the new '
+    "commit SHA if you changed something. If it asks for nothing, no reply is needed."
+)
+_RELAY_INFO = "It's for your information. No reply is needed."
+# A whole UUID is an identifier, even when its first group looks like a short commit hash.
+_UUID = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b")
+# Short or full commit hashes; 32-hex ticket and session ids don't count.
+_SHA_LIKE = re.compile(r"\b(?=[0-9a-f]*[0-9])(?=[0-9a-f]*[a-f])(?:[0-9a-f]{7,12}|[0-9a-f]{40})\b")
+# A negation earlier in a review ask's own clause, so "not ready for re-review" isn't one.
+_NEGATION = re.compile(
+    r"\b(?:not|never|cannot|no need|no (?:further |more |another )?(?:re-?)?review|"
+    r"\w*n['\u2019]t)\b",
+    re.IGNORECASE,
+)
+# Clauses end at punctuation, a dash or a joining word: "didn't stop, and it's ready" holds two.
+_CLAUSE_BREAK_TEXT = r"[.;,!?:\n\u2013\u2014]|\s-+\s|\b(?:and|but|or|so|then)\b"
+_CLAUSE_BREAK = re.compile(_CLAUSE_BREAK_TEXT, re.IGNORECASE)
+_CLAUSE_OPENING = re.compile(rf"(?:{_CLAUSE_BREAK_TEXT})?\s*", re.IGNORECASE)
+_REVIEW_ASK = re.compile(
+    r"\b(?:please (?:re-?)?review|"
+    r"ready\s+for\s+(?:(?:another|a|second|your|my|the|final)\s+)*(?:re-?)?review|"
+    r"(?:can|could) you (?:re-?)?review|re-?review please|"
+    r"request(?:ing)? (?:a |another )?(?:re-?)?review|ptal)\b"
+    # A clause that opens with an imperative review: "Fixed it and review now.", "Review, please."
+    # A newline is itself a break, so the gap after one skips no newlines and stays linear.
+    rf"|(?:^|{_CLAUSE_BREAK_TEXT})[^\S\n]*(?:re-?)?review\b"
+    r"(?=\s+(?:this|that|these|those|it|again|now|please)\b)"
+    # "Review this patch, please."
+    rf"|(?:^|{_CLAUSE_BREAK_TEXT})[^\S\n]*(?:re-?)?review\b[^.;!?\n]*,\s*please\b",
+    re.IGNORECASE,
+)
+_NOT_BLOCKING = re.compile(
+    r"\b(?:no|non|not|zero|nothing|without)[\s-]+(?:\w+\s+)?(?:blocking|blocked|blockers?)\b"
+    # An empty blocker summary: "Blocking: none.", "Blockers - n/a".
+    r"|\b(?:blocking|blockers?)(?:\s+issues?)?(?:\s*[:=\-\u2013\u2014])?\s*(?:none|nothing|n/a|0)"
+    r"(?=\s*(?:[.;,!?)\n]|$))",
+    re.IGNORECASE,
+)
+_CHANGE_ASK = re.compile(
+    r"\b(?:blocking|blocked|blockers?|must fix|please (?:fix|change)|changes requested|"
+    r"request(?:ing)? changes|needs? changes|not approved|issues? to fix)\b",
+    re.IGNORECASE,
+)
+# Approval, thanks and acknowledgement phrases; "approved at <commit>" takes its commit too.
+_ACKNOWLEDGEMENT = re.compile(
+    r"\b(?:approved(?: at [0-9a-f]{7,40})?|lgtm|looks good|thanks|thank you|noted|"
+    r"ack(?:ed|nowledged)?|no blockers?(?: left| remaining)?|nothing blocking|non-?blocking)\b",
+    re.IGNORECASE,
+)
+# "No changes requested" is an approval only when nothing else in the comment asks for one.
+_NO_CHANGES = re.compile(
+    r"\bno (?:further |more )?(?:changes?|fix(?:es)?) (?:requested|needed)\b", re.IGNORECASE
+)
+# Filler that can sit around an acknowledgement without asking for anything.
+_FILLER = re.compile(
+    r"\b(?:a|an|the|it|is|this|that|so|and|yes|ok|okay|good|great|nice|all)\b", re.IGNORECASE
+)
+
+
+def _is_acknowledgement_only(text: str) -> bool:
+    """True when *text* holds an approval, thanks or empty blocker summary and nothing else."""
+    if not any(pattern.search(text) for pattern in (_ACKNOWLEDGEMENT, _NOT_BLOCKING, _NO_CHANGES)):
+        return False
+    cleared = _NO_CHANGES.sub(" ", _NOT_BLOCKING.sub(" ", _ACKNOWLEDGEMENT.sub(" ", text)))
+    return not re.search(r"[\w?]", _FILLER.sub(" ", cleared))
+
+
+def _asks_for_review(text: str) -> bool:
+    """True when *text* holds a review ask that no negation in its own clause governs."""
+    for ask in _REVIEW_ASK.finditer(text):
+        opening = _CLAUSE_OPENING.match(text, ask.start(), ask.end())
+        start = opening.end() if opening else ask.start()
+        clause_start = 0
+        for boundary in _CLAUSE_BREAK.finditer(text, 0, start):
+            clause_start = boundary.end()
+        if not _NEGATION.search(text, clause_start, start):
+            return True
+    return False
+
+
+def relay_ask(
+    text: str, *, author: RelayAuthor, reviewed: Iterable[str] = (), mentioned: bool = False
+) -> RelayAsk:
+    """What a relayed comment asks the other side to do.
+
+    The Reviewer's and another listed reviewer's comments go to the worker: ``address`` when
+    they raise a change or *mentioned* the worker, ``info`` for a plain approval or thanks,
+    else ``read``. The rest go to the Reviewer: ``review`` when they ask for a review,
+    *mentioned* the Reviewer or name a commit not among *reviewed*, else ``info``.
+    """
+    if author in _TO_WORKER:
+        if mentioned:
+            return "address"
+        if _is_acknowledgement_only(text):
+            return "info"
+        return "address" if _CHANGE_ASK.search(_NOT_BLOCKING.sub("", text)) else "read"
+    if mentioned or _asks_for_review(text):
+        return "review"
+    signed = [sha.lower() for sha in reviewed if _SHA_LIKE.fullmatch(sha.lower())]
+    unreviewed = any(
+        not any(sha.startswith(cited) or cited.startswith(sha) for sha in signed)
+        for cited in _SHA_LIKE.findall(_UUID.sub(" ", text.lower()))
     )
+    return "review" if unreviewed else "info"
+
+
+_RELAY_THEN: dict[RelayAsk, str] = {
+    "review": f"{_RELAY_REVIEW} Reply with omnigent_factory__ticket_comment.",
+    "address": f"{_RELAY_ADDRESS} Reply with omnigent_factory__ticket_comment.",
+    "read": f"{_RELAY_READ} Reply with omnigent_factory__ticket_comment.",
+    "info": _RELAY_INFO,
+}
+
+
+# web/src/lib/ticketUpdateMessage.ts parses this text into chat ticket cards; change both together.
+def relay_turn(
+    ticket: Ticket, author_session_id: str, text: str, *, author: RelayAuthor, ask: RelayAsk
+) -> str:
+    """The turn that passes an agent's comment on a ticket in review to the other side.
+
+    *ask* is what :func:`relay_ask` decided; ``info`` passes the comment on without a reply.
+    """
     source = f"Ticket comment from session {author_session_id}"
     return (
-        f"Session `{author_session_id}`, {role}, commented on ticket `{ticket.id}`, which is "
-        f"in review.\n\n{fenced('TICKET_COMMENT', source, _ticket_text(ticket, text))}\n\n"
-        f"{then} Reply with omnigent_factory__ticket_comment."
+        f"Session `{author_session_id}`, {RELAY_AUTHORS[author]}, commented on ticket "
+        f"`{ticket.id}`, which is in review.\n\n"
+        f"{fenced('TICKET_COMMENT', source, _ticket_text(ticket, text))}\n\n{_RELAY_THEN[ask]}"
     )
