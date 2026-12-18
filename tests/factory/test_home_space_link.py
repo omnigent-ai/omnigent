@@ -20,7 +20,7 @@ from omnigent.spaces.access import account_space_registration
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from omnigent.stores.space_store.local import LocalSpaceStore
-from tests._helpers.space_seed import publish_space, published_space
+from tests._helpers.space_seed import publish_space, published_space, template_space
 
 OWNER = "owner@example.test"
 NOT_ELIGIBLE = "published Space of the owner's"
@@ -80,6 +80,25 @@ def _linked(runtime: FactoryRuntime, project_id: str) -> object:
     project = runtime.project(project_id)
     assert project is not None
     return factory_settings(project.config).get("home_space_id")
+
+
+# These are the tool's authorization rules (the Space must exist, be the owner's, published and
+# not a template); each stays covered on purpose.
+@pytest.mark.parametrize("kind", ["missing", "template", "unpublished"])
+def test_a_missing_template_or_unpublished_space_cannot_be_linked(
+    db_uri: str, runtime: FactoryRuntime, spaces: LocalSpaceStore, kind: str
+) -> None:
+    project_id = _project(db_uri, OWNER)
+    good = published_space(spaces, owner=OWNER)
+    _link(runtime, project_id, OWNER, spaces, good, None)
+    space = {
+        "missing": "0" * 32,
+        "template": template_space(spaces, owner=OWNER),
+        "unpublished": spaces.create(OWNER, "draft").id,
+    }[kind]
+    with pytest.raises(OmnigentError, match=NOT_ELIGIBLE):
+        _link(runtime, project_id, OWNER, spaces, space, None)
+    assert _linked(runtime, project_id) == good
 
 
 def test_a_space_of_another_owner_cannot_be_linked(

@@ -23,3 +23,10 @@ def published_space(store: SpaceStore, name: str = "overview", *, owner: str) ->
     space = store.create(owner, name)
     publish_space(store, space.id, owner)
     return space.id
+
+
+def template_space(store: SpaceStore, name: str = "template", *, owner: str) -> str:
+    """Create a published Space shared as a template; returns its ID."""
+    space_id = published_space(store, name, owner=owner)
+    space_state(store, space_id).create("settings", "current", {"mode": "template"}, "mode", owner)
+    return space_id
