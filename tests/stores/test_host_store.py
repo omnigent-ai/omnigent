@@ -195,12 +195,7 @@ async def test_session_delete_keeps_shared_sandbox_until_last_binding(
 
         def record_capture(_connection, _cursor, statement, _parameters, context, _many):
             plain = statement.replace('"', "").replace("`", "")
-            # Origin capture reads values for a batch; drains and point reads don't.
-            if (
-                statement.startswith("SELECT")
-                and "conversation_labels.value" in plain
-                and "conversation_labels.conversation_id IN" in plain
-            ):
+            if statement.startswith("SELECT") and "conversation_labels.key" in plain:
                 capture_sizes.append(
                     sum(
                         name.startswith("conversation_id_")
@@ -244,7 +239,7 @@ async def test_session_delete_keeps_shared_sandbox_until_last_binding(
     captures = [
         sql
         for sql in statements
-        if "SELECT" in sql and "conversation_labels.value" in sql.replace("`", "").replace('"', "")
+        if "SELECT" in sql and "conversation_labels.key" in sql.replace("`", "").replace('"', "")
     ]
     assert captures and all(
         any(
@@ -370,8 +365,7 @@ def test_last_session_delete_races_new_binding(
         removed = pool.submit(remove)
         survivor = admitted.result(timeout=15)
         removed.result(timeout=15)
-    # Children go first, two then one, and the root last.
-    assert batches == 3
+    assert batches == 2
     remaining = conversations.list_conversations(limit=10).data
     assert [row.id for row in remaining] == ([survivor] if survivor else [])
     if survivor:

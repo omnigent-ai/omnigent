@@ -481,7 +481,7 @@ def test_delete_conversation_error_leaves_everything_for_a_retry(
     assert _count(omnigent_db, "omnigent_conversation_metadata") == 0
 
 
-def test_delete_conversation_logs_root_cleanup_failure_after_its_rows_are_gone(
+def test_delete_conversation_logs_cleanup_failure_after_its_rows_are_gone(
     omnigent_db: Path,
     conv_db: Path,
     store: SqlAlchemyConversationStore,
@@ -505,21 +505,20 @@ def test_delete_conversation_logs_root_cleanup_failure_after_its_rows_are_gone(
     comment_deletes = []
 
     def fail_second_cleanup_batch(_connection, _cursor, statement, *_args):
-        if statement.startswith("DELETE FROM omnigent_conversation_metadata"):
+        if statement.startswith("DELETE FROM comments"):
             comment_deletes.append(statement)
             if len(comment_deletes) == 2:
                 raise OperationalError(statement, None, Exception("database unavailable"))
 
     event.listen(store._engine, "before_cursor_execute", fail_second_cleanup_batch)
     try:
-        # The child's metadata goes before its rows; the root's, after its rows, fails.
         assert asyncio.run(store.delete_conversation(parent.id)) is True
     finally:
         event.remove(store._engine, "before_cursor_execute", fail_second_cleanup_batch)
     assert _count(conv_db, "conversations") == 0
-    assert _col(omnigent_db, "omnigent_conversation_metadata", "id") == [parent.id]
-    assert [deleted.id for deleted in notified] == [child.id]
-    assert f"Deleted conversations under {parent.id} but failed to clean up" in caplog.text
+    assert _col(omnigent_db, "omnigent_conversation_metadata", "id") == [child.id]
+    assert [deleted.id for deleted in notified] == [parent.id]
+    assert f"Deleted conversation {parent.id} but failed to clean up" in caplog.text
 
 
 # ── get_runner_ids / get_session_connectivity ──────────

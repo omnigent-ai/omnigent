@@ -80,6 +80,14 @@ class _CommitSerializationFailure(Exception):
     sqlstate = "40001"
 
 
+@pytest.fixture(autouse=True)
+def bounded_session_delete(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run these store tests with the bounded delete on; one test turns it back off."""
+    monkeypatch.setattr(
+        "omnigent.server.feature_flags.bounded_session_delete_enabled", lambda: True
+    )
+
+
 class _RetryOnceMaker:
     """Wrap a real maker and inject one failure before its first commit."""
 
@@ -4578,6 +4586,47 @@ def _small_subtree_delete_batches(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(store_mod, "_SUBTREE_PARENT_BATCH_SIZE", 1)
 
 
+def test_delete_with_the_bounded_delete_off_runs_its_rows_in_one_transaction(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Off, the tree's items and rows go in one transaction, as older forks require."""
+    monkeypatch.setattr(
+        "omnigent.server.feature_flags.bounded_session_delete_enabled", lambda: False
+    )
+    tree_ids = _conversation_tree(conversation_store)
+    engine = conversation_store._conv_engine
+    tables_per_commit: list[set[str]] = [set()]
+
+    def note_delete(conn, cursor, statement, parameters, context, executemany) -> None:
+        match = re.match(r"\s*DELETE FROM (\w+)", statement, re.IGNORECASE)
+        if match and cursor.rowcount:
+            tables_per_commit[-1].add(match[1])
+
+    def next_commit(conn) -> None:
+        tables_per_commit.append(set())
+
+    event.listen(engine, "after_cursor_execute", note_delete)
+    event.listen(engine, "commit", next_commit)
+    try:
+        with recorded_statements(engines=[engine]) as statements:
+            assert asyncio.run(conversation_store.delete_conversation(tree_ids[0])) is True
+    finally:
+        event.remove(engine, "after_cursor_execute", note_delete)
+        event.remove(engine, "commit", next_commit)
+
+    row_commits = [tables for tables in tables_per_commit if "conversations" in tables]
+    assert len(row_commits) == 1
+    assert {"conversation_items", "conversation_labels"} <= row_commits[0]
+    assert not [s for s in statements if "omnigent.deleting" in s]
+    assert _remaining_rows(conversation_store, tree_ids) == {
+        "conversations": 0,
+        "items": 0,
+        "labels": 0,
+        "metadata": 0,
+    }
+
+
 def test_subtree_delete_bounds_the_rows_of_every_transaction(
     conversation_store: SqlAlchemyConversationStore,
     monkeypatch: pytest.MonkeyPatch,
@@ -4842,30 +4891,41 @@ def test_fork_does_not_publish_while_its_source_is_being_deleted(
     assert asyncio.run(conversation_store.delete_conversation(source.id)) is True
 
 
-def test_subtree_search_cleanup_pages_the_index_inside_sqlite(
+def test_subtree_search_cleanup_walks_the_index_once(
     conversation_store: SqlAlchemyConversationStore,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Search rows go one bounded rowid page per statement, filtered in SQLite."""
+    """One bounded rowid walk clears every deleted conversation's search rows."""
     import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
 
     if conversation_store._conv_engine.dialect.name != "sqlite":
         pytest.skip("SQLite full-text index only")
     monkeypatch.setattr(store_mod, "_SEARCH_ROWID_PAGE_SIZE", 4)
+    # Two rowids per delete, so the key cap shows; one walk serves every conversation.
+    monkeypatch.setattr(store_mod, "_SUBTREE_PARENT_BATCH_SIZE", 2)
     tree_ids = _conversation_tree(conversation_store)
     other = conversation_store.create_conversation()
     conversation_store.append(other.id, [_user_message(f"other {index}") for index in range(3)])
+    pages: list[int] = []
+    deletes: list[int] = []
 
-    with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
+    def capture(conn, cursor, statement, parameters, context, executemany) -> None:
+        sql = " ".join(statement.split())
+        if sql.startswith("SELECT rowid, conversation_id FROM conversation_items_fts"):
+            pages.append(parameters["after"] if isinstance(parameters, dict) else parameters[0])
+        elif sql.startswith("DELETE FROM conversation_items_fts WHERE rowid IN"):
+            deletes.append(sql.count("?") or len(parameters))
+
+    engine = conversation_store._conv_engine
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
         assert asyncio.run(conversation_store.delete_conversation(tree_ids[0])) is True
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
 
-    search_sql = [" ".join(s.split()) for s in statements if "conversation_items_fts" in s]
-    pages = [s for s in search_sql if s.startswith("SELECT max(rowid)")]
-    deletes = [s for s in search_sql if s.startswith("DELETE")]
-    # Fifteen search rows at four per page take four pages and a final empty read.
-    assert len(pages) == 5 and len(deletes) == 4
-    assert all("LIMIT" in page for page in pages)
-    assert all("rowid > ? AND rowid <= ?" in statement for statement in deletes)
+    # Fifteen search rows at four per page: four page reads, the cursor never restarts.
+    assert len(pages) == 4 and pages == sorted(set(pages))
+    assert deletes and max(deletes) <= 2 and sum(deletes) == 12
     assert _search_rows(conversation_store, tree_ids) == 0
     assert _search_rows(conversation_store, [other.id]) == 3
 
