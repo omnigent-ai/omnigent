@@ -22,6 +22,7 @@ from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissi
 from omnigent.stores.proactive_agent_settings_store import ProactiveAgentSettingsStore
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from omnigent.stores.workflow_store import WorkflowStore
+from tests._helpers.file_access import posix_path
 from tests.spaces.grant_store import SpaceGrantStore
 
 
@@ -2676,13 +2677,19 @@ def test_deletion_removes_the_accounts_own_records_in_other_peoples_spaces(
     assert progress(bob) == ["b1"]
 
 
-def test_a_viewer_write_that_lands_after_deletion_and_then_fails_is_still_cleaned_up(
-    db_uri: str, tmp_path, monkeypatch
+@pytest.mark.parametrize("ending", ["fails-after-the-commit", "fence-expires-after-the-commit"])
+def test_a_viewer_write_that_lands_after_deletion_is_still_cleaned_up(
+    db_uri: str, tmp_path, monkeypatch, ending: str
 ) -> None:
-    """A viewer write on its way when the account was deleted recreates the account's files,
-    commits its record, then fails; the cleanup is queued again regardless."""
-    from omnigent.spaces import service as service_module
+    """A viewer write on its way when the account was deleted recreates the account's files and
+    commits its record. Whether it then fails, or its write fence expires before the cleanup is
+    queued again, the cleanup is queued regardless, and another viewer's files stay."""
+    import os
+    from types import SimpleNamespace
+
     from omnigent.stores.space_store import NotFound as SpaceNotFound
+    from omnigent.stores.space_store import deadline as deadline_module
+    from omnigent.stores.space_store.deadline import write_fence
 
     accounts = SqlAlchemyAccountStore(db_uri)
     permissions = SpaceGrantStore(db_uri)
@@ -2703,25 +2710,64 @@ def test_a_viewer_write_that_lands_after_deletion_and_then_fails_is_still_cleane
     )
     app = bob.publish(app["id"], {"revision_id": created["id"], "if_version": None})
     permissions.grant_for_space("alice", app["id"], 1)
-    # Alice's request resolved her registration before the deletion.
+    bob.rpc(
+        app["id"],
+        app["published_revision"],
+        "data.v1.create",
+        {"collection": "progress", "id": "b1", "value": {}, "operation_id": "b1"},
+    )
+    # Alice's request resolves her registration and is authorized; her account is deleted while
+    # its write is under way, as the write first makes a folder of her files, so the folders it
+    # goes on to make and the record it commits land after the deletion.
     old_alice = service("alice")
-    assert accounts.delete_user("alice") is True
+    late_write = {"collection": "progress", "id": "a1", "value": {}, "operation_id": "a1"}
+    deleted: list[bool] = []
+    started: list[bool] = []
+    real_mkdir = os.mkdir
 
-    real_create = service_module.ImmutableDocumentStore.create
+    def deleting_mkdir(path, *args, **keywords):  # type: ignore[no-untyped-def]
+        if not started:  # once: the deletion's own cleanup makes folders too
+            started.append(True)
+            deleted.append(accounts.delete_user("alice"))
+        real_mkdir(path, *args, **keywords)
 
-    def commit_then_fail(self, *args, **kwargs):  # type: ignore[no-untyped-def]
-        real_create(self, *args, **kwargs)
-        raise OSError("synthetic failure after the record committed")
+    monkeypatch.setattr(os, "mkdir", deleting_mkdir)
 
-    monkeypatch.setattr(service_module.ImmutableDocumentStore, "create", commit_then_fail)
-    with pytest.raises(OSError):
-        old_alice.service.rpc(
-            app["id"],
-            app["published_revision"],
-            "data.v1.create",
-            {"collection": "progress", "id": "a1", "value": {}, "operation_id": "a1"},
-        )
+    if ending == "fails-after-the-commit":
+        # The record's file is linked, then the create-index link after it fails at the
+        # filesystem, so the write raises once its record has committed.
+        real_link = os.link
+
+        def fail_after_the_record(source, target, *args, **keywords):  # type: ignore[no-untyped-def]
+            if "/viewer-data/.creates/" in posix_path(target):
+                raise OSError("synthetic failure after the record committed")
+            real_link(source, target, *args, **keywords)
+
+        monkeypatch.setattr(os, "link", fail_after_the_record)
+        with pytest.raises(OSError):
+            old_alice.service.rpc(
+                app["id"], app["published_revision"], "data.v1.create", late_write
+            )
+    else:
+        # The fence's clock passes its deadline right after the record's file is linked into
+        # the recreated viewer files, so the cleanup's requeue would run under an expired fence.
+        clock = [1000.0]
+        monkeypatch.setattr(deadline_module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+        real_link = os.link
+
+        def late_after_the_record(source, target, *args, **keywords):  # type: ignore[no-untyped-def]
+            real_link(source, target, *args, **keywords)
+            if "/viewer-data/progress/a1/" in posix_path(target):
+                clock[0] += 60  # the record committed; the requeue of its cleanup comes next
+
+        monkeypatch.setattr(os, "link", late_after_the_record)
+        with write_fence(5.0, lambda: True, admitted_at=1000.0):
+            old_alice.service.rpc(
+                app["id"], app["published_revision"], "data.v1.create", late_write
+            )
+        assert clock[0] == 1060.0  # the deadline passed after the record's link, as intended
     monkeypatch.undo()
+    assert deleted == [True]  # during the write, after its authorization
 
     from omnigent.spaces.accounts import DeletedAccountSpaces
 
@@ -2729,6 +2775,13 @@ def test_a_viewer_write_that_lands_after_deletion_and_then_fails_is_still_cleane
     files = store.user_files("alice", owner_registration=old_alice.registration)
     with pytest.raises(SpaceNotFound):
         files.list_page("spaces", after=None, limit=1)
+    bobs = store.user_files("bob", owner_registration=bob.registration)
+    assert bobs.list_page("spaces", after=None, limit=1)[0] == [app["id"]]
+    # The other viewer's own record is all that is left in the collection, for both endings.
+    progress = bob.rpc(
+        app["id"], app["published_revision"], "data.v1.list", {"collection": "progress"}
+    )
+    assert [item["id"] for item in progress["items"]] == ["b1"]
 
 
 @pytest.mark.parametrize("write", ["draft", "space_session"])
