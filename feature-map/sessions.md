@@ -430,15 +430,18 @@ the header menu), and each place is a separate entry point.
   archive, even while the pointer rests on it, and its × closes it at once
   without undoing.
 - `row-quick-actions`: on non-touch desktop clients with a sidebar narrower than
-  320px, hovering a row immediately opens Pin, Archive and the "…" menu in a
-  panel beside it. The same panel expands to session details after the usual
+  320px, hovering a row immediately opens Pin, Archive, Mute and the "…" menu in
+  a panel beside it. The same panel expands to session details after the usual
   delay; skimming preserves whether details are expanded. Keyboard focus keeps
   the actions inline and opens only the delayed details. Wider sidebars and
   touch clients keep inline hover actions; mobile and editing show no panel.
-  Settings → Appearance → Sidebar → Show Pin and Archive buttons on session
-  rows (on by default) turns off those two buttons, leaving both actions in the
-  row and right-click menus. Pin controls, including the session header menu,
-  are available only for standalone sessions and family representatives.
+  Mute reads Unmute on a muted session and Muted with project, disabled, while
+  its project's mute applies; it shows only where the row menu offers Mute.
+  Settings → Appearance → Sidebar → Show Pin, Archive and Mute buttons on
+  session rows (on by default) turns off those three buttons, leaving the
+  actions in the row and right-click menus. Pin controls, including the session
+  header menu, are available only for standalone sessions and family
+  representatives.
 - `stop`: Stop session on a hosted parent ends its runner, including side chats
   and sub-agents sharing that runner. Conversation histories are kept.
 - `side-chat-lifecycle`: generic side chats reuse their parent's live runner;
@@ -1183,8 +1186,9 @@ no picker; rename and pin/custom ordering still work. Factory off uses the norma
 controls. This does not enforce family-wide restrictions on ordinary representative
 rows or change server/API authority.
 
-**Mute a session:** in the sidebar row menu (three-dot or right-click) or the
-project Kanban card menu, choose Mute. In the sidebar, the title dims;
+**Mute a session:** in the sidebar row menu (three-dot or right-click), with the
+row's hover Mute button, or in the project Kanban card menu, choose Mute. In
+the sidebar, the title dims;
 an idle row shows a muted bell in its trailing status slot, while active status
 indicators and unsent drafts take priority. A muted
 session sends no browser or desktop notifications, shows no unread dot in the
@@ -1195,8 +1199,8 @@ bulk Mark as unread skips it, the unread shortcut declines, and its Kanban card
 can't be dragged into Unread. Its approvals
 and questions still appear under Awaiting response. The mute is yours alone:
 collaborators on a shared session are unaffected, and a fork starts unmuted.
-Choose Unmute to undo. The item appears only on servers that advertise
-`session_mute` in `/v1/info`.
+Choose Unmute to undo. The item and button appear only on servers that
+advertise `session_mute` in `/v1/info`.
 An integration can create a session already muted for its creator by sending
 the label `omnigent.muted` set to `"1"` in the create request's `labels`, on
 servers that advertise `session_create_mute`; the creator unmutes it as above.
@@ -1353,11 +1357,11 @@ bulk selection, header menu, or desktop Session → Archive. "Archive running
 session?" (or, for bulk, how many of the selected sessions are running) offers
 Cancel and Archive; Archive continues to the worktree prompt when that applies.
 
-**Row quick actions setting:** Settings → Appearance → Sidebar → Show Pin and
-Archive buttons on session rows. Turning it off removes those buttons from the
-row and its narrow hover panel; the session header never had them. On desktop the row menu's
-Pin item is shown only while the setting is off (mobile always shows it), and
-only for standalone sessions and family representatives.
+**Row quick actions setting:** Settings → Appearance → Sidebar → Show Pin,
+Archive and Mute buttons on session rows. Turning it off removes those buttons
+from the row and its narrow hover panel; the session header never had them. On
+desktop the row menu's Pin item is shown only while the setting is off (mobile
+always shows it), and only for standalone sessions and family representatives.
 
 **Archived settings:** open Settings → Archived sessions, or choose its search
 control from Settings search. Search by title or message text, optionally narrow
@@ -1789,7 +1793,7 @@ feature overrides cannot enable unavailable ticket routes.
   covers Reset to defaults; export and import are in
   `web/src/lib/settingsPortability.test.ts`. Manually: resize below and above
   320px, hover a row and move onto its actions. Turn the setting off; only the
-  "…" action remains and its menu lists Pin and Archive.
+  "…" action remains and its menu lists Pin, Archive and Mute.
 - **`archive`, worktree prompt:**
   `tests/server/integration/test_sessions_archive.py::test_archive_stop_removes_worktree_when_requested`
   and
