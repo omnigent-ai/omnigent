@@ -88,8 +88,8 @@ export type FeatureKey =
   | "workspace_api_server_access"
   | "quick_pick_palette"
   | "floating_composer"
+  | "factory_home_ideas"
   | "workspace_sidebar_v2"
-  | "sidebar_saved_views"
   | "chrome_browser"
   | "spaces"
   | "pull_requests_v2"
@@ -116,6 +116,10 @@ export function parseSiblingSessionDestinations(value: unknown): SiblingSessionD
 
 /** Shape of the response from ``GET /v1/info``. */
 export interface ServerInfo {
+  /** Memory is available to the current user. */
+  memory?: boolean;
+  /** The memory backend supports ranked search. */
+  memory_search?: boolean;
   /** Ticket routes may serve an enabled project owner, independent of the viewer’s flag. */
   factory_available?: boolean;
   ticket_activity_push?: boolean;
@@ -509,6 +513,11 @@ export interface ServerInfo {
    */
   scheduled_task_retries?: boolean;
   /**
+   * True when scheduled tasks accept `policies`, which needs the `automation_policies`
+   * release feature; absent on older servers (off).
+   */
+  scheduled_task_policies?: boolean;
+  /**
    * The `overlap_mode` values scheduled tasks accept. More than `allow` needs the database
    * scheduler and the `automation_overlap_mode` release feature; absent or empty on older
    * servers, which reject the field.
@@ -888,6 +897,8 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
       const smartRoutingEnabled = data.smart_routing_enabled === true;
       const harnessInstallEnabled = data.harness_install_enabled === true;
       cachedServerInfo = {
+        memory: data.memory === true,
+        memory_search: data.memory_search === true,
         factory_available: data.factory_available === true,
         sibling_sessions: data.sibling_sessions === true,
         session_nest_moves: data.session_nest_moves === true,
@@ -1007,6 +1018,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         chrome_browser_profile_setup: data.chrome_browser_profile_setup === true,
         scheduled_task_clone: data.scheduled_task_clone === true,
         scheduled_task_retries: data.scheduled_task_retries === true,
+        scheduled_task_policies: data.scheduled_task_policies === true,
         scheduled_task_overlap_modes: Array.isArray(data.scheduled_task_overlap_modes)
           ? data.scheduled_task_overlap_modes.filter(
               (mode): mode is string => typeof mode === "string",
@@ -1099,6 +1111,7 @@ export function isSharingOff(info: ServerInfo | "loading"): boolean {
  * provider still reads sensibly without a frontend change.
  */
 const SANDBOX_PROVIDER_NAMES: Record<string, string> = {
+  agent_sandbox: "Agent",
   modal: "Modal",
   lakebox: "Databricks",
   daytona: "Daytona",
@@ -1116,7 +1129,8 @@ const SANDBOX_PROVIDER_NAMES: Record<string, string> = {
 export function sandboxOptionLabel(provider: string | null): string {
   if (!provider) return "New Sandbox";
   const name =
-    SANDBOX_PROVIDER_NAMES[provider] ?? provider.charAt(0).toUpperCase() + provider.slice(1);
+    SANDBOX_PROVIDER_NAMES[provider] ??
+    provider.replace(/(?:^|_)+([^_]|$)/g, (_, c, i) => `${i && c ? " " : ""}${c.toUpperCase()}`);
   return `${name} Sandbox`;
 }
 

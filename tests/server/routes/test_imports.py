@@ -1037,14 +1037,16 @@ async def test_local_import_stream_emits_ndjson_session_then_done(
     events = [json.loads(line) for line in resp.text.splitlines() if line.strip()]
     session_events = [e for e in events if e["event"] == "session"]
     assert [e["title"] for e in session_events] == ["Streamed 1", "Streamed 2"]
-    # The terminal line carries the tally, the (here empty) failures list, and
-    # whether the batch finished; the host reported no total, so it is null.
+    # The terminal line carries the tally, the (here empty) failure and skipped lists,
+    # and whether the batch finished; the host reported no total, so it is null.
     assert events[-1] == {
         "event": "done",
         "imported": 2,
         "already_imported": 0,
         "failed": 0,
         "failures": [],
+        "skipped": 0,
+        "skipped_sessions": [],
         "total": None,
         "complete": True,
     }

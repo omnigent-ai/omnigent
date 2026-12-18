@@ -1,7 +1,7 @@
 """Tests for the native Antigravity (agy) connect-RPC client.
 
 No live agy is launched here. The OS seams (``lsof`` / ``pgrep``) are
-monkeypatched, except for a stand-in process named ``agy`` that checks real
+monkeypatched, except for stand-in CLI processes that check real
 ``pgrep`` matching. The HTTP layer is driven through ``httpx.MockTransport`` so
 each RPC's URL / headers / body shape is asserted without a real socket.
 """
@@ -15,8 +15,9 @@ import struct
 import subprocess
 import threading
 from collections import OrderedDict
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -37,11 +38,13 @@ _LSOF_TWO_PORTS = (
 )
 
 _CONVERSATION_ID = "90468e33-38c3-4e48-ae9f-03c843196227"
+_HOMEBREW_AGY_EXECUTABLE = "/opt/homebrew/Caskroom/antigravity-cli/1.2.3,456/antigravity"
 
 
 @pytest.fixture(autouse=True)
 def isolated_rpc_owners(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(rpc, "_RPC_PORT_OWNERS", OrderedDict())
+    monkeypatch.setattr(rpc, "_PLAIN_HTTP_RPC_PORTS", set())
 
 
 @pytest.fixture
@@ -70,14 +73,16 @@ def test_csrf_token_is_scoped_to_live_port_owner(authenticated_agy: dict[int, Mo
     assert rpc._csrf_token_for_port(52548) is None
 
 
-def _write_launch_log(directory: Path, pid: int, port: int, process: Mock) -> Path:
+def _write_launch_log(
+    directory: Path, pid: int, port: int, process: Mock, listener: str = "HTTPS (gRPC)"
+) -> Path:
     directory.mkdir(mode=0o700)
     path = directory / "agy.log"
     path.write_text(
         "I0916 21:44:59.897510 67 server.go:1568] "
         f"Starting language server process with pid {pid}\n"
         "I0916 21:44:59.899314 67 server.go:629] "
-        f"Language server listening on random port at {port} for HTTPS (gRPC)\n"
+        f"Language server listening on random port at {port} for {listener}\n"
     )
     args = process.cmdline()
     process.cmdline = lambda: [*args, f"--log-file={path}"]
@@ -85,17 +90,51 @@ def _write_launch_log(directory: Path, pid: int, port: int, process: Mock) -> Pa
     return path
 
 
+@pytest.mark.parametrize("executable", ["/bin/agy", _HOMEBREW_AGY_EXECUTABLE], ids=["agy", "cask"])
+@pytest.mark.parametrize(
+    ("listeners", "lower_plain_http_port"),
+    [
+        (("HTTPS (gRPC)", "HTTPS (gRPC)"), None),
+        (("HTTPS (gRPC)", "HTTPS (gRPC)"), 52547),
+        (("HTTP", "HTTP"), None),
+        (("HTTPS (gRPC)", "HTTP"), None),
+    ],
+    ids=["tls", "tls_with_lower_plain_http", "plain_http_only", "tls_and_plain_http_only"],
+)
 def test_authenticated_discovery_without_socket_attribution(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, authenticated_agy: dict[int, Mock]
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    authenticated_agy: dict[int, Mock],
+    executable: str,
+    listeners: tuple[str, str],
+    lower_plain_http_port: int | None,
 ) -> None:
-    for pid, port in [(101, 52548), (102, 52550)]:
-        _write_launch_log(tmp_path / str(pid), pid, port, authenticated_agy[pid])
+    args = authenticated_agy[102].cmdline()[1:]
+    authenticated_agy[102].cmdline = lambda: [executable, *args]
+    ports = {101: 52548, 102: 52550}
+    logs = {
+        pid: _write_launch_log(tmp_path / str(pid), pid, port, authenticated_agy[pid], listener)
+        for (pid, port), listener in zip(ports.items(), listeners, strict=True)
+    }
+    if lower_plain_http_port is not None:
+        with logs[101].open("a") as log:
+            log.write(
+                "I0916 21:44:59.899400 67 server.go:637] Language server listening on "
+                f"random port at {lower_plain_http_port} for HTTP\n"
+            )
+    schemes = {52547: "http"} | {
+        port: "http" if listener == "HTTP" else "https"
+        for port, listener in zip(ports.values(), listeners, strict=True)
+    }
     monkeypatch.setattr(rpc, "_pid_listen_ports", lambda pid: [])
     monkeypatch.setattr(rpc, "_list_loopback_listen_ports", lambda: [52548, 52549, 52550])
     seen: list[tuple[int, str | None]] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
         port = request.url.port
+        assert port is not None
+        if request.url.scheme != schemes.get(port):
+            raise httpx.ConnectError("wrong protocol", request=request)
         token = request.headers.get("x-codeium-csrf-token")
         seen.append((port, token))
         if token != {52548: "first", 52550: "second"}.get(port) or token is None:
@@ -104,19 +143,82 @@ def test_authenticated_discovery_without_socket_attribution(
         return httpx.Response(200, json={"metadata": {"rootConversationId": owner}})
 
     monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(respond))
-    monkeypatch.setattr(rpc, "_pane_pid", lambda *_: 101)
-    monkeypatch.setattr(rpc, "_agy_pid_in_pane_subtree", lambda pid: pid)
-    assert rpc.discover_language_server_port(101) == 52548
+    monkeypatch.setattr(rpc, "_pane_pid", lambda *_: 102)
+    assert rpc.discover_language_server_port(102) == 52550
     assert (
         rpc.resolve_cold_start_agy_rpc_port(tmux_socket=tmp_path / "tmux.sock", tmux_target="main")
-        == 52548
+        == 52550
     )
     assert rpc.resolve_language_server_port(_CONVERSATION_ID) == 52550
     assert rpc._csrf_token_for_port(52549) is None
     assert set(seen) == {(52548, "first"), (52550, "second")}
 
 
-@pytest.mark.parametrize("invalid", ["wrong-pid", "stale", "dead", "shared", "symlink"])
+def test_rpc_scheme_follows_port_from_plain_http_to_tls(
+    monkeypatch: pytest.MonkeyPatch, authenticated_agy: dict[int, Mock]
+) -> None:
+    serving = {"scheme": "http"}
+    seen: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.scheme)
+        if request.url.scheme != serving["scheme"]:
+            raise httpx.ConnectError("wrong protocol", request=request)
+        return httpx.Response(200, json={"metadata": {"rootConversationId": _CONVERSATION_ID}})
+
+    monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(respond))
+    for scheme in ("http", "https"):
+        serving["scheme"] = scheme
+        assert rpc.discover_language_server_port(101) == 52548
+        seen.clear()
+        assert rpc._conversation_matches(52548, _CONVERSATION_ID)
+        assert seen == [scheme]
+
+
+@pytest.fixture
+def plain_http_language_server() -> Iterator[int]:
+    class LanguageServer(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            authorized = self.headers.get("x-codeium-csrf-token") == "first"
+            ok = authorized and self.path == f"/{rpc._LS_SERVICE}/{rpc._METHOD_HEARTBEAT}"
+            self.send_response(200 if ok else 401)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), LanguageServer) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield server.server_port
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+
+
+@pytest.mark.parametrize("attribution", ["socket", "launch_log"])
+def test_discovers_plain_http_only_language_server(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    authenticated_agy: dict[int, Mock],
+    plain_http_language_server: int,
+    attribution: str,
+) -> None:
+    port = plain_http_language_server
+    if attribution == "socket":
+        monkeypatch.setattr(rpc, "_pid_listen_ports", lambda pid: {101: [port], 102: []}[pid])
+    else:
+        monkeypatch.setattr(rpc, "_pid_listen_ports", lambda pid: [])
+        _write_launch_log(tmp_path / "101", 101, port, authenticated_agy[101], listener="HTTP")
+    assert rpc.discover_language_server_port(101) == port
+
+
+@pytest.mark.parametrize("invalid", ["wrong-pid", "stale", "dead", "shared", "symlink", "desktop"])
 def test_launch_log_cannot_bind_stale_or_untrusted_ports(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -134,10 +236,17 @@ def test_launch_log_cannot_bind_stale_or_untrusted_ports(
         process.is_running = lambda: False
     elif invalid == "shared":
         path.parent.chmod(0o755)
+    elif invalid == "desktop":
+        args = process.cmdline()[1:]
+        process.cmdline = lambda: [
+            "/Applications/Antigravity.app/Contents/MacOS/antigravity",
+            *args,
+        ]
     else:
         target = path.with_suffix(".target")
         path.rename(target)
         path.symlink_to(target)
+    assert rpc._logged_rpc_ports(101) == []
     assert rpc._csrf_token_for_port(52548) is None
 
 
@@ -180,10 +289,9 @@ def test_repeated_rpcs_only_revalidate_their_owner(
             _write_launch_log(tmp_path / str(pid), pid, port, authenticated_agy[pid])
 
     def respond(request: httpx.Request) -> httpx.Response:
-        assert (
-            request.headers["x-codeium-csrf-token"]
-            == {52548: "first", 52550: "second"}[request.url.port]
-        )
+        port = request.url.port
+        assert port is not None
+        assert request.headers["x-codeium-csrf-token"] == {52548: "first", 52550: "second"}[port]
         return httpx.Response(200, json={"steps": []})
 
     monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(respond))
@@ -371,7 +479,15 @@ def test_unreadable_process_does_not_leak_another_token(
     assert "sensitive-token" not in caplog.text
 
 
-@pytest.mark.parametrize("args", [["/bin/agy"], ["/bin/other", "/bin/agy", "--csrf_token=wrong"]])
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["/bin/agy"],
+        ["/bin/other", "/bin/agy", "--csrf_token=wrong"],
+        ["/bin/other", _HOMEBREW_AGY_EXECUTABLE, "--csrf_token=wrong"],
+        ["/usr/local/bin/antigravity", "--csrf_token=wrong"],
+    ],
+)
 def test_legacy_or_unrelated_process_has_no_token(
     authenticated_agy: dict[int, Mock], args: list[str]
 ) -> None:
@@ -476,36 +592,38 @@ def test_discover_language_server_port_returns_validated_lower(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
-    Discovery returns the lower port that answers ``Heartbeat`` with 200.
+    Discovery returns the lower port that answers ``Heartbeat`` over TLS.
 
-    Of agy's two ports only the lower (TLS connect-RPC) answers Heartbeat; the
-    discovery must probe lowest-first and return it, not the plain-HTTP port.
+    The discovery must probe lowest-first and stop at the first TLS answer,
+    without probing the other port or plain HTTP.
     """
     monkeypatch.setattr(rpc, "_run_lsof_listen_ports", lambda pid: _LSOF_TWO_PORTS)
-    probed: list[int] = []
+    probed: list[tuple[int, str]] = []
 
-    def _fake_heartbeat(port: int) -> bool:
-        probed.append(port)
+    def _fake_heartbeat(port: int, scheme: str = "https") -> bool:
+        probed.append((port, scheme))
         return port == 52548
 
     monkeypatch.setattr(rpc, "_heartbeat_ok", _fake_heartbeat)
     assert rpc.discover_language_server_port(72753) == 52548
-    # Lowest probed first; 52548 validated so the higher port is never probed.
-    assert probed == [52548]
+    assert probed == [(52548, "https")]
 
 
 def test_discover_language_server_port_skips_failing_lower(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
-    A lower port that fails ``Heartbeat`` is skipped for the next candidate.
+    A lower port that fails ``Heartbeat`` over TLS is skipped for the next one.
 
-    The two ports are not guaranteed exactly adjacent, and the lower could be an
-    unrelated listener; discovery must keep probing in ascending order rather
-    than give up after the first failure.
+    agy opens its TLS and plain-HTTP ports in no fixed order. Discovery must keep
+    probing over TLS rather than settle for a lower port that answers only over
+    plain HTTP.
     """
     monkeypatch.setattr(rpc, "_run_lsof_listen_ports", lambda pid: _LSOF_TWO_PORTS)
-    monkeypatch.setattr(rpc, "_heartbeat_ok", lambda port: port == 52549)
+    answers = {(52548, "http"), (52549, "https")}
+    monkeypatch.setattr(
+        rpc, "_heartbeat_ok", lambda port, scheme="https": (port, scheme) in answers
+    )
     assert rpc.discover_language_server_port(72753) == 52549
 
 
@@ -519,7 +637,7 @@ def test_discover_language_server_port_none_when_no_ports(
     must yield ``None`` so the executor surfaces a clear error.
     """
     monkeypatch.setattr(rpc, "_run_lsof_listen_ports", lambda pid: "")
-    monkeypatch.setattr(rpc, "_heartbeat_ok", lambda port: True)
+    monkeypatch.setattr(rpc, "_heartbeat_ok", lambda port, scheme="https": True)
     assert rpc.discover_language_server_port(72753) is None
 
 
@@ -529,11 +647,11 @@ def test_discover_language_server_port_none_when_no_heartbeat(
     """
     Ports exist but none answer ``Heartbeat`` → ``None``.
 
-    Guards against returning a non-connect-RPC port (e.g. only the plain-HTTP
-    port is up): without a 200 Heartbeat the port is not the control surface.
+    Guards against returning a non-connect-RPC port: without a 200 Heartbeat
+    over TLS or plain HTTP, the port is not the control surface.
     """
     monkeypatch.setattr(rpc, "_run_lsof_listen_ports", lambda pid: _LSOF_TWO_PORTS)
-    monkeypatch.setattr(rpc, "_heartbeat_ok", lambda port: False)
+    monkeypatch.setattr(rpc, "_heartbeat_ok", lambda port, scheme="https": False)
     assert rpc.discover_language_server_port(72753) is None
 
 
@@ -867,7 +985,9 @@ def test_heartbeat_ok_rejects_non_loopback_url(monkeypatch: pytest.MonkeyPatch) 
     The sync probe shares the loopback guard, so a discovered port that ever
     resolved off-host is refused before the ``verify=False`` client is used.
     """
-    monkeypatch.setattr(rpc, "_rpc_url", lambda port, method: "https://10.0.0.1:1234/svc/Method")
+    monkeypatch.setattr(
+        rpc, "_rpc_url", lambda port, method, scheme=None: "https://10.0.0.1:1234/svc/Method"
+    )
 
     def _unexpected(request: httpx.Request) -> httpx.Response:  # pragma: no cover
         raise AssertionError("request must not be sent for a non-loopback URL")
@@ -936,22 +1056,25 @@ def test_list_agy_pids_skips_supervisors_and_finds_child(
         300: ["/usr/local/bin/agy-helper"],
         400: ["agy", "--csrf_token=user"],
         500: ["/bin/sh", "/tmp/slow-agy/agy"],
+        600: ["/bin/sh", _HOMEBREW_AGY_EXECUTABLE],
+        700: ["/Applications/Antigravity.app/Contents/MacOS/antigravity"],
+        800: ["/usr/local/bin/antigravity"],
+        900: [_HOMEBREW_AGY_EXECUTABLE],
     }
     monkeypatch.setattr(
-        subprocess, "run", lambda *a, **kw: _completed("100\n200\n300\n400\n500\n")
+        subprocess, "run", lambda *a, **kw: _completed("\n".join(map(str, commands)))
     )
     monkeypatch.setattr(
         rpc.psutil, "Process", lambda pid: SimpleNamespace(cmdline=lambda: commands[pid])
     )
     monkeypatch.setattr(rpc, "_child_pids", lambda pid: [200] if pid == 100 else [])
-    assert rpc._list_agy_pids() == [200, 400]
+    assert rpc._list_agy_pids() == [200, 400, 900]
     assert rpc._agy_pid_in_pane_subtree(100) == 200
 
 
 @pytest.mark.posix_only
-@pytest.mark.parametrize("argv0", ["agy", "/opt/vendor-bin/agy"])
-def test_list_agy_pids_finds_agy_outside_a_bin_directory(argv0: str) -> None:
-    """A user's agy started from a shell has the bare ``agy`` argv0 that pgrep must match."""
+@pytest.mark.parametrize("argv0", ["agy", "/opt/vendor-bin/agy", _HOMEBREW_AGY_EXECUTABLE])
+def test_list_agy_pids_finds_cli_with_pgrep(argv0: str) -> None:
     sleeper = subprocess.Popen([argv0, "60"], executable=shutil.which("sleep"))
     try:
         assert sleeper.pid in rpc._list_agy_pids()
@@ -997,11 +1120,9 @@ def test_list_agy_pids_falls_back_to_proc_on_pgrep_timeout(
     assert rpc._list_agy_pids() == [9999]
 
 
-def test_list_agy_pids_from_proc_matches_bin_agy(
+def test_list_agy_pids_from_proc_matches_cli_executables(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """The /proc scan matches executables named ``agy`` and skips everything else."""
-
     def _write(pid: str, argv: list[str]) -> None:
         proc_dir = tmp_path / pid
         proc_dir.mkdir()
@@ -1014,10 +1135,13 @@ def test_list_agy_pids_from_proc_matches_bin_agy(
     _write("666", ["/usr/local/bin/agy-helper"])
     _write("777", ["agy", "--gemini_dir=/tmp/session"])  # started from a shell → matches
     _write("888", ["/bin/sh", "/tmp/slow-agy/agy"])  # script shim → skipped
+    _write("900", ["/opt/Custom Prefix/Caskroom/antigravity-cli/2.0-beta/antigravity"])
+    _write("901", ["/opt/Caskroom/antigravity/2.0-beta/antigravity"])
+    _write("902", ["/opt/Caskroom/antigravity-cli/2.0-beta/bin/antigravity"])
     (tmp_path / "not-a-pid").mkdir()  # non-numeric entry → skipped
 
     monkeypatch.setattr(rpc, "_PROC_FS", str(tmp_path))
-    assert sorted(rpc._list_agy_pids_from_proc()) == [111, 333, 777]
+    assert sorted(rpc._list_agy_pids_from_proc()) == [111, 333, 777, 900]
 
 
 def test_list_agy_pids_from_proc_skips_empty_cmdline(
@@ -1097,7 +1221,11 @@ def test_candidate_agy_rpc_ports_uses_lsof_when_attributed(
     """When lsof attributes ports to a pid, /proc/net/tcp is NOT consulted."""
     monkeypatch.setattr(rpc, "_list_agy_pids", lambda: [72753])
     monkeypatch.setattr(rpc, "_run_lsof_listen_ports", lambda pid: _LSOF_TWO_PORTS)
-    monkeypatch.setattr(rpc, "_heartbeat_ok", lambda port: port == 52548)  # lower = connect-RPC
+    # Only the TLS port is a candidate, though the other port answers over plain HTTP.
+    answers = {(52548, "https"), (52549, "http")}
+    monkeypatch.setattr(
+        rpc, "_heartbeat_ok", lambda port, scheme="https": (port, scheme) in answers
+    )
 
     def _must_not_call() -> list[int]:
         raise AssertionError("/proc/net/tcp fallback must not run when lsof attributed ports")
@@ -1120,7 +1248,7 @@ def test_candidate_agy_rpc_ports_falls_back_to_proc_net_tcp(
     monkeypatch.setattr(rpc, "_run_lsof_listen_ports", lambda pid: "")  # lsof attributes nothing
     monkeypatch.setattr(rpc, "_list_loopback_listen_ports", lambda: [6767, 44955, 37479])
     # Only agy's TLS connect-RPC port answers Heartbeat (6767=omnigent, 37479=agy plain-HTTP).
-    monkeypatch.setattr(rpc, "_heartbeat_ok", lambda port: port == 44955)
+    monkeypatch.setattr(rpc, "_heartbeat_ok", lambda port, scheme="https": port == 44955)
     assert rpc._candidate_agy_rpc_ports() == [44955]
 
 
@@ -1140,7 +1268,7 @@ def test_candidate_agy_rpc_ports_no_fallback_when_no_agy(
         raise AssertionError("fallback must not run when no agy is present")
 
     monkeypatch.setattr(rpc, "_list_loopback_listen_ports", _must_not_call)
-    monkeypatch.setattr(rpc, "_heartbeat_ok", lambda port: True)
+    monkeypatch.setattr(rpc, "_heartbeat_ok", lambda port, scheme="https": True)
     assert rpc._candidate_agy_rpc_ports() == []
 
 

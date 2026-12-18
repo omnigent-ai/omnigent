@@ -79,7 +79,7 @@ import functools
 import json
 import os
 
-import starlette.routing
+import fastapi.routing
 
 _HOPS_FILE = os.environ["E2E_THREAD_HOPS_FILE"]
 _request = contextvars.ContextVar("e2e_thread_hops", default=None)
@@ -102,7 +102,11 @@ def _counting_to_thread(func, /, *args, **kwargs):
 
 
 asyncio.to_thread = _counting_to_thread
-_handle = starlette.routing.Route.handle
+# Wrap APIRoute.handle, not starlette's Route.handle: on fastapi 0.162
+# APIRoute dispatches included routes through its own handle (which calls
+# the effective route context's ASGI app directly), so the starlette
+# method never runs for them.
+_handle = fastapi.routing.APIRoute.handle
 
 
 async def _handle_counting(self, scope, receive, send):
@@ -114,9 +118,17 @@ async def _handle_counting(self, scope, receive, send):
         await _handle(self, scope, receive, send)
     finally:
         _request.reset(token)
+        # The prefix-applied template when the route is served through an
+        # include (its original path lacks the include prefix on 0.162).
+        fastapi_scope = scope.get("fastapi")
+        effective = (
+            fastapi_scope.get("effective_route_context")
+            if isinstance(fastapi_scope, dict)
+            else None
+        )
         row = {
             "method": scope["method"],
-            "route": self.path,
+            "route": getattr(effective, "path", None) or self.path,
             "query": scope.get("query_string", b"").decode(),
             "hops": record["hops"],
             "spawned": list(record["spawned"]),
@@ -125,7 +137,7 @@ async def _handle_counting(self, scope, receive, send):
             hops_file.write(json.dumps(row) + "\\n")
 
 
-starlette.routing.Route.handle = _handle_counting
+fastapi.routing.APIRoute.handle = _handle_counting
 
 from omnigent.cli import main
 

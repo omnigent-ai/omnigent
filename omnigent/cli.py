@@ -7434,7 +7434,7 @@ class _SessionImportResult:
     """
 
     session_id: str
-    status: Literal["imported", "already", "unreachable", "failed", "load_error"]
+    status: Literal["imported", "already", "empty", "unreachable", "failed", "load_error"]
     item_count: int = 0
     link: str | None = None
     message: str | None = None
@@ -7448,6 +7448,10 @@ class _SessionImportResult:
     http_status: int | None = None
     # Latest items left out because the history was over the import cap.
     trimmed_item_count: int = 0
+    # An uncounted amount of later history was left out (a read budget stopped early).
+    later_history_omitted: bool = False
+    # An uncounted amount of earlier history was left out (read from the transcript's end).
+    earlier_history_omitted: bool = False
     # Only the history from the last compaction onward was sent, because the
     # whole session was rejected as too large.
     trimmed: bool = False
@@ -7624,6 +7628,10 @@ def _echo_import_failure(prefix: str, outcome: _SessionImportResult) -> None:
 
 def _trimmed_note(result: _SessionImportResult) -> str:
     """`` (later N left out: too long to import in full)`` for a trimmed import."""
+    if result.earlier_history_omitted:
+        return " (earlier history left out: too long to import in full)"
+    if result.later_history_omitted:
+        return " (later history left out: too long to import in full)"
     if result.trimmed_item_count <= 0:
         return ""
     return f" (later {result.trimmed_item_count:,} left out: too long to import in full)"
@@ -7633,6 +7641,29 @@ _IMPORT_TRIMMED_NOTE = (
     "The full session was too large for the server, so only its history from the "
     "last compaction onward was imported."
 )
+
+
+def _unreadable_session_message(harness: str, session_id: str, exc: BaseException) -> str:
+    """A one-line message for a transcript that failed to load.
+
+    The exception text can hold local paths and parser internals, so only its kind is
+    named.
+    """
+    from omnigent.session_import.models import IMPORT_SOURCE_LABELS, SessionReadBudgetError
+
+    label = IMPORT_SOURCE_LABELS.get(harness, harness)
+    if isinstance(exc, SessionReadBudgetError):
+        # The file reads fine; the budget ends the read before any history.
+        reason = "its history starts past how much of a transcript this import reads"
+    elif isinstance(exc, UnicodeDecodeError):
+        reason = "its transcript isn't valid UTF-8"
+    elif isinstance(exc, (FileNotFoundError, PermissionError)):
+        reason = f"its transcript file couldn't be opened ({type(exc).__name__})"
+    elif isinstance(exc, OSError):
+        reason = f"its transcript couldn't be read from disk ({type(exc).__name__})"
+    else:
+        reason = f"its transcript couldn't be parsed ({type(exc).__name__})"
+    return f"Couldn't read {label} session {session_id}: {reason}."
 
 
 def _import_rejected_as_too_large(response: httpx.Response) -> bool:
@@ -7760,6 +7791,11 @@ def import_session_command(
         list_recent_sessions_across_harnesses,
         load_local_session,
     )
+    from omnigent.session_import.models import (
+        IMPORT_SOURCE_LABELS,
+        SessionImportEmptyError,
+        SessionReadBudgetError,
+    )
 
     if (source_session_id is None) == (recent_session_count is None):
         raise click.UsageError("Provide exactly one of --session or --last.")
@@ -7796,6 +7832,12 @@ def import_session_command(
                 recent_ids = list_recent_local_session_ids(src, limit=recent_session_count)
             except SessionImportNotFoundError as exc:
                 raise _import_cli_error(str(exc)) from exc
+            except Exception as exc:
+                # Name only the kind: the exception text can hold local paths.
+                label = IMPORT_SOURCE_LABELS.get(src, src)
+                raise _import_cli_error(
+                    f"Couldn't list local {label} sessions ({type(exc).__name__})."
+                ) from exc
             import_targets = [(src, sid) for sid in reversed(recent_ids)]
         if not import_targets:
             scope = "any harness" if all_harnesses else harness
@@ -7828,18 +7870,31 @@ def import_session_command(
         current_source, sid = target
         try:
             imported = load_local_session(current_source, sid, full_history=full_history)
+        except SessionImportEmptyError as exc:
+            # Nothing to import (e.g. opened and closed without a prompt): a note, not a
+            # failure, so it never fails the command on its own.
+            return _SessionImportResult(
+                sid,
+                "empty",
+                message=str(exc),
+                raw_exc=exc,
+                code=ImportErrorCode.SESSION_EMPTY,
+                retryable=False,
+            )
         except SessionImportNotFoundError as exc:
             return _SessionImportResult(
                 sid, "load_error", message=str(exc), raw_exc=exc, retryable=False
             )
-        except (OSError, TypeError, ValueError) as exc:
+        except Exception as exc:  # noqa: BLE001 - one session's fault must not end the batch
             # A read fault may be transient; a parse fault won't change on retry.
             return _SessionImportResult(
                 sid,
                 "load_error",
-                message=str(exc),
+                message=_unreadable_session_message(current_source, sid, exc),
                 raw_exc=exc,
-                retryable=isinstance(exc, OSError) and not isinstance(exc, UnicodeDecodeError),
+                # A read the budget ended gives the same result on a retry.
+                retryable=isinstance(exc, OSError)
+                and not isinstance(exc, (UnicodeDecodeError, SessionReadBudgetError)),
             )
 
         payload: dict[str, object] = {
@@ -7874,17 +7929,24 @@ def import_session_command(
             )
 
         trimmed = imported.trimmed
+        trimmed_item_count = imported.trimmed_item_count
+        earlier_history_omitted = imported.earlier_history_omitted
         try:
             response = _post(imported.items)
             # A deployment's request-size cap can sit below the server's own limits.
-            suffix = (
-                from_last_compaction(imported.items)
-                if _import_rejected_as_too_large(response)
-                else None
-            )
+            suffix: tuple[NewConversationItem, ...] | None = None
+            if _import_rejected_as_too_large(response):
+                # A compaction the item cap cut off is found in the full history instead.
+                if imported.resend_items is not None:
+                    suffix = imported.resend_items
+                    trimmed_item_count = imported.resend_trimmed_item_count
+                else:
+                    suffix = from_last_compaction(imported.items)
             if suffix is not None:
                 response = _post(suffix)
                 trimmed = True
+                # The resend starts at a compaction, which stands in for what came before it.
+                earlier_history_omitted = False
         except httpx.RequestError as exc:
             # A dropped or failed connection is transient: report it as such, not as a
             # stale host.
@@ -7969,7 +8031,9 @@ def import_session_command(
             "imported",
             item_count=item_count,
             link=conversation_url(base_url, session_id),
-            trimmed_item_count=imported.trimmed_item_count,
+            trimmed_item_count=trimmed_item_count,
+            later_history_omitted=imported.later_history_omitted,
+            earlier_history_omitted=earlier_history_omitted,
             trimmed=trimmed,
         )
 
@@ -7988,14 +8052,16 @@ def import_session_command(
             where = f" as {result.link}" if result.link else ""
             click.echo(f"Already imported{where} (use --force to replace)")
             return
+        if result.status == "empty":
+            # Nothing to import is a note, not an error, so the command exits 0.
+            click.echo(f"Nothing to import: {result.message}")
+            return
         if result.status == "load_error":
-            # A missing session is a clean CLI error (a local fault, never a stale
-            # host); a corrupt transcript keeps its original exception so the
-            # traceback points at the parse fault.
+            # A missing or unreadable session is a clean CLI error (a local fault, never a
+            # stale host), not a crash report.
             if isinstance(result.raw_exc, SessionImportNotFoundError):
                 raise _import_cli_error(str(result.raw_exc)) from result.raw_exc
-            assert result.raw_exc is not None
-            raise result.raw_exc
+            raise _import_cli_error(result.message or "Import failed") from result.raw_exc
         if isinstance(result.raw_exc, ServerRejectionError):
             raise result.raw_exc
         fixes = "".join(f"\n    {command}" for command in result.fix_commands)
@@ -8037,6 +8103,7 @@ def import_session_command(
     # imports; only the single-session path treats unreachable as fatal.
     imported_count = 0
     already_imported_count = 0
+    skipped_count = 0
     failed_count = 0
     retryable_count = 0
     host_related = False
@@ -8056,6 +8123,9 @@ def import_session_command(
             already_imported_count += 1
             where = f" as {outcome.link}" if outcome.link else ""
             click.echo(f"Already imported {sid}{where}; skipped.")
+        elif outcome.status == "empty":
+            skipped_count += 1
+            click.echo(f"Skipped {sid}: no history to import.")
         else:
             failed_count += 1
             if outcome.retryable:
@@ -8067,6 +8137,8 @@ def import_session_command(
 
     click.echo(f"\nImported: {imported_count}")
     click.echo(f"Already imported: {already_imported_count}")
+    if skipped_count:
+        click.echo(f"Skipped (no history to import): {skipped_count}")
     click.echo(f"Failed: {failed_count}")
     if failed_count:
         rejections = [
@@ -8689,6 +8761,14 @@ def session_import(input_path: str, title: str | None, server: str | None) -> No
     metavar="NAME",
     help="Sandbox provider for --host-type managed, e.g. modal. Defaults to the server's first.",
 )
+@click.option(
+    "--mcp-service",
+    "mcp_services",
+    multiple=True,
+    metavar="SERVICE_ID",
+    help="Enable a server-configured MCP registry service; repeat for several. "
+    "List them with GET /v1/mcp-registry/services.",
+)
 @click.option("-m", "--message", default=None, help="First message to queue.")
 @click.option(
     "--message-file",
@@ -8714,6 +8794,7 @@ def session_create(
     host_id: str | None,
     host_type: Literal["external", "managed"],
     sandbox_provider: str | None,
+    mcp_services: tuple[str, ...],
     message: str | None,
     message_file: TextIO | None,
     server: str | None,
@@ -8735,6 +8816,7 @@ def session_create(
       omnigent session create --agent codex --project-id proj_123 --message-file task.md
       id=$(omnigent session create --agent claude --permission-mode auto --message-file -)
       omnigent session create --agent-id ag_123 --host-type managed --workspace https://github.com/org/repo#main
+      omnigent session create --agent claude --mcp-service github --mcp-service jira -m "Triage"
     """
 
     from omnigent.chat import _remote_headers
@@ -8835,6 +8917,7 @@ def session_create(
             host_type=host_type,
             sandbox_provider=sandbox_provider,
             initial_message=initial_message,
+            mcp_registry_services=mcp_services,
         )
         session_id = create_session(client, spec)
 

@@ -76,7 +76,7 @@ from omnigent.harness_plugins import (
     model_env_keys,
     spawn_env_builders,
 )
-from omnigent.inner._subprocess_lifecycle import to_thread_joined
+from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
 from omnigent.inner.databricks_executor import DatabricksAuthError
 from omnigent.inner.executor import NativeTurnAcceptance
 from omnigent.llms.errors import detect_request_size_overflow
@@ -124,12 +124,13 @@ from omnigent.runner.bounded_queue import (
     retire_bounded_queue,
 )
 from omnigent.runner.chrome_browser import register_chrome_browser_routes
+from omnigent.runner.claude_native_mcp_controls import ClaudeNativeMcpControls
 from omnigent.runner.codex.goal import CodexGoalRunner
 from omnigent.runner.journal_tools import (
     answer_arrives_as_message,
     cancel_session_questions,
     invalidate_server_features,
-    server_session_triggers_enabled,
+    server_orchestrator_skills_enabled,
     server_workflows_enabled,
 )
 from omnigent.runner.launch_failure import (
@@ -178,7 +179,7 @@ from omnigent.runner.native import orchestration as _native_runtime
 from omnigent.runner.native.interrupt import NativeInterruptRunner
 from omnigent.runner.native_controls import build_native_controls
 from omnigent.runner.policy_proxy import _evaluate_policy_via_omnigent
-from omnigent.runner.proxy_mcp_manager import ProxyMcpManager
+from omnigent.runner.proxy_mcp_manager import McpTurnContext, ProxyMcpManager
 from omnigent.runner.resource_registry import (
     SessionResourceRegistry,
     TerminalExitEvent,
@@ -1670,6 +1671,7 @@ def create_runner_app(
     _session_root_spec_cache: dict[str, _SpecEntry] = {}  # session_id → unresolved root spec
     _resp_to_conv: dict[str, str] = {}  # harness response_id → conversation_id
     _live_response_id: dict[str, str] = {}
+    _live_mcp_turns: dict[str, McpTurnContext] = {}
     _turn_occurrences: dict[str, ScheduledRunLogContext | None] = {}
     app.state.live_response_id = _live_response_id
     _session_start_cache: dict[str, float] = {}  # session_id → registered start time
@@ -2846,6 +2848,8 @@ def create_runner_app(
             command=event.command,
             exit_status=event.exit_status,
             output=event.last_output,
+            exit_signal=event.exit_signal,
+            process_start_refused=event.process_start_refused,
         )
         if diagnosis is None and event.closed_outside_omnigent:
             diagnosis = TERMINAL_CLOSED_OUTSIDE_OMNIGENT
@@ -3869,13 +3873,15 @@ def create_runner_app(
                         extra={"session_id": session_id},
                     )
                     if bundle_dir is not None:
+                        (
+                            workflows_enabled,
+                            session_triggers_enabled,
+                        ) = await server_orchestrator_skills_enabled(server_client)
                         _ensure_orchestrator_skills_in_bundle(
                             bundle_dir,
                             spec,
-                            workflows_enabled=await server_workflows_enabled(server_client),
-                            session_triggers_enabled=await server_session_triggers_enabled(
-                                server_client
-                            ),
+                            workflows_enabled=workflows_enabled,
+                            session_triggers_enabled=session_triggers_enabled,
                             session_skills=latest_session_skills(session_id),
                         )
                     return dataclasses.replace(
@@ -3940,13 +3946,15 @@ def create_runner_app(
                         bundle_dir = _resolved_spec_workdir(entry) if entry is not None else None
                         skills_filter = getattr(spec, "skills_filter", "all")
                     if bundle_dir is not None and spec is not None:
+                        (
+                            workflows_enabled,
+                            session_triggers_enabled,
+                        ) = await server_orchestrator_skills_enabled(server_client)
                         _ensure_orchestrator_skills_in_bundle(
                             bundle_dir,
                             spec,
-                            workflows_enabled=await server_workflows_enabled(server_client),
-                            session_triggers_enabled=await server_session_triggers_enabled(
-                                server_client
-                            ),
+                            workflows_enabled=workflows_enabled,
+                            session_triggers_enabled=session_triggers_enabled,
                             session_skills=latest_session_skills(session_id),
                         )
                     # Preserve the inline arm's use of the outer spec_entry (not the
@@ -4615,6 +4623,7 @@ def create_runner_app(
         await cancel_session_questions(session_id)
         _session_message_buffers.pop(session_id, None)
         _live_response_id.pop(session_id, None)
+        _live_mcp_turns.pop(session_id, None)
         _turn_occurrences.pop(session_id, None)
         # Clear all desync/turn state so a recreated same-id session starts clean.
         _turn_bind_epoch.pop(session_id, None)
@@ -5199,6 +5208,7 @@ def create_runner_app(
         The two stores represent one fact; clearing only one leaves the idle reaper stuck.
         """
         _live_response_id.pop(conv_id, None)
+        _live_mcp_turns.pop(conv_id, None)
         _turn_occurrences.pop(conv_id, None)
         if process_manager is not None:
             process_manager.clear_in_flight(conv_id)
@@ -6357,6 +6367,7 @@ def create_runner_app(
         await_notify: bool = False,
         session_labels: Mapping[str, str] | None = None,
         effective_spec_entry: _SpecEntry | None = None,
+        memory_suppressed: bool | None = None,
     ) -> None:
         import json as _json
 
@@ -6385,7 +6396,11 @@ def create_runner_app(
             # Keep it: once resolution recovers, the resolved spec differs
             # from the stored one and the relay rebuilds then.
             binding = _session_comment_relays.get(session_id)
-            if binding is not None and binding.workflows_enabled == workflows_enabled:
+            if (
+                binding is not None
+                and binding.workflows_enabled == workflows_enabled
+                and (memory_suppressed is None or binding.memory_suppressed == memory_suppressed)
+            ):
                 return
             spec_entry = binding.spec_entry if binding is not None else None
 
@@ -6418,12 +6433,20 @@ def create_runner_app(
         # can reassign it independently — the terminal-launch and per-harness
         # startup paths — all pass a bridge hint and take the branch below.
         current = _session_comment_relays.get(session_id)
+        if memory_suppressed is None:
+            cached_spec = _unwrap_spec_entry(spec_entry)
+            memory_suppressed = (
+                current.memory_suppressed
+                if current is not None
+                else bool(cached_spec is not None and cached_spec.memory_opted_out)
+            )
         if (
             current is not None
             and current.spec_entry is spec_entry
             and current.workflows_enabled == workflows_enabled
             and current.routing_available == routing_stamp()
             and current.host_chrome == host_chrome
+            and current.memory_suppressed == memory_suppressed
             and known_bridge_dir is None
         ):
             return
@@ -6448,6 +6471,7 @@ def create_runner_app(
             and current.workflows_enabled == workflows_enabled
             and current.routing_available == routing_stamp()
             and current.host_chrome == host_chrome
+            and current.memory_suppressed == memory_suppressed
             and current.bridge_dir == bridge_dir
         ):
             return
@@ -6459,6 +6483,16 @@ def create_runner_app(
         from omnigent.spec.types import MEMORY_TOOL_NAMES
 
         relay_spec = _unwrap_spec_entry(spec_entry)
+        if relay_spec is not None:
+            from omnigent.memory_availability import (
+                with_authored_memory_tools,
+                without_memory_tools,
+            )
+
+            if memory_suppressed:
+                relay_spec = without_memory_tools(relay_spec)
+            elif relay_spec.memory_opted_out and relay_spec.memory_preference_available:
+                relay_spec = with_authored_memory_tools(relay_spec)
         relay_routing = routing_stamp()
         relay_schemas: list[_JsonObject] = filter_workflow_tool_schemas(
             build_native_relay_tool_schemas(relay_spec),
@@ -6494,6 +6528,7 @@ def create_runner_app(
                 and current.workflows_enabled == workflows_enabled
                 and current.routing_available == routing_stamp()
                 and current.host_chrome == host_chrome
+                and current.memory_suppressed == memory_suppressed
                 and current.bridge_dir == bridge_dir
             ):
                 return
@@ -6513,6 +6548,7 @@ def create_runner_app(
                 execution_registry=mcp_execution_registry,
                 reattach_client_factory=mcp_reattach_client_factory,
                 compaction_admission_guard=_compaction_origin_guard(_captured_session_id),
+                turn_context=_live_mcp_turns.get(_captured_session_id),
             ).call_tool(relay_spec, name, arguments)
             try:
                 return cast(_JsonObject, _json.loads(result_str))
@@ -6643,6 +6679,7 @@ def create_runner_app(
             spec_entry=spec_entry,
             bridge_dir=bridge_dir,
             workflows_enabled=workflows_enabled,
+            memory_suppressed=memory_suppressed,
             routing_available=relay_routing,
             host_chrome=host_chrome,
         )
@@ -8058,6 +8095,13 @@ def create_runner_app(
                                     if _response_id and conv_id:
                                         _resp_to_conv[_response_id] = conv_id
                                         _live_response_id[conv_id] = _response_id
+                                        turn_context = McpTurnContext.from_input(
+                                            _response_id, turn_input_identity
+                                        )
+                                        if turn_context is None:
+                                            _live_mcp_turns.pop(conv_id, None)
+                                        else:
+                                            _live_mcp_turns[conv_id] = turn_context
                                         manager.mark_in_flight(conv_id, _response_id)
 
                                 _overflow = _is_context_overflow_error(event)
@@ -8309,6 +8353,9 @@ def create_runner_app(
                                         _dispatch_mcp = ProxyMcpManager(
                                             conv_id,
                                             server_client,
+                                            turn_context=McpTurnContext.from_input(
+                                                _response_id, turn_input_identity
+                                            ),
                                             publish_event=_publish_event,
                                             execution_registry=mcp_execution_registry,
                                             reattach_client_factory=mcp_reattach_client_factory,
@@ -9849,8 +9896,9 @@ def create_runner_app(
             return None
 
     async def _resolve_session_skills(session_id: str) -> list[SkillSpec]:
-        workflows_enabled = await server_workflows_enabled(server_client)
-        session_triggers_enabled = await server_session_triggers_enabled(server_client)
+        workflows_enabled, session_triggers_enabled = await server_orchestrator_skills_enabled(
+            server_client
+        )
         session_skills = latest_session_skills(session_id)
         cached = _session_skills_cache.get(session_id)
         if cached is not None:
@@ -10219,7 +10267,41 @@ def create_runner_app(
     app.state.request_session_compaction = _request_session_compaction
     app.state.withdraw_session_compactions = _withdraw_session_compactions
 
-    register_live_mcp_routes(app, process_manager=process_manager)
+    @contextlib.asynccontextmanager
+    async def _admit_live_mcp_input(session_id: str) -> AsyncIterator[bool]:
+        seq = _ingest_next_seq.get(session_id, 0)
+        if (
+            seq != _ingest_now_serving.get(session_id, 0)
+            or session_id in _active_turns
+            or _session_message_buffers.get(session_id)
+        ):
+            yield False
+            return
+        cond = _ingest_cond.setdefault(session_id, asyncio.Condition())
+        _ingest_next_seq[session_id] = seq + 1
+
+        async def release() -> None:
+            async with cond:
+                if _ingest_cond.get(session_id) is cond:
+                    _ingest_now_serving[session_id] = seq + 1
+                    cond.notify_all()
+
+        try:
+            yield True
+        finally:
+            await await_joined(release())
+
+    register_live_mcp_routes(
+        app,
+        process_manager=process_manager,
+        claude_native=ClaudeNativeMcpControls(
+            session_harness_name=_session_harness_name,
+            native_pane_status=_native_pane_status,
+            resource_registry=resource_registry,
+            server_client=server_client,
+            admit_input=_admit_live_mcp_input,
+        ),
+    )
     register_model_option_routes(
         app,
         _claude_model_options_rows=_claude_model_options_rows,
@@ -10480,6 +10562,20 @@ def create_runner_app(
             },
         )
 
+    def _memory_dispatch_spec(
+        session_id: str, entry: _SpecEntry | None, spec: AgentSpec
+    ) -> AgentSpec:
+        binding = _session_comment_relays.get(session_id)
+        if binding is None or binding.spec_entry is not entry:
+            return spec
+        from omnigent.memory_availability import with_authored_memory_tools, without_memory_tools
+
+        if binding.memory_suppressed:
+            return without_memory_tools(spec)
+        if spec.memory_opted_out and spec.memory_preference_available:
+            return with_authored_memory_tools(spec)
+        return spec
+
     register_mcp_routes(
         app,
         _publish_event=_publish_event,
@@ -10505,6 +10601,7 @@ def create_runner_app(
         terminal_registry=terminal_registry,
         wake_on_async_result=_wake_on_async_result,
         request_compaction=_request_session_compaction,
+        memory_dispatch_spec=_memory_dispatch_spec,
     )
 
     async def _catch_up_scan() -> None:

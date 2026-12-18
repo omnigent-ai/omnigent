@@ -1,7 +1,8 @@
-// A created Factory project opens its page from the sidebar, asking for its Lead's chat.
+// A created Factory project opens its Lead from the sidebar.
 import { cleanup, fireEvent, screen } from "@testing-library/react";
 import { useLocation } from "react-router-dom";
 import { afterEach, expect, it, vi } from "vitest";
+import type { CreatedProject } from "./NewProjectButton";
 import { conversationPage } from "@/test/sidebarMockHelpers";
 import { renderSidebar } from "@/test/sidebarTestHelpers";
 import { PROJECT_KANBAN_BOARD_STORAGE_KEY } from "@/lib/projectKanbanPreferences";
@@ -17,9 +18,21 @@ vi.mock("./NewProjectButton", () => ({
   NewProjectButton: ({
     onCreated,
   }: {
-    onCreated: (name: string, created: { id: string; factory: boolean }) => void;
+    onCreated: (name: string, created: CreatedProject) => void;
   }) => (
     <>
+      <button
+        type="button"
+        onClick={() =>
+          onCreated("庭園 🌿".repeat(20), {
+            id: "p_garden",
+            factory: true,
+            leadSessionId: "conv_lead",
+          })
+        }
+      >
+        Create with a Lead
+      </button>
       <button type="button" onClick={() => onCreated("Garden", { id: "p_garden", factory: true })}>
         Create a Factory project
       </button>
@@ -43,6 +56,7 @@ afterEach(() => {
 });
 
 it.each([
+  ["opens the Lead chat", "Create with a Lead", "/c/conv_lead"],
   [
     "opens a Factory project's page, asking for its Lead's chat,",
     "Create a Factory project",

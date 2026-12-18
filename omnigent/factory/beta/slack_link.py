@@ -32,7 +32,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from omnigent.db.account_authority import current_account_user
 from omnigent.db.envelope import EnvelopeCipherUnavailableError
-from omnigent.entities import ScheduledTask
+from omnigent.entities import Agent, ScheduledTask
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.factory.beta.routes import BetaCaller, BetaGate
 from omnigent.factory.beta.slack_recovery import RECOVERY_FIELD, recovery_notice
@@ -489,13 +489,19 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
 
         return replace(placement, guard=unchanged) if placement is not None else None
 
+    def project_agent_id(caller: BetaCaller) -> str | None:
+        configured = caller.project.config.get("agent_id")
+        return parse_id(configured) if isinstance(configured, str) else None
+
     async def manager_agent(
         request: Request,
         caller: BetaCaller,
         placement: ManagerPlacement,
         previous: ScheduledTask | None = None,
     ) -> tuple[str, tuple[str, ...]]:
+        from omnigent.harness_availability import harness_launch_availability
         from omnigent.server.bundles import agent_for_user
+        from omnigent.server.launch_resolver import resolve_launch_harness
         from omnigent.server.proactive_agent import reject_proactive_agent_id
         from omnigent.server.routes._session_create_validation import validate_session_agent
         from omnigent.server.schemas import MAX_MCP_REGISTRY_SERVICES
@@ -506,48 +512,76 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             raise OmnigentError("Automations are unavailable", code=ErrorCode.CONFLICT)
         agents = state.agent_store
         curation = state.picker_curation
-        agent = (
-            await asyncio.to_thread(agents.get_by_name, curation.default_agent_name)
-            if curation.default_agent_name
-            else None
-        )
-        if agent is None and curation.default_agent_name:
-            raise _invalid("The configured default agent is unavailable; choose another default")
-        if agent is None:
-            # Bound each indexed page and the total discovery work; a default skips the walk.
+
+        def available(candidate: Agent) -> bool:
+            if candidate.name in getattr(state, "suppressed_agent_names", ()):
+                return False
+            if not placement.configured_harnesses:
+                return True
+            # Use built-in names and warm specs only. Never load a bundle during discovery.
+            cache = state.factory.agent_cache
+            spec = cache.peek_spec(candidate.id, candidate.bundle_location) if cache else None
+            harness = resolve_launch_harness(candidate, None, spec)
+            ready, _ = harness_launch_availability(harness, placement.configured_harnesses)
+            return ready is not False
+
+        async def validate(agent_id: str) -> Agent:
+            reject_proactive_agent_id(agent_id)
+            return await validate_session_agent(
+                user_id=caller.user_id,
+                agent_id=agent_id,
+                agent_store=agents,
+                permission_store=state.permission_store,
+                conversation_store=state.factory.conversation_store,
+            )
+
+        async def choose_agent() -> Agent:
+            configured = project_agent_id(caller)
+            if configured:
+                try:
+                    candidate = await validate(configured)
+                except OmnigentError as error:
+                    if error.code not in (
+                        ErrorCode.NOT_FOUND,
+                        ErrorCode.FORBIDDEN,
+                        ErrorCode.INVALID_INPUT,
+                    ):
+                        raise
+                else:
+                    if available(candidate):
+                        return candidate
+            if curation.default_agent_name:
+                default = await asyncio.to_thread(agents.get_by_name, curation.default_agent_name)
+                if default is None:
+                    raise _invalid(
+                        "The configured default agent is unavailable; choose another default"
+                    )
+                return await validate(default.id)
+
+            # Bound each indexed page and the total discovery work.
             after = None
             for _ in range(MANAGER_AGENT_MAX_PAGES):
                 page = await asyncio.to_thread(
                     agents.list, limit=MANAGER_AGENT_PAGE_SIZE, after=after, order="asc"
                 )
-                agent = next(
-                    (
-                        item
-                        for item in page.data
-                        if item.session_id is None
+                for item in page.data:
+                    if (
+                        item.session_id is None
                         and item.project_id is None
                         and (item.kind == "server" or item.created_by == caller.user_id)
-                        and item.name not in getattr(state, "suppressed_agent_names", ())
                         and (
                             not curation.restrict_to_agent_names
                             or item.name in curation.restrict_to_agent_names
                         )
-                    ),
-                    None,
-                )
-                if agent is not None or not page.has_more:
+                        and available(item)
+                    ):
+                        return await validate(item.id)
+                if not page.has_more:
                     break
                 after = page.last_id
-        if agent is None:
             raise _invalid("Choose a default agent before linking Slack")
-        reject_proactive_agent_id(agent.id)
-        await validate_session_agent(
-            user_id=caller.user_id,
-            agent_id=agent.id,
-            agent_store=agents,
-            permission_store=state.permission_store,
-            conversation_store=state.factory.conversation_store,
-        )
+
+        agent = await choose_agent()
         bound = await asyncio.to_thread(
             agent_for_user, agents, state.factory.artifact_store, agent, caller.user_id
         )
@@ -659,6 +693,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         default_name = request.app.state.picker_curation.default_agent_name
         if (
             default_name
+            and not project_agent_id(caller)
             and await asyncio.to_thread(request.app.state.agent_store.get_by_name, default_name)
             is None
         ):
