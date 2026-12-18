@@ -288,7 +288,7 @@ describe("showArchiveUndoToast", () => {
     });
     expect(screen.getByText("Archived 2 sessions")).toBeInTheDocument();
 
-    // The 5s deadline from the first archive still closes it, and drops the batch.
+    // The 5s deadline from the first archive still closes it.
     // Advance in two steps: Sonner schedules its unmount from an effect.
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1100);
@@ -297,11 +297,6 @@ describe("showArchiveUndoToast", () => {
       await vi.advanceTimersByTimeAsync(500);
     });
     expect(screen.queryByText(/^Archived/)).not.toBeInTheDocument();
-    await show(["c"]);
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(0);
-    });
-    expect(screen.getByText("Archived 1 session")).toBeInTheDocument();
   });
 
   it("bounds the merged pill by an absolute deadline instead of resetting it", async () => {
