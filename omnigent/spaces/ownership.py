@@ -106,7 +106,8 @@ class SpaceOwnership(ABC):
 
         Opt in only after legacy writers have drained. Before rollback, withdraw this
         guarantee and wait for live streams to close before admitting legacy writes.
-        A write fence alone does not establish publication coverage.
+        A write fence alone does not establish publication coverage. This check runs
+        on the event loop and worker threads. It must be thread-safe and non-blocking.
         """
         return False
 

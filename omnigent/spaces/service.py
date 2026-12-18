@@ -331,6 +331,17 @@ _verified_revisions = _CanonicalCache(lambda: MAX_VERIFIED_REVISION_BYTES)
 _described_revisions = _CanonicalCache(lambda: MAX_DESCRIBED_REVISION_BYTES)
 
 
+def _data_descriptor(key: tuple[str, str, str], revision: dict) -> dict:
+    """Keep only the data bridge contract. Never serialize defaults, HTML or actions here."""
+    descriptor = {
+        name: revision[name]
+        for name in ("id", "capabilities", "collections", "collection_scopes", "constraints")
+        if name in revision
+    }
+    _described_revisions.put(key, canonical_bytes(descriptor))
+    return descriptor
+
+
 def _check_approved_capabilities(publication: dict) -> None:
     approved = publication["value"].get("approved_capabilities", [])
     if not isinstance(approved, list) or any(not isinstance(item, str) for item in approved):
@@ -908,6 +919,7 @@ class SpaceService:
         self._display_names = display_names
         self._cache = cache
         self._memoize_access = memoize_access
+        self._data_calls: dict[tuple[str, str, str], dict] = {}
         self._change_publisher = publish
         self._denied = denied
         self._cached_space = cached_space
@@ -2625,6 +2637,7 @@ class SpaceService:
                 self.viewer.user_id,
                 outcome=outcome,
             )
+        _data_descriptor((space.id, revision["id"], value["digest"]), revision)
         self._clear_pending(space, published)
         return self._app(space, permissions)
 
@@ -2650,21 +2663,26 @@ class SpaceService:
         *,
         frontend: bool = True,
     ) -> dict:
-        """The published revision, checked against its publication. Without *frontend*, the
-        revision without its HTML, which is all a data call needs: kept per process, so a warm
-        call never parses the HTML."""
+        """Verify the revision or reuse its compact data descriptor for data calls."""
         revision_id = publication["value"]["revision_id"]
         if requested_revision is not None and requested_revision != revision_id:
             raise FrontendRevisionChanged(revision_id)
         digest = publication["value"]["digest"]
         if not frontend:
             key = (space.id, revision_id, digest)
-            described = _described_revisions.get(key)
-            if described is None:
-                full = self._published(space, publication, requested_revision)
-                described = {name: value for name, value in full.items() if name != "html"}
-                _described_revisions.put(key, canonical_bytes(described))
             _check_approved_capabilities(publication)
+            described = self._data_calls.get(key)
+            if described is None:
+                described = _described_revisions.get(key)
+            if described is None:
+                if self._memoize_access:
+                    # A cold replica has no prepared metadata. Let the panel poll until
+                    # a normal content or data request verifies and prepares the revision.
+                    raise NotFound("Publication metadata is not loaded")
+                full = self._published(space, publication, requested_revision)
+                described = _data_descriptor(key, full)
+            if self._memoize_access:
+                self._data_calls[key] = described
             return described
         revision = _verified_revision(space.id, revision_id, digest)
         if revision is None:
@@ -2682,6 +2700,7 @@ class SpaceService:
 
     def content(self, app_id: str) -> dict:
         space, permissions, revision, publication = self._active(app_id)
+        _data_descriptor((space.id, revision["id"], publication["value"]["digest"]), revision)
         # Where shares can't be listed, having opened one is how it reaches "Shared with you".
         self._record_opened(space)
         granted = (

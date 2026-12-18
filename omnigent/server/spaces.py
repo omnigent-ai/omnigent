@@ -32,6 +32,7 @@ import anyio
 from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
+from starlette.requests import HTTPConnection
 from starlette.responses import JSONResponse, Response
 from starlette.websockets import WebSocketState
 
@@ -51,7 +52,7 @@ from omnigent.runtime.space_data_stream import (
     SpaceUpdateHub,
     Subscriber,
 )
-from omnigent.server.auth import LEVEL_READ, RESERVED_USER_LOCAL, AuthProvider
+from omnigent.server.auth import LEVEL_READ, RESERVED_USER_LOCAL, AuthProvider, auth_mode
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.permissions import check_session_access
 from omnigent.server.routes._auth_helpers import require_user
@@ -441,6 +442,7 @@ def _encode_frame(frame: dict[str, Any]) -> str:
 
 
 # Every heartbeat is the same frame: encoded once, so a heartbeat takes no worker.
+_REVOKED_FRAME = _FRAME_ENCODER.encode({"type": "revoked"})
 _HEARTBEAT_FRAME = _FRAME_ENCODER.encode({"type": "heartbeat"})
 
 
@@ -998,9 +1000,7 @@ SPACE_MAX_SOCKETS_PER_SPACE_LIMIT = 4096
 
 
 def _socket_lifetime_seconds(configured: float | None) -> float:
-    """The longest a push socket may stay open: the given value, else the environment's. A
-    finite positive number; a longer lifetime also lengthens how long a socket on another
-    process outlives its user's account deletion or password change."""
+    """Base lifetime before jitter. Use a finite positive override or the environment default."""
     if configured is not None:
         value: object = configured
     else:
@@ -2391,7 +2391,7 @@ def create_spaces_router(
         """
         await websocket.accept()
         state = websocket.app.state
-        if not _push_available(state):
+        if not _push_available(state) or auth_mode(auth_provider) == "custom":
             await websocket.close(code=4404)
             return
         if ORCHESTRATION_SOURCE_HEADER in websocket.headers:
@@ -2687,8 +2687,45 @@ def create_spaces_router(
         # Set by each heartbeat: a readiness wait wakes to re-check what no event reports.
         tick = asyncio.Event()
 
+        def credential_current() -> bool:
+            # Reauthenticate against current grant and account state. A request-scoped
+            # identity saved at the handshake must never stand in for a later check.
+            assert auth_provider is not None
+            connection = HTTPConnection(
+                {
+                    key: websocket.scope[key]
+                    for key in (
+                        "type",
+                        "headers",
+                        "scheme",
+                        "path",
+                        "query_string",
+                        "server",
+                        "root_path",
+                    )
+                    if key in websocket.scope
+                }
+            )
+            try:
+                return (
+                    auth_provider.get_user_id(connection) == viewer.user_id
+                    and _viewer(viewer.user_id).key == viewer.key
+                )
+            except Exception:  # noqa: BLE001 - an unverifiable credential closes the stream
+                return False
+
+        async def deliver(encoded: str) -> None:
+            if auth_mode(auth_provider) in ("oidc", "accounts"):
+                if not await asyncio.to_thread(credential_current):
+                    await websocket.send_text(_REVOKED_FRAME)
+                    raise _Close(4403)
+            await websocket.send_text(encoded)
+
         async def send(frame: dict[str, Any]) -> None:
-            await websocket.send_text(await asyncio.to_thread(_encode_frame, frame))
+            if frame["type"] == "revoked":
+                await websocket.send_text(_REVOKED_FRAME)
+                return
+            await deliver(await asyncio.to_thread(_encode_frame, frame))
 
         async def honor_notice() -> None:
             # Set by the hub when the space closes or the viewer's access is revoked.
@@ -2800,7 +2837,7 @@ def create_spaces_router(
             if state["generation"] != generation:
                 return
             state["cursor"] = cursor
-            await raced(websocket.send_text(encoded))
+            await raced(deliver(encoded))
 
         async def resync() -> None:
             # A socket that falls behind again before it has delivered anything stays behind.

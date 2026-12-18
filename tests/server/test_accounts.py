@@ -1155,7 +1155,7 @@ def _signed_in(client: TestClient, username: str, password: str, workspace: int 
     return {**headers, "cookie": cookie}
 
 
-@pytest.mark.parametrize("ending", ["delete", "reset", "change"])
+@pytest.mark.parametrize("ending", ["delete", "reset", "change", "remote-reset"])
 def test_ending_a_user_s_account_or_sessions_closes_their_space_sockets(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, db_uri: str, ending: str
 ) -> None:
@@ -1250,17 +1250,26 @@ def test_ending_a_user_s_account_or_sessions_closes_their_space_sockets(
                 assert next_frame(socket)["type"] == "snapshot"
                 sockets[who] = socket
 
-            if ending == "delete":
-                ended = client.delete("/auth/users/bob", headers=admin)
-            elif ending == "reset":
-                ended = client.post("/auth/users/bob/reset", headers=admin)
+            if ending == "remote-reset":
+                # A separate account store shares the database but has no access to this hub.
+                with workspace_scope(0):
+                    SqlAlchemyAccountStore(db_uri).update_password(
+                        "bob", hash_password("replacement-pw-1234"), revoke_sessions=True
+                    )
+                identities["bob"] = _signed_in(client, "bob", "replacement-pw-1234")
+                create("bob", "remote")
             else:
-                ended = client.post(
-                    "/auth/users/me/password",
-                    json={"old_password": "bob-pw-1234", "new_password": "bob-pw-5678"},
-                    headers=bob,
-                )
-            assert ended.status_code in (200, 204), ended.text
+                if ending == "delete":
+                    ended = client.delete("/auth/users/bob", headers=admin)
+                elif ending == "reset":
+                    ended = client.post("/auth/users/bob/reset", headers=admin)
+                else:
+                    ended = client.post(
+                        "/auth/users/me/password",
+                        json={"old_password": "bob-pw-1234", "new_password": "bob-pw-5678"},
+                        headers=bob,
+                    )
+                assert ended.status_code in (200, 204), ended.text
 
             assert next_frame(sockets["bob"])["type"] == "revoked"
             with pytest.raises(WebSocketDisconnect) as closed:

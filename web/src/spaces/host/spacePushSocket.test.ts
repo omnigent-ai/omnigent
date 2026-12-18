@@ -1,10 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // Guards shared Space push subscriptions, recovery, and terminal shutdown. The owner key and URL are injected.
-vi.mock("../api/spaceApi", () => ({ spaceRoutingKey: () => undefined, noteRoutingKey: vi.fn() }));
-vi.mock("@/lib/host", () => ({ resolveWebSocketUrl: (path: string) => path }));
 
-import { noteRoutingKey } from "../api/spaceApi";
+import { noteRoutingKey, spaceRoutingKey } from "../api/spaceApi";
 import {
   HEARTBEAT_DEAD_MS,
   PARK_AFTER_HIDDEN_MS,
@@ -557,8 +555,17 @@ describe("SpacePushHub", () => {
   });
 
   it("reconnects at once with the new key and same collections when the space moved, then backs off if that fails", async () => {
+    noteRoutingKey("moving", KEY);
+    hub = new SpacePushHub({
+      url: (appId, key) => `ws://test/${appId}?key=${key}`,
+      open: (url) => {
+        const socket = new FakeSocket();
+        opened.push({ url, socket });
+        return socket;
+      },
+    });
     const subscription = hub.subscribe(
-      "app-1",
+      "moving",
       { revisionId: "r1", hidden: false },
       listenerLog().listener,
     );
@@ -567,13 +574,10 @@ describe("SpacePushHub", () => {
     first.open();
     first.receive({ type: "snapshot", collections: {} });
 
-    vi.mocked(noteRoutingKey).mockImplementationOnce((appId, key) => {
-      if (typeof key === "string") keys[appId] = key;
-    });
     first.drop(4409, KEY_B);
     await vi.advanceTimersByTimeAsync(500);
     expect(opened).toHaveLength(2);
-    expect(opened[1]?.url).toBe(`ws://test/app-1?key=${KEY_B}`);
+    expect(opened[1]?.url).toBe(`ws://test/moving?key=${KEY_B}`);
     const moved = lastSocket();
     moved.open();
     expect(moved.sent).toEqual([
@@ -581,7 +585,8 @@ describe("SpacePushHub", () => {
     ]);
 
     // The prompt reconnect failed before a snapshot: this drop follows the ordinary backoff.
-    moved.drop(4409);
+    moved.drop(4409, "invalid");
+    expect(spaceRoutingKey("moving")).toBe(KEY_B);
     await vi.advanceTimersByTimeAsync(500);
     expect(opened).toHaveLength(3);
     expect(moved.closes).toEqual([]);

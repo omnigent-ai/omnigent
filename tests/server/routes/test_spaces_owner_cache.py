@@ -2655,6 +2655,7 @@ def _published_sync(
     schema: dict | None = None,
     scopes: dict | None = None,
     html: str = "<main>Board</main>",
+    defaults: dict | None = None,
 ) -> dict:
     created = client.post("/v1/spaces", json={"name": "Board"}, headers=_as(ALICE))
     assert created.status_code == 201, created.text
@@ -2666,6 +2667,7 @@ def _published_sync(
             "sdk_version": 1,
             "capabilities": ["data.read", "data.write"],
             "collections": schema or _CARDS_SCHEMA,
+            "collection_defaults": defaults or {},
             "collection_scopes": scopes or {},
             "actions": [],
         },
@@ -2808,6 +2810,22 @@ def test_a_later_subscribe_replaces_the_set_and_is_answered_with_its_own_snapsho
     # The replaced set watches notes only, so the cards write is not pushed but the note is.
     assert pushed["type"] == "changed"
     assert list(pushed["changed"]) == ["notes"]
+
+
+def test_alternating_snapshots_skip_large_defaults(
+    stores: SimpleNamespace, tmp_path: Path
+) -> None:
+    from omnigent.spaces.service import _described_revisions
+
+    before = _described_revisions.held_bytes
+    defaults = {"cards": [{"id": f"card{i}", "value": {"title": "x" * 3800}} for i in range(500)]}
+    with _one_loop_client(stores, tmp_path, features="spaces,space_owner_cache") as client:
+        spaces = [_published_sync(client, defaults=defaults) for _ in range(2)]
+        assert _described_revisions.held_bytes - before < 100_000
+        for space in spaces * 2:
+            with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
+                socket.send_json(_subscribe(space))
+                assert socket.receive_json()["collections"]["cards"] == []
 
 
 def test_a_warm_subscribe_never_decodes_its_revision_s_frontend(
@@ -3585,8 +3603,13 @@ def test_a_socket_from_unknown_ownership_is_rechecked_when_the_space_is_acquired
     assert snapshot["collections"]["cards"] == [{"id": record["id"], "version": record["version"]}]
 
 
+@pytest.mark.parametrize("ending", ["expire", "revoke"])
 def test_a_grant_backed_socket_handshake_authenticates_off_the_event_loop(
-    stores: SimpleNamespace, tmp_path: Path, before_each_statement: Callable[[Any], None]
+    ending: str,
+    monkeypatch: pytest.MonkeyPatch,
+    stores: SimpleNamespace,
+    tmp_path: Path,
+    before_each_statement: Callable[[Any], None],
 ) -> None:
     # An OIDC token carrying a grant_id reads its revocation list from the database on
     # every check; the socket handshake must not run that read on the event loop.
@@ -3684,8 +3707,36 @@ def test_a_grant_backed_socket_handshake_authenticates_off_the_event_loop(
             socket.send_json(_subscribe(space))
             assert socket.receive_json()["type"] == "snapshot"
 
+            assert sql_threads and all(thread != loop_thread for thread in sql_threads)
+            from omnigent.server.oidc import mint_session_token
+
+            token = mint_session_token(ALICE, secret, 7 * 86400, "oidc")
+            if ending == "revoke":
+                revoked = client.post("/oauth/revoke", data={"refresh_token": refresh})
+                assert revoked.status_code == 200
+            else:
+                from datetime import datetime, timedelta
+
+                class Later(datetime):
+                    @classmethod
+                    def now(cls, tz: Any = None) -> datetime:
+                        return datetime.now(tz) + timedelta(days=2)
+
+                monkeypatch.setattr(jwt.api_jwt, "datetime", Later)
+            sql_threads.clear()
+            changed = client.post(
+                f"/v1/spaces/{space['id']}/rpc",
+                json=_rpc(space, "create", value={"title": "After"}, operation_id="after"),
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            assert changed.status_code == 200, changed.text
+            assert socket.receive_json()["type"] == "revoked"
+            with pytest.raises(WebSocketDisconnect) as closed:
+                socket.receive_json()
+            assert closed.value.code == 4403
+
     assert sql_threads
-    # The grant's revocation read ran, and not on the loop the socket is served from.
+    # The write and delivery checks also stay off the loop.
     assert all(thread != loop_thread for thread in sql_threads)
 
 
@@ -4735,8 +4786,6 @@ def test_a_socket_being_denied_pins_no_stream_capacity(
     # slot, so with the space's socket cap at one the owner's subscription still gets through,
     # and the slot is still free once it is refused. An account with no access to any real space
     # cannot exhaust the process-wide tables with arbitrary IDs either.
-    grants = SpaceGrantStore(stores.db_uri)
-    grouped = SimpleNamespace(**{**vars(stores), "permissions": grants})
     unreachable = {"id": "c" * 32, "published_revision": "unused"}
     armed, authorizing, release = threading.Event(), threading.Event(), threading.Event()
     real_open = io.open
@@ -4753,7 +4802,7 @@ def test_a_socket_being_denied_pins_no_stream_capacity(
 
     monkeypatch.setattr(io, "open", held_record_read)
     monkeypatch.setenv("OMNIGENT_SPACES_MAX_SOCKETS_PER_SPACE", "1")
-    with _one_loop_client(grouped, tmp_path, features="spaces,space_owner_cache") as client:
+    with _one_loop_client(stores, tmp_path, features="spaces,space_owner_cache") as client:
         space = _published_sync(client)  # ALICE's private space; BOB holds no grant
         armed.set()
         with pytest.raises(WebSocketDisconnect) as denied:
