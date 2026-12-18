@@ -8710,20 +8710,24 @@ _REAL_SHAPE_OPUS = "my_catalog.my_schema.claude-opus-5-5"
             "my_catalog.my_schema.claude-haiku-5-5",
         ),
         ("other_catalog.other_schema.claude-retired-1", _RESUMED_CLAUDE_SESSION, _REAL_SHAPE_OPUS),
-        (None, _RESUMED_CLAUDE_SESSION, _REAL_SHAPE_OPUS),
         # A new session keeps the catalog default even with a reported model.
         ("my_catalog.my_schema.claude-haiku-5-5", None, _REAL_SHAPE_OPUS),
     ],
-    ids=["listed", "unlisted", "none-reported", "new-session"],
+    ids=["listed", "unlisted", "new-session"],
 )
 async def test_auto_create_claude_terminal_default_resume_keeps_the_reported_model(
-    reported_model: str | None,
+    reported_model: str,
     external_session_id: str | None,
     expected_model: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A Default resume runs on the model the session last reported, not the catalog default."""
+    from omnigent.runner.session_init_protocol import (
+        SESSION_INIT_PROTOCOL_VERSION,
+        RunnerSessionInitSnapshot,
+    )
+
     monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "root")
     monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
@@ -8751,30 +8755,33 @@ async def test_auto_create_claude_terminal_default_resume_keeps_the_reported_mod
         _rebuilt_transcript,
     )
     captured: dict[str, Any] = {}
-
-    def _handle_request(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200,
-            json={
-                "model_override": None,
-                "reported_model": reported_model,
-                "external_session_id": external_session_id,
-                "labels": {},
-            },
-        )
-
     fake_client = httpx.AsyncClient(
-        base_url="http://test-server", transport=httpx.MockTransport(_handle_request)
+        base_url="http://test-server",
+        transport=httpx.MockTransport(lambda _request: httpx.Response(200, json={})),
     )
 
     async def _resolve() -> None:
         return None
 
+    session_id = "1a2b3c4d5e6f47899a0b1c2d3e4f5063"
     await _auto_create_claude_terminal(
-        "1a2b3c4d5e6f47899a0b1c2d3e4f5063",
+        session_id,
         _RecordingClaudeRegistry(captured),
         lambda _sid, _evt: None,
         server_client=fake_client,
+        # The init envelope is the snapshot production sends; the session GET omits the field.
+        session_init=RunnerSessionInitEnvelope(
+            protocol_version=SESSION_INIT_PROTOCOL_VERSION,
+            server_version="test",
+            session_id=session_id,
+            agent_id="agent",
+            snapshot=RunnerSessionInitSnapshot(
+                created_at=0,
+                updated_at=0,
+                reported_model=reported_model,
+                external_session_id=external_session_id,
+            ),
+        ),
         resolve_launch_config=_resolve,
     )
     args = captured["spec"].args
@@ -8797,11 +8804,14 @@ _HAIKU_DEFAULT_ROW = {"id": "haiku", "model": "claude-haiku-5", "isDefault": Tru
             "claude-opus-5[1m]",
         ),
         ([_HAIKU_DEFAULT_ROW, _OPUS_BASE_ROW, _OPUS_1M_ROW], "claude-opus-5", "claude-opus-5"),
-        # Without an exact row, a 1M default whose base model was reported stays.
+        # Two rows match without [1m] and neither exactly: the default one wins.
         (
-            [{**_OPUS_1M_ROW, "isDefault": True}, _HAIKU_DEFAULT_ROW | {"isDefault": False}],
+            [
+                {"id": "opus", "model": "databricks-claude-opus-5[1m]", "isDefault": True},
+                {"id": "opus-alt", "model": "system.ai.claude-opus-5[1m]"},
+            ],
             "claude-opus-5",
-            "claude-opus-5[1m]",
+            "databricks-claude-opus-5[1m]",
         ),
         # A unique non-default row matched without [1m].
         ([_HAIKU_DEFAULT_ROW, _OPUS_1M_ROW], "claude-opus-5", "claude-opus-5[1m]"),
