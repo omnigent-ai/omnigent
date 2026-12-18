@@ -66,6 +66,11 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
+from omnigent.server.activity_observer import (
+    RunShellActivity,
+    UploadFileActivity,
+    stash_activity,
+)
 from omnigent.server.agent_session_scope import require_session_scope
 from omnigent.server.auth import (
     LEVEL_EDIT,
@@ -122,6 +127,7 @@ from omnigent.server.routes._sessions.common import (
 )
 from omnigent.server.routes._sessions.helpers import (
     FILE_CONTENT_CACHE_CONTROL,
+    _activity_http_status,
     _ancestor_session_ids,
     _attachment_disposition,
     _await_settled_managed_launch,
@@ -2856,7 +2862,22 @@ def register_resources_routes(
 
             # Joined as one unit so cancellation can't separate a stored file from
             # its resource event or release the quota lock before both are written.
-            return await await_joined(_store_and_announce(file_store, artifact_store))
+            resource = await await_joined(_store_and_announce(file_store, artifact_store))
+        # Initial files ride the create request, whose CreateSession activity covers them.
+        if not initial_input:
+            try:
+                stash_activity(
+                    UploadFileActivity(
+                        session_id=session_id,
+                        file_id=resource["id"],
+                        size_bytes=len(content),
+                        content_type=content_type,
+                        http_status=201,
+                    )
+                )
+            except Exception:
+                _logger.debug("activity: on_upload_file emit failed", exc_info=True)
+        return resource
 
     async def _upload_initial_file(
         request: Request, session_id: str, file: UploadFile
@@ -4260,16 +4281,49 @@ def register_resources_routes(
             f"/v1/sessions/{session_id}/resources/environments"
             f"/{_runner_environment_segment(environment_id)}/shell"
         )
-        return await _proxy_fs_response(
-            session_id,
-            "POST",
-            path,
-            body,
-            request=request,
-            required_level=LEVEL_OWNER,
-            environment_id=environment_id,
-            publish_invalidation=False,
-        )
+        # Command text is user or agent content and is not recorded: only its size
+        # and the request outcome. The exit code is not parsed, so ``succeeded``
+        # reflects the request, not the command's exit status.
+        command = body.get("command") if isinstance(body, dict) else None
+        command_size = len(command) if isinstance(command, str) else 0
+        try:
+            shell_result = await _proxy_fs_response(
+                session_id,
+                "POST",
+                path,
+                body,
+                request=request,
+                required_level=LEVEL_OWNER,
+                environment_id=environment_id,
+                publish_invalidation=False,
+            )
+        except Exception as exc:
+            try:
+                stash_activity(
+                    RunShellActivity(
+                        session_id=session_id,
+                        environment_id=environment_id,
+                        command_byte_size=command_size,
+                        succeeded=False,
+                        http_status=_activity_http_status(exc),
+                    )
+                )
+            except Exception:
+                _logger.debug("activity: on_run_shell emit failed", exc_info=True)
+            raise
+        try:
+            stash_activity(
+                RunShellActivity(
+                    session_id=session_id,
+                    environment_id=environment_id,
+                    command_byte_size=command_size,
+                    succeeded=True,
+                    http_status=200,
+                )
+            )
+        except Exception:
+            _logger.debug("activity: on_run_shell emit failed", exc_info=True)
+        return shell_result
 
     # ── Pull requests (stored on the server) ──────────────────────
     # The server owns which PRs belong to a session. The runner or host fetches

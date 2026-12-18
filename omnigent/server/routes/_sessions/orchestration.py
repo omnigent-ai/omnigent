@@ -338,6 +338,7 @@ from omnigent.server.routes._sessions.helpers import (
     _delete_stored_session_bundle_after_failure,
     _devin_subagent_labels_from_body,
     _emit_server_routing_decision,
+    _emit_turn_completion,
     _error_item_from_sse,
     _extract_claude_native_runner_failure,
     _extract_persistent_item_from_sse,
@@ -11789,6 +11790,12 @@ async def _relay_runner_stream_once(
     # Wall-clock time when the current turn's response.in_progress arrived,
     # used to compute per-turn latency in TurnEndEvent.
     _turn_start_s: float | None = None
+    # Activity-observer turn timing. Armed once by the first response.in_progress
+    # after a terminal and reset only at the terminal emit, so a multi-response
+    # turn is measured across all its responses. Native turns never arm them.
+    _activity_turn_started_s: float | None = None
+    _activity_first_token_s: float | None = None
+    _activity_tool_call_count = 0
     _logger.info(
         "Relay: connecting to runner GET /stream for session=%s",
         session_id,
@@ -12142,10 +12149,26 @@ async def _relay_runner_stream_once(
                     _prior_response_id = conversation_events.response_id
                     conversation_events.observe(event)
 
+                    # Turn timing and tool-call count for the activity observer.
+                    if _activity_turn_started_s is not None:
+                        if (
+                            evt_type == "response.output_text.delta"
+                            and _activity_first_token_s is None
+                        ):
+                            _activity_first_token_s = time.monotonic()
+                        elif (
+                            evt_type == "response.output_item.done"
+                            and isinstance(event.get("item"), dict)
+                            and event["item"].get("type") == "function_call"
+                        ):
+                            _activity_tool_call_count += 1
+
                     # Track the turn's response_id from lifecycle
                     # events so persisted items share one id.
                     if evt_type == "response.in_progress":
                         _turn_start_s = time.monotonic()
+                        if _activity_turn_started_s is None:
+                            _activity_turn_started_s = time.monotonic()
                         pending_subagent_return_id = None
                         resp_obj = event.get("response", {})
                         _rid = resp_obj.get("id")
@@ -12417,6 +12440,30 @@ async def _relay_runner_stream_once(
                         _latency_ms: float | None = None
                         if _turn_start_s is not None:
                             _latency_ms = (time.monotonic() - _turn_start_s) * 1000
+                        _activity_duration_ms: int | None = None
+                        _activity_ttft_ms: int | None = None
+                        _activity_tool_count: int | None = None
+                        if _activity_turn_started_s is not None:
+                            _activity_duration_ms = int(
+                                (time.monotonic() - _activity_turn_started_s) * 1000
+                            )
+                            if _activity_first_token_s is not None:
+                                _activity_ttft_ms = int(
+                                    (_activity_first_token_s - _activity_turn_started_s) * 1000
+                                )
+                            _activity_tool_count = _activity_tool_call_count
+                        await _emit_turn_completion(
+                            session_id,
+                            evt_type,
+                            event,
+                            conversation_store,
+                            duration_ms=_activity_duration_ms,
+                            time_to_first_token_ms=_activity_ttft_ms,
+                            tool_call_count=_activity_tool_count,
+                        )
+                        _activity_turn_started_s = None
+                        _activity_first_token_s = None
+                        _activity_tool_call_count = 0
                         _turn_start_s = None
                         _response = event.get("response")
                         _resp_usage = (

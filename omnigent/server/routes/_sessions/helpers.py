@@ -156,6 +156,12 @@ from omnigent.server._elicitation_registry import (
     _harness_pre_resolved_elicitations,
     _PreResolvedHarnessElicitation,
 )
+from omnigent.server.activity_observer import (
+    CreateSessionActivity,
+    SetSessionModelActivity,
+    get_activity_observer,
+    stash_activity,
+)
 from omnigent.server.agent_session_scope import require_session_scope
 from omnigent.server.auth import (
     LEVEL_OWNER,
@@ -2638,6 +2644,163 @@ def _resolve_harness_impl(
         OmnigentError,
     ):
         return None
+
+
+def _activity_http_status(exc: BaseException) -> int:
+    """HTTP status for a failed operation: ``OmnigentError.http_status``, else 500."""
+    return getattr(exc, "http_status", 500)
+
+
+def _emit_create_session(
+    *,
+    session_id: str,
+    conv: Conversation | None,
+    is_fork: bool,
+    agent_source: str | None,
+    http_status: int,
+    host_type: str | None = None,
+    has_git_workspace: bool = False,
+    num_initial_items: int = 0,
+    cost_control_mode_override: str | None = None,
+    has_host: bool = False,
+) -> None:
+    """Best-effort CreateSession activity emit for the json, multipart and fork
+    create paths. Never raises. Conversation-derived fields come from ``conv``;
+    request-derived fields are passed by the caller. On the failure path ``conv``
+    is ``None`` and ``session_id`` is empty."""
+    if get_activity_observer() is None:
+        return
+    try:
+        stash_activity(
+            CreateSessionActivity(
+                session_id=session_id,
+                agent_id=conv.agent_id if conv is not None else None,
+                is_fork=is_fork,
+                agent_source=agent_source,
+                harness=_resolve_harness(conv) if conv is not None else None,
+                is_sub_agent=conv is not None and conv.kind == "sub_agent",
+                parent_session_id=conv.parent_conversation_id if conv is not None else None,
+                root_conversation_id=conv.root_conversation_id if conv is not None else None,
+                host_type=host_type,
+                has_git_workspace=has_git_workspace,
+                num_initial_items=num_initial_items,
+                cost_control_mode_override=cost_control_mode_override,
+                has_host=has_host,
+                http_status=http_status,
+            )
+        )
+    except Exception:  # noqa: BLE001 - activity logging must never break the request
+        _logger.debug("activity: on_create_session emit failed", exc_info=True)
+
+
+def _emit_rewound_session(
+    *, session_id: str, conv: Conversation | None, host_registry: Any
+) -> None:
+    """CreateSession activity for a ``/rewind`` fork, which skips the fork route's emit.
+
+    The rewound session keeps its source's placement, so ``host_type`` reflects
+    that host: "managed" while a server-provisioned host holds it, otherwise "external".
+    ``conv`` is ``None`` when the rewound session could not be read. Never raises.
+    """
+    if get_activity_observer() is None:
+        return
+    from omnigent.server.sharing_settings import host_is_managed_sandbox
+
+    host_id = conv.host_id if conv is not None else None
+    try:
+        managed = host_is_managed_sandbox(host_registry, host_id)
+    except Exception:  # noqa: BLE001 - activity logging must never break the request
+        _logger.debug("activity: rewound session host lookup failed", exc_info=True)
+        managed = False
+    _emit_create_session(
+        session_id=session_id,
+        conv=conv,
+        is_fork=True,
+        agent_source=None,
+        host_type="managed" if managed else "external",
+        has_host=host_id is not None,
+        http_status=200,
+    )
+
+
+def _emit_set_session_model(
+    *,
+    session_id: str,
+    prev_conv: Conversation | None,
+    change: str,
+    model: str | None,
+    silent: bool,
+    http_status: int,
+) -> None:
+    """Best-effort SetSessionModel activity emit from the model-change PATCH.
+
+    The caller emits only for an explicit, non-silent model change. ``prev_conv``
+    is the pre-update row: its ``model_override`` is the model switched away from.
+    Never raises.
+    """
+    if get_activity_observer() is None:
+        return
+    try:
+        stash_activity(
+            SetSessionModelActivity(
+                session_id=session_id,
+                root_conversation_id=(
+                    prev_conv.root_conversation_id if prev_conv is not None else None
+                ),
+                is_sub_agent=prev_conv is not None and prev_conv.kind == "sub_agent",
+                change=change,
+                model=model,
+                previous_model=prev_conv.model_override if prev_conv is not None else None,
+                created_with_smart_routing=(
+                    prev_conv is not None and prev_conv.cost_control_mode_override == "on"
+                ),
+                silent=silent,
+                http_status=http_status,
+            )
+        )
+    except Exception:  # noqa: BLE001 - activity logging must never break the request
+        _logger.debug("activity: on_set_session_model emit failed", exc_info=True)
+
+
+async def _emit_turn_completion(
+    session_id: str,
+    evt_type: str,
+    event: object,
+    conversation_store: ConversationStore,
+    *,
+    duration_ms: int | None = None,
+    time_to_first_token_ms: int | None = None,
+    tool_call_count: int | None = None,
+) -> None:
+    """Hand a terminal turn event to the activity observer. Never raises.
+
+    Does nothing, and reads nothing, when no observer is installed. Timing comes
+    from the relay's response-stream timers; ``None`` means the turn did not arm
+    them, so the value is unknown rather than 0.
+    """
+    observer = get_activity_observer()
+    if observer is None:
+        return
+    try:
+        conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        observer.on_turn_completion(
+            session_id,
+            evt_type,
+            event,
+            conv,
+            duration_ms=duration_ms,
+            time_to_first_token_ms=time_to_first_token_ms,
+            tool_call_count=tool_call_count,
+        )
+    except Exception as exc:  # noqa: BLE001 - activity logging must never break the relay
+        _logger.warning("activity: on_turn_completion emit failed: %s", type(exc).__name__)
+        # Guarded: an observer's attribute access may itself raise.
+        try:
+            on_emit_failed = getattr(observer, "on_activity_emit_failed", None)
+            if on_emit_failed is not None:
+                on_emit_failed("turn_completion", type(exc))
+        except Exception:  # noqa: BLE001
+            _logger.debug("activity: on_activity_emit_failed failed", exc_info=True)
 
 
 def _validated_harness_override(value: str | None, agent: Agent) -> str | None:
@@ -14090,6 +14253,7 @@ __all__ = [
     "_NativeTerminalEnsureOutcome",
     "_RunnerForwardResult",
     "_SessionEventDispatchResult",
+    "_activity_http_status",
     "_add_model_usage_delta",
     "_agent_carries_cursor_fork_history",
     "_agent_carries_native_fork_history",
@@ -14143,7 +14307,11 @@ __all__ = [
     "_discovery_key",
     "_dispatch_skill_slash_command_to_runner",
     "_drop_claude_launch_args_from_another_host",
+    "_emit_create_session",
+    "_emit_rewound_session",
     "_emit_server_routing_decision",
+    "_emit_set_session_model",
+    "_emit_turn_completion",
     "_error_item_from_sse",
     "_evaluate_output_policy",
     "_extract_assistant_text_from_event",

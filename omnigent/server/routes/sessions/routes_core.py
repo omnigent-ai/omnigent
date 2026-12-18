@@ -109,6 +109,7 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
+from omnigent.server.activity_observer import get_activity_observer
 from omnigent.server.agent_session_scope import (
     agent_scope_enabled,
     require_session_scope,
@@ -199,6 +200,7 @@ from omnigent.server.routes._sessions.common import (
 from omnigent.server.routes._sessions.helpers import (
     _TUI_INJECT_FORWARD_TIMEOUT_S,
     SessionLiveness,
+    _activity_http_status,
     _agent_carries_cursor_fork_history,
     _agent_carries_native_fork_history,
     _agent_forks_opencode_native_session,
@@ -209,6 +211,9 @@ from omnigent.server.routes._sessions.helpers import (
     _create_session_worktree,
     _delete_stored_session_bundle_after_failure,
     _discovery_key,
+    _emit_create_session,
+    _emit_rewound_session,
+    _emit_set_session_model,
     _enforce_filesystem_attachment_policy,
     _filesystem_attachment_in_history,
     _forward_session_change_to_runner,
@@ -2066,7 +2071,39 @@ def register_core_routes(
         # the request ends, before an outliving create can finish reading them.
         form = await request.form(max_files=21) if content_type == "multipart/form-data" else None
         if form is not None and (form.get("bundle") is not None or "initial_files" not in form):
-            result = await _create_bundled_session_from_multipart(request, user_id)
+            try:
+                result = await _create_bundled_session_from_multipart(request, user_id)
+            except Exception as _exc:
+                # host_type stays unset: a failed create bound no host, and a top-level
+                # attempt cannot be told apart from a sub-agent one here.
+                _emit_create_session(
+                    session_id="",
+                    conv=None,
+                    is_fork=False,
+                    agent_source="bundled",
+                    http_status=_activity_http_status(_exc),
+                )
+                raise
+            # Emitted only after the create and its owner-grant, announce and launch
+            # tail succeed. A top-level bundled create is "external"; a bundled
+            # sub-agent inherits its parent's host, which is not resolved here.
+            _bundled_conv = (
+                await asyncio.to_thread(conversation_store.get_conversation, result.session_id)
+                if get_activity_observer() is not None
+                else None
+            )
+            _emit_create_session(
+                session_id=result.session_id,
+                conv=_bundled_conv,
+                is_fork=False,
+                agent_source="bundled",
+                host_type=(
+                    "external"
+                    if _bundled_conv is not None and _bundled_conv.kind != "sub_agent"
+                    else None
+                ),
+                http_status=201,
+            )
             # Surface the freshly-minted session id (the request path has no
             # {session_id} on create); the middleware promotes a bag session_id
             # to the audit row's session_id column.
@@ -2401,45 +2438,65 @@ def register_core_routes(
                 undo_cancelled=body.parent_session_id is not None or role_session is not None
             ) as unreturned:
                 unreturned.run_delete_hooks = role_session is None
-                resp, conv, resolved_body = await _create_session_from_existing_agent(
-                    conversation_store,
-                    agent_store,
-                    runner_router,
-                    body,
-                    request,
-                    agent_cache=agent_cache,
-                    user_id=user_id,
-                    permission_store=permission_store,
-                    liveness_lookup=liveness_lookup,
-                    file_store=file_store,
-                    artifact_store=artifact_store,
-                    background_title_coordinator=background_title_coordinator,
-                    project_store=project_store,
-                    created_by_session_id=source.id if source is not None else None,
-                    created_by_project_id=(
-                        running_task.project_id
-                        if running_task is not None
-                        else source.project_id
-                        if source is not None
-                        else None
-                    ),
-                    created_by_scheduled_task_id=(
-                        source.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY)
-                        if source is not None
-                        else None
-                    ),
-                    created_by=source,
-                    launched_by_scheduled_task_id=(
-                        launching_task.id if launching_task is not None else None
-                    ),
-                    mute_launched_session=launching_task is not None
-                    and not launching_task.notifications,
-                    on_persisted=unreturned.persisted,
-                    identity_source_session_id=identity_source,
-                    continuation=continuation,
-                    level_cap=level_cap,
-                    role_session=role_session,
-                )
+                try:
+                    resp, conv, resolved_body = await _create_session_from_existing_agent(
+                        conversation_store,
+                        agent_store,
+                        runner_router,
+                        body,
+                        request,
+                        agent_cache=agent_cache,
+                        user_id=user_id,
+                        permission_store=permission_store,
+                        liveness_lookup=liveness_lookup,
+                        file_store=file_store,
+                        artifact_store=artifact_store,
+                        background_title_coordinator=background_title_coordinator,
+                        project_store=project_store,
+                        created_by_session_id=source.id if source is not None else None,
+                        created_by_project_id=(
+                            running_task.project_id
+                            if running_task is not None
+                            else source.project_id
+                            if source is not None
+                            else None
+                        ),
+                        created_by_scheduled_task_id=(
+                            source.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY)
+                            if source is not None
+                            else None
+                        ),
+                        created_by=source,
+                        launched_by_scheduled_task_id=(
+                            launching_task.id if launching_task is not None else None
+                        ),
+                        mute_launched_session=launching_task is not None
+                        and not launching_task.notifications,
+                        on_persisted=unreturned.persisted,
+                        identity_source_session_id=identity_source,
+                        continuation=continuation,
+                        level_cap=level_cap,
+                        role_session=role_session,
+                    )
+                except IdentitySessionTaken:
+                    # Not a failed create: the handler below returns the winning session.
+                    raise
+                except Exception as _exc:
+                    _emit_create_session(
+                        session_id="",
+                        conv=None,
+                        is_fork=False,
+                        agent_source="existing",
+                        # A sub-agent create (parent_session_id set) inherits its parent's
+                        # host, which is not determined here, so host_type stays unset.
+                        host_type=None if body.parent_session_id is not None else body.host_type,
+                        has_git_workspace=body.git is not None,
+                        num_initial_items=len(body.initial_items or []),
+                        cost_control_mode_override=body.cost_control_mode_override,
+                        has_host=body.host_id is not None or body.host_type == "managed",
+                        http_status=_activity_http_status(_exc),
+                    )
+                    raise
                 # Notify the runner about the new session so it can resolve
                 # the spec and cache sub_agent_name before the first turn.
                 # Without this, the runner doesn't know this session exists
@@ -2700,6 +2757,21 @@ def register_core_routes(
                     project_families, conversation_store, permission_store, [conv], user_id
                 )
                 resp.family = families.get(conv.id)
+            # Emitted once the create and its synchronous tail (owner grant, host
+            # config validation, host launch) have succeeded. A raise in the tail skips
+            # this emit.
+            _emit_create_session(
+                session_id=resp.id,
+                conv=conv,
+                is_fork=False,
+                agent_source="existing",
+                host_type=None if body.parent_session_id is not None else body.host_type,
+                has_git_workspace=body.git is not None,
+                num_initial_items=len(body.initial_items or []),
+                cost_control_mode_override=body.cost_control_mode_override,
+                has_host=body.host_id is not None or body.host_type == "managed",
+                http_status=201,
+            )
             add_audit_attrs(session_id=resp.id, agent=resp.agent_id)
             if role_session is not None:
                 ready = await to_thread_joined(
@@ -5978,6 +6050,17 @@ def register_core_routes(
                     updated.model_override,
                     conversation_store,
                 )
+            # Adoption telemetry for an explicit, non-silent model change. ``conv`` is
+            # the pre-update row. The router's own pin and bind-time auto-applies write
+            # the store directly and never reach this route.
+            _emit_set_session_model(
+                session_id=session_id,
+                prev_conv=conv,
+                change="cleared" if clear_model else "set",
+                model=None if clear_model else updated.model_override,
+                silent=body.silent,
+                http_status=200,
+            )
         if requested_codex_collaboration_mode is not None and live_forward:
             _codex_plan_enabled = _codex_plan_mode_enabled(requested_codex_collaboration_mode)
             _runner_result = await _forward_session_change_to_runner(
@@ -8036,7 +8119,7 @@ def register_core_routes(
                 extra={"session_id": conv.id},
             )
             attachments = []
-        return SessionRewindResponse(
+        response = SessionRewindResponse(
             session_id=new_session_id,
             prompt="\n".join(
                 part["text"]
@@ -8047,6 +8130,21 @@ def register_core_routes(
             attachments_incomplete=len(attachments)
             < sum(part.get("type") in ("input_file", "input_image") for part in prompt.content),
         )
+        # A rewind forks without the fork route's emit, so record the new session here.
+        rewound = None
+        if get_activity_observer() is not None:
+            try:
+                rewound = await asyncio.to_thread(
+                    conversation_store.get_conversation, new_session_id
+                )
+            except Exception:
+                _logger.debug("activity: rewound session lookup failed", exc_info=True)
+        _emit_rewound_session(
+            session_id=new_session_id,
+            conv=rewound,
+            host_registry=getattr(request.app.state, "host_registry", None),
+        )
+        return response
 
     def _user_prompt_in_history(session_id: str, prompt: str) -> bool:
         """
