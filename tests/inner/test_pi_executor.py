@@ -2467,25 +2467,6 @@ def test_gateway_rejects_invalid_refresh_interval(interval):
         PiExecutor(pi_path="/usr/bin/pi", gateway_auth_refresh_interval_ms=interval)
 
 
-@pytest.mark.posix_only
-async def test_gateway_helper_failure_is_bounded_and_redacted(monkeypatch, tmp_path):
-    from omnigent.inner import _proc, pi_executor
-
-    pid_file = tmp_path / "child.pid"
-    monkeypatch.setattr(pi_executor, "_GATEWAY_AUTH_TIMEOUT_S", 0.5)
-    started = time.monotonic()
-    with pytest.raises(OSError, match="timed out"):
-        await pi_executor._fetch_shell_command_token(
-            f"sleep 30 & echo $! > '{pid_file}'; printf tok"
-        )
-    assert time.monotonic() - started < 5.0
-    child_pid = int(pid_file.read_text(encoding="utf-8").strip())
-    deadline = time.monotonic() + 2.0
-    while _proc.process_alive(child_pid) and time.monotonic() < deadline:
-        await asyncio.sleep(0.05)
-    assert not _proc.process_alive(child_pid)
-
-
 async def test_gateway_refresh_before_turn_outlasts_the_bridge_deadline(monkeypatch):
     # A helper slower than Pi's bridge budget (a host busy starting other agents)
     # must not fail the turn: the refresh before Pi starts has no Pi deadline.

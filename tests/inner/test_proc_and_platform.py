@@ -1132,10 +1132,62 @@ async def test_pi_gateway_auth_helper_runs_and_kills_tree_cross_platform(
                 == "tok-from-bearer"
             )
 
+    if _platform.IS_POSIX:
+        stderr_child_pid_file = tmp_path / "stderr_child.pid"
+        try:
+            assert (
+                await pi_executor._fetch_shell_command_token(
+                    f"sleep 2 >/dev/null & echo $! > '{stderr_child_pid_file}'; "
+                    "printf review-token",
+                    timeout_s=0.5,
+                )
+                == "review-token"
+            )
+        finally:
+            if stderr_child_pid_file.exists():
+                stderr_pid = int(stderr_child_pid_file.read_text(encoding="utf-8").strip())
+                if _proc.process_alive(stderr_pid):
+                    with contextlib.suppress(psutil.Error, OSError):
+                        psutil.Process(stderr_pid).kill()
+
     py = f'"{sys.executable}"'
     assert (
         await pi_executor._fetch_shell_command_token(f"{py} -c \"print('tok-123')\"") == "tok-123"
     )
+
+    async def _assert_cancel_kills_descendant(pid_path: Path) -> None:
+        task = asyncio.create_task(
+            pi_executor._fetch_shell_command_token(
+                f'{py} -c "import pathlib, subprocess, sys; '
+                "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+                f"pathlib.Path('{pid_path.as_posix()}').write_text("
+                "str(p.pid), encoding='utf-8')\"",
+                timeout_s=10.0,
+            )
+        )
+        try:
+            wait_deadline = time.monotonic() + 5.0
+            while not pid_path.exists() and time.monotonic() < wait_deadline:
+                await asyncio.sleep(0.05)
+            assert pid_path.exists()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            cancelled_pid = int(pid_path.read_text(encoding="utf-8").strip())
+            kill_deadline = time.monotonic() + 2.0
+            while _proc.process_alive(cancelled_pid) and time.monotonic() < kill_deadline:
+                await asyncio.sleep(0.05)
+            assert not _proc.process_alive(cancelled_pid)
+        finally:
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+            if pid_path.exists():
+                cancelled_pid = int(pid_path.read_text(encoding="utf-8").strip())
+                if _proc.process_alive(cancelled_pid):
+                    with contextlib.suppress(psutil.Error, OSError):
+                        psutil.Process(cancelled_pid).kill()
 
     if _platform.IS_WINDOWS:
         with monkeypatch.context() as no_sh:
@@ -1144,6 +1196,9 @@ async def test_pi_gateway_auth_helper_runs_and_kills_tree_cross_platform(
                 await pi_executor._fetch_shell_command_token(f"{py} -c \"print('tok-cmd')\"")
                 == "tok-cmd"
             )
+            await _assert_cancel_kills_descendant(tmp_path / "cmd_cancel_child.pid")
+    else:
+        await _assert_cancel_kills_descendant(tmp_path / "posix_cancel_child.pid")
 
     with pytest.raises(OSError, match="command failed") as failed:
         await pi_executor._fetch_shell_command_token(
@@ -1157,20 +1212,27 @@ async def test_pi_gateway_auth_helper_runs_and_kills_tree_cross_platform(
 
     pid_file = tmp_path / "grandchild.pid"
     started = time.monotonic()
-    with pytest.raises(OSError, match="timed out"):
-        await pi_executor._fetch_shell_command_token(
-            f'{py} -c "import pathlib, subprocess, sys, time; '
-            "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
-            f"pathlib.Path('{pid_file.as_posix()}').write_text(str(p.pid), encoding='utf-8'); "
-            'time.sleep(30)"',
-            timeout_s=1.5,
-        )
-    assert time.monotonic() - started < 10.0
-    grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
-    deadline = time.monotonic() + 2.0
-    while _proc.process_alive(grandchild_pid) and time.monotonic() < deadline:
-        await asyncio.sleep(0.05)
-    assert not _proc.process_alive(grandchild_pid)
+    try:
+        with pytest.raises(OSError, match="timed out"):
+            await pi_executor._fetch_shell_command_token(
+                f'{py} -c "import pathlib, subprocess, sys, time; '
+                "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+                f"pathlib.Path('{pid_file.as_posix()}').write_text(str(p.pid), encoding='utf-8'); "
+                'time.sleep(30)"',
+                timeout_s=1.5,
+            )
+        assert time.monotonic() - started < 10.0
+        grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        deadline = time.monotonic() + 2.0
+        while _proc.process_alive(grandchild_pid) and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+        assert not _proc.process_alive(grandchild_pid)
+    finally:
+        if pid_file.exists():
+            grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            if _proc.process_alive(grandchild_pid):
+                with contextlib.suppress(psutil.Error, OSError):
+                    psutil.Process(grandchild_pid).kill()
 
     exited_pid_file = tmp_path / "exited_parent_child.pid"
     started = time.monotonic()

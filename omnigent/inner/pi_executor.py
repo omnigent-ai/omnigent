@@ -204,7 +204,7 @@ async def _fetch_shell_command_token(command: str, *, timeout_s: float | None = 
     sh_path = shutil.which("sh") if IS_WINDOWS else "sh"
     if sh_path is not None:
         process = await asyncio.create_subprocess_exec(
-            *pipe_supervised_command(sh_path, "-c", command),
+            *pipe_supervised_command(sh_path, "-c", command, discard_stderr=True),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
             **spawn_kwargs(),
