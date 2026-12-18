@@ -329,6 +329,8 @@ def test_the_lead_gets_the_offer_only_with_spaces_on_and_no_other_editors() -> N
     assert for_session(LEAD, router_id=None, spaces_on=True, project_shared=True) == base
     offered = for_session(LEAD, router_id=None, spaces_on=True, project_shared=False)
     assert offered == f"{LEAD_SKILL}\n\n{OFFERED_TEXT}\n\n{DEFAULT_HELPERS}"
+    assert "`references/project-overview-page.html`" in offered
+    assert "references/project-overview-page.html" not in LINKED_TEXT
     # What the Lead must do, checked apart from the helper that writes it.
     for rule in (
         "`sys_space_list` before creating one",
@@ -336,10 +338,8 @@ def test_the_lead_gets_the_offer_only_with_spaces_on_and_no_other_editors() -> N
         "Don't copy ticket data",
         "ask the owner to link it",
         "**Home space**",
-        "`references/project-overview-page.html`",
     ):
         assert rule in offered, rule
-    assert "references/project-overview-page.html" not in LINKED_TEXT
 
 
 def test_a_stored_home_space_id_selects_the_keep_current_text() -> None:
