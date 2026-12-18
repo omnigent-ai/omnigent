@@ -73,6 +73,7 @@ interface RendererRecord {
   disposed: boolean;
   contextLost: boolean;
   clearColor?: number;
+  statusAtFirstRender?: boolean;
 }
 let lastRenderer: RendererRecord | null = null;
 
@@ -214,7 +215,12 @@ vi.mock("three", () => {
     setClearColor(color: number) {
       this.record.clearColor = color;
     }
-    render() {}
+    render() {
+      // Whether the loading status was still in the DOM when the first frame drew.
+      if (this.record.statusAtFirstRender === undefined) {
+        this.record.statusAtFirstRender = document.querySelector('[role="status"]') !== null;
+      }
+    }
     dispose() {
       this.record.disposed = true;
     }
@@ -592,6 +598,133 @@ describe("ModelViewer async cleanup", () => {
     expect(fetchSignals[0].aborted).toBe(true);
     expect(fetchSignals[1].aborted).toBe(false);
     await waitFor(() => expect(parseCalls).toContain("stl"));
+  });
+});
+
+// Guards the loading status: it covers the blank pane until the first frame,
+// and every exit (error, refusal, switch) hands over without leaving it up.
+describe("ModelViewer loading state", () => {
+  const heldDownload = () => new Promise<ArrayBuffer>(() => {});
+
+  it("shows a loading status while the model is still downloading", () => {
+    fetchWorkspaceFileBytesMock.mockImplementation(heldDownload);
+    render(
+      <ModelViewer data={makeData({ truncated: true })} path="big.stl" conversationId="conv_1" />,
+    );
+
+    expect(screen.getByLabelText("3D preview of big.stl").querySelector("canvas")).toBeNull();
+    expect(screen.queryByText(/Unable to render 3D model|preview limit/)).toBeNull();
+    expect(screen.getByRole("status")).toHaveTextContent("Preparing model…");
+  });
+
+  it("keeps the status up for the first frame, then clears it", async () => {
+    render(<ModelViewer data={makeData()} path="part.stl" conversationId="conv_1" />);
+    expect(screen.getByRole("status")).toHaveTextContent("Preparing model…");
+
+    await waitFor(() => expect(lastRenderer?.statusAtFirstRender).toBe(true));
+    await waitFor(() => expect(screen.queryByRole("status")).toBeNull());
+    expect(screen.getByLabelText("3D preview of part.stl").querySelector("canvas")).not.toBeNull();
+  });
+
+  it("shows the status again when the next model starts loading", async () => {
+    const { rerender } = render(
+      <ModelViewer data={makeData()} path="part.stl" conversationId="conv_1" />,
+    );
+    await waitFor(() => expect(screen.queryByRole("status")).toBeNull());
+
+    fetchWorkspaceFileBytesMock.mockImplementation(heldDownload);
+    rerender(
+      <ModelViewer
+        data={makeData({ path: "next.stl", truncated: true })}
+        path="next.stl"
+        conversationId="conv_1"
+      />,
+    );
+
+    expect(screen.getByLabelText("3D preview of next.stl").querySelector("canvas")).toBeNull();
+    expect(screen.getByRole("status")).toHaveTextContent("Preparing model…");
+  });
+
+  it("does not let a switched-away load clear the next model's status", async () => {
+    let finishOld: ((bytes: ArrayBuffer) => void) | undefined;
+    fetchWorkspaceFileBytesMock.mockImplementation((_conversationId: string, path: string) =>
+      path === "old.stl"
+        ? new Promise<ArrayBuffer>((resolve) => {
+            finishOld = resolve;
+          })
+        : heldDownload(),
+    );
+    const { rerender } = render(
+      <ModelViewer data={makeData({ truncated: true })} path="old.stl" conversationId="conv_1" />,
+    );
+    await waitFor(() => expect(finishOld).toBeDefined());
+    rerender(
+      <ModelViewer
+        data={makeData({ path: "new.stl", truncated: true })}
+        path="new.stl"
+        conversationId="conv_1"
+      />,
+    );
+
+    // The old download lands late; it must neither draw nor end the new load's status.
+    await act(async () => {
+      finishOld?.(new ArrayBuffer(8));
+      await Promise.resolve();
+    });
+
+    expect(screen.getByRole("status")).toHaveTextContent("Preparing model…");
+    expect(lastRenderer).toBeNull();
+  });
+
+  it.each([
+    [
+      "a failed parse",
+      () => {
+        behavior.mode = "throw";
+        return makeData();
+      },
+      "part.stl",
+      /Unable to render 3D model/,
+    ],
+    [
+      "a failed download",
+      () => {
+        fetchWorkspaceFileBytesMock.mockRejectedValue(new Error("404 Not Found"));
+        return makeData({ truncated: true });
+      },
+      "part.stl",
+      /Unable to render 3D model/,
+    ],
+    [
+      "the 256 MiB limit",
+      () => {
+        const error = new Error("Workspace file exceeds the 256 MiB preview limit.");
+        error.name = "WorkspaceFilePreviewTooLargeError";
+        fetchWorkspaceFileBytesMock.mockRejectedValue(error);
+        return makeData({ truncated: true });
+      },
+      "huge.glb",
+      /256 MiB preview limit/,
+    ],
+    [
+      "a glTF with external files",
+      () =>
+        makeData({
+          path: "scene.gltf",
+          encoding: "utf-8",
+          content: JSON.stringify({
+            asset: { version: "2.0" },
+            buffers: [{ uri: "triangle.bin", byteLength: 44 }],
+          }),
+        }),
+      "scene.gltf",
+      /references external files/,
+    ],
+  ])("replaces the status with the error for %s", async (_label, setup, path, message) => {
+    render(<ModelViewer data={setup()} path={path} conversationId="conv_1" />);
+
+    expect(await screen.findByText(message)).toBeDefined();
+    expect(screen.queryByRole("status")).toBeNull();
   });
 });
 
