@@ -505,16 +505,21 @@ async def test_pi_interrupt_uses_enqueue_without_timeout(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [RuntimeError("tmux target is not advertised"), OSError("tmux binary is missing")],
+    ids=["runtime-error", "os-error"],
+)
 async def test_uniform_interrupt_bridge_error_returns_503(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, error: Exception
 ) -> None:
-    """A RuntimeError from the bridge inject maps to a 503 with the error code."""
+    """A failed qwen bridge inject (tmux error or a missing tmux) maps to a 503."""
     import json
 
     import omnigent.harnesses.qwen_native.bridge as qwen_bridge
 
     def _boom(bridge_dir: Any, *, timeout_s: float) -> None:
-        raise RuntimeError("tmux target is not advertised")
+        raise error
 
     monkeypatch.setattr(qwen_bridge, "bridge_dir_for_session_id", lambda conv: "d")
     monkeypatch.setattr(qwen_bridge, "inject_interrupt", _boom)

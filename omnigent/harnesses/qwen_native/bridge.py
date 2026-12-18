@@ -863,11 +863,6 @@ def _run_tmux(socket_path: str, *args: str) -> None:
 _INTERRUPTED_TURNS: set[str] = set()
 
 
-def turn_is_marked_interrupted(bridge_dir: Path) -> bool:
-    """Whether this session's current turn carries an interrupt mark."""
-    return str(bridge_dir) in _INTERRUPTED_TURNS
-
-
 def mark_turn_interrupted(bridge_dir: Path) -> None:
     """Record that this session's current turn is being interrupted."""
     _INTERRUPTED_TURNS.add(str(bridge_dir))
@@ -897,18 +892,15 @@ def inject_interrupt(bridge_dir: Path, *, timeout_s: float = _TMUX_READY_TIMEOUT
     in-process cancel floor can't reach the turn.
 
     :raises RuntimeError: If the tmux target is not advertised or send-keys fails.
+    :raises OSError: If tmux itself cannot be run.
     """
     info = _wait_for_tmux_info(bridge_dir, timeout_s=timeout_s)
     # Marked first, so a turn end Qwen writes right after Escape is never confirmed.
-    added = not turn_is_marked_interrupted(bridge_dir)
+    # A failed send keeps the mark: it can't tell whether another Stop got through,
+    # and a spare mark only leaves the next turn end unconfirmed.
     mark_turn_interrupted(bridge_dir)
-    try:
-        # No ``-l``: tmux must interpret ``Escape`` as a key name.
-        _run_tmux(info["socket_path"], "send-keys", "-t", info["tmux_target"], "Escape")
-    except (RuntimeError, OSError):
-        if added:
-            clear_turn_interrupted(bridge_dir)
-        raise
+    # No ``-l``: tmux must interpret ``Escape`` as a key name.
+    _run_tmux(info["socket_path"], "send-keys", "-t", info["tmux_target"], "Escape")
 
 
 def kill_session(bridge_dir: Path, *, timeout_s: float = _TMUX_READY_TIMEOUT_S) -> None:

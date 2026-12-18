@@ -910,6 +910,58 @@ def test_a_failed_escape_keeps_an_earlier_interrupt_mark(
     assert qnb.take_turn_interrupted(tmp_path)
 
 
+def test_a_failed_escape_never_erases_a_concurrent_successful_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stop A's tmux call fails after Stop B's Escape got through; B's mark must stand."""
+    write_tmux_target(tmp_path, socket_path=Path("/tmp/q.sock"), tmux_target="sess:0.0")
+    calls: list[int] = []
+
+    def _run(*_a: object, **_k: object) -> _FakeProc:
+        calls.append(len(calls))
+        if len(calls) == 1:
+            qnb.inject_interrupt(tmp_path, timeout_s=1.0)  # Stop B, while A's send is in flight
+            return _FakeProc(1, stderr="pane gone")
+        return _FakeProc(0)
+
+    monkeypatch.setattr(qnb.subprocess, "run", _run)
+
+    with pytest.raises(RuntimeError):
+        qnb.inject_interrupt(tmp_path, timeout_s=1.0)
+
+    assert qnb.take_turn_interrupted(tmp_path)
+
+
+async def test_a_retried_turn_end_keeps_its_own_interrupt_decision(tmp_path: Path) -> None:
+    """An interrupt between a failed POST and its retry belongs to the next turn, not the retry."""
+
+    class _FailingOnceClient(_RecordingClient):
+        async def post(self, url: str, *, json: dict) -> httpx.Response:
+            if not self.posts:
+                self.posts.append((url, {}))
+                raise httpx.ConnectError("server unavailable")
+            return await super().post(url, json=json)
+
+    client = _FailingOnceClient()
+    state = _ForwardState(offset=0, seen_uuids=[])
+
+    def deliver(uuid: str) -> object:
+        turn_end = fwd._TerminalStatus(uuid=uuid, status="idle", output="", response_id=uuid)
+        return fwd._deliver_forward_actions(  # type: ignore[arg-type]
+            client, session_id="conv_1", bridge_dir=tmp_path, state=state, actions=[turn_end]
+        )
+
+    with pytest.raises(httpx.ConnectError):
+        await deliver("finished")
+    qnb.mark_turn_interrupted(tmp_path)  # the user stops the next turn
+    await deliver("finished")
+    await deliver("stopped")
+
+    finished, stopped = (body["data"] for _, body in client.posts[1:])
+    assert finished["turn_completed"] is True
+    assert "turn_completed" not in stopped
+
+
 async def test_partial_batch_failure_retries_only_terminal_with_buffered_output(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -65,7 +65,6 @@ import httpx
 from omnigent.harnesses.qwen_native.bridge import (
     clear_turn_interrupted,
     events_file_path,
-    mark_turn_interrupted,
     take_turn_interrupted,
 )
 from omnigent.inner.native_attachments import ATTACHMENT_MARKER_STRIP_PATTERN
@@ -127,6 +126,9 @@ class _ForwardState:
     # ``None`` means no assistant message is awaiting its ``message_stop``;
     # ``""`` represents qwen's JSON null/missing terminal stop reason.
     last_assistant_stop_reason: str | None = None
+    # Whether each turn end not yet delivered was interrupted, decided once per uuid
+    # so a retry can't take an interrupt meant for a later turn.
+    turn_end_interrupted: dict[str, bool] | None = None
 
 
 def _read_state(bridge_dir: Path) -> _ForwardState:
@@ -151,6 +153,13 @@ def _read_state(bridge_dir: Path) -> _ForwardState:
             if isinstance(data.get("last_assistant_stop_reason"), str)
             else None
         ),
+        turn_end_interrupted={
+            uuid: flag
+            for uuid, flag in (data.get("turn_end_interrupted") or {}).items()
+            if isinstance(uuid, str) and isinstance(flag, bool)
+        }
+        if isinstance(data.get("turn_end_interrupted"), dict)
+        else {},
     )
 
 
@@ -170,6 +179,7 @@ def _write_state(bridge_dir: Path, state: _ForwardState) -> bool:
                     "seen_uuids": seen,
                     "last_assistant_text": state.last_assistant_text,
                     "last_assistant_stop_reason": state.last_assistant_stop_reason,
+                    "turn_end_interrupted": state.turn_end_interrupted or {},
                 }
             ),
             encoding="utf-8",
@@ -471,16 +481,22 @@ async def _deliver_forward_actions(
         if isinstance(action, _MirrorItem):
             await _post_conversation_item(client, session_id=session_id, item=action)
         else:
-            # Taken before the await, so an interrupt that arrives meanwhile marks the next turn.
-            interrupted = take_turn_interrupted(bridge_dir)
-            try:
-                await _post_external_session_status(
-                    client, session_id=session_id, terminal=action, interrupted=interrupted
-                )
-            except BaseException:
-                if interrupted:
-                    mark_turn_interrupted(bridge_dir)
-                raise
+            # Decided once, before the first POST, so an interrupt that arrives later
+            # (even during a retry) belongs to the next turn.
+            decided = state.turn_end_interrupted if state.turn_end_interrupted else {}
+            interrupted = decided.get(action.uuid)
+            if interrupted is None:
+                interrupted = take_turn_interrupted(bridge_dir)
+                state.turn_end_interrupted = {**decided, action.uuid: interrupted}
+                _write_state(bridge_dir, state)
+            await _post_external_session_status(
+                client, session_id=session_id, terminal=action, interrupted=interrupted
+            )
+            state.turn_end_interrupted = {
+                uuid: flag
+                for uuid, flag in (state.turn_end_interrupted or {}).items()
+                if uuid != action.uuid
+            }
         seen[action.uuid] = None
         state.seen_uuids = list(seen)
         state.last_assistant_text = _assistant_text_after_action(state.last_assistant_text, action)
