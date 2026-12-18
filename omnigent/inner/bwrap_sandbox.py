@@ -603,11 +603,6 @@ class BwrapSandboxBackend(SandboxBackend):
                     continue
                 bwrap_args += ["--ro-bind-try", str(root), str(root)]
 
-        if hosts_overlay is not None:
-            # Bind after read_roots so read_paths like /etc cannot shadow the redirect overlay;
-            # --ro-bind (not -try) fails closed if the parent-owned overlay file is missing.
-            bwrap_args += ["--ro-bind", str(hosts_overlay), "/etc/hosts"]
-
         # cwd bind: writable iff a write_root resolves to cwd.
         cwd_writable = any(_is_same_path(root, cwd_resolved) for root in policy.write_roots)
         bwrap_args += [
@@ -629,6 +624,11 @@ class BwrapSandboxBackend(SandboxBackend):
         # caller also added the parent to read_paths or write_paths).
         for fpath in policy.write_files:
             bwrap_args += ["--bind-try", str(fpath), str(fpath)]
+
+        if hosts_overlay is not None:
+            # Bind after read_roots, cwd, and write grants so grants covering /etc or /etc/hosts
+            # cannot shadow the redirect overlay; --ro-bind fails closed if the source is missing.
+            bwrap_args += ["--ro-bind", str(hosts_overlay), "/etc/hosts"]
 
         # Mask dotfiles anywhere under cwd OR under any ``read_paths`` /
         # ``write_paths`` root that aren't on the allowlist, plus any

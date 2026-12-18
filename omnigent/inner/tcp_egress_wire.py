@@ -19,7 +19,7 @@ SOCKET_ENV = "OMNIGENT_TCP_EGRESS_SOCKET"
 TOKEN_ENV = "OMNIGENT_TCP_EGRESS_TOKEN"
 CONNECT_ENV = "OMNIGENT_TCP_CONNECT"
 MAX_FRAME = 65536
-_HANDSHAKE_MAX_REQUEST = 2048
+HANDSHAKE_MAX_REQUEST = 2048
 _CONNECT_TIMEOUT_S = 10.0
 _HANDSHAKE_TIMEOUT_S = 25.0
 
@@ -29,7 +29,7 @@ logger = logging.getLogger(__name__)
 def encode_handshake(token: str, route_name: str) -> bytes:
     """Encode the length-prefixed JSON handshake sent to the parent broker."""
     payload = json.dumps({"token": token, "route": route_name}).encode()
-    if len(payload) > _HANDSHAKE_MAX_REQUEST:
+    if len(payload) > HANDSHAKE_MAX_REQUEST:
         raise OSError("TCP egress request is too large")
     return struct.pack("!I", len(payload)) + payload
 
@@ -65,12 +65,13 @@ class TcpEgressRelayHandle:
         self._thread.start()
 
     def _run(self) -> None:
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        stop_event = asyncio.Event()
-        self._loop = loop
-        self._stop_event = stop_event
+        loop: asyncio.AbstractEventLoop | None = None
         try:
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            stop_event = asyncio.Event()
+            self._loop = loop
+            self._stop_event = stop_event
             loop.run_until_complete(
                 _serve_relays(
                     self._bound,
@@ -85,8 +86,12 @@ class TcpEgressRelayHandle:
                 self._startup_error = exc
             logger.exception("TCP egress loopback relay crashed")
         finally:
+            for _, listener in self._bound:
+                with contextlib.suppress(OSError):
+                    listener.close()
             self._startup_finished.set()
-            loop.close()
+            if loop is not None:
+                loop.close()
 
     def wait_ready(self, timeout: float = 10.0) -> None:
         """Wait until listeners are serving, raising if startup failed or timed out."""
@@ -246,10 +251,12 @@ async def _open_broker_route(
             broker_writer.close()
             return None
         return broker_reader, broker_writer
-    except (asyncio.IncompleteReadError, OSError, TimeoutError):
+    except BaseException as exc:
         with contextlib.suppress(Exception):
             broker_writer.close()
-        return None
+        if isinstance(exc, (asyncio.IncompleteReadError, OSError, TimeoutError)):
+            return None
+        raise
 
 
 async def _forward_client_to_broker(

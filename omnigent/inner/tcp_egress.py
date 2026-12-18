@@ -42,7 +42,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _SOCKET_NAME = ".tcp-egress.sock"
-_MAX_REQUEST = tcp_egress_wire._HANDSHAKE_MAX_REQUEST
+_MAX_REQUEST = tcp_egress_wire.HANDSHAKE_MAX_REQUEST
 _HANDSHAKE_SECONDS = 10
 _MAX_CONNECTIONS = 8
 _MAX_BYTES = 2 * 1024 * 1024 * 1024
@@ -388,6 +388,12 @@ class TcpEgressBroker:
             cleanup_private_tmpdir(previous)
         return hosts_file
 
+    def _clear_hosts_overlay(self) -> None:
+        if self._hosts_tmpdir is not None:
+            cleanup_private_tmpdir(self._hosts_tmpdir)
+            self._hosts_tmpdir = None
+            self.hosts_path = None
+
     def stop(self) -> None:
         with self._condition:
             if self._closed:
@@ -401,10 +407,7 @@ class TcpEgressBroker:
         self._server.server_close()
         with contextlib.suppress(OSError):
             self.socket_path.unlink(missing_ok=True)
-        if self._hosts_tmpdir is not None:
-            cleanup_private_tmpdir(self._hosts_tmpdir)
-            self._hosts_tmpdir = None
-            self.hosts_path = None
+        self._clear_hosts_overlay()
         self._thread.join(timeout=3)
         with self._condition:
             if not self._condition.wait_for(lambda: not self._connections, timeout=5):
@@ -545,10 +548,24 @@ def attach_tcp_egress_to_policy(
             reserved_ips=extract_hosts_ips(original_text),
         )
         if candidate_bindings:
-            hosts_path = str(
-                broker.materialize_hosts_file(candidate_bindings, original_text=original_text)
+            materialized = broker.materialize_hosts_file(
+                candidate_bindings, original_text=original_text
             )
-            bindings = candidate_bindings
+            resolved_hosts = materialized.resolve(strict=False)
+            if any(
+                resolved_hosts.is_relative_to(write_root.resolve(strict=False))
+                for write_root in policy.write_roots
+            ):
+                # Fall back to omnigent-egress-connect when a write grant covers the temp dir
+                # so existing configs (e.g. write_paths: ["/tmp"]) still launch safely.
+                broker._clear_hosts_overlay()
+                logger.warning(
+                    "Skipping Linux /etc/hosts loopback redirect because sandbox write_roots "
+                    "cover the overlay temp directory; use omnigent-egress-connect instead."
+                )
+            else:
+                hosts_path = str(materialized)
+                bindings = candidate_bindings
     return replace(
         policy,
         tcp_egress_socket_path=str(broker.socket_path),

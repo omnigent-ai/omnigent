@@ -11,6 +11,7 @@ import logging
 import os
 import select
 import shlex
+import shutil
 import socket
 import socketserver
 import ssl
@@ -1836,8 +1837,13 @@ def test_attach_tcp_egress_adds_hosts_overlay_on_linux_bwrap(
         assert cloned.tcp_egress_hosts_path == attached.tcp_egress_hosts_path
         assert cloned.tcp_egress_loopback_bindings == attached.tcp_egress_loopback_bindings
 
-        # Bwrap binds the overlay after read_roots so read_paths like /etc cannot shadow it.
-        policy_with_etc = replace(attached, read_roots=[Path("/etc")])
+        # Bwrap binds the overlay after read_roots, cwd, and write grants so grants covering
+        # /etc or /etc/hosts cannot shadow it.
+        policy_with_etc = replace(
+            attached,
+            read_roots=[Path("/etc")],
+            write_files=[Path("/etc/hosts")],
+        )
         bwrap_argv = get_backend("linux_bwrap").wrap_launcher_argv(
             [sys.executable, "-c", "pass"], policy_with_etc, tmp_path
         )
@@ -1847,15 +1853,35 @@ def test_attach_tcp_egress_adds_hosts_overlay_on_linux_bwrap(
             if bwrap_argv[index] in ("--ro-bind", "--ro-bind-try")
             and bwrap_argv[index + 2] == "/etc/hosts"
         ]
-        etc_binds = [
+        etc_and_write_binds = [
             index
             for index in range(len(bwrap_argv) - 2)
-            if bwrap_argv[index] == "--ro-bind-try" and bwrap_argv[index + 2] == "/etc"
+            if (bwrap_argv[index] == "--ro-bind-try" and bwrap_argv[index + 2] == "/etc")
+            or (bwrap_argv[index] == "--bind-try" and bwrap_argv[index + 2] == "/etc/hosts")
         ]
         assert len(hosts_binds) == 1
         assert hosts_binds[0][1] == ["--ro-bind", str(hosts_file), "/etc/hosts"]
-        assert etc_binds and hosts_binds[0][0] > etc_binds[-1]
+        assert len(etc_and_write_binds) == 2
+        assert hosts_binds[0][0] > max(etc_and_write_binds)
         assert "--unshare-net" in bwrap_argv
+
+        # Existing configs whose write_roots cover the system tempdir (e.g. write_paths: ["/tmp"])
+        # must fall back to connector-only mode instead of failing launch.
+        writable_tmp_policy = replace(
+            _tcp_sandbox_policy("linux_bwrap", broker_dir, routes),
+            write_roots=[Path(tempfile.gettempdir())],
+        )
+        fallback_connector = attach_tcp_egress_to_policy(
+            writable_tmp_policy, broker, base_hosts_path=base_hosts
+        )
+        assert fallback_connector.tcp_egress_socket_path == str(broker.socket_path)
+        assert fallback_connector.tcp_egress_hosts_path is None
+        assert fallback_connector.tcp_egress_loopback_bindings is None
+        assert broker.hosts_path is None
+        assert not hosts_file.parent.exists()
+        get_backend("linux_bwrap").wrap_launcher_argv(
+            [sys.executable, "-c", "pass"], fallback_connector, tmp_path
+        )
     finally:
         broker.stop()
     assert not hosts_file.parent.exists()
@@ -2117,6 +2143,7 @@ def test_loopback_relay_preserves_end_to_end_tls_hostname_verification(
     ca_cert, ca_key = ensure_ca(cache_dir=tmp_path / "ca")
     server_ssl = HostCertCache(ca_cert, ca_key).get_ssl_context("alpha.example.test")
     client_ssl = ssl.create_default_context(cafile=str(ca_cert))
+    client_ssl.minimum_version = ssl.TLSVersion.TLSv1_2
     with _tcp_fixture_server(upstream_host, _EchoHandler, ssl_context=server_ssl) as (_, tls_port):
         route = TcpEgressRoute("alpha", "alpha.example.test", tls_port, (f"{upstream_host}/32",))
         monkeypatch.setattr(
@@ -2223,11 +2250,11 @@ def test_loopback_relay_startup_crash_fails_closed(
     broker_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # A crash in _serve_relays before serving must fail closed in wait_ready(), not return ready.
-    async def broken_serve(*_args: object, **_kwargs: object) -> None:
-        raise RuntimeError("relay loop exploded")
+    # A crash before serving (e.g. loop creation failing) must fail closed and release listeners.
+    def broken_loop() -> asyncio.AbstractEventLoop:
+        raise RuntimeError("event loop creation failed")
 
-    monkeypatch.setattr(tcp_egress_wire, "_serve_relays", broken_serve)
+    monkeypatch.setattr(tcp_egress_wire.asyncio, "new_event_loop", broken_loop)
     crash_port = find_free_port()
     handle = tcp_egress_wire.start_tcp_egress_relays(
         [TcpEgressLoopbackBinding("alpha", "a.example.test", "127.0.0.1", crash_port)],
@@ -2235,10 +2262,12 @@ def test_loopback_relay_startup_crash_fails_closed(
         "tok",
     )
     try:
-        with pytest.raises(OSError, match="relay loop exploded"):
+        with pytest.raises(OSError, match="event loop creation failed"):
             handle.wait_ready(timeout=5)
     finally:
         handle.stop()
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as verify_released:
+        verify_released.bind(("127.0.0.1", crash_port))
 
 
 def test_broker_stop_and_relay_stop_cut_live_loopback_connections(
@@ -2296,9 +2325,10 @@ def test_broker_stop_and_relay_stop_cut_live_loopback_connections(
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="linux_bwrap only")
 def test_bwrap_linux_tcp_egress_direct_hostname_connect_same_port(
     tmp_path: Path,
-    active_sandbox_spec_factory: Callable[..., OSEnvSandboxSpec],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    if shutil.which("bwrap") is None:
+        pytest.skip("bwrap not available")
     upstream_host = _nonloopback_ip()
     if upstream_host is None:
         pytest.skip("no non-loopback local address")
@@ -2352,9 +2382,11 @@ def test_bwrap_linux_tcp_egress_direct_hostname_connect_same_port(
             OSEnvSpec(
                 type="caller_process",
                 cwd=str(workspace),
-                sandbox=active_sandbox_spec_factory(
+                sandbox=OSEnvSandboxSpec(
+                    type="linux_bwrap",
+                    allow_network=False,
                     write_paths=["."],
-                    extra_read_paths=[str(ca_dir)],
+                    read_paths=[str(ca_dir)],
                     tcp_egress=routes,
                 ),
             )
@@ -2371,6 +2403,7 @@ def test_bwrap_linux_tcp_egress_direct_hostname_connect_same_port(
                 "assert alpha_ip != beta_ip\n"
                 "assert alpha_ip.startswith('127.') and beta_ip.startswith('127.')\n"
                 f"ctx = ssl.create_default_context(cafile={str(ca_cert)!r})\n"
+                "ctx.minimum_version = ssl.TLSVersion.TLSv1_2\n"
                 f"port = {shared_port}\n"
                 "with socket.create_connection(('alpha.example.test', port), 5) as raw:\n"
                 "    with ctx.wrap_socket(raw, server_hostname='alpha.example.test') as conn:\n"
