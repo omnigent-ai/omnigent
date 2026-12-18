@@ -215,6 +215,8 @@ function joined(phrases: readonly string[]): string {
 export function eventSummary(event: TicketEvent, labelsBefore?: readonly TicketLabel[]): string {
   const { payload } = event;
   switch (event.kind) {
+    case "ticket_approval":
+      return `${payload.approved ? "approved" : "withdrew approval for"} “${payload.name}”`;
     case "created":
       return "filed the ticket";
     case "comment":

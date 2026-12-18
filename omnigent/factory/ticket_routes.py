@@ -161,7 +161,8 @@ class TicketSignOff(BaseModel):
     """A human signs off on one requirement from the view they read."""
 
     model_config = ConfigDict(extra="forbid")
-    key: Literal["product-ok", "risk-ok"]
+    key: str = Field(pattern=r"^(product-ok|risk-ok|[0-9a-f]{32})$")
+    withdraw: StrictBool = False
     snapshot: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 

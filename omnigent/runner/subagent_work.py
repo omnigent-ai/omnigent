@@ -24,6 +24,7 @@ from fastapi.responses import JSONResponse
 
 from omnigent._wrapper_labels import ANTIGRAVITY_NATIVE_SUBAGENT_WRAPPER_VALUE, WRAPPER_LABEL_KEY
 from omnigent.debug_logging import runner_primary_session_id
+from omnigent.errors import ErrorCode
 from omnigent.inner.executor import NativeTurnAcceptance
 from omnigent.native.native_coding_agents import native_coding_agent_for_harness
 from omnigent.runner.bounded_queue import INBOX_CAP, bounded_put
@@ -1352,6 +1353,12 @@ def _wake_post_is_retryable(exc: httpx.HTTPError) -> bool:
         # Transport failure — the POST may never have reached Omnigent.
         return True
     status_code = exc.response.status_code
+    if status_code == 409:
+        try:
+            if exc.response.json().get("error", {}).get("code") == ErrorCode.MANAGED_LAUNCH_FAILED:
+                return False
+        except (ValueError, AttributeError):
+            pass
     if status_code >= 500:
         return True
     return status_code in _WAKE_POST_TRANSIENT_4XX

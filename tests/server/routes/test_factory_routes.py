@@ -134,6 +134,126 @@ async def test_explicit_ticket_sign_off_routes(server: Any, db_uri: str) -> None
     assert (await client.post(action, json=submission, headers=AS_BOB)).status_code == 403
 
 
+@pytest.mark.asyncio
+async def test_owner_ticket_approvals_survive_edits_without_blocking_done(
+    server: Any, db_uri: str
+) -> None:
+    client, _, _ = await server("factory")
+    project = await _project(client, db_uri)
+    _share(db_uri, project, LEVEL_MANAGE)
+    root = f"/v1/projects/{project}"
+    settings = root + "/factory/settings"
+    opened = await _view(client, project)
+    rules = opened["work_rules"]
+    defaults = opened["approval_defaults"]
+    assert {rule["key"] for rule in defaults} == {"product-ok", "risk-ok", "owner-ok", "approved"}
+    rules["format"] = 2
+    for kind in rules["kinds"]:
+        for profile in kind["land"].values():
+            if profile:
+                profile["requires"] = []
+    rules["approvals"] = [
+        {"name": "Legal", "when": [{"risk": True, "kinds": ["feature"], "requester": "owner"}]},
+        {"name": "Editorial", "when": [{}], "required": True},
+    ]
+    agent = _from_agent(db_uri, ALICE)
+
+    async def save(headers: dict[str, str] = AS_ALICE) -> httpx.Response:
+        return await client.patch(
+            settings,
+            headers={**headers, "If-Match": f'"{opened["work_rules_fingerprint"]}"'},
+            json={"work_rules": rules},
+        )
+
+    for headers in (AS_BOB, agent):
+        assert (await save(headers)).status_code == 403
+    saved = await save()
+    assert saved.status_code == 200, saved.text
+    assert (await save()).status_code == 409
+    opened = saved.json()
+    rules = opened["work_rules"]
+    created = await client.post(
+        root + "/tickets",
+        headers=AS_ALICE,
+        json={"title": "Launch", "labels": [{"key": "kind", "value": "feature"}, {"key": "risk"}]},
+    )
+    ticket = root + "/tickets/" + created.json()["id"]
+    url = ticket + "/sign-offs"
+
+    async def view() -> dict[str, Any]:
+        response = await client.get(url, headers=AS_ALICE)
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    state = await view()
+    assert [r["name"] for r in state["approvals"]] == ["Legal", "Editorial"]
+    assert [r["name"] for r in state["pending"]] == ["Editorial"]
+    legal = rules["approvals"][0]
+    decision = {"key": legal["key"], "snapshot": state["snapshot"]}
+    for headers in (AS_BOB, agent):
+        assert (await client.post(url, json=decision, headers=headers)).status_code == 403
+    assert (await client.post(url, json=decision, headers=AS_ALICE)).status_code == 200
+    assert (await client.post(url, json=decision, headers=AS_ALICE)).status_code == 409
+    # An old server recognizes the registry and can edit its own fields. It
+    # rewrites only work_rules, preserving the owner's rules and decision IDs.
+    stored = _stored_config(db_uri, project)
+    mirror = stored["factory"]["work_rules"]
+    assert mirror == default_work_rules().document()
+    mirror["kinds"][0]["start"]["instructions"] = "Read the brief"
+    _write_stored_config(db_uri, project, stored)
+    assert (await save()).status_code == 409
+    opened = await _view(client, project)
+    assert opened["work_rules"]["approvals"] == rules["approvals"]
+    rules = opened["work_rules"]
+    assert rules["kinds"][0]["start"]["instructions"] == "Read the brief"
+    assert (await view())["approvals"][0]["recorded"]
+    legal = rules["approvals"][0]
+    moved = await client.patch(
+        ticket,
+        headers=AS_ALICE,
+        json={"title": "New launch", "remove_labels": ["risk"], "stage_id": "done"},
+    )
+    assert moved.status_code == 200, moved.text
+    state = await view()
+    assert state["approvals"][0]["recorded"] and not state["approvals"][0]["applies"]
+    legal["name"] = "Counsel"
+    renamed = await save()
+    assert renamed.status_code == 200, renamed.text
+    opened = renamed.json()
+    decision.update(withdraw=True, snapshot=state["snapshot"])
+    assert (await client.post(url, json=decision, headers=AS_ALICE)).status_code == 409
+    state = await view()
+    assert state["approvals"][0]["name"] == "Counsel"
+    decision.update(snapshot=state["snapshot"])
+    assert (await client.post(url, json=decision, headers=AS_BOB)).status_code == 403
+    assert (await client.post(url, json=decision, headers=AS_ALICE)).status_code == 200
+    assert [row["name"] for row in (await view())["approvals"]] == ["Editorial"]
+    restored = await client.patch(ticket, headers=AS_ALICE, json={"add_labels": [{"key": "risk"}]})
+    assert restored.status_code == 200
+    assert not (await view())["approvals"][0]["recorded"]
+    rules["approvals"] = []
+    cleared = await save()
+    assert cleared.status_code == 200
+    assert (await view())["approvals"] == []
+    opened = cleared.json()
+    rules["approvals"] = [legal]
+    assert (await save()).status_code == 400
+    # Restored built-ins use their existing signer policy and audit label changes.
+    risk = next(item for item in opened["approval_defaults"] if item["key"] == "risk-ok")
+    rules["approvals"] = [{**risk, "required": False}]
+    assert (await save()).status_code == 200
+    for withdraw in (False, True):
+        state = await view()
+        assert not state["pending"]
+        action = {"key": "risk-ok", "withdraw": withdraw, "snapshot": state["snapshot"]}
+        response = await client.post(url, json=action, headers=AS_ALICE)
+        assert response.status_code == 200, response.text
+        events = (await client.get(ticket + "/events", headers=AS_ALICE)).json()["data"]
+        payload = events[-1]["payload"]
+        assert payload["sign_off"]["key"] == "risk-ok"
+        assert ("risk-ok" in {label["key"] for label in payload["changes"]["labels"]}) != withdraw
+
+
 def _share(db_uri: str, project_id: str, level: int) -> None:
     project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
     assert project is not None
