@@ -13081,7 +13081,7 @@ async def test_claude_native_slash_command_drains_its_queued_entry_under_either_
 ) -> None:
     """A web-typed command drains its entry whether Claude records it plugin-qualified or bare.
 
-    The older entry still waits for its own mirror.
+    The command keeps its web author, and the older entry still waits for its own mirror.
     """
     from omnigent.runtime import pending_inputs
     from omnigent.server.routes.sessions import _persist_external_conversation_item
@@ -13092,7 +13092,9 @@ async def test_claude_native_slash_command_drains_its_queued_entry_under_either_
     conv = store.get_conversation(sid)
     assert conv is not None
     older = pending_inputs.record(sid, [{"type": "input_text", "text": "still on its way"}])
-    pending_inputs.record(sid, [{"type": "input_text", "text": typed}])
+    pending_inputs.record(
+        sid, [{"type": "input_text", "text": typed}], created_by="bob@example.com"
+    )
     body = SessionEventInput(
         type="external_conversation_item",
         data={
@@ -13114,9 +13116,11 @@ async def test_claude_native_slash_command_drains_its_queued_entry_under_either_
             conv,
             body,
             store,  # type: ignore[arg-type]
+            created_by="owner@example.com",
         )
 
         assert [item.type for item in store.appended_items] == ["slash_command"]
+        assert store.appended_items[0].created_by == "bob@example.com"
         assert [entry["pending_id"] for entry in pending_inputs.snapshot_for(sid)] == [older]
     finally:
         pending_inputs.reset_for_tests()
@@ -13201,6 +13205,7 @@ async def test_claude_native_plugin_slash_command_leaves_a_different_queued_comm
     """Trying the bare name never settles an entry with other arguments or another command.
 
     The receipt says so: it names no entry, so clients leave their bubbles alone.
+    A command typed in the terminal takes the forwarding user as its author.
     """
     from omnigent.runtime import pending_inputs
     from omnigent.server.routes.sessions import _persist_external_conversation_item
@@ -13212,7 +13217,9 @@ async def test_claude_native_plugin_slash_command_leaves_a_different_queued_comm
     sid = "64a784c3aa907d1774f44313546947c6"
     conv = store.get_conversation(sid)
     assert conv is not None
-    other = pending_inputs.record(sid, [{"type": "input_text", "text": typed}])
+    other = pending_inputs.record(
+        sid, [{"type": "input_text", "text": typed}], created_by="alice@example.com"
+    )
     body = SessionEventInput(
         type="external_conversation_item",
         data={
@@ -13234,10 +13241,13 @@ async def test_claude_native_plugin_slash_command_leaves_a_different_queued_comm
             conv,
             body,
             store,  # type: ignore[arg-type]
+            created_by="bob@example.com",
         )
 
         assert [item.type for item in store.appended_items] == ["slash_command"]
+        assert store.appended_items[0].created_by == "bob@example.com"
         assert [event["cleared_pending_id"] for event in published] == [None]
+        assert [event["item"].get("created_by") for event in published] == ["bob@example.com"]
         assert [entry["pending_id"] for entry in pending_inputs.snapshot_for(sid)] == [other]
     finally:
         pending_inputs.reset_for_tests()

@@ -27,6 +27,14 @@ test LOC; fewer lines alone do not establish adequate coverage.
   smallest directly relevant non-browser test. Follow the proportional rules
   below for styling changes and document unrelated failures in the PR.
 
+## React versions (web)
+
+- Web unit tests run on React 19; the app still ships React 18. Code must work on both.
+- Lint blocks React-19-only exports. It can't catch these, which pass unit tests and break
+  on 18: `ref` as a plain prop (use `forwardRef`), `<Context value>` as a provider (use
+  `.Provider`), and ref callbacks that return a cleanup (18 ignores it).
+- Plan and status: `designs/REACT_19_MIGRATION.md`.
+
 ## Stay focused and keep verification proportional
 
 - Complete the requested change directly. Do not add unsolicited cleanup,

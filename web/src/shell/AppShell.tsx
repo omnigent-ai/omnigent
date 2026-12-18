@@ -169,7 +169,7 @@ import {
   nativeCodingAgentForSubagentWrapper,
   WRAPPER_LABEL_KEY,
 } from "@/lib/nativeCodingAgents";
-import { readOnlyReasonForSessionLabels } from "@/lib/sessionCapabilities";
+import { isFactoryRoleSession, readOnlyReasonForSessionLabels } from "@/lib/sessionCapabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled, isSingleUserMode, SHARING_OFF_REASON } from "@/lib/capabilities";
 import { useProjectKanbanEnabled } from "@/lib/projectKanbanPreferences";
@@ -199,7 +199,6 @@ import {
   useFactorySessionRole,
   useFactorySessionProjectFixed,
 } from "@/projectHome/useFactorySessionRole";
-import { isFactoryRoleSession } from "@/lib/sessionCapabilities";
 import { LEAD_IDENTITY_ID } from "@/lib/factoryApi";
 import { apiRoleId } from "@/projectHome/factoryTicketLabels";
 import { MobileHeaderControlsProvider } from "./MobileHeaderControlsSlot";

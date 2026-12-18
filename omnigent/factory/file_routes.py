@@ -13,13 +13,25 @@ browser can't sniff or run.
 # annotations, which are local to the router factory, as real objects.
 import asyncio
 import contextlib
+import tempfile
 from collections.abc import Callable
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Path, Query, Request, Response
+import anyio
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    HTTPException,
+    Path,
+    Query,
+    Request,
+    Response,
+)
 from pydantic import BaseModel, ConfigDict, Field
 from python_multipart.exceptions import FormParserError
 from starlette.datastructures import FormData, UploadFile
+from starlette.formparsers import MultiPartParser
 from starlette.responses import JSONResponse
 
 from omnigent.errors import ErrorCode, OmnigentError
@@ -306,6 +318,55 @@ def create_file_router(access: FactoryAccess) -> APIRouter:
                 "X-Content-Type-Options": "nosniff",
             },
         )
+
+    @router.put(file_path + "/content")
+    async def save_content(request: Request, file_id: FileId, caller: editor) -> Any:
+        """Save bytes only when the quoted If-Match revision is still current (Editor).
+
+        If-Match takes the file view's ``revision``, not the ETag from GET ``/content``.
+        """
+        require_trusted_origin(request)
+        if_match = request.headers.get("if-match")
+        if if_match is None:
+            return JSONResponse(
+                status_code=428,
+                content={
+                    "error": {"code": ErrorCode.INVALID_INPUT, "message": "If-Match is required"}
+                },
+            )
+        stored = await run(request, caller, files.content_file, file_id)
+        content_type, limit = files.upload_type(stored.filename, stored.content_type)
+        async with anyio.wrap_file(
+            tempfile.SpooledTemporaryFile(max_size=MultiPartParser.spool_max_size)
+        ) as body:
+            received = 0
+            async for chunk in request.stream():
+                received += len(chunk)
+                if received > limit:
+                    raise HTTPException(status_code=413, detail="The file exceeds its size limit")
+                if chunk:
+                    await body.write(chunk)
+            await body.seek(0)
+            admission = (
+                _get_image_compression_gate()
+                if content_type in _COMPRESSIBLE_IMAGE_MIMES
+                else contextlib.nullcontext()
+            )
+            async with admission:
+                content = await body.read()
+        try:
+            return await run(request, caller, files.save_content, stored, content, if_match)
+        except files.FileRevisionConflict as exc:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "error": {
+                        "code": exc.code,
+                        "message": exc.message,
+                        "revision": exc.revision,
+                    }
+                },
+            )
 
     @router.patch(file_path)
     async def move_file(

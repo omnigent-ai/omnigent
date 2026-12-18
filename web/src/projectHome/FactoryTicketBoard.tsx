@@ -115,7 +115,7 @@ import {
   useSetupPromptVisible,
 } from "./FactorySetupProject";
 import { FactoryTeamDialog, reviewerEmptyStateText, teamAccess } from "./FactoryTeamDialog";
-import { FactoryTeamPanel } from "./FactoryTeamPanel";
+import { FactoryTeamPanel, useTeamAttention } from "./FactoryTeamPanel";
 import { FactoryProjectAutomations, useUnavailableProjectTools } from "./FactoryProjectAutomations";
 import {
   FACTORY_PROJECT_TOOL_MIN_WIDTH_PX,
@@ -283,7 +283,12 @@ function FactoryProjectHome({
   const replaceSearchParams = useReplaceSearchParams();
   const ticketId = searchParams.get(PROJECT_PANEL_TICKET_PARAM);
   const requestedSessionId = searchParams.get(PROJECT_PANEL_SESSION_PARAM);
+  // The rail’s Lead toggle loads the roster on a fresh board, even with Team closed.
   const identities = useFactoryLead(projectId, requestedSessionId !== null);
+  const teamNeedsResponse = useTeamAttention(
+    projectId,
+    settings.data?.enabled ? identities.data?.data : undefined,
+  );
   useProjectLeadRequest(projectId);
   const sessionPanelIdentity =
     identities.data?.data.find(
@@ -755,7 +760,14 @@ function FactoryProjectHome({
       // Covering the ticket, the tool takes Escape before a covered chat's approval can.
       coversTicket={toolCoversTicket}
       unavailableTools={unavailableTools}
-      attention={reviewerSetupNeeded ? { team: reviewerEmptyStateText(true) } : undefined}
+      attention={{
+        team: [
+          teamNeedsResponse && "Needs response",
+          reviewerSetupNeeded && reviewerEmptyStateText(true),
+        ]
+          .filter(Boolean)
+          .join(", "),
+      }}
       onLeadOpen={() => useProjectComposerStore.getState().setOpen(false)}
       renderTool={(tool) =>
         tool === "files" ? (
