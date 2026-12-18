@@ -946,6 +946,9 @@ async def test_sys_session_list_created_by_this_session_continues_when_large_rea
     assert {params["visibility"] for path, params in requests if path == "/v1/sessions"} == {
         "mine" if scoped_archives else "all"
     }
+    # An older server's local scoping looks up the caller once per call, not per read.
+    identity_reads = [path for path, _ in requests].count("/v1/me")
+    assert identity_reads == (0 if scoped_archives else len(cursors) + 1)
 
 
 @pytest.mark.asyncio
@@ -982,9 +985,9 @@ async def test_sys_session_list_created_by_this_session_returns_a_cursor_after_i
 
 @pytest.mark.asyncio
 async def test_sys_session_list_created_by_this_session_reports_a_failed_read() -> None:
-    """A failed read errors rather than reporting "no workers"; later ones keep earlier pages."""
+    """A failed read errors rather than reporting "no workers"; later ones keep what was found."""
     requests: list[tuple[str, dict[str, str]]] = []
-    server = _archive_scope_server(_worker_rows(250, {220}), requests, scoped_archives=True)
+    server = _archive_scope_server(_worker_rows(250, {50, 220}), requests, scoped_archives=True)
     failed_positions: set[str | None] = set()
 
     async def handler(request: httpx.Request) -> httpx.Response:
@@ -1010,8 +1013,9 @@ async def test_sys_session_list_created_by_this_session_reports_a_failed_read() 
         )
         third = await _call_session(client, {**arguments, "cursor": second["page"]["next_cursor"]})
 
+    assert [row["session_id"] for row in retried["sessions"]] == ["conv_0050"]
+    assert second["sessions"] == []
     for partial in (retried, second):
-        assert partial["sessions"] == []
         assert partial["page"]["has_more"] == {"sessions": True}
     assert retried["page"]["next_cursor"] != second["page"]["next_cursor"]
     assert [row["session_id"] for row in third["sessions"]] == ["conv_0220"]
@@ -1080,6 +1084,9 @@ async def test_sys_session_list_archive_fallback_fails_closed_without_identity(
         transport=httpx.MockTransport(handler), base_url="http://server"
     ) as client:
         result = await _call_session(client, {"limit": 100, "include_archived": True})
+        created = await _call_session(
+            client, {"include_archived": True, "created_by_this_session": True}
+        )
         failed_paths = [path for path, _ in requests]
         me.update(status=200, body={"user_id": _VIEWER, "is_admin": True})
         recovered = await _call_session(
@@ -1090,6 +1097,7 @@ async def test_sys_session_list_archive_fallback_fails_closed_without_identity(
     assert result["sessions"] == []
     # A failed read keeps its position, so the continuation retries it.
     assert result["page"]["has_more"] == {"sessions": True}
+    assert "could not read sessions" in created["error"]
     assert "/v1/sessions" not in failed_paths
     owned_ids = [row["id"] for row in rows if row["owner"] == _VIEWER]
     assert [row["session_id"] for row in recovered["sessions"]] == owned_ids[:100]

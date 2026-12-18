@@ -8133,6 +8133,7 @@ async def _collect_created_sessions(
         if include_archived and visibility != "all"
         else None
     )
+    viewer = await _session_list_viewer(server_client) if scopes_archives is False else None
     while True:
         page = await _collect_global_sessions(
             server_client,
@@ -8144,6 +8145,7 @@ async def _collect_created_sessions(
             limit=_CREATED_SESSIONS_READ_LIMIT,
             local_scope_limit=_CREATED_SESSIONS_READ_LIMIT,
             scopes_archives=scopes_archives,
+            viewer=viewer,
         )
         if page.failed:
             # A failed read can't prove a worker is absent, so never report "none".
@@ -8410,6 +8412,7 @@ async def _collect_global_sessions(
     limit: int,
     local_scope_limit: int = _AGENT_LIST_PAGE_LIMIT,
     scopes_archives: bool | None = None,
+    viewer: tuple[bool, str | None] | None = None,
 ) -> _DiscoveryPage:
     """
     Fetch the global session list via ``GET /v1/sessions``.
@@ -8442,6 +8445,8 @@ async def _collect_global_sessions(
         applied locally, which drops rows from each page.
     :param scopes_archives: The caller's earlier
         :func:`_server_scopes_archives` answer; ``None`` probes the server.
+    :param viewer: The caller's earlier :func:`_session_list_viewer` answer;
+        ``None`` looks it up when the scope is applied locally.
     :returns: Projected global session entries and continuation metadata.
     """
     server_visibility = visibility
@@ -8459,7 +8464,9 @@ async def _collect_global_sessions(
         # An older server drops archived rows under mine/shared, which would
         # hide a trigger manager's archived workers. List every accessible
         # session as before and apply the scope here, as the sidebar does.
-        resolved, viewer_id = await _session_list_viewer(server_client)
+        resolved, viewer_id = (
+            await _session_list_viewer(server_client) if viewer is None else viewer
+        )
         if not resolved:
             return _DiscoveryPage([], False, failed=True)
         server_visibility = "all"
