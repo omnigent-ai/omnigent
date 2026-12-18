@@ -90,6 +90,12 @@ describe("claudePermissionMode", () => {
       ).toBe("plan");
     });
 
+    it("falls back to the mode the server reports for a session without launch args", () => {
+      // A claude-sdk session has no terminal; the server reports its spec mode.
+      expect(claudePermissionModeFromSession({ labels: {}, permissionMode: "plan" })).toBe("plan");
+      expect(claudePermissionModeFromSession({ labels: {}, permissionMode: null })).toBeNull();
+    });
+
     it("reads the flag value even when other launch args precede it", () => {
       expect(
         claudePermissionModeFromSession({

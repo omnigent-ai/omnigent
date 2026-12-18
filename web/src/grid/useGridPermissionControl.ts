@@ -1,6 +1,7 @@
 import { useRef, useState } from "react";
 import { toast } from "sonner";
 import { useConversationEntryState } from "@/hooks/useConversationEntryState";
+import { useLivePermissionModeHarnesses } from "@/lib/agentLabels";
 import {
   nextPermissionModePress,
   permissionChip,
@@ -24,7 +25,8 @@ export function useGridPermissionControl(
 ) {
   const sessionId = session?.id ?? null;
   const entry = useConversationEntryState(sessionId);
-  const kind = session ? permissionChipKind(session) : null;
+  const livePermissionModeHarnesses = useLivePermissionModeHarnesses();
+  const kind = session ? permissionChipKind(session, livePermissionModeHarnesses) : null;
   const chip =
     kind === null
       ? null

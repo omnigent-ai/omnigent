@@ -204,6 +204,8 @@ interface SessionResponseWire {
   llm_model?: string | null;
   /** Effective brain harness (override-aware), e.g. ``"claude-sdk"``. */
   harness?: string | null;
+  /** Permission mode the session runs in, in its harness's vocabulary. */
+  permission_mode?: string | null;
   model_override?: string | null;
   inference_configured?: boolean;
   inference_error?: string | null;
@@ -414,6 +416,7 @@ function sessionFromWire(wire: SessionResponseWire): Session {
     reasoningEffort: wire.reasoning_effort,
     llmModel: wire.llm_model,
     harness: wire.harness ?? null,
+    permissionMode: wire.permission_mode ?? null,
     modelOverride: wire.model_override,
     costControlModeOverride: wire.cost_control_mode_override,
     subagentRoutingOverride: wire.subagent_routing_override,

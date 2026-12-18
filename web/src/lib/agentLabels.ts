@@ -48,6 +48,7 @@ interface HarnessCatalogRow {
     integration_mode?: string | null;
     effort?: string | null;
     workspace_file_mentions?: boolean | null;
+    live_permission_mode?: boolean | null;
   } | null;
 }
 
@@ -72,6 +73,8 @@ export interface HarnessCatalog {
   effortFamilies: Record<string, string>;
   /** ids the server declares ``workspace_file_mentions`` for. */
   fileMentionHarnesses: ReadonlySet<string>;
+  /** ids the server declares ``live_permission_mode`` for. */
+  livePermissionModeHarnesses: ReadonlySet<string>;
 }
 
 /** Pull each row's declared effort family; rows without one are skipped. */
@@ -93,11 +96,13 @@ export async function fetchHarnessCatalog(): Promise<HarnessCatalog> {
   const labels: Record<string, string> = { ...BRAIN_HARNESS_LABELS };
   const acpHarnesses = new Set<string>();
   const fileMentionHarnesses = new Set<string>();
+  const livePermissionModeHarnesses = new Set<string>();
   for (const row of body.data ?? []) {
     if (typeof row.id !== "string") continue;
     if (typeof row.label === "string") labels[row.id] = row.label;
     if (row.capabilities?.integration_mode === ACP_INTEGRATION_MODE) acpHarnesses.add(row.id);
     if (row.capabilities?.workspace_file_mentions === true) fileMentionHarnesses.add(row.id);
+    if (row.capabilities?.live_permission_mode === true) livePermissionModeHarnesses.add(row.id);
   }
   // The server keys setup_steps by every spelling (codex-native, opencode, …)
   // so the dialog resolves whatever harness the session declares.
@@ -109,6 +114,7 @@ export async function fetchHarnessCatalog(): Promise<HarnessCatalog> {
     acpHarnesses,
     effortFamilies: effortFamiliesFromCatalog(body.data ?? []),
     fileMentionHarnesses,
+    livePermissionModeHarnesses,
   };
 }
 
@@ -212,6 +218,21 @@ const NO_FILE_MENTION_HARNESSES: ReadonlySet<string> = new Set<string>();
  */
 export function useFileMentionHarnesses(enabled = true): ReadonlySet<string> {
   return useHarnessCatalog((c) => c.fileMentionHarnesses, NO_FILE_MENTION_HARNESSES, enabled);
+}
+
+const NO_LIVE_PERMISSION_MODE_HARNESSES: ReadonlySet<string> = new Set<string>();
+
+/**
+ * Catalog harness ids whose running session can switch permission mode
+ * (``capabilities.live_permission_mode``), e.g. ``claude-sdk``. Native wrappers
+ * aren't catalog rows; the composer recognizes those by their wrapper label.
+ */
+export function useLivePermissionModeHarnesses(enabled = true): ReadonlySet<string> {
+  return useHarnessCatalog(
+    (c) => c.livePermissionModeHarnesses,
+    NO_LIVE_PERMISSION_MODE_HARNESSES,
+    enabled,
+  );
 }
 
 const NO_EFFORT_FAMILIES: Record<string, string> = {};

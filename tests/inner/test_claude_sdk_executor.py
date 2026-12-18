@@ -8788,11 +8788,14 @@ def _make_recovery_fake_sdk():
         ClaudeAgentOptions = SDKClaudeAgentOptions
         HookMatcher = SDKHookMatcher
         created_clients = []
+        # Set to make the CLI refuse a live permission-mode switch.
+        refuse_permission_mode = False
 
         class ClaudeSDKClient:
             def __init__(self, options, transport=None):
                 self.options = options
                 self.prompts = []
+                self.permission_modes = []
                 self._query = None
                 self._transport = _make_transport_with_process(None)
                 _FakeSDK.created_clients.append(self)
@@ -8808,6 +8811,11 @@ def _make_recovery_fake_sdk():
 
             async def set_model(self, model):
                 return None
+
+            async def set_permission_mode(self, mode):
+                if _FakeSDK.refuse_permission_mode:
+                    raise RuntimeError("control request failed")
+                self.permission_modes.append(mode)
 
             async def disconnect(self):
                 return None
@@ -9096,6 +9104,89 @@ async def test_effort_changes_rebuild_client_with_history(initial_effort, compac
 
     assert len(fake_sdk.created_clients) == 3
     assert [call.args[0] for call in close.await_args_list] == fake_sdk.created_clients[:2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cli_refuses", [False, True], ids=["switched-live", "cli-refuses"])
+async def test_permission_mode_switches_the_live_client_or_relaunches_it(cli_refuses) -> None:
+    """A switched mode reaches the next query: live when its launch options match, else relaunched.
+
+    ``auto`` pre-approves Omnigent's tools and installs the safety-check retry hook at
+    launch, so moving into or out of it needs a new client that replays the history.
+    """
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+    from omnigent.inner.executor import ExecutorConfig
+
+    fake_sdk = _make_recovery_fake_sdk()
+    fake_sdk.refuse_permission_mode = cli_refuses
+    executor = ClaudeSDKExecutor(permission_mode="default")
+    messages = []
+    # (requested mode, whether the turn needs a new client)
+    turns = [
+        (None, True),
+        ("plan", cli_refuses),
+        ("plan", False),
+        ("acceptEdits", cli_refuses),
+        ("auto", True),
+        ("default", True),
+    ]
+    with (
+        patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=fake_sdk),
+        patch.object(executor, "_force_close_client", new_callable=AsyncMock),
+    ):
+        for index, (mode, relaunched) in enumerate(turns):
+            clients_before = len(fake_sdk.created_clients)
+            messages.append({"role": "user", "content": f"question {index}", "session_id": "mode"})
+            extra = {} if mode is None else {"permission_mode": mode}
+            events = [
+                event
+                async for event in executor.run_turn(messages, [], "", ExecutorConfig(extra=extra))
+            ]
+            assert not [event for event in events if isinstance(event, ExecutorError)]
+            client = executor._clients["mode"].client
+            assert (len(fake_sdk.created_clients) > clients_before) is relaunched, index
+            expected_mode = mode or "default"
+            if relaunched:
+                assert client.options.permission_mode == expected_mode
+                # A relaunched client gets the conversation so far.
+                for previous in range(index):
+                    assert f"question {previous}" in client.prompts[-1]
+            else:
+                assert client.prompts[-1] == f"question {index}"
+            assert executor._permission_mode == expected_mode
+            messages.append({"role": "assistant", "content": f"answer {index}"})
+
+    live_switches = [
+        mode for client in fake_sdk.created_clients for mode in client.permission_modes
+    ]
+    assert live_switches == ([] if cli_refuses else ["plan", "acceptEdits"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["bypassPermissions", "dontAsk", "nonsense"])
+async def test_permission_mode_switch_refuses_launch_only_modes(mode) -> None:
+    """A turn asking for a mode a running session can't switch to fails before any client."""
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+    from omnigent.inner.executor import ExecutorConfig
+
+    fake_sdk = _make_recovery_fake_sdk()
+    executor = ClaudeSDKExecutor()
+    with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=fake_sdk):
+        events = [
+            event
+            async for event in executor.run_turn(
+                [{"role": "user", "content": "hi"}],
+                [],
+                "",
+                ExecutorConfig(extra={"permission_mode": mode}),
+            )
+        ]
+
+    [error] = events
+    assert isinstance(error, ExecutorError)
+    assert "cannot be switched to" in error.message
+    assert fake_sdk.created_clients == []
+    assert executor._permission_mode == "auto"
 
 
 def test_tool_call_metadata_marks_only_omnigent_mcp_tools_as_dispatched() -> None:

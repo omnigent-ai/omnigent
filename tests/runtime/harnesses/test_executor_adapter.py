@@ -2783,9 +2783,14 @@ async def test_executor_adapter_builds_config_from_request() -> None:
         input="hi",
         reasoning={"effort": "medium"},
         max_output_tokens=65536,
+        permission_mode="plan",
     )
     await adapter.run_turn(request, ctx)
-    assert captured["extra"] == {"reasoning_effort": "medium", "max_tokens": 65536}
+    assert captured["extra"] == {
+        "reasoning_effort": "medium",
+        "max_tokens": 65536,
+        "permission_mode": "plan",
+    }
     assert captured["model"] is None
 
 

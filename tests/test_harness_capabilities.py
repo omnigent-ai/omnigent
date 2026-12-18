@@ -110,6 +110,17 @@ def test_workspace_file_mentions_cover_native_agents_and_claude_sdk() -> None:
     assert declared == {agent.harness for agent in native_agents()} | {"claude-sdk"}
 
 
+def test_live_permission_mode_covers_the_harnesses_the_session_patch_switches() -> None:
+    # PATCH permission_mode switches claude-native and devin-native in their TUI and
+    # claude-sdk in its live client; the web shows its picker from this declaration.
+    declared = {
+        harness
+        for harness, capability in harness_capabilities().items()
+        if capability.live_permission_mode
+    }
+    assert declared == {"claude-native", "claude-sdk", "devin-native"}
+
+
 def test_p0_bench_harnesses_declare_interrupt_and_streaming() -> None:
     # The harness bench live-probes these four and declares them SUPPORTED for
     # interrupt + streaming; the capability declaration must match so the bench
@@ -173,6 +184,7 @@ def test_optional_bench_capabilities_default_to_unknown() -> None:
         "shell_tool_prompt": None,
         "instruction_delivery": "unknown",
         "workspace_file_mentions": None,
+        "live_permission_mode": None,
     }
 
 

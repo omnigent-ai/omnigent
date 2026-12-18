@@ -106,6 +106,7 @@ from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
 from omnigent.inner.datamodel import OSEnvSpec
 from omnigent.inner.executor import Executor
 from omnigent.inner.os_env_serialization import resolve_harness_os_env
+from omnigent.native.permission_modes import CLAUDE_SDK_DEFAULT_PERMISSION_MODE
 from omnigent.runner.identity import runner_mcp_disabled_servers_active_harnesses
 from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
 from omnigent.spec.types import RetryPolicy
@@ -142,7 +143,7 @@ _ENV_API_KEY_HELPER = "HARNESS_CLAUDE_SDK_API_KEY_HELPER"
 # Default permission mode for the Claude SDK. ``"auto"`` auto-approves
 # tool calls with background safety checks that verify actions align
 # with the request.
-_DEFAULT_PERMISSION_MODE = "auto"
+_DEFAULT_PERMISSION_MODE = CLAUDE_SDK_DEFAULT_PERMISSION_MODE
 
 
 def _resolve_os_env() -> OSEnvSpec:

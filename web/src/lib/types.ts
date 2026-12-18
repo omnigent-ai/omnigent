@@ -411,6 +411,11 @@ export interface Session {
    */
   harness?: string | null;
   /**
+   * Permission mode the session runs in, in its harness's vocabulary, e.g.
+   * ``"plan"``. For claude-sdk, its switched mode or else its launch mode.
+   */
+  permissionMode?: string | null;
+  /**
    * Per-session LLM model override, e.g. ``"claude-opus-4-7"``. Set
    * via the picker or REPL's ``/model`` — both write the same column
    * so the surfaces stay in sync.

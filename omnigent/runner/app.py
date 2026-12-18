@@ -87,6 +87,10 @@ from omnigent.native.input_diagnostics import input_attributes
 from omnigent.native.native_coding_agents import (
     native_coding_agent_for_harness,
 )
+from omnigent.native.permission_modes import (
+    CLAUDE_PERMISSION_MODE_LABEL_KEY,
+    CLAUDE_SWITCHABLE_PERMISSION_MODES,
+)
 from omnigent.runner import native as _native
 from omnigent.runner import pending_approvals, pr_reports
 from omnigent.runner import subagent_work as _subagent_work
@@ -1892,6 +1896,10 @@ def create_runner_app(
     # snapshot and updated by ``effort_change``. In-process harnesses learn the
     # effort only from the forwarded turn body, which is built field by field.
     _session_reasoning_effort: dict[str, str] = {}
+    # session_id → Claude Code permission mode a claude-sdk session was switched
+    # to, seeded from the session-init labels and updated by
+    # ``permission_mode_change``; forwarded on each of its turns.
+    _session_permission_mode: dict[str, str] = {}
     _session_skills_cache: dict[
         str, tuple[float, list[SkillSpec], bool, bool, frozenset[str]]
     ] = {}
@@ -3450,6 +3458,12 @@ def create_runner_app(
             _session_sub_agent_names[session_id] = envelope.sub_agent_name
         if snapshot.reasoning_effort:
             _session_reasoning_effort[session_id] = snapshot.reasoning_effort
+        _labelled_permission_mode = snapshot.labels.get(CLAUDE_PERMISSION_MODE_LABEL_KEY)
+        if (
+            _labelled_permission_mode is not None
+            and _labelled_permission_mode in CLAUDE_SWITCHABLE_PERMISSION_MODES
+        ):
+            _session_permission_mode[session_id] = _labelled_permission_mode
         _session_init_envelopes[session_id] = (time.monotonic(), envelope)
         # Save the session's instructions so that every launch after this one adds them.
         # An empty string clears the saved text; a message without the field keeps it.
@@ -5049,6 +5063,7 @@ def create_runner_app(
         _session_snapshot_locks.pop(session_id, None)
         _session_init_envelopes.pop(session_id, None)
         _session_reasoning_effort.pop(session_id, None)
+        _session_permission_mode.pop(session_id, None)
         _session_spec_locks.pop(session_id, None)
         _session_fs_registries.pop(session_id, None)
         _session_agent_ids.pop(session_id, None)
@@ -7209,6 +7224,30 @@ def create_runner_app(
         remembered = _session_reasoning_effort.get(conv)
         return {"effort": remembered} if remembered else None
 
+    def _remember_sdk_permission_mode(conv: str, body: object) -> Response:
+        """Keep a claude-sdk session's switched permission mode for its next turns.
+
+        The harness applies it to the live Claude client when the next turn
+        starts, so the 200 echoes the mode the session will run in.
+
+        :param conv: Session/conversation id.
+        :param body: The ``permission_mode_change`` event body.
+        :returns: 200 ``{"permission_mode": mode}``, or 400 for a mode a running
+            Claude session can't switch to.
+        """
+        mode = body.get("permission_mode") if isinstance(body, dict) else None
+        if not isinstance(mode, str) or mode not in CLAUDE_SWITCHABLE_PERMISSION_MODES:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": "invalid_input",
+                    "detail": "Body 'permission_mode' must be one of "
+                    f"{sorted(CLAUDE_SWITCHABLE_PERMISSION_MODES)}",
+                },
+            )
+        _session_permission_mode[conv] = mode
+        return JSONResponse(status_code=200, content={"permission_mode": mode})
+
     async def _run_turn_bg_setup_and_stream(
         msg_body: _JsonObject,
         conv: str,
@@ -7435,6 +7474,10 @@ def create_runner_app(
                     harness_name,
                     format_supported(_supported) if _supported else "no effort override",
                 )
+        # Every turn repeats the mode, so a restarted harness picks it back up.
+        _permission_mode = _session_permission_mode.get(conv)
+        if _permission_mode is not None and harness_name == "claude-sdk":
+            harness_body["permission_mode"] = _permission_mode
         if _session_histories[conv]:
             harness_body["content"] = _session_histories[conv]
         else:
@@ -9968,6 +10011,11 @@ def create_runner_app(
                     conversation_id,
                     mode,
                 )
+            # The server sends this only for a claude-sdk session among the rest; a
+            # runner that hasn't resolved the harness yet (no turn since it started)
+            # still keeps the mode for the session's next turn.
+            if harness in (None, "claude-sdk"):
+                return _remember_sdk_permission_mode(conversation_id, body)
             return Response(status_code=204)
 
         if body_type == "btw_dismiss":

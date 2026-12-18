@@ -372,6 +372,7 @@ describe("createSession", () => {
       pendingInputs: [],
       failedInputs: [],
       permissionLevel: null,
+      permissionMode: null,
       parentSessionId: null,
       subAgentName: null,
       terminalLaunchArgs: null,

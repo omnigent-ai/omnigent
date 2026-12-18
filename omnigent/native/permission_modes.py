@@ -54,6 +54,19 @@ PERMISSION_LAUNCH_ARGS: dict[str, dict[str, list[str]]] = {
     },
 }
 
+# Claude Code modes a running session can switch to: claude-native through its
+# shift+tab cycle, claude-sdk through ``ClaudeSDKClient.set_permission_mode``.
+CLAUDE_SWITCHABLE_PERMISSION_MODES: frozenset[str] = frozenset(
+    {"default", "acceptEdits", "plan", "auto"}
+)
+
+# The mode claude-sdk launches in when its agent spec sets no ``permission_mode``.
+CLAUDE_SDK_DEFAULT_PERMISSION_MODE = "auto"
+
+# Session label holding the Claude Code permission mode a session is in now, for
+# both claude-native and claude-sdk.
+CLAUDE_PERMISSION_MODE_LABEL_KEY = "omnigent.claude_native.permission_mode"
+
 # Shared by every rejection of an automation's permission_mode.
 AGENT_DEFAULT_PERMISSION_MODE_HINT = "JSON null (not the string 'null') for the agent default"
 

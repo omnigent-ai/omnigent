@@ -80,6 +80,7 @@ from omnigent.models.claude_model_vocabulary import (
 )
 from omnigent.models.model_metadata import concrete_reported_model
 from omnigent.models.model_override import is_databricks_model_id
+from omnigent.native.permission_modes import CLAUDE_SWITCHABLE_PERMISSION_MODES
 from omnigent.runtime.mcp_tool_result import decode_mcp_image_result
 from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
 from omnigent.spec.types import RetryPolicy
@@ -405,6 +406,7 @@ class _ClaudeClient(Protocol):
         session_id: str = "",
     ) -> None: ...
     async def set_model(self, model: str | None) -> None: ...
+    async def set_permission_mode(self, mode: str) -> None: ...
     async def interrupt(self) -> None: ...
     async def get_mcp_status(self) -> Mapping[str, object]: ...
     async def reconnect_mcp_server(self, server_name: str) -> None: ...
@@ -1651,6 +1653,14 @@ _OMNIGENT_MCP_PREFIX = "mcp__omnigent__"
 # Permission modes in which Omnigent's tools are pre-approved (``allowed_tools``), so the
 # CLI asks no consent for them.
 _OMNIGENT_TOOLS_PREAPPROVED_MODES = ("auto", "bypassPermissions")
+
+
+def _permission_mode_launch_options(mode: str) -> tuple[bool, bool]:
+    """What a permission mode fixes at launch: Omnigent tools pre-approved, auto's retry hook.
+
+    A live client can switch only between modes that agree on both.
+    """
+    return mode in _OMNIGENT_TOOLS_PREAPPROVED_MODES, mode == "auto"
 
 
 class _RelayConsents:
@@ -3458,6 +3468,26 @@ class ClaudeSDKExecutor(Executor):
         options.cli_path = launcher
         return relay, launcher
 
+    async def _switch_live_permission_mode(self, state: _ClaudeClientState, mode: str) -> bool:
+        """Switch a live client's CLI to *mode*, as Claude Code's own mode change does.
+
+        :returns: ``False`` when the client must be replaced instead: *mode* needs
+            other launch options, or the CLI refused the switch.
+        """
+        if _permission_mode_launch_options(mode) != _permission_mode_launch_options(
+            self._permission_mode
+        ):
+            return False
+        try:
+            await state.client.set_permission_mode(mode)
+        except Exception:
+            logger.warning(
+                "Claude CLI refused permission mode %r; relaunching it", mode, exc_info=True
+            )
+            return False
+        self._permission_mode = mode
+        return True
+
     async def _reconnect_signed_in_mcp_servers(self, state: _ClaudeClientState) -> bool:
         """Reconnect servers the host reports signed in since this client last checked.
 
@@ -4633,6 +4663,26 @@ class ClaudeSDKExecutor(Executor):
         except ValueError as exc:
             yield ExecutorError(message=describe_exception(exc), retryable=False)
             return
+        requested_permission_mode = cfg.extra.get("permission_mode")
+        if requested_permission_mode is not None and (
+            requested_permission_mode not in CLAUDE_SWITCHABLE_PERMISSION_MODES
+        ):
+            yield ExecutorError(
+                message=(
+                    f"Permission mode {requested_permission_mode!r} cannot be switched to; "
+                    f"use one of {sorted(CLAUDE_SWITCHABLE_PERMISSION_MODES)}"
+                ),
+                retryable=False,
+            )
+            return
+        # The session's switched mode, applied below once it is known whether a
+        # live client takes it or a new one launches in it.
+        switch_permission_mode = (
+            requested_permission_mode
+            if requested_permission_mode is not None
+            and requested_permission_mode != self._permission_mode
+            else None
+        )
 
         session_key = self._session_key(messages)
         crashed_reason = self._crashed_sessions.get(session_key)
@@ -4675,17 +4725,25 @@ class ClaudeSDKExecutor(Executor):
             # holds the prompt. Rebuild with history for conversational turns, but let
             # /compact operate on the existing client's context.
             rebuild = state.effort != reasoning_effort or state.mcp_control_timed_out
-            if not rebuild:
-                try:
+            try:
+                if not rebuild and switch_permission_mode is not None:
+                    rebuild = not await self._switch_live_permission_mode(
+                        state, switch_permission_mode
+                    )
+                if not rebuild:
                     rebuild = not await self._reconnect_signed_in_mcp_servers(state)
-                except asyncio.CancelledError:
-                    self._evict_client_on_cancel(session_key, expected_client=state.client)
-                    raise
+            except asyncio.CancelledError:
+                self._evict_client_on_cancel(session_key, expected_client=state.client)
+                raise
             if rebuild:
                 await self._close_live_client(session_key, expected_client=state.client)
                 resume_session = False
                 messages = await self._deliver_large_text_uploads(messages, tools, cfg)
                 prompt = await self._fresh_session_prompt(messages, cfg)
+        if switch_permission_mode is not None and not resume_session:
+            # The client this turn launches starts in the switched mode. A /compact
+            # on a live client leaves the switch to the next turn, which repeats it.
+            self._permission_mode = switch_permission_mode
 
         from omnigent.harnesses.claude_native.bridge import (
             MANAGED_MCP_RELAY_MISSING_WARNING,
