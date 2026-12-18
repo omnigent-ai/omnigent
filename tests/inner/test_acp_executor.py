@@ -3195,8 +3195,8 @@ async def test_stalled_stdin_write_fails_and_frees_interrupt() -> None:
         with patch.object(acp_executor_module, "_STDIN_WRITE_TIMEOUT_SECONDS", 0.5):
             with pytest.raises(BrokenPipeError, match="stopped reading stdin"):
                 await asyncio.wait_for(ex._send(big), 5)
-            # The write lock is free again, and the closed pipe fails fast.
-            assert await asyncio.wait_for(ex.interrupt_session("s1"), 5) is False
+            # The write lock is free again, so session/cancel no longer waits on it.
+            await asyncio.wait_for(ex.interrupt_session("s1"), 5)
     finally:
         proc.kill()
         await proc.wait()

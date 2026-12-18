@@ -808,8 +808,6 @@ class AcpExecutor(Executor):
         encoded = (json.dumps(msg) + "\n").encode("utf-8")
         stdin = self._proc.stdin
         async with self._write_lock:
-            if stdin.is_closing():
-                raise BrokenPipeError("ACP subprocess stdin is closed")
             stdin.write(encoded)
             try:
                 await asyncio.wait_for(stdin.drain(), timeout=_STDIN_WRITE_TIMEOUT_SECONDS)
