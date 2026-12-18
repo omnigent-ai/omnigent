@@ -61,7 +61,6 @@ import { VideoPlayer, type VideoPlayerProps } from "@/components/VideoPlayer";
 import { isRemoteVideoUrl, isVideoFile } from "@/lib/video";
 import { useThrottledValue } from "@/hooks/useThrottledValue";
 import { withBasePath } from "@/lib/basePath";
-import { withProjectSliceKey } from "@/lib/projectUrl";
 import { copyText } from "@/lib/clipboard";
 import { absoluteWorkspacePath } from "@/lib/composerContext";
 import { followLinkWithPopupFallback } from "@/lib/openLinkInApp";
@@ -486,10 +485,7 @@ export function WorkspaceFileLink({
   ...props
 }: WithHastNode<React.ComponentPropsWithoutRef<"a">>) {
   const marked = (props as Record<string, unknown>)[WORKSPACE_FILE_LINK_ATTR];
-  // Bare project URLs also arrive marked as workspace paths.
-  const target = typeof marked === "string" ? marked : href;
-  const keyedHref = typeof target === "string" ? withProjectSliceKey(target) : target;
-  const path = typeof marked === "string" && keyedHref === marked ? marked : "";
+  const path = typeof marked === "string" ? marked : "";
   const {
     open: openWorkspaceFile,
     unopenable,
@@ -528,7 +524,7 @@ export function WorkspaceFileLink({
     // `/c/<id>`) under the deployment base path; no-op for external URLs, `#`
     // fragments, and at the origin root. The router basename does not reach raw
     // markdown anchors, so they are prefixed here.
-    const rebased = typeof keyedHref === "string" ? withBasePath(keyedHref) : keyedHref;
+    const rebased = typeof href === "string" ? withBasePath(href) : href;
     // Streamdown renders external links with target="_blank"; those need the
     // popup fallback so a click still works where new tabs can't open.
     const blankHref = props.target === "_blank" && typeof rebased === "string" ? rebased : null;
@@ -1061,12 +1057,10 @@ function ZoomableMarkdownImage({
   [WORKSPACE_IMAGE_ATTR]: workspacePath,
   ...props
 }: WithHastNode<React.ComponentProps<"img">> & { [WORKSPACE_IMAGE_ATTR]?: string }) {
-  const source = workspacePath ?? src;
-  const keyedSrc = typeof source === "string" ? withProjectSliceKey(source) : undefined;
-  if (workspacePath && keyedSrc === workspacePath) {
+  if (workspacePath) {
     return <WorkspaceMarkdownImage path={workspacePath} alt={alt ?? ""} />;
   }
-  const resolvedSrc = keyedSrc && keyedSrc !== source ? withBasePath(keyedSrc) : keyedSrc;
+  const resolvedSrc = typeof src === "string" ? src : undefined;
   return <ZoomableImage {...props} src={resolvedSrc} alt={alt ?? ""} />;
 }
 

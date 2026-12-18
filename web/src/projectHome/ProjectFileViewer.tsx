@@ -11,8 +11,6 @@ import { useWorkspaceDraftOwner } from "@/lib/workspaceDraftOwner";
 import { useParams, useSearchParams, useRebasePath, useLocation } from "@/lib/routing";
 import { projectHomePath } from "./projectHomeNavigation";
 import { stripBasePath, withBasePath } from "@/lib/basePath";
-import { withProjectSliceKey } from "@/lib/projectUrl";
-import { SLICE_KEY_PARAM } from "@/lib/routingKey";
 import { Maximize2Icon, Minimize2Icon, XIcon } from "lucide-react";
 import {
   useLayoutEffect,
@@ -253,11 +251,8 @@ function projectFileViewerUrl(
 ): URL {
   const link = new URL(
     withBasePath(rebasePath(projectHomePath(projectName ?? projectId, projectId))),
-    document.baseURI,
+    window.location.origin,
   );
-  if (link.origin === window.location.origin && !link.searchParams.has(SLICE_KEY_PARAM)) {
-    link.searchParams.set(SLICE_KEY_PARAM, projectId);
-  }
   link.searchParams.set("artifact", fileId);
   return link;
 }
@@ -997,7 +992,7 @@ export function ProjectFileViewerHost({
       if (!projectId || level === null || href.startsWith("#")) return false;
       let url: URL;
       try {
-        url = new URL(href, document.baseURI);
+        url = new URL(href, window.location.href);
       } catch {
         return false;
       }
@@ -1030,12 +1025,8 @@ export function ProjectFileViewerHost({
         const viewer = hosted
           ? url
           : projectFileViewerUrl(rebasePath, projectName, projectId, fileId);
-        if (hosted) {
-          viewer.pathname = withBasePath(url.pathname);
-          if (!viewer.searchParams.has(SLICE_KEY_PARAM)) {
-            viewer.searchParams.set(SLICE_KEY_PARAM, projectId);
-          }
-        } else if (comment) viewer.searchParams.set("comment", comment);
+        if (hosted) viewer.pathname = withBasePath(url.pathname);
+        else if (comment) viewer.searchParams.set("comment", comment);
         window.open(viewer.href, "_blank", "noopener,noreferrer");
       } else void open(fileId, null, comment);
       return true;
@@ -1206,7 +1197,7 @@ function FileBody({
         <div className="flex items-start gap-2">
           {linkDestination ? (
             <a
-              href={withProjectSliceKey(linkDestination)}
+              href={linkDestination}
               target="_blank"
               rel="noopener noreferrer"
               className="min-w-0 flex-1 break-all text-sm underline"
