@@ -281,16 +281,21 @@ def native_role_copy_source(
     return None
 
 
-def inherited_agent_id(project: Project, identity_id: str, agent_id: str | None) -> str | None:
-    """The agent a role's views and edits treat as its own, or ``None`` when it inherits.
+def split_agent_reference(
+    project: Project, identity_id: str, agent_id: str | None
+) -> tuple[str | None, str | None]:
+    """A role's stored agent as ``(explicit, automatic)``: an explicit choice, or an automatic
+    native copy the role's host default may replace. Exactly one is set, or neither.
 
-    An automatic native copy inherits the default its host resolves, exactly as an
-    unset agent does, so views and edits resolve the proposed host's default and mint
-    nothing: the copy is minted at session start only. A pure derivation, no read.
+    A pure derivation, no read. Start, the views and the edits resolve the pair alike, so
+    an automatic copy never reads as a choice in one place and as inherited in another.
     """
-    if native_role_copy_source(project, identity_id, agent_id) is not None:
-        return None
-    return agent_id
+    if (
+        agent_id is not None
+        and native_role_copy_source(project, identity_id, agent_id) is not None
+    ):
+        return None, agent_id
+    return agent_id, None
 
 
 def mint_role_agent(factory: RoleAgentSource, project: Project, identity_id: str) -> Agent | None:

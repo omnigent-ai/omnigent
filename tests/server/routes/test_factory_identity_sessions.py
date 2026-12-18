@@ -6316,7 +6316,9 @@ async def test_role_default_agent_matches_the_target_hosts_harnesses(
         assert role["effective_permission_mode"] == (
             mode if local or managed else "approve-for-me"
         )
-        assert len([sql for sql in statements if "FROM agents" in sql]) <= 2
+        # One batched prefetch of the page's stored agents, the role's own copy included, so a
+        # retained copy can be judged; plus each host's native default lookup.
+        assert len([sql for sql in statements if "FROM agents" in sql]) <= 3
         if placement_source == "override":
             [writer] = [item for item in listing.json()["data"] if item["name"] == "Writer"]
             assert writer["effective_harness"] == "claude-native"
@@ -7849,3 +7851,66 @@ async def test_an_explicit_or_named_copy_still_validates_against_its_own_harness
     )
     assert refused.status_code == 400, refused.text
     assert identities.get_identity(project_id, pm).agent_id == IDENTITY_AGENT_ID
+
+
+async def test_a_retained_copy_is_judged_while_no_native_default_resolves(
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Restarting with OMNIGENT_SEEDED_AGENTS="" suppresses the native names, so no host
+    default resolves, but the role's project-scoped Claude copy stays usable and its
+    next Start keeps running it. The views and the permission edit must judge that same
+    copy, not report the role as unavailable."""
+    from omnigent.native.native_coding_agents import NATIVE_CODING_AGENTS
+
+    client = client_for("factory")
+    app = client._transport.app
+    store = app.state.factory.conversation_store
+    identities = SqlAlchemyProjectIdentityStore(db_uri)
+    project_id, pm = await _project_without_agents(client, db_uri)
+    host = _online_host(app, monkeypatch)
+    identities.update_identity(
+        project_id,
+        pm,
+        actor_user_id=ALICE,
+        session_overrides={"workspace": "/work/reviewer", "host_id": host},
+    )
+    started = await _start(client, project_id, pm)
+    assert started.status_code == 200, started.text
+    claude_copy = _native_copy_id(project_id, pm, CLAUDE_NATIVE_AGENT_NAME)
+    assert store.get_conversation(started.json()["session_id"]).agent_id == claude_copy
+    assert await store.delete_conversation(started.json()["session_id"])
+
+    # The seeder keeps the native rows but suppresses their names from default selection,
+    # which is what OMNIGENT_SEEDED_AGENTS="" does to the host default.
+    app.state.suppressed_agent_names = frozenset(
+        native.agent_name for native in NATIVE_CODING_AGENTS
+    )
+    placement = await client.get(
+        f"/v1/projects/{project_id}/factory/identities/{pm}/placement", headers=HEADERS
+    )
+    assert placement.status_code == 200, placement.text
+    assert "agent" not in placement.json()["unavailable"], placement.text
+    assert placement.json()["agent_name"] == CLAUDE_NATIVE_AGENT_NAME
+    listed = await client.get(f"/v1/projects/{project_id}/identities", headers=HEADERS)
+    [role] = [item for item in listed.json()["data"] if item["id"] == pm]
+    assert role["effective_harness"] == "claude-native"
+    assert "plan" in role["available_permission_modes"]
+
+    saved = await client.patch(
+        f"/v1/projects/{project_id}/identities/{pm}",
+        json={
+            "session_overrides": {
+                "workspace": "/work/reviewer",
+                "host_id": host,
+                "permission_mode": "plan",
+            }
+        },
+        headers=HEADERS,
+    )
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["effective_permission_mode"] == "plan"
+    restarted = await _start(client, project_id, pm)
+    assert restarted.status_code == 200, restarted.text
+    session = store.get_conversation(restarted.json()["session_id"])
+    assert (session.host_id, session.agent_id) == (host, claude_copy)
+    assert identities.get_identity(project_id, pm).agent_id == claude_copy

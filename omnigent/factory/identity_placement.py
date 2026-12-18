@@ -27,7 +27,7 @@ from omnigent.factory.identity_store import (
 )
 from omnigent.factory.module import gate
 from omnigent.factory.project_settings import factory_settings
-from omnigent.factory.role_agents import inherited_agent_id
+from omnigent.factory.role_agents import split_agent_reference
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.session_defaults import _validate_model
 from omnigent.factory.session_overlay import (
@@ -142,12 +142,12 @@ class PlacementChoices:
                         **self._placement(source.session_overrides),
                     }
                 )
-            source_agent_id = inherited_agent_id(project, source.id, source.agent_id)
-            if source_agent_id:
+            source_explicit, _ = split_agent_reference(project, source.id, source.agent_id)
+            if source_explicit:
                 self._add_agent(
                     {"from": "identity", "identity_id": source_id},
                     f"The {source.name}'s agent",
-                    source_agent_id,
+                    source_explicit,
                 )
         if list_server_agents and factory.agent_store is not None:
             page = factory.agent_store.list(limit=100, after=agent_after)
@@ -173,6 +173,23 @@ class PlacementChoices:
             and host.user_id == self.project.user_id
             and host.sandbox_provider is None
         )
+
+    def _effective_agent(
+        self, identity_id: str, stored: str | None
+    ) -> tuple[str | None, Agent | None, bool]:
+        """A role's agent id, agent, and whether it is the role's own, as Start runs it.
+
+        An automatic native copy yields the host's default when one resolves; otherwise
+        the copy is kept when usable, as Start keeps it. Nothing is minted here.
+        """
+        explicit, automatic = split_agent_reference(self.project, identity_id, stored)
+        agent_id = explicit or self.project.config.get("agent_id")
+        agent = self._agent(agent_id) if agent_id else self.project_agent
+        if agent is None and automatic is not None:
+            retained = self._agent(automatic)
+            if retained is not None and usable_by_identities(retained, self.project):
+                return automatic, retained, True
+        return agent_id, agent, explicit is not None
 
     def _agent(self, agent_id: str | None) -> Agent | None:
         if not agent_id:
@@ -222,10 +239,10 @@ class PlacementChoices:
                 unavailable["host"] = (
                     "The owner's host is offline. Connect a host before starting."
                 )
-        role_agent_id = inherited_agent_id(self.project, self.identity.id, self.identity.agent_id)
-        agent_id = role_agent_id or self.project.config.get("agent_id")
-        agent = self._agent(agent_id) if agent_id else self.project_agent
-        label = "The role's agent" if role_agent_id else "The project's agent"
+        agent_id, agent, is_role_agent = self._effective_agent(
+            self.identity.id, self.identity.agent_id
+        )
+        label = "The role's agent" if is_role_agent else "The project's agent"
         if agent is None or not usable_by_identities(agent, self.project):
             unavailable["agent"] = "The owner's agent is unavailable. Ask the owner to change it."
         elif agent.operator_authored or agent.created_by == self.caller.user_id:
@@ -331,11 +348,9 @@ class PlacementChoices:
                     overrides[key] = changes[key]
         effective = self.effective(overrides)
         self.validate_runtime(effective)
-        stored_agent_id = changes.get("agent_id", self.identity.agent_id)
-        agent_id = inherited_agent_id(
-            self.project, self.identity.id, stored_agent_id
-        ) or self.project.config.get("agent_id")
-        agent = self._agent(agent_id) if agent_id else self.project_agent
+        agent_id, agent, _ = self._effective_agent(
+            self.identity.id, changes.get("agent_id", self.identity.agent_id)
+        )
         if agent_id and (agent is None or not usable_by_identities(agent, self.project)):
             raise _unlisted()
         if agent is not None:

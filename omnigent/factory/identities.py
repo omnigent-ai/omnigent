@@ -55,11 +55,11 @@ from omnigent.factory.identity_store import (
 from omnigent.factory.project_settings import factory_settings, validate_reviewers
 from omnigent.factory.role_agents import (
     PreparedAgent,
-    inherited_agent_id,
     minted_role_agent_id,
     native_role_copy_source,
     prepare_role_agent,
     role_agent_id,
+    split_agent_reference,
 )
 from omnigent.factory.role_launch import (
     MissingRolePermissionDefault,
@@ -114,11 +114,11 @@ class _RoleAgents:
         store = self.factory.agent_store
         if not identities or store is None:
             return
-        inherited = {
-            identity.id: inherited_agent_id(self.project, identity.id, identity.agent_id)
+        references = {
+            identity.id: split_agent_reference(self.project, identity.id, identity.agent_id)
             for identity in identities
         }
-        requested = {agent_id for agent_id in inherited.values() if agent_id}
+        requested = {agent_id for pair in references.values() for agent_id in pair if agent_id}
         project_agent = self.project.config.get("agent_id")
         if isinstance(project_agent, str):
             requested.add(project_agent)
@@ -135,7 +135,7 @@ class _RoleAgents:
         if not project_agent and self.host_store is not None:
             host_ids: set[str] = set()
             for identity in identities:
-                if inherited[identity.id]:
+                if references[identity.id][0]:
                     continue
                 host_id = self._launch_settings(identity.session_overrides).get("host_id")
                 if isinstance(host_id, str) and (parsed := parse_id(host_id)):
@@ -157,9 +157,17 @@ class _RoleAgents:
                 self.by_name[agent.name] = agent
         return self.agents[agent_id]
 
-    def resolve(self, agent_id: str | None, settings: Mapping[str, Any]) -> Agent | None:
-        from omnigent.factory.identity_sessions import default_project_agent
+    def resolve(
+        self,
+        agent_id: str | None,
+        settings: Mapping[str, Any],
+        automatic_copy: str | None = None,
+    ) -> Agent | None:
+        """The agent a session with these settings runs, as Start resolves it.
 
+        An automatic native copy is replaced by the host's native default when one
+        resolves. Otherwise it is kept if usable, as Start keeps it, and nothing is minted.
+        """
         if agent_id:
             agent = self.get(agent_id)
             if agent and usable_by_identities(agent, self.project):
@@ -173,6 +181,16 @@ class _RoleAgents:
         if agent_id:
             # A deleted assignment requires an explicit replacement.
             return None
+        host_default = self._host_default(settings)
+        if host_default is None and automatic_copy is not None:
+            retained = self.get(automatic_copy)
+            return retained if retained and usable_by_identities(retained, self.project) else None
+        return host_default
+
+    def _host_default(self, settings: Mapping[str, Any]) -> Agent | None:
+        """The native default the settings' host resolves, or ``None``."""
+        from omnigent.factory.identity_sessions import default_project_agent
+
         host_id = settings.get("host_id")
         if host_id is not None and not isinstance(host_id, str):
             return None
@@ -244,9 +262,10 @@ class _RoleAgents:
         current: ProjectIdentity | None = None,
     ) -> None:
         """Check changed launch choices while allowing an unreadable role to be reset."""
-        stored = current.agent_id if agent_id is UNCHANGED_AGENT and current else agent_id
-        inherited_current = (
-            inherited_agent_id(self.project, current.id, current.agent_id) if current else None
+        current_reference = (
+            split_agent_reference(self.project, current.id, current.agent_id)
+            if current
+            else (None, None)
         )
         if isinstance(agent_id, str) and (current is None or agent_id != current.agent_id):
             agent = self.get(agent_id)
@@ -268,16 +287,16 @@ class _RoleAgents:
             not isinstance(mode, str) or mode in APPROVAL_SKIPPING_PERMISSION_MODES
         ):
             return
-        selected = (
-            inherited_agent_id(self.project, current.id, stored)
-            if current and isinstance(stored, str)
-            else None
-            if current
-            else agent_id
-        )
+        if current is None:
+            selected = (agent_id if isinstance(agent_id, str) else None, None)
+        else:
+            stored = current.agent_id if agent_id is UNCHANGED_AGENT else agent_id
+            selected = split_agent_reference(
+                self.project, current.id, stored if isinstance(stored, str) else None
+            )
         if (
             current
-            and selected == inherited_current
+            and selected == current_reference
             and previous.get("harness") == proposed.get("harness")
             and previous.get("host_id") == proposed.get("host_id")
             and (mode is None or mode == previous.get("permission_mode"))
@@ -289,7 +308,7 @@ class _RoleAgents:
             after = self._launch_settings(proposed)
             if all(before.get(key) == after.get(key) for key in ("model", "cost_control")):
                 return
-        harness, _ = self.launch(selected if isinstance(selected, str) else None, proposed, name)
+        harness, _ = self.launch(selected[0], proposed, name, automatic_copy=selected[1])
         if mode is not None and harness is not None:
             role_create_permission_args(harness, mode)
 
@@ -300,9 +319,10 @@ class _RoleAgents:
         name: str,
         *,
         memory_only: bool = False,
+        automatic_copy: str | None = None,
     ) -> tuple[str | None, AgentSpec | None]:
         settings = self._launch_settings(overrides)
-        agent = self.resolve(agent_id, settings)
+        agent = self.resolve(agent_id, settings, automatic_copy)
         if agent is None:
             raise OmnigentError(
                 "Choose an agent for this role before setting its permission mode, "
@@ -351,11 +371,15 @@ class _RoleAgents:
         unknown = view.copy()
         try:
             settings = with_project_defaults(identity.session_overrides, self.project.config)
+            explicit, automatic = split_agent_reference(
+                self.project, identity.id, identity.agent_id
+            )
             harness, spec = self.launch(
-                inherited_agent_id(self.project, identity.id, identity.agent_id),
+                explicit,
                 identity.session_overrides,
                 identity.name,
                 memory_only=True,
+                automatic_copy=automatic,
             )
             # A pending route or unverified executor has no permission vocabulary yet.
             if (spec is None and settings.get("harness") is not None) or (
