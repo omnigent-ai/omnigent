@@ -30,7 +30,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from omnigent.debug_logging import add_audit_attrs
 from omnigent.entities import Conversation
@@ -121,9 +121,35 @@ class _TicketRef(_Arguments):
     ticket_id: str = Id
 
 
+_EVENT_AFTER = (
+    "For after, use the opaque cursor from the previous response's next_cursor, "
+    "never an event position."
+)
+
+
 class _TicketEvents(_TicketRef):
-    after: str | None = Field(default=None, max_length=_CURSOR_MAX_CHARS)
+    after: str | None = Field(default=None, max_length=_CURSOR_MAX_CHARS, description=_EVENT_AFTER)
+    since_position: int | None = Field(
+        default=None,
+        ge=0,
+        le=2**31 - 1,
+        description="Only return events with a greater position, even when paging with after.",
+    )
+    newest_first: bool = Field(default=False, description="Page from newer events to older ones.")
     limit: int = Field(default=_PAGE, ge=1, le=EVENT_PAGE_MAX)
+
+    @field_validator("after", mode="before")
+    @classmethod
+    def reject_event_position(cls, value: object) -> object:
+        if type(value) in (int, float) or (
+            isinstance(value, str)
+            and len(value) <= _CURSOR_MAX_CHARS
+            and value.strip().isdecimal()
+        ):
+            raise ValueError(
+                "Pass the previous response's next_cursor or use since_position for a number."
+            )
+        return value
 
 
 class _TicketSessions(_TicketRef):
@@ -665,7 +691,10 @@ TOOLS: tuple[_Tool, ...] = (
     ),
     _Tool(
         "ticket_events",
-        "Read a ticket's activity, oldest first." + _SCOPE,
+        "Read a ticket's activity, oldest first by default. Set newest_first to page backwards. "
+        "Use since_position to keep only events above that position, even with after. "
+        + _EVENT_AFTER
+        + _SCOPE,
         _TicketEvents,
         _in_thread(tickets.list_events, "ticket_id"),
     ),
