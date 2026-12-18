@@ -92,3 +92,69 @@ def test_resolve_omp_executable_returns_resolved_path() -> None:
         which=lambda name: "/custom/omp" if name == "/custom/omp" else None,
     )
     assert resolved == "/custom/omp"
+
+
+def test_omp_supports_auto_approve_detects_the_flag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The probe returns True when ``omp --help`` lists ``--auto-approve``."""
+    import omnigent.harnesses.omp_native.main as omp_main
+
+    class _Proc:
+        returncode = 0
+        stdout = "--auto-approve                    Auto-approve all tool calls\n"
+
+    monkeypatch.setattr(omp_main.subprocess, "run", lambda *_a, **_k: _Proc())
+    assert omp_main.omp_supports_auto_approve("/usr/bin/omp") is True
+
+
+def test_omp_supports_auto_approve_fails_open_on_probe_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A probe error (missing binary, timeout) returns False, never raises.
+
+    omp errors hard on unknown flags, so a false True is a hard spawn error;
+    the probe must fail open so an older omp keeps working without the flag.
+    """
+    import omnigent.harnesses.omp_native.main as omp_main
+
+    def _boom(*_a, **_k):
+        raise OSError("no such executable")
+
+    monkeypatch.setattr(omp_main.subprocess, "run", _boom)
+    assert omp_main.omp_supports_auto_approve("/no/such/omp") is False
+
+
+def test_omp_supports_auto_approve_requires_token_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Prose mentions of 'auto-approve' do not trigger a false positive.
+
+    The ``--plan-yolo`` help line says "auto-approve the plan" without the
+    flag existing; a bare substring match would wrongly inject ``--auto-
+    approve`` and hard-fail the spawn on an older omp.
+    """
+    import omnigent.harnesses.omp_native.main as omp_main
+
+    class _Proc:
+        returncode = 0
+        stdout = "  --plan-yolo   ... auto-approve the plan on the model's first resolve call\n"
+
+    monkeypatch.setattr(omp_main.subprocess, "run", lambda *_a, **_k: _Proc())
+    assert omp_main.omp_supports_auto_approve("/usr/bin/omp") is False
+
+
+def test_omp_skills_args_translates_the_filter() -> None:
+    """``skills_filter`` maps onto omp's ``--no-skills`` / ``--skills`` knobs."""
+    from omnigent.harnesses.omp_native.main import omp_skills_args
+
+    # "all" (and unknown shapes) add no flags: omp auto-discovery runs.
+    assert omp_skills_args("all") == []
+    assert omp_skills_args(object()) == []
+    # "none" suppresses discovery AND loading.
+    assert omp_skills_args("none") == ["--no-skills"]
+    # A name list becomes a comma-separated allowlist; non-strings are dropped.
+    assert omp_skills_args(["git", "docker"]) == ["--skills=git,docker"]
+    assert omp_skills_args(["git", 5, None]) == ["--skills=git"]
+    # An empty name list adds no flag (omp defaults: auto-discovery on).
+    assert omp_skills_args([]) == []

@@ -15,13 +15,12 @@ pi's RPC protocol, so the spec is pi's spec with omp's name and harness.
 """
 
 from __future__ import annotations
-
 import os
+import re
+import subprocess
 from collections.abc import Callable, Mapping
 from pathlib import Path
-
 import yaml
-
 from omnigent._platform import resolve_cli_binary
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.native.native_coding_agents import native_shell_terminal_spec
@@ -84,6 +83,74 @@ def resolve_omp_executable(
             code=ErrorCode.HARNESS_NOT_CONFIGURED,
         )
     return resolved
+
+
+def omp_supports_auto_approve(executable: str) -> bool:
+    """
+    Return ``True`` when the omp CLI at *executable* lists ``--auto-approve``.
+
+    omp errors hard on unknown flags, so the trust pre-accept must be
+    feature-detected, not assumed. Fails open — returns ``False`` on any
+    probe error so an older omp keeps working without the flag.
+
+    A headless runner has no TTY to answer omp's internal tool-approval
+    prompts, and ``--no-ui`` only covers extension dialogs, so ``--auto-
+    approve`` (which forces omp's ``tools.approvalMode`` to ``yolo``) is
+    what a runner-owned session needs. Omnigent stays the approval
+    authority: bridged tools are gated server-side.
+
+    :param executable: Resolved path to the omp CLI.
+    :returns: ``True`` iff ``omp --help`` advertises ``--auto-approve``.
+    """
+    try:
+        proc = subprocess.run(
+            [executable, "--help"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    # Token-boundary match: a bare substring also fires on prose (the
+    # ``--plan-yolo`` help line mentions "auto-approve the plan" without the
+    # flag existing) or on a longer flag name. A false positive is a hard
+    # spawn error (omp rejects unknown flags), so require the exact token.
+    help_text = proc.stdout or ""
+    return proc.returncode == 0 and re.search(r"--auto-approve(?![\w-])", help_text) is not None
+
+
+def omp_skills_args(skills_filter: str | list[str]) -> list[str]:
+    """
+    Translate an agent spec's ``skills_filter`` into omp CLI tokens.
+
+    omp exposes two skill knobs: ``--no-skills`` (suppress discovery +
+    loading) and ``--skills=a,b`` (comma-separated name allowlist over the
+    discovered set). Unlike pi there is no explicit-load flag, so the
+    translation composes the two knobs:
+
+    - ``"all"`` → no flags; omp auto-discovery runs.
+    - ``"none"`` → ``["--no-skills"]``; discovery AND loading suppressed.
+    - ``list[str]`` → ``["--skills=a,b"]``; names omp never discovers
+      resolve to nothing, matching the SDK convention where a missing
+      skill is a no-op, not an error.
+
+    :param skills_filter: ``"all"`` / ``"none"`` / list of skill names
+        from the spec.
+    :returns: CLI tokens to extend the launch args with; empty for
+        ``"all"`` and unknown shapes (omp defaults: auto-discovery on).
+    """
+    if skills_filter == "all":
+        return []
+    if skills_filter == "none":
+        return ["--no-skills"]
+    if isinstance(skills_filter, list):
+        names = [name for name in skills_filter if isinstance(name, str)]
+        if not names:
+            return []
+        return [f"--skills={','.join(names)}"]
+    # Unknown shape — fall back to omp's defaults (auto-discovery on).
+    return []
 
 
 def run_omp_native(*args: object, **kwargs: object) -> None:

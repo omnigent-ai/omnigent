@@ -239,3 +239,151 @@ async def test_omp_native_launch_falls_back_to_path_omp(
         "with OMNIGENT_OMP_PATH unset, omp-native launch must resolve 'omp' "
         f"from PATH; got {registry.launched['command']!r}"
     )
+
+
+async def _launch_omp_with_fixture(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    session_id: str,
+    help_text: str,
+    skills_filter: str | list[str],
+) -> list[str]:
+    """Drive ``_launch_omp`` against a fake omp and return the spawned args.
+
+    The fake binary answers ``--help`` with *help_text* (so the
+    ``--auto-approve`` feature probe sees what a given omp build advertises)
+    and exits 0 otherwise.
+    """
+    import omnigent.harnesses.pi_native.bridge as pi_bridge
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    runner_dir = tmp_path / "runner"
+    runner_dir.mkdir()
+    monkeypatch.chdir(runner_dir)
+    monkeypatch.setattr(pi_bridge, "_BRIDGE_ROOT", tmp_path / "pi-native")
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(workspace))
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://ap.example")
+    monkeypatch.setattr("omnigent.runner._entry._make_auth_token_factory", lambda: None)
+
+    omp_path = tmp_path / "bin" / "omp-fixture"
+    omp_path.parent.mkdir(parents=True, exist_ok=True)
+    help_literal = help_text.replace("'", "'\\''")
+    omp_path.write_text(
+        "#!/bin/sh\n"
+        "if [ \"$1\" = \"--help\" ]; then printf '%s' '" + help_literal + "'; exit 0; fi\n"
+        "exit 0\n"
+    )
+    omp_path.chmod(0o755)
+    monkeypatch.setenv("OMNIGENT_OMP_PATH", str(omp_path))
+
+    registry = _CapturingRegistry()
+    spec = AgentSpec(
+        spec_version=1,
+        name="omp-native-ui",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "omp-native"}),
+        skills_filter=skills_filter,
+    )
+    ctx = NativeLaunchContext(
+        session_id=session_id,
+        resource_registry=registry,
+        publish_event=lambda _sid, _event: None,
+        server_client=_SnapshotClient(workspace),  # type: ignore[arg-type]
+        agent_spec=spec,
+    )
+    try:
+        await _launch_omp(ctx)
+    finally:
+        await _cancel_auto_forwarder_task(session_id)
+    return registry.launched["args"]
+
+
+@pytest.mark.asyncio
+async def test_omp_native_launch_injects_auto_approve_when_supported(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An omp that advertises ``--auto-approve`` gets the flag at launch.
+
+    A runner-owned session has no TTY to answer omp's internal tool-approval
+    prompts, so the launch must inject the flag when the resolved CLI offers
+    it. The feature probe runs against the spawned executable, so this drives
+    the real launch path with a fake omp whose ``--help`` lists the flag.
+    """
+    if shutil.which("node") is None:
+        pytest.skip("node is required for the omp-native launch e2e test")
+    args = await _launch_omp_with_fixture(
+        tmp_path,
+        monkeypatch,
+        session_id="conv_omp_auto_approve_e2e",
+        help_text="  --auto-approve   Auto-approve all tool calls\n",
+        skills_filter="all",
+    )
+    assert "--auto-approve" in args, (
+        "launch must inject --auto-approve when the omp CLI advertises it; "
+        f"args were {args!r}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_omp_native_launch_omits_auto_approve_when_unsupported(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An omp without the flag launches without it (probe fails open).
+
+    omp errors hard on unknown flags, so injecting ``--auto-approve`` on a
+    build that lacks it would hard-fail the spawn. The probe must fail open
+    and the launch must omit the flag.
+    """
+    if shutil.which("node") is None:
+        pytest.skip("node is required for the omp-native launch e2e test")
+    args = await _launch_omp_with_fixture(
+        tmp_path,
+        monkeypatch,
+        session_id="conv_omp_no_auto_approve_e2e",
+        # Prose mention only (the --plan-yolo help line) — no real flag.
+        help_text="  --plan-yolo   Force read-only plan mode, auto-approve the plan\n",
+        skills_filter="all",
+    )
+    assert "--auto-approve" not in args, (
+        "launch must not inject --auto-approve when the omp CLI lacks it; "
+        f"args were {args!r}"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "skills_filter,expected_token",
+    [
+        ("none", "--no-skills"),
+        (["git", "docker"], "--skills=git,docker"),
+    ],
+)
+async def test_omp_native_launch_translates_skills_filter(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    skills_filter: str | list[str],
+    expected_token: str,
+) -> None:
+    """The spec's ``skills_filter`` reaches the omp launch args.
+
+    omp exposes ``--no-skills`` (suppress discovery + loading) and
+    ``--skills=a,b`` (name allowlist); the launch translates the agent spec's
+    filter onto those knobs. ``"all"`` adds no flag (covered implicitly by
+    the auto-approve tests above).
+    """
+    if shutil.which("node") is None:
+        pytest.skip("node is required for the omp-native launch e2e test")
+    args = await _launch_omp_with_fixture(
+        tmp_path,
+        monkeypatch,
+        session_id=f"conv_omp_skills_{expected_token.replace('=', '_')}_e2e",
+        help_text="  --no-skills   Disable skills discovery and loading\n",
+        skills_filter=skills_filter,
+    )
+    assert expected_token in args, (
+        f"launch must translate skills_filter={skills_filter!r} to "
+        f"{expected_token!r}; args were {args!r}"
+    )
