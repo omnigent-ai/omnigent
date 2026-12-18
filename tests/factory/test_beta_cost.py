@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from typing import Any
 
@@ -146,4 +146,34 @@ def test_a_flush_writes_its_totals_under_the_background_scope(db_uri: str) -> No
     finally:
         set_background_scope(None)
         set_envelope_cipher(None, domain=FACTORY_ENVELOPE_DOMAIN)
+        runtime.close()
+
+
+def test_a_scope_that_cannot_open_drops_only_its_own_totals(db_uri: str) -> None:
+    """A provider outage counts that chunk as dropped; the flush goes on to the next project."""
+    board = _Board(db_uri)
+    runtime = board.factory
+    projects = [board.project(), board.project()]
+    sessions = [board.conversations.get_conversation(board.session(p)) for p in projects]
+    entries: list[int] = []
+
+    def provider(workspace_id: int) -> AbstractContextManager[None]:
+        entries.append(workspace_id)
+        if len(entries) == 1:
+            raise EnvelopeCipherUnavailableError("key service unavailable")
+        return nullcontext()
+
+    runtime.start_beta_hooks()
+    set_background_scope(provider)
+    try:
+        for session in sessions:
+            assert session is not None
+            runtime.cost_delta(session, None, 0.25)
+        buffer = runtime._stores["cost_buffer"]
+        assert buffer.flush() == 1
+        assert buffer.dropped == 1 and len(entries) == 2
+        written = [cost.spend(runtime.beta, p.id)["total_micros"] for p in projects]
+        assert sorted(written) == [0, 250_000]
+    finally:
+        set_background_scope(None)
         runtime.close()
