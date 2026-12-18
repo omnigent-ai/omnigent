@@ -802,6 +802,66 @@ describe("GitHub's pacing", () => {
   });
 });
 
+describe("rate limits inside an answer", () => {
+  const KEY = githubCooldownKey(GITHUB, "active-user");
+
+  async function answeredWith(row: Row, payload: Row = {}) {
+    const pacers = testPacers();
+    const transport = new FakeTransport();
+    transport.answer = (call, index) =>
+      index === 0
+        ? transport.coldFill(call, 1000)
+        : {
+            object: "list",
+            mode: "revalidate",
+            data: call.prUrls.map((url) => ({
+              url,
+              login: "active-user",
+              account: "active",
+              ...row,
+            })),
+            pull_request_metadata: stamp(2000),
+            ...payload,
+          };
+    const { scheduler } = await tab({ transport, pacers: pacers.pacers });
+    scheduler.want(TARGET, VISIBLE);
+    await settle();
+    // A cooldown from before, whose wait has passed: only an answer that wasn't limited ends it.
+    pacers.pacers.cooldowns.rateLimited(KEY, Date.now() + 1000);
+    await advance(2000);
+    await scheduler.refresh([TARGET]);
+    return pacers.pacers.cooldowns;
+  }
+
+  it("count a found row's rate-limited group, and don't end the cooldown", async () => {
+    const cooldowns = await answeredWith({
+      status: "found",
+      pull: { read_at: 2000, unchanged: true },
+      checks: { deferred: true, rate_limited: true },
+    });
+
+    expect(cooldowns.heldUntil(KEY)).not.toBeNull();
+  });
+
+  it("count the answer's own rate_limited for a row it held back", async () => {
+    const cooldowns = await answeredWith(
+      { status: "found", pull: { read_at: 2000, unchanged: true }, reviews: { deferred: true } },
+      { rate_limited: true },
+    );
+
+    expect(cooldowns.heldUntil(KEY)).not.toBeNull();
+  });
+
+  it("end the cooldown for an answer that wasn't limited", async () => {
+    const cooldowns = await answeredWith({
+      status: "found",
+      pull: { read_at: 2000, unchanged: true },
+    });
+
+    expect(cooldowns.phase(KEY)).toBeNull();
+  });
+});
+
 describe("the shared rate window", () => {
   it("falls back to this tab's window when another tab deletes the database", async () => {
     const locks = fakeLocks();
