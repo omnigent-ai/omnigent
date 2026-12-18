@@ -898,10 +898,8 @@ async def test_sys_session_list_created_by_this_session_pages_through_every_work
 ) -> None:
     """A worker listing continues to the next workers instead of repeating its cursor.
 
-    Workers cluster within one source page and straddle page boundaries, so pages
-    end mid-source-page and exactly at one; without a ``limit`` the output budget
-    trims the page. Continuations send only cursors the server issued: an
-    opaque-token server rejects a session id as ``after``.
+    Pages end inside and at source-page boundaries, and the output budget trims an
+    unlimited page. An opaque-token server rejects a session id as ``after``.
     """
     workers = {*range(9), 999, 1_000, 1_700, 2_499}
     rows = _worker_rows(2_500, workers)
