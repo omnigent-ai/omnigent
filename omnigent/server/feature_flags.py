@@ -115,6 +115,7 @@ class Feature(StrEnum):
     IMPORT_PROGRESS = "import_progress"
     IMPORT_CONCURRENT_SAVES = "import_concurrent_saves"
     IMPORT_SKIP_KNOWN = "import_skip_known"
+    LARGE_SESSION_JOURNALS = "large_session_journals"
     KMS_ENVELOPE_WRITES = "kms_envelope_writes"
 
 
@@ -825,6 +826,16 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.34.0",
         frontend_visible=False,
     ),
+    FeatureDefinition(
+        feature=Feature.LARGE_SESSION_JOURNALS,
+        description=(
+            "A session's journal may hold more than 10,000 entries, up to the server's "
+            "OMNIGENT_SESSION_JOURNAL_MAX_ENTRIES"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
+    ),
 )
 
 
@@ -990,6 +1001,16 @@ def import_skip_known_enabled() -> bool:
     the host skip the ones the store still has. Read before any probe, so off costs no reads.
     """
     return _serving_feature_enabled(Feature.IMPORT_SKIP_KNOWN)
+
+
+def large_session_journals_enabled() -> bool:
+    """
+    Whether a session's journal may grow past 10,000 entries, right now.
+
+    Read on each journal append before its transaction, so turning it off refuses the
+    next entry past the old limit while every entry already written stays readable.
+    """
+    return _serving_feature_enabled(Feature.LARGE_SESSION_JOURNALS)
 
 
 def deployment_gate_enabled(gate: DeploymentGate, name: str) -> bool:

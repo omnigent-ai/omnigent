@@ -16,12 +16,14 @@ import sqlalchemy as sa
 from fastapi import FastAPI
 
 from omnigent.db.db_models import SqlSessionJournalEntry
+from omnigent.entities.session_journal import JOURNAL_MAX_ENTRIES_ENV
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
     token_bound_runner_id,
 )
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ, RESERVED_USER_LOCAL
+from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.stores import session_journal_store
 from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY,
@@ -645,9 +647,12 @@ async def test_a_missing_session_is_not_found(client: httpx.AsyncClient) -> None
 
 
 async def test_a_full_journal_refuses_new_entries_with_journal_full(
-    client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+    app: FastAPI, client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(session_journal_store, "JOURNAL_MAX_ENTRIES", 1)
+    # The server reads its flags on each append, so this takes effect without a restart.
+    enabled = app.state.feature_flags.enabled_features | {Feature.LARGE_SESSION_JOURNALS}
+    monkeypatch.setattr(app.state, "feature_flags", FeatureFlags(enabled))
+    monkeypatch.setenv(JOURNAL_MAX_ENTRIES_ENV, "1")
     session_id = _session(db_uri)
     url = f"/v1/sessions/{session_id}/journal"
     first = _write("note", {"body": "x"}, "tool:1")
@@ -655,6 +660,7 @@ async def test_a_full_journal_refuses_new_entries_with_journal_full(
     second = _write("note", {"body": "y"}, "tool:2")
     full = await client.post(url, json=second, headers=_runner(session_id))
     assert full.status_code == 409 and "journal_full" in full.text
+    assert JOURNAL_MAX_ENTRIES_ENV in full.text
     # A retry of a write that already landed still returns its entry.
     assert (await client.post(url, json=first, headers=_runner(session_id))).status_code == 200
 
