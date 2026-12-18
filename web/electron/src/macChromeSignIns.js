@@ -253,6 +253,21 @@ async function copySignInsToMacChrome({
   };
   // Nothing to add, so the Keychain isn't asked either.
   if (selected.size === 0) return emptyCopyResult("ok", base);
+  const signingIn = () =>
+    emptyCopyResult("busy", {
+      ...base,
+      error: "Finish signing in in the Chrome window first, then copy again.",
+    });
+  // Chrome is reached before the Keychain is asked, so a refused copy prompts for nothing.
+  try {
+    await connect();
+  } catch (error) {
+    if (error?.reason === "signing_in") return signingIn();
+    return emptyCopyResult("failed", {
+      ...base,
+      error: `Your Mac's Chrome didn't start: ${error?.message ?? error}`,
+    });
+  }
   let key;
   try {
     key = cookieStore.deriveMacKey(await readPassword());
@@ -275,13 +290,8 @@ async function copySignInsToMacChrome({
   try {
     kept = await addCookies(await connect(), cookies);
   } catch (error) {
-    if (error?.reason === "signing_in") {
-      return emptyCopyResult("busy", {
-        ...base,
-        skipped,
-        error: "Finish signing in in the Chrome window first, then copy again.",
-      });
-    }
+    // A sign-in window may have opened during the Keychain prompt.
+    if (error?.reason === "signing_in") return { ...signingIn(), skipped };
     return emptyCopyResult("failed", {
       ...base,
       skipped,

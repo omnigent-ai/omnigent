@@ -325,6 +325,10 @@ describe("macChromeViewer input", () => {
       ["moveWordLeft"],
     );
     assert.equal(keyEventParams({ event: "up", key: "a", modifiers: 4 }).commands, undefined);
+    // Cut and copy would go to headless Chrome's own clipboard, not the Mac's.
+    for (const key of ["c", "x"]) {
+      assert.equal(keyEventParams({ event: "down", key, modifiers: 4 }).commands, undefined);
+    }
     assert.equal(
       keyEventParams({ event: "down", key: "a", modifiers: 0, text: "a" }).commands,
       undefined,
