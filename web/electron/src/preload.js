@@ -120,18 +120,19 @@ ipcRenderer.on("omnigent:mac-chrome-viewer-port", (event, message) => {
 contextBridge.exposeInMainWorld("omnigentDesktop", {
   kind: "electron",
   /** POC: the desktop's own Mac Chrome (macChromeHost.js); absent on older shells. */
-  macChrome: process.platform === "darwin"
-    ? {
-        version: 1,
-        deviceId: () => ipcRenderer.invoke("omnigent:mac-chrome:device-id"),
-        attachViewer: (sessionId) =>
-          ipcRenderer.invoke("omnigent:mac-chrome:viewer-attach", { sessionId }),
-        consent: (sessionId, { ask = true } = {}) =>
-          ipcRenderer.invoke("omnigent:mac-chrome:consent", { sessionId, ask }),
-        agent: (request) => ipcRenderer.invoke("omnigent:mac-chrome:agent", request),
-        signIn: (url) => ipcRenderer.invoke("omnigent:mac-chrome:sign-in", { url }),
-      }
-    : undefined,
+  macChrome:
+    process.platform === "darwin"
+      ? {
+          version: 1,
+          deviceId: () => ipcRenderer.invoke("omnigent:mac-chrome:device-id"),
+          attachViewer: (sessionId) =>
+            ipcRenderer.invoke("omnigent:mac-chrome:viewer-attach", { sessionId }),
+          consent: (sessionId, { ask = true } = {}) =>
+            ipcRenderer.invoke("omnigent:mac-chrome:consent", { sessionId, ask }),
+          agent: (request) => ipcRenderer.invoke("omnigent:mac-chrome:agent", request),
+          signIn: (url) => ipcRenderer.invoke("omnigent:mac-chrome:sign-in", { url }),
+        }
+      : undefined,
   /** Paint the dock/taskbar badge; 0 clears it. Fire-and-forget. */
   setBadgeCount: (count) => {
     ipcRenderer.send("omnigent:set-badge-count", count);

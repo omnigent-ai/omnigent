@@ -1,3 +1,4 @@
+import { runsOnThisMacChrome } from "@/components/ChromeBrowserPane/macChromeLocalSocket";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { browserPageLabel } from "@/lib/browserPageLabel";
@@ -406,7 +407,11 @@ export function useBrowserTabs(conversationId: string) {
       }
     };
     const unsubscribeAction = onBrowserActionRequest((event, sourceConversationId) => {
-      if (sourceConversationId === conversationId && event.action === "navigate") {
+      if (
+        sourceConversationId === conversationId &&
+        event.action === "navigate" &&
+        !runsOnThisMacChrome(event)
+      ) {
         selectBrowser(sourceConversationId, agentBrowserTabId(conversationId));
       }
     });

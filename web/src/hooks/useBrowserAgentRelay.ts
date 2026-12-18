@@ -259,7 +259,8 @@ async function runOnMacChrome(
       const sent = action === "click" || action === "type" ? { ...modelArgs, provenance } : args;
       return await dispatch(sessionId, action, sent, macDesktop, null, null, false);
     }
-    if (action === "tabs") return { ok: false, error: "browser_tabs isn't supported on the Mac's Chrome yet" };
+    if (action === "tabs")
+      return { ok: false, error: "browser_tabs isn't supported on the Mac's Chrome yet" };
     const r = await perform(action, { ...modelArgs, provenance });
     if (!r?.ok) return { ok: false, error: r?.error ?? `${action} failed` };
     try {

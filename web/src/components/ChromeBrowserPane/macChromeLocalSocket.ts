@@ -26,29 +26,53 @@ export interface MacChromeAgentResult {
 /** The desktop bridge's Mac Chrome surface (`preload.js`); absent on other shells. */
 export interface MacChromeBridge {
   version: number;
-  deviceId(): Promise<string>;
-  consent(sessionId: string, options?: { ask?: boolean }): Promise<boolean>;
-  agent(request: MacChromeAgentRequest): Promise<MacChromeAgentResult>;
-  attachViewer(sessionId: string): Promise<{ attachId: string }>;
-  signIn(url?: string): Promise<{ ok: boolean; error?: string }>;
+  deviceId: () => Promise<string>;
+  consent: (sessionId: string, options?: { ask?: boolean }) => Promise<boolean>;
+  agent: (request: MacChromeAgentRequest) => Promise<MacChromeAgentResult>;
+  attachViewer: (sessionId: string) => Promise<{ attachId: string }>;
+  signIn: (url?: string) => Promise<{ ok: boolean; error?: string }>;
 }
 
 const PORT_MESSAGE = "omnigent:mac-chrome-viewer-port";
 /** The runner's "no Chrome is set up on this host" close. */
 const WS_CLOSE_NOT_CONFIGURED = 4404;
+/** The session's runner isn't connected; the Mac's Chrome needs no runner. */
+const WS_CLOSE_RUNNER_OFFLINE = 4503;
 const WS_OPEN = 1;
 const WS_CLOSED = 3;
 
 export function macChromeBridge(): MacChromeBridge | null {
-  const desktop = (window as { omnigentDesktop?: { macChrome?: MacChromeBridge } })
-    .omnigentDesktop;
+  const desktop = (window as { omnigentDesktop?: { macChrome?: MacChromeBridge } }).omnigentDesktop;
   const bridge = desktop?.macChrome;
   return bridge && typeof bridge.attachViewer === "function" ? bridge : null;
 }
 
 /** Whether a server attach that closed with `code` should fall back to the Mac's Chrome. */
 export function shouldUseMacChrome(code: number): boolean {
-  return code === WS_CLOSE_NOT_CONFIGURED && macChromeBridge() !== null;
+  // POC: a runner that's offline may come back with a host Chrome, which would then not win.
+  return (
+    (code === WS_CLOSE_NOT_CONFIGURED || code === WS_CLOSE_RUNNER_OFFLINE) &&
+    macChromeBridge() !== null
+  );
+}
+
+// Known once the bridge answers, so event listeners can decide synchronously.
+let thisDeviceId: string | null = null;
+void macChromeBridge()
+  ?.deviceId()
+  .then((id) => {
+    thisDeviceId = id;
+  })
+  .catch(() => {});
+
+/** Whether this desktop runs the action on its Mac Chrome, rather than the embedded browser. */
+export function runsOnThisMacChrome(event: {
+  macChromeEligible?: boolean;
+  boundDevice?: string | null;
+}): boolean {
+  return (
+    event.macChromeEligible === true && thisDeviceId !== null && event.boundDevice === thisDeviceId
+  );
 }
 
 // The preload re-posts each viewer port to the window, since contextBridge can't carry ports.
@@ -89,7 +113,8 @@ export async function bindSessionToThisDesktop(sessionId: string, deviceId: stri
       body: JSON.stringify({ device_id: deviceId }),
     },
   );
-  if (!response.ok) throw new Error(`Binding the session to this desktop failed (${response.status})`);
+  if (!response.ok)
+    throw new Error(`Binding the session to this desktop failed (${response.status})`);
 }
 
 /** The subset of a WebSocket the pane uses, over the desktop's viewer port. */
@@ -138,7 +163,11 @@ export class MacChromeLocalSocket extends EventTarget {
       const bytes = data as Uint8Array;
       const copy = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
       this.dispatchEvent(new MessageEvent("message", { data: copy }));
-    } else if (data && typeof data === "object" && (data as { __close?: boolean }).__close) {
+    } else if (
+      data &&
+      typeof data === "object" &&
+      (data as { macChromeClose?: boolean }).macChromeClose
+    ) {
       const { code, reason } = data as { code?: number; reason?: string };
       this.finish(code ?? 1011, reason ?? "");
     }

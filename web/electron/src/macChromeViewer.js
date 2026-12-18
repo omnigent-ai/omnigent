@@ -130,7 +130,9 @@ async function attachMacChromeViewer({ connection, targetId, port, log = () => {
   const statsTimer = setInterval(() => {
     const seconds = (Date.now() - stats.since) / 1000;
     if (stats.frames > 0) {
-      log(`Mac Chrome viewer ${(stats.frames / seconds).toFixed(1)} fps sent, ${(stats.acks / seconds).toFixed(1)} fps drawn, ${Math.round(stats.bytes / stats.frames / 1024)} KB/frame`);
+      log(
+        `Mac Chrome viewer ${(stats.frames / seconds).toFixed(1)} fps sent, ${(stats.acks / seconds).toFixed(1)} fps drawn, ${Math.round(stats.bytes / stats.frames / 1024)} KB/frame`,
+      );
     }
     Object.assign(stats, { frames: 0, acks: 0, bytes: 0, since: Date.now() });
   }, 5000);
@@ -306,7 +308,7 @@ async function attachMacChromeViewer({ connection, targetId, port, log = () => {
 
   const close = (code = 1000, reason = "") => {
     if (closed) return;
-    post({ __close: true, code, reason });
+    post({ macChromeClose: true, code, reason });
     closed = true;
     clearInterval(ackTimer);
     clearInterval(statsTimer);

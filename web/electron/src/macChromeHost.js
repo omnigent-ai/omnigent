@@ -38,7 +38,8 @@ function registerMacChromeIpc({ ipcMain, app, dialog, BrowserWindow, MessageChan
 
   function deviceId() {
     const saved = readJsonFile(deviceFile)?.id;
-    if (typeof saved === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(saved)) return saved;
+    if (typeof saved === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(saved))
+      return saved;
     const id = `mac-${randomUUID()}`;
     writeJsonFile(deviceFile, { id });
     return id;
@@ -173,7 +174,9 @@ function registerMacChromeIpc({ ipcMain, app, dialog, BrowserWindow, MessageChan
     const startedAt = Date.now();
     // POC: per-operation time on the Mac, for the latency report.
     const timed = (result) => {
-      log(`Mac Chrome agent ${args?.op}${args?.action ? `:${args.action}` : ""} ${Date.now() - startedAt} ms ok=${result?.ok}`);
+      log(
+        `Mac Chrome agent ${args?.op}${args?.action ? `:${args.action}` : ""} ${Date.now() - startedAt} ms ok=${result?.ok}`,
+      );
       return result;
     };
     try {
@@ -215,7 +218,9 @@ function registerMacChromeIpc({ ipcMain, app, dialog, BrowserWindow, MessageChan
 
   ipcMain.handle("omnigent:mac-chrome:sign-in", async (event, args) => {
     const url =
-      typeof args?.url === "string" && /^https:\/\//.test(args.url) ? args.url : DEFAULT_SIGN_IN_URL;
+      typeof args?.url === "string" && /^https:\/\//.test(args.url)
+        ? args.url
+        : DEFAULT_SIGN_IN_URL;
     try {
       await signIn(ownerFor(serverOf(event)), url);
       return { ok: true };

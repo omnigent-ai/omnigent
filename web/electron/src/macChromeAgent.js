@@ -102,7 +102,11 @@ class MacChromePageContents extends EventEmitter {
         answer.exceptionDetails.exception?.description ??
         answer.exceptionDetails.text ??
         "script failed";
-      throw new Error(String(description).split("\n")[0].replace(/^[A-Za-z]*Error: /, ""));
+      throw new Error(
+        String(description)
+          .split("\n")[0]
+          .replace(/^[A-Za-z]*Error: /, ""),
+      );
     }
     return answer.result?.value;
   }
@@ -129,7 +133,8 @@ function macChromeRegistry(contents) {
       } else {
         const history = await contents.page.sendCommand("Page.getNavigationHistory");
         const entry = history.entries?.[history.currentIndex + (action === "go_back" ? -1 : 1)];
-        if (!entry) return { ok: false, error: `there is no page to ${action.replace("go_", "go ")} to` };
+        if (!entry)
+          return { ok: false, error: `there is no page to ${action.replace("go_", "go ")} to` };
         await contents.page.sendCommand("Page.navigateToHistoryEntry", { entryId: entry.id });
       }
       await contents.settled(deadlineAt, { atLeastMs: 150 });

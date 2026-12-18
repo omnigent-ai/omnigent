@@ -1,3 +1,4 @@
+import { runsOnThisMacChrome } from "@/components/ChromeBrowserPane/macChromeLocalSocket";
 import { withBasePath } from "@/lib/basePath";
 import { handOffClaudeDraft } from "@/lib/claudeTerminalDraft";
 import { sessionIdAtPath } from "@/lib/sessionRoutes";
@@ -2689,6 +2690,14 @@ function AppShellImpl() {
     const unsubscribeLink = onInAppLinkOpen(surfaceBrowserTab);
     const unsubscribeAction = onBrowserActionRequest((evt, sourceConversationId) => {
       if (evt.action !== "navigate" || !sourceConversationId) return;
+      // POC: the agent acts in the Mac's Chrome, which the Chrome browser tab shows.
+      if (runsOnThisMacChrome(evt)) {
+        if (sourceConversationId === conversationId) {
+          handleRightRailTabChange("chrome-browser");
+          setRightPanelOpenAnimated(true);
+        }
+        return;
+      }
       // The agent navigates its current tab (browser_tabs).
       surfaceBrowserTab(sourceConversationId, agentBrowserTabId(sourceConversationId));
     });

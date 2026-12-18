@@ -98,6 +98,7 @@ const { createBrowserViewBoundsController } = require("./browserViewBounds");
 const { routeFindShortcut, pageFindScript } = require("./findShortcut");
 const { goBack, goForward, registerBrowserIpc } = require("./browserIpc");
 const { registerMacChromeIpc } = require("./macChromeHost");
+
 let macChromeHost = null;
 const { isBrowserViewFocused, sharedDesignTools } = require("./designTools");
 const {
