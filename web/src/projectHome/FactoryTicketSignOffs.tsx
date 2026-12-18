@@ -1,6 +1,6 @@
 // Formal sign-offs use their own server contract; an ordinary answer never grants one.
 import { useEffect, useState } from "react";
-import { skipToken, useQuery, useQueryClient, type UseMutationResult } from "@tanstack/react-query";
+import { useQuery, useQueryClient, type UseMutationResult } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import {
   factoryKeys,
@@ -10,6 +10,7 @@ import {
   type Ticket,
   type TicketSignOffSubmission,
 } from "@/lib/factoryApi";
+import { readFactorySettings } from "./useFactoryProject";
 
 export function FactoryTicketSignOffs({
   projectId,
@@ -30,7 +31,8 @@ export function FactoryTicketSignOffs({
   const prefix = [...factoryKeys.ticket(projectId, ticket.id), "sign-offs", viewerId];
   const settings = useQuery<FactorySettings>({
     queryKey: factoryKeys.settings(projectId),
-    queryFn: skipToken,
+    queryFn: () => readFactorySettings(projectId),
+    enabled: false,
   });
   const query = useQuery({
     queryKey: [...prefix, ticket.last_position, JSON.stringify(settings.data?.work_rules)],
