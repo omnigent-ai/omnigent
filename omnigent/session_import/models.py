@@ -9,7 +9,7 @@ from typing import Literal
 from omnigent.entities import MessageData, NewConversationItem
 from omnigent.entities.conversation import synthesize_conversation_title
 
-ImportSource = Literal["claude", "codex", "kimi", "kiro", "opencode", "pi", "qwen"]
+ImportSource = Literal["claude", "codex", "kimi", "kiro", "opencode", "pi", "omp", "qwen"]
 
 # Upper bound on items in one imported session. The import API rejects a larger
 # session; the Codex loader may first trim it to its last compaction.
