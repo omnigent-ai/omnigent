@@ -15,6 +15,7 @@ from types import SimpleNamespace, TracebackType
 from typing import Any, TypedDict, Unpack
 
 import pytest
+from websockets.datastructures import Headers
 from websockets.exceptions import (
     ConnectionClosedError,
     ConnectionClosedOK,
@@ -34,11 +35,13 @@ from omnigent.runner.transports.ws_tunnel.diagnostics import TunnelDiagnostics
 from omnigent.runner.transports.ws_tunnel.frames import (
     RUNNER_IDLE_SHUTDOWN_CLOSE_REASON,
     PingFrame,
+    PongFrame,
     RequestCancelFrame,
     RequestFrame,
     WSCloseFrame,
     WSFrame,
     WSOpenFrame,
+    decode_frame,
     encode_frame,
 )
 from omnigent.runner.transports.ws_tunnel.serve import (
@@ -49,6 +52,7 @@ from omnigent.runner.transports.ws_tunnel.serve import (
     _websocket_http_status,
     serve_tunnel,
 )
+from omnigent.telemetry.request_headers import client_user_agent
 
 
 @dataclass
@@ -288,6 +292,7 @@ async def test_serve_tunnel_resets_backoff_after_successful_connection(
             raise ConnectionError("temporary outage")
         if outcome == "stop":
             raise asyncio.CancelledError
+        _kwargs["on_connected"]()
 
     async def _sleep(delay: float) -> None:
         """Record reconnect delays without waiting.
@@ -299,6 +304,8 @@ async def test_serve_tunnel_resets_backoff_after_successful_connection(
 
     monkeypatch.setattr(serve_module, "_serve_tunnel_once", _serve_once)
     monkeypatch.setattr(serve_module.asyncio, "sleep", _sleep)
+    # Every connected attempt counts as healthy, however briefly it lived.
+    monkeypatch.setattr(serve_module, "_STABLE_CONNECTION_DURATION_S", 0.0)
     # Pin jitter to 0 so sleep delays are the unjittered backoff curve.
     monkeypatch.setattr(serve_module.random, "uniform", lambda *_args, **_kw: 0.0)
 
@@ -313,6 +320,171 @@ async def test_serve_tunnel_resets_backoff_after_successful_connection(
     # After backoff init 0.5s -> 1.0s, then reset to 0.5s after the
     # successful "clean" connection.
     assert sleeps == [0.5, 1.0, 0.5]
+
+
+def _scripted_serve_once(outcomes: list[object]) -> Callable[..., Any]:
+    """Return a ``_serve_tunnel_once`` stand-in that plays *outcomes* in order.
+
+    An exception is raised; ``"connected"`` connects then returns cleanly;
+    a ``_CloseDetails`` connects then returns those close details.
+    """
+    pending = iter(outcomes)
+
+    async def _serve_once(*_args: Any, **kwargs: Any) -> object:
+        outcome = next(pending, asyncio.CancelledError())
+        if isinstance(outcome, BaseException):
+            raise outcome
+        kwargs["on_connected"]()
+        return None if outcome == "connected" else outcome
+
+    return _serve_once
+
+
+def _upgrade_429(retry_after: str | None = None) -> InvalidStatus:
+    headers = {"Retry-After": retry_after} if retry_after is not None else {}
+    return InvalidStatus(Response(429, "Too Many Requests", Headers(headers), b""))
+
+
+async def _reconnect_sleeps(
+    monkeypatch: pytest.MonkeyPatch, outcomes: list[object], **serve_kwargs: Any
+) -> list[float]:
+    """Run the reconnect loop over *outcomes* and return each reconnect wait."""
+    sleeps: list[float] = []
+
+    async def _sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr(serve_module, "_serve_tunnel_once", _scripted_serve_once(outcomes))
+    monkeypatch.setattr(serve_module.asyncio, "sleep", _sleep)
+    # Midpoints: no ±50% jitter, recycles at the middle of their spread, hints exact.
+    monkeypatch.setattr(serve_module.random, "uniform", lambda low, high: (low + high) / 2)
+    monkeypatch.setattr(serve_module.random, "random", lambda: 0.0)
+    with pytest.raises(asyncio.CancelledError):
+        await serve_tunnel(
+            _noop_app,
+            server_url="http://127.0.0.1:8000",
+            runner_id="runner_scripted",
+            runner_version="0.1.0",
+            **serve_kwargs,
+        )
+    return sleeps
+
+
+@pytest.mark.asyncio
+async def test_serve_tunnel_caps_rate_limit_waits_and_resets_after_a_healthy_tunnel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Hints and the hint-less backoff are capped; a healthy connection resets the backoff."""
+    monkeypatch.setattr(serve_module, "_RATE_LIMIT_MAX_HINT_S", 30.0)
+    monkeypatch.setattr(serve_module, "_RATE_LIMIT_BACKOFF_CAP_S", 4.0)
+    monkeypatch.setattr(serve_module, "_STABLE_CONNECTION_DURATION_S", 0.0)
+    sleeps = await _reconnect_sleeps(
+        monkeypatch,
+        [
+            _upgrade_429("999"),
+            _upgrade_429(),
+            _upgrade_429(),
+            _upgrade_429(),
+            "connected",
+            _upgrade_429(),
+        ],
+    )
+    # 999 s capped to 30 s; then 2, 4, 4 (capped) halved; the healthy tunnel resets to 1 s.
+    assert sleeps == [30.0, 1.0, 2.0, 2.0, 0.5, 0.5]
+
+
+@pytest.mark.asyncio
+async def test_serve_tunnel_keeps_backing_off_after_short_lived_clean_closes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A server that accepts and promptly closes cleanly doesn't reset the backoff."""
+    assert await _reconnect_sleeps(monkeypatch, ["connected"] * 4) == [0.5, 1.0, 2.0, 4.0]
+
+
+@pytest.mark.asyncio
+async def test_serve_tunnel_spreads_a_clean_going_away_close_like_a_recycle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A clean 1001 close is a server recycle: spread, prompt and not escalated."""
+    going_away = serve_module._CloseDetails(code=1001, reason="going away")
+    sleeps = await _reconnect_sleeps(monkeypatch, [going_away, ConnectionError("blip")])
+    assert sleeps == [1.75, 0.5]
+
+
+@pytest.mark.asyncio
+async def test_serve_tunnel_waits_for_rate_limit_hints_and_backs_off_without_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """429 and 1013 waits follow the server's hint; without one the wait doubles.
+
+    An unrelated failure in between neither resets the limit's backoff nor
+    escalates from it.
+    """
+    hinted_close = ConnectionClosedError(
+        Close(1013, '{"code":"rate_limited","retry_after_s":4}'), None
+    )
+    sleeps = await _reconnect_sleeps(
+        monkeypatch,
+        [
+            _upgrade_429("7"),
+            hinted_close,
+            _upgrade_429(),
+            ConnectionError("blip"),
+            _upgrade_429(),
+        ],
+    )
+    assert sleeps == [7.0, 4.0, 2.0, 0.5, 4.0]
+
+
+@pytest.mark.asyncio
+async def test_serve_tunnel_backs_off_past_a_repeated_short_rate_limit_hint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A short ``Retry-After`` is a floor: repeated 429s keep backing off past it."""
+    sleeps = await _reconnect_sleeps(monkeypatch, [_upgrade_429("1")] * 5)
+    # The larger of the 1 s hint and half the doubling step (1, 2, 4, 8, 16 s).
+    assert sleeps == [1.0, 1.0, 2.0, 4.0, 8.0]
+
+
+@pytest.mark.asyncio
+async def test_serve_tunnel_keeps_hinted_redials_near_the_hint_during_a_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """While a turn is in flight a hinted backoff stops doubling at 10 s.
+
+    The server holds a turn for its lost runner only through its grace, so the
+    runner comes back soon after a long limit lifts. Out of a turn, or without a
+    hint, the backoff still doubles toward a minute.
+    """
+    hinted = [_upgrade_429("1")] * 7
+    in_turn = await _reconnect_sleeps(monkeypatch, hinted, turn_in_flight=lambda: True)
+    out_of_turn = await _reconnect_sleeps(monkeypatch, hinted, turn_in_flight=lambda: False)
+    unhinted = await _reconnect_sleeps(
+        monkeypatch, [_upgrade_429()] * 7, turn_in_flight=lambda: True
+    )
+    # Half the doubling step (1, 2, 4, 8, then 10 s in a turn or 16, 32, 60 s out of one),
+    # never under the 1 s hint.
+    assert in_turn == [1.0, 1.0, 2.0, 4.0, 5.0, 5.0, 5.0]
+    assert out_of_turn == [1.0, 1.0, 2.0, 4.0, 8.0, 16.0, 30.0]
+    assert unhinted == [0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 30.0]
+
+
+@pytest.mark.asyncio
+async def test_serve_tunnel_keeps_hinted_redials_near_the_hint_while_events_wait(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Events still waiting to reach the server count as a turn in flight."""
+
+    class _Dispatcher:
+        has_pending = True
+
+    sleeps = await _reconnect_sleeps(
+        monkeypatch,
+        [_upgrade_429("1")] * 7,
+        event_dispatcher=_Dispatcher(),
+        turn_in_flight=lambda: False,
+    )
+    assert sleeps[-1] == 5.0
 
 
 @pytest.mark.asyncio
@@ -1284,6 +1456,8 @@ async def test_serve_tunnel_once_sends_bearer_header(
     assert attributes["attempt"] == 1
     assert attributes["pid"] == os.getpid()
     assert attributes["downtime_s"] is None
+    # A first connect reports how long the process took to come up.
+    assert attributes["process_age_ms"] >= 0
     assert attributes["protocol_keepalive_source"] == "websockets_connection"
     assert attributes["protocol_ping_interval_s"] == keepalive[0]
     assert attributes["protocol_ping_timeout_s"] == keepalive[1]
@@ -1306,6 +1480,8 @@ async def test_serve_tunnel_once_sends_bearer_header(
             "Authorization": "Bearer tok-auth",
             RUNNER_TUNNEL_TOKEN_HEADER: "bind-token",
         },
+        # Passed separately so websockets sends the runner's UA instead of adding its own.
+        "user_agent_header": client_user_agent(),
         "close_timeout": serve_module._RUNNER_TUNNEL_CLOSE_TIMEOUT_S,
         "open_timeout": serve_module._RUNNER_TUNNEL_OPEN_TIMEOUT_S,
         "max_size": serve_module.RUNNER_TUNNEL_MAX_MESSAGE_BYTES,
@@ -1318,10 +1494,24 @@ async def test_serve_tunnel_once_sends_bearer_header(
 
     hello = decode_frame(captured["sent"])
     assert isinstance(hello, HelloFrame)
+    # The server learns the same startup time the runner's own row reports.
+    assert hello.process_age_ms == attributes["process_age_ms"]
     assert CAP_FILESYSTEM_ATTACHMENTS in hello.capabilities
     from omnigent.harnesses.codex_native.side_chat import CAP_SIDE_CHAT_SETTINGS
 
     assert CAP_SIDE_CHAT_SETTINGS in hello.capabilities
+    from omnigent.host.frames import CAP_CODEX_SIDE_CHAT_RESUME
+
+    assert CAP_CODEX_SIDE_CHAT_RESUME in hello.capabilities
+    from omnigent.runner.background_titles.service import CAP_LONG_BACKGROUND_TITLE_INSTRUCTIONS
+
+    assert CAP_LONG_BACKGROUND_TITLE_INSTRUCTIONS in hello.capabilities
+    from omnigent.runtime.project_instructions_notice import CAP_PROJECT_INSTRUCTION_REFRESH
+
+    assert CAP_PROJECT_INSTRUCTION_REFRESH in hello.capabilities
+    from omnigent.runner.transports.ws_tunnel.frames import CAP_REQUEST_BODY_CHUNKS
+
+    assert CAP_REQUEST_BODY_CHUNKS in hello.capabilities
 
     # A reconnect's row carries the id the loop minted, the streak position
     # and the outage it ended, measured from when the previous connection
@@ -1346,7 +1536,9 @@ async def test_serve_tunnel_once_sends_bearer_header(
     assert reconnected["reconnect"] is True
     assert reconnected["attempt"] == 2
     assert reconnected["downtime_s"] >= 1.5
+    assert reconnected["process_age_ms"] is None
     assert json.loads(captured["sent"])["connection_id"] == "conn-reconnect"
+    assert "process_age_ms" not in json.loads(captured["sent"])
 
 
 async def test_serve_tunnel_once_sends_org_header(
@@ -2066,6 +2258,47 @@ async def test_handle_tunnel_frame_drops_malformed_frame(
 
     assert dispatch_tasks == {}
     assert sent == []
+
+
+def _report_keep_warm_failure() -> bool:
+    raise RuntimeError("activity state unavailable")
+
+
+@pytest.mark.parametrize(
+    ("report_keep_warm", "expected"),
+    [
+        pytest.param(None, None, id="not-reported"),
+        pytest.param(lambda: True, True, id="keep-warm"),
+        pytest.param(lambda: False, False, id="let-it-stop"),
+        # Keeping a sandbox warm one extra interval beats stopping an in-use one.
+        pytest.param(_report_keep_warm_failure, True, id="failing-report-keeps-warm"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_pong_carries_the_runners_keep_warm_report(
+    report_keep_warm: Callable[[], bool] | None, expected: bool | None
+) -> None:
+    """A ping is answered with a pong carrying the runner's keep-warm report.
+
+    :param report_keep_warm: The runner's keep-warm callback, or ``None``.
+    :param expected: The ``keep_warm`` value the pong must carry.
+    :returns: None.
+    """
+    sent: list[str] = []
+
+    async def _send_text(text: str) -> None:
+        sent.append(text)
+
+    await _handle_tunnel_frame(
+        _noop_app,
+        encode_frame(PingFrame(ts=123)),
+        _send_text,
+        {},
+        {},
+        report_keep_warm=report_keep_warm,
+    )
+
+    assert [decode_frame(text) for text in sent] == [PongFrame(ts=123, keep_warm=expected)]
 
 
 @pytest.mark.asyncio
@@ -2947,15 +3180,18 @@ async def test_serve_tunnel_retries_403_forever_once_connected(
 
     A runner that already completed an upgrade proved its credentials, so a
     later 403 is almost always a network-path artifact (a dropped VPN whose
-    proxy answers the upgrade before it reaches the server). Exiting would
-    take down every conversation on the runner, so the fatal streak applies
-    only before the first successful upgrade — mirroring both the
-    login-redirect path here and the host tunnel's status classification.
+    proxy answers the upgrade before it reaches the server) or a credential
+    that needs a new sign-in. Exiting would take down every conversation on the
+    runner, so the fatal streak applies only before the first successful upgrade.
+    Past the first, refreshed retry it waits the slower auth backoff instead, up to
+    its 5 minute cap, and keeps retrying there.
 
     :param monkeypatch: Pytest monkeypatch fixture.
     :returns: None.
     """
-    rejections_after_connect = 5
+    from omnigent.util.tunnel_limits import TUNNEL_AUTH_RETRY_BASE_ENV_VAR
+
+    rejections_after_connect = 12
     attempts: list[int] = []
     sleeps: list[float] = []
 
@@ -2963,7 +3199,6 @@ async def test_serve_tunnel_retries_403_forever_once_connected(
         app: Any,
         *,
         tunnel_url: str,
-        server_url: str = "",
         runner_id: str,
         runner_version: str,
         auth_token: str | None = None,
@@ -2971,12 +3206,12 @@ async def test_serve_tunnel_retries_403_forever_once_connected(
         on_connected: Any = None,
         **_kwargs: Any,
     ) -> None:
-        """Connect once, then reject every reconnect with HTTP 403.
+        """Connect once, then reject every later upgrade with HTTP 403.
 
         :param app: Runner ASGI app.
-        :param tunnel_url: WebSocket URL.
-        :param runner_id: Stable runner id.
-        :param runner_version: Runner version string.
+        :param tunnel_url: Tunnel URL.
+        :param runner_id: Runner id.
+        :param runner_version: Runner version.
         :param auth_token: Optional bearer token.
         :param tunnel_token: Optional tunnel binding token.
         :param on_connected: Successful-upgrade callback from the loop.
@@ -3000,6 +3235,7 @@ async def test_serve_tunnel_retries_403_forever_once_connected(
         """
         sleeps.append(delay)
 
+    monkeypatch.delenv(TUNNEL_AUTH_RETRY_BASE_ENV_VAR, raising=False)
     monkeypatch.setattr(serve_module, "_serve_tunnel_once", _serve_once)
     monkeypatch.setattr(serve_module.asyncio, "sleep", _sleep)
     # Pin jitter to 0 so sleep delays are the unjittered backoff curve.
@@ -3011,14 +3247,169 @@ async def test_serve_tunnel_retries_403_forever_once_connected(
         await serve_tunnel(
             _noop_app,
             server_url="http://127.0.0.1:8000",
-            runner_id="runner_403_connected_retry",
+            runner_id="runner_retry_403_forever",
             runner_version="0.1.0",
         )
 
     assert len(attempts) == 2 + rejections_after_connect
-    # Backoff escalates to the cap instead of resetting to the base delay on
-    # every rejection — a reset would retry every ~0.5s for the whole outage.
-    assert sleeps == [0.5, 1.0, 2.0, 4.0, 8.0, 10.0]
+    # The clean close and the first refusal keep the usual short delays; later
+    # refusals wait the auth backoff, doubling from 5 s to its 5 min cap and staying
+    # there, instead of the 10 s reconnect cap.
+    assert sleeps == [0.5, 1.0, 5.0, 10.0, 20.0, 40.0, 80.0, 160.0, *[300.0] * 5]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body", "quoted"),
+    [
+        (b"", "no response body"),
+        (
+            b"<html>\n  <title>403 Forbidden</title>\n" + b"x" * 400,
+            ("<html> <title>403 Forbidden</title> " + "x" * 400)[:300] + "…",
+        ),
+    ],
+    ids=["empty", "multiline_html"],
+)
+async def test_connected_runner_refusal_warning_quotes_response_body(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    body: bytes,
+    quoted: str,
+) -> None:
+    """A refused upgrade after connecting logs the refusal's body as one bounded line.
+
+    An edge or proxy that answers the upgrade usually names itself in the body.
+
+    :param monkeypatch: Pytest monkeypatch fixture.
+    :param caplog: Pytest log capture fixture.
+    :param body: Response body sent with the 403.
+    :param quoted: Text the warning should end with.
+    :returns: None.
+    """
+    import logging
+
+    attempts = 0
+
+    async def _serve_once(app: Any, *, on_connected: Any = None, **_kwargs: Any) -> None:
+        """Connect once, refuse the next upgrade with HTTP 403, then stop.
+
+        :param app: Runner ASGI app.
+        :param on_connected: Successful-upgrade callback from the loop.
+        :raises InvalidStatus: On the second attempt.
+        :raises asyncio.CancelledError: On the third attempt.
+        """
+        del app
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            on_connected()
+            return
+        if attempts == 2:
+            raise InvalidStatus(Response(403, "Forbidden", Headers(), body))
+        raise asyncio.CancelledError
+
+    async def _sleep(_delay: float) -> None:
+        """Skip the reconnect backoff.
+
+        :param _delay: Reconnect delay (unused).
+        :returns: None.
+        """
+
+    monkeypatch.setattr(serve_module, "_serve_tunnel_once", _serve_once)
+    monkeypatch.setattr(serve_module.asyncio, "sleep", _sleep)
+    caplog.set_level(logging.WARNING, logger=serve_module.__name__)
+
+    with pytest.raises(asyncio.CancelledError):
+        await serve_tunnel(
+            _noop_app,
+            server_url="http://127.0.0.1:8000",
+            runner_id="runner_refusal_body",
+            runner_version="0.1.0",
+        )
+
+    [warning] = [
+        record.getMessage()
+        for record in caplog.records
+        if "after a successful upgrade" in record.getMessage()
+    ]
+    assert warning.endswith(f"every 5 minutes: {quoted}")
+
+
+@pytest.mark.asyncio
+async def test_connected_runner_backoff_grows_through_other_failures_until_it_connects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only a successful upgrade resets a connected runner's refused-upgrade backoff.
+
+    A 429 or a network failure between refusals keeps the count, so the auth backoff
+    keeps growing through the mix instead of falling back to its first step.
+
+    :param monkeypatch: Pytest monkeypatch fixture.
+    :returns: None.
+    """
+    from omnigent.util.tunnel_limits import (
+        TUNNEL_AUTH_RETRY_BASE_ENV_VAR,
+        tunnel_auth_retry_delay_s,
+    )
+
+    steps = ["connect", "403", "403", "429", "403", "network", "403", "connect", "403"]
+    streaks: list[int] = []
+    auth_waits: list[float | None] = []
+    sleeps: list[float] = []
+
+    def _auth_wait(refusals: int) -> float | None:
+        streaks.append(refusals)
+        auth_waits.append(tunnel_auth_retry_delay_s(refusals))
+        return auth_waits[-1]
+
+    async def _serve_once(app: Any, *, on_connected: Any = None, **_kwargs: Any) -> None:
+        """Play the next scripted attempt.
+
+        :param app: Runner ASGI app.
+        :param on_connected: Successful-upgrade callback from the loop.
+        :raises InvalidStatus: For a scripted refusal or rate limit.
+        :raises OSError: For a scripted network failure.
+        :raises asyncio.CancelledError: Once the script is exhausted.
+        """
+        del app
+        if not steps:
+            raise asyncio.CancelledError
+        step = steps.pop(0)
+        if step == "connect":
+            on_connected()
+            return
+        if step == "network":
+            raise OSError("network unreachable")
+        raise InvalidStatus(Response(int(step), "Refused", Headers(), b""))
+
+    async def _sleep(delay: float) -> None:
+        """Record retry backoff delays without waiting.
+
+        :param delay: Reconnect delay.
+        :returns: None.
+        """
+        sleeps.append(delay)
+
+    monkeypatch.delenv(TUNNEL_AUTH_RETRY_BASE_ENV_VAR, raising=False)
+    monkeypatch.setattr(serve_module, "tunnel_auth_retry_delay_s", _auth_wait)
+    monkeypatch.setattr(serve_module, "_serve_tunnel_once", _serve_once)
+    monkeypatch.setattr(serve_module.asyncio, "sleep", _sleep)
+    monkeypatch.setattr(serve_module.random, "uniform", lambda *_args, **_kw: 0.0)
+
+    with pytest.raises(asyncio.CancelledError):
+        await serve_tunnel(
+            _noop_app,
+            server_url="http://127.0.0.1:8000",
+            runner_id="runner_backoff_through_other_failures",
+            runner_version="0.1.0",
+        )
+
+    assert steps == []
+    # The 429 and the network failure kept the count; the second connection reset it.
+    assert streaks == [1, 2, 3, 4, 1]
+    assert auth_waits == [None, 5.0, 10.0, 20.0, None]
+    # The runner slept those waits after the 2nd, 3rd and 4th refusals (attempts 3, 5, 7).
+    assert [sleeps[2], sleeps[4], sleeps[6]] == [5.0, 10.0, 20.0]
 
 
 @pytest.mark.asyncio

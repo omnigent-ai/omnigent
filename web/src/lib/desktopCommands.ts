@@ -9,6 +9,11 @@ import { useEffect, useLayoutEffect, useRef, useSyncExternalStore } from "react"
 
 import { isFocusInDialogOrMenu } from "@/lib/hotkeys";
 import {
+  isPickListTarget,
+  PICK_LIST_INPUT_ATTRIBUTE,
+  readlineListStep,
+} from "@/lib/listNavigationKeys";
+import {
   type DesktopCommand,
   type DesktopCommandEvent,
   onDesktopCommand,
@@ -31,15 +36,20 @@ interface Registration {
 
 const registrations = new Set<Registration>();
 let unsubscribeBridge: (() => void) | null = null;
+let stopWatchingPickListFocus: (() => void) | null = null;
 let reportQueued = false;
 let lastReported: string | null = null;
 // The commands some mounted surface handles, for hints that advertise their chords.
 let availableCommands: ReadonlySet<DesktopCommand> = new Set();
 const availabilityListeners = new Set<() => void>();
 
+// Reload still works behind a dialog or menu, as the native menu's Reload did, and Quit
+// still asks, so ⌘Q never goes dead.
+const COMMANDS_THROUGH_DIALOGS: ReadonlySet<DesktopCommand> = new Set(["reload", "quit"]);
+
 function dispatch(event: DesktopCommandEvent): void {
   // A modal dialog or open menu owns the keyboard, like a sheet in a native app.
-  if (isFocusInDialogOrMenu()) return;
+  if (isFocusInDialogOrMenu() && !COMMANDS_THROUGH_DIALOGS.has(event.command)) return;
   const candidates = [...registrations]
     .filter((registration) => registration.command === event.command)
     .sort((a, b) => b.priority - a.priority);
@@ -61,6 +71,7 @@ function reportState(): void {
     commands: commands.sort(),
     sessionPinned: isActive("toggle-pin-session"),
     sessionArchived: isActive("archive-session"),
+    pickListFocused: isPickListTarget(document.activeElement),
   };
   const serialized = JSON.stringify(state);
   if (serialized === lastReported) return;
@@ -93,9 +104,35 @@ function queueReport(): void {
   queueMicrotask(reportState);
 }
 
+/**
+ * Report as a pick list gains or loses the keyboard, so the shell's menu leaves it Ctrl-N:
+ * focus moving, or a focused field's list opening or closing. Removing a focused list sends
+ * no focus event, so a Ctrl-N or Ctrl-P press checks again.
+ */
+function watchPickListFocus(): () => void {
+  const onKeyDown = (event: KeyboardEvent) => {
+    if (readlineListStep(event) !== null) queueReport();
+  };
+  document.addEventListener("focusin", queueReport);
+  document.addEventListener("focusout", queueReport);
+  document.addEventListener("keydown", onKeyDown, true);
+  const observer = new MutationObserver(queueReport);
+  observer.observe(document.documentElement, {
+    subtree: true,
+    attributeFilter: [PICK_LIST_INPUT_ATTRIBUTE],
+  });
+  return () => {
+    document.removeEventListener("focusin", queueReport);
+    document.removeEventListener("focusout", queueReport);
+    document.removeEventListener("keydown", onKeyDown, true);
+    observer.disconnect();
+  };
+}
+
 function register(registration: Registration): () => void {
   registrations.add(registration);
   unsubscribeBridge ??= onDesktopCommand(dispatch);
+  stopWatchingPickListFocus ??= watchPickListFocus();
   queueReport();
   return () => {
     registrations.delete(registration);
@@ -137,6 +174,8 @@ export function resetDesktopCommandsForTests(): void {
   registrations.clear();
   unsubscribeBridge?.();
   unsubscribeBridge = null;
+  stopWatchingPickListFocus?.();
+  stopWatchingPickListFocus = null;
   reportQueued = false;
   lastReported = null;
   availableCommands = new Set();
