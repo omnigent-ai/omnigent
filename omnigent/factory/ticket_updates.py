@@ -299,6 +299,30 @@ class SocketTickets:
         if any(project == project_id for project, _ in self._watched):
             self._owners[project_id] = owner_id
 
+    def owner_snapshot(self) -> dict[str, str | _Unknown | None]:
+        """Each watched project's observed owner (``UNKNOWN_OWNER`` if none); on the loop."""
+        return {project_id: self.owner_of(project_id) for project_id in self.watched_projects()}
+
+    def remove_projects(self, project_ids: set[str]) -> list[dict[str, Any]]:
+        """Drop every watched ticket of *project_ids* and return their removal frames.
+
+        On the loop and without a read: used when Factory itself is off for a project, so
+        the panel learns of it while the rescan is off and no hint will come.
+        """
+        frames = []
+        for project_id, ticket_id in list(self._watched):
+            if project_id in project_ids:
+                del self._watched[(project_id, ticket_id)]
+                frames.append(
+                    {"type": "ticket_removed", "project_id": project_id, "ticket_id": ticket_id}
+                )
+        if frames:
+            self._owners = {p: o for p, o in self._owners.items() if p not in project_ids}
+            self._swept = {p: r for p, r in self._swept.items() if p not in project_ids}
+            if self._sweep is not None:
+                self._sweep.rewatched(self)
+        return frames
+
     def owners_unknown(self) -> bool:
         """Whether a watched project has no owner observed yet."""
         return any(project not in self._owners for project, _ in self._watched)
@@ -369,6 +393,28 @@ def _owner_background_enabled(runtime: FactoryRuntime, owner_id: str | None) -> 
             return runtime.background_enabled()
 
     return contextvars.Context().run(gate)
+
+
+def _factory_off_projects(
+    runtime: FactoryRuntime, owners: dict[str, str | _Unknown | None]
+) -> set[str]:
+    """Watched projects whose Factory is off, from the runtime's query-free gates.
+
+    Unlike the background gate (which only pauses the sweep), these mean the viewer may
+    no longer read the project: off for the deployment, every project; off for an owner,
+    that owner's projects. Projects with no owner observed are left to a read.
+    """
+
+    def check() -> set[str]:
+        if not runtime.may_be_enabled():
+            return set(owners)
+        return {
+            project_id
+            for project_id, owner in owners.items()
+            if not isinstance(owner, _Unknown) and not runtime.enabled_for(owner)
+        }
+
+    return contextvars.Context().run(check)
 
 
 def _read_project(
@@ -572,9 +618,14 @@ class TicketSweep:
             )
             # Fail closed: with no owner observed yet, the owner's gate is unknown, so the
             # project waits for its sockets' own read rather than costing a project read.
-            if isinstance(owner, _Unknown) or not await asyncio.to_thread(
-                _owner_background_enabled, runtime, owner
-            ):
+            if isinstance(owner, _Unknown):
+                continue
+            if await asyncio.to_thread(_factory_off_projects, runtime, {project_id: owner}):
+                # Factory is off for the owner: the viewers may no longer read the project.
+                for member, generation, ids in entries:
+                    member.offer(project_id, frozenset(ids), {}, generation)
+                continue
+            if not await asyncio.to_thread(_owner_background_enabled, runtime, owner):
                 continue
             try:
                 owner, results = await asyncio.to_thread(
@@ -721,6 +772,16 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
                 if time.monotonic() - read_at >= HEARTBEAT_INTERVAL_S:
                     read_at = time.monotonic()
                     interval = await _rescan_seconds(websocket.app.state)
+                    if interval is None:
+                        # No rescan will recheck access: Factory turned off for a project
+                        # (or the deployment) removes its tickets here, without a read.
+                        factory_off = await asyncio.to_thread(
+                            _factory_off_projects, runtime, tickets.owner_snapshot()
+                        )
+                        if factory_off:
+                            async with emit_lock:
+                                for frame in tickets.remove_projects(factory_off):
+                                    await send(frame)
                     await follow(interval)
                 async with emit_lock:
                     if interval is not None and time.monotonic() - last_scan >= interval:

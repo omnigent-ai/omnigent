@@ -1161,3 +1161,35 @@ def test_the_sweep_task_stops_while_the_owners_gate_is_off(
         assert changed == {**initial, "position": initial["position"] + 1}
     finally:
         socket.__exit__(None, None, None)
+
+
+@pytest.mark.usefixtures("factory_fast_rescan")
+@pytest.mark.parametrize("off", ["owner", "deployment"])
+def test_factory_turned_off_removes_watched_tickets_without_a_read(
+    swept: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, off: str
+) -> None:
+    # With the rescan off and no hint, turning Factory off for the project's owner (whose
+    # background gate follows it, as by default) or for the deployment still removes the
+    # watched tickets, from the query-free gates alone.
+    app, client, project, ticket, _sweep_seconds = swept
+    socket, _initial = _watching(client, project, ticket)
+    try:
+        sweep = app.state.factory_updates_sweep
+        _until(lambda: sweep.running)
+        with recorded_statements(db_uri) as statements:
+            if off == "owner":
+                monkeypatch.setattr(app.state.factory, "_enabled_for", lambda user: user != ALICE)
+                monkeypatch.setattr(app.state.factory, "_background_enabled", lambda: False)
+            else:
+                monkeypatch.setattr(app.state.factory, "_may_be_enabled", lambda: False)
+            assert _next_ticket(socket, deadline=time.monotonic() + 5) == {
+                "type": "ticket_removed",
+                "project_id": project,
+                "ticket_id": ticket,
+            }
+            for _ in range(3):
+                assert _recv_until(socket, {"heartbeat"}, deadline=time.monotonic() + 5)
+        assert statements == []
+        _until(lambda: not sweep.running)
+    finally:
+        socket.__exit__(None, None, None)
