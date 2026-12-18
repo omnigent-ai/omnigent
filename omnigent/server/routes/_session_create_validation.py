@@ -31,6 +31,7 @@ from omnigent.util.reasoning_effort import EFFORT_VALUES, validate_effort
 
 if TYPE_CHECKING:
     from omnigent.entities import Conversation, Project
+    from omnigent.factory.identities import RoleAgents
     from omnigent.factory.runtime import FactoryRuntime
     from omnigent.spec import AgentSpec
 
@@ -52,6 +53,7 @@ class ProjectCreateResolution:
     project: Project | None = None
     factory_active: bool | None = None
     inherits_project_mode: bool = False
+    role_agents: RoleAgents | None = None
     # Server-set labels, applied after the create's reserved-label check.
     launch_labels: dict[str, str] = dataclass_field(default_factory=dict)
 
@@ -89,6 +91,7 @@ async def resolve_project_session_create(
     factory: FactoryRuntime | None = None,
     source_session_id: str | None = None,
     from_agent: bool = False,
+    request: Any = None,
 ) -> ProjectCreateResolution:
     """Apply opt-in project defaults before any create-side validation.
 
@@ -139,11 +142,15 @@ async def resolve_project_session_create(
     identity_active: str | None = None
     inherits_project_mode = False
     factory_active = None
+    role_agents = None
     if identity_id is not None and factory is not None and factory.enabled_for(project.user_id):
         if getattr(body, "parent_session_id", None) is not None:
             raise OmnigentError(
                 "An identity session cannot have a parent session", code=ErrorCode.INVALID_INPUT
             )
+        from omnigent.factory.identities import RoleAgents
+
+        role_agents = RoleAgents(factory, project, request)
         start = await asyncio.to_thread(
             factory.identity_session_fields,
             project,
@@ -152,6 +159,7 @@ async def resolve_project_session_create(
             source_session_id=source_session_id,
             from_agent=from_agent,
             managed=managed,
+            agents=role_agents,
         )
         factory_active = True
         identity_id, identity_updates = start.identity_id, start.fields
@@ -221,6 +229,7 @@ async def resolve_project_session_create(
         factory_active=factory_active,
         launch_labels=launch_labels,
         inherits_project_mode=inherits_project_mode,
+        role_agents=role_agents,
     )
 
 

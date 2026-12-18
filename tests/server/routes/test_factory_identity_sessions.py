@@ -4296,54 +4296,103 @@ async def test_invalid_project_harness_refuses_lead_start(client_for: Any, db_ur
 
 
 @pytest.mark.parametrize(
-    ("project", "overrides", "harness", "expected"),
+    ("project", "overrides", "harness", "expected", "comparison"),
     [
-        ({"agent_id": NATIVE_AGENT_ID, "permission_mode": "plan"}, {}, "claude-native", "plan"),
+        (
+            {"agent_id": NATIVE_AGENT_ID, "permission_mode": "plan"},
+            {},
+            "claude-native",
+            "plan",
+            None,
+        ),
         pytest.param(
             {"harness": "claude-native", "permission_mode": "acceptEdits"},
             {"harness": "codex-native"},
             "codex-native",
             "approve-for-me",
+            None,
             id="other-harness-default",
         ),
-        ({"agent_id": NATIVE_AGENT_ID, "permission_mode": "plan"}, {}, "cursor-native", "ask"),
+        (
+            {"agent_id": NATIVE_AGENT_ID, "permission_mode": "plan"},
+            {},
+            "cursor-native",
+            "ask",
+            None,
+        ),
         (
             {"harness": "claude-native", "permission_mode": "plan"},
             {"permission_mode": "acceptEdits"},
             "claude-native",
             "acceptEdits",
+            None,
         ),
         (
             {"harness": "claude-native", "permission_mode": "plan"},
             {"harness": "codex-native", "permission_mode": "read-only"},
             "codex-native",
             "read-only",
+            None,
         ),
-        ({"harness": "claude-native"}, {}, "claude-native", "auto"),
+        ({"harness": "claude-native"}, {}, "claude-native", "auto", None),
         (
             {"agent_id": NATIVE_AGENT_ID, "permission_mode": "plan"},
             {"harness": "codex-native"},
             "codex-native",
             "approve-for-me",
+            None,
         ),
         (
             {"harness": "claude-native", "permission_mode": "default"},
             {},
             "claude-native",
             "default",
+            None,
         ),
-        ({"harness": "codex-native", "permission_mode": "default"}, {}, "codex-native", None),
+        (
+            {"harness": "codex-native", "permission_mode": "default"},
+            {},
+            "codex-native",
+            None,
+            None,
+        ),
         (
             {"harness": "claude-native", "permission_mode": "default"},
             {"harness": "codex-native"},
             "codex-native",
             "approve-for-me",
+            None,
         ),
         (
             {"harness": "claude-native", "permission_mode": "default"},
             {"harness": "codex-native", "permission_mode": "default"},
             "codex-native",
             "approve-for-me",
+            None,
+        ),
+        pytest.param(
+            {"permission_mode": "read-only"},
+            {},
+            "codex-native",
+            "read-only",
+            "host-default",
+            id="host-default",
+        ),
+        pytest.param(
+            {"agent_id": BROKEN_AGENT_ID, "permission_mode": "plan"},
+            {},
+            "claude-native",
+            "auto",
+            "unreadable-project-default",
+            id="unreadable-project-default",
+        ),
+        pytest.param(
+            {"agent_id": NATIVE_AGENT_ID, "permission_mode": "plan"},
+            {},
+            "claude-native",
+            "plan",
+            "deferred-project-agent",
+            id="deferred-project-agent",
         ),
     ],
 )
@@ -4355,10 +4404,20 @@ async def test_role_launch_matches_displayed_permission_mode(
     overrides: dict[str, str],
     harness: str,
     expected: str | None,
+    comparison: str | None,
 ) -> None:
     from unittest.mock import patch
 
     agent_id = NATIVE_AGENT_ID
+    if comparison in {"host-default", "deferred-project-agent"}:
+        agent_id = IDENTITY_AGENT_ID
+        monkeypatch.setitem(AGENT_SPECS, agent_id, ("role-agent", f"harness: {harness}"))
+    if comparison == "host-default":
+        monkeypatch.setitem(
+            AGENT_SPECS,
+            uuid.uuid4().hex,
+            (CODEX_NATIVE_AGENT_NAME, "harness: codex-native"),
+        )
     if harness == "cursor-native":
         agent_id = IDENTITY_AGENT_ID
         monkeypatch.setitem(
@@ -4367,7 +4426,18 @@ async def test_role_launch_matches_displayed_permission_mode(
             ("role-agent", "harness: cursor-native\n    permission_mode: ask"),
         )
     client = client_for("factory")
+    app = client._transport.app
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    if comparison == "host-default":
+        host_id = _online_host(app, monkeypatch)
+        app.state.host_store.update_harness_readiness(
+            host_id, {"claude-native": False, "codex-native": True}
+        )
+        project = {**project, "host_id": host_id, "workspace": "/work/p"}
+    if comparison == "unreadable-project-default":
+        SqlAlchemyAgentStore(db_uri).create(
+            BROKEN_AGENT_ID, "unreadable-default", f"{BROKEN_AGENT_ID}/missing"
+        )
     SqlAlchemyProjectStore(db_uri).update(project_id, user_id=ALICE, config=project)
     SqlAlchemyProjectIdentityStore(db_uri).update_identity(
         project_id,
@@ -4376,13 +4446,23 @@ async def test_role_launch_matches_displayed_permission_mode(
         agent_id=agent_id,
         session_overrides=overrides,
     )
-    app = client._transport.app
     app.state.factory.agent_cache.load_spec(agent_id, f"{agent_id}/bundle")
     role = f"/v1/projects/{project_id}/identities/{identity_id}"
     view = (await client.get(role, headers=HEADERS)).json()
-    assert view["saved_permission_mode"] == overrides.get("permission_mode")
-    assert view["effective_harness"] == harness
-    assert view["effective_permission_mode"] == expected
+    if not comparison:
+        assert view["saved_permission_mode"] == overrides.get("permission_mode")
+        assert view["effective_harness"] == harness
+        assert view["effective_permission_mode"] == expected
+    if comparison:
+        checked_starts = []
+        check_start = FactoryRuntime.checked_identity_start
+
+        def record_start(self, *args, **kwargs):
+            start = check_start(self, *args, **kwargs)
+            checked_starts.append(start)
+            return start
+
+        monkeypatch.setattr(FactoryRuntime, "checked_identity_start", record_start)
     if expected is None:
         # An inherited default still needs explicit flags on the matching harness.
         refused = await client.post(
@@ -4399,8 +4479,14 @@ async def test_role_launch_matches_displayed_permission_mode(
     sessions = app.state.role_sessions
     with patch.object(sessions, "create", wraps=sessions.create) as create:
         started = await _start(client, project_id, identity_id)
+    if expected is not None:
+        assert started.status_code == 200, started.text
     request = create.call_args.args[0]
-    if harness != project.get("harness", "claude-native") and "permission_mode" not in overrides:
+    if (
+        not comparison
+        and harness != project.get("harness", "claude-native")
+        and "permission_mode" not in overrides
+    ):
         assert "permission_mode" not in request.fields
         assert not request.inherits_project_mode
     if expected is None:
@@ -4422,8 +4508,48 @@ async def test_role_launch_matches_displayed_permission_mode(
         assert session.terminal_launch_args == PERMISSION_LAUNCH_ARGS["claude-native"]["auto"]
         return
     assert started.status_code == 200, started.text
+    if comparison:
+        assert checked_starts[-1].inherits_project_mode == (
+            comparison != "unreadable-project-default"
+        )
+        assert view["saved_permission_mode"] is None
+        assert view["effective_harness"] == harness
+        assert view["effective_permission_mode"] == expected
+        if comparison == "host-default":
+            listing = await client.get(f"/v1/projects/{project_id}/identities", headers=HEADERS)
+            [listed] = [item for item in listing.json()["data"] if item["id"] == identity_id]
+            assert listed["effective_harness"] == harness
+            assert listed["effective_permission_mode"] == expected
     session = SqlAlchemyConversationStore(db_uri).get_conversation(started.json()["session_id"])
     assert session and session.terminal_launch_args == PERMISSION_LAUNCH_ARGS[harness][expected]
+    if comparison:
+        conversations = SqlAlchemyConversationStore(db_uri)
+        conversations.update_conversation(session.id, archived=True)
+        direct_fields = (
+            {"harness_override": harness} if comparison == "deferred-project-agent" else {}
+        )
+        with recorded_statements(db_uri) as statements:
+            direct = await client.post(
+                "/v1/sessions",
+                json={
+                    "project_id": project_id,
+                    "project_identity_id": identity_id,
+                    **direct_fields,
+                },
+                headers=HEADERS,
+            )
+        assert direct.status_code == 201, direct.text
+        session = conversations.get_conversation(direct.json()["id"])
+        assert (
+            session and session.terminal_launch_args == PERMISSION_LAUNCH_ARGS[harness][expected]
+        )
+        if comparison == "deferred-project-agent":
+            project_agent_reads = [
+                sql for sql in statements if "FROM agents" in sql and "agents.project_id" in sql
+            ]
+            assert len(project_agent_reads) == 1, project_agent_reads
+        else:
+            assert checked_starts[-1].inherits_project_mode == (comparison == "host-default")
 
 
 async def _project_without_agents(

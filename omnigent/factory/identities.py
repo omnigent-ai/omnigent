@@ -137,13 +137,21 @@ class RoleAgents:
             if agent.operator_authored:
                 self.by_name[agent.name] = agent
 
-        # Only roles without a role or project agent need the host's default.
+        # Roles may also need the project's host default to compare inherited modes.
         if not project_agent and self.host_store is not None:
             host_ids: set[str] = set()
             for identity in identities:
                 if references[identity.id][0]:
                     continue
                 host_id = self._launch_settings(identity.session_overrides).get("host_id")
+                if isinstance(host_id, str) and (parsed := parse_id(host_id)):
+                    host_ids.add(parsed)
+            if (
+                self.project.config.get("permission_mode") is not None
+                and self.project.config.get("harness") is None
+                and any("permission_mode" not in item.session_overrides for item in identities)
+            ):
+                host_id = self._launch_settings({}).get("host_id")
                 if isinstance(host_id, str) and (parsed := parse_id(host_id)):
                     host_ids.add(parsed)
             self.hosts = self.host_store.get_hosts(host_ids)
@@ -397,17 +405,14 @@ class RoleAgents:
             if not isinstance(override, str) or override == AUTO_HARNESS_SENTINEL:
                 return None
             return canonical_harness_override(override)
-        if (
-            memory_only
-            and not settings.get("agent_id")
-            and settings.get("host_id") not in self.defaults
-        ):
-            return None
         agent = self.resolve(None, settings)
         if agent is None:
             return None
-        spec = self.spec(agent, memory_only=memory_only)
-        return self.launch_harness(agent, spec, settings)
+        try:
+            spec = self.spec(agent, memory_only=memory_only)
+            return self.launch_harness(agent, spec, settings)
+        except OmnigentError:
+            return None
 
     def project_mode_fields(self, harness: str | None) -> dict[str, Any]:
         """Apply and validate the project mode only on a concrete matching harness."""

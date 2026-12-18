@@ -1447,6 +1447,7 @@ class FactoryRuntime:
         managed: bool = False,
         identity: ProjectIdentity | None = None,
         check_live: bool = True,
+        agents: RoleAgents | None = None,
     ) -> IdentityStart:
         """Resolve role settings and check the selected agent's approval policy."""
         if not self.project_active(project):
@@ -1456,7 +1457,7 @@ class FactoryRuntime:
         from omnigent.factory.identities import RoleAgents
 
         identity = identity or self.identities.get_identity(project.id, identity_id)
-        agents = RoleAgents(self, project, None)
+        agents = agents or RoleAgents(self, project, None)
         start, agent = self.identity_session_settings(
             project,
             identity_id,
