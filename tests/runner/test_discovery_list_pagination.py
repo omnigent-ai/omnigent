@@ -885,13 +885,16 @@ async def test_sys_session_list_created_by_this_session_stops_at_the_scan_limit(
 
 
 @pytest.mark.asyncio
-async def test_sys_session_list_created_by_this_session_continues_when_large_reads_time_out() -> (
-    None
-):
+@pytest.mark.parametrize("scoped_archives", [True, False], ids=["current-server", "older-server"])
+async def test_sys_session_list_created_by_this_session_continues_when_large_reads_time_out(
+    scoped_archives: bool,
+) -> None:
     """When a large page outlasts the read timeout, each call still returns the next worker."""
     workers = [0, 99, 100, 101, 349]
     requests: list[tuple[str, dict[str, str]]] = []
-    server = _archive_scope_server(_worker_rows(350, set(workers)), requests, scoped_archives=True)
+    server = _archive_scope_server(
+        _worker_rows(350, set(workers)), requests, scoped_archives=scoped_archives
+    )
 
     async def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/v1/sessions" and int(request.url.params["limit"]) > 100:
@@ -921,6 +924,9 @@ async def test_sys_session_list_created_by_this_session_continues_when_large_rea
 
     assert listed == [f"conv_{index:04d}" for index in workers]
     assert len(set(cursors)) == len(cursors)
+    assert {params["visibility"] for path, params in requests if path == "/v1/sessions"} == {
+        "mine" if scoped_archives else "all"
+    }
 
 
 @pytest.mark.asyncio

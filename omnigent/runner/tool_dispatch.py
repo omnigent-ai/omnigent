@@ -831,8 +831,7 @@ _created_sessions_scan_clock = time.monotonic
 _SESSION_LIST_VISIBILITIES = ("mine", "shared", "all")
 
 _DISCOVERY_LIST_MAX_LIMIT = 100
-# Rows per read of that scan. A large account's 1000-row page can outlast the read
-# timeout, while pages of the listing's own size stay fast.
+# Rows per ``created_by_this_session`` read; larger pages can outlast the read timeout.
 _CREATED_SESSIONS_READ_LIMIT = _DISCOVERY_LIST_MAX_LIMIT
 # Match the existing default ceiling for ``sys_os_shell`` output. Discovery
 # tools stay below the same Omnigent-owned budget instead of guessing a
@@ -8137,6 +8136,7 @@ async def _collect_created_sessions(
             project=project,
             after=after,
             limit=_CREATED_SESSIONS_READ_LIMIT,
+            local_scope_limit=_CREATED_SESSIONS_READ_LIMIT,
         )
         if page.failed:
             # A failed read can't prove a worker is absent, so never report "none".
@@ -8401,6 +8401,7 @@ async def _collect_global_sessions(
     project: str | None = None,
     after: str | None,
     limit: int,
+    local_scope_limit: int = _AGENT_LIST_PAGE_LIMIT,
 ) -> _DiscoveryPage:
     """
     Fetch the global session list via ``GET /v1/sessions``.
@@ -8429,6 +8430,8 @@ async def _collect_global_sessions(
         view; ``"shared"`` / ``"all"`` rows also carry ``owner``.
     :param after: Server cursor from the previous page, if any.
     :param limit: Maximum number of source rows to fetch.
+    :param local_scope_limit: Source rows to fetch instead when the scope is
+        applied locally, which drops rows from each page.
     :returns: Projected global session entries and continuation metadata.
     """
     server_visibility = visibility
@@ -8447,7 +8450,7 @@ async def _collect_global_sessions(
             return _DiscoveryPage([], False, failed=True)
         server_visibility = "all"
         scope_locally = True
-        limit = _AGENT_LIST_PAGE_LIMIT
+        limit = local_scope_limit
     params: dict[str, str | int] = {
         "limit": limit,
         "order": "desc",
