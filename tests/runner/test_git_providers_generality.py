@@ -755,6 +755,15 @@ def test_tracked_pr_does_not_wait_for_discovery_and_later_includes_its_result(
         ]
         assert calls == [repo], "Collecting the late warning must not repeat the lookup"
         recovered = pr_resource.pr_info(repo, session_id="slow-discovery")
+        with pr_resource._DISCOVERY_LOCK:
+            retries = list(pr_resource._DISCOVERY_JOBS.values())
+        if retries:
+            # A retry slower than the read's collection window is collected by the next read.
+            assert recovered["discovery_incomplete"] is True
+            for future in retries:
+                future.result(timeout=budget(2))
+            recovered = pr_resource.pr_info(repo, session_id="slow-discovery")
+        assert calls == [repo, repo]
         assert {pr["url"] for pr in recovered["prs"]} == {selected, MR}
         assert not recovered.get("discovery_warnings")
         assert "discovery_incomplete" not in recovered
