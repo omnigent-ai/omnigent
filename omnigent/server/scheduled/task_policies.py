@@ -55,6 +55,36 @@ def task_policy_id(task_id: str, session_id: str, name: str) -> str:
     ).hex
 
 
+def _write_task_policies(
+    policy_store: Any,
+    task_id: str,
+    policies: Sequence[ScheduledTaskPolicy],
+    session_id: str,
+) -> None:
+    """Make the policies *task_id* keeps on *session_id* exactly *policies*. Blocking.
+
+    :raises SessionPolicyNameConflict: The session has a policy by one of the
+        names that this task did not set. Nothing is written.
+    """
+    wanted = [
+        ManagedSessionPolicy(
+            policy_id=task_policy_id(task_id, session_id, policy.name),
+            name=policy.name,
+            handler=policy.handler,
+            factory_params=(
+                None if policy.factory_params is None else dict(policy.factory_params)
+            ),
+        )
+        for policy in policies
+    ]
+
+    def manages(policy_id: str, name: str) -> bool:
+        return policy_id == task_policy_id(task_id, session_id, name)
+
+    if policy_store.sync_managed(session_id, wanted, manages=manages):
+        invalidate_session_policy_specs_cache(session_id)
+
+
 async def sync_task_policies(
     policy_store: Any | None,
     task_id: str,
@@ -75,29 +105,10 @@ async def sync_task_policies(
     """
     if policy_store is None:
         raise TaskPoliciesNotSet
-    wanted = [
-        ManagedSessionPolicy(
-            policy_id=task_policy_id(task_id, session_id, policy.name),
-            name=policy.name,
-            handler=policy.handler,
-            factory_params=(
-                None if policy.factory_params is None else dict(policy.factory_params)
-            ),
-        )
-        for policy in policies
-    ]
-
-    def manages(policy_id: str, name: str) -> bool:
-        return policy_id == task_policy_id(task_id, session_id, name)
-
-    def write() -> None:
-        if policy_store.sync_managed(session_id, wanted, manages=manages):
-            invalidate_session_policy_specs_cache(session_id)
-
     try:
         # Joined: a cancelled caller waits for the write and its cache eviction, so a
         # later sync of newer policies cannot be overwritten by this one.
-        await to_thread_joined(write)
+        await to_thread_joined(_write_task_policies, policy_store, task_id, policies, session_id)
     except SessionPolicyNameConflict as exc:
         raise TaskPolicyConflict(exc.name) from None
     except Exception as exc:
@@ -133,11 +144,18 @@ async def keep_task_policies_on_session(
 ) -> None:
     """Make *policies* what *task_id* keeps on a session, and its label say so.
 
-    The label is taken before the policies are written, so a session launched in
-    between is given them, and it comes off last when there are none. Taking it
-    is one conditional write from *held_by*. When the policies then cannot be
-    written, the label goes back to *held_by*, so the session's launches keep
-    following the policies it still enforces, not the ones that were refused.
+    The label passes the policies on to the sessions launched from this one, so
+    it only ever names an automation whose policies the session already has. A
+    task taking the label checks that it is still *held_by*, writes its policies,
+    and only then takes the label in one conditional write; until then launches
+    follow whoever held it. A label that changed before the check stops the
+    takeover with nothing written. One that changes between the check and the
+    write leaves the task's policies on the session, where they only restrict,
+    and the task's next run takes the label from its new holder. Nothing is
+    undone. Two takeovers by the same task that overlap there can leave the
+    older caller's list on the session until that task's next run, as two
+    overlapping syncs by one task can. The steps run to their end even when the
+    caller is cancelled. With no policies left, the label comes off last.
 
     :param held_by: The label's value the caller read for the session: the
         automation that keeps policies on it, the cleared marker, or ``None``.
@@ -146,29 +164,33 @@ async def keep_task_policies_on_session(
         changed since the caller read it.
     """
     key = SCHEDULED_TASK_POLICIES_LABEL_KEY
-    taken = False
-    if policies and held_by != task_id:
-        taken = await to_thread_joined(
-            conversation_store.replace_label_if, session_id, key, expected=held_by, value=task_id
-        )
-        if not taken:
-            raise TaskPoliciesNotSet
-    try:
+    if not policies or held_by == task_id:
         await sync_task_policies(policy_store, task_id, policies, session_id)
-    except Exception:
-        if taken:
-            # Joined and conditional: a cancelled caller still hands the label back,
-            # and only while it is still this task's.
-            await to_thread_joined(
-                conversation_store.replace_label_if,
-                session_id,
-                key,
-                expected=task_id,
-                value=held_by,
+        if not policies:
+            await asyncio.to_thread(
+                release_policies_label, conversation_store, session_id, task_id
             )
-        raise
-    if not policies:
-        await asyncio.to_thread(release_policies_label, conversation_store, session_id, task_id)
+        return
+    if policy_store is None:
+        raise TaskPoliciesNotSet
+
+    def take_over() -> bool:
+        session = conversation_store.get_conversation(session_id, label_keys=(key,))
+        if session is None or session.labels.get(key) != held_by:
+            return False
+        _write_task_policies(policy_store, task_id, policies, session_id)
+        return bool(
+            conversation_store.replace_label_if(session_id, key, expected=held_by, value=task_id)
+        )
+
+    try:
+        taken = await to_thread_joined(take_over)
+    except SessionPolicyNameConflict as exc:
+        raise TaskPolicyConflict(exc.name) from None
+    except Exception as exc:
+        raise TaskPoliciesNotSet from exc
+    if not taken:
+        raise TaskPoliciesNotSet
 
 
 class AutomationPoliciesDisabled(Exception):

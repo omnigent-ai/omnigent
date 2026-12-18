@@ -33,6 +33,7 @@ from sqlalchemy import (
     select,
     text,
     tuple_,
+    type_coerce,
     update,
 )
 from sqlalchemy.engine import CursorResult, Row
@@ -61,6 +62,7 @@ from omnigent.db.db_models import (
     SqlUser,
     SqlUserDailyCost,
     current_workspace_id,
+    id_bytes_to_hex,
     uuid_to_bytes,
 )
 from omnigent.db.enum_codecs import (
@@ -225,6 +227,9 @@ _logger = logging.getLogger(__name__)
 
 _DELETE_METADATA_BATCH_SIZE = 100
 _DELETE_LABEL_BATCH_SIZE = 100
+# Remembered external ids checked per call. An id past the bound is not reported present,
+# so its session is read again, which is safe.
+_MAX_EXTERNAL_ID_PROBES = 200
 _FAMILY_READ_BATCH_SIZE = 10
 # Children one sub-agent label lookup statement examines, and matches one hydration reads.
 _CHILD_LABEL_WINDOW = 500
@@ -883,6 +888,24 @@ _SELECT_METADATA_ROWS = select(*_row_columns(SqlConversationMetadata)).where(
     _CONVERSATION_METADATA.c.workspace_id == bindparam("workspace_id"),
     _CONVERSATION_METADATA.c.id.in_(bindparam("conversation_ids", expanding=True)),
 )
+
+
+def _external_session_probe(external_session_id: str, workspace_id: int) -> Select:
+    """The metadata lookup for the conversation recording an external session id.
+
+    External ids are not unique, so an ``IN`` lookup could read every duplicate row. One
+    row is enough: the candidate it finds is then read by primary key before it counts.
+    """
+    return (
+        select(SqlConversationMetadata.id)
+        .where(
+            SqlConversationMetadata.workspace_id == workspace_id,
+            SqlConversationMetadata.external_session_id == external_session_id,
+        )
+        .limit(1)
+    )
+
+
 # Policy and Plan writers share one state blob; unrelated metadata stays deferred.
 _SELECT_SESSION_STATE_ROW = (
     select(SqlConversationMetadata)
@@ -900,7 +923,8 @@ _SELECT_LABELS_WITH_KEYS = _SELECT_LABELS.where(
     _CONVERSATION_LABELS.c.key.in_(bindparam("keys", expanding=True))
 )
 _SELECT_BULK_LABELS = select(
-    _CONVERSATION_LABELS.c.conversation_id,
+    # Raw bytes, converted once per conversation instead of once per label row.
+    type_coerce(_CONVERSATION_LABELS.c.conversation_id, LargeBinary),
     _CONVERSATION_LABELS.c.key,
     _CONVERSATION_LABELS.c.value,
 ).where(
@@ -1055,14 +1079,14 @@ def _fetch_labels_bulk(
         statement = _SELECT_BULK_LABELS_WITH_KEYS
         params["keys"] = list(keys)
     rows = session.execute(statement, params).all()
-    out: dict[str, dict[str, str]] = {}
-    for conv_id, key, value in rows:
+    by_raw_id: dict[bytes, dict[str, str]] = {}
+    for raw_id, key, value in rows:
         # Recovery pages opt into the expiry count; ordinary reads keep it private.
         if not key.startswith(RECOVERY_LABEL_PREFIX) or (
             key == EXPIRED_AUTOMATIC_LABEL and keys is not None and key in keys
         ):
-            out.setdefault(conv_id, {})[key] = value
-    return out
+            by_raw_id.setdefault(raw_id, {})[key] = value
+    return {cast(str, id_bytes_to_hex(raw_id)): labels for raw_id, labels in by_raw_id.items()}
 
 
 def _read_session_recovery(session: Session, conversation_id: str) -> SessionRecovery | None:
@@ -2066,6 +2090,34 @@ class SqlAlchemyConversationStore(ConversationStore):
             key=lambda c: (c.created_at, c.id),
         )
         return matches[0] if matches else None
+
+    def existing_external_session_ids(self, external_session_ids: list[str]) -> set[str]:
+        """Which of these external ids a live conversation still records.
+
+        One ``LIMIT 1`` metadata probe per id, at most :data:`_MAX_EXTERNAL_ID_PROBES` per call.
+        Each candidate is then read by primary key in the conversation store. A delete commits
+        the conversation rows first and its metadata cleanup is best effort, so a metadata row
+        can outlive its conversation; that id must not count as imported. A candidate hidden
+        behind a duplicate row is reported absent too, and its session is then read again.
+        """
+        probed = external_session_ids[:_MAX_EXTERNAL_ID_PROBES]
+        if not probed:
+            return set()
+        workspace_id = current_workspace_id()
+        candidates: dict[str, str] = {}
+        with self._session("select_existing_external_session_ids") as session:
+            for external_session_id in probed:
+                conversation_id = session.scalar(
+                    _external_session_probe(external_session_id, workspace_id)
+                )
+                if conversation_id is not None:
+                    candidates[conversation_id] = external_session_id
+        live = self.get_conversations(list(candidates), label_keys=())
+        return {
+            external_session_id
+            for conversation_id, external_session_id in candidates.items()
+            if conversation_id in live
+        }
 
     def get_runner_ids(self, conversation_ids: list[str]) -> dict[str, str | None]:
         """

@@ -1469,8 +1469,8 @@ def create_scheduled_tasks_router(
                 if session is None:
                     return
                 held_by = session.labels.get(SCHEDULED_TASK_POLICIES_LABEL_KEY)
-            # The label goes on first and comes off last, and only while it is still this
-            # task's, so the task's next run retries a change that failed part way.
+            # The label goes on after the policies and comes off last, and only while it
+            # is still this task's, so the task's next run retries a change that failed.
             await keep_task_policies_on_session(
                 conversation_store, policy_store, task_id, policies, session_id, held_by=held_by
             )

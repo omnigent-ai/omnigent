@@ -2650,6 +2650,7 @@ def create_app(
     role_sessions: "RoleSessions | None" = None,
     chrome_browser_profile_setup: ChromeBrowserProfileSetup | None = None,
     mount_factory_gateway: bool = False,
+    import_save_concurrency: int | Callable[[], int] | None = None,
 ) -> FastAPI:
     """
     Build and return the FastAPI application with all routes mounted.
@@ -2718,6 +2719,10 @@ def create_app(
         needs a managed sign-in, sent to capable hosts while the ``chrome_browser``
         feature is on. ``None`` reads ``OMNIGENT_CHROME_BROWSER_PROFILE_SETUP``
         (JSON); unset or invalid sends nothing, so hosts use their own variable.
+    :param import_save_concurrency: Saves one local-session import runs at once, a value or
+        a callable read per request (clamped to 1..32). Takes effect only while the
+        ``import_concurrent_saves`` release feature is on; otherwise imports save one at a
+        time. ``None`` keeps them serial.
     :param mount_factory_gateway: Mount the Factory MCP gateway (``/v1/factory/mcp``)
         whenever Factory exists, even if Factory reads off when the app is built. For a
         deployment that turns Factory on per request, where nothing is known at build
@@ -3793,6 +3798,8 @@ def create_app(
     if project_store is not None:
         project_store.set_access_provider(app.state.project_access_provider)
     app.state.harness_install = app_harness_install
+    # Read by the import route per request.
+    app.state.import_save_concurrency = import_save_concurrency
     app.state.sidebar_owner_filter_all_default = sidebar_owner_filter_all_default
     app.state.mcp_disabled_servers = app_mcp_disabled_servers
     app.state.automations = True if automations is None else automations
