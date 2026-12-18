@@ -255,6 +255,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _MANAGED_RESUMABLE_TUNNEL_STALE_S,
     _MODEL_OPTIONS_ENDPOINT_BY_WRAPPER,
     _MODEL_TOKEN_KEYS,
+    _OMP_NATIVE_WRAPPER_LABEL_VALUE,
     _PI_NATIVE_WRAPPER_LABEL_VALUE,
     _RUNNER_FORWARD_TIMEOUT,
     _RUNNER_RELAY_READY_TIMEOUT_S,
@@ -1916,7 +1917,7 @@ def _build_session_response(
     from omnigent.server.scheduled.harness_settings import session_permission_mode
 
     native_usage_baseline = None
-    if harness in ("pi-native", "claude-native") or (
+    if harness in ("pi-native", "omp-native", "claude-native") or (
         _is_codex_native_subagent(conv) and is_side_chat_child(conv.labels)
     ):
         own_usage = conv.session_usage or {}
@@ -9028,7 +9029,7 @@ async def _native_turn_catalog(
         candidate resolution).
     """
     wrapper = conv.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY)
-    if wrapper == _PI_NATIVE_WRAPPER_LABEL_VALUE:
+    if wrapper in (_PI_NATIVE_WRAPPER_LABEL_VALUE, _OMP_NATIVE_WRAPPER_LABEL_VALUE):
         options = _pushed_model_options_cache.get(session_id)
     elif wrapper == _CLAUDE_NATIVE_WRAPPER_LABEL_VALUE:
         await _refresh_stale_native_model_options(session_id, runner_client)
@@ -17102,7 +17103,7 @@ async def _fetch_model_options(
         the runner-owned options are not yet available.
     """
     wrapper = conv.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY)
-    if wrapper == _PI_NATIVE_WRAPPER_LABEL_VALUE:
+    if wrapper in (_PI_NATIVE_WRAPPER_LABEL_VALUE, _OMP_NATIVE_WRAPPER_LABEL_VALUE):
         # The extension's live registry is authoritative, including models
         # authenticated through Pi's own login rather than Omnigent.
         pushed = _pushed_model_options_cache.get(session_id)

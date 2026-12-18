@@ -5204,6 +5204,7 @@ def create_runner_app(
         if status != "failed" and harness in {
             "claude-native",
             "pi-native",
+            "omp-native",
             "cursor-native",
             "kiro-native",
             "goose-native",
@@ -9857,8 +9858,8 @@ def create_runner_app(
                 _session_reasoning_effort[conversation_id] = effort
             else:
                 _session_reasoning_effort.pop(conversation_id, None)
-            if harness in ("claude-native", "pi-native", "devin-native"):
-                if harness == "pi-native":
+            if harness in ("claude-native", "pi-native", "omp-native", "devin-native"):
+                if harness in ("pi-native", "omp-native"):
                     return await _handle_pi_native_effort_change(
                         conversation_id,
                         effort,
@@ -9884,6 +9885,7 @@ def create_runner_app(
                 "kiro-native",
                 "devin-native",
                 "pi-native",
+                "omp-native",
             ):
                 model = body.get("model") if isinstance(body, dict) else None
                 if model is not None and not isinstance(model, str):
@@ -9932,7 +9934,7 @@ def create_runner_app(
                         conversation_id,
                         model,
                     )
-                if harness == "pi-native":
+                if harness in ("pi-native", "omp-native"):
                     return await _handle_pi_native_model_change(
                         conversation_id,
                         model,
@@ -10491,6 +10493,7 @@ def create_runner_app(
         "opencode-native": _handle_opencode_native_compact,
         "cursor-native": _handle_cursor_native_compact,
         "pi-native": _handle_pi_native_compact,
+        "omp-native": _handle_pi_native_compact,
         "hermes-native": _handle_hermes_native_compact,
         "qwen-native": _handle_qwen_native_compact,
         "devin-native": _handle_devin_native_compact,
