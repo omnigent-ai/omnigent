@@ -287,14 +287,17 @@ def take_pending_framework_context(bridge_dir: Path, prompt: str | None) -> str 
             for entry in entries
             if entry["prompt"] != digest and entry["notice"] and "bound_notice" in entry
         ]
-        _write_pending_framework_context(bridge_dir, remaining)
         if len(matches) != 1:
+            notice = None
             notices = {entry["notice"] for entry in matches}
             if len(notices) == 1 and all(
                 isinstance(entry.get("bound_notice"), str) for entry in matches
             ):
-                return notices.pop() or None
-            return None
+                remaining.extend({**entry, "bound_notice": ""} for entry in matches[1:])
+                notice = notices.pop() or None
+            _write_pending_framework_context(bridge_dir, remaining)
+            return notice
+        _write_pending_framework_context(bridge_dir, remaining)
         entry = matches[0]
         bound = entry.get("bound_notice")
         if not isinstance(bound, str):

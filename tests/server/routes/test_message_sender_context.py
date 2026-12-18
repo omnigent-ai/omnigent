@@ -501,13 +501,24 @@ def test_queued_prompt_never_takes_another_prompts_context(
     ids=["no-warning", "same-warning", "different-warnings"],
 )
 def test_identical_prompts_need_unambiguous_senders(
-    tmp_path: Path, first: str, first_warning: str, second_warning: str, expected: str | None
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    first: str,
+    first_warning: str,
+    second_warning: str,
+    expected: str | None,
 ) -> None:
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.bridge._submitted_entry", lambda _bridge_dir: "second"
+    )
     add_pending_framework_context(tmp_path, "yes", first, "first", attachment_notice=first_warning)
     add_pending_framework_context(
         tmp_path, "yes", sender_notice(BOB), "second", attachment_notice=second_warning
     )
-    assert [take_pending_framework_context(tmp_path, "yes") for _ in range(2)] == [expected, None]
+    assert [take_pending_framework_context(tmp_path, "yes") for _ in range(2)] == [
+        expected,
+        expected,
+    ]
 
 
 @pytest.mark.skipif(shutil.which("tmux") is None, reason="requires a real tmux binary")
