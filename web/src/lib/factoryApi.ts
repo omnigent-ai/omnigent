@@ -41,7 +41,20 @@ export interface StageEdit {
 }
 
 /** Stored profiles describe configuration, not the resolved sign-off policy for a ticket. */
+export interface ApprovalCondition {
+  kinds: string[];
+  risk: boolean | null;
+  requester: "any" | "owner" | "non_owner" | "external";
+}
+export interface ApprovalRule {
+  key: string;
+  name: string;
+  enabled: boolean;
+  required: boolean;
+  when: ApprovalCondition[];
+}
 export interface FactoryWorkRules {
+  approvals?: ApprovalRule[];
   format: number;
   kinds: {
     id: string;
@@ -71,6 +84,7 @@ export interface FactorySettings {
   /** The stage whose tickets go to the project's Reviewer, the owner's choice or a default. */
   review_stage?: string | null;
   permission_level: number;
+  approval_defaults?: ApprovalRule[];
   work_rules?: FactoryWorkRules | null;
   work_rules_fingerprint?: string;
   /** Invalid stored configuration; omitted by older servers and when rules are valid. */
@@ -1303,6 +1317,16 @@ export function listTicketSessionNames(
 }
 
 export interface TicketSignOffs {
+  approvals?: {
+    key: string;
+    name: string;
+    required: boolean;
+    applies: boolean;
+    recorded: boolean;
+    scope: "ticket" | "commit";
+    action: "approve" | "withdraw" | null;
+    unavailable_reason: string | null;
+  }[];
   snapshot: string;
   last_position: number;
   pending: {
@@ -1316,7 +1340,8 @@ export interface TicketSignOffs {
 }
 
 export interface TicketSignOffSubmission {
-  key: "product-ok" | "risk-ok";
+  key: string;
+  withdraw?: boolean;
   snapshot: string;
 }
 

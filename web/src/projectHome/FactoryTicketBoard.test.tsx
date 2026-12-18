@@ -3770,7 +3770,7 @@ describe("Factory Summary navigation", () => {
     fireEvent.pointerDown(defaultEffort, { button: 0, pointerType: "mouse" });
     fireEvent.click(await screen.findByRole("option", { name: "High" }));
     expect(rules().getByText("Not saved yet.")).toBeVisible();
-    fireEvent.click(rulesSections().getByRole("link", { name: "Who approves what" }));
+    fireEvent.click(rulesSections().getByRole("link", { name: "Approvals" }));
     fireEvent.click(
       within(screen.getByTestId("factory-rules-content")).getByRole("button", {
         name: "Edit team and routing",
@@ -7942,7 +7942,7 @@ describe("Factory project tools", () => {
     expect(screen.queryByRole("button", { name: "Team" })).toBeNull();
     fireEvent.click(
       within(screen.getByRole("navigation", { name: "Rules sections" })).getByRole("link", {
-        name: "Who approves what",
+        name: "Approvals",
       }),
     );
     fireEvent.click(await within(rules).findByRole("button", { name: "Edit team and routing" }));
@@ -13090,20 +13090,16 @@ describe("Rules contents", () => {
     );
     const select = (name: string) => fireEvent.click(sections.getByRole("link", { name }));
     if (!editing) {
-      const edits = [
-        "Mandate",
-        "Stages",
-        "Who approves what",
-        "Ownership & access",
-        "Advanced",
-      ].flatMap((name) => {
-        select(name);
-        expect(sections.getByRole("link", { name })).toHaveAttribute("aria-current", "page");
-        expect(within(rules).getByRole("heading", { name })).toBeVisible();
-        return within(rules)
-          .queryAllByRole("button", { name: /^Edit/ })
-          .map((button) => button.textContent);
-      });
+      const edits = ["Mandate", "Stages", "Approvals", "Ownership & access", "Advanced"].flatMap(
+        (name) => {
+          select(name);
+          expect(sections.getByRole("link", { name })).toHaveAttribute("aria-current", "page");
+          expect(within(rules).getByRole("heading", { name })).toBeVisible();
+          return within(rules)
+            .queryAllByRole("button", { name: /^Edit/ })
+            .map((button) => button.textContent);
+        },
+      );
       expect(edits).toEqual(
         level >= LEVEL_MANAGE
           ? [
@@ -13130,7 +13126,7 @@ describe("Rules contents", () => {
           within(rules).getByText(/Roles are asked to run at most 10 helper sessions/),
         ).toBeVisible();
       expect(sections.queryByRole("link", { name: "Project tools" })).toBeNull();
-      select("Who approves what");
+      select("Approvals");
       expect(within(rules).getByText(/Effective sign-off policy: Not available yet/)).toBeVisible();
       if ("invalidRules" in row)
         expect(
@@ -13202,7 +13198,7 @@ describe("Rules contents", () => {
             ["Load more access", /second@example.test/, "access-next", "/factory/shares"],
           ] as const
         ).map(async ([button, text, cursor, segment]) => {
-          select(segment === "/identities" ? "Who approves what" : "Ownership & access");
+          select(segment === "/identities" ? "Approvals" : "Ownership & access");
           fireEvent.click(within(rules).getByRole("button", { name: button }));
           await within(rules).findByText(text);
           const pages = recorded
@@ -13212,7 +13208,7 @@ describe("Rules contents", () => {
           expect(pages.filter((url) => url.searchParams.get("after") === cursor)).toHaveLength(1);
         }),
       );
-      select("Who approves what");
+      select("Approvals");
       expect(within(rules).getByText("Lead · Lead")).toBeVisible();
       select("Ownership & access");
       expect(within(rules).getByText(/viewer@example.test/)).toBeVisible();
@@ -13232,7 +13228,7 @@ describe("Rules contents", () => {
       rolesUnavailable = false;
       sharesUnavailable = false;
       fireEvent.click(within(rules).getByRole("button", { name: "Retry access" }));
-      select("Who approves what");
+      select("Approvals");
       fireEvent.click(await within(rules).findByRole("button", { name: "Retry roles" }));
       await Promise.all([
         within(rules).findByText("Synthetic helper"),
@@ -13283,7 +13279,7 @@ describe("Rules contents", () => {
           client.invalidateQueries({ queryKey: [...factoryKeys.identities(PROJECT_ID), "rules"] }),
         );
       else {
-        select("Who approves what");
+        select("Approvals");
         fireEvent.click(within(rules).getByRole("button", { name: "Edit team and routing" }));
       }
       expect(await within(rules).findByText(/Rules are unavailable/)).toBeVisible();
@@ -13337,7 +13333,49 @@ describe("Rules contents", () => {
     const regions = () =>
       screen.getAllByRole("region", { name: "Ticket kinds and configured work rules" });
 
-    function serveWorkRules() {
+    it("edits defaults and custom approvals together and can clear every rule", async () => {
+      const { writes, preconditions, server } = serveWorkRules(true);
+      renderHome(true, entry);
+      const section = within(await screen.findByRole("region", { name: "Approval rules" }));
+      fireEvent.click(section.getByText("Edit approvals"));
+      fireEvent.click(section.getByText("Remove approval"));
+      fireEvent.click(section.getByText("Restore Technical review"));
+      fireEvent.click(section.getByLabelText("Enabled"));
+      fireEvent.click(section.getByText("Add approval"));
+      fireEvent.change(section.getAllByLabelText("Approval name")[1], {
+        target: { value: "Legal" },
+      });
+      fireEvent.change(section.getAllByLabelText("Risk label")[1], { target: { value: "false" } });
+      server.refuse = true;
+      fireEvent.click(section.getByText("Save approvals"));
+      expect(await section.findByRole("alert")).toHaveTextContent("Shorten the instructions");
+      expect(section.getAllByLabelText("Approval name")[1]).toHaveValue("Legal");
+      server.refuse = false;
+      fireEvent.click(section.getByText("Save approvals"));
+      await section.findByText("Edit approvals");
+      expect(writes()[1]).toMatchObject({
+        work_rules: {
+          format: 2,
+          approvals: [
+            { key: "approved", enabled: false },
+            { key: "", name: "Legal", required: false, when: [{ risk: false }] },
+          ],
+          kinds: [
+            { id: "feature", land: { non_owner: { allowed: true, requires: [] } } },
+            { id: "bug" },
+          ],
+        },
+      });
+      fireEvent.click(section.getByText("Edit approvals"));
+      fireEvent.click(section.getAllByText("Remove approval")[0]);
+      fireEvent.click(section.getByText("Remove approval"));
+      fireEvent.click(section.getByText("Save approvals"));
+      expect(await section.findByText("No approvals configured.")).toBeVisible();
+      expect(preconditions).toEqual(['"0"', '"0"', '"1"']);
+      expect(writes()[2]).toMatchObject({ work_rules: { format: 2, approvals: [] } });
+    });
+
+    function serveWorkRules(unified = false) {
       const server = {
         saved: undefined as FactoryWorkRules | undefined,
         revision: 0,
@@ -13350,6 +13388,17 @@ describe("Rules contents", () => {
         betaAvailable: true,
         extraSettings: () => ({
           work_rules: server.saved ?? defaults,
+          approval_defaults: unified
+            ? [
+                {
+                  key: "approved",
+                  name: "Technical review",
+                  enabled: true,
+                  required: true,
+                  when: [{ kinds: [], requester: "any", risk: null }],
+                },
+              ]
+            : undefined,
           work_rules_fingerprint: String(server.revision),
         }),
         override(method, path, body, _url, headers) {

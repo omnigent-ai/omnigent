@@ -41,7 +41,12 @@ from omnigent.factory.stages import (
     review_stage,
     stage_settings_fingerprint,
 )
-from omnigent.factory.work_rules import WorkRules, project_work_rules, work_rules_fingerprint
+from omnigent.factory.work_rules import (
+    WorkRules,
+    default_work_rules,
+    project_work_rules,
+    work_rules_fingerprint,
+)
 from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, canonical_grantee_id
 from omnigent.server.project_text_refresh import refresh_after_project_text_edit
@@ -135,6 +140,9 @@ def settings_view(
         "ticket_action_filters": {"needs": ["you", "input"], "unknown_counts": True},
         "ticket_filter_groups": list(filter_groups()),
     }
+    if isinstance(rules, WorkRules):
+        defaults = rules if rules.format == 1 else default_work_rules()
+        view["approval_defaults"] = [rule.model_dump() for rule in defaults.approval_rules()]
     if error := rules.error:
         view["work_rules_error"] = error
     if caller.is_owner:
