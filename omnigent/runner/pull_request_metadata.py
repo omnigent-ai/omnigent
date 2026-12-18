@@ -33,6 +33,8 @@ REVALIDATE_CAPABILITY = "pull_request_metadata.revalidate.v1"
 # This host answers a marked list read as the cold fill, with ``fields`` and a login per row;
 # one that only stamps answers it once for the whole batch and ignores ``fields``.
 COLD_FILL_CAPABILITY = "pull_request_metadata.cold_fill.v1"
+# Every feature this module lists, together, with the pull request methods.
+CAPABILITIES: tuple[str, ...] = (CAPABILITY, REVALIDATE_CAPABILITY, COLD_FILL_CAPABILITY)
 STAMP_KEY = "pull_request_metadata"
 
 # The methods that change a pull request: their answer says what GitHub holds once the change
@@ -118,7 +120,7 @@ def capability_features() -> tuple[str, ...]:
     if _token_user_flag is None:
         start_capability_check()
         return ()
-    return (CAPABILITY, REVALIDATE_CAPABILITY, COLD_FILL_CAPABILITY) if _token_user_flag else ()
+    return CAPABILITIES if _token_user_flag else ()
 
 
 def start_capability_check() -> threading.Thread | None:
