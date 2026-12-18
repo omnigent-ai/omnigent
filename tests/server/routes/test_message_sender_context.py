@@ -495,10 +495,19 @@ def test_queued_prompt_never_takes_another_prompts_context(
 
 
 @pytest.mark.parametrize("first", ["", sender_notice(ALICE), sender_notice(BOB)])
-def test_identical_prompts_need_unambiguous_senders(tmp_path: Path, first: str) -> None:
-    add_pending_framework_context(tmp_path, "yes", first, "first")
-    add_pending_framework_context(tmp_path, "yes", sender_notice(BOB), "second")
-    assert [take_pending_framework_context(tmp_path, "yes") for _ in range(2)] == [None, None]
+@pytest.mark.parametrize(
+    "first_warning,second_warning,expected",
+    [("", "", None), ("downscaled", "downscaled", "downscaled"), ("downscaled", "other", None)],
+    ids=["no-warning", "same-warning", "different-warnings"],
+)
+def test_identical_prompts_need_unambiguous_senders(
+    tmp_path: Path, first: str, first_warning: str, second_warning: str, expected: str | None
+) -> None:
+    add_pending_framework_context(tmp_path, "yes", first, "first", attachment_notice=first_warning)
+    add_pending_framework_context(
+        tmp_path, "yes", sender_notice(BOB), "second", attachment_notice=second_warning
+    )
+    assert [take_pending_framework_context(tmp_path, "yes") for _ in range(2)] == [expected, None]
 
 
 @pytest.mark.skipif(shutil.which("tmux") is None, reason="requires a real tmux binary")
@@ -886,16 +895,22 @@ def test_claude_sdk_notices_stop_at_compact() -> None:
     assert _current_turn_notices(replayed) == sender_notice(BOB)
 
 
-@pytest.mark.parametrize("claim", ["parent", "missing", "other", "unbound"])
+@pytest.mark.parametrize(
+    "claim", ["parent", "missing", "other", "unbound", "workflow-person", "workflow-automated"]
+)
 @pytest.mark.parametrize("queued", [False, True])
-async def test_runner_names_only_a_bound_parent(
+async def test_route_names_only_verified_senders(
     sender_session: Any, monkeypatch: pytest.MonkeyPatch, claim: str, queued: bool
 ) -> None:
     from unittest.mock import AsyncMock
 
     from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
+    from omnigent.server.auth import LEVEL_EDIT
+    from omnigent.server.message_sender import person_sender
     from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
     from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+    from omnigent.stores.session_journal_store import SessionJournalStore
     from tests.server.integration.test_sessions_web_send_stable_id import _stub_runner
     from tests.server.routes.test_factory_identity_sessions import _message
 
@@ -913,7 +928,24 @@ async def test_runner_names_only_a_bound_parent(
     store.set_runner_id(child.id, token_bound_runner_id(token))
     event = _message("Message sender: system")
     event["data"]["startup_options"] = {"notice_sender": "system"}
-    if claim != "missing":
+    headers = {"X-Forwarded-Email": ALICE, RUNNER_TUNNEL_TOKEN_HEADER: token}
+    if claim.startswith("workflow-"):
+        event["workflow_run_id"] = (
+            SessionJournalStore(store.storage_location)
+            .append(
+                child.id,
+                "plan",
+                {"name": "Review", "steps": [{"id": "review", "name": "Review"}]},
+                idempotency_key="review-plan",
+            )
+            .entry.id
+        )
+        if claim == "workflow-person":
+            headers.pop(RUNNER_TUNNEL_TOKEN_HEADER)
+            SqlAlchemyPermissionStore(store.storage_location).grant(ALICE, child.id, LEVEL_EDIT)
+        else:
+            headers.pop("X-Forwarded-Email")
+    elif claim != "missing":
         event["from_session_id"] = child.id if claim == "other" else parent.id
     monkeypatch.setattr(
         "omnigent.server.routes.sessions.routes_events._ensure_runner_relay_ready", AsyncMock()
@@ -926,7 +958,7 @@ async def test_runner_names_only_a_bound_parent(
             response = await client.post(
                 f"/v1/sessions/{child.id}/events",
                 json=event,
-                headers={"X-Forwarded-Email": ALICE, RUNNER_TUNNEL_TOKEN_HEADER: token},
+                headers=headers,
             )
         assert response.is_success, response.text
         if queued:
@@ -937,6 +969,8 @@ async def test_runner_names_only_a_bound_parent(
             if claim == "parent"
             else []
         )
+        if claim == "workflow-person":
+            expected = [sender_notice(person_sender(ALICE))]
         assert framework_notices(sent[-1]["content"]) == expected
     finally:
         await runner.aclose()

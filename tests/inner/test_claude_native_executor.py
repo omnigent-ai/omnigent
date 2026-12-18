@@ -826,21 +826,34 @@ async def test_resize_notice_uses_hidden_hook_context(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("error", "definitely_rejected"),
+    ("error", "definitely_rejected", "another_prompt"),
     [
-        (ClaudeMessageNotAccepted("draft still in the input box"), True),
-        (RuntimeError("Claude may already have received the message"), False),
-        (ClaudePromptTimeout("timeout"), False),
+        (ClaudeMessageNotAccepted("draft still in the input box"), True, False),
+        (RuntimeError("Claude may already have received the message"), False, False),
+        (ClaudePromptTimeout("timeout"), False, False),
+        (RuntimeError("Claude may already have received the message"), False, True),
+        (ClaudePromptTimeout("timeout"), False, True),
     ],
-    ids=["rejected", "unconfirmed-runtime", "unconfirmed-timeout"],
+    ids=[
+        "rejected",
+        "unconfirmed-runtime",
+        "unconfirmed-timeout",
+        "duplicate-runtime",
+        "duplicate-timeout",
+    ],
 )
 async def test_failed_injection_clears_framework_context(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     error: Exception,
     definitely_rejected: bool,
+    another_prompt: bool,
 ) -> None:
-    from omnigent.inner.native_attachments import framework_notice_block
+    from omnigent.inner.native_attachments import (
+        framework_notice_block,
+        framework_text_notice_block,
+        resize_notice,
+    )
 
     pending_path = tmp_path / "pending_framework_context.json"
 
@@ -860,6 +873,7 @@ async def test_failed_injection_clears_framework_context(
                     "content": [
                         {"type": "input_text", "text": "inspect this"},
                         framework_notice_block({"width": 6000, "height": 4000}),
+                        framework_text_notice_block("Message sender: alice"),
                     ],
                 }
             ],
@@ -872,6 +886,11 @@ async def test_failed_injection_clears_framework_context(
         assert not pending_path.exists()
         return
     assert pending_path.exists()
+    if not another_prompt:
+        assert claude_bridge.take_pending_framework_context(
+            tmp_path, "inspect this"
+        ) == resize_notice({"width": 6000, "height": 4000})
+        return
     # Bob submits the same text; Alice's hook runs later and must not take Bob's sender.
     claude_bridge.add_pending_framework_context(
         tmp_path, "inspect this", "Message sender: bob", "bob-entry"

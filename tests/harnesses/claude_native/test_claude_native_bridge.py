@@ -6152,6 +6152,8 @@ _LEAVE_COPY_MODE = ["copy-mode", "-q", "-t", "claude:0.0", ";"]
         ("deploy to prod\\\x07", b"deploy to prod\\\r"),
         # CRLF line endings coalesce to a single CR (no doubled blank line).
         ("a\r\nb", b"a\rb"),
+        ("a\r\nb\r\r", b"a\rb"),
+        ("/help", b" /help"),
         # A stray ESC in the content is dropped so it can't prematurely
         # close the bracketed-paste sequence on Claude's side.
         ("a\x1bb", b"ab"),
@@ -6169,6 +6171,8 @@ _LEAVE_COPY_MODE = ["copy-mode", "-q", "-t", "claude:0.0", ";"]
         "backslash-then-newline",
         "backslash-then-dropped-control",
         "crlf",
+        "trailing-returns",
+        "escaped-slash",
         "embedded-esc",
         "large",
     ],
@@ -6239,6 +6243,9 @@ def test_inject_user_message_pastes_content_then_submits(
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr("subprocess.run", _fake_run)
+    claude_native_bridge.add_pending_framework_context(
+        bridge_dir, content, "", "entry", attachment_notice="downscaled"
+    )
     inject_user_message(bridge_dir, content=content)
 
     # Refocus, clear the composer, paste, and submit in order.
@@ -6250,6 +6257,10 @@ def test_inject_user_message_pastes_content_then_submits(
     # An extra CR collapses a two-break message into a placeholder; a newline
     # left as \n (not CR) is the anthropics/claude-code#52126 collapse.
     assert loaded_payloads == [expected_payload]
+    submitted = expected_payload.decode().replace("\r", "\n").rstrip("\n")
+    assert (
+        claude_native_bridge.take_pending_framework_context(bridge_dir, submitted) == "downscaled"
+    )
     assert load[:6] == [
         "tmux",
         "-S",

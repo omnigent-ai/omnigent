@@ -187,8 +187,8 @@ def _submitted_entry(bridge_dir: Path) -> str | None:
 
 
 def _prompt_digest(prompt: str) -> str:
-    """Reject edits, including whitespace changes, without storing a copy of the prompt."""
-    return hashlib.sha256(prompt.encode()).hexdigest()
+    """Hash submitted text, accounting only for deterministic paste transformations."""
+    return hashlib.sha256(_paste_payload_bytes(prompt).rstrip(b"\r")).hexdigest()
 
 
 def _framework_context_lock(bridge_dir: Path) -> FileLock:
@@ -240,7 +240,7 @@ def add_pending_framework_context(
         entries.append(
             {
                 "id": entry_id,
-                "prompt": _prompt_digest(prompt),
+                "prompt": _prompt_digest(_escape_unsupported_slash_command(prompt)),
                 "notice": attachment_notice,
                 "bound_notice": bound_notice,
             }
@@ -258,7 +258,7 @@ def remove_pending_framework_context(bridge_dir: Path, entry_id: str) -> None:
 
 
 def withdraw_pending_framework_note(bridge_dir: Path, entry_id: str) -> None:
-    """Keep the entry queued under *entry_id* for its hook, but with no note.
+    """Keep the entry queued under *entry_id* for its hook, but with no sender.
 
     Used when a submission may have gone out: the hook still consumes the entry in order,
     and no identical prompt from anyone else can take its sender.
@@ -266,7 +266,7 @@ def withdraw_pending_framework_note(bridge_dir: Path, entry_id: str) -> None:
     with _framework_context_lock(bridge_dir):
         entries = _read_pending_framework_context(bridge_dir)
         withdrawn = [
-            {**entry, "notice": "", "bound_notice": ""} if entry.get("id") == entry_id else entry
+            {**entry, "bound_notice": ""} if entry.get("id") == entry_id else entry
             for entry in entries
         ]
         if withdrawn != entries:
@@ -289,6 +289,11 @@ def take_pending_framework_context(bridge_dir: Path, prompt: str | None) -> str 
         ]
         _write_pending_framework_context(bridge_dir, remaining)
         if len(matches) != 1:
+            notices = {entry["notice"] for entry in matches}
+            if len(notices) == 1 and all(
+                isinstance(entry.get("bound_notice"), str) for entry in matches
+            ):
+                return notices.pop() or None
             return None
         entry = matches[0]
         bound = entry.get("bound_notice")

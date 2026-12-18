@@ -1995,11 +1995,10 @@ def register_events_routes(
         forwarding_source_id: str | None = None
         factory_source_session_id: str | None = None
         forwarding_cap: int | None = None
-        # A person writing to the session, not an agent, workflow or runner.
-        human_input = (
+        # A person writing to the session, including from a workflow page.
+        authenticated_person_input = (
             isinstance(request, Request)
             and not peer_message
-            and body.workflow_run_id is None
             and not request.headers.get(ORCHESTRATION_SOURCE_HEADER)
             and not request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER)
             and (
@@ -2007,9 +2006,10 @@ def register_events_routes(
                 or body.type == _SLASH_COMMAND_TYPE
             )
         )
+        human_input = authenticated_person_input and body.workflow_run_id is None
         notice_sender = request.notice_sender if isinstance(request, StartupInputContext) else None
         parent_runner_id = None
-        if human_input:
+        if authenticated_person_input:
             notice_sender = person_sender(user_id)
         elif (
             body.type == "message"
