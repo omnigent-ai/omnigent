@@ -39,7 +39,7 @@ import time
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime
 from typing import Any, cast
 
@@ -99,6 +99,8 @@ from omnigent.stores.space_store import (
     StoreError,
     is_space_id,
 )
+from omnigent.stores.space_store.cache import SpaceCache
+from omnigent.stores.space_store.deadline import fences_another_space, unfenced
 
 _log = logging.getLogger(__name__)
 
@@ -106,6 +108,10 @@ MAX_HTML_BYTES = 1024 * 1024
 # Verified published revisions, kept per process: each data call would otherwise re-read and
 # re-hash its revision. Bounded by the canonical size of the entries.
 MAX_VERIFIED_REVISION_BYTES = 8 * 1024 * 1024
+# The data calls that write; the router's admission classifies RPCs by the same set.
+DATA_WRITE_METHODS: frozenset[str] = frozenset(
+    {"data.v1.create", "data.v1.replace", "data.v1.delete"}
+)
 MAX_NAMESPACE_ENTRIES = 1024
 MAX_COLLECTIONS = 16
 MAX_COLLECTION_IDENTITIES = 128
@@ -202,10 +208,13 @@ _NEXT_STEPS_UNPUBLISHED = (
 class SpaceError(Exception):
     """A refused space request with its API error code and HTTP status."""
 
-    def __init__(self, code: str, message: str, status: int = 400) -> None:
+    def __init__(
+        self, code: str, message: str, status: int = 400, details: dict | None = None
+    ) -> None:
         super().__init__(message)
         self.code = code
         self.status = status
+        self.details = details
 
 
 def _require_approved(revision: dict, publication: dict, capability: str) -> None:
@@ -830,6 +839,11 @@ class SpaceService:
         viewer: SpaceViewer,
         sessions: SessionStateReader | None = None,
         display_names: Callable[[Sequence[str]], dict[str, str]] | None = None,
+        cache: SpaceCache | None = None,
+        on_repair: Callable[[str], None] | None = None,
+        on_gone: Callable[[str], None] | None = None,
+        cached_space: str | None = None,
+        on_created: Callable[[str], None] | None = None,
     ) -> None:
         """
         :param store: Where spaces are kept.
@@ -839,12 +853,28 @@ class SpaceService:
             progress; ``None`` reports progress from the ledger alone.
         :param display_names: Names for user IDs, e.g. a shared space's owner;
             ``None`` shows the IDs.
+        :param cache: The owner's cache, when this process owns the space; ``None`` reads
+            the store directly.
+        :param cached_space: The one space *cache* serves, the one the request was admitted
+            for; any other space this service reads is read from the store. ``None`` lets the
+            cache serve every space, for a caller that owns them all.
+        :param on_created: Called with a space ID once this request has finished making it, or
+            removed it after a failure: a request that read the space while it was made may
+            have cached it half made, and that is dropped.
         """
         self.store = store
         self.access = access
         self.viewer = viewer
         self.sessions = sessions
         self._display_names = display_names
+        self._cache = cache
+        self._cached_space = cached_space
+        self._on_created = on_created
+        # Called with a space ID after this request repaired its settings, so any process
+        # cache that holds the old settings drops them. Reads with no cache still repair.
+        self._on_repair = on_repair
+        # Called with a space ID when this request deletes it, so its cached state is dropped.
+        self._on_gone = on_gone
         self._salts: dict[str, str] = {}
 
     # -- resolving spaces and permissions ------------------------------------
@@ -852,7 +882,7 @@ class SpaceService:
     def _resolve(self, app_id: Any) -> tuple[Space, SpacePermissions]:
         if not is_space_id(app_id):
             raise NotFound("Space not found")
-        space = self.store.get(app_id)
+        space = self._record(app_id)
         if space is None:
             # Deleting a space can't reach the folders other users keep for it; each goes
             # the next time its user asks for the space.
@@ -871,7 +901,54 @@ class SpaceService:
             )
 
     def _files(self, space: Space) -> SpaceFiles:
-        return self.store.space_files(space.id)
+        """The space's shared files. Through the owner cache when this process owns the space:
+        that covers its publication, revisions and bookkeeping as well as its data."""
+        return self._cached(space, self.store.space_files(space.id), "shared")
+
+    def _delete_store(self, space_id: str) -> None:
+        """Delete the space from the store. A delete can commit and then raise, so the owner
+        cache forgets the space either way."""
+        try:
+            self.store.delete(space_id)
+        finally:
+            self._forget_deleted(space_id)
+
+    def _forget_deleted(self, space_id: str) -> None:
+        """Drop the owner cache's state for a space this request deleted: through the request's
+        *on_gone* hook (the routes wire it to the owner cache), else through its own cache."""
+        if self._on_gone is not None:
+            self._on_gone(space_id)
+        elif self._cache is not None:
+            self._cache.drop_space(space_id)
+
+    def _cache_for(self, space_id: str) -> SpaceCache | None:
+        """The owner cache, for the space the request was admitted for only: another space this
+        request reads, such as one a session shows, may be owned by another process."""
+        if self._cached_space is not None and space_id != self._cached_space:
+            return None
+        return self._cache
+
+    def _cached(self, space: Space, files: SpaceFiles, scope: str) -> SpaceFiles:
+        cache = self._cache_for(space.id)
+        if cache is None:
+            return files
+        return cache.files(files, space.id, scope)
+
+    def _record(self, app_id: str) -> Space | None:
+        """The space's record, from the owner cache when this process owns it. A fill is
+        accepted only if no write to the space landed while the store was read."""
+        cache = self._cache_for(app_id)
+        if cache is None:
+            return self.store.get(app_id)
+        cached = cache.record(app_id)
+        if cached is not None:
+            return Space(**cached)
+        with cache.filling(app_id):
+            fill = cache.begin_fill(app_id)
+            space = self.store.get(app_id)
+            if space is not None:
+                cache.put_record(app_id, asdict(space), fill)
+        return space
 
     # -- what the viewer keeps for one space, in their own files ----------------------
 
@@ -892,7 +969,11 @@ class SpaceService:
         files = self._user_files()
         if writing and not owned_by(space, self.viewer.user_id, self.viewer.registration):
             _mark_space_folders(files)
-        return PrefixedFiles(files, f"{USER_SPACES_ROOT}/{space.id}")
+        return self._cached(
+            space,
+            PrefixedFiles(files, f"{USER_SPACES_ROOT}/{space.id}"),
+            f"viewer:{self.viewer.key}",
+        )
 
     def _forget_own(self, space_id: str) -> None:
         """Remove the viewer's folder for a space that no longer exists; best effort, and
@@ -939,6 +1020,11 @@ class SpaceService:
         settings = self._settings(space)
         stored = self._state(space).get("settings", "current")
         if stored is not None and stored.value.get("name") != space.name:
+            if fences_another_space(space.id):
+                # Read under a fence admitted for another space: the repair is a write to this
+                # one, its own owner's to make. Answer with the name the metadata holds.
+                return {**settings, "name": space.name}
+            repaired = False
             try:
                 with self._files(space).exclusive("lifecycle") as held:
                     # Read again under the lock: a rename that finished since this request
@@ -946,11 +1032,17 @@ class SpaceService:
                     current = self.store.get(space.id) if held else None
                     if current is not None:
                         settings = self._save_settings(current, name=current.name)
+                        repaired = True
             except (StoreError, OSError):
                 _log.warning("could not repair a space's settings name", exc_info=True)
+            if repaired and self._on_repair is not None:
+                # Outside the file lock: the cache's own lock is never held across a store call.
+                self._on_repair(space.id)
         return settings
 
     def _save_settings(self, space: Space, **changes: Any) -> dict:
+        # Writers of an existing space's settings hold its lifecycle lock, under which the owner
+        # cache reads from the store, so the head read here is never a stale cached one.
         store = self._state(space)
         current = store.get("settings", "current")
         value = {**self._settings(space), **changes}
@@ -1116,14 +1208,14 @@ class SpaceService:
         space = self.store.create(
             self.viewer.user_id, _space_name(name), owner_registration=self.viewer.registration
         )
-        self._after_owned_write()
-        # The name, mode and owner a template reads from code/ alone.
-        if as_template:
-            self._make_template(space)
-        else:
-            self._save_settings(space, mode="space", name=space.name)
-        if text:
-            try:
+        try:
+            self._after_owned_write()
+            # The name, mode and owner a template reads from code/ alone.
+            if as_template:
+                self._make_template(space)
+            else:
+                self._save_settings(space, mode="space", name=space.name)
+            if text:
                 with self._writing_own_files():
                     self._own_draft(space).create(
                         "draft",
@@ -1132,14 +1224,20 @@ class SpaceService:
                         "draft-" + _digest([space.id, text]),
                         self.viewer.user_id,
                     )
-            except BaseException:
-                # Not left behind without the description the caller asked for, nor its folder.
-                with contextlib.suppress(Exception):
-                    self.store.delete(space.id)
-                with contextlib.suppress(Exception):
-                    self._forget_own(space.id)
-                raise
+        except BaseException:
+            # Not left behind without what the caller asked for, nor its folder, nor a grant made
+            # on it while it was discoverable. Deletions only, so they finish past the deadline.
+            self._discard_new_space(space)
+            raise
+        finally:
+            self._made(space.id)
         return self._app(space, self.access.permissions(self.viewer.user_id, space))
+
+    def _made(self, space_id: str) -> None:
+        """The space this request made is finished, or removed after a failure: drop whatever
+        another request cached of it while it was being made."""
+        if self._on_created is not None:
+            self._on_created(space_id)
 
     def _make_template(self, space: Space) -> None:
         """Save a new space's template mode under its lifecycle lock. Until then the space is
@@ -1168,12 +1266,13 @@ class SpaceService:
     def _discard_new_space(self, space: Space) -> None:
         """Remove a space that creation failed to finish, its grants first, so a cleanup that
         fails part-way leaves no grant on it. Best effort, each step on its own."""
-        with contextlib.suppress(Exception):
-            self.access.forget(space.id)
-        with contextlib.suppress(Exception):
-            self.store.delete(space.id)
-        with contextlib.suppress(Exception):
-            self._forget_own(space.id)
+        with unfenced():
+            with contextlib.suppress(Exception):
+                self.access.forget(space.id)
+            with contextlib.suppress(Exception):
+                self._delete_store(space.id)
+            with contextlib.suppress(Exception):
+                self._forget_own(space.id)
 
     def _after_owned_write(self) -> None:
         """A write for the viewer's registration that lands after that account was deleted
@@ -1349,16 +1448,21 @@ class SpaceService:
         space, permissions = self._resolve(app_id)
         self._require(permissions, "publish")
         name = _space_name(body.get("name"))
-        # Both names under the space's lock, so two renames can't interleave them; a settings
-        # write that fails after the metadata's is repaired on the next read (see _app).
+        # Both names under the space's lock, so two renames can't interleave them. A settings name
+        # written before a metadata rename that then fails is repaired on the next read (see _app).
         with self._lifecycle(space):
-            if name != space.name:
-                renamed = self.store.rename(space.id, name)
-                if renamed is None:
-                    raise NotFound("Space not found")
-                space = renamed
+            # The settings go first: their write checks the deadline and ownership before any
+            # metadata changes, so a refused rename leaves the name where it was.
             if self._settings(space)["name"] != name:
                 self._save_settings(space, name=name)
+            # The store compares with the name it holds, not the one resolved before the lock
+            # (a cached record can predate a write made elsewhere), and writes only a change.
+            renamed = self.store.rename(space.id, name)
+            if self._cache is not None:
+                self._cache.forget_record(space.id)
+            if renamed is None:
+                raise NotFound("Space not found")
+            space = renamed
         return self._app(space, permissions)
 
     def set_share_mode(self, app_id: str, body: dict) -> dict:
@@ -1406,7 +1510,7 @@ class SpaceService:
             if self._publication(space) is not None or adopted:
                 return {"id": app_id, "deleted": False}
             self.access.forget(space.id)
-            self.store.delete(space.id)
+            self._delete_store(space.id)
         self._forget_own(space.id)
         return {"id": app_id, "deleted": True}
 
@@ -1417,7 +1521,7 @@ class SpaceService:
         # Grants first: a failed cleanup leaves the space there to delete again, rather
         # than grant rows for a space that's already gone.
         self.access.forget(space.id)
-        self.store.delete(space.id)
+        self._delete_store(space.id)
         # The deleter's own folder for it now; everyone else's the next time they ask for it.
         self._forget_own(space.id)
         return {"id": app_id, "deleted": True}
@@ -1497,15 +1601,22 @@ class SpaceService:
         except BaseException:
             # Best effort, each step on its own: a copy that failed half-way is not left
             # for the viewer to find, even when its grant cleanup fails too.
-            try:
-                self.access.forget(copied.id)
-            except Exception:  # noqa: BLE001 - logged; the original error is re-raised
-                _log.warning("could not forget the grants of a failed space copy", exc_info=True)
-            try:
-                self.store.delete(copied.id)
-            except Exception:  # noqa: BLE001 - logged; the original error is re-raised
-                _log.warning("could not delete a failed space copy", exc_info=True)
+            # Unfenced: deletions only, so the cleanup finishes even past the write deadline.
+            with unfenced():
+                try:
+                    self.access.forget(copied.id)
+                except Exception:  # noqa: BLE001 - logged; the original error is re-raised
+                    _log.warning(
+                        "could not forget the grants of a failed space copy", exc_info=True
+                    )
+                try:
+                    self._delete_store(copied.id)
+                except Exception:  # noqa: BLE001 - logged; the original error is re-raised
+                    _log.warning("could not delete a failed space copy", exc_info=True)
             raise
+        finally:
+            # Discoverable before it is published: a read meanwhile may have cached it half made.
+            self._made(copied.id)
 
     def _records_of(self, space: Space, collections: Iterable[str]) -> list[tuple[str, str, Any]]:
         """Every record of *collections*, read before anything is created.
@@ -2984,7 +3095,7 @@ class SpaceService:
         authors come back as the space-scoped IDs its code sees as the viewer's."""
         space, permissions, revision, publication = self._active(app_id, _revision_id(revision_id))
         viewer_write = (
-            method in {"data.v1.create", "data.v1.replace", "data.v1.delete"}
+            method in DATA_WRITE_METHODS
             and isinstance(params, dict)
             and isinstance(params.get("collection"), str)
             and params["collection"] in revision.get("collection_scopes", {})
@@ -3047,7 +3158,7 @@ class SpaceService:
         if not isinstance(params, dict):
             raise InvalidInput("RPC params must be an object")
         reads = {"data.v1.get", "data.v1.list", "data.v1.changes"}
-        writes = {"data.v1.create", "data.v1.replace", "data.v1.delete"}
+        writes = DATA_WRITE_METHODS
         if method not in reads | writes:
             raise SpaceError("UNSUPPORTED", "This space operation is not supported", 400)
         _require_approved(revision, publication, "data.write" if method in writes else "data.read")
@@ -3076,7 +3187,6 @@ class SpaceService:
             if error is not None:
                 raise _schema_mismatch(collection, error)
         if viewer_scope:
-            # The viewer's own folder for the space: no one else reads it.
             files, root = self._own(space, writing=method in writes), VIEWER_DATA_ROOT
         else:
             files, root = self._files(space), "data"
