@@ -1392,6 +1392,15 @@ export interface ProjectIdentity {
   session_overrides: Record<string, unknown>;
   /** The session bound to the identity; it may have ended since. */
   active_session_id: string | null;
+  /** Optional sidebar summary; older servers omit it. */
+  active_session?: {
+    id: string;
+    title: string | null;
+    state: string;
+    pending_elicitations_count: number;
+    blocked_on: string | null;
+    updated_at: number;
+  } | null;
   session_started_by?: string;
   session_stopped_by?: string;
   /** Set when an agent created the identity. */
@@ -1587,12 +1596,19 @@ function identityPath(projectId: string, identityId: string, rest = ""): string 
 /** One bounded page of project identities, oldest first, with optional cancellation. */
 export async function listIdentities(
   projectId: string,
-  { after = null, signal }: { after?: string | null; signal?: AbortSignal } = {},
+  {
+    after = null,
+    signal,
+    includeSessions = false,
+  }: { after?: string | null; signal?: AbortSignal; includeSessions?: boolean } = {},
 ): Promise<IdentityPage> {
   const observer = observeFactoryRoleResource(projectId, "identities", signal);
   try {
     const page = await request<IdentityPage>(
-      projectPath(projectId, `/identities${query({ after, limit: IDENTITY_PAGE })}`),
+      projectPath(
+        projectId,
+        `/identities${query({ after, limit: IDENTITY_PAGE, include_sessions: includeSessions ? "true" : undefined })}`,
+      ),
       { signal },
     );
     const value = { ...page, data: page.data.map(normalizeIdentity) };

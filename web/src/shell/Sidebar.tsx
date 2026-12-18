@@ -46,6 +46,7 @@ import { LEAD_IDENTITY_ID } from "@/lib/factoryApi";
 import {
   useFactorySessionRole,
   useSidebarTeamSessions,
+  useSidebarSharedTeamSessions,
   useFactorySessionProjectFixed,
 } from "@/projectHome/useFactorySessionRole";
 import { offersAnyHarness, useCuratedOutHarnesses } from "@/hooks/useCuratedOutHarnesses";
@@ -2234,7 +2235,10 @@ function ProjectFolder({
   ordering,
   scrollRoot,
   pageSize,
+  shared,
 }: {
+  /** Shared folders use the roster summaries and keep their existing link and menu. */
+  shared?: { ownerId: string | null; header: ReactNode };
   /** The sidebar's scroll container, the root for unpaginated auto-loading. */
   scrollRoot: RefObject<HTMLElement | null>;
   /** Rows listed before, and added by, each Show more; undefined lists them all. */
@@ -2305,15 +2309,25 @@ function ProjectFolder({
   ) => void;
 }) {
   const { registerFolder, sortBy, customOrder, applyLocalResolutions, viewerId } = useSidebarData();
-  const query = useProjectSessions(name, expanded && !placeholder, sortBy, archived);
+  const query = useProjectSessions(name, expanded && !placeholder && !shared, sortBy, archived);
+  const sharedRows = useSidebarSharedTeamSessions(
+    shared ? projectId : null,
+    expanded,
+    shared?.ownerId ?? null,
+  );
   const watchedRows = useMemo(
     () => query.data?.pages.flatMap((page) => page.data) ?? [],
     [query.data],
   );
   useEffect(() => {
-    if (expanded) registerFolder(name, watchedRows);
-  }, [expanded, name, watchedRows, registerFolder]);
-  useEffect(() => () => registerFolder(name, null), [expanded, name, registerFolder]);
+    if (expanded && !shared) registerFolder(name, watchedRows);
+  }, [expanded, name, watchedRows, registerFolder, shared]);
+  useEffect(
+    () => () => {
+      if (!shared) registerFolder(name, null);
+    },
+    [expanded, name, registerFolder, shared],
+  );
   const mergedRows = useMemo(() => {
     // Union the folder's own pages with its members from the globally-loaded
     // window, window rows winning: those carry the move overlay
@@ -2326,7 +2340,17 @@ function ProjectFolder({
     for (const c of windowConversations) byId.set(c.id, c);
     return [...byId.values()];
   }, [query.data, windowConversations, applyLocalResolutions]);
-  const visibleRows = useSidebarTeamSessions(mergedRows);
+  const ownedRows = useSidebarTeamSessions(shared ? EMPTY_CONVERSATIONS : mergedRows, viewerId);
+  const visibleRows = useMemo(() => {
+    if (!shared) return ownedRows;
+    const byId = new Map(mergedRows.map((row) => [row.id, row]));
+    return sharedRows.map((row) => ({
+      ...row,
+      ...byId.get(row.id),
+      family: undefined,
+      parent_session_id: null,
+    }));
+  }, [shared, ownedRows, sharedRows, mergedRows]);
   const conversations = useMemo(() => {
     // Pins take precedence over live folders.
     return orderSessionFamilies(
@@ -2334,7 +2358,8 @@ function ProjectFolder({
         visibleRows.filter(
           (c) =>
             (c.archived === true) === archived &&
-            sessionInSidebarFolder(c, { id: projectId, name }, viewerId, includeSharedRuns) &&
+            (shared ||
+              sessionInSidebarFolder(c, { id: projectId, name }, viewerId, includeSharedRuns)) &&
             (archived || !isSessionPinned(c, pinnedSet)),
         ),
         activeOverride,
@@ -2355,6 +2380,7 @@ function ProjectFolder({
     name,
     viewerId,
     includeSharedRuns,
+    shared,
   ]);
   // Each expansion, archive switch or re-sort restarts the page count and auto-load
   // budget; when paginated, the open session is never left hidden.
@@ -2423,9 +2449,10 @@ function ProjectFolder({
   // A collapsed folder keeps showing the open session and its family until you navigate
   // away, so nested sessions stay reachable. Listed rows own their badges, so the header
   // summarizes only the rows it hides.
-  const heldRows = expanded
-    ? []
-    : heldFolderRows(conversations, activeConversationId, collapsedFamilies);
+  const heldRows =
+    expanded || shared
+      ? []
+      : heldFolderRows(conversations, activeConversationId, collapsedFamilies);
   const heldIds = new Set(orderSessionFamilies(heldRows, collapsedFamilies).map((row) => row.id));
   const isHidden = (_row: unknown, index: number) => !heldIds.has(conversations[index].id);
   const marker = hiddenRowsMarkerState(
@@ -2590,7 +2617,8 @@ function ProjectFolder({
             placeholder || pendingName !== null ? undefined : () => setRenamingInline(true)
           }
           headerEditor={
-            renamingInline ? (
+            shared?.header ??
+            (renamingInline ? (
               <SidebarEditRow
                 initialTitle={name}
                 label="Rename project"
@@ -2598,7 +2626,7 @@ function ProjectFolder({
                 onCommit={(value) => void commitInlineRename(value)}
                 onCancel={() => setRenamingInline(false)}
               />
-            ) : undefined
+            ) : undefined)
           }
           icon={
             icon ? (
@@ -3231,7 +3259,7 @@ function ConversationList({
     // also present in the paginated list, and merging both would render it twice.
     return dedupeConversationsById([...allConversations, ...pinnedConversations]);
   }, [allConversations, pinnedConversations]);
-  const allWithPinned = useSidebarTeamSessions(mergedRows);
+  const allWithPinned = useSidebarTeamSessions(mergedRows, viewerId);
   const loadedSections = useMemo(() => {
     const notArchived = allWithPinned.filter((c) => c.archived !== true);
     // An archived open session lists on the live views too, wherever its row
@@ -4763,6 +4791,9 @@ function ConversationList({
                       {!effectiveCollapsedSections.includes("Projects") && (
                         <>
                           {visibleSharedProjects.map((project) => {
+                            const expansionKey = `shared-project:${project.id}`;
+                            const expanded = expandedProjects.includes(expansionKey);
+                            const FolderGlyph = expanded ? FolderOpenIcon : FolderIcon;
                             const projectLink = (
                               <Link
                                 key={project.id}
@@ -4773,7 +4804,7 @@ function ConversationList({
                                 className={cn(
                                   SIDEBAR_ROW,
                                   SIDEBAR_HOVER_HIGHLIGHT,
-                                  "flex items-center text-foreground",
+                                  "flex items-center pl-8 text-foreground",
                                   temporarySharedProject
                                     ? "w-full pr-36 mobile-app:pr-2"
                                     : "w-full pr-10 md:pr-2 mobile-app:pr-2",
@@ -4787,7 +4818,6 @@ function ConversationList({
                                   } else onRowClick(event);
                                 }}
                               >
-                                <FolderIcon aria-hidden className="size-4 shrink-0" />
                                 <span className="truncate">{project.name}</span>
                                 {project.owner_id && (
                                   <span className="truncate text-ui-xs text-muted-foreground">
@@ -4802,12 +4832,31 @@ function ConversationList({
                                 )}
                               </Link>
                             );
-                            return (
+                            const header = (
                               <div
                                 key={project.id}
                                 className="group/header relative mobile-app:grid mobile-app:grid-cols-[minmax(0,1fr)_auto] mobile-app:items-center mobile-app:gap-1"
                               >
                                 {projectLink}
+                                <button
+                                  type="button"
+                                  aria-label={`${expanded ? "Collapse" : "Expand"} shared project ${project.name}`}
+                                  aria-expanded={expanded}
+                                  className="absolute top-1/2 left-2 z-10 flex size-4 -translate-y-1/2 items-center justify-center rounded outline-offset-2"
+                                  onClick={() => toggleProjectExpanded(expansionKey)}
+                                >
+                                  <FolderGlyph
+                                    aria-hidden
+                                    className="size-4 text-muted-foreground transition-opacity max-md:opacity-0 md:group-hover/header:opacity-0 md:group-focus-within/header:opacity-0"
+                                  />
+                                  <ChevronRightIcon
+                                    aria-hidden
+                                    className={cn(
+                                      "absolute size-3.5 text-muted-foreground transition-[transform,opacity] md:opacity-0 md:group-hover/header:opacity-100 md:group-focus-within/header:opacity-100",
+                                      expanded && "rotate-90",
+                                    )}
+                                  />
+                                </button>
                                 <div
                                   data-header-controls
                                   className="mobile-app:static mobile-app:translate-y-0 mobile-app:pr-1 mobile-app:pointer-events-auto -translate-y-1/2 absolute top-1/2 right-1 flex items-center gap-0.5"
@@ -4840,6 +4889,45 @@ function ConversationList({
                                   />
                                 </div>
                               </div>
+                            );
+                            return (
+                              <ProjectFolder
+                                key={project.id}
+                                name={project.name}
+                                projectId={project.id}
+                                placeholder
+                                shared={{ ownerId: project.owner_id ?? null, header }}
+                                includeSharedRuns={false}
+                                windowConversations={allWithPinned.filter(
+                                  (row) => row.project_id === project.id,
+                                )}
+                                archived={false}
+                                expanded={expanded}
+                                active={false}
+                                homeActive={sharedProjectHomeActive(project)}
+                                activeConversationId={displayedActiveId}
+                                onToggleCollapsed={() => toggleProjectExpanded(expansionKey)}
+                                collapsedFamilies={collapsedFamilies}
+                                onToggleFamily={toggleFamily}
+                                pinnedSet={pinnedSet}
+                                sessionShortcutSlots={sessionShortcutSlots}
+                                activeOverride={activeOverride}
+                                frozenSortKeys={frozenKeys}
+                                onRowClick={onRowClick}
+                                onTogglePinned={onTogglePinned}
+                                selectionMode={false}
+                                selectedIds={selectedIds}
+                                onToggleSelected={onToggleSelected}
+                                reorderable={false}
+                                ordering={{
+                                  disabled: true,
+                                  first: true,
+                                  last: true,
+                                  move: () => {},
+                                }}
+                                scrollRoot={scrollContainerRef}
+                                pageSize={projectFolderCollapse ? projectFolderPageSize : undefined}
+                              />
                             );
                           })}
                           {sharedProjects.hasNextPage && (

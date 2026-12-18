@@ -549,6 +549,72 @@ describe("Sidebar scroll divider", () => {
 });
 
 describe("Sidebar session list", () => {
+  it.each([false, true])(
+    "shows awaiting Factory roles without extra indent (folder: %s)",
+    async (folder) => {
+      const projectId = "p_Example";
+      if (folder) projectsMock.push("Example");
+      const family = { id: "team", representative_id: "lead", pinned: false };
+      const lead = conv("lead", "Codex", {
+        project_id: projectId,
+        labels: { "omnigent.project_identity_id": "orchestrator" },
+        family,
+      });
+      const waiting = conv("waiting", "Codex", {
+        project_id: projectId,
+        labels: { "omnigent.project_identity_id": "reviewer" },
+        status: "running",
+        blocked_on: "permission",
+        parent_session_id: lead.id,
+        family,
+      });
+      const ordinary = conv("ordinary", "Codex", { project_id: projectId });
+      const idle = conv("idle", "Codex", { project_id: projectId, family });
+      mockConversations([lead, waiting, ordinary, idle]);
+      const originalFetch = globalThis.fetch;
+      vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(input instanceof Request ? input.url : String(input), location.origin);
+        if (url.pathname === `/v1/projects/${projectId}/factory`)
+          return Promise.resolve(Response.json({ enabled: true, permission_level: 4 }));
+        if (url.pathname === `/v1/projects/${projectId}/identities`)
+          return Promise.resolve(
+            Response.json({
+              data: [lead, waiting, idle].map((row) => ({
+                id: row.id === "lead" ? "orchestrator" : row.id,
+                name: row.id,
+                is_lead: row.id === "lead",
+                active_session_id: row.id,
+                active_session: {
+                  ...row,
+                  state: row.blocked_on ? "waiting for approval" : (row.status ?? "idle"),
+                },
+              })),
+              next_cursor: null,
+            }),
+          );
+        return originalFetch(input, init);
+      });
+      onTestFinished(() => {
+        vi.stubGlobal("fetch", originalFetch);
+      });
+      renderSidebar(true, "/", undefined, { ...FALLBACK_SERVER_INFO, factory_available: true });
+      if (folder) fireEvent.click(screen.getByRole("button", { name: /^Example/ }));
+      await waitFor(() => expect(screen.queryByText(idle.id)).not.toBeInTheDocument());
+      const ordinaryRow = screen.getByText(ordinary.id).closest("li")!;
+      for (const session of [lead, waiting]) {
+        const link = screen.getByRole("link", { name: new RegExp(session.id) });
+        expect(link).toHaveAttribute("href", `/c/${session.id}`);
+        const row = screen.getByText(session.id).closest("li")!;
+        expect(row).not.toHaveAttribute("data-sibling-session");
+        expect(row.className).toBe(ordinaryRow.className);
+        expect(row.parentElement).toBe(ordinaryRow.parentElement);
+      }
+      expect(
+        within(screen.getByText(waiting.id).closest("li")!).getByText("Needs response"),
+      ).toBeVisible();
+    },
+  );
+
   it("keeps role avatars consistent with the chat across renames, refusals and Factory off", async () => {
     const projectId = "0123456789abcdef0123456789abcdef";
     const roleId = "11111111111111111111111111111111";
@@ -613,8 +679,10 @@ describe("Sidebar session list", () => {
     const row = (title: string) => screen.getByText(title).closest("li")!;
     const rowAvatar = () => within(row("Review work")).getByTestId("factory-avatar");
     await waitFor(() => expect(rowAvatar()).toHaveTextContent("R"));
-    // The old reviewer session stays visible. Only the current Lead's family belongs in Team.
-    await waitFor(() => expect(screen.queryByText(lead.id)).toBeNull());
+    // The Lead stays visible while its children remain in Team.
+    await waitFor(() => expect(screen.getByText(lead.id)).toBeVisible());
+    expect(row(lead.id)).not.toHaveAttribute("data-sibling-session");
+    expect(row(lead.id).className).toBe(row(ordinary.id).className);
     expect(screen.queryByText(child(lead).id)).toBeNull();
     expect(screen.getByText(child(ordinary).id)).toBeVisible();
     const newRole = conv("new_review_session", "codex-native-ui", {
@@ -864,8 +932,8 @@ describe("Sidebar session list", () => {
     remounted.refresh();
     expect(screen.getByText("later")).toBeVisible();
     expect(reads.sort()).toEqual([
-      "/v1/projects/refused/identities?limit=100",
-      "/v1/projects/team/identities?limit=100",
+      "/v1/projects/refused/identities?limit=100&include_sessions=true",
+      "/v1/projects/team/identities?limit=100&include_sessions=true",
     ]);
   });
 

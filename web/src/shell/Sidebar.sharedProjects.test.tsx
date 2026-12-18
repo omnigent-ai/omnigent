@@ -12,6 +12,7 @@ import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
 import { sidebarConfig } from "@/lib/sidebarConfig";
 import { projectByIdKey } from "@/lib/projectsApi";
+import { factoryKeys } from "@/lib/factoryApi";
 import { readSidebarOwnerFilter, writeSidebarOwnerFilter } from "@/lib/sessionFilterPreferences";
 import { ProjectHomeTitle, ProjectNewSessionButton } from "@/projectHome/ProjectHomeHeader";
 import { ProjectHomePage } from "@/pages/ProjectHomePage";
@@ -63,6 +64,10 @@ function renderSharedProjects(ownerFilter?: "mine" | "shared" | "all", factoryOn
     sharedListFails: false,
     sharedListFailures: 0,
     sharedTwin: false,
+    identityRequests: [] as string[],
+    sessionDetailRequests: [] as string[],
+    sessionRequests: [] as string[],
+    identities: [] as unknown[],
   };
   const own = { id: "b".repeat(32), name: "Personal roadmap" };
   const other = {
@@ -101,9 +106,12 @@ function renderSharedProjects(ownerFilter?: "mine" | "shared" | "all", factoryOn
         window.location.origin,
       );
       let body: unknown = page([]);
+      if (/^\/v1\/sessions\/(lead|approval|question)(\/|$)/.test(url.pathname))
+        sharing.sessionDetailRequests.push(url.pathname + url.search);
       let status = 200;
       if (url.pathname === "/v1/me") body = { user_id: "member@example.test" };
       else if (url.pathname === "/v1/sessions") {
+        sharing.sessionRequests.push(url.pathname + url.search);
         const visibility = url.searchParams.get("visibility");
         if (url.searchParams.has("project"))
           return new Response(JSON.stringify(page([])), { status: 200 });
@@ -148,6 +156,9 @@ function renderSharedProjects(ownerFilter?: "mine" | "shared" | "all", factoryOn
         body = sharing.shared
           ? { enabled: true, permission_level: 1, stages: { stages: [] } }
           : { error: { message: "Project not found" } };
+      } else if (url.pathname === `/v1/projects/${other.id}/identities`) {
+        sharing.identityRequests.push(url.pathname + url.search);
+        body = { data: sharing.identities, next_cursor: null };
       } else if (url.pathname === "/v1/user/settings") body = {};
       else if (url.pathname.endsWith("/tickets/summary")) body = { stages: [] };
       else if (url.pathname === "/v1/hosts") body = { hosts: [] };
@@ -203,6 +214,97 @@ function renderSharedProjects(ownerFilter?: "mine" | "shared" | "all", factoryOn
   };
   return { own, other, mine, theirs, namesake, sharing, remount, updateDefault };
 }
+
+it.each([true, false])(
+  "loads shared role rows only on expansion (session summaries: %s)",
+  async (summaries) => {
+    const { other, own, sharing, remount } = renderSharedProjects("all", true);
+    const identity = (id: string, state: string, pending = 0, blocked: string | null = null) => ({
+      id: id === "lead" ? "orchestrator" : id,
+      name: id,
+      is_lead: id === "lead",
+      active_session_id: id,
+      retired: null,
+      ...(summaries
+        ? {
+            active_session: {
+              id,
+              title: `Team ${id}`,
+              state,
+              pending_elicitations_count: pending,
+              blocked_on: blocked,
+              updated_at: 2,
+            },
+          }
+        : {}),
+    });
+    sharing.identities = [
+      identity("lead", "idle"),
+      identity("approval", "waiting for approval", 0, "permission"),
+      identity("question", "idle", 1),
+      identity("idle", "running"),
+      { ...identity("approval", "waiting for approval", 0, "permission"), id: "duplicate-role" },
+      identity("blocked-idle", "idle", 0, "permission"),
+      {
+        ...identity("retired", "waiting for approval", 1),
+        retired: { retired_at: 1, reason: "Retired" },
+      },
+    ];
+    const projectLink = await screen.findByTitle(`Shared project: ${other.name}`);
+    const toggle = screen.getByRole("button", { name: `Expand shared project ${other.name}` });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(sharing.identityRequests).toEqual([]);
+    fireEvent.click(toggle);
+    await waitFor(() =>
+      expect(sharing.identityRequests).toEqual([
+        `/v1/projects/${other.id}/identities?limit=100&include_sessions=true`,
+      ]),
+    );
+    const folder = projectLink.closest("section")!;
+    if (summaries) {
+      const lead = await within(folder).findByRole("link", { name: /Team lead/ });
+      expect(within(folder).getAllByText("Team approval")).toHaveLength(1);
+      act(() =>
+        client.setQueryData(factoryKeys.identities(other.id), {
+          data: [{ id: "orchestrator", is_lead: true, active_session_id: "lead" }],
+        }),
+      );
+      expect(within(folder).getByText("Team lead")).toBeVisible();
+      expect(lead).toHaveAttribute("href", "/c/lead");
+      for (const id of ["approval", "question"]) {
+        const row = within(folder).getByText(`Team ${id}`).closest("li")!;
+        expect(within(row).getByText("Needs response")).toBeVisible();
+        expect(within(row).getByRole("link")).toHaveAttribute("href", `/c/${id}`);
+        expect(row).not.toHaveAttribute("data-sibling-session");
+      }
+      expect(within(folder).queryByText("Team idle")).toBeNull();
+      expect(within(folder).queryByText("Team blocked-idle")).toBeNull();
+      expect(within(folder).queryByText("Team retired")).toBeNull();
+      // Both folders use the same indented session-list container.
+      fireEvent.click(
+        screen.getByRole("button", { name: own.name }).querySelector("[data-section-toggle]")!,
+      );
+      const ownedFolder = screen.getByRole("button", { name: own.name }).closest("section")!;
+      expect(lead.closest("ul")).toHaveClass("pl-6");
+      await waitFor(() => expect(ownedFolder.querySelector(".pl-6")).not.toBeNull());
+    } else {
+      await within(folder).findByText("No sessions");
+      expect(within(folder).queryByRole("link", { name: /Team/ })).toBeNull();
+    }
+    expect(
+      sharing.sessionRequests.some(
+        (path) => new URL(path, location.origin).searchParams.get("project") === other.name,
+      ),
+    ).toBe(false);
+    expect(sharing.sessionDetailRequests).toEqual([]);
+    remount();
+    await screen.findByRole("button", { name: `Collapse shared project ${other.name}` });
+    expect(sharing.identityRequests).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: `Collapse shared project ${other.name}` }));
+    expect(screen.queryByText("Team lead")).toBeNull();
+    expect(sharing.identityRequests).toHaveLength(1);
+  },
+);
 
 it.each([true, false])("defaults to mine with Factory enabled=%s", async (factoryOn) => {
   const projects = renderSharedProjects(undefined, factoryOn);

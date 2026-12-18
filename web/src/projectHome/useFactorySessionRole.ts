@@ -1,9 +1,16 @@
 import { type Query, queryOptions, useQueries, useQuery } from "@tanstack/react-query";
 import { useCallback, useMemo, useSyncExternalStore } from "react";
 import type { Conversation } from "@/hooks/useConversations";
-import { factoryKeys, listIdentities, type ProjectIdentity } from "@/lib/factoryApi";
+import { getSessionState } from "@/hooks/useSessionState";
+import {
+  factoryKeys,
+  LEAD_IDENTITY_ID,
+  listIdentities,
+  type ProjectIdentity,
+} from "@/lib/factoryApi";
 import { factoryRoleAccessRefused, subscribeFactoryRoleAccess } from "@/lib/factoryRoleAccess";
 import { isFactoryRoleSession } from "@/lib/sessionCapabilities";
+import { isOwnedByViewer } from "@/shell/sidebarNav";
 import { apiRoleId } from "./factoryTicketLabels";
 import { readFactorySettings, useFactoryFeature } from "./useFactoryProject";
 
@@ -26,13 +33,47 @@ function roleSettings(projectId: string) {
   });
 }
 
-function roleIdentities(projectId: string) {
+function roleIdentities(projectId: string, includeSessions = false, sidebarSummaries = false) {
   return queryOptions({
-    queryKey: factoryKeys.identities(projectId),
-    queryFn: ({ signal }) => listIdentities(projectId, { signal }),
+    queryKey: sidebarSummaries
+      ? ([...factoryKeys.identities(projectId), "sidebar-sessions"] as const)
+      : factoryKeys.identities(projectId),
+    queryFn: ({ signal }) => listIdentities(projectId, { signal, includeSessions }),
     staleTime: 30_000,
     retry: false,
   });
+}
+
+function identitySessionAwaiting(session: ProjectIdentity["active_session"]) {
+  return (
+    session?.state === "waiting for approval" || (session?.pending_elicitations_count ?? 0) > 0
+  );
+}
+
+function identitySessionRow(
+  session: NonNullable<ProjectIdentity["active_session"]>,
+  projectId: string,
+  ownerId: string | null,
+): Conversation {
+  return {
+    ...session,
+    status:
+      session.state === "running" || session.state === "waiting for approval"
+        ? "running"
+        : session.state === "error" || session.state === "failed"
+          ? "failed"
+          : "idle",
+    pending_elicitations_count:
+      session.state === "waiting for approval" && !session.blocked_on
+        ? Math.max(1, session.pending_elicitations_count)
+        : session.pending_elicitations_count,
+    object: "conversation",
+    created_at: session.updated_at,
+    project_id: projectId,
+    owner: ownerId,
+    permission_level: 1,
+    labels: {},
+  };
 }
 
 export function teamMembers(roles: ProjectIdentity[]) {
@@ -93,7 +134,7 @@ function sidebarTeamProjects(rows: Conversation[]) {
 
 /** A missing parent can be a role outside the loaded pages. Look up its
  * roster only when a role label or cached settings already establish Factory. */
-export function useSidebarTeamSessions(rows: Conversation[]) {
+export function useSidebarTeamSessions(rows: Conversation[], viewerId: string | null = null) {
   const enabled = useFactoryFeature();
   const { projects, labelled, missingHeads, loaded } = useMemo(
     () => sidebarTeamProjects(enabled ? rows : []),
@@ -111,7 +152,7 @@ export function useSidebarTeamSessions(rows: Conversation[]) {
   });
   const rosters = useQueries({
     queries: projects.map((id, index) => ({
-      ...roleIdentities(id),
+      ...roleIdentities(id, true),
       ...sidebarObserver,
       enabled: (query: Pick<Query, "state">) =>
         !refused.has(id) &&
@@ -123,13 +164,37 @@ export function useSidebarTeamSessions(rows: Conversation[]) {
   });
   return useMemo(() => {
     const hidden = new Set<string>();
+    const visible = new Set<string>();
+    const summaries = new Map<string, Conversation>();
     projects.forEach((id, index) => {
       if (settings[index] === false || refused.has(id)) return;
-      for (const role of teamMembers(rosters[index] ?? [])) {
+      for (const role of rosters[index] ?? []) {
         const sessionId = role.active_session_id;
         if (!sessionId) continue;
         const row = loaded.get(sessionId);
-        if (!row || row.project_id === id) hidden.add(sessionId);
+        if (row && row.project_id !== id) continue;
+        hidden.add(sessionId);
+        if (
+          !role.retired &&
+          (role.is_lead ||
+            role.id === LEAD_IDENTITY_ID ||
+            (row
+              ? getSessionState(row)?.kind === "awaiting"
+              : identitySessionAwaiting(role.active_session)))
+        ) {
+          visible.add(sessionId);
+          if (!row && role.active_session?.id === sessionId) {
+            const peer = rows.find(
+              (session) => session.project_id === id && isOwnedByViewer(session, viewerId),
+            );
+            if (peer)
+              summaries.set(sessionId, {
+                ...identitySessionRow(role.active_session, id, peer.owner ?? null),
+                permission_level: peer.permission_level,
+                labels: { "omnigent.project_identity_id": role.id },
+              });
+          }
+        }
       }
     });
     if (!hidden.size) return rows;
@@ -146,8 +211,50 @@ export function useSidebarTeamSessions(rows: Conversation[]) {
     for (const parent of hidden) {
       for (const child of children.get(parent) ?? []) hidden.add(child);
     }
-    return rows.filter((row) => !hidden.has(row.id));
-  }, [rows, projects, loaded, refused, rosters, settings]);
+    return [
+      ...rows.flatMap((row) => {
+        // Role rows stand alone even when their sessions share a family.
+        if (visible.has(row.id)) {
+          return row.family || row.parent_session_id
+            ? [{ ...row, family: undefined, parent_session_id: null }]
+            : [row];
+        }
+        return hidden.has(row.id) ? [] : [row];
+      }),
+      ...summaries.values(),
+    ];
+  }, [rows, viewerId, projects, loaded, refused, rosters, settings]);
+}
+
+/** Shared folders read one roster only while expanded, without fetching sessions. */
+export function useSidebarSharedTeamSessions(
+  projectId: string | null,
+  expanded: boolean,
+  ownerId: string | null,
+) {
+  const featureOn = useFactoryFeature();
+  const projects = useMemo(() => (projectId ? [projectId] : []), [projectId]);
+  const refused = useRefusedTeams(projects);
+  const roster = useQuery({
+    ...roleIdentities(projectId ?? "", true, true),
+    ...sidebarObserver,
+    enabled: featureOn && expanded && !!projectId && !refused.has(projectId),
+  });
+  return useMemo<Conversation[]>(() => {
+    if (!featureOn || !projectId || roster.isError || refused.has(projectId)) return [];
+    const sessions = new Map<string, Conversation>();
+    for (const role of roster.data?.data ?? []) {
+      const session = role.active_session;
+      if (
+        role.retired ||
+        !session ||
+        (!role.is_lead && role.id !== LEAD_IDENTITY_ID && !identitySessionAwaiting(session))
+      )
+        continue;
+      sessions.set(session.id, identitySessionRow(session, projectId, ownerId ?? ""));
+    }
+    return [...sessions.values()];
+  }, [featureOn, projectId, ownerId, roster.data, roster.isError, refused]);
 }
 
 export function useFactorySessionTeam({
@@ -189,7 +296,7 @@ export function useFactorySessionTeam({
   });
   const projectEnabled = enabled && !settingsRefused && settings.data?.enabled === true;
   const identities = useQuery({
-    ...roleIdentities(projectId ?? ""),
+    ...roleIdentities(projectId ?? "", sidebar),
     enabled: projectEnabled && !cacheOnly && !(sidebar && identitiesRefused),
     notifyOnChangeProps: ["data", "error", "fetchStatus", "failureCount"],
   });
