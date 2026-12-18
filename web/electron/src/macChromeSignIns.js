@@ -117,12 +117,10 @@ function copyDomains(raw) {
  */
 function cookieInSite(hostKey, domain) {
   if (/^[\d.]+$/.test(domain)) return hostKey === domain;
-  if (cookieStore.cookieAppliesToScope(hostKey, domain)) return true;
-  const labels = domain.split(".");
-  for (let index = 1; index < labels.length - 1; index += 1) {
-    if (hostKey === `.${labels.slice(index).join(".")}`) return true;
-  }
-  return false;
+  return (
+    cookieStore.cookieAppliesToScope(hostKey, domain) ||
+    cookieStore.cookieAncestorDomains(domain).includes(hostKey)
+  );
 }
 
 /** A Chrome row and its plaintext as a DevTools `Network.CookieParam`, as the host's `devtools_cookie`. */
@@ -215,6 +213,8 @@ async function copySignInsToMacChrome({
   run,
   fsImpl,
   readPassword = cookieStore.readSafeStoragePassword,
+  // Main's own question to the user, with main's own counts; the renderer's ask isn't proof.
+  confirm = async () => false,
   nowMs = Date.now(),
   log = () => {},
 }) {
@@ -237,10 +237,7 @@ async function copySignInsToMacChrome({
     return emptyCopyResult("failed", { error: error.message, domains });
   }
   // Each row counts for every listed site it applies to, parents' domain cookies included.
-  const live = rows.filter((row) => {
-    const expires = cookieStore.chromeExpirySeconds(row.expiresUtc);
-    return expires === undefined || expires > nowMs / 1000;
-  });
+  const live = cookieStore.selectUnexpiredCookies(rows, nowMs);
   const selected = new Map();
   for (const row of live) {
     const sitesOfRow = domains.filter((domain) => cookieInSite(row.hostKey, domain));
@@ -260,6 +257,18 @@ async function copySignInsToMacChrome({
       ...base,
       error: "Finish signing in in the Chrome window first, then copy again.",
     });
+  const approved = await confirm({
+    domains,
+    profileName: profile.name,
+    cookieCount: selected.size,
+  });
+  if (!approved) {
+    return emptyCopyResult("refused", {
+      ...base,
+      reason: "declined",
+      error: "The copy wasn't confirmed, so nothing was copied.",
+    });
+  }
   // Chrome is reached before the Keychain is asked, so a refused copy prompts for nothing.
   try {
     await connect();

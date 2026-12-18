@@ -1,13 +1,27 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { settingsRouteTable } from "@/test/settingsPageRoutes";
-import type { MacChromeViewerBridge } from "./macChromeLocalSocket";
-import { deploymentSignInSetting, macChromeSetupBackend } from "./macChromeSetupApi";
+import type { MacChromeViewerBridge } from "@/lib/macChrome";
+import {
+  type DeploymentSignInSetting,
+  deploymentSignInSetting,
+  macChromeNeedsSetup,
+  macChromeSetupBackend,
+} from "./macChromeSetupApi";
 
 const SETTING_URL = "/v1/chrome_browser/profile_setup";
+const NOTHING: DeploymentSignInSetting = {
+  copySignInDomains: [],
+  setupStartUrl: null,
+  needsSetup: { patterns: [], match: "regex" },
+  firstSetup: { patterns: [], match: "regex" },
+};
 
 function fakeBridge(): MacChromeViewerBridge {
   return {
     version: 1,
+    deviceId: vi.fn(async () => "mac-this"),
+    consent: vi.fn(async () => null),
+    agent: vi.fn(),
     attachViewer: vi.fn(),
     signInStatus: vi.fn(async () => ({
       status: "idle",
@@ -51,19 +65,74 @@ describe("deploymentSignInSetting", () => {
     expect(await deploymentSignInSetting()).toEqual({
       copySignInDomains: ["example.com", "sso.example.com"],
       setupStartUrl: "https://sso.example.com/",
+      needsSetup: { patterns: [], match: "regex" },
+      firstSetup: { patterns: [], match: "regex" },
     });
   });
 
   it("lists nothing without a setting, or on a server without the route", async () => {
     network.set({ url: SETTING_URL, body: { deployment: null } });
-    expect(await deploymentSignInSetting()).toEqual({ copySignInDomains: [], setupStartUrl: null });
+    expect(await deploymentSignInSetting()).toEqual(NOTHING);
     network.set({ url: SETTING_URL, body: { detail: "Not Found" }, status: 404 });
-    expect(await deploymentSignInSetting()).toEqual({ copySignInDomains: [], setupStartUrl: null });
+    expect(await deploymentSignInSetting()).toEqual(NOTHING);
+  });
+});
+
+describe("macChromeNeedsSetup", () => {
+  const setting = (fields: Partial<DeploymentSignInSetting>): DeploymentSignInSetting =>
+    ({
+      ...NOTHING,
+      setupStartUrl: "https://sso.example.com/start",
+      ...fields,
+    }) as DeploymentSignInSetting;
+
+  it("reads the server's patterns, as the host's runner does", async () => {
+    network.set({
+      url: SETTING_URL,
+      body: {
+        deployment: {
+          setup_start_url: "https://sso.example.com/start",
+          needs_setup_patterns: ["https://sso\\.example\\.com/login.*"],
+          first_setup_patterns: ["https://app.example.com/welcome"],
+          first_setup_match: "prefix",
+        },
+      },
+    });
+    const read = await deploymentSignInSetting();
+    expect(macChromeNeedsSetup(read, "https://sso.example.com/login?next=/", true)).toBe(true);
+    expect(macChromeNeedsSetup(read, "https://app.example.com/welcome", false)).toBe(true);
+    // First-setup pages stop counting once a sign-in has finished.
+    expect(macChromeNeedsSetup(read, "https://app.example.com/welcome", true)).toBe(false);
+    expect(macChromeNeedsSetup(read, "https://app.example.com/home", false)).toBe(false);
+  });
+
+  it("matches a whole address, and a bare-origin prefix only up to the host", () => {
+    const regex = setting({
+      needsSetup: { patterns: ["https://sso\\.example\\.com/.*"], match: "regex" },
+    });
+    expect(macChromeNeedsSetup(regex, "https://sso.example.com.evil.test/", false)).toBe(false);
+    const prefix = setting({
+      needsSetup: { patterns: ["https://sso.example.com"], match: "prefix" },
+    });
+    expect(macChromeNeedsSetup(prefix, "https://sso.example.com/login", false)).toBe(true);
+    expect(macChromeNeedsSetup(prefix, "https://sso.example.com.evil.test/", false)).toBe(false);
+    // A pattern JS can't read never matches.
+    const broken = setting({ needsSetup: { patterns: ["(?P<x>a)"], match: "regex" } });
+    expect(macChromeNeedsSetup(broken, "a", false)).toBe(false);
+  });
+
+  it("covers no page without a sign-in start page", () => {
+    const noStart = setting({
+      setupStartUrl: null,
+      needsSetup: { patterns: [".*"], match: "regex" },
+    });
+    expect(macChromeNeedsSetup(noStart, "https://example.com/", false)).toBe(false);
   });
 });
 
 describe("macChromeSetupBackend", () => {
-  const setting = async () => ({
+  const setting = async (): Promise<DeploymentSignInSetting> => ({
+    ...NOTHING,
     copySignInDomains: ["example.com"],
     setupStartUrl: "https://sso.example.com/",
   });
@@ -119,6 +188,13 @@ describe("macChromeSetupBackend", () => {
     expect((await backend.cancelSetup("conv_1")).status).toBe("ok");
     expect(bridge.resetBrowser).toHaveBeenCalledOnce();
     expect(bridge.cancelSignIn).toHaveBeenCalledOnce();
+  });
+
+  it("says the desktop didn't answer, not that the server answered 200", async () => {
+    const bridge = fakeBridge();
+    vi.mocked(bridge.resetBrowser).mockResolvedValue(undefined as never);
+    const result = await macChromeSetupBackend(bridge, setting).reset("conv_1");
+    expect(result).toEqual({ status: "error", error: "The desktop app didn't answer. Try again." });
   });
 
   it("turns a bridge failure into an error the dialog shows", async () => {

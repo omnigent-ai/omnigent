@@ -53,6 +53,9 @@ export function previewRefuses(preview: CopySignInsResult): boolean {
   return preview.status !== "ok" && preview.status !== "busy";
 }
 
+/** Where sign-ins go: the session host's Chrome, or the desktop's Mac Chrome. */
+export type SignInsPlace = "host" | "mac";
+
 /** The copy's wording, for the session host's Chrome or the desktop's Mac Chrome. */
 const COPY_TEXT = {
   host: {
@@ -91,7 +94,7 @@ export interface CopyFromChromeChoiceProps {
   /** Switch to "Sign in in a Chrome window"; absent when the host can't open one. */
   onUseWindow?: () => void;
   /** Where the copy goes; the host's Chrome when absent. */
-  place?: keyof typeof COPY_TEXT;
+  place?: SignInsPlace;
 }
 
 export function CopyFromChromeChoice({
@@ -163,7 +166,7 @@ function CopyForm({
   sourceProfile: string;
   suggested: string | null;
   error: string | null;
-  text: (typeof COPY_TEXT)[keyof typeof COPY_TEXT];
+  text: (typeof COPY_TEXT)[SignInsPlace];
   onCancel: () => void;
   onCopy: (domains: string[]) => void;
 }) {

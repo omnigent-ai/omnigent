@@ -1,61 +1,65 @@
 /**
- * Whether the Chrome browser tab shows the desktop's Mac Chrome. The session
- * host's Chrome always wins: the pane asks this only once the server's attach
- * says the host has none (or its runner is offline). It fails closed: only the
- * owner's own read of the session's binding can show this Mac's Chrome.
+ * Whether the Chrome browser tab shows the desktop's Mac Chrome once the
+ * server's attach says the session's host has none. It fails closed: only the
+ * owner's own read of the session's binding, on a Mac that can run Chrome, shows
+ * this Mac's Chrome. (The tab also shows it, without asking, for a session whose
+ * agent acts there; see `macChromeAgentSessions.ts`.)
  */
 
-import { authenticatedFetch } from "@/lib/identity";
-import { bindSession, macChromeDeviceId } from "@/lib/macChrome";
-import type { MacChromeViewerBridge } from "./macChromeLocalSocket";
+import {
+  bindSession,
+  macChromeDeviceId,
+  type MacChromeViewerBridge,
+  readSessionBinding,
+  type SessionBindingRead,
+} from "@/lib/macChrome";
 
 export type MacChromeChoice =
-  /** Show this desktop's Mac Chrome, bound to this device when it can bind. */
-  | { kind: "mac" }
+  /** Show this desktop's Mac Chrome; `bind`: bind the session here first. */
+  | { kind: "mac"; bind: boolean }
   /** The session runs in the desktop app on another Mac; `canTakeOver` offers to move it here. */
   | { kind: "elsewhere"; canTakeOver: boolean }
-  /** The binding couldn't be read just now; ask again shortly. */
+  /** This Mac can't run Chrome (`reason`, e.g. `chrome_not_installed`). */
+  | { kind: "unavailable"; reason: string }
+  /** The binding couldn't be read or written just now; ask again shortly. */
   | { kind: "retry" }
-  /** No Mac Chrome for this session: the pane says what it says today. */
+  /** No Mac Chrome for this session: the host's own "no Chrome browser" message stands. */
   | { kind: "none" };
 
-export interface MacChromeChoiceInput {
-  sessionId: string;
-  bridge: MacChromeViewerBridge | null;
-  readOnly: boolean;
-  /** Why the host's Chrome can't be shown: it has none, or its runner is offline. */
-  hostReason: "not-configured" | "offline";
+export interface MacChromeFacts {
+  binding: SessionBindingRead;
+  /** This pane can show a Mac Chrome: a viewer bridge, and not a view-only pane. */
+  canShow: boolean;
+  /** This desktop's device id; null without agent routing to bind for. */
+  device: string | null;
+  /** Whether this Mac can run Chrome; null when unknown (a shell too old to say). */
+  available: { ok: boolean; reason?: string } | null;
 }
 
-/**
- * The owner's read of the session's binding: a device id or `null` (unbound); `refused` when
- * this user may not read it or the server has no binding route; `error` when it couldn't be
- * read just now. `sessionBinding` in `@/lib/macChrome` folds the last two together.
- */
-export type BindingRead = string | null | "refused" | "error";
-
-export async function readSessionBinding(sessionId: string): Promise<BindingRead> {
-  let response: Response;
-  try {
-    response = await authenticatedFetch(
-      `/v1/sessions/${encodeURIComponent(sessionId)}/resources/chrome_browser/desktop`,
-    );
-  } catch {
-    return "error";
+/** The choice for the facts; pure, so every combination is tested directly. */
+export function decideMacChrome({
+  binding,
+  canShow,
+  device,
+  available,
+}: MacChromeFacts): MacChromeChoice {
+  if (binding.kind === "refused") return { kind: "none" };
+  const runsHere = available?.ok !== false;
+  if (!canShow) {
+    // A desktop that runs the session's agent but can't show it says nothing of another Mac.
+    return binding.kind === "bound" && binding.deviceId !== device
+      ? { kind: "elsewhere", canTakeOver: false }
+      : { kind: "none" };
   }
-  // 403: not the owner, admins included. 404: no such session, or no binding on this server.
-  if (response.status === 401 || response.status === 403 || response.status === 404) {
-    return "refused";
+  if (binding.kind === "error") return { kind: "retry" };
+  if (binding.kind === "bound" && binding.deviceId !== device) {
+    // Moving it is the user's choice, and only to a Mac that can run Chrome.
+    return { kind: "elsewhere", canTakeOver: device !== null && runsHere };
   }
-  if (!response.ok) return "error";
-  const body: unknown = await response.json().catch(() => undefined);
-  if (typeof body !== "object" || body === null) return "error";
-  const deviceId = (body as { device_id?: unknown }).device_id;
-  if (deviceId === null || deviceId === undefined) return null;
-  return typeof deviceId === "string" && deviceId ? deviceId : "error";
+  if (!runsHere) return { kind: "unavailable", reason: available?.reason ?? "unavailable" };
+  return { kind: "mac", bind: binding.kind === "unbound" && device !== null };
 }
 
-/** This desktop's device id, or null when its shell has no agent routing to bind for. */
 async function thisDeviceId(): Promise<string | null> {
   try {
     return await macChromeDeviceId();
@@ -64,39 +68,43 @@ async function thisDeviceId(): Promise<string | null> {
   }
 }
 
+async function chromeAvailable(
+  bridge: MacChromeViewerBridge | null,
+): Promise<{ ok: boolean; reason?: string } | null> {
+  if (!bridge?.available) return null;
+  try {
+    return await bridge.available();
+  } catch {
+    return null;
+  }
+}
+
+/** Read the facts, decide, and bind the session here when the choice says so. */
 export async function chooseMacChrome({
   sessionId,
   bridge,
   readOnly,
-  hostReason,
-}: MacChromeChoiceInput): Promise<MacChromeChoice> {
-  const bound = await readSessionBinding(sessionId);
-  if (bound === "refused") return { kind: "none" };
-  if (!bridge || readOnly) {
-    if (typeof bound !== "string" || bound === "error") return { kind: "none" };
-    // A desktop that runs the session's agent but can't show it says nothing of another Mac.
-    return bound === (await thisDeviceId())
-      ? { kind: "none" }
-      : { kind: "elsewhere", canTakeOver: false };
-  }
-  if (bound === "error") return { kind: "retry" };
-  const device = await thisDeviceId();
-  if (hostReason === "offline") {
-    // A runner that comes back may bring a host Chrome; only a session already here stays here.
-    return device !== null && bound === device ? { kind: "mac" } : { kind: "none" };
-  }
-  if (typeof bound === "string" && bound !== device) {
-    return { kind: "elsewhere", canTakeOver: device !== null };
-  }
-  // Opening the tab here is what binds the session's agent to this Mac; a failed bind is retried,
+}: {
+  sessionId: string;
+  bridge: MacChromeViewerBridge | null;
+  readOnly: boolean;
+}): Promise<MacChromeChoice> {
+  const canShow = bridge !== null && !readOnly;
+  const [binding, device, available] = await Promise.all([
+    readSessionBinding(sessionId),
+    thisDeviceId(),
+    canShow ? chromeAvailable(bridge) : Promise.resolve(null),
+  ]);
+  const choice = decideMacChrome({ binding, canShow, device, available });
+  // Opening the tab here binds the session's agent to this Mac; a failed bind is asked again,
   // as the pane would otherwise show a Chrome the agent never reaches.
-  if (bound === null && device !== null && !(await bindSession(sessionId, device))) {
-    return { kind: "retry" };
+  if (choice.kind === "mac" && choice.bind && device !== null) {
+    if (!(await bindSession(sessionId, device))) return { kind: "retry" };
   }
-  return { kind: "mac" };
+  return choice;
 }
 
-/** Move the session's Chrome browser to this desktop; resolves whether it did. */
+/** Move the session's Chrome browser to this desktop, at the user's request; whether it did. */
 export async function takeOverOnThisMac(sessionId: string): Promise<boolean> {
   const device = await thisDeviceId();
   return device !== null && (await bindSession(sessionId, device));

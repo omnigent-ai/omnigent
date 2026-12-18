@@ -88,18 +88,19 @@ import {
   startChromeBrowserSetup,
 } from "./chromeBrowserSetupApi";
 import { chooseMacChrome, takeOverOnThisMac } from "./macChromeChoice";
+import { type ChromeBrowserSocket, MacChromeLocalSocket } from "./macChromeLocalSocket";
 import {
-  type ChromeBrowserSocket,
-  MacChromeLocalSocket,
-  macChromeViewerBridge,
-} from "./macChromeLocalSocket";
-import { macChromeSetupBackend } from "./macChromeSetupApi";
+  type DeploymentSignInSetting,
+  deploymentSignInSetting,
+  macChromeNeedsSetup,
+  macChromeSetupBackend,
+} from "./macChromeSetupApi";
 import {
   agentUsesThisMacChrome,
   forgetAgentUsesThisMacChrome,
   onAgentUsesThisMacChrome,
 } from "./macChromeAgentSessions";
-import { macChromeBridge } from "@/lib/macChrome";
+import { macChromeBridge, macChromeUser, macChromeViewerBridge } from "@/lib/macChrome";
 import {
   actsOnPage,
   chromeBrowserDesignTabId,
@@ -118,6 +119,8 @@ type Status =
   | "setting-up"
   /** The session's Chrome runs in the desktop app on a Mac this pane can't show. */
   | "mac-elsewhere"
+  /** This Mac can't run Google Chrome, e.g. it isn't installed. */
+  | "mac-unavailable"
   | ChromeBrowserStopReason;
 
 /** The ⋯ menu on the session host's Chrome, through the server's setup routes. */
@@ -150,8 +153,6 @@ const LINK_WAIT_MS = 10_000;
 const SETUP_PLAIN_DROPS = 2;
 /** The Mac's Chrome sends a still on attach; no picture this long after ready means it's stuck. */
 const MAC_FIRST_FRAME_MS = 2_000;
-/** How often a Mac Chrome shown while the host's runner is offline checks for the host's own. */
-const HOST_CHROME_PROBE_MS = 30_000;
 
 /** A setup started from this pane, waiting for its result. */
 interface PendingSetup {
@@ -227,6 +228,8 @@ const STATUS_TEXT: Record<Exclude<Status, "live" | "setting-up">, string> = {
   refused: "You don't have access to this session's Chrome browser.",
   unsupported: "This session's host needs an update to show its Chrome browser.",
   unroutable: "Can't reach this session's host from here.",
+  "mac-unavailable":
+    "Google Chrome isn't installed on this Mac. Install it to see this session's Chrome browser here.",
   "mac-elsewhere":
     "This session's Chrome runs in the Omnigent desktop app on your Mac. Open the desktop app there to see it.",
 };
@@ -426,8 +429,7 @@ export function ChromeBrowserPane({
   const setupBackendRef = useRef(setupBackend);
   setupBackendRef.current = setupBackend;
   // Which Chrome the next connection dials: the host's, or this desktop's Mac Chrome, and why.
-  // "mac-agent": the session's agent acts in this Mac's Chrome, so the tab shows that one.
-  const transportRef = useRef<"host" | "mac" | "mac-offline" | "mac-agent">("host");
+  const transportRef = useRef<"host" | "mac">("host");
   const socketRef = useRef<ChromeBrowserSocket | null>(null);
   const addressBarRef = useRef<HTMLInputElement | null>(null);
   // As in a new browser tab, the address bar takes the first keystrokes, from empty.
@@ -760,15 +762,17 @@ export function ChromeBrowserPane({
     let keyless = false;
     // Whether this run asked if the session has a Mac Chrome; the answer holds until the next run.
     let macAsked = false;
+    // A failed binding read warns once per run, then asks again at the offline pace.
+    let bindingWarned = false;
     // Each run asks the host first, so a host that has gained a Chrome since wins, unless the
     // session's agent acts in this Mac's Chrome: the tab shows the Chrome the agent drives.
     const showsAgentsMac = () =>
       macBridge !== null && !readOnly && agentUsesThisMacChrome(conversationId);
-    transportRef.current = showsAgentsMac() ? "mac-agent" : "host";
+    transportRef.current = showsAgentsMac() ? "mac" : "host";
     // The agent's first action here moves the tab off a host Chrome the agent doesn't use.
     const unsubscribeAgentMac = onAgentUsesThisMacChrome(conversationId, () => {
       if (disposed || transportRef.current !== "host" || !showsAgentsMac()) return;
-      transportRef.current = "mac-agent";
+      transportRef.current = "mac";
       if (retryTimer !== null) clearTimeout(retryTimer);
       retryTimer = null;
       const shown = socketRef.current;
@@ -778,40 +782,43 @@ export function ChromeBrowserPane({
       connect();
     });
     let macFrameTimer: ReturnType<typeof setTimeout> | null = null;
-    let hostProbeTimer: ReturnType<typeof setInterval> | null = null;
     const stopMacTimers = () => {
       if (macFrameTimer !== null) clearTimeout(macFrameTimer);
-      if (hostProbeTimer !== null) clearInterval(hostProbeTimer);
       macFrameTimer = null;
-      hostProbeTimer = null;
     };
+    // On the Mac's Chrome, the deployment's pages that need a sign-in, as a host's runner says.
+    let macSetting: DeploymentSignInSetting | null = null;
+    let macSignedIn = false;
+    let macProfileShown: ChromeBrowserProfile["status"] = "ready";
 
-    // Shown while the host's runner was offline: once it's back with a Chrome, that one wins.
-    const probeHostChrome = () => {
-      const probe = new WebSocket(attachUrl(conversationId, readOnly, keyless));
-      probe.binaryType = "arraybuffer";
-      probe.addEventListener("message", (event) => {
-        if (typeof event.data !== "string" || parseServerMessage(event.data)?.type !== "ready") {
-          return;
-        }
-        probe.close(1000);
-        if (disposed || transportRef.current !== "mac-offline") return;
-        transportRef.current = "host";
-        stopMacTimers();
-        const shown = socketRef.current;
-        socketRef.current = null;
-        shown?.close(1000);
-        setStatus("connecting");
-        connect();
-      });
-      probe.addEventListener("close", (event) => {
-        // The runner is back without a Chrome: the Mac's stays, with no more probes.
-        if (stopReasonForClose(event.code) === "not-configured" && !disposed) {
-          transportRef.current = "mac";
-          if (hostProbeTimer !== null) clearInterval(hostProbeTimer);
-          hostProbeTimer = null;
-        }
-      });
+    const onProfile = (reported: ChromeBrowserProfile) => {
+      setProfile(reported);
+      // The page needs a sign-in this profile lacks: open it elsewhere, and keep the card.
+      const blocksLink = reported.status === "needs_setup" || reported.status === "setup_failed";
+      if (blocksLink && linkRef.current?.navigated) fallBackFromLink();
+      // A newer setup, or a ready profile no setup of this pane waits on, supersedes
+      // an earlier sign-in failure.
+      if (
+        reported.status === "setting_up" ||
+        (reported.status === "ready" && pendingSetupRef.current === null)
+      ) {
+        setSignInFailure(null);
+      }
+      if (reported.status === "setting_up") {
+        noteSetupRunning();
+      } else if (setupSeenRef.current || pendingSetupRef.current !== null) {
+        setupSeenRef.current = false;
+        void finishSetup();
+      }
+    };
+    // A host's runner says when the shown page needs a sign-in; for the Mac's Chrome the pane
+    // matches the deployment's patterns itself.
+    const showMacProfile = (url: string) => {
+      if (macSetting === null) return;
+      const needs = macChromeNeedsSetup(macSetting, url, macSignedIn) ? "needs_setup" : "ready";
+      if (needs === macProfileShown) return;
+      macProfileShown = needs;
+      onProfile({ status: needs });
     };
 
     const connect = () => {
@@ -821,6 +828,19 @@ export function ChromeBrowserPane({
         : new WebSocket(attachUrl(conversationId, readOnly, keyless));
       setOnMacChrome(onMac);
       setMacStalled(false);
+      if (onMac && macBridge !== null) {
+        macProfileShown = "ready";
+        void Promise.all([
+          deploymentSignInSetting(),
+          macBridge.signInStatus(macChromeUser()).catch(() => ({})),
+        ]).then(([setting, signIn]) => {
+          if (disposed || socketRef.current !== socket) return;
+          macSetting = setting;
+          macSignedIn =
+            typeof (signIn as { setup_completed_at?: unknown }).setup_completed_at === "string";
+          if (browserRef.current) showMacProfile(browserRef.current.url);
+        });
+      }
       socket.binaryType = "arraybuffer";
       socketRef.current = socket;
       drawnSequenceRef.current = 0;
@@ -861,9 +881,6 @@ export function ChromeBrowserPane({
                 setMacStalled(true);
               }
             }, MAC_FIRST_FRAME_MS);
-            if (transportRef.current === "mac-offline") {
-              hostProbeTimer = setInterval(probeHostChrome, HOST_CHROME_PROBE_MS);
-            }
           }
           // The host sends its first state before ready, so the rail hears it now; else once it
           // comes.
@@ -888,6 +905,7 @@ export function ChromeBrowserPane({
             shownSinceTypedRef.current.add(shownUrl);
           }
           setBrowser(message.state);
+          if (onMac) showMacProfile(message.state.url);
           if (!addressEditingRef.current) setAddress(shownAddress(message.state.url));
           const rail = railRef.current;
           const shownId = message.state.tabId;
@@ -898,24 +916,11 @@ export function ChromeBrowserPane({
         } else if (message.type === "design_result") {
           design.answer(message);
         } else if (message.type === "profile") {
-          setProfile(message.profile);
-          // The page needs a sign-in this profile lacks: open it elsewhere, and keep the card.
-          const blocksLink =
-            message.profile.status === "needs_setup" || message.profile.status === "setup_failed";
-          if (blocksLink && linkRef.current?.navigated) fallBackFromLink();
-          // A newer setup, or a ready profile no setup of this pane waits on, supersedes
-          // an earlier sign-in failure.
-          if (
-            message.profile.status === "setting_up" ||
-            (message.profile.status === "ready" && pendingSetupRef.current === null)
-          ) {
-            setSignInFailure(null);
-          }
-          if (message.profile.status === "setting_up") {
-            noteSetupRunning();
-          } else if (setupSeenRef.current || pendingSetupRef.current !== null) {
-            setupSeenRef.current = false;
-            void finishSetup();
+          onProfile(message.profile);
+          // The Mac's viewer says only "ready"; the deployment's patterns still apply to the page.
+          if (onMac) {
+            macProfileShown = message.profile.status;
+            if (browserRef.current) showMacProfile(browserRef.current.url);
           }
         } else {
           setNotice(message.message);
@@ -955,44 +960,35 @@ export function ChromeBrowserPane({
           return;
         }
         const stopReason = stopReasonForClose(event.code, ready);
-        // The host has no Chrome, or its runner is offline: the desktop's Mac Chrome may serve.
-        const hostReason =
-          stopReason === "not-configured"
-            ? "not-configured"
-            : isRunnerOfflineClose(event.code)
-              ? "offline"
-              : null;
-        if (!onMac && hostReason !== null && !macAsked) {
+        // The host has no Chrome: the desktop's Mac Chrome may serve.
+        if (!onMac && stopReason === "not-configured" && !macAsked) {
           macAsked = true;
           // This desktop may show its own Mac Chrome, so it waits for the answer; elsewhere the
-          // pane says what it says today, and only swaps in the card for a session on a Mac.
+          // pane shows the host's message, and only swaps in the card for a session on a Mac.
           const mayShowMac = macBridge !== null && !readOnly;
-          const asked = chooseMacChrome({
-            sessionId: conversationId,
-            bridge: macBridge,
-            readOnly,
-            hostReason,
-          });
+          const asked = chooseMacChrome({ sessionId: conversationId, bridge: macBridge, readOnly });
           if (!mayShowMac) settleClose(event, stopReason);
           void asked.then((choice) => {
             if (disposed || socketRef.current !== null) return;
             if (choice.kind === "mac") {
-              transportRef.current = hostReason === "offline" ? "mac-offline" : "mac";
+              transportRef.current = "mac";
               setStatus("connecting");
               connect();
             } else if (choice.kind === "retry") {
               if (!mayShowMac) return;
-              // The binding couldn't be read: never guess, ask the host and the server again.
+              // The binding couldn't be read or written: never guess, ask again at a calm pace.
+              if (!bindingWarned) console.warn("[mac-chrome] the session's binding is unavailable");
+              bindingWarned = true;
               macAsked = false;
               failedAttempts += 1;
               setStatus("reconnecting");
-              retryTimer = setTimeout(connect, nextReconnectDelay(failedAttempts));
-            } else if (choice.kind === "elsewhere") {
+              retryTimer = setTimeout(connect, offlineRedialDelay(failedAttempts));
+            } else if (choice.kind === "elsewhere" || choice.kind === "unavailable") {
               if (retryTimer !== null) clearTimeout(retryTimer);
               retryTimer = null;
               fallBackFromLink();
-              setCanTakeOver(choice.canTakeOver);
-              setStatus("mac-elsewhere");
+              setCanTakeOver(choice.kind === "elsewhere" && choice.canTakeOver);
+              setStatus(choice.kind === "elsewhere" ? "mac-elsewhere" : "mac-unavailable");
               dropNewTabs(true);
             } else if (mayShowMac) {
               settleClose(event, stopReason);
@@ -1665,7 +1661,7 @@ export function ChromeBrowserPane({
         copyAvailable={copySignInsAvailable}
         initialMethod={signInMethod ?? undefined}
         copyPreview={copyPreview}
-        onMac={onMacChrome}
+        place={onMacChrome ? "mac" : "host"}
         onOpenWindow={(startUrl) => void signIn(startUrl)}
         onCopy={(domains) => void copySignInsHere(domains)}
       />

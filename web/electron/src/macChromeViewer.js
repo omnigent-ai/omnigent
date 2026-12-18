@@ -311,7 +311,7 @@ class MacChromeViewer extends EventEmitter {
     // Restarts and stills are serialized and coalesced: a resize storm keeps at most one of each.
     this.chain = Promise.resolve();
     this.queued = new Set();
-    this.stateQueued = false;
+    this.stateInFlight = false;
     this.stateAgain = false;
     // Set while this viewer switches tabs, when the shown tab is about to change under it.
     this.showing = 0;
@@ -494,11 +494,11 @@ class MacChromeViewer extends EventEmitter {
 
   /** The shown tab's state and the session's tab list; a call during a read runs once after it. */
   async sendState() {
-    if (this.stateQueued) {
+    if (this.stateInFlight) {
       this.stateAgain = true;
       return;
     }
-    this.stateQueued = true;
+    this.stateInFlight = true;
     this.stateAgain = false;
     try {
       const listed = this.tabs.sessionTabs(this.sessionId);
@@ -533,7 +533,7 @@ class MacChromeViewer extends EventEmitter {
     } catch (error) {
       if (!this.closed) this.log(`Mac Chrome viewer state: ${error.message}`);
     } finally {
-      this.stateQueued = false;
+      this.stateInFlight = false;
       if (this.stateAgain && !this.closed) void this.sendState();
     }
   }

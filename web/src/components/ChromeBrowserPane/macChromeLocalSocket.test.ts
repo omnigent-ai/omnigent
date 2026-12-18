@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { MacChromeViewerBridge } from "@/lib/macChrome";
 import {
   MAC_CHROME_CLOSE_FAILED,
   MAC_CHROME_CLOSE_SETTING_UP,
   MacChromeLocalSocket,
-  type MacChromeViewerBridge,
 } from "./macChromeLocalSocket";
 
 const PORT_MESSAGE = "omnigent:mac-chrome-viewer-port";
@@ -25,6 +25,9 @@ function bridge(attach: MacChromeViewerBridge["attachViewer"]): MacChromeViewerB
   const reply = vi.fn(async () => ({ status: "ok" }));
   return {
     version: 1,
+    deviceId: vi.fn(async () => "mac-this"),
+    consent: vi.fn(async () => null),
+    agent: vi.fn(),
     attachViewer: attach,
     signInStatus: reply,
     signIn: reply,

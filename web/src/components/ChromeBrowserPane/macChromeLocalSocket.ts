@@ -6,40 +6,8 @@
  * them leave the Mac.
  */
 
-import { getCurrentUserId } from "@/lib/identity";
-
-/** A route-shaped reply from Electron main: the server setup and copy routes' JSON. */
-export type MacChromeRouteReply = Record<string, unknown>;
-
-/**
- * The viewer and sign-in part of the desktop bridge's Mac Chrome (`preload.js`), beside the
- * agent part in `@/lib/macChrome`; absent off macOS and in older shells.
- */
-export interface MacChromeViewerBridge {
-  version: number;
-  /** `viewport`: the pane's size in CSS pixels, so the first picture is laid out for it. */
-  attachViewer: (
-    sessionId: string,
-    viewport?: { width: number; height: number },
-    options?: MacChromeUser,
-  ) => Promise<{ status: string; attachId?: string; error?: string }>;
-  signInStatus: (options?: MacChromeUser) => Promise<MacChromeRouteReply>;
-  signIn: (startUrl?: string, options?: MacChromeUser) => Promise<MacChromeRouteReply>;
-  cancelSignIn: (options?: MacChromeUser) => Promise<MacChromeRouteReply>;
-  previewCopySignIns: (domains: string[], options?: MacChromeUser) => Promise<MacChromeRouteReply>;
-  copySignIns: (domains: string[], options?: MacChromeUser) => Promise<MacChromeRouteReply>;
-  resetBrowser: (options?: MacChromeUser) => Promise<MacChromeRouteReply>;
-}
-
-/** Whose Mac Chrome: each account signed in to a server has its own profile on the Mac. */
-export interface MacChromeUser {
-  userId?: string;
-}
-
-/** The account this page is signed in as, as the agent relay names it. */
-export function macChromeUser(): MacChromeUser {
-  return { userId: getCurrentUserId() ?? "local" };
-}
+import { type MacChromeViewerBridge, macChromeUser, macChromeViewerBridge } from "@/lib/macChrome";
+import { WS_CLOSE_SETTING_UP } from "./chromeBrowserProtocol";
 
 /** The subset of a WebSocket the pane uses, which `MacChromeLocalSocket` also provides. */
 export interface ChromeBrowserSocket {
@@ -57,20 +25,10 @@ const SOCKET_OPEN = 1;
 const SOCKET_CLOSED = 3;
 /** The pane reconnects after this, as after a dropped server attach. */
 export const MAC_CHROME_CLOSE_FAILED = 1011;
-/** The Mac's Chrome is open in a sign-in window; attach again once it closes. */
-export const MAC_CHROME_CLOSE_SETTING_UP = 4409;
+/** The Mac's Chrome is open in a sign-in window; attach again once it closes, as for a host's. */
+export const MAC_CHROME_CLOSE_SETTING_UP = WS_CLOSE_SETTING_UP;
 /** Main posts the port right after its reply; this long without it means it's lost. */
 const PORT_WAIT_MS = 5_000;
-
-/** The desktop's Mac Chrome viewer bridge, or null on other shells, platforms and older builds. */
-export function macChromeViewerBridge(): MacChromeViewerBridge | null {
-  const desktop = (window as { omnigentDesktop?: { macChrome?: Partial<MacChromeViewerBridge> } })
-    .omnigentDesktop;
-  const bridge = desktop?.macChrome;
-  return bridge && typeof bridge.attachViewer === "function"
-    ? (bridge as MacChromeViewerBridge)
-    : null;
-}
 
 // The preload re-posts each viewer port to the window, since contextBridge can't carry ports.
 const arrivedPorts = new Map<string, MessagePort>();

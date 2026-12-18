@@ -113,6 +113,7 @@ describe("macChromeSignIns copy", { skip: !hasSqlite3 }, () => {
         connect: async () => chrome,
         rootDir: root,
         readPassword: async () => PASSWORD,
+        confirm: async () => true,
       });
       assert.equal(result.status, "ok");
       assert.equal(result.source_profile, "Work");
@@ -153,6 +154,7 @@ describe("macChromeSignIns copy", { skip: !hasSqlite3 }, () => {
         connect: async () => chrome,
         rootDir: root,
         readPassword: async () => PASSWORD,
+        confirm: async () => true,
       });
       assert.equal(result.copied, 2);
       assert.deepEqual(result.domains_copied, ["mail.google.com"]);
@@ -171,10 +173,43 @@ describe("macChromeSignIns copy", { skip: !hasSqlite3 }, () => {
         connect: async () => chrome,
         rootDir: root,
         readPassword: async () => PASSWORD,
+        confirm: async () => true,
       });
       assert.equal(result.copied, 1);
       assert.deepEqual(result.domains_copied, ["a.example.com", "b.example.com"]);
       assert.deepEqual(result.domains_without_cookies, []);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("asks main's own question with main's own counts, and copies nothing on a no", async () => {
+    const root = everydayChrome([
+      [".example.com", "A", "a", true],
+      ["app.example.com", "B", "b", true],
+    ]);
+    const chrome = cookieChrome();
+    const asked = [];
+    let keychain = false;
+    try {
+      const result = await copySignInsToMacChrome({
+        domains: ["example.com"],
+        connect: async () => chrome,
+        rootDir: root,
+        readPassword: async () => {
+          keychain = true;
+          return PASSWORD;
+        },
+        confirm: async (request) => {
+          asked.push(request);
+          return false;
+        },
+      });
+      assert.deepEqual(asked, [{ domains: ["example.com"], profileName: "Work", cookieCount: 2 }]);
+      assert.equal(result.status, "refused");
+      assert.equal(result.reason, "declined");
+      assert.equal(keychain, false);
+      assert.deepEqual(chrome.calls, []);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
@@ -192,6 +227,7 @@ describe("macChromeSignIns copy", { skip: !hasSqlite3 }, () => {
         connect: async () => chrome,
         rootDir: root,
         readPassword: async () => PASSWORD,
+        confirm: async () => true,
       });
       assert.equal(result.copied, 2);
       assert.equal(chrome.calls.filter((call) => call.method === "Storage.setCookies").length, 3);
@@ -212,6 +248,7 @@ describe("macChromeSignIns copy", { skip: !hasSqlite3 }, () => {
           asked = true;
           return PASSWORD;
         },
+        confirm: async () => true,
       });
       assert.equal(result.status, "ok");
       assert.equal(asked, false);
@@ -235,6 +272,7 @@ describe("macChromeSignIns copy", { skip: !hasSqlite3 }, () => {
           askedKeychain = true;
           return PASSWORD;
         },
+        confirm: async () => true,
       });
       assert.equal(result.status, "busy");
       assert.match(result.error, /Finish signing in/);
@@ -254,6 +292,7 @@ describe("macChromeSignIns copy", { skip: !hasSqlite3 }, () => {
         readPassword: async () => {
           throw new Error("denied");
         },
+        confirm: async () => true,
       });
       assert.equal(result.status, "refused");
       assert.equal(result.reason, "keychain_denied");

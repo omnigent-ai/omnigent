@@ -4,7 +4,7 @@
  * a session to the desktop that runs its agent's browser actions.
  */
 
-import { authenticatedFetch } from "@/lib/identity";
+import { authenticatedFetch, getCurrentUserId } from "@/lib/identity";
 import type { BrowserHostOptions } from "@/lib/nativeBridge";
 
 export interface MacChromeAgentRequest {
@@ -147,19 +147,42 @@ function bindingPath(sessionId: string): string {
 }
 
 /**
+ * The owner's read of the session's binding. `refused`: this user may not read it, or the server
+ * has no binding route (401, 403, 404). `error`: it couldn't be read just now.
+ */
+export type SessionBindingRead =
+  | { kind: "bound"; deviceId: string }
+  | { kind: "unbound" }
+  | { kind: "refused" }
+  | { kind: "error" };
+
+export async function readSessionBinding(sessionId: string): Promise<SessionBindingRead> {
+  let response: Response;
+  try {
+    response = await authenticatedFetch(bindingPath(sessionId));
+  } catch {
+    return { kind: "error" };
+  }
+  if (response.status === 401 || response.status === 403 || response.status === 404) {
+    return { kind: "refused" };
+  }
+  if (!response.ok) return { kind: "error" };
+  const body: unknown = await response.json().catch(() => undefined);
+  if (typeof body !== "object" || body === null) return { kind: "error" };
+  const deviceId = (body as { device_id?: unknown }).device_id;
+  if (deviceId === null || deviceId === undefined) return { kind: "unbound" };
+  return typeof deviceId === "string" && deviceId ? { kind: "bound", deviceId } : { kind: "error" };
+}
+
+/**
  * The device the session's Chrome browser is bound to: a device id, `null` when
  * unbound, or `undefined` when this user can't bind it (not the owner, or the
  * server has no Chrome browser).
  */
 export async function sessionBinding(sessionId: string): Promise<string | null | undefined> {
-  try {
-    const response = await authenticatedFetch(bindingPath(sessionId));
-    if (!response.ok) return undefined;
-    const body = (await response.json()) as { device_id?: unknown };
-    return typeof body.device_id === "string" ? body.device_id : null;
-  } catch {
-    return undefined;
-  }
+  const read = await readSessionBinding(sessionId);
+  if (read.kind === "bound") return read.deviceId;
+  return read.kind === "unbound" ? null : undefined;
 }
 
 /** Bind (or, with `null`, unbind) the session's Chrome browser to a device; true when it took. */
@@ -177,4 +200,46 @@ export async function bindSession(sessionId: string, deviceId: string | null): P
   } catch {
     return false;
   }
+}
+
+
+/** A route-shaped reply from Electron main: the server setup and copy routes' JSON. */
+export type MacChromeRouteReply = Record<string, unknown>;
+
+/** Whose Mac Chrome: each account signed in to a server has its own profile on the Mac. */
+export interface MacChromeUser {
+  userId?: string;
+}
+
+/**
+ * The Chrome browser tab's part of the bridge (`macChromeViewerIpc.js`): its local view and the
+ * ⋯ menu's sign-ins. Absent from shells with only the agent part.
+ */
+export interface MacChromeViewerBridge extends MacChromeBridge {
+  /** `viewport`: the pane's size in CSS pixels, so the first picture is laid out for it. */
+  attachViewer: (
+    sessionId: string,
+    viewport?: { width: number; height: number },
+    options?: MacChromeUser,
+  ) => Promise<{ status: string; attachId?: string; error?: string }>;
+  signInStatus: (options?: MacChromeUser) => Promise<MacChromeRouteReply>;
+  signIn: (startUrl?: string, options?: MacChromeUser) => Promise<MacChromeRouteReply>;
+  cancelSignIn: (options?: MacChromeUser) => Promise<MacChromeRouteReply>;
+  previewCopySignIns: (domains: string[], options?: MacChromeUser) => Promise<MacChromeRouteReply>;
+  copySignIns: (domains: string[], options?: MacChromeUser) => Promise<MacChromeRouteReply>;
+  resetBrowser: (options?: MacChromeUser) => Promise<MacChromeRouteReply>;
+}
+
+/** The bridge with its Chrome browser tab part, or null where the shell has none. */
+export function macChromeViewerBridge(): MacChromeViewerBridge | null {
+  const bridge = macChromeBridge();
+  return bridge !== null &&
+    typeof (bridge as Partial<MacChromeViewerBridge>).attachViewer === "function"
+    ? (bridge as MacChromeViewerBridge)
+    : null;
+}
+
+/** The account this page is signed in as, as the agent relay names it. */
+export function macChromeUser(): MacChromeUser {
+  return { userId: getCurrentUserId() ?? "local" };
 }
