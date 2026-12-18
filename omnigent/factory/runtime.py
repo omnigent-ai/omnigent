@@ -235,6 +235,28 @@ class TicketActivityChange:
 
 
 @dataclass(frozen=True)
+class TicketActivityHint:
+    """Post-commit activity hint for open updates sockets, never ticket-event listeners.
+
+    :param ticket_ids: The tickets, or ``None`` for every ticket of the project.
+    """
+
+    workspace_id: int
+    project_id: str
+    ticket_ids: frozenset[str] | None
+
+
+def _tell_activity(runtime: Any, hint: TicketActivityHint) -> None:
+    with runtime._lock:
+        listeners = tuple(runtime._activity_listeners)
+    for listener in listeners:
+        try:
+            listener(hint)
+        except Exception:
+            _logger.exception("A Factory ticket activity listener failed")
+
+
+@dataclass(frozen=True)
 class IdentityStart:
     """What starting a session as an identity needs.
 
@@ -435,6 +457,7 @@ class FactoryRuntime:
         self._cost_callbacks: list[_SessionCallback[SessionCostDelta]] = []
         self._turn_callbacks: list[_SessionCallback[SessionTurnEnd]] = []
         self._ticket_listeners: list[Callable[[TicketActivityChange], None]] = []
+        self._activity_listeners: list[Callable[[TicketActivityHint], None]] = []
         self._unregister_hooks: Callable[[], None] | None = None
         self._monotonic = monotonic
         self._beta_ready = beta_ready
@@ -1073,6 +1096,32 @@ class FactoryRuntime:
 
         return remove
 
+    def on_ticket_activity(
+        self, listener: Callable[[TicketActivityHint], None]
+    ) -> Callable[[], None]:
+        """Call *listener* with a hint after each committed write that can move a ticket's
+        activity, including writes no ticket listener sees; returns a function that stops
+        it. It runs on the writer's thread, so it must be quick."""
+        with self._lock:
+            self._activity_listeners.append(listener)
+
+        def remove() -> None:
+            with self._lock:
+                if listener in self._activity_listeners:
+                    self._activity_listeners.remove(listener)
+
+        return remove
+
+    def ticket_activity_hinted(
+        self, project_id: str, ticket_ids: Iterable[str] | None = None
+    ) -> None:
+        """Tell activity listeners *ticket_ids* (or every ticket of the project) may have
+        moved, after the write commits. Runs no query."""
+        ids = None if ticket_ids is None else frozenset(ticket_ids)
+        if ids is not None and not ids:
+            return
+        _tell_activity(self, TicketActivityHint(current_workspace_id(), project_id, ids))
+
     def ticket_events_written(
         self, ticket: Ticket | TicketEvent, events: Sequence[TicketEvent] = ()
     ) -> None:
@@ -1094,6 +1143,12 @@ class FactoryRuntime:
                 listener(change)
             except Exception:
                 _logger.exception("A Factory ticket listener failed")
+        _tell_activity(
+            self,
+            TicketActivityHint(
+                change.workspace_id, change.project_id, frozenset((change.ticket_id,))
+            ),
+        )
 
     def ticket_events_pushed(self, event: TicketEvent, events: Sequence[TicketEvent]) -> None:
         """Hand a ticket write's *events* to the write's push only.
@@ -2123,7 +2178,10 @@ class FactoryRuntime:
         from omnigent.factory.files import delete_ticket_files
 
         delete_ticket_files(self, project_id, ticket_id)
-        return self.tickets.delete_ticket(project_id, ticket_id)
+        deleted = self.tickets.delete_ticket(project_id, ticket_id)
+        if deleted:
+            self.ticket_activity_hinted(project_id, (ticket_id,))
+        return deleted
 
     def project_cleanup_users(self, project: Project) -> list[str]:
         """The project's owner and grantees, at most ``PROJECT_DELETE_MAX_BATCHES``
