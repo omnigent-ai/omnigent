@@ -20,7 +20,7 @@ import pytest
 import yaml
 
 from omnigent.errors import OmnigentError
-from omnigent.server_owned_labels import CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY
+from omnigent.policy_label_guard import CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY
 from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
 from omnigent.spec.parser import (
     _ConfigYamlLoader,

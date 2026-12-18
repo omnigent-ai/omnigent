@@ -496,10 +496,13 @@ _browser_action_claim_events: dict[str, asyncio.Event] = {}
 class _BrowserMacChromeAction:
     """An action the session owner's Mac Chrome may run, from the session's own runner."""
 
-    # The session's binding when the action was issued; ``None`` when it had none.
+    # The session's binding label when the action was issued (device and generation),
+    # and the device it names; ``None`` when it had none.
+    binding: str | None
     bound_device: str | None
-    # Set once embedded claims may compete: the head start ran out, the bound device
-    # claimed or was refused, or there is no bound device to wait for.
+    # Set to end the head start early: the bound device claimed, was refused or
+    # declined, or there is no bound device to wait for. Running out of time is
+    # ``head_start_ends_at``, which the waiting claim times out on.
     head_start_over: asyncio.Event
     head_start_ends_at: float
 
@@ -518,7 +521,11 @@ _BROWSER_ACTION_AWAIT_S = 30.0
 
 
 # How long an embedded claim on a bound, eligible action waits for the bound device's
-# ``mac_chrome`` claim before competing for it; well under the claim grace above.
+# ``mac_chrome`` claim before competing for it. That claim leaves the desktop as the
+# event arrives and costs one round trip plus an owner check and two store reads: a
+# few hundred ms on a remote link. 750 ms covers that with margin and leaves embedded
+# claims over a second of the 2 s claim grace above. A declining or refused bound
+# device ends it at once, so only a silent one costs the whole wait.
 _BROWSER_ACTION_MAC_CHROME_HEAD_START_S = 0.75
 
 

@@ -9,15 +9,15 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
+from omnigent.chrome_browser_desktop_binding import (
+    CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY as CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,
+)
 from omnigent.entities import (
     Agent,
     Conversation,
     ConversationItem,
     NewConversationItem,
     PagedList,
-)
-from omnigent.server_owned_labels import (
-    CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY as CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,
 )
 from omnigent.session_import import IMPORT_PROVENANCE_LABEL_KEYS
 from omnigent.session_recovery import SessionRecovery

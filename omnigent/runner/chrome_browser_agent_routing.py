@@ -117,21 +117,23 @@ async def mac_chrome_eligible(
     """
     Whether to mark a desktop browser action eligible for the owner's Mac Chrome.
 
-    The owner's bound desktop may then run it in Chrome on their Mac, signed in as them,
-    instead of the desktop app's embedded browser. The server honours the mark only from
-    the session's own runner. Gated on ``chrome_browser`` alone: the desktop enforces its
-    URL policy on the Mac, so the host Chrome's ``chrome_browser_agent_tools`` hold-back
-    doesn't apply. Without the feature on, it reads the server's flags at most as often
-    as :func:`host_chrome_browser_enabled` does, and reads nothing otherwise.
+    Asked only for an action going to the desktop, after host Chrome routing wasn't
+    taken, so a host that owns a Chrome its agents don't drive still qualifies. The
+    owner's bound desktop may then run it in Chrome on their Mac, signed in as them,
+    instead of the desktop app's embedded browser; the server honours the mark only
+    from the session's own runner. Gated on ``chrome_browser`` alone: the desktop
+    enforces its URL policy on the Mac, so the host Chrome's
+    ``chrome_browser_agent_tools`` hold-back doesn't apply. The server's answer, on or
+    off, is read again once it is :data:`_LIVE_RECHECK_S` old, so a live flip reaches
+    the next browser action after that.
 
     :param server_client: The runner's server client, which reports the feature.
     :param agent_spec: The session's agent spec; without one, or with a sandbox that
         limits the network (which the owner's Chrome would get around), it isn't eligible.
     :param harness: The harness the session runs; one in
         :data:`DESKTOP_BROWSER_ONLY_HARNESSES` isn't eligible.
-    :returns: ``False`` too when the host owns a Chrome, which drives the tools instead.
     """
-    if host_chrome_configured() or harness in DESKTOP_BROWSER_ONLY_HARNESSES:
+    if harness in DESKTOP_BROWSER_ONLY_HARNESSES:
         return False
     if agent_spec is None or agent_network_restricted(agent_spec):
         return False
@@ -142,6 +144,7 @@ async def mac_chrome_eligible(
         keep_last_on_failure=False,
         retry_failed_after_s=_FAILED_READ_RETRY_S,
         recheck_on_after_s=_LIVE_RECHECK_S,
+        recheck_off_after_s=_LIVE_RECHECK_S,
     )
 
 

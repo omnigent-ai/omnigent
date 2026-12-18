@@ -35,8 +35,8 @@ from omnigent._wrapper_labels import CLAUDE_NATIVE_WRAPPER_VALUE, WRAPPER_LABEL_
 from omnigent.entities import Conversation
 from omnigent.entities.pagination import PagedList, paginate_in_memory
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
+from omnigent.policy_label_guard import CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY
 from omnigent.runtime.policies.builder import build_policy_engine, load_verified_session_tree
-from omnigent.server_owned_labels import CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY
 from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
 from omnigent.spec.parser import parse
 from omnigent.spec.types import (

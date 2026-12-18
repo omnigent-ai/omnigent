@@ -537,7 +537,7 @@ async def test_host_chrome_needs_a_host_owned_chrome_the_feature_and_an_open_net
         assert await host_chrome_browser_enabled(client, _spec()) is False
 
 
-async def test_mac_chrome_eligibility_needs_no_host_chrome_chrome_browser_and_an_open_network(
+async def test_mac_chrome_eligibility_needs_chrome_browser_and_an_open_network(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.delenv(chrome_browser.CHROME_BROWSER_CDP_URL_ENV, raising=False)
@@ -553,11 +553,10 @@ async def test_mac_chrome_eligibility_needs_no_host_chrome_chrome_browser_and_an
         for sandbox in _RESTRICTED_SANDBOXES:
             assert await mac_chrome_eligible(client, _spec(sandbox)) is False
         assert await mac_chrome_eligible(client, _spec(), harness="pi-native") is False
-        # The host's own Chrome drives the tools instead.
-        _host_owns_chrome(monkeypatch, tmp_path / "state.json")
-        assert await mac_chrome_eligible(client, _spec()) is False
         assert requests == []
-    monkeypatch.delenv(chrome_browser.CHROME_BROWSER_CDP_URL_ENV)
+        # Asked only once host routing wasn't taken, so a host that owns a Chrome qualifies.
+        _host_owns_chrome(monkeypatch, tmp_path / "state.json")
+        assert await mac_chrome_eligible(client, _spec()) is True
     for features in ({"chrome_browser": False}, {"chrome_browser_agent_tools": True}, {}):
         async with _info_client(features, requests) as client:
             assert await mac_chrome_eligible(client, _spec()) is False
@@ -611,9 +610,7 @@ async def test_a_desktop_browser_action_carries_the_mac_chrome_stamp(
     assert bodies == [expected]
 
 
-async def test_a_restricted_agent_or_a_host_chrome_sends_no_stamp(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+async def test_a_restricted_agent_sends_no_stamp(monkeypatch: pytest.MonkeyPatch) -> None:
     from omnigent.runner.tool_dispatch import execute_tool
 
     monkeypatch.delenv(chrome_browser.CHROME_BROWSER_CDP_URL_ENV, raising=False)
@@ -627,17 +624,64 @@ async def test_a_restricted_agent_or_a_host_chrome_sends_no_stamp(
             agent_spec=_spec(OSEnvSandboxSpec(type="linux_bwrap", allow_network=False)),
             conversation_id="session-a",
         )
-        # With host Chrome owned but its agent tools off, actions use the desktop unstamped.
-        _host_owns_chrome(monkeypatch, tmp_path / "state.json")
-        await execute_tool(
-            tool_name="browser_snapshot",
-            arguments="{}",
+
+    assert bodies == [{"action": "snapshot", "args": {}}]
+
+
+@pytest.mark.parametrize(("agent_tools", "stamped"), [(True, False), (False, True)])
+async def test_a_host_owned_chrome_rules_out_mac_chrome_only_while_agents_drive_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, agent_tools: bool, stamped: bool
+) -> None:
+    chrome = _AgentChrome()
+    await _dispatch_with(monkeypatch, tmp_path, chrome)
+    server = _Server()
+    server.features["chrome_browser_agent_tools"] = agent_tools
+    async with httpx.AsyncClient(
+        base_url="http://server", transport=httpx.MockTransport(server.respond)
+    ) as client:
+        await _execute_browser_tool(
+            "browser_screenshot",
+            {},
             server_client=client,
-            agent_spec=_spec(),
             conversation_id="session-a",
+            agent_spec=_spec(),
         )
 
-    assert bodies == [{"action": "snapshot", "args": {}}] * 2
+    if stamped:
+        # Host routing wasn't taken: the desktop gets it, stamped for the owner's Mac Chrome.
+        assert server.relayed_bodies == [
+            {"action": "screenshot", "args": {}, "mac_chrome_eligible": True}
+        ]
+    else:
+        # The host's Chrome took it; nothing reached the desktop.
+        assert server.relayed_bodies == []
+        assert chrome.connections
+
+
+async def test_a_live_flip_of_chrome_browser_reaches_the_stamp(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(chrome_browser.CHROME_BROWSER_CDP_URL_ENV, raising=False)
+    monkeypatch.delenv(CHROME_BROWSER_STATE_FILE_ENV, raising=False)
+    monkeypatch.setattr(chrome_browser_agent_routing, "_LIVE_RECHECK_S", 0.05)
+    features = {"chrome_browser": False}
+    requests: list[str] = []
+
+    async def heard_within(expected: bool, timeout_s: float = 5.0) -> bool:
+        deadline = asyncio.get_running_loop().time() + timeout_s
+        while await mac_chrome_eligible(client, _spec()) is not expected:
+            if asyncio.get_running_loop().time() > deadline:
+                return False
+            await asyncio.sleep(0.02)
+        return True
+
+    async with _info_client(features, requests) as client:
+        assert await mac_chrome_eligible(client, _spec()) is False
+        # No message or reconnect tells the runner; the off answer just ages out.
+        features["chrome_browser"] = True
+        assert await heard_within(True)
+        features["chrome_browser"] = False
+        assert await heard_within(False)
 
 
 async def test_a_host_that_turned_its_chrome_off_keeps_agents_off_it(
@@ -1889,6 +1933,7 @@ class _Server:
         self.features = {"chrome_browser": True, "chrome_browser_agent_tools": True}
         self.labels: dict[str, str] | None = {"omnigent.browser_agent_tools": "on"}
         self.relayed: list[str] = []
+        self.relayed_bodies: list[dict[str, Any]] = []
 
     def respond(self, request: httpx.Request) -> httpx.Response:
         if request.url.path == "/v1/info":
@@ -1898,6 +1943,8 @@ class _Server:
                 return httpx.Response(503)
             return httpx.Response(200, json={"labels": self.labels})
         self.relayed.append(request.url.path)
+        if request.url.path.endswith("/browser/action_request"):
+            self.relayed_bodies.append(json.loads(request.content))
         return httpx.Response(200, json={"ok": True, "from": "desktop"})
 
 

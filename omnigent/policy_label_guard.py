@@ -1,17 +1,18 @@
-"""Session labels only the server writes, which agent bundles and policies may not touch."""
+"""The session labels agent bundles and policies may not declare, seed or write.
+
+Not the full list of server-owned labels: the session routes refuse client writes to
+those separately (``_reject_server_reserved_label_seed``).
+"""
 
 from collections.abc import Iterable
 
+from omnigent.chrome_browser_desktop_binding import CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.session_level_cap import reject_level_cap_labels
 
-# The one desktop device whose Mac Chrome may run a session's agent browser actions,
-# written only by the session owner through the Chrome browser's desktop binding route.
-CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY = "omnigent.chrome_browser.desktop_device"
 
-
-def reject_policy_reserved_labels(keys: Iterable[str]) -> None:
-    """Refuse a bundle's label declarations or a policy's label writes to server-owned keys."""
+def reject_policy_label_writes(keys: Iterable[str]) -> None:
+    """Refuse a bundle's label declarations or a policy's label writes to these keys."""
     present = set(keys)
     reject_level_cap_labels(present)
     if CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY in present:

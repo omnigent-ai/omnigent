@@ -135,6 +135,7 @@ async def server_features_all_on(
     keep_last_on_failure: bool = True,
     retry_failed_after_s: float | None = None,
     recheck_on_after_s: float | None = None,
+    recheck_off_after_s: float | None = None,
 ) -> bool:
     """
     Whether the server turns all of *features* on; see :func:`server_feature_enabled`.
@@ -142,8 +143,10 @@ async def server_features_all_on(
     :param retry_failed_after_s: After a read fails, keep that answer this long
         instead of reading again on every call; ``None`` reads again at once.
     :param recheck_on_after_s: While they're all on, read again once the answer is
-        this old, so a server that turns one off live is heard; an off answer is
-        never read again until reconnect. ``None`` keeps an on answer too.
+        this old, so a server that turns one off live is heard. ``None`` keeps an
+        on answer until reconnect.
+    :param recheck_off_after_s: The same for an answer that isn't all on, so a
+        server that turns them on live is heard; ``None`` keeps it until reconnect.
     """
     keep = keep_last_on_failure
     if server_client is None:
@@ -155,10 +158,12 @@ async def server_features_all_on(
         if retry_failed_after_s is not None and cached.failed_at is not None:
             if now - cached.failed_at < retry_failed_after_s:
                 return keep and on
-        elif not cached.stale and not (
-            on and recheck_on_after_s is not None and now - cached.fetched_at >= recheck_on_after_s
-        ):
-            return on
+        else:
+            max_age = recheck_on_after_s if on else recheck_off_after_s
+            if not cached.stale and not (
+                max_age is not None and now - cached.fetched_at >= max_age
+            ):
+                return on
     epoch = _info_epochs.get(server_client, 0)
     try:
         response = await read_server_info_response(server_client)

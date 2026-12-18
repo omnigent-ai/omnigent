@@ -15,13 +15,17 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field
 
+from omnigent.chrome_browser_desktop_binding import bound_device_id, new_desktop_binding
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import LEVEL_OWNER, AuthProvider
 from omnigent.server.routes._agent_origin import is_agent_connection
 from omnigent.server.routes._auth_helpers import is_session_owner, require_access, require_user
 from omnigent.server.routes.chrome_browser_setup import require_chrome_browser
 from omnigent.stores import ConversationStore
-from omnigent.stores.conversation_store import CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY
+from omnigent.stores.conversation_store import (
+    CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,
+    Conversation,
+)
 from omnigent.stores.permission_store import PermissionStore
 
 # A desktop's own opaque id, e.g. a UUID it minted on first launch.
@@ -52,15 +56,15 @@ def create_chrome_browser_desktop_router(
     """
     router = APIRouter(dependencies=[Depends(require_chrome_browser)])
 
-    async def owned_binding(request: Request, session_id: str) -> str | None:
+    async def owned_session(
+        request: Request, session_id: str, *, label_keys: tuple[str, ...]
+    ) -> Conversation:
         user_id = require_user(request, auth_provider)
         await require_access(
             user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
         )
         conversation = await asyncio.to_thread(
-            conversation_store.get_conversation,
-            session_id,
-            label_keys=(CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,),
+            conversation_store.get_conversation, session_id, label_keys=label_keys
         )
         if conversation is None:
             raise OmnigentError("Conversation not found", code=ErrorCode.NOT_FOUND)
@@ -76,21 +80,28 @@ def create_chrome_browser_desktop_router(
                 "Only the session's owner can choose the desktop its Chrome browser runs on",
                 code=ErrorCode.FORBIDDEN,
             )
-        return conversation.labels.get(CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY)
+        return conversation
 
     @router.get("/sessions/{session_id}/resources/chrome_browser/desktop")
     async def get_chrome_browser_desktop(
         request: Request, session_id: str
     ) -> ChromeBrowserDesktopBinding:
         """The desktop device this session's Chrome browser is bound to, if any."""
-        return ChromeBrowserDesktopBinding(device_id=await owned_binding(request, session_id))
+        conversation = await owned_session(
+            request, session_id, label_keys=(CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,)
+        )
+        return ChromeBrowserDesktopBinding(
+            device_id=bound_device_id(
+                conversation.labels.get(CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY)
+            )
+        )
 
     @router.put("/sessions/{session_id}/resources/chrome_browser/desktop")
     async def put_chrome_browser_desktop(
         request: Request, session_id: str, body: ChromeBrowserDesktopBinding
     ) -> ChromeBrowserDesktopBinding:
         """Bind this session's Chrome browser to one desktop device, or unbind it with ``null``."""
-        await owned_binding(request, session_id)
+        await owned_session(request, session_id, label_keys=())
         # The owner picks the device; an agent acting as them could steer its actions away.
         if is_agent_connection(request):
             raise OmnigentError(
@@ -107,7 +118,7 @@ def create_chrome_browser_desktop_router(
             await asyncio.to_thread(
                 conversation_store.set_labels,
                 session_id,
-                {CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY: body.device_id},
+                {CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY: new_desktop_binding(body.device_id)},
             )
         return body
 

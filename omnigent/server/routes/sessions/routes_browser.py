@@ -10,8 +10,9 @@ start over embedded claims; after it, they take the action as before.
 from __future__ import annotations
 
 import asyncio
-import contextlib
+import logging
 import secrets
+from enum import StrEnum
 from typing import Any, Literal
 
 from fastapi import (
@@ -20,6 +21,7 @@ from fastapi import (
 )
 from pydantic import BaseModel
 
+from omnigent.chrome_browser_desktop_binding import bound_device_id
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runtime import (
     session_stream,
@@ -71,6 +73,19 @@ from omnigent.stores import ConversationStore
 from omnigent.stores.conversation_store import CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY
 from omnigent.stores.permission_store import PermissionStore
 
+_logger = logging.getLogger(__name__)
+
+
+class MacChromeRefusal(StrEnum):
+    """Why a ``mac_chrome`` claim was refused, sent as the claim's ``refused``."""
+
+    TURNED_OFF = "turned_off"
+    NOT_OWNER = "not_owner"
+    NOT_ELIGIBLE = "not_eligible"
+    NOT_BOUND = "not_bound"
+    WRONG_DEVICE = "wrong_device"
+    BINDING_CHANGED = "binding_changed"
+
 
 class BrowserActionClaimRequest(BaseModel):
     """Optional body of a claim; an empty one claims for the embedded browser."""
@@ -78,6 +93,9 @@ class BrowserActionClaimRequest(BaseModel):
     executor: Literal["embedded", "mac_chrome"] = "embedded"
     device_id: str | None = None
     """The claiming desktop's device id, required for ``mac_chrome``."""
+    decline: bool = False
+    """With ``mac_chrome``: the bound device won't run this action, so embedded
+    claims stop waiting for it at once. Takes no lease."""
 
 
 def _mac_chrome_on(request: Request) -> bool:
@@ -146,7 +164,7 @@ def register_browser_routes(
         if not isinstance(args, dict):
             args = {}
         mac_chrome = False
-        bound_device = None
+        binding = None
         if body.get("mac_chrome_eligible") is True and _mac_chrome_on(request):
             conversation = await asyncio.to_thread(
                 conversation_store.get_conversation,
@@ -165,7 +183,12 @@ def register_browser_routes(
                 permission_store=permission_store,
             )
             if mac_chrome and conversation is not None:
-                bound_device = conversation.labels.get(CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY)
+                binding = conversation.labels.get(CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY)
+            else:
+                _logger.info(
+                    "Ignoring mac_chrome_eligible on session %s: not from its own runner",
+                    session_id,
+                )
 
         action_id = f"baction_{secrets.token_hex(16)}"
         future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
@@ -175,11 +198,13 @@ def register_browser_routes(
         _browser_action_owners[action_id] = session_id
         from omnigent.server.routes import sessions as _sessions_facade
 
+        bound_device = bound_device_id(binding)
         if mac_chrome:
             head_start_over = asyncio.Event()
             if bound_device is None:
                 head_start_over.set()
             _browser_action_mac_chrome[action_id] = _BrowserMacChromeAction(
+                binding=binding,
                 bound_device=bound_device,
                 head_start_over=head_start_over,
                 head_start_ends_at=asyncio.get_running_loop().time()
@@ -256,16 +281,17 @@ def register_browser_routes(
         else ``{"claimed": false}``.
 
         A ``mac_chrome`` claim is refused, without taking the lease, unless
-        ``chrome_browser`` is on, the caller owns the session (no admin bypass), the session's runner marked the
-        action eligible, and ``device_id`` is the device the session was bound
-        to when the action was issued and still is. A refusal names its reason
-        in ``refused``: ``turned_off``, ``not_owner``, ``not_eligible``,
-        ``not_bound``, ``wrong_device`` or ``binding_changed``.
+        ``chrome_browser`` is on, the caller owns the session (no admin bypass),
+        the session's runner marked the action eligible, and ``device_id`` is the device the session was bound
+        to when the action was issued and still is. A refusal names its
+        :class:`MacChromeRefusal` in ``refused``.
 
         An embedded claim on an eligible, bound action first waits up to
         ``_BROWSER_ACTION_MAC_CHROME_HEAD_START_S`` for the bound device, which
-        ends early when that device claims or is refused. Other embedded claims
-        don't wait.
+        ends early when that device claims, is refused, or declines with
+        ``{"executor": "mac_chrome", "device_id": ..., "decline": true}``
+        (answered ``{"claimed": false, "declined": true}``). Other embedded
+        claims don't wait.
 
         :param request: The inbound request, used for identity extraction.
         :param session_id: Session/conversation identifier, e.g.
@@ -274,7 +300,8 @@ def register_browser_routes(
         :param body: Which executor claims, ``embedded`` when omitted.
         :returns: ``{"claimed": true, "claim_token": <str>}`` to the winner,
             ``{"claimed": false}`` to losers or for an unknown/expired action,
-            plus ``refused`` for a refused ``mac_chrome`` claim.
+            plus ``refused`` for a refused ``mac_chrome`` claim or ``declined``
+            for a decline.
         :raises OmnigentError: 404 if no session exists.
         """
         user_id = _get_user_id(request, auth_provider)
@@ -284,17 +311,19 @@ def register_browser_routes(
         claim = body or BrowserActionClaimRequest()
         if claim.executor == "mac_chrome":
             refusal = await mac_chrome_refusal(request, user_id, session_id, action_id, claim)
-            if refusal is not None:
+            if refusal is not None or claim.decline:
                 mac_action = _mac_chrome_action(session_id, action_id)
-                # The bound device can't take it, so embedded claims needn't wait for it.
+                # The bound device won't take it, so embedded claims needn't wait for it.
                 # A non-owner naming that device can't end its head start.
                 if (
                     mac_action is not None
                     and claim.device_id == mac_action.bound_device
-                    and refusal.get("refused") != "not_owner"
+                    and refusal is not MacChromeRefusal.NOT_OWNER
                 ):
                     mac_action.head_start_over.set()
-                return refusal
+                if refusal is not None:
+                    return {"claimed": False, "refused": refusal.value}
+                return {"claimed": False, "declined": True}
         else:
             mac_action = _mac_chrome_action(session_id, action_id)
             remaining = (
@@ -303,8 +332,17 @@ def register_browser_routes(
                 else 0.0
             )
             if mac_action is not None and remaining > 0:
-                with contextlib.suppress(TimeoutError):
+                try:
                     await asyncio.wait_for(mac_action.head_start_over.wait(), remaining)
+                except TimeoutError:
+                    # A bound desktop that never answers (closed, or a stale binding)
+                    # costs every embedded claim the whole head start.
+                    _logger.info(
+                        "Browser action %s on session %s: the bound desktop didn't claim "
+                        "within its head start; embedded claims may take it",
+                        action_id,
+                        session_id,
+                    )
         # Unknown / already-resolved action: nothing to claim. Checked after any
         # await, so a lease is never taken on an action already cleaned up.
         if _browser_action_owners.get(action_id) != session_id:
@@ -335,15 +373,16 @@ def register_browser_routes(
         session_id: str,
         action_id: str,
         claim: BrowserActionClaimRequest,
-    ) -> dict[str, Any] | None:
+    ) -> MacChromeRefusal | None:
         """Why this ``mac_chrome`` claim can't take the lease; ``None`` when it may.
 
-        The live binding is the last thing read: the checks after it run in the same
-        tick as the caller's lease, so an unbind or rebind that finished before the
-        read always refuses the old device.
+        ``None`` too for an unknown or finished action, which the caller answers like
+        any claim. The live binding is the last thing read: the checks after it run in
+        the same tick as the caller's lease, so an unbind or rebind that finished
+        before the read always refuses the old device.
         """
         if not _mac_chrome_on(request):
-            return {"claimed": False, "refused": "turned_off"}
+            return MacChromeRefusal.TURNED_OFF
         conversation = await asyncio.to_thread(
             conversation_store.get_conversation, session_id, label_keys=()
         )
@@ -355,7 +394,7 @@ def register_browser_routes(
             auth_provider=auth_provider,
             permission_store=permission_store,
         ):
-            return {"claimed": False, "refused": "not_owner"}
+            return MacChromeRefusal.NOT_OWNER
         live_binding = (
             await asyncio.to_thread(
                 conversation_store.get_labels,
@@ -365,17 +404,18 @@ def register_browser_routes(
         ).get(CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY)
         # No await from here to the caller's lease.
         if _browser_action_owners.get(action_id) != session_id:
-            return {"claimed": False}
+            return None
         mac_action = _browser_action_mac_chrome.get(action_id)
         if mac_action is None:
-            return {"claimed": False, "refused": "not_eligible"}
+            return MacChromeRefusal.NOT_ELIGIBLE
         if mac_action.bound_device is None:
-            return {"claimed": False, "refused": "not_bound"}
+            return MacChromeRefusal.NOT_BOUND
         if claim.device_id != mac_action.bound_device:
-            return {"claimed": False, "refused": "wrong_device"}
-        # An unbind or rebind since the action was issued revokes the old device.
-        if live_binding != claim.device_id:
-            return {"claimed": False, "refused": "binding_changed"}
+            return MacChromeRefusal.WRONG_DEVICE
+        # Any unbind or rebind since the action was issued revokes it, even one back to
+        # the same device: each bind writes a new generation.
+        if live_binding != mac_action.binding:
+            return MacChromeRefusal.BINDING_CHANGED
         return None
 
     @router.post(

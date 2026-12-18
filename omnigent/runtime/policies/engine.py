@@ -22,7 +22,7 @@ from omnigent.policies.base import Policy
 from omnigent.policies.function import FunctionPolicy
 from omnigent.policies.schema import AUTOMATIC_RUNTIME_STATE_KEYS, is_reserved_state_key
 from omnigent.policies.types import INITIAL_USAGE, EvaluationContext, PolicyResult
-from omnigent.server_owned_labels import reject_policy_reserved_labels
+from omnigent.policy_label_guard import reject_policy_label_writes
 from omnigent.spec.types import (
     DEFAULT_ASK_TIMEOUT,
     LabelDef,
@@ -555,7 +555,7 @@ class PolicyEngine:
             cache on this engine and the persistent row in
             ``conversation_labels`` in one UPSERT transaction.
         """
-        reject_policy_reserved_labels(set_labels)
+        reject_policy_label_writes(set_labels)
         if not set_labels:
             return
         filtered = self._filter_schema_valid(set_labels)

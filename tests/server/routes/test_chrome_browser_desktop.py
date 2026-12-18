@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import threading
 import time
 from collections.abc import AsyncIterator
@@ -194,10 +195,8 @@ async def test_only_the_owner_reaches_the_binding(
     assert (await auth_client.get(path, headers=headers)).status_code == status
     put = await auth_client.put(path, json={"device_id": "device-2"}, headers=headers)
     assert put.status_code == status
-    labels = SqlAlchemyConversationStore(db_uri).get_labels(
-        session_id, (CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,)
-    )
-    assert labels == {CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY: "device-1"}
+    still = await auth_client.get(path, headers=_OWNER)
+    assert still.json() == {"device_id": "device-1"}
 
 
 @pytest.mark.parametrize("features", [(), (Feature.CHROME_BROWSER_AGENT_TOOLS,)])
@@ -318,12 +317,17 @@ async def test_the_session_runner_makes_an_eligible_bound_action(
     ],
 )
 async def test_a_stamp_from_anyone_but_the_session_runner_is_not_eligible(
-    auth_client: httpx.AsyncClient, session_id: str, headers: dict[str, str]
+    auth_client: httpx.AsyncClient,
+    session_id: str,
+    headers: dict[str, str],
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     await _bind(auth_client, session_id, "device-1")
+    caplog.set_level(logging.INFO, logger=routes_browser.__name__)
     request_task, event = await _park(auth_client, session_id, headers=headers)
     try:
         assert event is not None
+        assert "Ignoring mac_chrome_eligible" in caplog.text
         assert event["mac_chrome_eligible"] is False
         assert event["bound_device"] is None
         refused = await _claim(auth_client, session_id, event["action_id"], body=_MAC_CHROME)
@@ -464,18 +468,29 @@ async def test_a_binding_made_after_the_action_does_not_count(
         await _abandon(request_task)
 
 
-@pytest.mark.parametrize("new_binding", [None, "device-2"])
+@pytest.mark.parametrize(
+    "rebinds",
+    [
+        pytest.param([None], id="unbind"),
+        pytest.param(["device-2"], id="rebind"),
+        pytest.param([None, "device-1"], id="unbind-then-same-device"),
+        pytest.param(["device-2", "device-1"], id="away-and-back"),
+        pytest.param(["device-1"], id="same-device-again"),
+    ],
+)
 async def test_unbinding_or_rebinding_revokes_a_pending_action(
     auth_client: httpx.AsyncClient,
     bound_action: tuple[str, dict[str, Any]],
-    new_binding: str | None,
+    rebinds: list[str | None],
 ) -> None:
     session, event = bound_action
-    await _bind(auth_client, session, new_binding)
+    for device_id in rebinds:
+        await _bind(auth_client, session, device_id)
 
     old = await _claim(auth_client, session, event["action_id"], body=_MAC_CHROME)
     assert old == {"claimed": False, "refused": "binding_changed"}
-    if new_binding is not None:
+    new_binding = rebinds[-1]
+    if new_binding not in (None, "device-1"):
         # The action was issued for device-1, so the new device can't take it either.
         new = await _claim(
             auth_client,
@@ -591,18 +606,87 @@ async def test_an_embedded_claim_takes_the_action_after_the_head_start(
     auth_client: httpx.AsyncClient,
     session_id: str,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     monkeypatch.setattr(sessions_routes, "_BROWSER_ACTION_MAC_CHROME_HEAD_START_S", 0.2)
+    caplog.set_level(logging.INFO, logger=routes_browser.__name__)
+    await _bind(auth_client, session_id, "device-1")
+    request_task, event = await _park(auth_client, session_id)
+    try:
+        assert event is not None
+        mac_action = sessions_routes._browser_action_mac_chrome[event["action_id"]]
+        claim = await _claim(auth_client, session_id, event["action_id"], headers=_EDITOR)
+        assert claim["claimed"] is True
+        assert asyncio.get_running_loop().time() >= mac_action.head_start_ends_at
+        assert "didn't claim within its head start" in caplog.text
+        late = await _claim(auth_client, session_id, event["action_id"], body=_MAC_CHROME)
+        assert late == {"claimed": False}
+    finally:
+        await _abandon(request_task)
+
+
+@pytest.mark.parametrize(
+    ("headers", "body", "answer", "ends_head_start"),
+    [
+        pytest.param(
+            _OWNER,
+            {**_MAC_CHROME, "decline": True},
+            {"claimed": False, "declined": True},
+            True,
+            id="bound-device",
+        ),
+        pytest.param(
+            _OWNER,
+            {"executor": "mac_chrome", "device_id": "device-2", "decline": True},
+            {"claimed": False, "refused": "wrong_device"},
+            False,
+            id="another-device",
+        ),
+        pytest.param(
+            _EDITOR,
+            {**_MAC_CHROME, "decline": True},
+            {"claimed": False, "refused": "not_owner"},
+            False,
+            id="non-owner",
+        ),
+    ],
+)
+async def test_only_the_bound_device_can_decline_and_end_the_head_start(
+    auth_client: httpx.AsyncClient,
+    bound_action: tuple[str, dict[str, Any]],
+    headers: dict[str, str],
+    body: dict[str, Any],
+    answer: dict[str, Any],
+    ends_head_start: bool,
+) -> None:
+    session, event = bound_action
+    mac_action = sessions_routes._browser_action_mac_chrome[event["action_id"]]
+
+    declined = await _claim(auth_client, session, event["action_id"], headers=headers, body=body)
+    assert declined == answer
+    assert mac_action.head_start_over.is_set() is ends_head_start
+    # A decline takes no lease, so the action still goes to whoever claims next.
+    assert event["action_id"] not in sessions_routes._browser_action_claims
+
+
+async def test_a_declined_action_goes_to_the_embedded_browser_at_once(
+    auth_client: httpx.AsyncClient,
+    session_id: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sessions_routes, "_BROWSER_ACTION_MAC_CHROME_HEAD_START_S", 5.0)
     await _bind(auth_client, session_id, "device-1")
     request_task, event = await _park(auth_client, session_id)
     try:
         assert event is not None
         started = time.monotonic()
-        claim = await _claim(auth_client, session_id, event["action_id"], headers=_EDITOR)
-        assert claim["claimed"] is True
-        assert time.monotonic() - started >= 0.15
-        late = await _claim(auth_client, session_id, event["action_id"], body=_MAC_CHROME)
-        assert late == {"claimed": False}
+        declined = await _claim(
+            auth_client, session_id, event["action_id"], body={**_MAC_CHROME, "decline": True}
+        )
+        assert declined == {"claimed": False, "declined": True}
+        embedded = await _claim(auth_client, session_id, event["action_id"])
+        assert embedded["claimed"] is True
+        assert time.monotonic() - started < 2.0
     finally:
         await _abandon(request_task)
 

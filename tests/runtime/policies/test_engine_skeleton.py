@@ -129,7 +129,7 @@ def test_apply_label_writes_refuses_the_desktop_chrome_binding(
 ) -> None:
     """Only the session's owner binds its Chrome browser to a desktop, never a policy."""
     from omnigent.errors import OmnigentError
-    from omnigent.server_owned_labels import CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY
+    from omnigent.policy_label_guard import CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY
 
     with pytest.raises(OmnigentError, match="server-internal"):
         engine.apply_label_writes({CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY: "device-1"})
