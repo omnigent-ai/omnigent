@@ -347,6 +347,30 @@ class StartupLease:
             ),
         )
 
+    async def defer_timer_firing(self, retry_at: int, *, error: str, error_code: str) -> None:
+        """Return this timer firing unsent, due again at *retry_at* on the same host.
+
+        The run records ``skipped`` with *error_code*, or ``timer_cancelled`` when the timer
+        was cancelled first, which leaves nothing to claim.
+
+        :param retry_at: When the timer is due again, as a Unix time.
+        :param error: Why the firing went unsent.
+        :param error_code: Its code, e.g. ``"owner_identity_unavailable"``.
+        :raises StartupLeaseLost: If the run's lease no longer matches.
+        """
+        finished_at = self._now()
+        await self._write(
+            lambda: self._store.defer_timer_firing(
+                self.run, now=self._now, retry_at=retry_at, error=error, error_code=error_code
+            ),
+            committed=lambda _previous: self._log_startup_ended(
+                "skipped",
+                error_code=self.run.error_code,
+                failure_stage=None,
+                finished_at=finished_at,
+            ),
+        )
+
     def _log_startup_ended(
         self, status: str, *, error_code: str | None, failure_stage: str | None, finished_at: float
     ) -> None:
