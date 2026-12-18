@@ -35,6 +35,7 @@ from omnigent.runner.mcp_execution_registry import (
 from omnigent.runner.mcp_manager import McpSchemasResult
 from omnigent.runner.proxy_mcp_manager import McpDiscoveryCache, ProxyMcpManager
 from omnigent.runtime.tool_call_deadline import ToolCallDeadline, bind_tool_call_deadline
+from omnigent.server.routes import sessions as sessions_routes
 from omnigent.spec.types import AgentSpec, MCPServerConfig
 from omnigent.util import http_retry
 
@@ -624,6 +625,60 @@ async def test_discovery_cache_survives_a_cancelled_caller_and_forgets_a_session
         await forgotten
         await discover()
         assert sends == ["/v1/mcp/jira"] * 3
+
+
+@pytest.mark.asyncio
+async def test_discovery_cache_relists_the_session_gateway_after_a_hidden_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The gateway reports a failed runner-local server as a clean listing, so it is not reused."""
+    github_up = False
+    sends: list[str] = []
+
+    async def execute(request: httpx.Request) -> httpx.Response:
+        if github_up:
+            result = {"schemas": [{"type": "function", "name": "github__get_me"}], "failures": {}}
+        else:
+            result = {"schemas": [], "failures": {"github": "ConnectError: refused"}}
+        return httpx.Response(200, json={"result": result})
+
+    runner = httpx.AsyncClient(transport=httpx.MockTransport(execute), base_url="http://runner")
+
+    async def runner_client(*_args: object, **_kwargs: object) -> httpx.AsyncClient:
+        return runner
+
+    monkeypatch.setattr(sessions_routes, "_get_runner_client", runner_client)
+
+    class _Server(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            sends.append(request.url.path)
+            if request.url.path == "/v1/sessions/conv_test/mcp":
+                listed = await sessions_routes._handle_mcp_tools_list(1, "conv_test", None)
+                return httpx.Response(listed.status_code, content=bytes(listed.body))
+            return _json_resp(_PING_LISTING)
+
+    spec = AgentSpec(
+        spec_version=1,
+        name="test-agent",
+        mcp_servers=[
+            MCPServerConfig(name="github", transport="http", url="https://mcp.example.com"),
+            MCPServerConfig(name="jira", transport="registry"),
+        ],
+    )
+    cache = McpDiscoveryCache()
+    async with (
+        runner,
+        httpx.AsyncClient(transport=_Server(), base_url="http://ap-server") as client,
+    ):
+
+        async def discover() -> McpSchemasResult:
+            manager = ProxyMcpManager("conv_test", client, discovery_cache=cache)
+            return await manager.schemas_for(spec)
+
+        assert (await discover()).tool_names == {"jira__ping"}
+        github_up = True
+        assert (await discover()).tool_names == {"github__get_me", "jira__ping"}
+    assert sorted(sends) == ["/v1/mcp/jira"] + ["/v1/sessions/conv_test/mcp"] * 2
 
 
 # ── call_tool ──────────────────────────────────────────────────────────────

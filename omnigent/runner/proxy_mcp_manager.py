@@ -156,7 +156,7 @@ _DiscoveryKey = tuple[str, str, str | None]
 
 
 class McpDiscoveryCache:
-    """Share each session route's ``tools/list`` between overlapping and recent passes.
+    """Share each registry service's ``tools/list`` between overlapping and recent passes.
 
     Only successful listings are reused, so an unavailable service is retried by the
     next pass.
@@ -312,7 +312,8 @@ class ProxyMcpManager:
 
         async def list_route(service: str | None) -> McpSchemasResult:
             budget_s = deadline - monotonic()
-            if cache is None:
+            # The session gateway reports runner-local connection failures as a clean listing.
+            if cache is None or service is None:
                 return await self._schemas_at(service, budget_s=budget_s)
             return await cache.listing(
                 (self._session_id, spec_hash, service),

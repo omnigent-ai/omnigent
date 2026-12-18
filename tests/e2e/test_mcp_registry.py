@@ -438,6 +438,13 @@ def delivered_at(mock_url: str, marker: str, timeout_s: float = 120.0) -> float:
     raise AssertionError(f"Claude Code never sent {marker!r} to the model")
 
 
+def advertised_services(mock_url: str, marker: str, services: list[str]) -> list[str]:
+    requests = httpx.get(f"{mock_url}/mock/requests", trust_env=False, timeout=5).json()
+    turn = [json.dumps(body) for body in requests["requests"] if marker in json.dumps(body)]
+    # Claude Code names MCP tools in its deferred-tool list rather than in ``tools``.
+    return [name for name in services if any(f"{name}__{name}_ping" in body for body in turn)]
+
+
 def listing_counts(upstreams: dict[str, str], since: float, until: float) -> dict[str, dict]:
     counts = {}
     for name, url in upstreams.items():
@@ -480,6 +487,11 @@ def test_claude_native_first_message_waits_for_one_registry_discovery(
             "session_id": session_id,
             "sent_to_delivered_s": round(reached_model_at - sent_at, 2),
             "single_slow_listing_s": single_listing_s,
-            "listings_since_create": listing_counts(upstreams, created_at, reached_model_at),
+            "listings_since_create": listing_counts(upstreams, created_at, time.time()),
+            "advertised": advertised_services(mock_llm_server_url, marker, sorted(upstreams)),
         }
         assert reached_model_at - sent_at < 2 * single_listing_s, json.dumps(observed)
+        assert observed["advertised"] == sorted(upstreams), json.dumps(observed)
+        # Launch lists once; the first turn's agent revision resets session caches once.
+        for counts in observed["listings_since_create"].values():
+            assert counts["tools/list"] <= 2, json.dumps(observed)
