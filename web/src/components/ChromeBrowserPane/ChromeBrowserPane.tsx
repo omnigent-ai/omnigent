@@ -631,6 +631,7 @@ export function ChromeBrowserPane({
     setOnMacChrome(false);
     setCanTakeOver(false);
     setMacStalled(false);
+    setMacConsent(null);
     transportRef.current = "host";
     typedUrlRef.current = null;
     shownSinceTypedRef.current = new Set();
@@ -1433,7 +1434,9 @@ export function ChromeBrowserPane({
       .then((answer) => {
         if (sessionRef.current === session) setMacConsent(answer);
       })
-      .catch(() => setMacConsent(null));
+      .catch(() => {
+        if (sessionRef.current === session) setMacConsent(null);
+      });
   };
 
   // A revoke forgets the answer, so the agent's next action asks; "ask" asks again now.

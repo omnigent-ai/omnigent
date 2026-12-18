@@ -92,9 +92,8 @@ const MODIFIER_SHIFT = 8;
 // Headless Chrome on macOS runs no editing commands for Cmd and Option chords; name them.
 const MAC_EDITING_COMMANDS = {
   [MODIFIER_META]: {
+    // No cut or copy: headless Chrome's clipboard isn't the Mac's, so the text would be lost.
     a: "selectAll",
-    x: "cut",
-    c: "copy",
     z: "undo",
     ArrowLeft: "moveToBeginningOfLine",
     ArrowRight: "moveToEndOfLine",

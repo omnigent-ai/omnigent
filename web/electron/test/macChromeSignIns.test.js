@@ -221,8 +221,9 @@ describe("macChromeSignIns copy", { skip: !hasSqlite3 }, () => {
     }
   });
 
-  it("waits for the sign-in window to close before copying", async () => {
+  it("waits for the sign-in window to close before copying, without asking the Keychain", async () => {
     const root = everydayChrome([[".example.com", "A", "a", true]]);
+    let askedKeychain = false;
     try {
       const result = await copySignInsToMacChrome({
         domains: ["example.com"],
@@ -230,10 +231,14 @@ describe("macChromeSignIns copy", { skip: !hasSqlite3 }, () => {
           throw Object.assign(new Error("Signing in"), { reason: "signing_in" });
         },
         rootDir: root,
-        readPassword: async () => PASSWORD,
+        readPassword: async () => {
+          askedKeychain = true;
+          return PASSWORD;
+        },
       });
       assert.equal(result.status, "busy");
       assert.match(result.error, /Finish signing in/);
+      assert.equal(askedKeychain, false);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
