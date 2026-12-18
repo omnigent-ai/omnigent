@@ -65,7 +65,8 @@ from omnigent.factory.asks import ASK_EVENT, needs_human
 from omnigent.factory.assignees import ASSIGNEE_LABEL, assigned_identity
 from omnigent.factory.background import (
     BackgroundScopeUnavailableError,
-    OwnsProject,
+    OwnedProjects,
+    ResolveProjects,
     project_background_scope,
 )
 from omnigent.factory.board_scan import SYSTEM_ACTOR, BoardScan
@@ -383,7 +384,7 @@ class FactoryNotifications:
     :param runtime: The server's Factory runtime.
     :param deliver: Hands a turn to a session.
     :param owner_scope: Binds an owner for request pushes and BoardScan.
-    :param owns_project: Local ownership predicate, checked once per project per tick.
+    :param owned_projects: Resolve ownership once per distinct project each tick.
     :param batch_writes_enabled: Whether compatible readers permit new digest reservations.
     """
 
@@ -398,7 +399,7 @@ class FactoryNotifications:
         background_enabled: Callable[[], bool] = lambda: True,
         clock: Callable[[], float] = time.time,
         monotonic: Callable[[], float] = time.monotonic,
-        owns_project: OwnsProject | None = None,
+        owned_projects: OwnedProjects | None = None,
         elect_scanner: Callable[[], bool] = lambda: False,
         batch_writes_enabled: Callable[[], bool] = lambda: False,
         github_credential: Callable[[str | None], Awaitable[tuple[str, str | None]]] | None = None,
@@ -408,7 +409,7 @@ class FactoryNotifications:
         self._owner_scope = owner_scope
         self._clock = clock
         self._monotonic = monotonic
-        self._owns_project = owns_project
+        self._owned_projects = owned_projects
         self._elect_scanner = elect_scanner
         self._holder = uuid.uuid4().hex
         self._lease_until = 0.0
@@ -449,7 +450,7 @@ class FactoryNotifications:
     def start(self, *, turn_end_enabled: Callable[[], bool]) -> None:
         """Recover pending work; *turn_end_enabled* is Factory's deployment-wide flag."""
         self._enabled = turn_end_enabled
-        if self._owns_project is not None:
+        if self._owned_projects is not None:
             # Local writes are already durable. Coalesce them into the next scheduled pass.
             self._task = asyncio.create_task(self._poll_projects(), name="factory-notifications")
             return
@@ -669,7 +670,7 @@ class FactoryNotifications:
 
     async def _background_open(self) -> bool:
         enabled = await asyncio.to_thread(self._enabled)
-        if self._owns_project is not None:
+        if self._owned_projects is not None:
             return enabled
         if enabled and await asyncio.to_thread(self._elect_scanner):
             return True
@@ -696,34 +697,25 @@ class FactoryNotifications:
             )
         return again
 
-    def _owns_this_tick(self, project_id: str, decisions: dict[str, bool]) -> bool:
-        if self._owns_project is None:
-            return True
-        if project_id not in decisions:
-            try:
-                decisions[project_id] = self._owns_project(project_id) is True
-            except Exception:
-                _logger.exception("Could not check notification ownership for %s", project_id)
-                decisions[project_id] = False
-        return decisions[project_id]
-
-    def _drop_lost_projects(self, decisions: dict[str, bool]) -> None:
+    async def _drop_lost_projects(self, resolve: ResolveProjects) -> None:
         """Recheck even quiet projects without resetting shared discovery cursors."""
+        retained = [key[1] for key in chain(self._retry_at, self._candidate_cursors, self._relays)]
+        retained.extend(self._delivery_tasks.values())
+        ownership = await resolve(retained)
         for key in list(self._retry_at):
-            if not self._owns_this_tick(key[1], decisions):
+            if key[1] in ownership.not_owned:
                 self._forget_batch(key)
         for key in list(self._candidate_cursors):
-            if not self._owns_this_tick(key[1], decisions):
+            if key[1] in ownership.not_owned:
                 del self._candidate_cursors[key]
         for key, relays in list(self._relays.items()):
-            if (
-                not self._owns_this_tick(key[1], decisions)
-                or not relays
-                or self._clock() - relays[-1][1] >= RELAY_WINDOW_SECONDS
+            if key[1] in ownership.not_owned or (
+                key[1] in ownership.owned
+                and (not relays or self._clock() - relays[-1][1] >= RELAY_WINDOW_SECONDS)
             ):
                 del self._relays[key]
         for task, project_id in list(self._delivery_tasks.items()):
-            if not self._owns_this_tick(project_id, decisions):
+            if project_id in ownership.not_owned:
                 del self._delivery_tasks[task]
                 task.cancel()
 
@@ -736,12 +728,13 @@ class FactoryNotifications:
         exhausted: set[int] = set()
         self._pass_roles.clear()
         self._attempted_batches.clear()
-        decisions: dict[str, bool] = {}
+        resolve = None
         for page_number in range(PAGES_PER_PASS):
             if not await self._background_open():
                 return False
-            if page_number == 0 and self._owns_project is not None:
-                self._drop_lost_projects(decisions)
+            if page_number == 0 and self._owned_projects is not None:
+                resolve = self._runtime.project_ownership.for_tick(self._owned_projects)
+                await self._drop_lost_projects(resolve)
             if leased and self._lease_until and self._monotonic() >= self._lease_until:
                 if not await asyncio.to_thread(self._take_lease):
                     return False
@@ -769,10 +762,15 @@ class FactoryNotifications:
                 states,
                 after=self._lane_cursors.get(lane),
             )
+            owned = (
+                (await resolve([event.project_id for event in page.items])).owned
+                if resolve is not None
+                else None
+            )
             for (workspace_id, project_id), events in groupby(
                 page.items, key=lambda event: (event.workspace_id, event.project_id)
             ):
-                if not self._owns_this_tick(project_id, decisions):
+                if owned is not None and project_id not in owned:
                     continue
                 again |= await self._project_events(workspace_id, project_id, list(events))
             self._lane_cursors[lane] = page.next_cursor
@@ -780,7 +778,7 @@ class FactoryNotifications:
                 self._cursor = page.next_cursor
             if page.next_cursor is None:
                 exhausted.add(lane)
-        return again if self._owns_project is not None else True
+        return again if self._owned_projects is not None else True
 
     async def _project_events(
         self, workspace_id: int, project_id: str, events: Sequence[PendingNotification]
@@ -856,7 +854,7 @@ class FactoryNotifications:
                 _logger.warning("Unreadable ticket event %s in project %s", event.id, project.id)
                 await self._settle_all([event], NOTIFICATION_SKIPPED)
                 continue
-            if self._owns_project is not None:
+            if self._owned_projects is not None:
                 # A push or previous owner may have settled this event since the page read.
                 try:
                     current = await self._current(opened)

@@ -75,7 +75,7 @@ from omnigent.extensions.assets import (
 from omnigent.extensions.registry import plugin_state as load_extension_plugin_state
 from omnigent.factory import module as factory_module
 from omnigent.factory.access import FactoryAccess
-from omnigent.factory.background import OwnsProject
+from omnigent.factory.background import OwnedProjects
 from omnigent.factory.instructions import FactoryInstructionsProvider
 from omnigent.factory.notifications import FactoryNotifications, TurnActor
 from omnigent.factory.runtime import FactoryRuntime
@@ -2644,7 +2644,7 @@ def create_app(
     space_access: SpaceAccess | None = None,
     project_access_provider: ProjectAccessProvider | None = None,
     factory_sharing_allowed: Callable[[str | None], bool] | None = None,
-    factory_owns_project: OwnsProject | None = None,
+    factory_owned_projects: OwnedProjects | None = None,
     turn_delivery: "TurnDelivery | None" = None,
     session_events: "SessionEvents | None" = None,
     role_sessions: "RoleSessions | None" = None,
@@ -2711,7 +2711,7 @@ def create_app(
         and Slack channel links, called with the owner's id on each create. ``None`` allows
         every owner. A call that raises or doesn't return ``True`` refuses. Existing shares
         and links are not checked.
-    :param factory_owns_project: Nonblocking local ownership check for the Factory outbox
+    :param factory_owned_projects: Async batch ownership lookup for the Factory outbox
         and deleted-project sweep. It must resolve deleted ids too. With it each replica
         polls the outbox every minute and sweeps its projects every ten minutes. Without
         it all projects are eligible and the usual scanner election and local wakes apply.
@@ -3298,7 +3298,7 @@ def create_app(
                 factory_inputs.start_factory_idle_drain(app_inst)
         app.state.factory_retention_task = (
             app.state.factory.start_beta_retention(
-                enabled=factory_background_open, owns_project=factory_owns_project
+                enabled=factory_background_open, owned_projects=factory_owned_projects
             )
             if app.state.factory is not None
             else None
@@ -3498,7 +3498,7 @@ def create_app(
                 app.state.factory,
                 deliver_factory_turn,
                 owner_scope=factory_owner_scope,
-                owns_project=factory_owns_project,
+                owned_projects=factory_owned_projects,
                 elect_scanner=lambda: (
                     host_sharded
                     and deployment_gate_enabled(
