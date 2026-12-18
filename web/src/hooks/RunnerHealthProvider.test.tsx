@@ -14,7 +14,12 @@ import { toast } from "sonner";
 import type * as UseRunnerHealthModule from "@/hooks/useRunnerHealth";
 import type { RunnerHealthInput, SessionLiveness } from "@/hooks/useRunnerHealth";
 import * as sessionsApi from "@/lib/sessionsApi";
-import { resetSandboxResumes, resumeSandbox, useSandboxResumeStore } from "@/store/sandboxResume";
+import {
+  resetSandboxResumes,
+  resumeSandbox,
+  useSandboxResumeObserver,
+  useSandboxResumeStore,
+} from "@/store/sandboxResume";
 
 vi.mock("@/hooks/useConversations", () => ({
   useConversations: vi.fn(),
@@ -253,9 +258,15 @@ describe("RunnerHealthProvider map identity", () => {
   });
 });
 
-describe("RunnerHealthProvider host map", () => {
+/** A view of `sessionId` that watches its sandbox resume, as every Resume surface does. */
+function ResumeWatcher({ sessionId }: { sessionId: string }) {
+  useSandboxResumeObserver(sessionId);
+  return null;
+}
+
+describe("RunnerHealthProvider host map and sandbox resumes", () => {
   it.each(["after the request answers", "while the request is still out"] as const)(
-    "ends a sandbox resume once its host reads online %s, for a session no view shows",
+    "leaves a left session's resume running when its sidebar row reads online %s, until its view returns",
     async (when) => {
       let answer!: () => void;
       const retry = vi.spyOn(sessionsApi, "retrySession").mockReturnValue(
@@ -274,27 +285,33 @@ describe("RunnerHealthProvider host map", () => {
           data: { pages: [{ data: [{ id: "conv_left", host_online: hostOnline }] }] },
         }) as unknown as ReturnType<typeof useConversations>;
       useConvMock.mockReturnValue(sidebarRow(false));
-      const tree = () => (
+      const tree = (viewing: boolean) => (
         <MemoryRouter>
           <RunnerHealthProvider>
+            {viewing && <ResumeWatcher sessionId="conv_left" />}
             <HostProbe sessionId="conv_other" />
           </RunnerHealthProvider>
         </MemoryRouter>
       );
-      const view = render(tree());
+      const view = render(tree(true));
       const resume = resumeSandbox("conv_left");
-      // The sidebar stream reports its host back while the user is elsewhere.
-      const hostComesBack = () => {
+      // The user opens another session, so the row's value is the stream's, which can be stale.
+      view.rerender(tree(false));
+      const rowReadsOnline = () => {
         useConvMock.mockReturnValue(sidebarRow(true));
-        view.rerender(tree());
+        view.rerender(tree(false));
       };
-      // Seen while the request is out, it counts once the server answers, with no new change.
-      if (when === "while the request is still out") hostComesBack();
+      if (when === "while the request is still out") rowReadsOnline();
       await act(async () => {
         answer();
         await resume;
       });
-      if (when === "after the request answers") hostComesBack();
+      if (when === "after the request answers") rowReadsOnline();
+      expect(useSandboxResumeStore.getState().bySession.conv_left?.phase).toBe("awaiting_online");
+      expect(useSandboxResumeStore.getState().resumedAt.conv_left).toBeUndefined();
+
+      // Back on the session, its view reads the host online and ends the resume.
+      view.rerender(tree(true));
       expect(useSandboxResumeStore.getState().bySession.conv_left).toBeUndefined();
       expect(useSandboxResumeStore.getState().resumedAt.conv_left).toBeTypeOf("number");
       expect(toastError).not.toHaveBeenCalled();

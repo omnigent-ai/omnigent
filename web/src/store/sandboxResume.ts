@@ -9,15 +9,14 @@ import { create } from "zustand";
 import { useSessionHostOnline } from "@/hooks/RunnerHealthProvider";
 import { useConversationEntryValue } from "@/hooks/useConversationEntryState";
 import {
-  onHostHealth,
   onRunnerHealthPolled,
-  readHostHealth,
   refreshRunnerHealth,
   type SessionLiveness,
 } from "@/hooks/useRunnerHealth";
 import {
   isSandboxResumeActive,
   reduceSandboxResume,
+  SANDBOX_RESUME_TIMED_OUT,
   type SandboxResumeEvent,
   type SandboxResumeState,
 } from "@/lib/sandboxResume";
@@ -40,7 +39,7 @@ export const useSandboxResumeStore = create<SandboxResumeStore>(() => ({
 }));
 
 let ticker: ReturnType<typeof setInterval> | null = null;
-let stopHealthFeeds: (() => void)[] = [];
+let stopCountingPolls: (() => void) | null = null;
 // Outlives each session's state, so a request whose state was cleared can't match a later attempt.
 let lastAttempt = 0;
 // How many mounted observers report each session's host and launch.
@@ -70,16 +69,12 @@ function syncTicker(): void {
         dispatch(sessionId, { type: "tick", now: Date.now(), watched: watchers.has(sessionId) });
       }
     }, SANDBOX_RESUME_TICK_MS);
-    // The app's host map ends a resume wherever the user is, and its polls count offline reads.
-    stopHealthFeeds = [
-      onHostHealth(observeSandboxHostHealth),
-      onRunnerHealthPolled(countOfflinePolls),
-    ];
+    stopCountingPolls = onRunnerHealthPolled(countOfflinePolls);
   } else if (!running && ticker !== null) {
     clearInterval(ticker);
     ticker = null;
-    for (const stop of stopHealthFeeds) stop();
-    stopHealthFeeds = [];
+    stopCountingPolls?.();
+    stopCountingPolls = null;
   }
 }
 
@@ -144,11 +139,7 @@ async function requestResume(sessionId: string): Promise<void> {
     await retrySession(sessionId);
     const current = useSandboxResumeStore.getState().bySession[sessionId];
     dispatch(sessionId, { type: "request_succeeded", attempt, now: Date.now() });
-    if (current?.phase === "requesting" && current.attempt === attempt) {
-      refreshRunnerHealth();
-      // The answer is when liveness starts to count; one seen meanwhile may not change again.
-      if (readHostHealth().get(sessionId) === true) dispatch(sessionId, { type: "host_online" });
-    }
+    if (current?.phase === "requesting" && current.attempt === attempt) refreshRunnerHealth();
   } catch (error) {
     const reason = error instanceof Error && error.message ? error.message : undefined;
     dispatch(sessionId, {
@@ -176,8 +167,10 @@ export function resumeSandboxOrThrow(sessionId: string): Promise<void> {
       if (state?.phase === "requesting" && state.attempt === attempt) return false;
       if (state?.phase === "awaiting_online" && state.attempt === attempt) resolve();
       else if (state?.phase === "failed") reject(new Error(state.reason ?? state.message));
-      // Cleared quietly: the launch waits on the user, as its banner says.
-      else reject(new Error("The sandbox's launch is waiting for you."));
+      // Cleared quietly: the launch waits on the user, as its banner says, or no view watched it.
+      else if (launchFor(sessionId)?.stage === "action_required") {
+        reject(new Error("The sandbox's launch is waiting for you."));
+      } else reject(new Error(SANDBOX_RESUME_TIMED_OUT));
       return true;
     };
     if (settle()) return;

@@ -82,7 +82,11 @@ import {
 } from "@/lib/sessionDrafts";
 import { setOmnigentHostConfig } from "@/lib/host";
 import { useSandboxAutoWake } from "@/hooks/useSandboxAutoWake";
-import { resetSandboxResumes, resumeSandbox } from "@/store/sandboxResume";
+import {
+  observeSandboxHostHealth,
+  resetSandboxResumes,
+  resumeSandbox,
+} from "@/store/sandboxResume";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
@@ -1083,8 +1087,10 @@ describe("Composer sandbox prewarm", () => {
 
     fireEvent.change(textarea(), { target: { value: "Hello!" } });
     expect(retry).toHaveBeenCalledExactlyOnceWith("conv_prewarm");
-    // Once that request settles, further typing in the same draft doesn't ask again.
+    // Once that wake has ended, so a new one would ask the server again, further typing in
+    // the same draft doesn't.
     await act(async () => {});
+    act(() => observeSandboxHostHealth(new Map([["conv_prewarm", true]])));
     fireEvent.change(textarea(), { target: { value: "Hello! Pick up the" } });
     expect(retry).toHaveBeenCalledTimes(1);
     expect(textarea()).toHaveValue("Hello! Pick up the");

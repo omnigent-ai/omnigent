@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { toast } from "sonner";
 
 import type * as UseRunnerHealthModule from "@/hooks/useRunnerHealth";
-import { refreshRunnerHealth, type SessionLiveness } from "@/hooks/useRunnerHealth";
+import { refreshRunnerHealth, useRunnerHealth } from "@/hooks/useRunnerHealth";
 import {
   SANDBOX_RESUME_OFFLINE_POLLS,
   SANDBOX_RESUME_QUIET_LIMIT_MS,
@@ -31,14 +31,9 @@ vi.mock("@/lib/sessionsApi", async (importOriginal) => ({
   ...(await importOriginal<typeof SessionsApiModule>()),
   retrySession: vi.fn(),
 }));
-type PollListener = (liveness: Map<string, SessionLiveness>, scheduled: boolean) => void;
-const pollListeners = vi.hoisted(() => new Set<PollListener>());
+// The real `/health` poller runs; only the store's call to refresh it is a spy.
 vi.mock("@/hooks/useRunnerHealth", async (importOriginal) => ({
   ...(await importOriginal<typeof UseRunnerHealthModule>()),
-  onRunnerHealthPolled: (listener: PollListener) => {
-    pollListeners.add(listener);
-    return () => pollListeners.delete(listener);
-  },
   refreshRunnerHealth: vi.fn(),
 }));
 vi.mock("sonner", () => ({ toast: { error: vi.fn(), dismiss: vi.fn() } }));
@@ -55,21 +50,25 @@ function deferred<T>() {
 
 const recovered: PostEventResponse = { queued: false, recovered: true };
 const phase = (sessionId: string) => useSandboxResumeStore.getState().bySession[sessionId]?.phase;
-/** Finishes `count` `/health` polls that report `sessionId`'s host as `hostOnline`. */
-function finishPolls(
-  count: number,
-  {
-    sessionId = "s1",
-    hostOnline = false,
-    scheduled = true,
-  }: { sessionId?: string; hostOnline?: boolean | null; scheduled?: boolean } = {},
-): void {
-  const liveness = new Map([
-    [sessionId, { runner_online: false, host_online: hostOnline, host_version: null }],
-  ]);
-  for (let poll = 0; poll < count; poll += 1) {
-    for (const listener of [...pollListeners]) listener(liveness, scheduled);
-  }
+/**
+ * The app's real `/health` poller for s1, answering with `host.online`. Its first poll runs at
+ * once and later ones on the interval.
+ */
+function pollHostHealth(host: { online: boolean | null }): void {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ sessions: { s1: { runner_online: false, host_online: host.online } } }),
+    })),
+  );
+  renderHook(() => useRunnerHealth([{ id: "s1" }]));
+}
+
+/** Let the poll interval run `count` more polls. */
+async function nextPolls(count: number): Promise<void> {
+  await act(() => vi.advanceTimersByTimeAsync(count * 10_000));
 }
 
 /** A mounted view reporting `sessionId`'s host and launch, as every Resume surface has. */
@@ -83,6 +82,7 @@ beforeEach(() => {
 afterEach(() => {
   resetSandboxResumes();
   conversationRegistry.clear();
+  vi.unstubAllGlobals();
   vi.useRealTimers();
   vi.clearAllMocks();
 });
@@ -182,7 +182,9 @@ describe("resumeSandbox", () => {
     // A surface that joined A; B's progress mustn't read as A's success.
     const terminalA = expect(resumeSandboxOrThrow("s1")).rejects.toThrow("waiting for you");
     // The launch waits on the user, which clears A while its request is out.
-    observeSandboxLaunch("s1", { stage: "action_required", details: "Approve it" });
+    const approve = { stage: "action_required", details: "Approve it" } as const;
+    useChatStore.setState({ sandboxStatus: approve });
+    observeSandboxLaunch("s1", approve);
     expect(phase("s1")).toBeUndefined();
     const resumeB = resumeSandbox("s1");
     expect(phase("s1")).toBe("requesting");
@@ -267,20 +269,32 @@ describe("resumeSandbox", () => {
   });
 
   it("fails a watched resume after the scheduled polls find its host offline", async () => {
+    vi.useFakeTimers();
+    const host = { online: false as boolean | null };
+    pollHostHealth(host);
+    await act(() => vi.advanceTimersByTimeAsync(0));
     const pending = deferred<PostEventResponse>();
     vi.mocked(retrySession).mockReturnValueOnce(pending.promise);
     watch("s1");
     const resume = resumeSandbox("s1");
     // The count starts when the server answers, not at the click.
-    finishPolls(SANDBOX_RESUME_OFFLINE_POLLS);
-    pending.resolve(recovered);
-    await resume;
-    // Another session's polls, and a refresh's or a dialog's extra polls, don't count.
-    finishPolls(SANDBOX_RESUME_OFFLINE_POLLS, { sessionId: "s2" });
-    finishPolls(SANDBOX_RESUME_OFFLINE_POLLS, { scheduled: false });
-    finishPolls(SANDBOX_RESUME_OFFLINE_POLLS - 1, { hostOnline: null });
+    await nextPolls(SANDBOX_RESUME_OFFLINE_POLLS);
+    await act(async () => {
+      pending.resolve(recovered);
+      await resume;
+    });
+    // An unscheduled poll, such as the refresh right after the answer, doesn't count.
+    const actual = await vi.importActual<typeof UseRunnerHealthModule>("@/hooks/useRunnerHealth");
+    await act(async () => {
+      actual.refreshRunnerHealth();
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    // A host that reads unbound counts as offline too.
+    host.online = null;
+    await nextPolls(SANDBOX_RESUME_OFFLINE_POLLS - 1);
     expect(phase("s1")).toBe("awaiting_online");
-    finishPolls(1);
+    expect(toast.error).not.toHaveBeenCalled();
+    await nextPolls(1);
     expect(useSandboxResumeStore.getState().bySession.s1).toMatchObject({
       phase: "failed",
       message: SANDBOX_RESUME_TIMED_OUT,
@@ -288,24 +302,41 @@ describe("resumeSandbox", () => {
     expect(toast.error).toHaveBeenCalledOnce();
 
     // A retry gets its own full count.
-    await resumeSandbox("s1");
-    finishPolls(SANDBOX_RESUME_OFFLINE_POLLS - 1);
+    await act(async () => {
+      await resumeSandbox("s1");
+    });
+    await nextPolls(SANDBOX_RESUME_OFFLINE_POLLS - 1);
     expect(phase("s1")).toBe("awaiting_online");
-    finishPolls(1);
+    await nextPolls(1);
     expect(toast.error).toHaveBeenCalledTimes(2);
   });
 
   it("ends a resume no view watches quietly, without counting its polls", async () => {
     vi.useFakeTimers();
+    pollHostHealth({ online: false });
     // The user woke it from a view, then opened another session.
     const view = watch("s1");
-    await resumeSandbox("s1");
+    await act(async () => {
+      await resumeSandbox("s1");
+    });
     view.unmount();
-    finishPolls(SANDBOX_RESUME_OFFLINE_POLLS);
+    // Even while something still polls it, an unwatched resume's polls don't count.
+    await nextPolls(SANDBOX_RESUME_OFFLINE_POLLS);
     expect(phase("s1")).toBe("awaiting_online");
-    vi.advanceTimersByTime(SANDBOX_RESUME_QUIET_LIMIT_MS + SANDBOX_RESUME_TICK_MS);
+    await act(() => vi.advanceTimersByTimeAsync(SANDBOX_RESUME_QUIET_LIMIT_MS));
     expect(phase("s1")).toBeUndefined();
     expect(useSandboxResumeStore.getState().resumedAt.s1).toBeUndefined();
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it("rejects a surface's resume with the time-out once its view left and the limit passed", async () => {
+    vi.useFakeTimers();
+    vi.mocked(retrySession).mockReturnValueOnce(new Promise(() => {}));
+    const view = watch("s1");
+    const terminal = expect(resumeSandboxOrThrow("s1")).rejects.toThrow(SANDBOX_RESUME_TIMED_OUT);
+    view.unmount();
+    vi.advanceTimersByTime(SANDBOX_RESUME_TOTAL_LIMIT_MS);
+    await terminal;
     expect(toast.error).not.toHaveBeenCalled();
   });
 

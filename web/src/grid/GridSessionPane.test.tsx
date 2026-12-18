@@ -1055,7 +1055,7 @@ it("wakes an asleep cell's sandbox for its own file links, with the full-screen 
   fixture.livenessKind = "host_asleep";
   fixture.sessionStatus = "idle";
   fixture.readOnlySessions = ["first"];
-  // The wake's answer stays out, so only the cell's own launch stage can end it.
+  // retrySession never resolves, so only this cell's action_required stage can end the resume.
   vi.mocked(retrySession)
     .mockClear()
     .mockReturnValueOnce(new Promise(() => {}));
