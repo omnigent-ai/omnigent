@@ -726,6 +726,8 @@ async def test_the_sweep_reads_nothing_while_the_background_gate_is_off(
     watcher = ticket_updates.SocketTickets(app.state.factory, BOB)
     try:
         _watch(watcher, project, [ticket])
+        # A real socket reads its watch first, which tells the sweep the project's owner.
+        assert [f["type"] async for f in watcher.frames(snapshot=True)] == ["ticket_activity"]
         sweep.join(watcher)
         with recorded_statements(db_uri) as statements:
             await sweep.sweep()
@@ -848,3 +850,71 @@ def test_the_sweep_runs_only_while_a_socket_has_its_rescan_off(board: Any, db_ur
     finally:
         socket.__exit__(None, None, None)
     _until(lambda: not app.state.factory_updates_sweep.running)
+
+
+@pytest.mark.usefixtures("factory_fast_rescan")
+@pytest.mark.parametrize("first", ["viewer", "owner"])
+def test_the_sweep_gate_follows_the_project_owner_not_the_first_viewer(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    first: str,
+) -> None:
+    # A per-user rollout: Factory is on for the owner, Alice, and off for her viewer, Bob.
+    # Whoever connects first, and whoever leaves first, the sweep recovers both sockets.
+    from omnigent.debug_logging import current_user_id
+    from omnigent.server.feature_flags import Feature, FeatureFlags
+
+    class PerUserFlags(FeatureFlags):
+        def enabled(self, feature: Feature) -> bool:
+            return self.enabled_for(feature, current_user_id())
+
+        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+            return feature is Feature.FACTORY and user_id == ALICE
+
+    import anyio
+
+    app, _provider = _app(db_uri, tmp_path, PerUserFlags())
+    client = TestClient(app)
+    # One loop for every socket, as one server runs them.
+    portal_cm = anyio.from_thread.start_blocking_portal()
+    client.portal = portal_cm.__enter__()
+    try:
+        project = client.post("/v1/projects", json={"name": "Board"}, headers=AS_ALICE).json()[
+            "id"
+        ]
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            project, actor_user_id=ALICE, changes={"enabled": True}
+        )
+        response = client.post(
+            f"/v1/projects/{project}/tickets", json={"title": "Slow page"}, headers=AS_ALICE
+        )
+        assert response.status_code == 200, response.text
+        ticket = response.json()["id"]
+        _shares(db_uri, project, LEVEL_READ)
+        monkeypatch.setattr(ticket_updates, "SWEEP_INTERVAL_S", 0.05)
+        app.state.factory_updates_rescan_seconds = lambda: -1
+        app.state.factory_updates_sweep_seconds = lambda: 0.05
+        order = [AS_BOB, AS_ALICE] if first == "viewer" else [AS_ALICE, AS_BOB]
+        sockets = [_watching(client, project, ticket, headers) for headers in order]
+        try:
+            _remote_comment(db_uri, project, ticket)
+            for socket, initial in sockets:
+                changed = _next_ticket(socket, deadline=time.monotonic() + 5)
+                assert changed == {**initial, "position": initial["position"] + 1}
+            # The first socket leaves; the one still open keeps the sweep, and its gate.
+            leaving, _ = sockets.pop(0)
+            leaving.__exit__(None, None, None)
+            staying, initial = sockets[0]
+            _remote_comment(db_uri, project, ticket)
+            changed = _next_ticket(staying, deadline=time.monotonic() + 5)
+            assert changed["position"] == initial["position"] + 2
+        finally:
+            for socket, _ in sockets:
+                socket.__exit__(None, None, None)
+    finally:
+        client.portal = None
+        portal_cm.__exit__(None, None, None)
+        client.close()
+        app.state.factory.close()

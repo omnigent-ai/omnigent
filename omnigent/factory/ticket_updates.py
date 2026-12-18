@@ -26,7 +26,7 @@ from fastapi import APIRouter, WebSocketException, status
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from omnigent.db.db_models import current_workspace_id
-from omnigent.debug_logging import set_current_user_id
+from omnigent.debug_logging import current_user_id_scope, set_current_user_id
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import (
     FactoryAccess,
@@ -75,6 +75,9 @@ class SocketTickets:
         self._read_needed = False
         # Bumped by every new watch and every full read, so an older sweep result is dropped.
         self._generation = 0
+        # Each watched project's owner, from this socket's last read that saw it; the
+        # sweep checks the background gate as that owner before reading anything.
+        self._owners: dict[str, str] = {}
         self._sweep: TicketSweep | None = None
         self._unsubscribe = runtime.on_ticket_activity(self._hinted)
 
@@ -157,6 +160,10 @@ class SocketTickets:
                     break
         self._watched = watched
         self._generation += 1
+        kept = {project_id for project_id, _ticket in watched}
+        self._owners = {
+            project: owner for project, owner in self._owners.items() if project in kept
+        }
         if self._sweep is not None:
             self._sweep.rewatched(self)
         return True
@@ -218,12 +225,20 @@ class SocketTickets:
     def may_read(self, project_id: str) -> bool:
         """Whether this socket's user may still read *project_id*; ``False`` means removed."""
         try:
-            project_access(self._runtime, project_id, self._user_id)
+            caller = project_access(self._runtime, project_id, self._user_id)
         except OmnigentError as error:
             if error.code != ErrorCode.NOT_FOUND:
                 raise
             return False
+        self.saw_owner(project_id, caller.project.user_id)
         return True
+
+    def saw_owner(self, project_id: str, owner_id: str | None) -> None:
+        if owner_id is not None and any(project == project_id for project, _ in self._watched):
+            self._owners[project_id] = owner_id
+
+    def owner_of(self, project_id: str) -> str | None:
+        return self._owners.get(project_id)
 
     async def wait(self) -> None:
         await self._wake.wait()
@@ -275,6 +290,20 @@ async def _sweep_seconds(state: Any) -> float | None:
 _SweepEntry = tuple[SocketTickets, int, list[str]]
 
 
+def _owner_background_enabled(runtime: FactoryRuntime, owner_id: str) -> bool:
+    """The deployment's Factory background gate, as *owner_id* and no viewer.
+
+    A per-user rollout answers the gate per user, so a viewer's identity would decide it
+    for everyone on the project; the owner's answer is the project's.
+    """
+
+    def gate() -> bool:
+        with current_user_id_scope(owner_id):
+            return runtime.background_enabled()
+
+    return contextvars.Context().run(gate)
+
+
 def _read_project(
     runtime: FactoryRuntime, project_id: str, entries: list[_SweepEntry]
 ) -> list[tuple[SocketTickets, int, frozenset[str], dict[str, int]]]:
@@ -292,6 +321,12 @@ def _read_project(
         if error.code != ErrorCode.NOT_FOUND:
             raise
         project, is_active = None, False
+    if project is not None:
+        for member, _generation, _ids in entries:
+            member.saw_owner(project_id, project.user_id)
+        if not _owner_background_enabled(runtime, project.user_id):
+            # Background work is off for this project's owner: nothing is read or sent.
+            return []
     allowed: dict[str | None, bool | None] = {}
     for member, _generation, _ids in entries:
         if member.user_id in allowed:
@@ -342,8 +377,10 @@ def _read_project(
 class TicketSweep:
     """One process's safety-net reread for the updates sockets whose rescan is off.
 
-    It runs only while such a socket is open and the deployment's Factory background gate
-    is on. Members are indexed by ``(workspace, project)`` as they join, leave or change
+    It runs only while such a socket is open and Factory may be on in the deployment, and
+    reads a project only while the deployment's Factory background gate is on for that
+    project's owner, so a viewer's identity never decides it for others. Members are
+    indexed by ``(workspace, project)`` as they join, leave or change
     their watch, so a pass never walks every member. Each pass takes projects in turn,
     at most ``SWEEP_PROJECTS_PER_PASS`` of them, ``SWEEP_SOCKETS_PER_PASS`` sockets and
     ``SWEEP_USERS_PER_PASS`` users; the rest wait for later passes. Per project it
@@ -370,7 +407,10 @@ class TicketSweep:
             tickets.attach(self)
             self.rewatched(tickets)
         if not self.running:
-            self._task = asyncio.create_task(self._run(), name="factory-updates-sweep")
+            # A clean context: the first member's request must not decide gates for others.
+            self._task = asyncio.create_task(
+                self._run(), name="factory-updates-sweep", context=contextvars.Context()
+            )
 
     def leave(self, tickets: SocketTickets) -> None:
         if tickets in self._projects_of:
@@ -442,9 +482,17 @@ class TicketSweep:
 
     async def sweep(self) -> None:
         runtime = getattr(self._state, "factory", None)
-        if runtime is None or not await asyncio.to_thread(runtime.background_enabled):
+        # The deployment-wide kill switch, with no user: off means Factory is off for all.
+        if runtime is None or not await asyncio.to_thread(runtime.may_be_enabled):
             return
         for (_workspace, project_id), entries in self._take():
+            owner = next(
+                (o for member, _g, _ids in entries if (o := member.owner_of(project_id))), None
+            )
+            if owner is not None and not await asyncio.to_thread(
+                _owner_background_enabled, runtime, owner
+            ):
+                continue
             try:
                 results = await asyncio.to_thread(_read_project, runtime, project_id, entries)
             except Exception:
