@@ -77,6 +77,8 @@ class FakeGitHub:
         self.pulls: dict[str, dict[str, Any] | tuple[str, str] | None] = {}
         self.viewers = dict(LOGINS)
         self.top_errors: list[dict[str, Any]] = []
+        # An answer GitHub sent in place of the table's, such as a refusal with no data.
+        self.raw: dict[str, Any] | None = None
         self.queries: list[tuple[str, dict[str, Any], str | None]] = []
         self.calls: list[list[str]] = []
 
@@ -96,6 +98,8 @@ class FakeGitHub:
             with open(args[args.index("--input") + 1], encoding="utf-8") as payload:
                 sent = json.load(payload)
             self.queries.append((sent["query"], sent["variables"], token))
+            if self.raw is not None:
+                return 1, json.dumps(self.raw), "gh: HTTP 403"
             return 0, json.dumps(self._answer(sent["variables"], token)), ""
 
         monkeypatch.setattr(github, "_run", fake_run)
@@ -449,3 +453,36 @@ def test_a_managed_users_login_is_named_by_the_viewer(
         "dev-user_example",
         "active",
     )
+
+
+def test_a_secondary_rate_limit_with_no_data_is_rate_limited(
+    tmp_path: Path, gh: FakeGitHub
+) -> None:
+    gh.raw = {
+        "message": "You have exceeded a secondary rate limit. Please wait a few minutes "
+        "before you try again."
+    }
+
+    answer = ask(tmp_path)
+
+    item = row(answer)
+    assert (item["status"], item["rate_limited"]) == ("failed", True)
+    assert "login_unresolved" not in item
+    assert answer["rate_limited"] is True
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [{"message": "Bad credentials"}, {"errors": [{"message": "Something went wrong"}]}, {}],
+)
+def test_any_other_answer_with_no_data_is_plainly_failed(
+    tmp_path: Path, gh: FakeGitHub, raw: dict[str, Any]
+) -> None:
+    gh.raw = raw
+
+    answer = ask(tmp_path)
+
+    item = row(answer)
+    assert item["status"] == "failed"
+    assert "rate_limited" not in item and "login_unresolved" not in item
+    assert answer["rate_limited"] is False

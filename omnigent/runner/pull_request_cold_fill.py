@@ -54,6 +54,7 @@ FIELD_SELECTIONS: dict[int, str] = {
 }
 
 _REVIEW_STATES = frozenset({"APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED"})
+_RATE_LIMIT = re.compile(r"\brate limit", re.IGNORECASE)
 _SSO = re.compile(r"\b(?:SAML|SSO)\b", re.IGNORECASE)
 # The required status checks one pull request may name, and a check name's length.
 MAX_REQUIRED_CHECKS = 50
@@ -193,6 +194,15 @@ def _missing(error: dict[str, Any]) -> bool:
     return kind == "NOT_FOUND" or (kind == "FORBIDDEN" and _SSO.search(message) is not None)
 
 
+def _rate_limit_message(response: dict[str, Any], errors: list[dict[str, Any]]) -> bool:
+    """Whether an answer without data says the account hit a rate limit.
+
+    A secondary rate limit is a ``403`` whose body is only ``message``, which gh prints.
+    """
+    messages = [response.get("message"), *(error.get("message") for error in errors)]
+    return any(isinstance(text, str) and _RATE_LIMIT.search(text) for text in messages)
+
+
 def batches(items: list[Any], size: int = BATCH_SIZE) -> list[list[Any]]:
     """``items`` in as few batches of at most ``size`` as hold them, split evenly."""
     if not items:
@@ -234,13 +244,18 @@ def _read_batch(
     except PullRequestError:
         return [{"url": ref.url, "status": "failed", **named} for ref in batch.references], False
     errors = [error for error in response.get("errors") or [] if isinstance(error, dict)]
-    if any(error.get("type") == "RATE_LIMITED" for error in errors):
+    data = response.get("data")
+    if any(error.get("type") == "RATE_LIMITED" for error in errors) or (
+        not isinstance(data, dict) and _rate_limit_message(response, errors)
+    ):
         rows = [
             {"url": ref.url, "status": "failed", "rate_limited": True, **named}
             for ref in batch.references
         ]
         return rows, True
-    data = response.get("data") if isinstance(response.get("data"), dict) else {}
+    if not isinstance(data, dict):
+        # No data and no rate limit: GitHub refused the query, which names no one.
+        return [{"url": ref.url, "status": "failed", **named} for ref in batch.references], False
     viewer = _login(data.get("viewer"), metadata._LOGIN)
     if viewer is None or viewer.lower() != account.login.lower():
         reason = "viewer_unknown" if viewer is None else "viewer_mismatch"
