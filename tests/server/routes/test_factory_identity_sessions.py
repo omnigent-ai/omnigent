@@ -6653,6 +6653,8 @@ async def test_role_start_distinguishes_an_absent_agent_from_a_deleted_selection
         "launch-failed",
         "move-failed",
         "lost-bind",
+        "shared-lost-bind",
+        "cancel-bind",
         "remote",
         "unbound",
         "connected-host",
@@ -6736,18 +6738,86 @@ async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
         monkeypatch.setattr(app.state.role_sessions, "create", withhold_reply)
     elif fail_launch:
         app.state.startup_inputs = app.state.session_inputs
-    elif placement == "lost-bind":
+    elif placement == "cancel-bind":
+        from tests.server.routes.test_projects_crud import _collect_discovery_events
+
+        app.state.startup_inputs = app.state.session_inputs
+        paused, release, committed = threading.Event(), threading.Event(), threading.Event()
+        set_labels = store.set_labels
+
+        def pause_startup_write(conversation_id, updates, updated_at=None):
+            if STARTUP_LABEL in updates:
+                paused.set()
+                assert release.wait(budget(10))
+            set_labels(conversation_id, updates, updated_at)
+            if STARTUP_LABEL in updates:
+                committed.set()
+
+        monkeypatch.setattr(store, "set_labels", pause_startup_write)
+        notifications = []
+        monkeypatch.setattr(
+            routes_core.session_triggers,
+            "notify",
+            lambda event_type, session_id, **_: notifications.append((event_type, session_id)),
+        )
+        async with _collect_discovery_events(ALICE) as events:
+            start = asyncio.create_task(_start(client, pid, "orchestrator", headers))
+            try:
+                assert await asyncio.to_thread(paused.wait, budget(10))
+                [candidate] = store.list_conversations().data
+                assert app.state.permission_store.list_for_session(candidate.id)[0]
+                closing = asyncio.create_task(app.state.role_session_create.aclose())
+                # Give an unjoined shutdown time to delete the row before the write starts.
+                await asyncio.wait({closing}, timeout=budget(0.5))
+            finally:
+                release.set()
+            await closing
+            cancelled = await start
+            assert not cancelled.is_success, cancelled.text
+            assert await asyncio.to_thread(committed.wait, budget(10))
+        assert identities.get_identity(pid, LEAD_IDENTITY_UUID).active_session_id is None
+        assert store.get_conversation(candidate.id) is None
+        assert app.state.permission_store.list_for_session(candidate.id)[0] == []
+        assert store.get_labels(candidate.id, (*candidate.labels, STARTUP_LABEL)) == {}
+        assert ("session.created", candidate.id) not in notifications
+        assert {"type": "session_added", "session_id": candidate.id} not in events
+        assert launches == []
+        return
+    elif placement in {"lost-bind", "shared-lost-bind"}:
         winner = store.create_conversation(
             project_id=pid,
             agent_id=PROJECT_AGENT_ID,
             labels={PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID},
         )
 
-        async def win_before_create(request):
-            assert identities.set_active_session(pid, LEAD_IDENTITY_UUID, winner.id, expected=None)
-            return await create(request)
+        session_create = app.state.session_create
 
-        monkeypatch.setattr(app.state.role_sessions, "create", win_before_create)
+        async def win_before_create(*args, **kwargs):
+            if placement == "shared-lost-bind":
+                await poll_until_async(
+                    lambda: any(slot.shared for slot in app.state.role_sessions._starts.values()),
+                    timeout_s=5,
+                )
+            assert identities.set_active_session(pid, LEAD_IDENTITY_UUID, winner.id, expected=None)
+            return await session_create(*args, **kwargs)
+
+        count = 2 if placement == "shared-lost-bind" else 1
+        with monkeypatch.context() as patch:
+            patch.setattr(app.state, "session_create", win_before_create)
+            starts = await asyncio.gather(
+                *(_start(client, pid, "orchestrator", headers) for _ in range(count))
+            )
+        launch_task.assert_not_called()
+        for response in starts:
+            assert response.status_code == 200, response.text
+            assert response.json()["session_id"] == winner.id and not response.json()["created"]
+        assert bind.call_count == 2  # The winner and one unsuccessful claim.
+        loser = store.get_conversation(bind.call_args.args[2])
+        assert PROJECT_IDENTITY_PENDING_LABEL_KEY not in loser.labels
+        if placement == "lost-bind":
+            assert loser.archived
+            return
+        assert identities.release_active_session(pid, LEAD_IDENTITY_UUID, winner.id)
     elif placement == "remote":
 
         async def remote_create(request):
@@ -6782,13 +6852,9 @@ async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
     started = await _start(client, pid, "orchestrator", headers)
     assert started.status_code == 200, started.text
     session_id = started.json()["session_id"]
-    if placement == "lost-bind":
-        launch_task.assert_not_called()
-        assert session_id == winner.id and not started.json()["created"]
-        assert bind.call_count == 2  # The winner and one unsuccessful claim.
-        loser = store.get_conversation(bind.call_args.args[2])
-        assert loser.archived and PROJECT_IDENTITY_PENDING_LABEL_KEY not in loser.labels
-        return
+    if placement == "shared-lost-bind":
+        assert started.json()["created"] and session_id not in {winner.id, loser.id}
+        assert identities.get_identity(pid, LEAD_IDENTITY_UUID).active_session_id == session_id
     if placement == "before-reply":
         [(session, active)] = snapshots
         assert PROJECT_IDENTITY_PENDING_LABEL_KEY not in session.labels
