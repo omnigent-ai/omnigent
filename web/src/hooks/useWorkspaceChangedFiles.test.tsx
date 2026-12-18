@@ -2176,22 +2176,28 @@ describe("useWorkspaceFileExists", () => {
     );
     expect(result.current.sibling).toMatchObject({ exists: false, settled: true });
 
-    fetchMock.mockResolvedValueOnce(jsonResponse({ error: { code: "runner_unavailable" } }, 503));
-    await relist();
-    // The kept listing no longer proves a miss absent.
-    await waitFor(() =>
-      expect(result.current.sibling).toMatchObject({ exists: false, settled: false }),
-    );
-    expect(result.current.cited).toMatchObject({ exists: true, settled: true });
     fetchMock.mockRejectedValueOnce(new TypeError("Failed to fetch"));
     await relist();
     expect(result.current.cited.exists).toBe(true);
+    fetchMock.mockResolvedValueOnce(jsonResponse({ error: { code: "runner_unavailable" } }, 503));
+    await relist();
+    // The kept listing no longer proves a miss absent.
+    expect(result.current.sibling).toMatchObject({ exists: false, settled: false });
+    expect(result.current.cited).toMatchObject({ exists: true, settled: true });
     // A host known down disables the check, which leaves the answer standing.
     onlineMock.mockReturnValue(false);
     hostOnlineMock.mockReturnValue(false);
     rerender();
     expect(result.current.cited.exists).toBe(true);
+    // With the runner still away the kept listing stays fresh, so the host's return re-lists nothing.
+    hostOnlineMock.mockReturnValue(true);
+    rerender();
+    await act(async () => {});
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    hostOnlineMock.mockReturnValue(false);
+    rerender();
 
+    // The kept listing isn't fresh once the runner is back, so the check re-lists at once.
     fetchMock.mockResolvedValueOnce(listing(["docs/b.md"]));
     onlineMock.mockReturnValue(true);
     rerender();

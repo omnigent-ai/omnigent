@@ -123,20 +123,6 @@ function renderMarkdown(
 }
 
 describe("assistant workspace markdown images", () => {
-  it("reads no image on a cold load while the host sleeps", async () => {
-    // Only chat file links fall back to the bound workspace until the environment answers.
-    const asleepViewer = {
-      ...VIEWER,
-      workspaceRoot: null,
-      pendingWorkspaceRoot: "/workspace/project",
-    };
-    renderMarkdown("![shot](shot.png) ![chart](/workspace/project/chart.png)", {
-      viewer: asleepViewer,
-    });
-    await act(async () => {});
-    expect(fetchMock).not.toHaveBeenCalled();
-  });
-
   it.each([false, true])(
     "loads an authenticated blob in streaming=%s replies",
     async (streaming) => {
@@ -551,8 +537,14 @@ describe("assistant workspace markdown images", () => {
   });
 
   it("waits for the workspace root and never fetches without a session", async () => {
+    // Only chat file links fall back to the bound workspace until the environment answers.
+    const coldViewer = {
+      ...VIEWER,
+      workspaceRoot: null,
+      pendingWorkspaceRoot: "/workspace/project",
+    };
     const result = renderMarkdown("![Screenshot](/workspace/project/shot.png)", {
-      viewer: { ...VIEWER, workspaceRoot: null },
+      viewer: coldViewer,
     });
     expect(await screen.findByText("shot.png")).toBeVisible();
     expect(fetchMock).not.toHaveBeenCalled();

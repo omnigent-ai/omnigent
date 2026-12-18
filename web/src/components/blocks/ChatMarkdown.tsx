@@ -172,7 +172,7 @@ function useWorkspaceFileOpener(text: string, explicitLink = false): WorkspaceFi
   const conversationId = useFileViewerConversationId();
   const sandboxResumable = useWorkspaceSandboxResumable();
   const { root, home } = useChatLinkWorkspacePaths();
-  // A root still pending (asleep host, no home yet) can't make a rejected citation final.
+  // Resolve against the pending root, but only the environment's root can mark a citation dead.
   const environmentRoot = useWorkspacePaths().root;
   const serveable = useWorkspaceServeable(conversationId);
 

@@ -149,16 +149,16 @@ function renderMarkdown(
     roleMentions?: readonly RoleMentionForm[];
     folded?: boolean;
   } = {},
-): void {
+): (nextViewer: typeof FILE_VIEWER) => void {
   changedPaths = changed;
   openFile.mockClear();
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false, gcTime: 0 } },
   });
-  render(
+  const tree = (currentViewer: typeof FILE_VIEWER) => (
     <QueryClientProvider client={client}>
       <CapabilitiesContext.Provider value={serverInfo}>
-        <FileViewerContext.Provider value={viewer}>
+        <FileViewerContext.Provider value={currentViewer}>
           {host && <FileActionHost />}
           {folded ? (
             <MemoryRouter>
@@ -176,8 +176,11 @@ function renderMarkdown(
           )}
         </FileViewerContext.Provider>
       </CapabilitiesContext.Provider>
-    </QueryClientProvider>,
+    </QueryClientProvider>
   );
+  // Re-renders the same mount with another viewer, as when the environment answers.
+  const { rerender } = render(tree(viewer));
+  return (nextViewer) => rerender(tree(nextViewer));
 }
 
 describe("markdown links to workspace files", () => {
@@ -310,7 +313,7 @@ describe("markdown links to workspace files", () => {
       pendingWorkspaceRoot: WORKSPACE,
       sandboxResumable: true,
     };
-    renderMarkdown(
+    const answer = renderMarkdown(
       `\`${WORKSPACE}/reports/chart.png\` and [~/ws/notes.md](~/ws/notes.md)`,
       [],
       asleepViewer,
@@ -323,16 +326,16 @@ describe("markdown links to workspace files", () => {
     expect(screen.getByText("~/ws/notes.md")).toBeInTheDocument();
 
     // Once the environment answers with its root, the same link opens the same file.
-    cleanup();
     const answeredViewer = {
       ...asleepViewer,
       workspaceRoot: WORKSPACE,
       workspaceHome: "/home/u",
       pendingWorkspaceRoot: null,
     };
-    renderMarkdown(`\`${WORKSPACE}/reports/chart.png\``, [], answeredViewer);
+    openFile.mockClear();
+    answer(answeredViewer);
     fireEvent.click(screen.getByRole("button", { name: `${WORKSPACE}/reports/chart.png` }));
-    expect(openFile).toHaveBeenCalledWith("reports/chart.png");
+    expect(openFile).toHaveBeenCalledExactlyOnceWith("reports/chart.png");
   });
 
   it("does not make an unavailable non-resumable host look openable", () => {
