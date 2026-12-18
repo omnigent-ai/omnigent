@@ -126,8 +126,11 @@ from omnigent.host.frames import (
     HostHelloFrame,
     HostImportedLocalSession,
     HostImportLocalByIdFrame,
+    HostImportLocalCancelFrame,
     HostImportLocalDoneFrame,
     HostImportLocalFrame,
+    HostImportLocalProgressFrame,
+    HostImportLocalProgressStopFrame,
     HostInstallHarnessFrame,
     HostInstallHarnessResultFrame,
     HostLaunchRunnerFrame,
@@ -441,6 +444,10 @@ _RUNNER_WATCH_INTERVAL_S = 0.5
 # The server's 30s send wait handles user feedback; this host check also covers
 # create-time launches and outlasts the runner's 150s pending-sign-in wait.
 _RUNNER_CONNECT_DEADLINE_S = 180.0
+
+# How often a local import that asked for progress tells the server how far it got, when
+# nothing else has: the heartbeat covers enumeration and slow reads between sessions.
+_IMPORT_PROGRESS_INTERVAL_S = 10.0
 
 # After the server rejects this host's credentials, the tunnel stays up until no
 # launch has been starting for the settle window, so a waiting send gets the cause.
@@ -1751,6 +1758,10 @@ class HostProcess:
         # Strong refs to in-flight frame tasks (create_task results are
         # otherwise GC-able); each discards itself on completion.
         self._frame_tasks: set[asyncio.Task[None]] = set()
+        # In-flight import handlers by request id, so a server cancel frame can stop the
+        # one it names, and the heartbeat task of each import still sending progress.
+        self._import_tasks: dict[str, asyncio.Task[object]] = {}
+        self._import_heartbeats: dict[str, asyncio.Task[None]] = {}
         # Workspace calls in progress, by tunnel connection and request id, so the server can
         # stop a streaming read whose caller left.
         self._workspace_calls: dict[tuple[int, str], tuple[str, asyncio.Task[object]]] = {}
@@ -3428,6 +3439,12 @@ class HostProcess:
         send is skipped and counted so the rest of the batch still uploads; only
         a dead tunnel (ConnectionClosed) or a single-harness enumeration failure
         fails the whole request.
+
+        A request with ``progress`` set gets a heartbeat every
+        :data:`_IMPORT_PROGRESS_INTERVAL_S` and a progress frame before each session, until
+        the server stops them. A request that lists ``skip_external_session_ids`` gets
+        those sessions counted as skipped rather than read. A ``host.import_local_cancel``
+        from the server ends the read.
         """
 
         def _targets() -> tuple[list[tuple[str, str]], tuple[str, str] | None]:
@@ -3507,7 +3524,57 @@ class HostProcess:
                 None,
             )
 
+        # Read by the heartbeat and progress closures, so always the latest counts.
+        progress_done = 0
+        progress_total: int | None = None
+        progress_skipped = 0
+        # Sessions the server already has (a re-run of an interrupted batch): counted as
+        # skipped without reading, so the re-run spends its time on the rest. An exact-id
+        # import always reads its one session.
+        skip_ids = (
+            frozenset(frame.skip_external_session_ids)
+            if isinstance(frame, HostImportLocalFrame)
+            else frozenset()
+        )
+        failures: list[dict[str, object]] = []
+
+        async def _send_progress() -> None:
+            # Only an import whose request asked for progress sends it, and only until the
+            # server asks the frames to stop.
+            if frame.request_id in self._import_heartbeats:
+                await self._send_text(
+                    ws,
+                    self._encode_frame(
+                        HostImportLocalProgressFrame(
+                            request_id=frame.request_id,
+                            done=progress_done,
+                            total=progress_total,
+                            skipped=progress_skipped,
+                        )
+                    ),
+                )
+
+        async def _heartbeat() -> None:
+            # Covers the gaps no session frame fills: enumeration and slow reads.
+            while True:
+                await asyncio.sleep(_IMPORT_PROGRESS_INTERVAL_S)
+                try:
+                    await _send_progress()
+                except ConnectionClosed:
+                    return  # dead tunnel: the import handler owns recovery
+                except Exception:  # a heartbeat must not end the import
+                    _logger.debug("import heartbeat send failed", exc_info=True)
+
+        current = asyncio.current_task()
+        if current is not None:
+            self._import_tasks[frame.request_id] = current
+        if frame.progress:
+            self._import_heartbeats[frame.request_id] = asyncio.create_task(_heartbeat())
+        # How the import ended, for the import_local_finished event.
+        outcome = "failed"
+        started_at = time.monotonic()
         try:
+            await _send_progress()
             targets, enum_error = await asyncio.to_thread(_targets)
             if enum_error is not None:
                 message, import_code = enum_error
@@ -3527,9 +3594,14 @@ class HostProcess:
             # Oldest first so the server imports newest last → newest sits atop the sidebar.
             ordered = list(reversed(targets))
             total = len(ordered)
-            failures: list[dict[str, object]] = []
+            progress_total = total
             for source, session_id in ordered:
+                # Before each session, so a failed or skipped one advances the count too.
+                await _send_progress()
                 try:
+                    if session_id in skip_ids:
+                        progress_skipped += 1
+                        continue
                     session, failure = await asyncio.to_thread(_load, source, session_id)
                     if session is None:
                         # Unreadable or empty transcript: no frame to send, but report it on
@@ -3584,6 +3656,8 @@ class HostProcess:
                         }
                     )
                     continue
+                finally:
+                    progress_done += 1
             await self._send_text(
                 ws,
                 self._encode_frame(
@@ -3592,11 +3666,17 @@ class HostProcess:
                         status="ok",
                         failed=len(failures),
                         failures=failures,
+                        skipped=progress_skipped,
                     )
                 ),
             )
+            outcome = "ok"
         except ConnectionClosed:
+            outcome = "connection_closed"
             raise  # tunnel died mid-stream; _run_frame_handler owns recovery
+        except asyncio.CancelledError:
+            outcome = "cancelled"  # the server sent host.import_local_cancel
+            raise
         except Exception as exc:
             # Send a terminal failure so the server fails fast instead of waiting
             # out its per-frame timeout on an unanswered request.
@@ -3610,6 +3690,26 @@ class HostProcess:
                         )
                     ),
                 )
+        finally:
+            heartbeat = self._import_heartbeats.pop(frame.request_id, None)
+            if heartbeat is not None:
+                heartbeat.cancel()
+            if self._import_tasks.get(frame.request_id) is current:
+                self._import_tasks.pop(frame.request_id, None)
+            _logger.info(
+                "import_local finished (%s)",
+                outcome,
+                extra=debug_event(
+                    "import_local_finished",
+                    request_id=frame.request_id,
+                    source=frame.source,
+                    status=outcome,
+                    failed=len(failures),
+                    skipped=progress_skipped,
+                    total=progress_total,
+                    duration_ms=int((time.monotonic() - started_at) * 1000),
+                ),
+            )
 
     def _handle_list_dir(self, frame: HostListDirFrame) -> HostListDirResultFrame:
         """Handle a ``host.list_dir`` request from the server.
@@ -7467,6 +7567,15 @@ class HostProcess:
             # Streams one host.import_local_session per session (reads run off the
             # event loop inside), then a terminal host.import_local_done.
             await self._handle_import_local(ws, frame)
+        elif isinstance(frame, HostImportLocalCancelFrame):
+            import_task = self._import_tasks.get(frame.request_id)
+            if import_task is not None:
+                import_task.cancel()
+        elif isinstance(frame, HostImportLocalProgressStopFrame):
+            # The import keeps reading; only its heartbeat and progress frames stop.
+            heartbeat = self._import_heartbeats.pop(frame.request_id, None)
+            if heartbeat is not None:
+                heartbeat.cancel()
 
 
 def _generate_ucode_configs() -> None:

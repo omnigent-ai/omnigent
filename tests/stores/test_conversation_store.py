@@ -12,11 +12,12 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 from sqlalchemy import event, text
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.dialects import mysql, postgresql, sqlite
+from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.orm import Session
 
 from omnigent.db.utils import get_or_create_engine
@@ -52,7 +53,9 @@ from omnigent.stores.conversation_store.activity_error import (
     LATEST_ACTIVITY_ERROR_RESPONSE_LABEL_KEY,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import (
+    _MAX_EXTERNAL_ID_PROBES,
     SqlAlchemyConversationStore,
+    _external_session_probe,
 )
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
@@ -6026,6 +6029,90 @@ def test_find_conversation_by_external_session_id_matches_column_without_labels(
     assert found is not None
     assert found.id == conv.id
     assert conversation_store.find_conversation_by_external_session_id("sid-absent") is None
+
+
+def test_existing_external_session_ids_probes_each_id_for_at_most_one_row(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """A remembered id set is checked one id at a time, each probe reading at most one row.
+
+    External ids are not unique, so a single IN lookup could read every copy of a
+    duplicated id. The bind style differs by dialect (``?``, ``%s``, ``%(name)s``), so
+    the LIMIT is checked as each dialect renders it, not as one dialect's parameters.
+    """
+    for session_id in ("dup", "dup", "other"):
+        conv = conversation_store.create_conversation()
+        conversation_store.set_external_session_id(conv.id, session_id)
+
+    for dialect in (sqlite.dialect(), postgresql.dialect(), mysql.dialect()):
+        compiled = _external_session_probe("dup", 0).compile(
+            dialect=dialect, compile_kwargs={"literal_binds": True}
+        )
+        assert re.search(r"\bLIMIT 1\b", str(compiled)), str(compiled)
+
+    probes: list[str] = []
+
+    def capture(_conn, _cursor, statement, _parameters, _context, _executemany):
+        if statement.lstrip().upper().startswith("SELECT") and "limit" in statement.lower():
+            probes.append(statement)
+
+    event.listen(conversation_store._engine, "before_cursor_execute", capture)
+    try:
+        present = conversation_store.existing_external_session_ids(["dup", "gone", "other"])
+    finally:
+        event.remove(conversation_store._engine, "before_cursor_execute", capture)
+
+    assert present == {"dup", "other"}
+    assert len(probes) == 3
+    assert conversation_store.existing_external_session_ids([]) == set()
+
+
+def test_existing_external_session_ids_probes_at_most_the_bound_per_call(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    probes: list[str] = []
+
+    def capture(_conn, _cursor, statement, _parameters, _context, _executemany):
+        if statement.lstrip().upper().startswith("SELECT") and "limit" in statement.lower():
+            probes.append(statement)
+
+    ids = [f"absent-{i}" for i in range(_MAX_EXTERNAL_ID_PROBES + 5)]
+    event.listen(conversation_store._engine, "before_cursor_execute", capture)
+    try:
+        assert conversation_store.existing_external_session_ids(ids) == set()
+    finally:
+        event.remove(conversation_store._engine, "before_cursor_execute", capture)
+    assert len(probes) == _MAX_EXTERNAL_ID_PROBES
+
+
+@pytest.mark.asyncio
+async def test_existing_external_session_ids_skips_a_metadata_row_whose_conversation_is_gone(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """A delete commits the conversation rows before its metadata cleanup, best effort.
+
+    When that cleanup fails the metadata row stays behind. Its id must not count as
+    imported, or the session is skipped on a re-run and never comes back.
+    """
+    conv = conversation_store.create_conversation()
+    conversation_store.set_external_session_id(conv.id, "orphaned")
+    assert conversation_store.existing_external_session_ids(["orphaned"]) == {"orphaned"}
+
+    cleanup = conversation_store._session_immediate
+
+    class _CleanupFails:
+        """A metadata transaction that fails, as the cleanup's best-effort write can."""
+
+        engine = cleanup.engine
+        query_name_prefix = cleanup.query_name_prefix
+
+        def __call__(self, query_name: str):
+            raise OperationalError(query_name, {}, RuntimeError("metadata cleanup failed"))
+
+    with patch.object(conversation_store, "_session_immediate", _CleanupFails()):
+        assert await conversation_store.delete_conversation(conv.id) is True
+    assert conversation_store.get_conversation(conv.id) is None
+    assert conversation_store.existing_external_session_ids(["orphaned"]) == set()
 
 
 def test_find_conversation_by_external_session_id_returns_earliest(
