@@ -250,6 +250,89 @@ async def test_other_write_routes_from_an_admin_mark_the_session(
     assert _marked(db_uri, target["id"])
 
 
+async def _child_of(app: FastAPI, parent: dict[str, Any], creator: str) -> str:
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as person:
+        created = await person.post(
+            "/v1/sessions",
+            json={"agent_id": parent["agent_id"], "parent_session_id": parent["id"]},
+            headers={"X-Forwarded-Email": creator},
+        )
+    assert created.status_code == 201, created.text
+    return created.json()["id"]
+
+
+async def test_a_write_into_a_child_takes_mac_chrome_from_its_whole_tree(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    peers: tuple[dict[str, Any], dict[str, Any], dict[str, Any]],
+    db_uri: str,
+) -> None:
+    _source, target, _captured = peers
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user("admin")
+    permissions.set_admin("admin", True)
+    child = await _child_of(auth_app, target, "alice")
+    assert not _marked(db_uri, target["id"])
+
+    # The child's results and history flow up to the parent's agent.
+    await _post_as(auth_app, f"/v1/sessions/{child}/events", _MESSAGE, "admin")
+
+    assert _marked(db_uri, child)
+    assert _marked(db_uri, target["id"])
+    runner = _bind_runner(db_uri, target["id"])
+    assert await _mac_chrome_offered(auth_client, db_uri, target["id"], runner) is False
+
+
+@pytest.mark.parametrize("creator", ["alice", "admin"])
+async def test_a_child_someone_else_creates_marks_its_tree(
+    auth_app: FastAPI,
+    peers: tuple[dict[str, Any], dict[str, Any], dict[str, Any]],
+    db_uri: str,
+    creator: str,
+) -> None:
+    _source, target, _captured = peers
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user("admin")
+    permissions.set_admin("admin", True)
+
+    child = await _child_of(auth_app, target, creator)
+
+    foreign = creator != "alice"
+    assert _marked(db_uri, child) is foreign
+    assert _marked(db_uri, target["id"]) is foreign
+
+
+async def test_writes_are_marked_under_a_mount_prefix(
+    auth_app: FastAPI,
+    peers: tuple[dict[str, Any], dict[str, Any], dict[str, Any]],
+    db_uri: str,
+) -> None:
+    """A host app may mount this one under a prefix, e.g. ``/omnigent``."""
+    from starlette.applications import Starlette
+    from starlette.routing import Mount
+
+    _source, target, _captured = peers
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user("admin")
+    permissions.set_admin("admin", True)
+    host = Starlette(routes=[Mount("/omnigent", app=auth_app)])
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=host, raise_app_exceptions=False),
+        base_url="http://test",
+    ) as person:
+        posted = await person.post(
+            f"/omnigent/v1/sessions/{target['id']}/events",
+            json=_MESSAGE,
+            headers={"X-Forwarded-Email": "admin"},
+        )
+    assert posted.status_code < 300, posted.text
+
+    assert _marked(db_uri, target["id"])
+
+
 @pytest.mark.parametrize(
     ("user", "access"), [("stranger", None), ("reader", LEVEL_READ), ("alice", None)]
 )

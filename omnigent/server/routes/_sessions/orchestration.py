@@ -15558,11 +15558,15 @@ async def _create_session_from_existing_agent(
         ]
     if created_by_session_id is not None:
         initial_labels[CREATED_BY_SESSION_LABEL_KEY] = created_by_session_id
-    if created_by is not None:
-        from omnigent.server.routes._mac_chrome_input import launched_session_labels
+    if created_by is not None or _parent_for_routing is not None:
+        from omnigent.server.routes._mac_chrome_input import (
+            foreign_child_labels,
+            launched_session_labels,
+        )
 
-        # A session launched by an agent others can steer is reached by them too.
-        initial_labels.update(
+        # A session launched by an agent others can steer is reached by them too, and a
+        # child's input reaches its parents, so a foreign child marks its tree.
+        foreign = (
             await launched_session_labels(
                 request,
                 created_by,
@@ -15571,7 +15575,20 @@ async def _create_session_from_existing_agent(
                 conversation_store=conversation_store,
                 permission_store=permission_store,
             )
+            if created_by is not None
+            else {}
         )
+        if _parent_for_routing is not None:
+            foreign = await foreign_child_labels(
+                request,
+                _parent_for_routing,
+                user_id,
+                foreign,
+                multi_user=permission_store is not None,
+                conversation_store=conversation_store,
+                permission_store=permission_store,
+            )
+        initial_labels.update(foreign)
     if launched_by_scheduled_task_id is not None:
         initial_labels[SCHEDULED_TASK_LAUNCH_LABEL_KEY] = launched_by_scheduled_task_id
     if mute_launched_session:

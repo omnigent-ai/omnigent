@@ -456,7 +456,7 @@ async def _mark_writable_attach_by_non_owner(
         is_foreign_author,
         user_id,
         conversation,
-        auth_provider=auth_provider,
+        multi_user=auth_provider is not None,
         permission_store=permission_store,
     ):
         await mark_foreign_input(conversation_store, session_id, reason="a terminal attach")

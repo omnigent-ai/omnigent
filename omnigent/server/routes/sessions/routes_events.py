@@ -1514,7 +1514,7 @@ def register_events_routes(
                 is_foreign_author,
                 user_id,
                 conv,
-                auth_provider=auth_provider,
+                multi_user=auth_provider is not None,
                 permission_store=permission_store,
             ) or not await asyncio.to_thread(
                 session_takes_only_owner_input,
@@ -1530,7 +1530,7 @@ def register_events_routes(
             is_foreign_author,
             author,
             conv,
-            auth_provider=auth_provider,
+            multi_user=auth_provider is not None,
             permission_store=permission_store,
         ):
             reason = "someone other than its owner"

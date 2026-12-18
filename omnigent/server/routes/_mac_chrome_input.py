@@ -6,14 +6,15 @@ nobody else can post into. Two rules decide that, and both must hold:
 - **Access:** no one but the owner can add input now. That means no editor, manager or
   public-edit grant, no project share, and no shared side-chat source, using the existing
   owner-private boundary with a bounded grant read.
-- **Provenance:** no input from anyone else ever reached the session. Input that isn't the
-  owner's own marks the session for good (:data:`FOREIGN_INPUT_LABEL_KEY`), so Mac Chrome
-  is off for it from then on, while the embedded browser keeps working. That covers any
-  write to the session by someone with edit access who isn't its owner, admins included,
-  of any event type or route (:class:`ForeignSessionWriteMiddleware`); a runner-attributed
-  author who isn't the owner, or a peer message from a session that isn't itself eligible;
-  writable terminal input from anyone but the owner; and a session launched by one that
-  isn't.
+- **Provenance:** no input from anyone else ever reached the session's tree. Input that
+  isn't the owner's own marks the session and its tree's root for good
+  (:data:`FOREIGN_INPUT_LABEL_KEY`), since a child's results reach its parents, so Mac
+  Chrome is off for the whole tree from then on, while the embedded browser keeps working.
+  That covers any write to the session by someone with edit access who isn't its owner,
+  admins included, of any event type or route (:class:`ForeignSessionWriteMiddleware`); a
+  runner-attributed author who isn't the owner, or a peer message from a session that
+  isn't itself eligible; writable terminal input from anyone but the owner; a session
+  launched by one that isn't; and a child created by one, or by someone else.
 
 Marks are written only while ``chrome_browser`` is on, so the off path adds no reads or
 writes. Input taken while it was off isn't remembered.
@@ -43,6 +44,8 @@ from omnigent.stores.conversation_store import Conversation
 from omnigent.stores.permission_store import PermissionStore
 
 _logger = logging.getLogger(__name__)
+# Stands in for a server's auth provider where only "users sign in" matters.
+_SIGNED_IN: Final[Any] = object()
 
 
 class _ServedBy(Protocol):
@@ -132,14 +135,14 @@ def is_foreign_author(
     author: str | None,
     conversation: Conversation,
     *,
-    auth_provider: AuthProvider | None,
+    multi_user: bool,
     permission_store: PermissionStore | None,
 ) -> bool:
     """Whether input written by *author* isn't the session owner's own (admins included)."""
-    if auth_provider is None or author == RESERVED_USER_LOCAL:
+    if not multi_user or author == RESERVED_USER_LOCAL or permission_store is None:
         return False
     return not is_session_owner(
-        author, conversation, auth_provider=auth_provider, permission_store=permission_store
+        author, conversation, auth_provider=_SIGNED_IN, permission_store=permission_store
     )
 
 
@@ -172,14 +175,59 @@ async def launched_session_labels(
     return {FOREIGN_INPUT_LABEL_KEY: "1"}
 
 
+async def foreign_child_labels(
+    connection: _ServedBy,
+    parent: Conversation,
+    creator: str | None,
+    launched: dict[str, str],
+    *,
+    multi_user: bool,
+    conversation_store: ConversationStore,
+    permission_store: PermissionStore | None,
+) -> dict[str, str]:
+    """The mark for a child of *parent*, marking *parent*'s tree too when it's foreign.
+
+    Foreign: its launching agent is (*launched* says so), or someone other than the tree's
+    owner creates it. Child creation isn't a write to the parent's own routes, so the
+    session write middleware doesn't see it.
+    """
+    if not mac_chrome_on(connection):
+        return launched
+    foreign = bool(launched) or await asyncio.to_thread(
+        is_foreign_author,
+        creator,
+        parent,
+        multi_user=multi_user,
+        permission_store=permission_store,
+    )
+    if not foreign:
+        return {}
+    await mark_foreign_input(conversation_store, parent.id, reason="a child session")
+    return {FOREIGN_INPUT_LABEL_KEY: "1"}
+
+
 async def mark_foreign_input(
     conversation_store: ConversationStore, session_id: str, *, reason: str
 ) -> None:
-    """Record for good that someone other than the owner reached the session's agent."""
-    await asyncio.to_thread(
-        conversation_store.set_labels, session_id, {FOREIGN_INPUT_LABEL_KEY: "1"}
+    """Record for good that someone other than the owner reached the session's agent.
+
+    Marks the session and the root of its tree: what a child's agent took in reaches its
+    parents through its results and history, so the whole tree loses Mac Chrome. The
+    session's own mark keeps a fork of it marked too.
+    """
+    session = await asyncio.to_thread(
+        conversation_store.get_conversation, session_id, label_keys=()
     )
-    _logger.info("Session %s took input from %s; Mac Chrome is off for it", session_id, reason)
+    targets = {session_id}
+    if session is not None:
+        targets.add(session.root_conversation_id)
+    for target in targets:
+        await asyncio.to_thread(
+            conversation_store.set_labels, target, {FOREIGN_INPUT_LABEL_KEY: "1"}
+        )
+    _logger.info(
+        "Session %s took input from %s; Mac Chrome is off for its tree", session_id, reason
+    )
 
 
 _SESSION_WRITE_METHODS: Final[frozenset[str]] = frozenset({"POST", "PUT", "PATCH", "DELETE"})
@@ -192,6 +240,15 @@ _NOT_INPUT_ROUTES: Final[frozenset[str]] = frozenset(
     {"/read-state", "/resources/chrome_browser/desktop"}
 )
 _NOT_INPUT_ROUTE_PREFIXES: Final[tuple[str, ...]] = ("/browser/action_claim/",)
+
+
+def _routed_path(scope: Scope) -> str:
+    """The path routes match, without the prefix a parent app mounts this one under."""
+    path: str = scope["path"]
+    root_path: str = scope.get("root_path", "")
+    if root_path and path.startswith(root_path):
+        return path[len(root_path) :] or "/"
+    return path
 
 
 def _feeds_the_session(rest: str) -> bool:
@@ -231,7 +288,7 @@ class ForeignSessionWriteMiddleware:
             and scope["method"] in _SESSION_WRITE_METHODS
             and self._auth_provider is not None
             and self._permissions is not None
-            and (match := _SESSION_PATH.match(scope["path"])) is not None
+            and (match := _SESSION_PATH.match(_routed_path(scope))) is not None
             and _feeds_the_session(match["rest"] or "")
         ):
             request = Request(scope)
