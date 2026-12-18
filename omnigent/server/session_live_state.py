@@ -17,7 +17,10 @@ also enqueues a row write here. Writes are:
 - **best-effort** — failures are logged and dropped. A dropped write invalidates
   its dedupe entry, so the next identical publish can try again.
 - **ordered** — a single-worker executor serializes writes, so a
-  ``running`` → ``idle`` pair can never apply out of order.
+  ``running`` → ``idle`` pair can never apply out of order. Sub-agent
+  fan-outs to the parent's stream write no row, so they run in their own
+  submission order on a second single worker (``submit(..., fan_out=True)``)
+  instead of delaying the writes queued behind them.
 - **off the event loop** — the store is synchronous SQLAlchemy; callers
   (the SSE relay, the tunnel handlers, the pub-sub hot path) only pay a
   dict check and a queue put. The write runs in a copy of the caller's
@@ -79,6 +82,12 @@ _host_session_recoverer: HostSessionRecoverer | None = None
 _scheduled_task_store: ScheduledTaskStore | None = None
 # Single worker => writes apply in submission order (see module docstring).
 _executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="session-live-state")
+# Single worker => fan-outs apply in their own submission order. They read the
+# child and publish to the parent's stream but write no row, so no write or
+# barrier on ``_executor`` depends on them, and they don't wait for its writes.
+_fan_out_executor = ThreadPoolExecutor(
+    max_workers=1, thread_name_prefix="session-live-state-fan-out"
+)
 # Last status seen per session, for dedupe — the value whose write was
 # enqueued, or (for an unencodable status) the value whose warning was
 # already logged, so repeats of either are suppressed. Unbounded like the
@@ -228,6 +237,7 @@ def submit(
     fn: Callable[..., Any],
     *args: Any,
     on_failure: Callable[[], None] | None = None,
+    fan_out: bool = False,
 ) -> Future[Any]:
     """
     Run one store-backed task on the ordered background worker.
@@ -249,6 +259,9 @@ def submit(
         thread) when the write raises. Used to evict a dedupe entry so a
         dropped write's value can be re-attempted by the next identical
         publish instead of being swallowed.
+    :param fan_out: Run on the fan-out worker instead, ordered only among
+        other fan-outs. For tasks that write no live-state row and that no
+        write or barrier on the writer waits for.
     :returns: Future containing the result, or ``None`` after a logged write failure.
     """
     ctx = contextvars.copy_context()
@@ -268,7 +281,7 @@ def submit(
                 on_failure()
             return None
 
-    return _executor.submit(ctx.run, _run)
+    return (_fan_out_executor if fan_out else _executor).submit(ctx.run, _run)
 
 
 def persist_live_status(session_id: str, status: str) -> None:
