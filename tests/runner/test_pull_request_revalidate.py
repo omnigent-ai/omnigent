@@ -489,6 +489,22 @@ def test_ruleset_required_checks_are_read_with_the_branch_protection_ones(
     assert checks["ci"] == {"state": "pending", "source": "rest", "head_sha": HEAD}
     assert gh.graphql_calls() == 0
 
+    # Retargeted from main to release: the rule's checks the web holds are main's, so GraphQL
+    # decides until it learns release's.
+    validators = known(gh, probe_checks=True, check_runs=[], required_checks=["build"])
+    gh.put(pull_endpoint(), pull_body() | {"base": {"sha": BASE, "ref": "release"}})
+    gh.put(f"{REPO}/rules/branches/release?per_page=100", [])
+    gh.graphql[PR] = ("SUCCESS", HEAD)
+    retargeted = row(ask(tmp_path, {PR: validators}))
+    assert retargeted["pull"]["fields"]["base_ref"] == "release"
+    assert retargeted["checks"]["ci"]["source"] == "graphql"
+    assert retargeted["checks"]["ci"]["reason"] == "base_changed"
+    assert retargeted["checks"]["ci"]["state"] == "passing"
+
+    # Validators that don't name the branch their checks belong to can't decide either.
+    unnamed = known(gh, probe_checks=True, check_runs=[], required_checks=["build"], base_ref="")
+    assert row(ask(tmp_path, {PR: unnamed}))["checks"]["ci"]["reason"] == "base_unknown"
+
 
 @pytest.mark.parametrize(
     ("validators", "rules", "reason"),
@@ -605,6 +621,39 @@ def test_the_host_wide_gh_process_cap_holds_across_accounts(
     assert gh.most_running <= 2
 
 
+def test_account_lookups_take_the_host_wide_gh_process_cap_too(
+    tmp_path: Path, gh: FakeGitHub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Calls resolving different accounts at once still run one gh process at a time."""
+    monkeypatch.setattr(
+        github._config, "github_pull_request_metadata_limits", lambda: {"gh_processes": 1}
+    )
+    repositories = ["repo-a", "repo-b", "repo-c"]
+    saved = {f"github.com/example-org/{name}": f"saved-{name}" for name in repositories}
+    monkeypatch.setattr(github._config, "github_account_preference", saved.get)
+    urls = {name: f"https://github.com/example-org/{name}/pull/1" for name in repositories}
+    for name, url in urls.items():
+        gh.put(pull_endpoint(f"repos/example-org/{name}", 1), pull_body(url=url, number=1))
+    gh.delay = 0.05
+    answers: dict[str, dict[str, Any]] = {}
+
+    def call(name: str) -> None:
+        answers[name] = ask(tmp_path, urls=[urls[name]])
+
+    threads = [threading.Thread(target=call, args=(name,)) for name in repositories]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+
+    lookups = [argv for argv, _ in gh.calls if argv[:3] == ["auth", "token", "--user"]]
+    assert len(lookups) == 3
+    assert gh.most_running == 1
+    for name in repositories:
+        assert row(answers[name], urls[name])["status"] == "found"
+        assert row(answers[name], urls[name])["login"] == f"saved-{name}"
+
+
 def test_the_per_account_concurrency_cap_holds(
     tmp_path: Path, gh: FakeGitHub, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -678,6 +727,30 @@ def test_a_rate_limit_stops_the_accounts_requests_and_says_so(
     assert answer["rate_limited"] is True
     assert answer["rate_limit"]["core"] == {"remaining": 0, "limit": 5000, "reset": 1767225600}
     assert len(gh.requests()) == 1
+
+
+def test_a_row_queued_behind_a_rate_limit_is_deferred_not_sent(
+    tmp_path: Path, gh: FakeGitHub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        github._config, "github_pull_request_metadata_limits", lambda: {"gh_processes": 1}
+    )
+    limited = {"X-RateLimit-Remaining": "0", "X-RateLimit-Limit": "5000"}
+    gh.put(pull_endpoint(), {"message": "API rate limit exceeded"}, code=403, headers=limited)
+    gh.put(
+        pull_endpoint(number=8), {"message": "API rate limit exceeded"}, code=403, headers=limited
+    )
+    second = "https://github.com/example-org/example-repo/pull/8"
+    # The first row holds the only gh slot long enough for the second to queue behind it.
+    gh.delay = 0.1
+
+    answer = ask(tmp_path, urls=[PR, second])
+
+    assert len(gh.requests()) == 1
+    statuses = sorted(
+        (row(answer, url)["status"], row(answer, url).get("rate_limited")) for url in (PR, second)
+    )
+    assert statuses == [("deferred", None), ("failed", True)]
 
 
 def test_a_login_that_cant_be_named_reads_nothing(
