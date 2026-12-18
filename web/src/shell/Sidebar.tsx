@@ -8099,35 +8099,42 @@ function ConversationRowImpl({
     },
     [cancelHoverOpen],
   );
-  const openContextMenuAt = useCallback(
+  const dispatchRowContextMenu = useCallback((point: { clientX: number; clientY: number }) => {
+    const event = new MouseEvent("contextmenu", {
+      bubbles: true,
+      cancelable: true,
+      button: 2,
+      clientX: point.clientX,
+      clientY: point.clientY,
+    });
+    Object.assign(event, { [ROW_MENU_SYNTHETIC]: true });
+    rowLinkRef.current?.dispatchEvent(event);
+  }, []);
+  // Radix publishes a new anchor point in a passive effect, so opening in the same
+  // render paints the menu at the old point (initially 0,0), where a right button's
+  // release can pick an item. A priming dispatch moves the anchor without opening.
+  const primeContextMenuAnchor = useCallback(
     (point: { clientX: number; clientY: number }) => {
-      touchContextMenuRef.current = true;
-      const dispatchContextMenu = () => {
-        const event = new MouseEvent("contextmenu", {
-          bubbles: true,
-          cancelable: true,
-          button: 2,
-          clientX: point.clientX,
-          clientY: point.clientY,
-        });
-        Object.assign(event, { [ROW_MENU_SYNTHETIC]: true });
-        rowLinkRef.current?.dispatchEvent(event);
-      };
-      // Radix publishes a new anchor point in a passive effect, so opening in
-      // the same render paints the menu at (0,0) first. Move it, then open.
       primingContextMenuRef.current = true;
       try {
-        dispatchContextMenu();
+        dispatchRowContextMenu(point);
       } finally {
         primingContextMenuRef.current = false;
       }
+    },
+    [dispatchRowContextMenu],
+  );
+  const openContextMenuAt = useCallback(
+    (point: { clientX: number; clientY: number }) => {
+      touchContextMenuRef.current = true;
+      primeContextMenuAnchor(point);
       cancelPendingMenuOpen();
       pendingMenuOpenFrame.current = requestAnimationFrame(() => {
         pendingMenuOpenFrame.current = null;
-        dispatchContextMenu();
+        dispatchRowContextMenu(point);
       });
     },
-    [cancelPendingMenuOpen],
+    [cancelPendingMenuOpen, dispatchRowContextMenu, primeContextMenuAnchor],
   );
   const runArchiveRef = useRef(runArchive);
   useEffect(() => {
@@ -8424,10 +8431,14 @@ function ConversationRowImpl({
             ? sessionNumberAriaShortcut(SESSION_HOTKEY_DIGITS[shortcutSlot])
             : undefined
         }
-        draggable={false}
+        draggable={gridsEnabled ? false : undefined}
         onDragStart={gridsEnabled ? (event) => event.preventDefault() : undefined}
         onContextMenu={(e) => {
           if (isDragging) e.preventDefault();
+        }}
+        onPointerDown={(e) => {
+          // The native menu opens next; anchor it at the press, not the old point.
+          if (e.pointerType === "mouse" && e.button === 2) primeContextMenuAnchor(e);
         }}
         onKeyDown={gesture.clearClickSuppression}
         className={cn(
@@ -8662,10 +8673,11 @@ function ConversationRowImpl({
             !inPanel && "-translate-y-1/2 absolute right-1",
             !inPanel && overlayTop,
             !inPanel && "group-has-[[data-session-shortcut-hint]]:hidden",
-            !inPanel && "md:pointer-events-none",
+            !inPanel && narrowActions && "md:pointer-events-none",
+            // Only a touchscreen can land a finger on the faded controls; a mouse keeps them hit-testable.
             !inPanel &&
               !narrowActions &&
-              "md:group-hover:pointer-events-auto md:group-has-[:focus-visible]:pointer-events-auto md:group-has-[[data-testid=conversation-actions][aria-expanded=true]]:pointer-events-auto",
+              "md:any-pointer-coarse:pointer-events-none md:any-pointer-coarse:group-hover:pointer-events-auto md:any-pointer-coarse:group-has-[:focus-visible]:pointer-events-auto md:any-pointer-coarse:group-has-[[data-testid=conversation-actions][aria-expanded=true]]:pointer-events-auto",
           )}
         >
           {/* Archived rows omit the pin entirely: pinning is meaningless there
