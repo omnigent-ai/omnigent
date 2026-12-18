@@ -4367,7 +4367,7 @@ async def _timer_session_problem(
         return "the session no longer exists"
     if conv.archived:
         return "the session is archived"
-    if is_session_closed(conv.labels, conv.title):
+    if is_session_closed(conv.labels, conv.title, conversation_id=conv.id):
         return "the session is closed to new messages"
     if deps.permission_store is not None and not await asyncio.to_thread(
         check_session_access,

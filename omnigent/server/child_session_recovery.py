@@ -89,7 +89,7 @@ def _restorable(conv: Conversation) -> bool:
     return (
         conv.agent_id is not None
         and not conv.archived
-        and not is_session_closed(conv.labels, conv.title)
+        and not is_session_closed(conv.labels, conv.title, conversation_id=conv.id)
         and (conv.runner_id is None or _intentional_stop_sessions.get(conv.id) != conv.runner_id)
         and conv.id not in _interrupt_fenced_sessions
     )

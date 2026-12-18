@@ -468,7 +468,9 @@ class InProcessRoleSessions:
                 reusable = (
                     existing is not None
                     and not existing.archived
-                    and not is_session_closed(existing.labels, existing.title)
+                    and not is_session_closed(
+                        existing.labels, existing.title, conversation_id=existing.id
+                    )
                     and existing.project_id == request.project_id
                     and existing.labels.get(PROJECT_IDENTITY_LABEL_KEY) == request.identity_id
                 )

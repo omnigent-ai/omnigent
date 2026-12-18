@@ -1165,7 +1165,7 @@ class FactoryRuntime:
         pending = session.labels.get(PROJECT_IDENTITY_PENDING_LABEL_KEY)
         if (
             session.archived
-            or is_session_closed(session.labels, session.title)
+            or is_session_closed(session.labels, session.title, conversation_id=session.id)
             or session.project_id != project.id
             or (session.labels or {}).get(PROJECT_IDENTITY_LABEL_KEY) != identity.id
         ):
@@ -1211,7 +1211,11 @@ class FactoryRuntime:
             session = self._sessions.get_conversation(
                 session_id, label_keys=tuple(sorted({CLOSED_LABEL_KEY, *label_keys}))
             )
-        if session is None or session.archived or is_session_closed(session.labels, session.title):
+        if (
+            session is None
+            or session.archived
+            or is_session_closed(session.labels, session.title, conversation_id=session.id)
+        ):
             return None
         owner = self._session_owner(session) if self._session_owner is not None else None
         if parse_id(session.project_id) != parse_id(project.id) or (
@@ -1255,7 +1259,7 @@ class FactoryRuntime:
             if (
                 session is None
                 or session.archived
-                or is_session_closed(session.labels, session.title)
+                or is_session_closed(session.labels, session.title, conversation_id=session.id)
             ):
                 break
             if PROJECT_IDENTITY_PENDING_LABEL_KEY not in session.labels:
@@ -1265,7 +1269,7 @@ class FactoryRuntime:
                 if (
                     session is None
                     or session.archived
-                    or is_session_closed(session.labels, session.title)
+                    or is_session_closed(session.labels, session.title, conversation_id=session.id)
                 ):
                     break
                 if PROJECT_IDENTITY_PENDING_LABEL_KEY not in session.labels:
@@ -1735,7 +1739,9 @@ class FactoryRuntime:
         if (
             identity_id is None
             or conversation.archived
-            or is_session_closed(conversation.labels, conversation.title)
+            or is_session_closed(
+                conversation.labels, conversation.title, conversation_id=conversation.id
+            )
         ):
             return None
         identity = self.identities.get_identity(

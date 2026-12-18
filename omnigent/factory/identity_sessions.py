@@ -172,7 +172,7 @@ async def _ready_role_session(
         return (
             session is not None
             and not session.archived
-            and not is_session_closed(session.labels, session.title)
+            and not is_session_closed(session.labels, session.title, conversation_id=session.id)
             and session.project_id == project_id
             and session.labels.get(PROJECT_IDENTITY_LABEL_KEY) == identity_id
         )
@@ -443,7 +443,7 @@ async def replace_identity_session(
             session is None
             or session.id != live_session.id
             or session.archived
-            or is_session_closed(session.labels, session.title)
+            or is_session_closed(session.labels, session.title, conversation_id=session.id)
             or session.project_id != project.id
             or session.labels.get(PROJECT_IDENTITY_LABEL_KEY) != target.id
             or PROJECT_IDENTITY_PENDING_LABEL_KEY in session.labels
@@ -752,7 +752,7 @@ async def _start_identity_session(
         if (
             existing is not None
             and not existing.archived
-            and not is_session_closed(existing.labels, existing.title)
+            and not is_session_closed(existing.labels, existing.title, conversation_id=existing.id)
             and existing.project_id == project.id
             and existing.labels.get(PROJECT_IDENTITY_LABEL_KEY) == snapshot.id
         ):
@@ -787,7 +787,7 @@ async def _start_identity_session(
         if (
             existing is not None
             and not existing.archived
-            and not is_session_closed(existing.labels, existing.title)
+            and not is_session_closed(existing.labels, existing.title, conversation_id=existing.id)
             and existing.project_id == project.id
             and existing.labels.get(PROJECT_IDENTITY_LABEL_KEY) == identity.id
         ):
