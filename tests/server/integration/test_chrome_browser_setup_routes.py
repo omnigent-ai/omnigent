@@ -40,8 +40,7 @@ from omnigent.host.frames import (
 )
 from omnigent.runner.chrome_browser_profile import ChromeBrowserProfileSetup
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ
-from omnigent.server.chrome_browser_profile_setup import ChromeBrowserProfileSetupSource
-from omnigent.server.feature_flags import Feature, FeatureFlags
+from omnigent.server.feature_flags import DeploymentGate, Feature, FeatureFlags
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.routes import _host_launch
 from omnigent.server.routes.chrome_browser_setup import create_chrome_browser_setup_router
@@ -74,7 +73,8 @@ def _app(
     *,
     routes_registry: HostRegistry | None = None,
     host_owner: str = _OWNER["x-test-user"],
-    deployment: ChromeBrowserProfileSetupSource = None,
+    deployment: ChromeBrowserProfileSetup | None = None,
+    deployment_enabled: DeploymentGate = True,
 ) -> tuple[FastAPI, HostRegistry, str]:
     """The tunnel and setup routes; *routes_registry* puts the routes on another replica."""
     registry = HostRegistry()
@@ -95,6 +95,7 @@ def _app(
             auth_provider=_StubAuthProvider(),
             permission_store=permissions,
             deployment_profile_setup=deployment,
+            chrome_browser_profile_setup_enabled=deployment_enabled,
         ),
         prefix="/v1",
     )
@@ -143,10 +144,11 @@ async def _reconnect(
 async def test_owner_starts_cancels_and_resets_setup_on_the_sessions_host(db_uri: str) -> None:
     calls: list[None] = []
 
-    def profile_setup() -> None:
+    def profile_setup_enabled() -> bool:
         calls.append(None)
+        return True
 
-    app, registry, session_id = _app(db_uri, deployment=profile_setup)
+    app, registry, session_id = _app(db_uri, deployment_enabled=profile_setup_enabled)
     host = await _connect_host(
         app, registry, capabilities=[CAP_CHROME_PROFILE_SETUP, CAP_CHROME_PROFILE_SETUP_FLOW]
     )
@@ -779,22 +781,28 @@ async def test_a_deployment_setting_of_one_part_leaves_the_other_to_the_host(
     assert (answer["status"], answer["deployment"]) == ("ok", deployment.to_json_object())
 
 
-async def test_profile_setup_routes_resolve_once_per_request_in_the_workspace(db_uri: str) -> None:
+async def test_profile_setup_routes_gate_each_request_in_the_workspace(db_uri: str) -> None:
     workspace = ContextVar("workspace", default="outside-request")
     setting = ChromeBrowserProfileSetup(
-        setup_start_url="https://sso.example.com/start", copy_sign_in_domains=["example.com"]
+        setup_start_url="https://sso.example.com/start",
+        copy_sign_in_domains=["example.com"],
+        needs_setup_patterns=[f"login-{index}" for index in range(65)],
     )
-    settings = {"enabled": setting, "disabled": None}
+    settings = {"enabled": True, "disabled": False}
     calls: list[str] = []
 
-    def profile_setup() -> ChromeBrowserProfileSetup | None:
+    def profile_setup_enabled() -> bool:
         current = workspace.get()
         calls.append(current)
         if current == "error":
             raise RuntimeError("flag unavailable")
         return settings[current]
 
-    app, registry, _session_id = _app(db_uri, deployment=profile_setup)
+    prepared = setting.to_json_object()
+    app, registry, _session_id = _app(
+        db_uri, deployment=setting, deployment_enabled=profile_setup_enabled
+    )
+    setting.needs_setup_patterns.append("added-after-construction")
     assert calls == []
 
     @app.middleware("http")
@@ -807,12 +815,14 @@ async def test_profile_setup_routes_resolve_once_per_request_in_the_workspace(db
 
     host = await _connect_host(app, registry, capabilities=_CONFIG_HOST)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        for current, expected in (
-            ("enabled", setting),
-            ("disabled", None),
-            ("error", None),
-            ("enabled", setting),
+        for current, enabled, expected in (
+            ("enabled", True, prepared),
+            ("disabled", False, None),
+            ("enabled", False, None),
+            ("error", False, None),
+            ("enabled", True, prepared),
         ):
+            settings[current] = enabled
             headers = {**_OWNER, "x-workspace": current}
             for method in ("GET", "PUT"):
                 before = len(calls)
@@ -838,7 +848,5 @@ async def test_profile_setup_routes_resolve_once_per_request_in_the_workspace(db
                     )
                     response = await pending
                     assert response.status_code == 200
-                    assert response.json()["deployment"] == (
-                        expected.to_json_object() if expected is not None else None
-                    )
+                    assert response.json()["deployment"] == expected
                 assert calls[before:] == [current]

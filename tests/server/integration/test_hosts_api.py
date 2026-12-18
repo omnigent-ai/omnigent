@@ -37,7 +37,7 @@ from omnigent.host.frames import (
 )
 from omnigent.runner.chrome_browser_profile import ChromeBrowserProfileSetup
 from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_LOCAL
-from omnigent.server.chrome_browser_profile_setup import ChromeBrowserProfileSetupSource
+from omnigent.server.feature_flags import DeploymentGate
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.routes._host_launch import HostLaunchTarget, resolve_host_launch
 from omnigent.server.routes.host_tunnel import create_host_tunnel_router
@@ -110,7 +110,8 @@ def _build_host_api_app(
     db_uri: str,
     *,
     harness_install: bool | Callable[[], bool] | None = None,
-    chrome_profile_setup: ChromeBrowserProfileSetupSource = None,
+    chrome_profile_setup: ChromeBrowserProfileSetup | None = None,
+    chrome_browser_profile_setup_enabled: DeploymentGate = True,
 ) -> tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore]:
     """Build one replica's app over *db_uri*.
 
@@ -134,6 +135,7 @@ def _build_host_api_app(
             host_store,
             harness_install=False if harness_install is None else harness_install,
             chrome_profile_setup=chrome_profile_setup,
+            chrome_browser_profile_setup_enabled=chrome_browser_profile_setup_enabled,
         ),
         prefix="/v1",
     )
@@ -557,13 +559,13 @@ async def test_a_prefix_setting_reaches_older_hosts_as_equivalent_regexes(
         ]
 
 
-async def test_profile_setup_is_resolved_in_each_host_connections_workspace(db_uri: str) -> None:
+async def test_profile_setup_is_gated_in_each_host_connections_workspace(db_uri: str) -> None:
     workspace = ContextVar("workspace", default="outside-request")
     setting = ChromeBrowserProfileSetup(setup_start_url="https://sso.example.com/start")
-    settings = {"enabled": setting, "disabled": None}
+    settings = {"enabled": True, "disabled": False}
     calls: list[str] = []
 
-    def profile_setup() -> ChromeBrowserProfileSetup | None:
+    def profile_setup_enabled() -> bool:
         current = workspace.get()
         calls.append(current)
         if current == "error":
@@ -571,7 +573,9 @@ async def test_profile_setup_is_resolved_in_each_host_connections_workspace(db_u
         return settings[current]
 
     app, registry, _hosts, _conversations = _build_host_api_app(
-        db_uri, chrome_profile_setup=profile_setup
+        db_uri,
+        chrome_profile_setup=setting,
+        chrome_browser_profile_setup_enabled=profile_setup_enabled,
     )
     assert calls == []
     workspaces: dict[str, str] = {}
@@ -607,8 +611,7 @@ async def test_profile_setup_is_resolved_in_each_host_connections_workspace(db_u
             assert await comm.receive_nothing(timeout=0.2)
         assert calls == [step[0] for step in steps[: index + 1]]
 
-    updated = ChromeBrowserProfileSetup(setup_start_url="https://sso.example.com/updated")
-    settings["enabled"] = updated
+    settings["enabled"] = False
     assert frame.profile_setup == setting.to_json_object()
     assert await comm.receive_nothing(timeout=0.2)
     assert calls == [step[0] for step in steps]
@@ -619,9 +622,7 @@ async def test_profile_setup_is_resolved_in_each_host_connections_workspace(db_u
     reconnected = await _connect_host(
         app, registry, host_id=host_id, capabilities=[CAP_CHROME_PROFILE_SETUP]
     )
-    updated_frame = decode_host_frame((await reconnected.receive_output(timeout=1))["text"])
-    assert isinstance(updated_frame, HostChromeProfileSetupSettingsFrame)
-    assert updated_frame.profile_setup == updated.to_json_object()
+    assert await reconnected.receive_nothing(timeout=0.2)
     assert calls == [*[step[0] for step in steps], "enabled"]
 
 

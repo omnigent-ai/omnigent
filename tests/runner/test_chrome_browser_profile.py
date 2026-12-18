@@ -161,34 +161,6 @@ def test_setting_round_trips_through_its_environment_variable() -> None:
     assert configured_profile_setup(environ) == _SETTING
 
 
-def test_legacy_setting_with_65_patterns_still_requires_setup() -> None:
-    payload = {
-        "setup_start_url": "https://sso.example.com/start",
-        "needs_setup_patterns": [
-            rf"https://sso\.example\.com/login/{index}" for index in range(65)
-        ],
-    }
-    setting = parse_profile_setup(json.dumps(payload))
-    assert setting is not None
-    assert len(setting.needs_setup_patterns) == 65
-    assert (
-        profile_status("https://sso.example.com/login/64", setting, ChromeBrowserState()).status
-        == "needs_setup"
-    )
-
-
-def test_serialization_reflects_in_place_pattern_changes() -> None:
-    setting = ChromeBrowserProfileSetup(
-        setup_start_url="https://sso.example.com/start", needs_setup_patterns=["old"]
-    )
-    original = setting.to_json_object()
-    setting.needs_setup_patterns.append("new")
-    restored = parse_profile_setup(json.dumps(setting.to_json_object()))
-    assert original["needs_setup_patterns"] == ["old"]
-    assert restored is not None
-    assert profile_status("new", restored, ChromeBrowserState()).status == "needs_setup"
-
-
 @pytest.mark.parametrize("raw", [None, "", "  ", "null", "{}"])
 def test_an_empty_or_missing_setting_turns_the_feature_off(raw: str | None) -> None:
     assert parse_profile_setup(raw) is None

@@ -92,6 +92,7 @@ from omnigent.planes.routes import iter_effective_routes
 from omnigent.resources import examples as _examples_resources
 from omnigent.resources import proactive as _proactive_resources
 from omnigent.runner.chrome_browser_profile import (
+    ChromeBrowserProfileSetup,
     configured_profile_setup,
 )
 from omnigent.runtime import (
@@ -130,7 +131,6 @@ from omnigent.server.background_session_titles import (
 from omnigent.server.background_session_titles import (
     install_coordinator as install_background_title_coordinator,
 )
-from omnigent.server.chrome_browser_profile_setup import ChromeBrowserProfileSetupSource
 from omnigent.server.disconnect_evidence import DisconnectEvidence, drop_attributes
 from omnigent.server.feature_flags import (
     DeploymentGate,
@@ -2648,7 +2648,8 @@ def create_app(
     turn_delivery: "TurnDelivery | None" = None,
     session_events: "SessionEvents | None" = None,
     role_sessions: "RoleSessions | None" = None,
-    chrome_browser_profile_setup: ChromeBrowserProfileSetupSource = None,
+    chrome_browser_profile_setup: ChromeBrowserProfileSetup | None = None,
+    chrome_browser_profile_setup_enabled: DeploymentGate = True,
     mount_factory_gateway: bool = False,
 ) -> FastAPI:
     """
@@ -2718,9 +2719,10 @@ def create_app(
         needs a managed sign-in, sent to capable hosts while the ``chrome_browser``
         feature is on. ``None`` reads ``OMNIGENT_CHROME_BROWSER_PROFILE_SETUP``
         (JSON); unset or invalid sends nothing, so hosts use their own variable.
-        A callable is read per request and host connection; returning ``None`` or
-        raising sends no deployment setting. Connected hosts retain their setting
-        until reconnecting.
+    :param chrome_browser_profile_setup_enabled: Static or callable deployment gate,
+        invoked per request and per host connection. The callable must be cheap and
+        non-blocking (no network, database or filesystem work). Errors disable the
+        deployment setting. Connected hosts retain their setting until reconnecting.
     :param mount_factory_gateway: Mount the Factory MCP gateway (``/v1/factory/mcp``)
         whenever Factory exists, even if Factory reads off when the app is built. For a
         deployment that turns Factory on per request, where nothing is known at build
@@ -5702,6 +5704,7 @@ def create_app(
             auth_provider=auth_provider,
             permission_store=permission_store,
             deployment_profile_setup=chrome_browser_profile_setup or configured_profile_setup(),
+            chrome_browser_profile_setup_enabled=chrome_browser_profile_setup_enabled,
         ),
         prefix="/v1",
         tags=["chrome-browser"],
@@ -7130,6 +7133,7 @@ def create_app(
                     if resolved_feature_flags.enabled(Feature.CHROME_BROWSER)
                     else None
                 ),
+                chrome_browser_profile_setup_enabled=chrome_browser_profile_setup_enabled,
             ),
             prefix="/v1",
             tags=["hosts"],

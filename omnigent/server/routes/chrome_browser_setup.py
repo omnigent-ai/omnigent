@@ -51,11 +51,12 @@ from omnigent.runner.chrome_browser_profile import (
     profile_setup_error,
 )
 from omnigent.server.auth import LEVEL_OWNER, AuthProvider
-from omnigent.server.chrome_browser_profile_setup import (
-    ChromeBrowserProfileSetupSource,
-    resolve_chrome_browser_profile_setup,
+from omnigent.server.feature_flags import (
+    DeploymentGate,
+    Feature,
+    FeatureFlags,
+    deployment_gate_enabled,
 )
-from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.routes._auth_helpers import is_session_owner, require_access, require_user
 from omnigent.server.routes._host_launch import host_absent_error, resolve_host_owner
@@ -148,7 +149,8 @@ def create_chrome_browser_setup_router(
     host_store: HostStore | None = None,
     auth_provider: AuthProvider | None = None,
     permission_store: PermissionStore | None = None,
-    deployment_profile_setup: ChromeBrowserProfileSetupSource = None,
+    deployment_profile_setup: ChromeBrowserProfileSetup | None = None,
+    chrome_browser_profile_setup_enabled: DeploymentGate = True,
 ) -> APIRouter:
     """
     Build the router for Chrome browser profile setup and reset.
@@ -164,13 +166,24 @@ def create_chrome_browser_setup_router(
     :param auth_provider: Authenticates the caller; ``None`` when auth is off.
     :param permission_store: Session grants; ``None`` disables the owner check.
     :param deployment_profile_setup: The profile setup setting this server sends
-        hosts, which wins over a host's own; ``None`` when it sends none. A
-        callable is resolved once per request, never while building the router.
+        hosts, which wins over a host's own; ``None`` when it sends none.
+    :param chrome_browser_profile_setup_enabled: Static or callable deployment gate,
+        resolved once per profile-setup configuration request.
     :returns: An :class:`APIRouter` carrying the routes.
     """
 
-    async def current_deployment_profile_setup() -> ChromeBrowserProfileSetup | None:
-        return resolve_chrome_browser_profile_setup(deployment_profile_setup)
+    deployment = (
+        deployment_profile_setup.to_json_object() if deployment_profile_setup is not None else None
+    )
+
+    async def current_deployment_profile_setup() -> dict[str, Any] | None:
+        return (
+            deployment
+            if deployment_gate_enabled(
+                chrome_browser_profile_setup_enabled, "chrome_browser_profile_setup"
+            )
+            else None
+        )
 
     deployment_dependency = Depends(current_deployment_profile_setup)
     router = APIRouter(dependencies=[Depends(require_chrome_browser)])
@@ -442,7 +455,7 @@ def create_chrome_browser_setup_router(
 
     async def request_profile_setup_config(
         conn: HostConnection,
-        deployment: ChromeBrowserProfileSetup | None,
+        deployment: dict[str, Any] | None,
         *,
         save: bool = False,
         profile_setup: dict[str, Any] | None = None,
@@ -468,7 +481,7 @@ def create_chrome_browser_setup_router(
         return JSONResponse(
             {
                 "status": "ok",
-                "deployment": deployment.to_json_object() if deployment is not None else None,
+                "deployment": deployment,
                 "saved": result.get("profile_setup"),
                 "environment": result.get("environment"),
             }
@@ -478,7 +491,7 @@ def create_chrome_browser_setup_router(
     async def get_host_chrome_browser_profile_setup(
         request: Request,
         host_id: str,
-        deployment: ChromeBrowserProfileSetup | None = deployment_dependency,
+        deployment: dict[str, Any] | None = deployment_dependency,
     ) -> JSONResponse:
         """The host's saved profile setup setting, and the server's, which wins when set."""
         conn = await owned_host_by_id(request, host_id)
@@ -491,7 +504,7 @@ def create_chrome_browser_setup_router(
         request: Request,
         host_id: str,
         body: ChromeBrowserProfileSetupSaveRequest,
-        deployment: ChromeBrowserProfileSetup | None = deployment_dependency,
+        deployment: dict[str, Any] | None = deployment_dependency,
     ) -> JSONResponse:
         """Save the host's own profile setup setting, for sessions started afterwards."""
         conn = await owned_host_by_id(request, host_id)
@@ -501,8 +514,9 @@ def create_chrome_browser_setup_router(
         # server setting blocks saving only when it sets both.
         if (
             deployment is not None
-            and deployment.guides_sign_in
-            and deployment.copy_sign_in_domains
+            and deployment_profile_setup is not None
+            and deployment_profile_setup.guides_sign_in
+            and deployment_profile_setup.copy_sign_in_domains
         ):
             return _response(
                 "set_by_deployment",
