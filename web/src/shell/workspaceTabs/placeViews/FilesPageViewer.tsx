@@ -142,9 +142,15 @@ export function FilesPageViewer({
   // A rich file, or bytes that aren't text under a name that doesn't say so, has one toolbar
   // row: the app viewer's. Another linked comment opens its thread afresh.
   if (file.data && text === null) return <ComparisonFileViewer key={commentId} {...viewerProps} />;
-  // A failed refresh keeps the last content, so an open editor and its edits stay. A read
-  // that failed while the sandbox sleeps waits on the resume notice, then on its retry.
-  if (file.isError && !file.data && sandbox.status === "none" && !file.isFetching) {
+  // A failed refresh keeps the last content, so an open editor and its edits stay. A read that
+  // failed while the host is down waits on the resume notice or offline hint, then its retry.
+  if (
+    file.isError &&
+    !file.data &&
+    sandbox.status === "none" &&
+    serveable !== false &&
+    !file.isFetching
+  ) {
     return (
       <UnreadableFile
         viewer={viewerProps}

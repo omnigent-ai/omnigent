@@ -602,6 +602,33 @@ describe("useFileContent gating", () => {
     },
   );
 
+  it("reads once more when the first read fails just after the workspace can serve again", async () => {
+    onlineMock.mockReturnValue(undefined);
+    hostOnlineMock.mockReturnValue(false);
+    stubChatStore();
+    let fail!: (error: Error) => void;
+    fetchMock.mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          fail = reject;
+        }),
+    );
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { result, rerender } = renderHook(() => useFileContent("conv_late", "src/a.txt"), {
+      wrapper: ({ children }) => (
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      ),
+    });
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+    onlineMock.mockReturnValue(true);
+    rerender();
+    await act(async () => fail(new TypeError("Failed to fetch")));
+    await waitFor(() => expect(result.current.data?.content).toBe("hi"));
+    rerender();
+    await flushMicrotasks();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
   it("does not fetch when conversationId is undefined", async () => {
     onlineMock.mockReturnValue(true);
     stubChatStore();

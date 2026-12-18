@@ -5,6 +5,7 @@ import { toast } from "sonner";
 import { refreshRunnerHealth } from "@/hooks/useRunnerHealth";
 import { SANDBOX_RESUME_QUIET_LIMIT_MS, SANDBOX_RESUME_TIMED_OUT } from "@/lib/sandboxResume";
 import { retrySession, type PostEventResponse } from "@/lib/sessionsApi";
+import { wakeSandboxSession } from "@/lib/sandboxWake";
 import { useChatStore } from "@/store/chatStore";
 
 import {
@@ -144,6 +145,23 @@ describe("resumeSandbox", () => {
     second.resolve(recovered);
     await resumeB;
     expect(phase("s1")).toBe("awaiting_online");
+  });
+
+  it("leaves a wake it joined shared when its own attempt ends", async () => {
+    const held = deferred<PostEventResponse>();
+    vi.mocked(retrySession).mockReturnValue(held.promise);
+    useChatStore.setState({ conversationId: "s1", sandboxStatus: null });
+    // Another caller, such as Reconnect host, starts the wake; the resume joins it.
+    const started = wakeSandboxSession("s1");
+    const resume = resumeSandbox("s1");
+    observeSandboxLaunch("s1", { stage: "action_required", details: "Approve it" });
+    expect(phase("s1")).toBeUndefined();
+
+    const later = wakeSandboxSession("s1");
+    expect(retrySession).toHaveBeenCalledOnce();
+    held.resolve(recovered);
+    await expect(later).resolves.toBe(recovered);
+    await Promise.all([started, resume]);
   });
 
   it.each(["the request failed", "it timed out"] as const)(

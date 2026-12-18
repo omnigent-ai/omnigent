@@ -565,6 +565,20 @@ describe("FilesPageViewer", () => {
     } as never);
     expect(screen.getByLabelText("Loading a.ts")).toBeInTheDocument();
     expect(screen.queryByText(/Couldn’t open a\.ts/)).toBeNull();
+
+    // A host health confirms down, with no resume from here, says so over the stale failure.
+    cleanup();
+    workspace.serveable = false;
+    const fetchSpy = vi.fn();
+    vi.stubGlobal("fetch", fetchSpy);
+    try {
+      renderViewer("a.ts", { isError: true, error: new Error("Runner offline") } as never);
+      expect(screen.getByText("Agent is asleep")).toBeInTheDocument();
+      expect(screen.queryByText(/Couldn’t open a\.ts/)).toBeNull();
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("says a host that can't be woken from here is offline instead of spinning", () => {

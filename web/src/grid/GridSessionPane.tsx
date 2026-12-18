@@ -50,6 +50,7 @@ import { useSandboxStarting } from "@/hooks/useSessionReconnect";
 import { subAgentComposerLabel } from "@/shell/subagentLabel";
 import type { Session } from "@/lib/types";
 import { retrySession } from "@/lib/sessionsApi";
+import { wakeSandboxSession } from "@/lib/sandboxWake";
 import { readOnlyReasonForSessionLabels } from "@/lib/sessionCapabilities";
 import { readTranscriptViewDefault } from "@/lib/transcriptViewPreferences";
 import { MainTerminalView } from "@/shell/MainTerminalView";
@@ -271,10 +272,15 @@ export function GridSessionPane({
         !!session?.createdAt &&
         Date.now() / 1000 - session.createdAt < STARTING_GRACE_S));
   const resume = useCallback(async () => {
+    // An asleep sandbox joins any wake already on its way, so Resume never races it.
+    if (liveness.kind === "host_asleep") {
+      await wakeSandboxSession(sessionId);
+      return;
+    }
     const result = await retrySession(sessionId);
     if (!result.recovered)
       throw new Error("The session is already connected; no recovery was performed");
-  }, [sessionId]);
+  }, [sessionId, liveness.kind]);
   const deleteTerminal = useDeleteTerminal(sessionId);
   // Shells whose kill is in flight; a bulk close kills several at once, and the
   // mutation's ``variables`` holds only the last.
