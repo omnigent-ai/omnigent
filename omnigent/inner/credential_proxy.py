@@ -304,6 +304,10 @@ class MtlsContextProvider:
         return tuple(parts)
 
     @staticmethod
+    def _reject_encrypted_key() -> str:
+        raise ValueError("encrypted mTLS private keys are not supported")
+
+    @staticmethod
     def _build_ssl_context(
         *,
         cafile: str | None,
@@ -316,6 +320,7 @@ class MtlsContextProvider:
         ctx.load_cert_chain(
             certfile=str(cert_path),
             keyfile=str(key_path) if key_path is not None else None,
+            password=MtlsContextProvider._reject_encrypted_key,
         )
         if alpn_protocols is not None:
             ctx.set_alpn_protocols(alpn_protocols)

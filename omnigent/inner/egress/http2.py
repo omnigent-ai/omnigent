@@ -29,7 +29,11 @@ from omnigent.inner.egress.rules import EgressRule, check_request, is_dns_safe_h
 logger = logging.getLogger(__name__)
 
 _BUF_SIZE = 65536
-_MAX_CONCURRENT_HTTP1_FALLBACK_STREAMS = 32
+_STREAM_RECV_WINDOW = 65535
+_MAX_CONCURRENT_STREAMS = 32
+_CONN_RECV_WINDOW = _STREAM_RECV_WINDOW * _MAX_CONCURRENT_STREAMS
+_MAX_CONCURRENT_HTTP1_FALLBACK_STREAMS = _MAX_CONCURRENT_STREAMS
+_ADMISSION_TIMEOUT_SECONDS = 30.0
 _MIN_PRINTABLE_BYTE = 0x20
 _DEL_BYTE = 0x7F
 _HTTP_METHOD_TOKEN_RE = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
@@ -370,6 +374,19 @@ class _Http1FallbackStream:
     prefetched_upstream: tuple[asyncio.StreamReader, asyncio.StreamWriter] | None = None
 
 
+@dataclass
+class _AdmittingStream:
+    """Client stream awaiting async auth rewrite and upstream admission."""
+
+    ended_on_headers: bool = False
+    stream_ended: bool = False
+    pending_data: list[tuple[bytes, int]] = field(default_factory=list)
+    pending_trailers: list[tuple[bytes, bytes]] | None = None
+    pending_ack: int = 0
+    cancelled: bool = False
+    task: asyncio.Task[None] | None = None
+
+
 _H2_FRAME_HEADER_LEN = 9
 _H2_FRAME_TYPE_GOAWAY = 0x07
 
@@ -514,6 +531,12 @@ async def forward_http2_tunnel(
         config=h2.config.H2Configuration(client_side=False, header_encoding=None)
     )
     client_h2.initiate_connection()
+    client_h2.update_settings(
+        {h2.settings.SettingCodes.MAX_CONCURRENT_STREAMS: _MAX_CONCURRENT_STREAMS}
+    )
+    client_h2.increment_flow_control_window(
+        _CONN_RECV_WINDOW - _STREAM_RECV_WINDOW, stream_id=None
+    )
 
     client_write_lock = asyncio.Lock()
     upstream_connect_lock = asyncio.Lock()
@@ -523,6 +546,7 @@ async def forward_http2_tunnel(
     upstream_is_http1 = False
 
     client_stream_conn: dict[int, _UpstreamH2Conn] = {}
+    admitting_streams: dict[int, _AdmittingStream] = {}
     denied_client_streams: set[int] = set()
     u2c_states: dict[int, _OutboundStreamState] = {}
     h1_window_events: dict[int, asyncio.Event] = {}
@@ -889,6 +913,8 @@ async def forward_http2_tunnel(
                     _cleanup_stream_pair(conn, client_sid, up_sid)
             with contextlib.suppress(Exception):
                 await flush_client()
+            with contextlib.suppress(Exception):
+                await conn.flush()
             conn.writer.close()
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(conn.writer.wait_closed(), timeout=2)
@@ -1179,12 +1205,20 @@ async def forward_http2_tunnel(
                 with contextlib.suppress(Exception):
                     await asyncio.wait_for(writer.wait_closed(), timeout=2)
 
-    async def _spawn_h1_fallback(stream_id: int, pending_stream: _Http1FallbackStream) -> None:
+    async def _spawn_h1_fallback(
+        stream_id: int,
+        pending_stream: _Http1FallbackStream,
+        *,
+        client_stream_ended: bool = False,
+    ) -> None:
         if len(h1_tasks) >= _MAX_CONCURRENT_HTTP1_FALLBACK_STREAMS:
             if pending_stream.prefetched_upstream is not None:
                 pending_stream.prefetched_upstream[1].close()
                 pending_stream.prefetched_upstream = None
-            if not pending_stream.ended_on_headers:
+            if pending_stream.pending_ack > 0:
+                _safe_ack(client_h2, pending_stream.pending_ack, stream_id)
+                pending_stream.pending_ack = 0
+            if not client_stream_ended and not pending_stream.ended_on_headers:
                 denied_client_streams.add(stream_id)
             await _send_client_error(
                 stream_id,
@@ -1193,7 +1227,7 @@ async def forward_http2_tunnel(
                 is_grpc=pending_stream.request.is_grpc,
             )
             return
-        if not pending_stream.ended_on_headers:
+        if not client_stream_ended and not pending_stream.ended_on_headers:
             h1_fallback_streams[stream_id] = pending_stream
         task = asyncio.create_task(_forward_h2_stream_over_http1(stream_id, pending_stream))
 
@@ -1245,6 +1279,9 @@ async def forward_http2_tunnel(
                 config=h2.config.H2Configuration(client_side=True, header_encoding=None)
             )
             up_h2.initiate_connection()
+            up_h2.increment_flow_control_window(
+                _CONN_RECV_WINDOW - _STREAM_RECV_WINDOW, stream_id=None
+            )
             conn = _UpstreamH2Conn(h2_conn=up_h2, reader=reader, writer=writer)
             try:
                 await conn.flush()
@@ -1254,6 +1291,227 @@ async def forward_http2_tunnel(
             conn.task = asyncio.create_task(_upstream_read_loop(conn))
             active_upstream = conn
             return conn, None
+
+    async def _admit_stream(stream_id: int, req: ParsedH2Request, admit: _AdmittingStream) -> None:
+        """Run credential rewrite and upstream dial without blocking downstream H2 frames."""
+
+        def _mark_denied() -> None:
+            if not admit.stream_ended:
+                denied_client_streams.add(stream_id)
+
+        try:
+            try:
+                rewritten_headers, auth_error, auth_status = await asyncio.wait_for(
+                    rewrite_auth(req.method, host, req.regular_headers),
+                    timeout=_ADMISSION_TIMEOUT_SECONDS,
+                )
+            except Exception as exc:  # noqa: BLE001 — auth refresh failure maps to 502
+                if admit.cancelled or admitting_streams.get(stream_id) is not admit:
+                    return
+                logger.warning(
+                    "Credential rewrite failed for %s https://%s:%d%s - %s",
+                    req.method,
+                    host,
+                    port,
+                    req.path,
+                    exc,
+                )
+                admitting_streams.pop(stream_id, None)
+                _mark_denied()
+                await _send_client_error(stream_id, 502, str(exc), is_grpc=req.is_grpc)
+                return
+
+            if admit.cancelled or admitting_streams.get(stream_id) is not admit:
+                return
+            if auth_error is not None:
+                logger.warning(
+                    "BLOCKED-H2-CREDENTIAL %s https://%s:%d%s — %s",
+                    req.method,
+                    host,
+                    port,
+                    req.path,
+                    auth_error,
+                )
+                admitting_streams.pop(stream_id, None)
+                _mark_denied()
+                await _send_client_error(stream_id, auth_status, auth_error, is_grpc=req.is_grpc)
+                return
+
+            logger.info("ALLOW-H2 %s https://%s:%d%s", req.method, host, port, req.path)
+            try:
+                up_conn, h1_conn = await _ensure_upstream()
+            except PermissionError as exc:
+                if admit.cancelled or admitting_streams.get(stream_id) is not admit:
+                    return
+                logger.warning("BLOCKED-DEST h2://%s:%d - %s", host, port, exc)
+                admitting_streams.pop(stream_id, None)
+                _mark_denied()
+                await _send_client_error(stream_id, 403, str(exc), is_grpc=req.is_grpc)
+                return
+            except Exception as exc:  # noqa: BLE001 — upstream dial failure maps to 502
+                if admit.cancelled or admitting_streams.get(stream_id) is not admit:
+                    return
+                logger.warning("Cannot connect HTTP/2 upstream %s:%d - %s", host, port, exc)
+                admitting_streams.pop(stream_id, None)
+                _mark_denied()
+                await _send_client_error(stream_id, 502, str(exc), is_grpc=req.is_grpc)
+                return
+
+            if admit.cancelled or admitting_streams.get(stream_id) is not admit:
+                if h1_conn is not None:
+                    h1_conn[1].close()
+                return
+
+            if up_conn is None:
+                # Upstream negotiated HTTP/1.1 instead of HTTP/2.
+                if req.is_grpc:
+                    if h1_conn is not None:
+                        h1_conn[1].close()
+                    admitting_streams.pop(stream_id, None)
+                    _mark_denied()
+                    await _send_client_error(
+                        stream_id,
+                        502,
+                        "upstream does not support HTTP/2 for gRPC",
+                        is_grpc=True,
+                    )
+                    return
+                content_length, cl_valid = _parse_single_content_length(rewritten_headers)
+                if not cl_valid or (admit.ended_on_headers and content_length not in (None, 0)):
+                    if h1_conn is not None:
+                        h1_conn[1].close()
+                    admitting_streams.pop(stream_id, None)
+                    _mark_denied()
+                    await _send_client_error(
+                        stream_id,
+                        400,
+                        "invalid Content-Length header",
+                        is_grpc=req.is_grpc,
+                    )
+                    return
+                admitting_streams.pop(stream_id, None)
+                pending_h1 = _Http1FallbackStream(
+                    request=req,
+                    regular_headers=rewritten_headers,
+                    content_length=content_length,
+                    ended_on_headers=admit.ended_on_headers,
+                    prefetched_upstream=h1_conn,
+                )
+                for chunk_bytes, fc_len in admit.pending_data:
+                    pending_h1.body_queue.put_nowait((chunk_bytes, fc_len))
+                pending_h1.pending_ack = admit.pending_ack
+                admit.pending_ack = 0
+                if admit.stream_ended and not admit.ended_on_headers:
+                    pending_h1.body_queue.put_nowait(None)
+                await _spawn_h1_fallback(
+                    stream_id, pending_h1, client_stream_ended=admit.stream_ended
+                )
+                return
+
+            outbound_headers = build_upstream_h2_headers(req, regular_headers=rewritten_headers)
+            try:
+                up_stream_id = up_conn.h2_conn.get_next_available_stream_id()
+                up_conn.h2_conn.send_headers(
+                    up_stream_id,
+                    outbound_headers,
+                    end_stream=admit.ended_on_headers,
+                )
+            except h2.exceptions.TooManyStreamsError:
+                try:
+                    retry_conn, retry_h1 = await _ensure_upstream(force_new=True)
+                except PermissionError as exc:
+                    if admit.cancelled or admitting_streams.get(stream_id) is not admit:
+                        return
+                    logger.warning("BLOCKED-DEST h2://%s:%d - %s", host, port, exc)
+                    admitting_streams.pop(stream_id, None)
+                    _mark_denied()
+                    await _send_client_error(stream_id, 403, str(exc), is_grpc=req.is_grpc)
+                    return
+                except Exception as exc:  # noqa: BLE001 — upstream dial failure maps to 502
+                    if admit.cancelled or admitting_streams.get(stream_id) is not admit:
+                        return
+                    logger.warning(
+                        "Cannot open overflow HTTP/2 upstream %s:%d - %s", host, port, exc
+                    )
+                    admitting_streams.pop(stream_id, None)
+                    _mark_denied()
+                    await _send_client_error(stream_id, 502, str(exc), is_grpc=req.is_grpc)
+                    return
+                if admit.cancelled or admitting_streams.get(stream_id) is not admit:
+                    if retry_h1 is not None:
+                        retry_h1[1].close()
+                    return
+                if retry_conn is None:
+                    if retry_h1 is not None:
+                        retry_h1[1].close()
+                    admitting_streams.pop(stream_id, None)
+                    _mark_denied()
+                    _safe_reset(client_h2, stream_id, h2.errors.ErrorCodes.REFUSED_STREAM)
+                    await flush_client()
+                    return
+                up_conn = retry_conn
+                try:
+                    up_stream_id = up_conn.h2_conn.get_next_available_stream_id()
+                    up_conn.h2_conn.send_headers(
+                        up_stream_id,
+                        outbound_headers,
+                        end_stream=admit.ended_on_headers,
+                    )
+                except h2.exceptions.H2Error:
+                    admitting_streams.pop(stream_id, None)
+                    _mark_denied()
+                    _safe_reset(client_h2, stream_id, h2.errors.ErrorCodes.REFUSED_STREAM)
+                    await flush_client()
+                    return
+            except h2.exceptions.H2Error as exc:
+                logger.warning("Upstream HTTP/2 stream start failed %s:%d - %s", host, port, exc)
+                admitting_streams.pop(stream_id, None)
+                _mark_denied()
+                await _send_client_error(
+                    stream_id,
+                    502,
+                    "upstream HTTP/2 connection unavailable",
+                    is_grpc=req.is_grpc,
+                )
+                return
+
+            admitting_streams.pop(stream_id, None)
+            client_stream_conn[stream_id] = up_conn
+            up_conn.client_to_up[stream_id] = up_stream_id
+            up_conn.up_to_client[up_stream_id] = stream_id
+            c2u = _OutboundStreamState(ended=admit.ended_on_headers)
+            for chunk_bytes, _fc in admit.pending_data:
+                if chunk_bytes:
+                    c2u.pending_data.extend(chunk_bytes)
+            c2u.pending_ack = admit.pending_ack
+            admit.pending_ack = 0
+            if admit.pending_trailers is not None:
+                c2u.pending_trailers = admit.pending_trailers
+            if admit.stream_ended and not c2u.ended:
+                c2u.end_stream_pending = True
+            up_conn.c2u_states[up_stream_id] = c2u
+            u2c_states[stream_id] = _OutboundStreamState()
+            if c2u.pending_data or c2u.pending_ack or c2u.end_stream_pending:
+                _flush_outbound_stream(
+                    up_conn.h2_conn,
+                    up_stream_id,
+                    c2u,
+                    ack_h2=client_h2,
+                    ack_stream_id=stream_id,
+                )
+                _maybe_cleanup(up_conn, stream_id, up_stream_id)
+            await up_conn.flush()
+            await flush_client()
+        except asyncio.CancelledError:
+            pass
+        finally:
+            if admitting_streams.get(stream_id) is admit:
+                admitting_streams.pop(stream_id, None)
+            if admit.pending_ack > 0:
+                _safe_ack(client_h2, admit.pending_ack, stream_id)
+                admit.pending_ack = 0
+                with contextlib.suppress(Exception):
+                    await flush_client()
 
     async def _process_client_bytes(chunk: bytes) -> bool:
         try:
@@ -1293,140 +1551,25 @@ async def forward_http2_tunnel(
                     await _send_client_error(stream_id, 403, msg, is_grpc=req.is_grpc)
                     continue
 
-                rewritten_headers, auth_error, auth_status = await rewrite_auth(
-                    req.method, host, req.regular_headers
-                )
-                if auth_error is not None:
-                    logger.warning(
-                        "BLOCKED-H2-CREDENTIAL %s https://%s:%d%s — %s",
-                        req.method,
-                        host,
-                        port,
-                        req.path,
-                        auth_error,
-                    )
+                if len(admitting_streams) >= _MAX_CONCURRENT_STREAMS:
                     _mark_denied()
-                    await _send_client_error(
-                        stream_id, auth_status, auth_error, is_grpc=req.is_grpc
-                    )
+                    _safe_reset(client_h2, stream_id, h2.errors.ErrorCodes.REFUSED_STREAM)
                     continue
 
-                logger.info("ALLOW-H2 %s https://%s:%d%s", req.method, host, port, req.path)
-                try:
-                    up_conn, h1_conn = await _ensure_upstream()
-                except PermissionError as exc:
-                    logger.warning("BLOCKED-DEST h2://%s:%d - %s", host, port, exc)
-                    _mark_denied()
-                    await _send_client_error(stream_id, 403, str(exc), is_grpc=req.is_grpc)
-                    continue
-                except Exception as exc:  # noqa: BLE001 — upstream dial failure maps to 502
-                    logger.warning("Cannot connect HTTP/2 upstream %s:%d - %s", host, port, exc)
-                    _mark_denied()
-                    await _send_client_error(stream_id, 502, str(exc), is_grpc=req.is_grpc)
-                    continue
-
-                if up_conn is None:
-                    # Upstream negotiated HTTP/1.1 instead of HTTP/2.
-                    if req.is_grpc:
-                        if h1_conn is not None:
-                            h1_conn[1].close()
-                        _mark_denied()
-                        await _send_client_error(
-                            stream_id,
-                            502,
-                            "upstream does not support HTTP/2 for gRPC",
-                            is_grpc=True,
-                        )
-                        continue
-                    content_length, cl_valid = _parse_single_content_length(rewritten_headers)
-                    ended_on_headers = event.stream_ended is not None
-                    if not cl_valid or (ended_on_headers and content_length not in (None, 0)):
-                        if h1_conn is not None:
-                            h1_conn[1].close()
-                        _mark_denied()
-                        await _send_client_error(
-                            stream_id,
-                            400,
-                            "invalid Content-Length header",
-                            is_grpc=req.is_grpc,
-                        )
-                        continue
-                    pending_h1 = _Http1FallbackStream(
-                        request=req,
-                        regular_headers=rewritten_headers,
-                        content_length=content_length,
-                        ended_on_headers=ended_on_headers,
-                        prefetched_upstream=h1_conn,
-                    )
-                    await _spawn_h1_fallback(stream_id, pending_h1)
-                    continue
-
-                outbound_headers = build_upstream_h2_headers(
-                    req, regular_headers=rewritten_headers
+                ended_on_headers = event.stream_ended is not None
+                admit = _AdmittingStream(
+                    ended_on_headers=ended_on_headers,
+                    stream_ended=ended_on_headers,
                 )
-                try:
-                    up_stream_id = up_conn.h2_conn.get_next_available_stream_id()
-                    up_conn.h2_conn.send_headers(
-                        up_stream_id,
-                        outbound_headers,
-                        end_stream=event.stream_ended is not None,
-                    )
-                except h2.exceptions.TooManyStreamsError:
-                    try:
-                        retry_conn, retry_h1 = await _ensure_upstream(force_new=True)
-                    except PermissionError as exc:
-                        logger.warning("BLOCKED-DEST h2://%s:%d - %s", host, port, exc)
-                        _mark_denied()
-                        await _send_client_error(stream_id, 403, str(exc), is_grpc=req.is_grpc)
-                        continue
-                    except Exception as exc:  # noqa: BLE001 — upstream dial failure maps to 502
-                        logger.warning(
-                            "Cannot open overflow HTTP/2 upstream %s:%d - %s", host, port, exc
-                        )
-                        _mark_denied()
-                        await _send_client_error(stream_id, 502, str(exc), is_grpc=req.is_grpc)
-                        continue
-                    if retry_conn is None:
-                        if retry_h1 is not None:
-                            retry_h1[1].close()
-                        _mark_denied()
-                        _safe_reset(client_h2, stream_id, h2.errors.ErrorCodes.REFUSED_STREAM)
-                        await flush_client()
-                        continue
-                    up_conn = retry_conn
-                    try:
-                        up_stream_id = up_conn.h2_conn.get_next_available_stream_id()
-                        up_conn.h2_conn.send_headers(
-                            up_stream_id,
-                            outbound_headers,
-                            end_stream=event.stream_ended is not None,
-                        )
-                    except h2.exceptions.H2Error:
-                        _mark_denied()
-                        _safe_reset(client_h2, stream_id, h2.errors.ErrorCodes.REFUSED_STREAM)
-                        await flush_client()
-                        continue
-                except h2.exceptions.H2Error as exc:
-                    logger.warning(
-                        "Upstream HTTP/2 stream start failed %s:%d - %s", host, port, exc
-                    )
-                    _mark_denied()
-                    await _send_client_error(
-                        stream_id,
-                        502,
-                        "upstream HTTP/2 connection unavailable",
-                        is_grpc=req.is_grpc,
-                    )
-                    continue
-                client_stream_conn[stream_id] = up_conn
-                up_conn.client_to_up[stream_id] = up_stream_id
-                up_conn.up_to_client[up_stream_id] = stream_id
-                up_conn.c2u_states[up_stream_id] = _OutboundStreamState(
-                    ended=event.stream_ended is not None
-                )
-                u2c_states[stream_id] = _OutboundStreamState()
+                admitting_streams[stream_id] = admit
+                admit.task = asyncio.create_task(_admit_stream(stream_id, req, admit))
             elif isinstance(event, h2.events.DataReceived):
                 stream_id = event.stream_id
+                admit = admitting_streams.get(stream_id)
+                if admit is not None:
+                    admit.pending_data.append((event.data, event.flow_controlled_length))
+                    admit.pending_ack += event.flow_controlled_length
+                    continue
                 pending_h1 = h1_fallback_streams.get(stream_id)
                 if pending_h1 is not None:
                     pending_h1.pending_ack += event.flow_controlled_length
@@ -1449,6 +1592,11 @@ async def forward_http2_tunnel(
                         ack_stream_id=stream_id,
                     )
             elif isinstance(event, h2.events.TrailersReceived):
+                admit = admitting_streams.get(event.stream_id)
+                if admit is not None:
+                    admit.pending_trailers = _filter_h2_headers(event.headers)
+                    admit.stream_ended = True
+                    continue
                 up_conn = client_stream_conn.get(event.stream_id)
                 up_sid = up_conn.client_to_up.get(event.stream_id) if up_conn is not None else None
                 if up_conn is not None and up_sid is not None:
@@ -1465,6 +1613,10 @@ async def forward_http2_tunnel(
                     _maybe_cleanup(up_conn, event.stream_id, up_sid)
             elif isinstance(event, h2.events.StreamEnded):
                 stream_id = event.stream_id
+                admit = admitting_streams.get(stream_id)
+                if admit is not None:
+                    admit.stream_ended = True
+                    continue
                 pending_h1 = h1_fallback_streams.pop(stream_id, None)
                 if pending_h1 is not None:
                     pending_h1.body_queue.put_nowait(None)
@@ -1543,6 +1695,14 @@ async def forward_http2_tunnel(
             elif isinstance(event, h2.events.StreamReset):
                 stream_id = event.stream_id
                 denied_client_streams.discard(stream_id)
+                admit = admitting_streams.pop(stream_id, None)
+                if admit is not None:
+                    admit.cancelled = True
+                    if admit.pending_ack > 0:
+                        _safe_ack(client_h2, admit.pending_ack, stream_id)
+                        admit.pending_ack = 0
+                    if admit.task is not None:
+                        admit.task.cancel()
                 pending_h1 = h1_fallback_streams.pop(stream_id, None)
                 if pending_h1 is not None:
                     if pending_h1.prefetched_upstream is not None:
@@ -1583,6 +1743,14 @@ async def forward_http2_tunnel(
     except (ConnectionResetError, BrokenPipeError):
         pass
     finally:
+        admit_tasks = [a.task for a in admitting_streams.values() if a.task is not None]
+        for admit in admitting_streams.values():
+            admit.cancelled = True
+        admitting_streams.clear()
+        for task in admit_tasks:
+            task.cancel()
+        if admit_tasks:
+            await asyncio.gather(*admit_tasks, return_exceptions=True)
         for pending_h1 in h1_fallback_streams.values():
             if pending_h1.prefetched_upstream is not None:
                 pending_h1.prefetched_upstream[1].close()

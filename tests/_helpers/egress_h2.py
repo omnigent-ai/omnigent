@@ -449,35 +449,55 @@ def h2_client_reset_buffered_upload(
     payload: bytes,
     *,
     wait_upstream_ready: Callable[[], None] | None = None,
-) -> int:
-    """Send *payload*, cancel via RST_STREAM, and return the final connection send window."""
+) -> tuple[int, int]:
+    """Cancel buffered uploads exceeding half the connection window and return (initial, final)."""
     with _open_tls_connect_tunnel(
         proxy_port, connect_target, server_hostname, ca_bundle_path
     ) as tls:
-        tls.settimeout(2.0)
+        tls.settimeout(3.0)
         conn = h2.connection.H2Connection(
             config=h2.config.H2Configuration(client_side=True, header_encoding="utf-8")
         )
         conn.initiate_connection()
-        sid = conn.get_next_available_stream_id()
-        conn.send_headers(sid, request_headers, end_stream=False)
         tls.sendall(conn.data_to_send())
 
-        # Wait until the upstream has established its zero-window SETTINGS with the proxy
-        # before sending DATA so the proxy deterministically buffers the upload.
+        # Read proxy's initial SETTINGS + connection WINDOW_UPDATE to learn initial_window.
+        got_settings = False
+        while not got_settings or conn.outbound_flow_control_window <= 65535:
+            data = tls.recv(65536)
+            assert data, "connection closed before proxy initial SETTINGS"
+            for ev in conn.receive_data(data):
+                if isinstance(ev, h2.events.RemoteSettingsChanged):
+                    got_settings = True
+            out = conn.data_to_send()
+            if out:
+                tls.sendall(out)
+        initial_window = int(conn.outbound_flow_control_window)
+
+        # Open first stream and wait for upstream zero-window SETTINGS ACK so every
+        # subsequent upload is deterministically buffered by the proxy.
+        first_sid = conn.get_next_available_stream_id()
+        conn.send_headers(first_sid, request_headers, end_stream=False)
+        tls.sendall(conn.data_to_send())
         if wait_upstream_ready is not None:
             wait_upstream_ready()
 
-        pos = 0
-        while pos < len(payload):
-            chunk_len = min(len(payload) - pos, conn.max_outbound_frame_size)
-            conn.send_data(sid, payload[pos : pos + chunk_len], end_stream=False)
-            pos += chunk_len
-        tls.sendall(conn.data_to_send())
-        conn.reset_stream(sid, error_code=h2.errors.ErrorCodes.CANCEL)
-        tls.sendall(conn.data_to_send())
+        # Cancel exactly enough buffered streams to reach half of initial_window so h2's
+        # WindowManager emits a connection-level WINDOW_UPDATE restoring initial_window.
+        rounds = (initial_window // 2 + len(payload) - 1) // len(payload)
+        for idx in range(rounds):
+            sid = first_sid if idx == 0 else conn.get_next_available_stream_id()
+            if idx > 0:
+                conn.send_headers(sid, request_headers, end_stream=False)
+            pos = 0
+            while pos < len(payload):
+                chunk_len = min(len(payload) - pos, conn.max_outbound_frame_size)
+                conn.send_data(sid, payload[pos : pos + chunk_len], end_stream=False)
+                pos += chunk_len
+            conn.reset_stream(sid, error_code=h2.errors.ErrorCodes.CANCEL)
+            tls.sendall(conn.data_to_send())
 
-        while conn.outbound_flow_control_window < 65535:
+        while conn.outbound_flow_control_window < initial_window:
             try:
                 data = tls.recv(65536)
             except TimeoutError:
@@ -488,7 +508,7 @@ def h2_client_reset_buffered_upload(
             out = conn.data_to_send()
             if out:
                 tls.sendall(out)
-        return int(conn.outbound_flow_control_window)
+        return initial_window, int(conn.outbound_flow_control_window)
 
 
 def h2_client_response_credit_recovery(
@@ -584,3 +604,183 @@ def h2_client_response_credit_recovery(
             if out:
                 tls.sendall(out)
         return drained_bodies, bytes(final_body)
+
+
+def h2_client_paused_stream_non_starvation(
+    proxy_port: int,
+    connect_target: str,
+    server_hostname: str,
+    ca_bundle_path: Path,
+    *,
+    stream_a_headers: list[tuple[str, str]],
+    stream_b_headers: list[tuple[str, str]],
+    stream_a_body: bytes = b"",
+    stream_b_body: bytes = b"",
+    initial_window_size: int | None = None,
+    wait_a_paused: Callable[[], None],
+    grant_b_receive_window: bool = False,
+) -> tuple[dict[str, str], bytes, dict[str, str]]:
+    """Keep stream A paused throughout while stream B transfers a nonempty body and finishes."""
+    with _open_tls_connect_tunnel(
+        proxy_port, connect_target, server_hostname, ca_bundle_path
+    ) as tls:
+        tls.settimeout(5.0)
+        conn = h2.connection.H2Connection(
+            config=h2.config.H2Configuration(client_side=True, header_encoding="utf-8")
+        )
+        conn.initiate_connection()
+        if initial_window_size is not None:
+            conn.update_settings(
+                {h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: initial_window_size}
+            )
+        tls.sendall(conn.data_to_send())
+
+        # Drain proxy's initial SETTINGS + connection WINDOW_UPDATE before sending.
+        got_settings = False
+        while not got_settings or conn.outbound_flow_control_window <= 65535:
+            data = tls.recv(65536)
+            assert data, "connection closed before proxy initial SETTINGS"
+            for ev in conn.receive_data(data):
+                if isinstance(ev, h2.events.RemoteSettingsChanged):
+                    got_settings = True
+            out = conn.data_to_send()
+            if out:
+                tls.sendall(out)
+
+        sid_a = conn.get_next_available_stream_id()
+        conn.send_headers(sid_a, stream_a_headers, end_stream=not stream_a_body)
+        if stream_a_body:
+            pos = 0
+            while pos < len(stream_a_body):
+                chunk_len = min(len(stream_a_body) - pos, conn.max_outbound_frame_size)
+                conn.send_data(sid_a, stream_a_body[pos : pos + chunk_len], end_stream=False)
+                pos += chunk_len
+        tls.sendall(conn.data_to_send())
+
+        # Wait until stream A is definitively paused with 65,535 bytes buffered.
+        wait_a_paused()
+
+        sid_b = conn.get_next_available_stream_id()
+        conn.send_headers(sid_b, stream_b_headers, end_stream=not stream_b_body)
+        if grant_b_receive_window:
+            conn.increment_flow_control_window(65535, stream_id=sid_b)
+        pending_b = bytearray(stream_b_body)
+
+        def _pump_b() -> None:
+            while pending_b:
+                win = conn.local_flow_control_window(sid_b)
+                if win <= 0:
+                    break
+                n = min(len(pending_b), win, conn.max_outbound_frame_size)
+                piece = bytes(pending_b[:n])
+                del pending_b[:n]
+                conn.send_data(sid_b, piece, end_stream=not pending_b)
+
+        _pump_b()
+        out = conn.data_to_send()
+        if out:
+            tls.sendall(out)
+
+        resp_headers_b: dict[str, str] = {}
+        resp_body_b = bytearray()
+        resp_trailers_b: dict[str, str] = {}
+        b_ended = False
+        while not b_ended:
+            data = tls.recv(65536)
+            assert data, "connection closed before stream B completed"
+            for ev in conn.receive_data(data):
+                if isinstance(ev, h2.events.ResponseReceived) and ev.stream_id == sid_b:
+                    resp_headers_b = dict(ev.headers)
+                elif isinstance(ev, h2.events.DataReceived):
+                    if ev.stream_id == sid_b:
+                        resp_body_b.extend(ev.data)
+                        if ev.flow_controlled_length > 0:
+                            conn.acknowledge_received_data(ev.flow_controlled_length, sid_b)
+                elif isinstance(ev, h2.events.TrailersReceived) and ev.stream_id == sid_b:
+                    resp_trailers_b = dict(ev.headers)
+                elif isinstance(ev, h2.events.WindowUpdated):
+                    _pump_b()
+                elif isinstance(ev, h2.events.StreamEnded) and ev.stream_id == sid_b:
+                    b_ended = True
+            _pump_b()
+            out = conn.data_to_send()
+            if out:
+                tls.sendall(out)
+        return resp_headers_b, bytes(resp_body_b), resp_trailers_b
+
+
+def h2_client_stalled_admission_liveness(
+    proxy_port: int,
+    connect_target: str,
+    server_hostname: str,
+    ca_bundle_path: Path,
+    *,
+    stream_a_headers: list[tuple[str, str]],
+    stream_b_headers: list[tuple[str, str]],
+    wait_a_ready: Callable[[], None],
+    wait_b_stalled: Callable[[], None],
+    wait_a_reset_observed: Callable[[], None],
+    release_b_handshake: Callable[[], None],
+) -> tuple[bool, dict[str, str], bytes]:
+    """Verify PING ACK and active-stream RST_STREAM succeed while stream B's dial stalls."""
+    with _open_tls_connect_tunnel(
+        proxy_port, connect_target, server_hostname, ca_bundle_path
+    ) as tls:
+        tls.settimeout(5.0)
+        conn = h2.connection.H2Connection(
+            config=h2.config.H2Configuration(client_side=True, header_encoding="utf-8")
+        )
+        conn.initiate_connection()
+        sid_a = conn.get_next_available_stream_id()
+        conn.send_headers(sid_a, stream_a_headers, end_stream=False)
+        tls.sendall(conn.data_to_send())
+
+        wait_a_ready()
+
+        # Submit stream B, which triggers an overflow upstream dial whose TLS handshake stalls.
+        sid_b = conn.get_next_available_stream_id()
+        conn.send_headers(sid_b, stream_b_headers, end_stream=True)
+        tls.sendall(conn.data_to_send())
+
+        wait_b_stalled()
+
+        # While B's TLS handshake is STILL stalled, send PING + RST_STREAM(A) and confirm
+        # BOTH are processed immediately before releasing B's handshake.
+        ping_payload = b"liveping"
+        conn.ping(ping_payload)
+        conn.reset_stream(sid_a, error_code=h2.errors.ErrorCodes.CANCEL)
+        tls.sendall(conn.data_to_send())
+
+        got_ping_ack = False
+        while not got_ping_ack:
+            data = tls.recv(65536)
+            assert data, "connection closed before PING ACK"
+            for ev in conn.receive_data(data):
+                if isinstance(ev, h2.events.PingAckReceived) and ev.ping_data == ping_payload:
+                    got_ping_ack = True
+            out = conn.data_to_send()
+            if out:
+                tls.sendall(out)
+
+        wait_a_reset_observed()
+        release_b_handshake()
+
+        resp_headers_b: dict[str, str] = {}
+        resp_body_b = bytearray()
+        b_ended = False
+        while not b_ended:
+            data = tls.recv(65536)
+            assert data, "connection closed before stream B completed after handshake release"
+            for ev in conn.receive_data(data):
+                if isinstance(ev, h2.events.ResponseReceived) and ev.stream_id == sid_b:
+                    resp_headers_b = dict(ev.headers)
+                elif isinstance(ev, h2.events.DataReceived) and ev.stream_id == sid_b:
+                    resp_body_b.extend(ev.data)
+                    if ev.flow_controlled_length > 0:
+                        conn.acknowledge_received_data(ev.flow_controlled_length, sid_b)
+                elif isinstance(ev, h2.events.StreamEnded) and ev.stream_id == sid_b:
+                    b_ended = True
+            out = conn.data_to_send()
+            if out:
+                tls.sendall(out)
+        return got_ping_ack, resp_headers_b, bytes(resp_body_b)

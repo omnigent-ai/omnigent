@@ -50,9 +50,11 @@ from omnigent.spec.parser import _parse_credential_proxy, _parse_os_env_sandbox
 from tests._helpers.egress_h2 import (
     h2_client_exchange,
     h2_client_multi_stream_exchange,
+    h2_client_paused_stream_non_starvation,
     h2_client_reset_and_continue,
     h2_client_reset_buffered_upload,
     h2_client_response_credit_recovery,
+    h2_client_stalled_admission_liveness,
     resolve_to_ips,
     unused_tcp_port,
 )
@@ -554,7 +556,13 @@ def test_mtls_source_and_ca_protection_rejects_overlapping_grants(tmp_path: Path
         assert boundary_alias == cert_path.resolve()
 
 
-def test_mtls_context_provider_fails_closed_on_missing_or_corrupt_files(tmp_path: Path) -> None:
+def test_mtls_context_provider_reloads_on_rotation_and_fails_closed_on_corruption(
+    tmp_path: Path,
+) -> None:
+    from cryptography.hazmat.primitives import serialization
+
+    # Missing, corrupt, and passphrase-encrypted private keys fail closed immediately
+    # at startup (never prompting interactively on a TTY).
     with pytest.raises(ValueError, match="failed to load mTLS"):
         MtlsContextProvider(str(tmp_path / "missing.crt"))
 
@@ -563,10 +571,6 @@ def test_mtls_context_provider_fails_closed_on_missing_or_corrupt_files(tmp_path
     with pytest.raises(ValueError, match="failed to load mTLS"):
         MtlsContextProvider(str(bad))
 
-
-def test_mtls_context_provider_reloads_on_rotation_and_fails_closed_on_corruption(
-    tmp_path: Path,
-) -> None:
     ca_cert, ca_key, ca_path = generate_mtls_ca(tmp_path)
     cert_v1, key_v1 = issue_mtls_leaf(
         tmp_path, ca_cert, ca_key, common_name="client-v1", client_auth=True, prefix="v1"
@@ -574,6 +578,17 @@ def test_mtls_context_provider_reloads_on_rotation_and_fails_closed_on_corruptio
     cert_v2, key_v2 = issue_mtls_leaf(
         tmp_path, ca_cert, ca_key, common_name="client-v2", client_auth=True, prefix="v2"
     )
+    encrypted_key = tmp_path / "encrypted.key"
+    plain_key_obj = serialization.load_pem_private_key(key_v1.read_bytes(), password=None)
+    encrypted_key.write_bytes(
+        plain_key_obj.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.BestAvailableEncryption(b"test-passphrase"),
+        )
+    )
+    with pytest.raises(ValueError, match="encrypted mTLS private keys are not supported"):
+        MtlsContextProvider(str(cert_v1), key_file=str(encrypted_key))
 
     active_cert = tmp_path / "active.crt"
     active_key = tmp_path / "active.key"
@@ -2855,7 +2870,7 @@ async def test_proxy_h2_fallback_cancellation_truncation_and_window_recovery(
     )
     proxy_h2_port = await proxy_h2.start_tcp()
     try:
-        final_window = await asyncio.to_thread(
+        initial_window, final_window = await asyncio.to_thread(
             lambda: h2_client_reset_buffered_upload(
                 proxy_h2_port,
                 f"{host}:{h2_port}",
@@ -2868,17 +2883,329 @@ async def test_proxy_h2_fallback_cancellation_truncation_and_window_recovery(
                     (":path", "/pkg.Svc/Upload"),
                     ("content-type", "application/grpc"),
                 ],
-                b"u" * (32 * 1024),
+                b"u" * 65535,
                 wait_upstream_ready=lambda: _require_event(upstream_zero_window_acked),
             )
         )
         assert upstream_zero_window_acked.is_set()
         assert upstream_data_bytes == 0
-        assert final_window == 65535
+        assert final_window == initial_window
     finally:
         await proxy_h2.stop()
         h2_srv.close()
         await h2_srv.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_proxy_h2_paused_stream_does_not_starve_other_streams(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A paused HTTP/2 stream (65,535 bytes buffered at zero peer window) must not
+    starve unrelated streams on the same connection in either download or upload
+    direction.
+    """
+    import h2.settings
+
+    proxy_ca_cert, proxy_ca_key = ensure_ca(cache_dir=tmp_path / "proxy-ca")
+    proxy_bundle = ensure_ca_bundle(proxy_ca_cert, cache_dir=tmp_path / "proxy-ca")
+    up_ca, up_ca_key, up_ca_path = generate_mtls_ca(tmp_path / "starve-ca", "starve-ca")
+    host = "starve.internal.example.com"
+    srv_cert, srv_key = issue_mtls_leaf(
+        tmp_path / "starve-ca",
+        up_ca,
+        up_ca_key,
+        common_name=host,
+        dns_names=(host,),
+        client_auth=False,
+    )
+
+    down_a_paused = threading.Event()
+    up_a_paused = threading.Event()
+    b_payload = b"B" * (32 * 1024)
+
+    async def _starve_upstream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        srv = h2.connection.H2Connection(
+            config=h2.config.H2Configuration(client_side=False, header_encoding="utf-8")
+        )
+        srv.initiate_connection()
+        srv.update_settings({h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: 0})
+        writer.write(srv.data_to_send())
+        await writer.drain()
+        req_paths: dict[int, str] = {}
+        req_bodies: dict[int, bytearray] = {}
+        try:
+            while data := await reader.read(65536):
+                for ev in srv.receive_data(data):
+                    if isinstance(ev, h2.events.RequestReceived):
+                        path = dict(ev.headers)[":path"]
+                        req_paths[ev.stream_id] = path
+                        req_bodies[ev.stream_id] = bytearray()
+                        if path == "/pkg.Svc/DownPauseA":
+                            srv.send_headers(
+                                ev.stream_id,
+                                [(":status", "200"), ("content-type", "application/grpc")],
+                                end_stream=False,
+                            )
+                            # Send a full 65,535-byte stream window so A fills the proxy's
+                            # per-stream buffer while client holds A at INITIAL_WINDOW_SIZE=0.
+                            rem = 65535
+                            while rem > 0:
+                                n = min(rem, srv.max_outbound_frame_size)
+                                srv.send_data(ev.stream_id, b"A" * n, end_stream=False)
+                                rem -= n
+                            writer.write(srv.data_to_send())
+                            await writer.drain()
+                            down_a_paused.set()
+                        elif path == "/pkg.Svc/DownActiveB":
+                            srv.send_headers(
+                                ev.stream_id,
+                                [(":status", "200"), ("content-type", "application/grpc")],
+                                end_stream=False,
+                            )
+                            pos = 0
+                            while pos < len(b_payload):
+                                n = min(len(b_payload) - pos, srv.max_outbound_frame_size)
+                                srv.send_data(
+                                    ev.stream_id, b_payload[pos : pos + n], end_stream=False
+                                )
+                                pos += n
+                            srv.send_headers(ev.stream_id, [("grpc-status", "0")], end_stream=True)
+                        elif path == "/pkg.Svc/UpPauseA":
+                            # Never grant stream window credit to A; wait briefly so the
+                            # client's 65,535-byte upload fills the proxy's buffer for A.
+                            up_a_paused.set()
+                        elif path == "/pkg.Svc/UpActiveB":
+                            # Grant window credit ONLY to B while A stays at 0.
+                            srv.increment_flow_control_window(65535, stream_id=ev.stream_id)
+                    elif isinstance(ev, h2.events.DataReceived):
+                        req_bodies.setdefault(ev.stream_id, bytearray()).extend(ev.data)
+                        if ev.flow_controlled_length > 0:
+                            srv.acknowledge_received_data(ev.flow_controlled_length, ev.stream_id)
+                    elif isinstance(ev, h2.events.StreamEnded):
+                        if req_paths.get(ev.stream_id) == "/pkg.Svc/UpActiveB":
+                            got = bytes(req_bodies.pop(ev.stream_id, bytearray()))
+                            srv.send_headers(
+                                ev.stream_id,
+                                [(":status", "200"), ("content-type", "application/grpc")],
+                                end_stream=False,
+                            )
+                            srv.send_data(
+                                ev.stream_id, f"UP:{len(got)}".encode(), end_stream=False
+                            )
+                            srv.send_headers(ev.stream_id, [("grpc-status", "0")], end_stream=True)
+                out = srv.data_to_send()
+                if out:
+                    writer.write(out)
+                    await writer.drain()
+        finally:
+            writer.close()
+
+    srv_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    srv_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    srv_ctx.load_cert_chain(certfile=str(srv_cert), keyfile=str(srv_key))
+    srv_ctx.set_alpn_protocols(["h2"])
+    srv = await asyncio.start_server(_starve_upstream, "127.0.0.1", 0, ssl=srv_ctx)
+    srv_port = srv.sockets[0].getsockname()[1]
+
+    proxy = EgressProxy(
+        parse_rules([{"grpc": f"{host}:{srv_port}", "methods": ["pkg.Svc/*"]}]),
+        proxy_ca_cert,
+        proxy_ca_key,
+        upstream_ca_bundle=up_ca_path,
+        block_private_destinations=False,
+    )
+    proxy_port = await proxy.start_tcp()
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", resolve_to_ips(["127.0.0.1"]))
+    try:
+        # 1. Response direction: A paused at 0 window with 65,535 bytes buffered, B finishes.
+        hdrs_down, body_down, tr_down = await asyncio.to_thread(
+            lambda: h2_client_paused_stream_non_starvation(
+                proxy_port,
+                f"{host}:{srv_port}",
+                host,
+                proxy_bundle,
+                stream_a_headers=[
+                    (":method", "POST"),
+                    (":scheme", "https"),
+                    (":authority", f"{host}:{srv_port}"),
+                    (":path", "/pkg.Svc/DownPauseA"),
+                    ("content-type", "application/grpc"),
+                ],
+                stream_b_headers=[
+                    (":method", "POST"),
+                    (":scheme", "https"),
+                    (":authority", f"{host}:{srv_port}"),
+                    (":path", "/pkg.Svc/DownActiveB"),
+                    ("content-type", "application/grpc"),
+                ],
+                initial_window_size=0,
+                wait_a_paused=lambda: _require_event(down_a_paused),
+                grant_b_receive_window=True,
+            )
+        )
+        assert hdrs_down[":status"] == "200"
+        assert body_down == b_payload
+        assert tr_down["grpc-status"] == "0"
+
+        # 2. Upload direction: A paused at 0 upstream window (65,535 B buffered), B finishes.
+        hdrs_up, body_up, tr_up = await asyncio.to_thread(
+            lambda: h2_client_paused_stream_non_starvation(
+                proxy_port,
+                f"{host}:{srv_port}",
+                host,
+                proxy_bundle,
+                stream_a_headers=[
+                    (":method", "POST"),
+                    (":scheme", "https"),
+                    (":authority", f"{host}:{srv_port}"),
+                    (":path", "/pkg.Svc/UpPauseA"),
+                    ("content-type", "application/grpc"),
+                ],
+                stream_b_headers=[
+                    (":method", "POST"),
+                    (":scheme", "https"),
+                    (":authority", f"{host}:{srv_port}"),
+                    (":path", "/pkg.Svc/UpActiveB"),
+                    ("content-type", "application/grpc"),
+                ],
+                stream_a_body=b"A" * 65535,
+                stream_b_body=b_payload,
+                wait_a_paused=lambda: _require_event(up_a_paused),
+            )
+        )
+        assert hdrs_up[":status"] == "200"
+        assert body_up == f"UP:{len(b_payload)}".encode()
+        assert tr_up["grpc-status"] == "0"
+    finally:
+        await proxy.stop()
+        srv.close()
+        await srv.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_proxy_h2_stalled_admission_does_not_block_active_stream_or_ping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Holding stream B's overflow upstream TLS handshake open must not stall PING ACKs
+    or active stream A's RST_STREAM on the shared downstream H2 connection.
+    """
+    import h2.settings
+
+    proxy_ca_cert, proxy_ca_key = ensure_ca(cache_dir=tmp_path / "proxy-ca")
+    proxy_bundle = ensure_ca_bundle(proxy_ca_cert, cache_dir=tmp_path / "proxy-ca")
+    up_ca, up_ca_key, up_ca_path = generate_mtls_ca(tmp_path / "admit-ca", "admit-ca")
+    host = "admit.internal.example.com"
+    srv_cert, srv_key = issue_mtls_leaf(
+        tmp_path / "admit-ca",
+        up_ca,
+        up_ca_key,
+        common_name=host,
+        dns_names=(host,),
+        client_auth=False,
+    )
+
+    srv_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    srv_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    srv_ctx.load_cert_chain(certfile=str(srv_cert), keyfile=str(srv_key))
+    srv_ctx.set_alpn_protocols(["h2"])
+
+    loop = asyncio.get_running_loop()
+    conn_count = 0
+    a_ready = threading.Event()
+    b_handshake_stalled = threading.Event()
+    a_reset_observed = threading.Event()
+    release_b_handshake = asyncio.Event()
+
+    async def _raw_tcp_upstream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        nonlocal conn_count
+        conn_count += 1
+        conn_id = conn_count
+        if conn_id == 2:
+            # Stall TLS handshake for stream B's overflow upstream dial until released,
+            # pausing reads so ClientHello stays buffered in the kernel until start_tls.
+            writer.transport.pause_reading()
+            b_handshake_stalled.set()
+            await asyncio.wait_for(release_b_handshake.wait(), timeout=5)
+            writer.transport.resume_reading()
+        await writer.start_tls(srv_ctx)
+        srv = h2.connection.H2Connection(
+            config=h2.config.H2Configuration(client_side=False, header_encoding="utf-8")
+        )
+        srv.initiate_connection()
+        srv.update_settings({h2.settings.SettingCodes.MAX_CONCURRENT_STREAMS: 1})
+        writer.write(srv.data_to_send())
+        await writer.drain()
+        try:
+            while data := await reader.read(65536):
+                for ev in srv.receive_data(data):
+                    if isinstance(ev, h2.events.SettingsAcknowledged) and conn_id == 1:
+                        a_ready.set()
+                    elif isinstance(ev, h2.events.StreamReset) and conn_id == 1:
+                        a_reset_observed.set()
+                    elif isinstance(ev, h2.events.RequestReceived) and conn_id == 2:
+                        srv.send_headers(
+                            ev.stream_id,
+                            [(":status", "200"), ("content-type", "application/grpc")],
+                            end_stream=False,
+                        )
+                        srv.send_data(ev.stream_id, b"B_AFTER_RELEASE", end_stream=False)
+                        srv.send_headers(ev.stream_id, [("grpc-status", "0")], end_stream=True)
+                out = srv.data_to_send()
+                if out:
+                    writer.write(out)
+                    await writer.drain()
+        finally:
+            writer.close()
+
+    raw_srv = await asyncio.start_server(_raw_tcp_upstream, "127.0.0.1", 0)
+    srv_port = raw_srv.sockets[0].getsockname()[1]
+
+    proxy = EgressProxy(
+        parse_rules([{"grpc": f"{host}:{srv_port}", "methods": ["pkg.Svc/*"]}]),
+        proxy_ca_cert,
+        proxy_ca_key,
+        upstream_ca_bundle=up_ca_path,
+        block_private_destinations=False,
+    )
+    proxy_port = await proxy.start_tcp()
+    monkeypatch.setattr(loop, "getaddrinfo", resolve_to_ips(["127.0.0.1"]))
+    try:
+        got_ping, hdrs_b, body_b = await asyncio.to_thread(
+            lambda: h2_client_stalled_admission_liveness(
+                proxy_port,
+                f"{host}:{srv_port}",
+                host,
+                proxy_bundle,
+                stream_a_headers=[
+                    (":method", "POST"),
+                    (":scheme", "https"),
+                    (":authority", f"{host}:{srv_port}"),
+                    (":path", "/pkg.Svc/HoldA"),
+                    ("content-type", "application/grpc"),
+                ],
+                stream_b_headers=[
+                    (":method", "POST"),
+                    (":scheme", "https"),
+                    (":authority", f"{host}:{srv_port}"),
+                    (":path", "/pkg.Svc/StalledB"),
+                    ("content-type", "application/grpc"),
+                ],
+                wait_a_ready=lambda: _require_event(a_ready),
+                wait_b_stalled=lambda: _require_event(b_handshake_stalled),
+                wait_a_reset_observed=lambda: _require_event(a_reset_observed),
+                release_b_handshake=lambda: loop.call_soon_threadsafe(release_b_handshake.set),
+            )
+        )
+        assert got_ping is True
+        assert a_reset_observed.is_set()
+        assert hdrs_b[":status"] == "200"
+        assert body_b == b"B_AFTER_RELEASE"
+    finally:
+        await proxy.stop()
+        raw_srv.close()
+        await raw_srv.wait_closed()
 
 
 # ------------------------------------------------------------------
