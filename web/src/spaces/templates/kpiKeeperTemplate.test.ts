@@ -532,6 +532,8 @@ describe("kpi keeper template", () => {
     await waitFor(() => expect(ready()).toBe(true));
     await load({ watches: { w1: WATCHING }, changes: { r1: NEW_CHANGE } });
     await waitFor(() => expect(button("Investigate")).toBeDefined());
+    // A running watch is past its setup, so its steps are not drawn.
+    expect(document.querySelector(".stepper")).toBeNull();
     button("Investigate")?.click();
     expect(requests).toEqual([
       { action: "investigate_change", params: { change_id: "r1" }, writesBefore: 0 },

@@ -41,6 +41,7 @@ import {
   InfoIcon,
   MoreHorizontalIcon,
   RotateCwIcon,
+  SquareMinusIcon,
   SquarePlusIcon,
   UserCheckIcon,
   XIcon,
@@ -261,7 +262,7 @@ export interface DiffReviewSourceLayer<A> {
   ) => void;
   /** Loads a file's full text when the reader expands unchanged lines its diff leaves out. */
   expandContext?: { load: FileDiffContentsLoader; lineCount: number };
-  /** Shown in a file's header before its actions menu, such as a conversation count. */
+  /** Shown in a file's header before its line counts, such as a conversation count. */
   renderHeaderExtras?: (file: DiffReviewFile) => ReactNode;
   /** Controls at the toolbar's end, after the review's own. */
   toolbar?: ReactNode;
@@ -312,6 +313,8 @@ export interface DiffReviewProps<A = undefined> {
   /** Where to put the reader when the review opens, instead of the opened file's top. */
   initialScrollAnchor?: ReviewScrollAnchor;
   onScrollAnchorChange?: (anchor: ReviewScrollAnchor) => void;
+  /** The files rendered as the reader scrolls, top to bottom, so their diffs can load first. */
+  onRenderedFilesChange?: (paths: readonly string[]) => void;
   /**
    * Per-file actions for each file header's menu; none hides the menu. ⌘K
    * offers the current file's under "File".
@@ -419,6 +422,7 @@ export function DiffReview<A = undefined>({
   markedLines,
   initialScrollAnchor,
   onScrollAnchorChange,
+  onRenderedFilesChange,
   fileActions,
   folderActions,
   fileActionsInPalette = true,
@@ -1631,6 +1635,9 @@ export function DiffReview<A = undefined>({
   const [anchorPath, setAnchorPath] = useState<string | null>(null);
   const latestAnchorChange = useRef(onScrollAnchorChange);
   latestAnchorChange.current = onScrollAnchorChange;
+  const latestRenderedFilesChange = useRef(onRenderedFilesChange);
+  latestRenderedFilesChange.current = onRenderedFilesChange;
+  const reportedRenderedFiles = useRef("");
   const anchorFrame = useRef<number | undefined>(undefined);
   useEffect(
     () => () => {
@@ -1664,6 +1671,13 @@ export function DiffReview<A = undefined>({
           const container = instance?.getContainerElement();
           if (container) captureReadingAnchor(container);
           if (!instance || !container) return;
+          const rendered = instance.getRenderedItems().map((item) => pathFromReviewItemId(item.id));
+          // Joined with a byte no path holds, so an unchanged set reports nothing.
+          const renderedKey = rendered.join("\u0000");
+          if (renderedKey !== reportedRenderedFiles.current) {
+            reportedRenderedFiles.current = renderedKey;
+            latestRenderedFilesChange.current?.(rendered);
+          }
           if (pendingAnchor.current && anchorSource.current === "saved") return;
           const anchor = readScrollAnchor(
             container.getBoundingClientRect().top,
@@ -1845,13 +1859,17 @@ export function DiffReview<A = undefined>({
       if (!file || !isExpandable(file, contents.get(path))) {
         return (
           <span data-github-file={path} className="inline-flex">
-            <span className="inline-block size-5" aria-hidden="true" />
+            <PlaceholderChangeIcon change={file?.change} />
           </span>
         );
       }
       const expanded = !item.collapsed;
       return (
         <span data-github-file={path} className="inline-flex">
+          {/* A rich preview is a plain file to the diff view, so its header icon shows no change. */}
+          {item.type !== "diff" && (file.change === "added" || file.change === "deleted") && (
+            <PlaceholderChangeIcon change={file.change} />
+          )}
           <Button
             type="button"
             variant="ghost"
@@ -1893,7 +1911,6 @@ export function DiffReview<A = undefined>({
     },
     [fileActions, opensInNewTab],
   );
-  const showChangeBadges = presentation?.fileBadges !== "icons";
   const renderHeaderMetadata = useCallback(
     (item: CodeViewItem<A>) => {
       const path = pathFromReviewItemId(item.id);
@@ -1907,17 +1924,6 @@ export function DiffReview<A = undefined>({
       const actions = menuActionsFor(file);
       return (
         <span className="flex items-center gap-1.5 text-xs">
-          {/* A narrow header keeps the name: the file's icon already shows the change. */}
-          {showChangeBadges && file.change === "added" && (
-            <Badge variant="outline" className="@max-[22rem]:hidden">
-              Added
-            </Badge>
-          )}
-          {showChangeBadges && file.change === "deleted" && (
-            <Badge variant="outline" className="@max-[22rem]:hidden">
-              Deleted
-            </Badge>
-          )}
           {richAction && <RichDiffToggle path={path} action={richAction} />}
           {file.ownedByViewer && ownedFiles && (
             <OwnedFilesToggle command={ownedFilesCommand(ownedFiles)} />
@@ -1936,7 +1942,6 @@ export function DiffReview<A = undefined>({
             state={contextLoad?.state}
             onRetry={() => contextLoad && retryContextLoad(contextLoad.fileDiff)}
           />
-          {renderHeaderExtras?.(file)}
           {viewedMarksOffered && (
             <ViewedToggle
               path={path}
@@ -1961,7 +1966,6 @@ export function DiffReview<A = undefined>({
       onRetry,
       menuActionsFor,
       ownedFiles,
-      renderHeaderExtras,
       shownRich,
       toggleRichInPlace,
       viewedPaths,
@@ -1969,7 +1973,6 @@ export function DiffReview<A = undefined>({
       toggleFileViewed,
       viewedMarksOffered,
       titleShowsCopy,
-      showChangeBadges,
     ],
   );
 
@@ -1981,19 +1984,24 @@ export function DiffReview<A = undefined>({
       const copyPath = fileActions?.(file).find(
         (action) => action.id === "copy-path" && !action.disabledReason,
       );
+      const extras = renderHeaderExtras?.(file);
       return (
-        <ReviewFileTitle
-          path={path}
-          copyPath={copyPath}
-          copyButtonRef={(button) => {
-            const buttons = titleCopyButtons.current;
-            if (button) buttons.set(path, button);
-            else if (buttons.get(path)?.isConnected === false) buttons.delete(path);
-          }}
-        />
+        <span className="flex min-w-0 items-center gap-1.5">
+          <ReviewFileTitle
+            path={path}
+            copyPath={copyPath}
+            copyButtonRef={(button) => {
+              const buttons = titleCopyButtons.current;
+              if (button) buttons.set(path, button);
+              else if (buttons.get(path)?.isConnected === false) buttons.delete(path);
+            }}
+          />
+          {/* At the title's end, so the line counts after it line up from file to file. */}
+          {extras && <span className="ml-auto flex shrink-0 items-center text-xs">{extras}</span>}
+        </span>
       );
     },
-    [filesByPath, fileActions],
+    [filesByPath, fileActions, renderHeaderExtras],
   );
 
   const sourceRenderAnnotation = source?.renderAnnotation;
@@ -2397,6 +2405,7 @@ export function DiffReview<A = undefined>({
       searchFocusRequest={treeSearchFocusRequest}
       dark={themeType === "dark"}
       onClose={onClose}
+      activePath={currentFile?.path ?? null}
     />
   );
 
@@ -2986,5 +2995,34 @@ function FileStatusNote({
         {label}
       </PopoverContent>
     </Popover>
+  );
+}
+
+/**
+ * An added or deleted file's mark in the chevron's place while its header has no diff, such as a
+ * binary file or one still loading: the diff's own header icon then shows a plain file.
+ */
+function PlaceholderChangeIcon({ change }: { change: DiffReviewFile["change"] | undefined }) {
+  const mark =
+    change === "added"
+      ? { Icon: SquarePlusIcon, label: "Added", color: "text-[color:var(--diffs-addition-base)]" }
+      : change === "deleted"
+        ? {
+            Icon: SquareMinusIcon,
+            label: "Deleted",
+            color: "text-[color:var(--diffs-deletion-base)]",
+          }
+        : null;
+  if (!mark) return <span className="inline-block size-5" aria-hidden="true" />;
+  return (
+    <span
+      role="img"
+      aria-label={mark.label}
+      title={mark.label}
+      data-placeholder-change={change}
+      className={cn("inline-flex size-5 items-center justify-center", mark.color)}
+    >
+      <mark.Icon className="size-3.5" aria-hidden />
+    </span>
   );
 }

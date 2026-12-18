@@ -4,17 +4,24 @@ import asyncio
 import logging
 import threading
 import time
+from collections.abc import Coroutine
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from fastapi import Request
 from pydantic import ValidationError
 
-from omnigent.db.account_authority import account_authority_scope, current_account_user
+from omnigent.db.account_authority import (
+    account_authority_scope,
+    current_account_user,
+    target_account_scope,
+)
 from omnigent.db.db_models import current_workspace_id, workspace_scope
-from omnigent.entities import Conversation
+from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.project_settings import factory_settings
+from omnigent.factory.project_settings import factory_enabled
+from omnigent.factory.session_overlay import identity_launch_label_updates
 from omnigent.planes.api import (
     RoleSessionReply,
     RoleSessionRequest,
@@ -46,6 +53,9 @@ _ROLE_CREATE_FIELDS = frozenset(
         "cost_control_mode_override",
         "subagent_routing_override",
         "mcp_registry_services",
+        "host_type",
+        "sandbox_provider",
+        "workspaces",
     }
 )
 
@@ -210,6 +220,19 @@ class _RoleStart:
     shared: bool = False
 
 
+async def finish_role_restart(
+    source: Conversation, work: Coroutine[Any, Any, tuple[str, bool]]
+) -> tuple[str, bool]:
+    """Keep an unbound role's archive and start together if the caller disconnects."""
+    if source.host_id is not None:
+        # The session route already protects the bound role's stop and fork.
+        return await work
+
+    from omnigent.server.routes.sessions.routes_core import _finish_despite_cancellation
+
+    return await _finish_despite_cancellation(work, name=f"replace-role-{source.id}")
+
+
 async def ensure_role_session_runner(
     request: Request,
     session: Conversation,
@@ -293,10 +316,20 @@ class InProcessRoleSessions:
             self._starts.clear()
 
     async def create(self, request: RoleSessionRequest) -> RoleSessionReply:
-        if request.authority is not None:
-            with account_authority_scope(request.authority.user_id, request.authority.generation):
-                return await self._join(request)
-        return await self._join(request)
+        with ExitStack() as stack:
+            if request.starter_authority is not None:
+                stack.enter_context(
+                    target_account_scope(
+                        request.starter_authority.user_id, request.starter_authority.generation
+                    )
+                )
+            if request.authority is not None:
+                stack.enter_context(
+                    account_authority_scope(
+                        request.authority.user_id, request.authority.generation
+                    )
+                )
+            return await self._join(request)
 
     async def discard(self, session_id: str) -> None:
         """Archive a private candidate, retaining and counting it if archival fails."""
@@ -305,6 +338,9 @@ class InProcessRoleSessions:
         except Exception:
             _record_kept_role_session()
             _logger.warning("Failed to archive losing role session %s", session_id, exc_info=True)
+
+    def _request(self, headers: list[tuple[bytes, bytes]]) -> Request:
+        return Request({"type": "http", "app": self._app, "headers": headers, "query_string": b""})
 
     async def _discard(self, session_id: str) -> None:
         with self._starts_lock:
@@ -347,7 +383,7 @@ class InProcessRoleSessions:
             )
             if owner != request.user_id:
                 return
-        context = Request({"type": "http", "app": self._app, "headers": []})
+        context = self._request([])
         await self._app.state.session_archive(context, request.user_id, session_id)
 
     async def _join(self, request: RoleSessionRequest) -> RoleSessionReply:
@@ -364,7 +400,7 @@ class InProcessRoleSessions:
             if projects is not None
             else None
         )
-        if project is None or factory_settings(project.config).get("enabled") is not True:
+        if project is None or not factory_enabled(project.config):
             raise OmnigentError(
                 "Role session creation is unavailable", code=ErrorCode.RUNNER_UNAVAILABLE
             )
@@ -412,7 +448,7 @@ class InProcessRoleSessions:
                                 code=ErrorCode.RUNNER_UNAVAILABLE,
                             )
                     entry = _RoleStart(request)
-                    entry.task = asyncio.create_task(self._create(request))
+                    entry.task = asyncio.create_task(self._create(request, project))
                     self._starts[key] = entry
                     entry.task.add_done_callback(
                         lambda done, slot=entry: self._finished(key, slot, done)
@@ -475,7 +511,7 @@ class InProcessRoleSessions:
                 else:
                     entry.completed_at = time.monotonic()
 
-    async def _create(self, request: RoleSessionRequest) -> RoleSessionReply:
+    async def _create(self, request: RoleSessionRequest, project: Project) -> RoleSessionReply:
         if not request.fields.get("agent_id"):
             raise OmnigentError(
                 "agent_id is required to start this role", code=ErrorCode.INVALID_INPUT
@@ -504,7 +540,12 @@ class InProcessRoleSessions:
             headers.append(
                 (b"x-omnigent-browser-agent-tools", request.browser_agent_tools.encode("ascii"))
             )
-        context = Request({"type": "http", "app": self._app, "headers": headers})
+        context = self._request(headers)
+        context.state.role_project = project
+        # Set after the create's reserved-label check, as the identity's own labels are.
+        context.state.role_launch_labels = identity_launch_label_updates(
+            request.fields.get("labels")
+        )
         session = await self._app.state.session_create(
             context,
             request.user_id,

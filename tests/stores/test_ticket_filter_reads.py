@@ -146,9 +146,11 @@ def _by_id(statement: str) -> bool:
     return "project_tickets.id IN (" in statement
 
 
-@pytest.mark.parametrize("value", [PEOPLE[0], PEOPLE[1], ""])
+@pytest.mark.parametrize("value", [PEOPLE[0], PEOPLE[1], "", PEOPLE, (PEOPLE[0], "")])
 def test_filtered_pages_hold_every_match_once(
-    store: SqlAlchemyProjectTicketStore, monkeypatch: pytest.MonkeyPatch, value: str
+    store: SqlAlchemyProjectTicketStore,
+    monkeypatch: pytest.MonkeyPatch,
+    value: str | tuple[str, ...],
 ) -> None:
     project = uuid.uuid4().hex
     seeded = _seed(store, project, monkeypatch)
@@ -160,7 +162,7 @@ def test_filtered_pages_hold_every_match_once(
             [
                 ticket
                 for ticket, owner in seeded
-                if owner == wanted.value and stage in (None, ticket.stage_id)
+                if owner in (wanted.values or (wanted.value,)) and stage in (None, ticket.stage_id)
             ]
         )
 

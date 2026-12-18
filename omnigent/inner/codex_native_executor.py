@@ -26,7 +26,7 @@ from omnigent.harnesses.codex_native.app_server import (
     CodexMessage,
     CodexParams,
     client_for_transport,
-    codex_resume_current_model_provider,
+    codex_resume_required_model_provider,
     codex_resume_unconfigured_model_provider,
     input_too_large_limits,
     is_compaction_steer_refusal,
@@ -1508,7 +1508,7 @@ class CodexNativeExecutor(Executor):
                             undelivered = True
                             preserve_session = exc.preserve_session
                         elif (
-                            codex_resume_current_model_provider(exc) is not None
+                            codex_resume_required_model_provider(exc) is not None
                             or codex_resume_unconfigured_model_provider(exc) is not None
                         ):
                             startup_failure = _CODEX_PROVIDER_CHANGED_FAILURE

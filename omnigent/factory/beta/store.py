@@ -9,8 +9,7 @@ data may be lost, payloads carry ``{"v": n}``, and reads skip rows they can't op
 - **Scopes and keys:** a kind's documents live only in its declared scope (a
   project, a user's own scope or the workspace's), and every key, written or read,
   must match its kind's opaque key format.
-- **Pool:** the store has a small engine of its own, so beta load can't starve the
-  core pool.
+- **Pool:** the store uses the shared database engine and its connection settings.
 - **Bounded queries:** every query names a primary-key prefix and has a limit.
 - **Document caps:** exact, per (project, kind) and per project, kept in counter
   rows updated in the write's transaction.
@@ -46,7 +45,6 @@ from typing import Any, Generic, TypeVar, cast
 
 import zstandard
 from sqlalchemy import (
-    Engine,
     LargeBinary,
     Table,
     and_,
@@ -94,10 +92,11 @@ from omnigent.db.preference_rows import (
     upsert_preference_row,
 )
 from omnigent.db.utils import (
-    create_small_pool_engine,
+    get_or_create_engine,
     make_named_managed_session_maker,
     run_write_transaction,
 )
+from omnigent.factory.background import OwnsProject
 from omnigent.factory.beta.kinds import (
     COUNTER_KIND_CODE,
     DOC_KINDS,
@@ -136,9 +135,6 @@ ADD_MAX = 100
 DAY_RANGE_MAX = 31
 #: Most rows one project-delete call removes.
 DELETE_BATCH = 200
-#: The beta pool's connections per pod, and how long a checkout waits.
-POOL_SIZE = 2
-POOL_TIMEOUT_SECONDS = 2.0
 #: Most buckets and day counts a pod keeps; the least recently used go first.
 TRACKED_KEYS_MAX = 10_000
 #: Events of streams no longer registered are purged after this many days.
@@ -179,6 +175,18 @@ class BetaKpiDefinitionsUnreadableError(BetaStoreError):
 
 class BetaRevisionConflictError(BetaStoreError):
     """A revision changed since the caller read it."""
+
+
+class BetaNotCalculatedError(BetaRevisionConflictError):
+    """The merged-PR list has no finished snapshot; ``building`` says a build is underway."""
+
+    def __init__(self, message: str, *, building: bool) -> None:
+        super().__init__(message)
+        self.building = building
+
+
+class BetaRefreshBusyError(BetaRevisionConflictError):
+    """Another refresh holds the project's merged-PR build lease."""
 
 
 class _KpiHeadAdvanced(BetaRevisionConflictError):
@@ -268,11 +276,13 @@ class BetaClaimTakenError(BetaStoreError):
     """Another document, which isn't known to be gone, holds the claim a write asked for.
 
     :param kind: The claim's kind.
+    :param holder_project_id: The holding project, if the claim identifies it reliably.
     """
 
-    def __init__(self, kind: str) -> None:
+    def __init__(self, kind: str, holder_project_id: str | None = None) -> None:
         super().__init__(f"another document holds this {kind}")
         self.kind = kind
+        self.holder_project_id = holder_project_id
 
 
 @dataclass(frozen=True)
@@ -707,13 +717,11 @@ def _locked_payload(session: Session, pk: tuple[Any, ...]) -> dict[str, Any] | N
 
 
 class SqlAlchemyBetaFactoryStore:
-    """Beta Factory documents and events, through a database engine of their own.
+    """Beta Factory documents and events, through the shared database engine.
 
     :param storage_location: SQLAlchemy database URI, e.g. ``"sqlite:///omnigent.db"``.
     :param gate: Whether beta work may run now for a project id or reserved scope id.
     :param clock: Seconds since the epoch.
-    :param engine_factory: Optional factory for a new engine dedicated to this store.
-        The store disposes it on close; never return a shared engine.
     """
 
     def __init__(
@@ -722,15 +730,8 @@ class SqlAlchemyBetaFactoryStore:
         *,
         gate: Callable[[str], bool],
         clock: Callable[[], float] = time.time,
-        engine_factory: Callable[[str], Engine] | None = None,
     ) -> None:
-        self._engine = (
-            create_small_pool_engine(
-                storage_location, pool_size=POOL_SIZE, pool_timeout=POOL_TIMEOUT_SECONDS
-            )
-            if engine_factory is None
-            else engine_factory(storage_location)
-        )
+        self._engine = get_or_create_engine(storage_location)
         prefix = "omnigent.factory.beta.store"
         # Each read returns its connection at once, so a shared read scope can't hold the pool.
         self._session = make_named_managed_session_maker(
@@ -742,10 +743,10 @@ class SqlAlchemyBetaFactoryStore:
         self._gate = gate
         self._clock = clock
         self._limits = _PodLimits(clock)
+        self.project_sweep_cursor: list[Any] | None = None
 
     def close(self) -> None:
-        """Close the beta pool's connections."""
-        self._engine.dispose()
+        """Leave the shared database engine open for other stores."""
 
     def now(self) -> float:
         """The store's clock, used for feature timestamps as well as expiry."""
@@ -1436,7 +1437,9 @@ class SqlAlchemyBetaFactoryStore:
             holder = None if held is None else _claim_holder(pair, held)
             if held is not None and holder != (project, key):
                 if holder is None or self._holds(session, workspace, pair, holder, target):
-                    raise BetaClaimTakenError(claim_kind)
+                    raise BetaClaimTakenError(
+                        claim_kind, holder_project_id=holder[0] if holder is not None else None
+                    )
                 took_over = True
             previous = (current or {}).get(pair.key_field)
             if previous != target:
@@ -2479,7 +2482,7 @@ class SqlAlchemyBetaFactoryStore:
         return self._write("purge_events", write)
 
     def deleted_projects(
-        self, after: list[Any] | None = None
+        self, after: list[Any] | None = None, *, owns_project: OwnsProject | None = None
     ) -> tuple[list[tuple[int, str]], list[Any] | None]:
         """A page of ``(workspace, project)`` pairs whose beta rows outlive their project.
 
@@ -2488,6 +2491,7 @@ class SqlAlchemyBetaFactoryStore:
         ``projects`` by primary key. Reserved scopes are never reported. Not gated.
 
         :param after: The cursor the previous page returned.
+        :param owns_project: Filter only the existence checks, keeping the raw page cursor.
         :returns: The missing projects, and the next cursor, ``None`` once both tables
             are walked.
         """
@@ -2523,16 +2527,23 @@ class SqlAlchemyBetaFactoryStore:
                     continue
                 cursor = (row.workspace_id, row.project_id)
                 page.append(cursor)
-            for workspace in sorted({workspace for workspace, _ in page}):
-                ids = [
-                    project
-                    for owner, project in page
-                    if owner == workspace and not is_reserved_scope(project)
-                ]
+            candidates: defaultdict[int, list[str]] = defaultdict(list)
+            for workspace, project in page:
+                if is_reserved_scope(project):
+                    continue
+                if owns_project is not None:
+                    try:
+                        if owns_project(project) is not True:
+                            continue
+                    except Exception:
+                        _logger.exception("Could not check sweep ownership for %s", project)
+                        continue
+                candidates[workspace].append(project)
+            for workspace, ids in sorted(candidates.items()):
                 existing = select(SqlProject.id).where(
                     SqlProject.workspace_id == workspace, SqlProject.id.in_(ids)
                 )
-                found = set(session.execute(existing).scalars()) if ids else set()
+                found = set(session.execute(existing).scalars())
                 missing += [(workspace, project) for project in ids if project not in found]
         if table_index >= len(tables):
             return missing, None

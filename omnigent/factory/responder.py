@@ -8,9 +8,9 @@ fenced block it can't close, marked as data rather than the owner's instructions
 
 from __future__ import annotations
 
-import json
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 
+from omnigent.factory.board_scan import SYSTEM_ACTOR
 from omnigent.factory.instructions import fenced_data
 from omnigent.factory.ticket_store import (
     BATCH_TEXT_MAX_BYTES,
@@ -78,6 +78,7 @@ def _ticket_text(ticket: Ticket, text: str) -> str:
     return f"Ticket title: {ticket.title}\n\n{text}"
 
 
+# web/src/lib/ticketUpdateMessage.ts parses this text into chat ticket cards; change both together.
 def comment_turn(ticket: Ticket, author: str | None, text: str, why: str) -> str:
     """The turn a session gets for a person's comment."""
     person = author or "The project owner"
@@ -88,6 +89,7 @@ def comment_turn(ticket: Ticket, author: str | None, text: str, why: str) -> str
     )
 
 
+# web/src/lib/ticketUpdateMessage.ts parses this text into chat ticket cards; change both together.
 def review_turn(ticket: Ticket, stage_name: str) -> str:
     """The turn the Reviewer gets when a ticket moves into the review stage."""
     description = _ticket_text(ticket, ticket.description or "(no description)")
@@ -101,60 +103,145 @@ def review_turn(ticket: Ticket, stage_name: str) -> str:
     )
 
 
-# Reserve this many bytes for each long snapshot, including its truncation marker.
-BATCH_SNAPSHOT_MIN_BYTES = 128
-_TRUNCATED_SNAPSHOT = "… [truncated]"
+#: Longest comment a digest line quotes; the ticket's activity has the rest.
+DIGEST_TEXT_MAX_CHARS = 280
+_DIGEST_HEADING = (
+    "Ticket activity for you as the project's router. Read the tickets and triage the work.\n"
+)
+_DIGEST_SOURCE = "Ticket activity from the people and sessions below"
 
 
-def ticket_batch_turn(events: list[TicketEvent]) -> str:
-    """Quote snapshots within 8 KiB, or require a split to keep useful content."""
-    heading = (
-        "Ticket activity for you as the project's router. Read the tickets and triage the work.\n"
-    )
-    members: list[tuple[str, str, str]] = []
-    closing = "\nTICKET_EVENT>>>"
+def _flat(text: str) -> str:
+    """*text* on one line, so no event can start a new line in a digest."""
+    return " ".join(text.split())
+
+
+#: Marks a text cut at the digest limit; the chat's digest parser reads it back (DIGEST_CUT).
+_CUT_MARK = " … (full text: omnigent_factory__ticket_events)"
+#: Characters a field value backslash-escapes, so a digest line's separators stay exact.
+_FIELD_SPECIAL = frozenset("\\;,=→")
+
+
+def _quoted(text: str, limit: int) -> str:
+    flat = _flat(text)
+    if len(flat) <= limit:
+        return flat
+    return f"{flat[:limit]}{_CUT_MARK}"
+
+
+def _escaped(text: str) -> str:
+    return "".join("\\" + char if char in _FIELD_SPECIAL else char for char in text)
+
+
+def _cut_escaped(escaped: str, limit: int) -> str:
+    """*escaped*, cut after *limit* characters as they read before escaping, never mid-escape."""
+    index = count = 0
+    while index < len(escaped):
+        if count == limit:
+            return f"{escaped[:index]}{_CUT_MARK}"
+        index += 2 if escaped[index] == "\\" else 1
+        count += 1
+    return escaped
+
+
+def _field(text: str, limit: int) -> str:
+    """*text* as a field value: flattened, cut to *limit* characters, then escaped."""
+    return _cut_escaped(_escaped(_flat(text)), limit)
+
+
+def _label_text(label: Mapping[str, object]) -> str:
+    """A label as `key=value`, each side escaped so the list's `, ` and `=` stay unambiguous."""
+    key, value = _flat(str(label.get("key"))), _flat(str(label.get("value")))
+    return f"{_escaped(key)}={_escaped(value)}"
+
+
+def _sender_header(event: TicketEvent, names: Mapping[str, str]) -> str:
+    actor = event.actor
+    if actor.agent_id == SYSTEM_ACTOR:
+        return "From System:"
+    if actor.session_id is not None:
+        name = names.get(actor.session_id)
+        if name:
+            return f"From {_flat(name)} (session {actor.session_id}):"
+        return f"From session {actor.session_id}:"
+    return f"From {_flat(actor.user_id or 'the project owner')}:"
+
+
+def _event_line(event: TicketEvent, limit: int) -> str:
+    """One event as a line: its kind, its text or what it changed."""
+    payload = public_event_payload(event)
+    # An ask's payload names no audience; asks are put to people, so it reads as theirs.
+    audience = payload.get("audience") or ("human" if event.kind == "ask" else "agents")
+    asking = event.kind == "ask" or payload.get("ask") is True
+    text = payload.get("question") if event.kind == "ask" else payload.get("text")
+    if event.kind in ("comment", "ask", "execution") and isinstance(text, str):
+        kind = "ask" if asking else event.kind
+        return f"- {kind} ({audience}): {_quoted(text, limit)}"
+    # A sign-off has a null question; its reason is what identifies it to the cards.
+    if event.kind == "ask" and "question" in payload and payload["question"] is None:
+        return f"- ask ({audience}), sign-off: {_flat(str(payload.get('reason') or ''))}"
+    # Every kind but a plain update leads its line, so the parser can tell an output from a change.
+    parts: list[str] = [] if event.kind == "updated" else [event.kind]
+    changes = payload.get("changes") if isinstance(payload.get("changes"), dict) else {}
+    labels = changes.get("labels")
+    if isinstance(labels, list):
+        shown = ", ".join(_label_text(label) for label in labels)
+        parts.append(f"labels: {_cut_escaped(shown, limit)}")
+    stage = payload.get("stage")
+    if isinstance(stage, dict):
+        previous = payload.get("previous_stage")
+        before = previous.get("name") if isinstance(previous, dict) else None
+        now = _field(str(stage.get("name")), limit)
+        parts.append(f"stage: {_field(str(before), limit)} → {now}" if before else f"stage: {now}")
+    title = changes.get("title", payload.get("title"))
+    if isinstance(title, str):
+        parts.append(f"title: {_field(title, limit)}")
+    others = sorted(key for key in changes if key not in ("labels", "stage_id", "title"))
+    if others:
+        parts.append(f"{', '.join(key.replace('_', ' ') for key in others)} changed")
+    return "- " + ("; ".join(parts) if parts else event.kind)
+
+
+def _digest_body(events: list[TicketEvent], names: Mapping[str, str], limit: int) -> str:
+    """Each ticket's lines in order, with a sender header wherever the sender changes."""
+    lines_by_ticket: dict[str, list[str]] = {}
+    last_header: dict[str, str] = {}
     for event in events:
-        source = (
-            f"session {event.actor.session_id}"
-            if event.actor.session_id is not None
-            else event.actor.user_id or "the project owner"
-        )
-        source = f"Ticket activity from {source}"
-        opening = fenced_data("TICKET_EVENT", source, "").removesuffix(closing)
-        snapshot = json.dumps(public_event_payload(event), ensure_ascii=False, sort_keys=True)
-        # Budget the defused text, since escaping delimiter runs can expand it.
-        snapshot = (
-            fenced_data("TICKET_EVENT", source, snapshot)
-            .removeprefix(opening)
-            .removesuffix(closing)
-        )
-        prefix = f"\nTicket `{event.ticket_id}`: {event.kind}.\n" + opening
-        members.append((prefix, snapshot, closing))
-    available = (
-        BATCH_TEXT_MAX_BYTES
-        - len(heading.encode())
-        - sum(len(prefix.encode()) + len(suffix.encode()) for prefix, _, suffix in members)
+        lines = lines_by_ticket.setdefault(event.ticket_id, [])
+        header = _sender_header(event, names)
+        if last_header.get(event.ticket_id) != header:
+            lines.append(header)
+            last_header[event.ticket_id] = header
+        lines.append(_event_line(event, limit))
+    return "\n".join(
+        "\n".join([f"Ticket `{ticket_id}`", *lines])
+        for ticket_id, lines in lines_by_ticket.items()
     )
-    minimums = [
-        min(len(snapshot.encode()), BATCH_SNAPSHOT_MIN_BYTES) for _, snapshot, _ in members
-    ]
-    if available < sum(minimums):
+
+
+# web/src/lib/ticketUpdateMessage.ts reads this digest into chat cards; change both together.
+def ticket_batch_turn(events: list[TicketEvent], names: Mapping[str, str] | None = None) -> str:
+    """One digest of *events*: a single notice and fence, grouped by ticket then sender.
+
+    *names* maps a session id to its role's name, so each sender is named once. Comments
+    are trimmed further until the digest fits the batch size; one that still doesn't
+    raises :class:`TicketValueTooLargeError`, so the caller splits it.
+    """
+    names = names or {}
+    limit = DIGEST_TEXT_MAX_CHARS
+    while True:
+        text = _DIGEST_HEADING + fenced_data(
+            "TICKET_EVENT", _DIGEST_SOURCE, _digest_body(events, names, limit)
+        )
+        if len(text.encode()) <= BATCH_TEXT_MAX_BYTES or limit == 0:
+            break
+        limit //= 2
+    if len(text.encode()) > BATCH_TEXT_MAX_BYTES:
         raise TicketValueTooLargeError("notification snapshots require a smaller batch")
-    extra = (available - sum(minimums)) // max(1, len(members))
-    parts = [heading]
-    for (prefix, snapshot, suffix), minimum in zip(members, minimums, strict=True):
-        budget = minimum + extra
-        if len(snapshot.encode()) > budget:
-            snapshot = (
-                snapshot.encode()[: budget - len(_TRUNCATED_SNAPSHOT.encode())].decode(
-                    errors="ignore"
-                )
-                + _TRUNCATED_SNAPSHOT
-            )
-        parts.append(prefix + snapshot + suffix)
-    return "".join(parts)
+    return text
 
 
+# web/src/lib/ticketUpdateMessage.ts parses this text into chat ticket cards; change both together.
 def relay_turn(ticket: Ticket, author_session_id: str, text: str, *, to_reviewer: bool) -> str:
     """The turn that passes an agent's comment on a ticket in review to the other side."""
     role = "the ticket's worker" if to_reviewer else "the Reviewer"

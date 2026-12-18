@@ -5,8 +5,8 @@ A sign-off is a label that lets a ticket go ahead:
 - ``product-ok``, ``risk-ok`` and ``push-ok``: a person, never an agent, with
   Manager access or more;
 - ``owner-ok``: the project's owner in person, naming the commit it accepts;
-- ``approved``: the owner in person, or the session of an identity the owner chose
-  as one of the project's reviewers, naming the commit reviewed.
+- ``approved``: the owner in person, or the session of a configured reviewer acting
+  for an owner or Manager, naming the commit reviewed.
 
 Adding a sign-off, or changing its value, gives it. Removing one needs only the
 access to edit labels, since it can only hold a ticket back. The labels that decide
@@ -110,15 +110,19 @@ def given_sign_offs(
     old, new = label_values(before), label_values(after)
     given = [key for key in SIGN_OFFS if key in new and new[key] != old.get(key)]
     person = caller.source_session_id is None
-    manager = person and caller.level >= LEVEL_MANAGE
-    # The project's own agents act for the owner, so their sessions run at its level.
-    reviewer = from_reviewer and caller.is_owner
-    if RISK_LABEL in old and new.get(RISK_LABEL) != old[RISK_LABEL] and not (manager or reviewer):
+    owner_in_person = person and caller.is_owner
+    manager_in_person = person and caller.level >= LEVEL_MANAGE
+    reviewer = from_reviewer and caller.level_cap is None and caller.level >= LEVEL_MANAGE
+    if (
+        RISK_LABEL in old
+        and new.get(RISK_LABEL) != old[RISK_LABEL]
+        and not (manager_in_person or reviewer)
+    ):
         raise _forbidden(
             f"Only the project owner, a Manager or the reviewer can remove or change {RISK_LABEL}"
         )
     if new.get(KIND_LABEL) != old.get(KIND_LABEL) and not (
-        manager or reviewer or (from_router and caller.is_owner)
+        manager_in_person or reviewer or (from_router and caller.is_owner)
     ):
         raise _forbidden(
             f"Only the project owner, a Manager, the Lead or the reviewer can set {KIND_LABEL}"
@@ -131,7 +135,7 @@ def given_sign_offs(
                 raise _forbidden(f"Only the project owner or a Manager can add {key}")
         elif key == OWNER_OK_LABEL and not (caller.is_owner and person):
             raise _forbidden(f"Only the project owner, in person, can add {key}")
-        elif key == APPROVED_LABEL and not ((caller.is_owner and person) or reviewer):
+        elif key == APPROVED_LABEL and not (owner_in_person or reviewer):
             raise _forbidden(f"Only the project owner or its reviewer can set {key}")
         if key in (OWNER_OK_LABEL, APPROVED_LABEL) and not _SHA.fullmatch(new[key]):
             raise OmnigentError(
