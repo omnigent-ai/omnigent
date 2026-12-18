@@ -221,7 +221,8 @@ def test_the_server_setting_sets_the_journal_entry_limit(
         monkeypatch.setenv(JOURNAL_MAX_ENTRIES_ENV, raw)
     session_journal._parse_journal_max_entries.cache_clear()
     with caplog.at_level(logging.WARNING, logger=session_journal.__name__):
-        assert journal_max_entries() == limit
+        assert [journal_max_entries(), journal_max_entries()] == [limit, limit]
+    assert len(caplog.records) == int(warns)
     assert (JOURNAL_MAX_ENTRIES_ENV in caplog.text) == warns
     # At the ceiling, no setting raises the limit further.
     assert (JOURNAL_MAX_ENTRIES_ENV in str(JournalFullError(limit))) == (
