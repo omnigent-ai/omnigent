@@ -25,7 +25,7 @@ from fastapi.responses import JSONResponse
 
 from omnigent._wrapper_labels import ANTIGRAVITY_NATIVE_SUBAGENT_WRAPPER_VALUE, WRAPPER_LABEL_KEY
 from omnigent.debug_logging import runner_primary_session_id
-from omnigent.entities.conversation import message_label
+from omnigent.entities.conversation import RUNTIME_MESSAGE_ORIGIN, message_label
 from omnigent.inner.executor import NativeTurnAcceptance
 from omnigent.native.native_coding_agents import native_coding_agent_for_harness
 from omnigent.runner.bounded_queue import INBOX_CAP, bounded_put
@@ -164,6 +164,9 @@ class _SubagentWorkEntry:
     :param follow_up: Whether this turn was started directly in the child
         session after the parent's own dispatch had already returned, so its
         result reaches the parent as a follow-up rather than a dispatch reply.
+    :param person_message: Whether a person's message in the child started
+        this turn (a follow-up or a resumed dispatch) and no parent send has
+        taken it over, so a refusal of that message can drop it.
     """
 
     parent_session_id: str
@@ -186,6 +189,7 @@ class _SubagentWorkEntry:
     awaiting_child_start_since: float | None = None
     native_acceptance: NativeTurnAcceptance | None = None
     follow_up: bool = False
+    person_message: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -671,6 +675,7 @@ def start_subagent_follow_up(target: SubagentFollowUpTarget) -> _SubagentWorkEnt
     # The turn starts with this message, so the launch reaper has nothing to bound.
     entry.status = "running"
     entry.follow_up = resumed_dispatch_id is None
+    entry.person_message = True
     apply_child_start_evidence(entry)
     meta = _child_session_parents.get(child_id)
     if meta is None or meta.parent_id != target.parent_session_id:
@@ -684,6 +689,20 @@ def start_subagent_follow_up(target: SubagentFollowUpTarget) -> _SubagentWorkEnt
     return entry
 
 
+def discard_refused_person_turn(child_session_id: str) -> _SubagentWorkEntry | None:
+    """
+    Drop a turn a person's message started when the harness never received it.
+
+    :param child_session_id: Child session id, e.g. ``"conv_child456"``.
+    :returns: The dropped entry, or ``None`` when the child's turn is not one.
+    """
+    entry = _subagent_work_by_child.get(child_session_id)
+    if entry is None or not entry.person_message or entry.status in _SUBAGENT_TERMINAL_STATUSES:
+        return None
+    unregister_subagent_work(child_session_id, work_id=entry.work_id)
+    return entry
+
+
 def is_framework_message(body: Mapping[str, object]) -> bool:
     """
     Whether a message was posted by Omnigent or another agent rather than a person.
@@ -692,13 +711,15 @@ def is_framework_message(body: Mapping[str, object]) -> bool:
     open with ``[System:``. A generated prompt, such as another session's
     message or a ``/loop`` run, carries an ``origin``; an older server sends a
     session's message without one, in its ``[Message from session`` envelope.
-    A relayed answer from a person to the child's question is not one.
+    A person's answer to the child's question, which the runner relays as a
+    notice the server stamps with the runtime origin, is not one.
 
     :param body: Runner message body, e.g. ``{"content": [...], "is_meta": True}``.
     :returns: ``True`` for a message no person sent.
     """
-    if body.get("is_meta") is True or message_label(body.get("origin")) is not None:
+    if body.get("is_meta") is True:
         return True
+    origin = message_label(body.get("origin"))
     content = body.get("content")
     if isinstance(content, list):
         content = next(
@@ -709,14 +730,16 @@ def is_framework_message(body: Mapping[str, object]) -> bool:
             ),
             None,
         )
-    if not isinstance(content, str):
-        return False
-    if content.startswith(_PEER_MESSAGE_ENVELOPE_PREFIX):
-        return True
+    text = content if isinstance(content, str) else ""
     # A person's late answer to the child's own question is relayed as a notice.
-    return content.startswith("[System:") and not content.startswith(
-        _PERSON_ANSWER_NOTICE_PREFIXES
-    )
+    if text.startswith(_PERSON_ANSWER_NOTICE_PREFIXES) and origin in (
+        None,
+        RUNTIME_MESSAGE_ORIGIN,
+    ):
+        return False
+    if origin is not None:
+        return True
+    return text.startswith(("[System:", _PEER_MESSAGE_ENVELOPE_PREFIX))
 
 
 # Matches omnigent.server.session_orchestration.orchestration_message's envelope.

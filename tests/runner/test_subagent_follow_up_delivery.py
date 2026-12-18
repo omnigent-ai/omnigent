@@ -553,6 +553,135 @@ async def test_streaming_input_starts_follow_up_only_once_accepted(accepted: boo
     assert server.label_patches == []
 
 
+class _RefusingHarnessClient(_ScriptedHarnessClient):
+    """A harness that refuses every turn it is sent."""
+
+    def stream(self, method: str, url: str, *, json: dict[str, Any], timeout: Any) -> Any:
+        super().stream(method, url, json=json, timeout=timeout)
+
+        class _RefusedStream:
+            status_code = 409
+
+            async def __aenter__(self) -> Any:
+                return self
+
+            async def __aexit__(self, *_: Any) -> None:
+                return None
+
+        return _RefusedStream()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [True, False], ids=["streaming", "background"])
+async def test_harness_refused_input_leaves_no_follow_up(streaming: bool) -> None:
+    """A message the harness refuses neither reports upward nor survives a restart."""
+    stamp_key = subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY
+    receipt_key = subagent_work.SUBAGENT_DELIVERED_ID_LABEL_KEY
+    server = _FollowUpServerClient()
+    harness = _RefusingHarnessClient([])
+    app, _harness = _build_app(server, "claude-sdk", [], harness=harness)
+    inbox = _seed_returned_dispatch(drained=True)
+
+    async with _runner_client(app) as client:
+        response = await client.post(
+            f"/v1/sessions/{CHILD_ID}/events",
+            params={"stream": "true"} if streaming else None,
+            json={
+                "type": "message",
+                "agent_id": "ag_worker",
+                "content": [{"type": "input_text", "text": "Use Postgres."}],
+            },
+        )
+        assert response.status_code == (200 if streaming else 202), response.text
+        await poll_until_async(lambda: CHILD_ID not in app.state.active_turns, timeout_s=5)
+    await poll_until_async(lambda: receipt_key in server.child_labels, timeout_s=5)
+
+    assert len(harness.posted_bodies) == 1
+    assert subagent_work.get_subagent_work(CHILD_ID) is None
+    assert inbox.empty()
+    assert server.wake_posts == []
+    # The stamped id carries its receipt, so restart recovery has nothing to report.
+    assert server.child_labels[receipt_key] == server.child_labels[stamp_key]
+    assert subagent_work.undelivered_subagent_dispatch_id(server.child_labels) is None
+    assert subagent_work.subagent_follow_up_can_start(CHILD_ID)
+
+
+@pytest.mark.asyncio
+async def test_follow_ups_wake_a_parent_not_initialized_since_restart() -> None:
+    """Each follow-up reaches a parent this runner has no inbox for, without parent activity."""
+    server = _FollowUpServerClient(
+        child_labels={
+            subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY: "subagent_original",
+            subagent_work.SUBAGENT_DELIVERED_ID_LABEL_KEY: "subagent_original",
+        }
+    )
+    app, _harness = _build_app(server, "claude-sdk", _child_turn_frames("done"))
+    assert PARENT_ID not in subagent_work._session_inboxes_ref
+
+    async with _runner_client(app) as client:
+        # A person opens only the child, so the restarted runner initializes only it.
+        init = await client.post(
+            "/v1/sessions",
+            json=build_runner_session_init_payload(
+                _restarted_child_session(), server_version="test"
+            ),
+        )
+        assert init.status_code == 201, init.text
+        assert PARENT_ID not in subagent_work._session_inboxes_ref
+        for count in (1, 2):
+            await _send_user_message(client, f"follow-up {count}")
+            await poll_until_async(
+                lambda c=count: (
+                    (inbox := subagent_work._session_inboxes_ref.get(PARENT_ID)) is not None
+                    and inbox.qsize() == c
+                ),
+                timeout_s=5,
+            )
+            await poll_until_async(lambda: CHILD_ID not in app.state.active_turns, timeout_s=5)
+
+    items = _inbox_items(subagent_work._session_inboxes_ref[PARENT_ID])
+    assert [item["follow_up"] for item in items] == [True, True]
+    assert items[0]["work_id"] != items[1]["work_id"]
+    await poll_until_async(lambda: len(server.wake_posts) == 1, timeout_s=5)
+    wake_text = server.wake_posts[0]["data"]["content"][0]["text"]
+    assert "follow-up turn started in its own session" in wake_text
+
+
+@pytest.mark.asyncio
+async def test_runtime_stamped_question_answer_reaches_parent_as_follow_up() -> None:
+    """A person's question-card answer, relayed by the runner, is reported upward."""
+    from omnigent.entities.conversation import RUNTIME_MESSAGE_ORIGIN
+    from omnigent.runner import pending_approvals
+    from omnigent.runner.journal_tools import _answer_notice
+
+    notice = _answer_notice(
+        "plan",
+        [{"question": "Which database?", "recommended": None}],
+        pending_approvals.Verdict(approved=True, content={"Which database?": "Postgres"}),
+    )
+    server = _FollowUpServerClient()
+    app, harness = _build_app(server, "claude-sdk", _child_turn_frames("Migrated."))
+    inbox = _seed_returned_dispatch(drained=True)
+
+    async with _runner_client(app) as client:
+        response = await client.post(
+            f"/v1/sessions/{CHILD_ID}/events",
+            json={
+                "type": "message",
+                "agent_id": "ag_worker",
+                "origin": RUNTIME_MESSAGE_ORIGIN,
+                "content": [{"type": "input_text", "text": notice}],
+            },
+        )
+        assert response.status_code == 202, response.text
+    await poll_until_async(lambda: len(server.wake_posts) == 1, timeout_s=5)
+
+    assert "the user answered your question" in str(harness.posted_bodies[-1])
+    [item] = _inbox_items(inbox)
+    assert item["follow_up"] is True
+    assert item["output"] == "Migrated."
+
+
 def _peer_session_message(text: str) -> dict[str, Any]:
     """The runner body the server forwards for another session's ``sys_session_message``."""
     from omnigent.server.session_orchestration import orchestration_message
@@ -662,6 +791,19 @@ def test_drained_native_optimistic_cancellation_blocks_follow_up() -> None:
     assert subagent_work.subagent_follow_up_can_start(CHILD_ID, native=False)
 
 
+def _restarted_child_session() -> Conversation:
+    """The child as a restarted runner's session initialization describes it."""
+    return Conversation(
+        id=CHILD_ID,
+        agent_id="ag_worker",
+        runner_id="runner_restarted",
+        root_conversation_id=PARENT_ID,
+        parent_conversation_id=PARENT_ID,
+        created_at=0,
+        updated_at=0,
+    )
+
+
 @pytest.mark.asyncio
 async def test_lost_outstanding_dispatch_is_resumed_not_reported_as_follow_up() -> None:
     """After a runner restart, a redelivered parent send keeps its dispatch id."""
@@ -674,17 +816,11 @@ async def test_lost_outstanding_dispatch_is_resumed_not_reported_as_follow_up() 
 
     async with _runner_client(app) as client:
         # The restarted runner knows the child only from its initialization.
-        child = Conversation(
-            id=CHILD_ID,
-            agent_id="ag_worker",
-            runner_id="runner_restarted",
-            root_conversation_id=PARENT_ID,
-            parent_conversation_id=PARENT_ID,
-            created_at=0,
-            updated_at=0,
-        )
         init = await client.post(
-            "/v1/sessions", json=build_runner_session_init_payload(child, server_version="test")
+            "/v1/sessions",
+            json=build_runner_session_init_payload(
+                _restarted_child_session(), server_version="test"
+            ),
         )
         assert init.status_code == 201, init.text
         await _send_user_message(client, "the dispatched task")
@@ -815,6 +951,21 @@ async def test_parent_steer_into_running_follow_up() -> None:
         (
             {"content": '[System: the user answered your question on task "plan"]\nQ: db?'},
             False,
+        ),
+        # The runner relays a person's answer; the server stamps it with the runtime origin.
+        (
+            {
+                "origin": "runtime",
+                "content": '[System: the user dismissed your question on task "plan"]',
+            },
+            False,
+        ),
+        (
+            {
+                "origin": "session_message",
+                "content": '[System: the user answered your question on task "plan"]',
+            },
+            True,
         ),
         (
             {

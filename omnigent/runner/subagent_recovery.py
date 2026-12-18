@@ -27,6 +27,7 @@ from omnigent.runner.subagent_work import (
     _subagent_work_by_child,
     _SubagentRecoveryReadError,
     _SubagentWorkEntry,
+    discard_refused_person_turn,
     get_subagent_work,
     is_framework_message,
     list_subagent_work,
@@ -64,6 +65,7 @@ class SubagentRecovery:
     start_subagent_recovery: Callable[[str], asyncio.Task[None]]
     resolve_subagent_follow_up: _ResolveSubagentFollowUpFn
     start_subagent_follow_up: Callable[[SubagentFollowUpTarget | None], _SubagentWorkEntry | None]
+    discard_refused_follow_up: Callable[[str], bool]
 
 
 def build_subagent_recovery(
@@ -253,9 +255,39 @@ def build_subagent_recovery(
         if target is None:
             return None
         entry = start_subagent_follow_up(target)
-        if entry is not None and entry.follow_up:
+        if entry is None:
+            return None
+        if entry.follow_up:
             _stamp_follow_up_dispatch(entry)
+        # A parent idle since a restart has no inbox here until something
+        # initializes it; recovery creates it, so this result reaches it and wakes it.
+        if entry.parent_session_id not in _session_inboxes:
+            _start_subagent_recovery(entry.parent_session_id)
         return entry
+
+    def _discard_refused_follow_up(conv_id: str) -> bool:
+        """
+        Drop the follow-up of a person's message the harness never received.
+
+        A new follow-up's stamped id also gets a receipt, so restart recovery
+        never reports it; a resumed dispatch stays outstanding as before.
+
+        :param conv_id: Child session whose turn was refused, e.g. ``"conv_child456"``.
+        :returns: Whether a follow-up was dropped.
+        """
+        from omnigent.runner.tool_dispatch import _record_subagent_receipt
+
+        entry = discard_refused_person_turn(conv_id)
+        if entry is None:
+            return False
+        if entry.follow_up:
+            receipt = asyncio.create_task(
+                _record_subagent_receipt(server_client, conv_id, entry.work_id),
+                name=f"subagent-refused-follow-up-receipt:{conv_id}",
+            )
+            _background_tasks.add(receipt)
+            receipt.add_done_callback(_background_tasks.discard)
+        return True
 
     async def _parent_is_nested_subagent(entry: _SubagentWorkEntry) -> bool:
         """
@@ -411,4 +443,5 @@ def build_subagent_recovery(
         start_subagent_recovery=_start_subagent_recovery,
         resolve_subagent_follow_up=_resolve_subagent_follow_up,
         start_subagent_follow_up=_start_subagent_follow_up,
+        discard_refused_follow_up=_discard_refused_follow_up,
     )

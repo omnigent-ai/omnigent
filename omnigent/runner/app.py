@@ -5387,11 +5387,13 @@ def create_runner_app(
                     output=None,
                 )
         elif error is not None:
-            _mark_subagent_terminal_and_wake(
-                conv_id,
-                status="failed",
-                output=f"Error: sub-agent turn failed: {error.get('message', 'unknown')}",
-            )
+            # A person's message the harness never received leaves no follow-up behind.
+            if not (error.get("undelivered") is True and _discard_refused_follow_up(conv_id)):
+                _mark_subagent_terminal_and_wake(
+                    conv_id,
+                    status="failed",
+                    output=f"Error: sub-agent turn failed: {error.get('message', 'unknown')}",
+                )
         elif not _is_native_harness(conv_id) and not has_buffered:
             _mark_subagent_terminal_and_wake(
                 conv_id,
@@ -6326,6 +6328,7 @@ def create_runner_app(
     _start_subagent_recovery = _subagent_recovery.start_subagent_recovery
     _resolve_subagent_follow_up = _subagent_recovery.resolve_subagent_follow_up
     _start_subagent_follow_up = _subagent_recovery.start_subagent_follow_up
+    _discard_refused_follow_up = _subagent_recovery.discard_refused_follow_up
 
     def _start_queued_follow_ups(bodies: Iterable[Mapping[str, Any]]) -> None:
         """Start the follow-ups of queued messages a turn has now taken, once each."""
@@ -6827,6 +6830,7 @@ def create_runner_app(
                                 input_identity=identity,
                             ),
                         )
+                    error["undelivered"] = True
                 _on_proxy_stream_end(conv, error=error)
             finally:
                 # Permanent-wedge floor: guarantee _active_turns is never left stale,
@@ -7311,7 +7315,7 @@ def create_runner_app(
                         input_identity=identity,
                     ),
                 )
-            _on_proxy_stream_end(conv, error=error)
+            _on_proxy_stream_end(conv, error={**error, "undelivered": True})
 
     async def _drain_streaming_response(
         response: StreamingResponse,

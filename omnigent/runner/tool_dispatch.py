@@ -2044,6 +2044,7 @@ async def _send_to_in_flight_child(
             work_id = entry.work_id
             # A steered follow-up turn now answers this parent's send as well.
             entry.follow_up = False
+            entry.person_message = False
         else:
             # No active tracked turn: the old turn ended and a fresh one started,
             # or the in-flight turn was untracked locally (post-restart). Track
