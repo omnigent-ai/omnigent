@@ -239,6 +239,91 @@ async def _call_native(controls: Any, method: str, path: str, **kwargs: Any) -> 
 ENABLED = f"{STATUS}/enabled"
 
 
+@pytest.mark.parametrize(
+    "names",
+    [
+        [f"server-{index}" for index in range(101)],
+        ["x" * 17000],
+        ["é" * 9000],
+        ["\x01" * 4000],
+    ],
+    ids=["too-many-servers", "oversized-name", "utf8-bytes", "json-escaped-bytes"],
+)
+async def test_claude_native_rejects_oversized_saved_inventory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, names: list[str]
+) -> None:
+    from omnigent.harnesses.claude_native import mcp_controls
+    from omnigent.runner import claude_native_mcp_controls as controls_module
+
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir(mode=0o700)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path)
+    mcp_controls.record_mcp_launch_context(
+        bridge_dir,
+        cwd=workspace,
+        env={"HOME": str(tmp_path), "CLAUDE_CONFIG_DIR": str(config_dir)},
+    )
+    (config_dir / ".claude.json").write_text(
+        json.dumps({"projects": {str(workspace.resolve()): {"disabledMcpServers": names}}})
+    )
+    claude = _ClaudeCode({"enable docs": 'MCP server "docs" enabled'})
+    controls, _ = _claude_native_controls(monkeypatch, claude, pane=_Pane(True))
+    monkeypatch.setattr(
+        controls_module, "read_disabled_mcp_servers", mcp_controls.read_disabled_mcp_servers
+    )
+
+    async def live_bridge(_session_id: str) -> Path:
+        return bridge_dir
+
+    monkeypatch.setattr(controls, "_live_bridge_dir", live_bridge)
+    status = await _call_native(controls, "GET", STATUS)
+    assert status.status_code == 413, status.text
+    assert status.json()["error"] == "mcp_inventory_too_large"
+    assert "limit" in status.json()["detail"].lower()
+    enabled = await _call_native(controls, "POST", ENABLED, json={"name": "docs", "enabled": True})
+    assert enabled.status_code == 413, enabled.text
+    assert enabled.json()["error"] == "mcp_inventory_too_large"
+    assert claude.typed == []
+
+
+async def test_claude_native_inventory_limit_does_not_drop_or_remember_overflow(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    claude = _ClaudeCode({})
+    claude.disabled = {f"server-{index}" for index in range(100)}
+    controls, _ = _claude_native_controls(monkeypatch, claude, pane=_Pane(True))
+    full = await _call_native(controls, "GET", STATUS)
+    assert full.status_code == 200, full.text
+    assert {server["name"] for server in full.json()["servers"]} == claude.disabled
+
+    claude.disabled = {"another"}
+    overflow = await _call_native(controls, "GET", STATUS)
+    assert overflow.status_code == 413
+    assert overflow.json()["error"] == "mcp_inventory_too_large"
+    claude.disabled = {"server-0"}
+    recovered = await _call_native(controls, "GET", STATUS)
+    assert recovered.status_code == 200, recovered.text
+    assert len(recovered.json()["servers"]) == 100
+    assert "another" not in {server["name"] for server in recovered.json()["servers"]}
+
+
+async def test_claude_native_rejects_oversized_reconnect_reply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    claude = _ClaudeCode({"reconnect docs": "x" * 17000})
+    controls, _ = _claude_native_controls(monkeypatch, claude, pane=_Pane(True))
+    response = await _call_native(controls, "POST", RECONNECT, json={"name": "docs"})
+    assert response.status_code == 413
+    assert response.json()["error"] == "mcp_inventory_too_large"
+    status = await _call_native(controls, "GET", STATUS)
+    assert status.json()["servers"] == []
+
+
 async def test_claude_native_disable_and_enable_run_claude_codes_own_mcp_command(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

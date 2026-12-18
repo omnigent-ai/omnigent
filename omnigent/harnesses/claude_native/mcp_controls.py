@@ -24,6 +24,11 @@ from omnigent.harnesses.claude_native.bridge import (
     inject_slash_command,
     read_transcript_path,
 )
+from omnigent.live_mcp_limits import (
+    MAX_LIVE_MCP_SERVERS,
+    LiveMcpInventoryTooLarge,
+    bounded_live_mcp_names,
+)
 from omnigent.mcp_disabled_servers import _canonical_git_root
 
 _logger = logging.getLogger(__name__)
@@ -104,6 +109,7 @@ def read_disabled_mcp_servers(bridge_dir: Path) -> frozenset[str] | None:
     """Return the server names Claude Code has disabled for this session's project.
 
     :returns: The names, or ``None`` when the launch context or config is unreadable.
+    :raises LiveMcpInventoryTooLarge: When the saved list cannot fit in a live status response.
     """
     context = _read_json_file(bridge_dir / MCP_LAUNCH_CONTEXT_FILE)
     config_path = context.get("config_path")
@@ -122,7 +128,9 @@ def read_disabled_mcp_servers(bridge_dir: Path) -> frozenset[str] | None:
     disabled = project.get("disabledMcpServers") if isinstance(project, dict) else None
     if not isinstance(disabled, list):
         return frozenset()
-    return frozenset(name for name in disabled if isinstance(name, str))
+    if len(disabled) > MAX_LIVE_MCP_SERVERS:
+        raise LiveMcpInventoryTooLarge()
+    return frozenset(bounded_live_mcp_names(name for name in disabled if isinstance(name, str)))
 
 
 def run_mcp_command(

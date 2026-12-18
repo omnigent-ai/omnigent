@@ -20,6 +20,12 @@ from fastapi import APIRouter, Request, Response, status
 from omnigent.debug_logging import add_audit_attrs
 from omnigent.entities import Agent
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.live_mcp_limits import (
+    LIVE_MCP_LIMIT_DETAIL,
+    MAX_LIVE_MCP_RESPONSE_BYTES,
+    MAX_LIVE_MCP_SERVERS,
+    LiveMcpInventoryTooLarge,
+)
 from omnigent.mcp_selection import MCP_SELECTION_PREFIX, selected_mcp_spec
 from omnigent.runtime import session_stream
 from omnigent.runtime.agent_cache import AgentCache
@@ -258,7 +264,12 @@ def create_session_mcp_servers_router(
                 reason="unavailable",
                 detail=_runner_error_detail(response) or "The session's agent could not report.",
             )
-        return _live_mcp_servers_from_runner(response)
+        try:
+            return _live_mcp_servers_from_runner(response)
+        except LiveMcpInventoryTooLarge:
+            return SessionLiveMCPServers(
+                live=False, reason="unavailable", detail=LIVE_MCP_LIMIT_DETAIL
+            )
 
     @router.post("/sessions/{session_id}/live-mcp-servers/reconnect")
     async def reconnect_live_mcp_server(
@@ -674,12 +685,20 @@ async def _live_mcp_runner_request(
     )
     if routed is None:
         return None
-    return await routed.client.request(
+    response = await routed.client.request(
         method,
         f"/v1/sessions/{quote(session_id, safe='')}/{path}",
         json=json,
         timeout=timeout,
     )
+    declared = response.headers.get("content-length")
+    try:
+        too_large = declared is not None and int(declared) > MAX_LIVE_MCP_RESPONSE_BYTES
+    except ValueError:
+        too_large = True
+    if too_large or len(response.content) > MAX_LIVE_MCP_RESPONSE_BYTES:
+        raise OmnigentError(LIVE_MCP_LIMIT_DETAIL, code=ErrorCode.RUNNER_UNAVAILABLE)
+    return response
 
 
 def _runner_error_payload(response: httpx.Response) -> dict[str, Any]:
@@ -756,7 +775,10 @@ async def _live_mcp_action(
         raise OmnigentError(
             _runner_error_detail(response) or failed, code=ErrorCode.RUNNER_UNAVAILABLE
         )
-    return _live_mcp_servers_from_runner(response)
+    try:
+        return _live_mcp_servers_from_runner(response)
+    except LiveMcpInventoryTooLarge as exc:
+        raise OmnigentError(LIVE_MCP_LIMIT_DETAIL, code=ErrorCode.RUNNER_UNAVAILABLE) from exc
 
 
 def _live_mcp_servers_from_runner(response: httpx.Response) -> SessionLiveMCPServers:
@@ -775,8 +797,13 @@ def _live_mcp_servers_from_runner(response: httpx.Response) -> SessionLiveMCPSer
             detail="The session's agent could not report its MCP connections.",
             reconnect_error=reconnect_error,
         )
+    entries = payload.get("servers")
+    if not isinstance(entries, list):
+        entries = []
+    if len(entries) > MAX_LIVE_MCP_SERVERS:
+        raise LiveMcpInventoryTooLarge()
     servers: list[LiveMCPServerStatus] = []
-    for entry in payload.get("servers") or []:
+    for entry in entries:
         if not isinstance(entry, dict):
             continue
         try:

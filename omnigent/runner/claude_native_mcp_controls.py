@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import weakref
 from collections.abc import Callable
+from itertools import chain
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +24,13 @@ from omnigent.harnesses.claude_native.mcp_controls import (
     run_mcp_command,
 )
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task, await_joined, to_thread_joined
+from omnigent.live_mcp_limits import (
+    LIVE_MCP_LIMIT_DETAIL,
+    MAX_LIVE_MCP_RESPONSE_BYTES,
+    LiveMcpInventoryTooLarge,
+    bounded_live_mcp_names,
+    live_mcp_text_bytes,
+)
 from omnigent.runner.app_support import _client_safe_error_detail
 from omnigent.runner.native import (
     _claude_native_bridge_id_for_session,
@@ -81,7 +89,10 @@ class ClaudeNativeMcpControls:
         if bridge_dir is None:
             self._known_servers.pop(session_id, None)
             return JSONResponse({"running": False, "servers": []})
-        return await self._snapshot(session_id, bridge_dir)
+        try:
+            return await self._snapshot(session_id, bridge_dir)
+        except LiveMcpInventoryTooLarge:
+            return _oversized_inventory_response()
 
     async def reconnect(self, session_id: str, name: str) -> Response:
         return await self._run(session_id, "reconnect", name)
@@ -90,6 +101,12 @@ class ClaudeNativeMcpControls:
         return await self._run(session_id, "enable" if enabled else "disable", name)
 
     async def _run(self, session_id: str, action: McpAction, name: str) -> Response:
+        try:
+            return await self._run_bounded(session_id, action, name)
+        except LiveMcpInventoryTooLarge:
+            return _oversized_inventory_response()
+
+    async def _run_bounded(self, session_id: str, action: McpAction, name: str) -> Response:
         lock = self._locks.setdefault(session_id, asyncio.Lock())
         async with lock:
             bridge_dir = await self._live_bridge_dir(session_id)
@@ -105,7 +122,10 @@ class ClaudeNativeMcpControls:
             if action == "enable":
                 # A silent enable is confirmed only for a server already seen disabled.
                 before = await asyncio.to_thread(read_disabled_mcp_servers, bridge_dir)
-                self._known_servers.setdefault(session_id, set()).update(before or ())
+                known = self._known_servers.setdefault(session_id, set())
+                candidate = bounded_live_mcp_names(chain(known, before or ()))
+                _snapshot_response(before or frozenset(), candidate)
+                known.update(candidate)
             reply: McpCommandReply | None
             try:
                 reply = await self._run_admitted_command(
@@ -123,7 +143,7 @@ class ClaudeNativeMcpControls:
                 safe_detail = _client_safe_error_detail(
                     exc, context=f"claude-native /mcp {action}"
                 )
-                return JSONResponse(
+                return _bounded_json_response(
                     {
                         "error": f"mcp_{action}_failed",
                         "detail": _claude_pane_blocked_detail(exc, retry="try again")
@@ -206,15 +226,18 @@ class ClaudeNativeMcpControls:
         reply: McpCommandReply | None,
     ) -> Response:
         known = self._known_servers.setdefault(session_id, set())
+        if reply is not None:
+            live_mcp_text_bytes(reply.text)
         if reply is not None and reply.unknown_server:
             known.discard(name)
             return JSONResponse({"error": "mcp_server_unknown"}, status_code=404)
         if action == "reconnect":
             if reply is None:
                 return JSONResponse({"error": "mcp_reconnect_timeout"}, status_code=504)
-            known.add(name)
             refusal = None if reply.reconnected else reply.text or "Reconnect failed."
-            return await self._snapshot(session_id, bridge_dir, reconnect_error=refusal)
+            return await self._snapshot(
+                session_id, bridge_dir, reconnect_error=refusal, extra_known=(name,)
+            )
         disabled = await asyncio.to_thread(read_disabled_mcp_servers, bridge_dir)
         if disabled is None:
             return JSONResponse(
@@ -225,27 +248,37 @@ class ClaudeNativeMcpControls:
         # absent from the list proves nothing until Claude answers or it was seen before.
         applied = (name in disabled) == (action == "disable")
         if applied and (action == "disable" or name in known or reply is not None):
-            known.add(name)
-            return _snapshot_response(disabled, known)
+            candidate = bounded_live_mcp_names(chain(known, disabled, (name,)))
+            response = _snapshot_response(disabled, candidate)
+            known.update(candidate)
+            return response
         if reply is None:
             return JSONResponse({"error": f"mcp_{action}_timeout"}, status_code=504)
-        return JSONResponse(
+        return _bounded_json_response(
             {"error": f"mcp_{action}_refused", "detail": reply.text or f"Could not {action}."},
             status_code=502,
         )
 
     async def _snapshot(
-        self, session_id: str, bridge_dir: Path, *, reconnect_error: str | None = None
+        self,
+        session_id: str,
+        bridge_dir: Path,
+        *,
+        reconnect_error: str | None = None,
+        extra_known: tuple[str, ...] = (),
     ) -> Response:
         disabled = await asyncio.to_thread(read_disabled_mcp_servers, bridge_dir)
+        known = self._known_servers.setdefault(session_id, set())
+        candidate = bounded_live_mcp_names(chain(known, disabled or (), extra_known))
         if disabled is None:
             body: dict[str, Any] = {"running": True, "servers": [], "status_unavailable": True}
             if reconnect_error is not None:
                 body["reconnect_error"] = reconnect_error
-            return JSONResponse(body)
-        known = self._known_servers.setdefault(session_id, set())
-        known |= disabled
-        return _snapshot_response(disabled, known, reconnect_error=reconnect_error)
+            response = _bounded_json_response(body)
+        else:
+            response = _snapshot_response(disabled, candidate, reconnect_error=reconnect_error)
+        known.update(candidate)
+        return response
 
     async def _live_bridge_dir(self, session_id: str) -> Path | None:
         """Return the session's bridge directory when its Claude pane is alive, else ``None``."""
@@ -277,20 +310,37 @@ def _busy_response() -> JSONResponse:
     return JSONResponse({"error": "harness_busy", "detail": _BUSY_DETAIL}, status_code=409)
 
 
+def _oversized_inventory_response() -> JSONResponse:
+    return JSONResponse(
+        {"error": "mcp_inventory_too_large", "detail": LIVE_MCP_LIMIT_DETAIL}, status_code=413
+    )
+
+
+def _bounded_json_response(body: dict[str, Any], *, status_code: int = 200) -> JSONResponse:
+    for value in body.values():
+        if isinstance(value, str):
+            live_mcp_text_bytes(value)
+    response = JSONResponse(body, status_code=status_code)
+    if len(response.body) > MAX_LIVE_MCP_RESPONSE_BYTES:
+        raise LiveMcpInventoryTooLarge()
+    return response
+
+
 def _snapshot_response(
     disabled: frozenset[str], known: set[str], *, reconnect_error: str | None = None
 ) -> JSONResponse:
     # Claude Code reports no connection state outside its menu, so the answer lists
     # disabled and already-seen servers, and every omitted server it loaded is on.
+    names = bounded_live_mcp_names(chain(known, disabled))
     body: dict[str, Any] = {
         "running": True,
         "partial": True,
         "can_toggle": True,
         "servers": [
             {"name": name, "status": "disabled" if name in disabled else "enabled"}
-            for name in sorted(known | disabled)
+            for name in sorted(names)
         ],
     }
     if reconnect_error is not None:
         body["reconnect_error"] = reconnect_error
-    return JSONResponse(body)
+    return _bounded_json_response(body)
