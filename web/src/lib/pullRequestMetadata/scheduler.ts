@@ -140,6 +140,28 @@ const FIELD_REQUESTS: Partial<Record<CatalogField, PullRequestListField>> = {
   ci: PullRequestListField.REQUIRED_CHECKS,
 };
 
+/**
+ * Whether GitHub rate-limited this row's login: the row says so, or one of its groups does,
+ * or the answer does and the row was held back by it (or the call read as that one login).
+ */
+function rowRateLimited(
+  row: Record<string, unknown>,
+  answerLimited: boolean,
+  onlyLogin: boolean,
+): boolean {
+  if (row.rate_limited === true) return true;
+  const groups = ["pull", "reviews", "checks"].map((name) => row[name]);
+  const record = (value: unknown) =>
+    typeof value === "object" && value !== null ? (value as Record<string, unknown>) : null;
+  if (groups.some((group) => record(group)?.rate_limited === true)) return true;
+  if (!answerLimited) return false;
+  const heldBack =
+    row.status === "deferred" ||
+    row.status === "failed" ||
+    groups.some((group) => record(group)?.deferred === true);
+  return heldBack || onlyLogin;
+}
+
 /** A host answer's `rate_limit` as the read budget keeps it: per resource, reset in epoch ms. */
 function rateLimitBudgets(
   value: unknown,
@@ -866,27 +888,32 @@ export class PullRequestMetadataScheduler {
     answer: unknown,
     rows: Record<string, unknown>[],
   ): void {
-    const body = answer as { rate_limit?: unknown };
+    const body = answer as { rate_limit?: unknown; rate_limited?: unknown };
     const resource = mode === "revalidate" ? "core" : "graphql";
     const budgets = rateLimitBudgets(body.rate_limit);
-    const logins = new Set<string>();
+    const logins = new Set(
+      rows.flatMap((row) => (typeof row.login === "string" ? [row.login.toLowerCase()] : [])),
+    );
+    const limited = new Set<string>();
+    const answered = new Set<string>();
     for (const row of rows) {
-      const login = typeof row.login === "string" ? row.login : null;
+      const login = typeof row.login === "string" ? row.login.toLowerCase() : null;
       if (!login) continue;
-      logins.add(login.toLowerCase());
-      const key = githubCooldownKey(githubHost, login);
-      if (row.rate_limited === true) {
-        const budget = budgets.find((item) => item.resource === resource);
-        const retryAt = budget && budget.remaining === 0 ? budget.resetAt : null;
-        this.pacers.cooldowns.rateLimited(key, retryAt, {
-          kind: "primary",
-          resource,
-          ...(retryAt === null ? {} : { resetAt: retryAt }),
-        });
-      } else if (row.status === "found" || row.status === "missing") {
-        this.pacers.cooldowns.answered(key);
-      }
+      if (rowRateLimited(row, body.rate_limited === true, logins.size === 1)) limited.add(login);
+      else if (row.status === "found" || row.status === "missing") answered.add(login);
     }
+    // A login limited anywhere in the answer stays in its cooldown, whatever else answered.
+    for (const login of limited) {
+      const budget = budgets.find((item) => item.resource === resource);
+      const retryAt = budget && budget.remaining === 0 ? budget.resetAt : null;
+      this.pacers.cooldowns.rateLimited(githubCooldownKey(githubHost, login), retryAt, {
+        kind: "primary",
+        resource,
+        ...(retryAt === null ? {} : { resetAt: retryAt }),
+      });
+    }
+    for (const login of answered)
+      if (!limited.has(login)) this.pacers.cooldowns.answered(githubCooldownKey(githubHost, login));
     if (logins.size !== 1) return;
     const key = githubCooldownKey(githubHost, [...logins][0]);
     for (const budget of budgets) this.pacers.budgets.observe(key, budget);
