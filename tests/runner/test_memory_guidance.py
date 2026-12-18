@@ -21,6 +21,7 @@ from omnigent.runner.memory_guidance import (
     project_name,
 )
 from omnigent.spec.types import AgentSpec, ToolGroupsConfig
+from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.memory_store import path_in_prefix
 
 _SESSION = "0123456789abcdef0123456789abcdef"
@@ -51,31 +52,45 @@ def _entries(*paths: str, more: bool = False) -> _Resp:
 
 
 class _Client:
-    """A memory server holding *paths*; listings honour ``prefix`` like the real one."""
+    """A memory server holding *paths*; honours ``prefix`` and ``scope`` like the real one."""
 
     def __init__(
         self,
         *paths: str,
         memory: bool = True,
+        memory_scope: bool = False,
         page: _Resp | None = None,
         more: bool = False,
         delay: float = 0.0,
+        scoped: dict[str, tuple[str, ...] | _Resp] | None = None,
+        scoped_more: dict[str, bool] | None = None,
     ):
         self.memory = memory
+        self.memory_scope = memory_scope
         self.paths = paths
         self.page = page
         self.more = more
         self.delay = delay
+        self.scoped = scoped or {}
+        self.scoped_more = scoped_more or {}
         self.list_calls: list[tuple[dict[str, str] | None, dict[str, object] | None]] = []
         self.info_calls = 0
 
     async def get(self, url: str, *, headers=None, timeout=None, params=None) -> _Resp:
         if url == "/v1/info":
             self.info_calls += 1
-            return _Resp(body={"memory": self.memory})
+            return _Resp(body={"memory": self.memory, "memory_scope": self.memory_scope})
         assert url == "/v1/memory/entries"
         self.list_calls.append((headers, params))
         await asyncio.sleep(self.delay)
+        scope = (params or {}).get("scope")
+        if scope is not None:
+            outcome = self.scoped.get(scope, ())
+            if isinstance(outcome, _Resp):
+                return outcome
+            return _entries(
+                *outcome[: params["page_size"]], more=self.scoped_more.get(scope, False)
+            )
         if self.page is not None:
             return self.page
         prefix = (params or {}).get("prefix")
@@ -401,6 +416,171 @@ async def test_a_resolved_spec_is_unwrapped() -> None:
     resolved = ResolvedSpec(spec=_spec(memory=False), workdir=None)
 
     assert await memory_startup_guidance(_Client(), _SESSION, resolved) is None
+
+
+# ─── Factory scopes ─────────────────────────────────
+
+
+def _section_items(text: str, heading: str) -> list[dict[str, str]]:
+    """Parse the JSON list directly under *heading*."""
+    lines = text.splitlines()
+    index = lines.index(heading)
+    return json.loads(lines[index + 1])
+
+
+async def test_factory_lead_with_own_agent_gets_three_labeled_sections() -> None:
+    client = _Client(
+        "/user/style",
+        memory_scope=True,
+        scoped={
+            "project": ("/decisions/stack",),
+            "agent": ("/techniques/bisect",),
+        },
+    )
+    labels = {PROJECT_IDENTITY_LABEL_KEY: "00000000000000000000000000000001"}
+
+    text = await memory_startup_guidance(client, _SESSION, _spec(), session_labels=labels)
+
+    assert text is not None
+    assert "### Memory scopes" in text
+    assert "Omit `scope` for the user's own memory" in text
+    assert "Only the Lead writes or deletes project memory" in text
+    assert '"Learned" in their handoff' in text
+    assert "reusable techniques" in text
+    assert [item["path"] for item in _section_items(text, "### User memory (omit `scope`)")] == [
+        "/user/style"
+    ]
+    assert [
+        item["path"] for item in _section_items(text, '### Project memory (`scope="project"`)')
+    ] == ["/decisions/stack"]
+    assert [
+        item["path"] for item in _section_items(text, '### Agent memory (`scope="agent"`)')
+    ] == ["/techniques/bisect"]
+    header = {ORCHESTRATION_SOURCE_HEADER: _SESSION}
+    assert (header, {"page_size": 100, "scope": "project"}) in client.list_calls
+    assert (header, {"page_size": 100, "scope": "agent"}) in client.list_calls
+
+
+async def test_non_lead_without_own_agent_gets_user_and_project_sections_only() -> None:
+    client = _Client(
+        "/user/style",
+        memory_scope=True,
+        scoped={
+            "project": ("/decisions/stack",),
+            "agent": _Resp(status_code=403),
+        },
+    )
+    labels = {PROJECT_IDENTITY_LABEL_KEY: "role_reviewer"}
+
+    text = await memory_startup_guidance(client, _SESSION, _spec(), session_labels=labels)
+
+    assert text is not None
+    assert [item["path"] for item in _section_items(text, "### User memory (omit `scope`)")] == [
+        "/user/style"
+    ]
+    assert [
+        item["path"] for item in _section_items(text, '### Project memory (`scope="project"`)')
+    ] == ["/decisions/stack"]
+    assert '### Agent memory (`scope="agent"`)' not in text
+
+
+@pytest.mark.parametrize("status_code", [403, 404], ids=["shared-project-403", "flag-off-404"])
+async def test_refused_factory_scopes_drop_only_scoped_sections_and_keep_user_section(
+    status_code: int,
+) -> None:
+    client = _Client(
+        "/user/style",
+        memory_scope=True,
+        scoped={
+            "project": _Resp(status_code=status_code),
+            "agent": _Resp(status_code=status_code),
+        },
+    )
+    labels = {PROJECT_IDENTITY_LABEL_KEY: "role_lead"}
+
+    text = await memory_startup_guidance(client, _SESSION, _spec(), session_labels=labels)
+
+    assert text is not None
+    assert _paths(text) == ["/user/style"]
+    assert "### Memory scopes" not in text
+    assert '### Project memory (`scope="project"`)' not in text
+    assert '### Agent memory (`scope="agent"`)' not in text
+
+
+async def test_flag_off_keeps_factory_role_startup_guidance_unchanged() -> None:
+    labels = {PROJECT_IDENTITY_LABEL_KEY: "role_lead"}
+    flag_off = _Client("/user/style", memory_scope=False)
+    plain = _Client("/user/style", memory_scope=False)
+
+    scoped_text = await memory_startup_guidance(flag_off, _SESSION, _spec(), session_labels=labels)
+    plain_text = await memory_startup_guidance(plain, _SESSION, _spec())
+
+    assert scoped_text == plain_text
+    assert all("scope" not in (params or {}) for _, params in flag_off.list_calls)
+
+
+async def test_regular_session_ignores_factory_scopes_when_server_advertises_them() -> None:
+    client = _Client(
+        "/user/style",
+        memory_scope=True,
+        scoped={"project": ("/decisions/stack",), "agent": ("/techniques/bisect",)},
+    )
+    plain = _Client("/user/style", memory_scope=False)
+
+    text = await memory_startup_guidance(client, _SESSION, _spec(), session_labels={"other": "1"})
+    plain_text = await memory_startup_guidance(plain, _SESSION, _spec())
+
+    assert text == plain_text
+    assert all("scope" not in (params or {}) for _, params in client.list_calls)
+
+
+def test_scoped_formatting_handles_empty_sections_truncation_and_search_toggle() -> None:
+    text = format_memory_guidance(
+        [],
+        truncated=False,
+        search=False,
+        project_entries=([_entry("/decisions/stack")], True),
+        agent_entries=([], False),
+    )
+
+    assert "### User memory (omit `scope`)\nNo user memories are saved yet." in text
+    assert '### Agent memory (`scope="agent"`)\nNo agent memories are saved yet.' in text
+    assert 'use memory_list with scope="project".' in text
+    assert "memory_search" not in text
+
+
+async def test_native_startup_instructions_passes_factory_role_labels(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.runner.native.orchestration import _native_startup_instructions
+
+    seen: list[dict[str, object]] = []
+
+    async def _stub(
+        client: object,
+        session_id: str,
+        agent_spec: object,
+        *,
+        workspace: object = None,
+        session_labels: object = None,
+    ) -> str:
+        seen.append({"workspace": workspace, "session_labels": session_labels})
+        return "MEMORY"
+
+    monkeypatch.setattr("omnigent.runner.native.orchestration.memory_startup_guidance", _stub)
+    role_labels = {PROJECT_IDENTITY_LABEL_KEY: "role_lead"}
+
+    await _native_startup_instructions(
+        _spec(), None, _SESSION, workspace="/work/repo", session_labels=role_labels
+    )
+    await _native_startup_instructions(
+        _spec(), None, _SESSION, workspace="/work/repo", session_labels={"other": "1"}
+    )
+
+    assert seen == [
+        {"workspace": "/work/repo", "session_labels": role_labels},
+        {"workspace": "/work/repo", "session_labels": {"other": "1"}},
+    ]
 
 
 # ─── Claude Code's own notes ────────────────────────

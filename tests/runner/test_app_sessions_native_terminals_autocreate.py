@@ -262,7 +262,9 @@ async def test_auto_create_pi_terminal_launches_required_terminal(
 
     monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
 
-    async def _memory_guidance(*_args: Any, workspace: Any = None) -> str | None:
+    async def _memory_guidance(
+        *_args: Any, workspace: Any = None, session_labels: Any = None
+    ) -> str | None:
         return memory_guidance
 
     monkeypatch.setattr(
@@ -2052,7 +2054,9 @@ async def test_first_launch_and_relaunch_read_the_latest_session_instructions(
     """
     from omnigent.runner.native import orchestration
 
-    async def _no_memory(*_args: object, workspace: object = None) -> None:
+    async def _no_memory(
+        *_args: object, workspace: object = None, session_labels: object = None
+    ) -> None:
         return None
 
     monkeypatch.setattr(orchestration, "memory_startup_guidance", _no_memory)

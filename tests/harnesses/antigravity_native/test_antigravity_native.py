@@ -652,6 +652,7 @@ async def test_cli_fallback_delivers_effective_session_startup_instructions(
         entry: orchestration.ResolvedSpec | None,
         *,
         workspace: object = None,
+        session_labels: object = None,
     ) -> str | None:
         assert session_id == "sess"
         selected.append(entry.spec if entry is not None else None)

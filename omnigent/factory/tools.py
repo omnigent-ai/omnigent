@@ -24,9 +24,11 @@ fence for file data, marked as data, not instructions.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
-from collections.abc import Awaitable, Callable
+import time
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
@@ -69,10 +71,18 @@ from omnigent.factory.work_rules import WORK_RULES_SETTING, project_work_rules
 from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.runtime.content_resolver import MAX_TEXT_UPLOAD_BYTES
 from omnigent.server.auth import LEVEL_MANAGE, LEVEL_READ
+from omnigent.server.feature_flags import Feature
+from omnigent.server.memory_scope import (
+    MEMORY_SCOPE_AGENT,
+    MEMORY_SCOPE_PROJECT,
+    factory_memory_actor,
+    verified_memory_source,
+)
 from omnigent.server.project_text_refresh import refresh_after_project_text_edit
 from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
 )
+from omnigent.stores.memory_store import MemoryHit, MemoryStore
 
 if TYPE_CHECKING:
     from fastapi import Request
@@ -90,6 +100,14 @@ _SCOPE = " Works on this session's project."
 _PAGING = ("after", "limit")
 #: Most characters of a text file one ``file_view`` call returns.
 FILE_VIEW_MAX_CHARS = 50_000
+#: Characters of ticket description included in the memory pickup query.
+_TICKET_MEMORY_DESCRIPTION_CHARS = 400
+#: Maximum memory hits returned per scope on ``ticket_get``.
+_TICKET_MEMORY_HITS_PER_SCOPE = 3
+#: Per-hit content cap so 6 hits (2 scopes x 3) stay around 9 KB, within tool-output budgets.
+_TICKET_MEMORY_CONTENT_MAX_CHARS = 1_500
+#: Matches the startup memory index timeout so slow search never stalls ``ticket_get``.
+_TICKET_MEMORY_TIMEOUT_SECONDS = 5.0
 
 Id = Field(min_length=1, max_length=_ID_MAX_CHARS)
 
@@ -394,6 +412,129 @@ def _fenced_file_write(action: Callable[..., Any], *names: str) -> _Run:
     return run
 
 
+def _ticket_memory_query(ticket: Mapping[str, Any]) -> str:
+    """Build a bounded search query from the ticket's title and description prefix."""
+    title = str(ticket.get("title") or "").strip()
+    description = str(ticket.get("description") or "").strip()[:_TICKET_MEMORY_DESCRIPTION_CHARS]
+    return f"{title}\n{description}".strip() if description else title
+
+
+def _format_memory_hit(hit: MemoryHit) -> dict[str, Any]:
+    """Serialize one memory hit with bounded content."""
+    content = hit.entry.content
+    if len(content) > _TICKET_MEMORY_CONTENT_MAX_CHARS:
+        content = content[: _TICKET_MEMORY_CONTENT_MAX_CHARS - 1].rstrip() + "…"
+    return {
+        "path": hit.entry.path,
+        "description": hit.entry.description,
+        "content": content,
+    }
+
+
+def _verified_memory_source(call: _Call) -> Conversation | None:
+    """Verify the calling session via the shared Factory memory source check, failing soft."""
+    request = call.request
+    if request is None:
+        return None
+    auth_provider = getattr(request.app.state, "mcp_registry_auth", None)
+    user_id = auth_provider.get_user_id(request) if auth_provider is not None else None
+    if auth_provider is not None and user_id is None:
+        return None
+    try:
+        return verified_memory_source(
+            request,
+            user_id,
+            call.conversation.id,
+            conversations=call.factory.conversation_store,
+            permissions=getattr(request.app.state, "permission_store", None),
+            factory=call.factory,
+        )
+    except OmnigentError:
+        return None
+
+
+async def _ticket_relevant_memory(
+    call: _Call, ticket: Mapping[str, Any]
+) -> dict[str, list[dict[str, Any]]] | None:
+    """Search project and agent memory for a Factory role reading a ticket, failing soft."""
+    request = call.request
+    if request is None:
+        return None
+    feature_flags = getattr(request.app.state, "feature_flags", None)
+    memory_store: MemoryStore | None = getattr(request.app.state, "memory_store", None)
+    if (
+        feature_flags is None
+        or memory_store is None
+        or not feature_flags.enabled(Feature.MEMORY)
+        or not feature_flags.enabled(Feature.FACTORY_MEMORY)
+        or not memory_store.supports_search
+    ):
+        return None
+    query = _ticket_memory_query(ticket)
+    if not query:
+        return None
+    deadline = time.monotonic() + _TICKET_MEMORY_TIMEOUT_SECONDS
+    try:
+        source = await asyncio.wait_for(
+            asyncio.to_thread(_verified_memory_source, call),
+            timeout=max(0.01, deadline - time.monotonic()),
+        )
+    except Exception:
+        _logger.debug(
+            "ticket_get memory source check skipped for session %s",
+            call.conversation.id,
+            exc_info=True,
+        )
+        return None
+    if source is None:
+        return None
+
+    def resolve_and_search(scope: str) -> list[dict[str, Any]]:
+        actor = factory_memory_actor(call.factory, source, scope, writing=False)
+        hits = memory_store.search(actor, query, limit=_TICKET_MEMORY_HITS_PER_SCOPE)
+        return [_format_memory_hit(hit) for hit in hits[:_TICKET_MEMORY_HITS_PER_SCOPE]]
+
+    async def search_scope(scope: str) -> list[dict[str, Any]] | None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        try:
+            return await asyncio.wait_for(
+                asyncio.to_thread(resolve_and_search, scope), timeout=remaining
+            )
+        except Exception:
+            _logger.debug(
+                "ticket_get memory search scope=%s skipped for session %s",
+                scope,
+                call.conversation.id,
+                exc_info=True,
+            )
+            return None
+
+    project_hits, agent_hits = await asyncio.gather(
+        search_scope(MEMORY_SCOPE_PROJECT),
+        search_scope(MEMORY_SCOPE_AGENT),
+    )
+    relevant: dict[str, list[dict[str, Any]]] = {}
+    if project_hits:
+        relevant[MEMORY_SCOPE_PROJECT] = project_hits
+    if agent_hits:
+        relevant[MEMORY_SCOPE_AGENT] = agent_hits
+    return relevant or None
+
+
+async def _ticket_get(call: _Call, arguments: BaseModel) -> dict[str, Any]:
+    """Read one ticket, attaching relevant project and agent memory for Factory roles."""
+    assert isinstance(arguments, _TicketRef)
+    ticket = await to_thread_joined(
+        tickets.get_ticket, call.factory, call.caller, arguments.ticket_id
+    )
+    relevant = await _ticket_relevant_memory(call, ticket)
+    if relevant:
+        return {**ticket, "relevant_memory": relevant}
+    return ticket
+
+
 async def _project(call: _Call, _arguments: BaseModel) -> dict[str, Any]:
     """The project's mandate and stages, and the identity this session works as."""
     project = call.caller.project
@@ -688,7 +829,7 @@ TOOLS: tuple[_Tool, ...] = (
         "Read one ticket, with its open ask and completed_at: when it entered the end "
         "stages it's in now, or null." + _SCOPE,
         _TicketRef,
-        _in_thread(tickets.get_ticket, "ticket_id"),
+        _ticket_get,
     ),
     _Tool(
         "ticket_events",

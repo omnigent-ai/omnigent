@@ -6460,6 +6460,8 @@ async def _execute_user_inbox_tool(
 # Servers (or tool calls) known to expose ``/v1/memory``, so a turn pays for the
 # ``/v1/info`` probe once per connection rather than once per tool call.
 _memory_capable_clients: weakref.WeakSet[httpx.AsyncClient] = weakref.WeakSet()
+# Servers whose ``/v1/info`` advertises ``memory_scope``; an older one ignores scope.
+_memory_scope_capable_clients: weakref.WeakSet[httpx.AsyncClient] = weakref.WeakSet()
 _MEMORY_UNAVAILABLE = (
     "long-term memory is not available on this server (it is disabled or too old); "
     "continue without it"
@@ -6480,6 +6482,8 @@ async def _server_has_memory(server_client: httpx.AsyncClient) -> bool:
     if info.status_code >= 400 or info.json().get("memory") is not True:
         return False
     _memory_capable_clients.add(server_client)
+    if info.json().get("memory_scope") is True:
+        _memory_scope_capable_clients.add(server_client)
     return True
 
 
@@ -6523,17 +6527,29 @@ async def _execute_memory_tool(
     try:
         if not await _server_has_memory(server_client):
             return json.dumps({"error": _MEMORY_UNAVAILABLE})
+        if (
+            isinstance(args.get("scope"), str)
+            and server_client not in _memory_scope_capable_clients
+        ):
+            return json.dumps({"error": f"{tool_name}: this server has no Factory memory scope"})
+        # Only a string scope is forwarded; the server checks its value.
+        scope_param: dict[str, str] = (
+            {"scope": args["scope"]} if isinstance(args.get("scope"), str) else {}
+        )
         if tool_name == "memory_search":
-            payload = {k: args[k] for k in ("query", "path_prefix", "limit") if k in args}
+            payload = {k: args[k] for k in ("query", "path_prefix", "limit", "scope") if k in args}
             resp = await server_client.post(
                 "/v1/memory/search", json=payload, headers=headers, timeout=30.0
             )
         elif tool_name == "memory_get":
             resp = await server_client.get(
-                "/v1/memory/entry", params={"path": path}, headers=headers, timeout=30.0
+                "/v1/memory/entry",
+                params={"path": path, **scope_param},
+                headers=headers,
+                timeout=30.0,
             )
         elif tool_name == "memory_list":
-            params: dict[str, str] = {}
+            params: dict[str, str] = dict(scope_param)
             for arg, param in (("path_prefix", "prefix"), ("page_token", "page_token")):
                 value = args.get(arg)
                 if isinstance(value, str):
@@ -6542,13 +6558,18 @@ async def _execute_memory_tool(
                 "/v1/memory/entries", params=params or None, headers=headers, timeout=30.0
             )
         elif tool_name == "memory_write":
-            payload = {k: args[k] for k in ("path", "content", "description") if k in args}
+            payload = {
+                k: args[k] for k in ("path", "content", "description", "scope") if k in args
+            }
             resp = await server_client.put(
                 "/v1/memory/entry", json=payload, headers=headers, timeout=30.0
             )
         elif tool_name == "memory_delete":
             resp = await server_client.delete(
-                "/v1/memory/entry", params={"path": path}, headers=headers, timeout=30.0
+                "/v1/memory/entry",
+                params={"path": path, **scope_param},
+                headers=headers,
+                timeout=30.0,
             )
         else:  # pragma: no cover — routing guarantees a known name
             return json.dumps({"error": f"unknown memory tool {tool_name!r}"})

@@ -203,7 +203,9 @@ async def test_the_server_registers_the_provider_for_its_lifetime(
     monkeypatch: pytest.MonkeyPatch,
     server: str,
 ) -> None:
-    async def no_memory(*_args: object, workspace: object = None) -> str:
+    async def no_memory(
+        *_args: object, workspace: object = None, session_labels: object = None
+    ) -> str:
         return ""
 
     monkeypatch.setattr("omnigent.runner.native.orchestration.memory_startup_guidance", no_memory)

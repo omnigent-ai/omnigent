@@ -188,7 +188,9 @@ def test_a_side_chat_on_its_source_s_runner_is_not_told(db_uri: str) -> None:
 async def test_the_server_sends_the_guidance_to_a_fork_s_native_launch(
     runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    async def no_memory(*_args: object, workspace: object = None) -> str:
+    async def no_memory(
+        *_args: object, workspace: object = None, session_labels: object = None
+    ) -> str:
         return ""
 
     monkeypatch.setattr("omnigent.runner.native.orchestration.memory_startup_guidance", no_memory)

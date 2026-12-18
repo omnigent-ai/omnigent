@@ -53,11 +53,15 @@ class _Resp:
 class _RecordingClient:
     """Records each call; ``/v1/info`` advertises memory unless told otherwise."""
 
-    def __init__(self, response: _Resp | None = None, *, memory: object = True) -> None:
+    def __init__(
+        self, response: _Resp | None = None, *, memory: object = True, memory_scope: object = True
+    ) -> None:
         self.calls: list[tuple[str, str, dict[str, object] | None, dict[str, str] | None]] = []
         self.info_calls = 0
         self._response = response or _Resp(body={"ok": True})
-        self._info = _Resp(body={"memory": memory} if memory is not None else {})
+        self._info = _Resp(
+            body={"memory": memory, "memory_scope": memory_scope} if memory is not None else {}
+        )
 
     async def get(self, url: str, *, params=None, headers=None, timeout=None) -> _Resp:
         if url == "/v1/info":
@@ -131,6 +135,59 @@ async def test_each_tool_calls_its_route_with_the_session_header(name, args, exp
 
     assert result == {"ok": True}
     assert client.calls == [(*expected, {ORCHESTRATION_SOURCE_HEADER: _SESSION})]
+
+
+@pytest.mark.parametrize(
+    ("name", "args", "expected"),
+    [
+        (
+            "memory_search",
+            {"query": "retries", "scope": "agent"},
+            ("POST", "/v1/memory/search", {"query": "retries", "scope": "agent"}),
+        ),
+        (
+            "memory_get",
+            {"path": "/a", "scope": "project"},
+            ("GET", "/v1/memory/entry", {"path": "/a", "scope": "project"}),
+        ),
+        ("memory_list", {"scope": "agent"}, ("GET", "/v1/memory/entries", {"scope": "agent"})),
+        (
+            "memory_write",
+            {"path": "/a", "content": "x", "scope": "project"},
+            ("PUT", "/v1/memory/entry", {"path": "/a", "content": "x", "scope": "project"}),
+        ),
+        (
+            "memory_delete",
+            {"path": "/a", "scope": "agent"},
+            ("DELETE", "/v1/memory/entry", {"path": "/a", "scope": "agent"}),
+        ),
+    ],
+)
+async def test_a_scope_is_forwarded_on_its_route(name, args, expected) -> None:
+    client = _RecordingClient()
+
+    await _call(client, name, args)
+
+    assert client.calls == [(*expected, {ORCHESTRATION_SOURCE_HEADER: _SESSION})]
+
+
+async def test_a_scope_is_refused_when_the_server_predates_it() -> None:
+    client = _RecordingClient(memory_scope=None)
+
+    result = await _call(client, "memory_get", {"path": "/a", "scope": "project"})
+
+    assert "no Factory memory scope" in result["error"]
+    assert client.calls == []
+
+
+async def test_a_non_string_scope_is_not_put_in_a_query_string() -> None:
+    client = _RecordingClient()
+
+    await _call(client, "memory_get", {"path": "/a", "scope": 5})
+
+    assert client.calls == [
+        ("GET", "/v1/memory/entry", {"path": "/a"}, {ORCHESTRATION_SOURCE_HEADER: _SESSION})
+    ]
 
 
 async def test_an_owner_supplied_by_the_model_is_never_forwarded() -> None:
@@ -410,6 +467,9 @@ def test_schemas_are_valid_and_never_ask_for_an_owner() -> None:
         assert function["parameters"]["additionalProperties"] is False
         owner_fields = {"actor_type", "actor_id", "user_id", "owner"}
         assert not owner_fields & set(function["parameters"]["properties"])
+        scope = function["parameters"]["properties"]["scope"]
+        assert scope["enum"] == ["agent", "project"]
+        assert scope["type"] == "string"
 
 
 @pytest.mark.parametrize(

@@ -1055,8 +1055,13 @@ async def _write_cli_startup_instructions(
             sub_agent_name = snapshot.get("sub_agent_name")
             if entry is not None and isinstance(sub_agent_name, str) and sub_agent_name:
                 entry = _resolve_sub_agent_spec_entry(entry, sub_agent_name)
+            labels = snapshot.get("labels")
             instructions = await _native_startup_instructions(
-                entry, client, session_id, workspace=Path.cwd().resolve()
+                entry,
+                client,
+                session_id,
+                workspace=Path.cwd().resolve(),
+                session_labels=labels if isinstance(labels, dict) else None,
             )
     except (
         httpx.HTTPError,

@@ -800,8 +800,8 @@ class SqlMemory(OmnigentBase):
     updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
 
     __table_args__ = (
-        # MEMORY_ACTOR_TYPE codes: user.
-        CheckConstraint("actor_type IN (1)", name="ck_memories_actor_type"),
+        # MEMORY_ACTOR_TYPE codes: user, agent, project.
+        CheckConstraint("actor_type IN (1, 2, 3)", name="ck_memories_actor_type"),
         # SQLite ignores declared lengths and types, so bound every column there:
         # strings at up to four bytes per character, envelopes at their stored size.
         CheckConstraint(
