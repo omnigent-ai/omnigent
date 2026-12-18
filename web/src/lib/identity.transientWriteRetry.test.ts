@@ -272,7 +272,19 @@ describe("updateSession transient write retries", () => {
   });
 
   it.each([
+    ["a 502", status(502)],
+    ["a lost connection", lost],
+  ])("never sends a live approval-mode change again after %s", async (_label, failure) => {
+    answers(failure, ok);
+
+    await update({ codexApprovalMode: "full-access" });
+
+    expect(sentAt).toEqual([0]);
+  });
+
+  it.each([
     ["a silent model change", { modelOverride: "gpt-5", silent: true }],
+    ["a silent approval-mode change", { codexApprovalMode: "full-access", silent: true }],
     ["another setting", { costControlModeOverride: "on" }],
   ])("rides out a 502 on %s", async (_label, updates) => {
     answers(status(502), ok);

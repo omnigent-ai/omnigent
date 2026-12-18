@@ -1438,15 +1438,18 @@ export async function updateSession(
     body.silent = true;
   }
   // A live model change adds a note to the transcript each time the server applies it,
-  // so it isn't sent again after an answer that may have come after it was applied.
-  const liveModelChange = "model_override" in body && body.silent !== true;
+  // and a live approval-mode change replays Codex's /permissions keystrokes (clearing
+  // the composer), so neither is sent again after an answer that may have come after
+  // it was applied.
+  const liveSideEffectChange =
+    ("model_override" in body || "approval_mode" in body) && body.silent !== true;
   const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(sessionId)}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
     retryRateLimited: true,
     replaces,
-    replaySafe: !liveModelChange,
+    replaySafe: !liveSideEffectChange,
   });
   return sessionFromWire(await readJsonOrThrow<SessionResponseWire>(res));
 }
