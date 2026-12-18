@@ -1,0 +1,694 @@
+"use strict";
+
+// Electron main's own Google Chrome on the Mac: one headless Chrome per
+// (server, user) on a shared profile, driven over `--remote-debugging-pipe` so
+// no other process can attach. It is kept warm (pre-launch, one persistent CDP
+// connection, stop after 15 min idle), restarted with the host's back-off when
+// it crashes, and stopped on quit.
+
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { createHash } = require("node:crypto");
+const { EventEmitter } = require("node:events");
+const { execFile, spawn } = require("node:child_process");
+const { CdpConnection, createPipeTransport } = require("./macChromeCdp");
+
+const CHROME_EXECUTABLE = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+// Same window as the host's Chrome (`chrome_browser_host.py`), so both stream the same layout.
+const CHROME_WINDOW_SIZE = "1280,800";
+// Headless screencast frames ignore an emulated deviceScaleFactor; sharpness comes from this flag.
+const CHROME_DEVICE_SCALE_FACTOR = 2;
+const RESTART_BACKOFF_MS = Object.freeze([1000, 2000, 5000, 15000, 30000, 60000]);
+const STABLE_RUN_MS = 60 * 1000;
+const IDLE_STOP_MS = 15 * 60 * 1000;
+const LAUNCH_TIMEOUT_MS = 30 * 1000;
+const STOP_GRACE_MS = 5000;
+const KILL_GRACE_MS = 3000;
+const PROFILE_DIRECTORY_RE = /^(Default|Profile [1-9][0-9]{0,3})$/;
+// A shell's foreign HOME keeps Chrome from its login keychain and navigation then hangs.
+const CHROME_PATH_ENV = "/usr/bin:/bin:/usr/sbin:/sbin";
+const LOG_TAIL_CHARS = 600;
+const EXIT_REPORT_WAIT_MS = 1000;
+
+const MAC_CHROME_STATES = Object.freeze({
+  stopped: "stopped",
+  starting: "starting",
+  running: "running",
+  restarting: "restarting",
+  stopping: "stopping",
+  quit: "quit",
+});
+
+class MacChromeError extends Error {
+  constructor(reason, message) {
+    super(message);
+    this.name = "MacChromeError";
+    this.reason = reason;
+  }
+}
+
+/** Chrome's command line, flags first and the start page last. */
+function chromeLaunchArgs({ profileDir, profileDirectory = null }) {
+  if (profileDirectory !== null && !PROFILE_DIRECTORY_RE.test(profileDirectory)) {
+    throw new MacChromeError(
+      "unsafe_path",
+      `Refusing Chrome profile directory ${profileDirectory}`,
+    );
+  }
+  return [
+    "--headless=new",
+    "--remote-debugging-pipe",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--mute-audio",
+    // Each session streams its own tab; headless Chrome stops painting covered ones.
+    "--disable-backgrounding-occluded-windows",
+    `--window-size=${CHROME_WINDOW_SIZE}`,
+    `--force-device-scale-factor=${CHROME_DEVICE_SCALE_FACTOR}`,
+    ...(profileDirectory ? [`--profile-directory=${profileDirectory}`] : []),
+    `--user-data-dir=${profileDir}`,
+    // A managed profile's New Tab page may belong to a forced extension that refuses DevTools.
+    "about:blank",
+  ];
+}
+
+function chromeEnvironment({ homedir, username, shell }) {
+  return {
+    HOME: homedir,
+    USER: username,
+    LOGNAME: username,
+    SHELL: shell || "/bin/zsh",
+    PATH: CHROME_PATH_ENV,
+  };
+}
+
+/** A readable, collision-free directory name for a server URL or user id. */
+function profilePathPart(raw) {
+  if (typeof raw !== "string" || raw.trim() === "") {
+    throw new TypeError("A Mac Chrome profile needs a non-empty server and user");
+  }
+  const slug = raw
+    .toLowerCase()
+    .replace(/^[a-z]+:\/\//, "")
+    .replace(/[^a-z0-9.-]+/g, "-")
+    .replace(/^[-.]+|[-.]+$/g, "")
+    .slice(0, 48);
+  const digest = createHash("sha256").update(raw).digest("hex").slice(0, 10);
+  return slug ? `${slug}-${digest}` : digest;
+}
+
+function macChromePaths(userDataPath, { server, user }) {
+  const parts = ["chrome-browser", profilePathPart(server), profilePathPart(user)];
+  const root = path.join(userDataPath, ...parts);
+  return {
+    parts,
+    root,
+    profile: path.join(root, "profile"),
+    meta: path.join(root, "profile.json"),
+    log: path.join(root, "chrome.log"),
+  };
+}
+
+// Never follow a symlink: a planted link could point launch or a later reset outside userData.
+function ensureSafeDirectory(base, parts) {
+  fs.mkdirSync(base, { recursive: true });
+  let current = base;
+  for (const part of parts) {
+    current = path.join(current, part);
+    let stat;
+    try {
+      stat = fs.lstatSync(current);
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+      fs.mkdirSync(current, { mode: 0o700 });
+      continue;
+    }
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      throw new MacChromeError(
+        "unsafe_path",
+        `Refusing Mac Chrome path ${current}: it is a symlink or not a directory`,
+      );
+    }
+  }
+  return current;
+}
+
+function readJson(file) {
+  try {
+    const value = JSON.parse(fs.readFileSync(file, "utf8"));
+    return value && typeof value === "object" ? value : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeJson(file, value) {
+  const temporary = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(temporary, JSON.stringify(value, null, 2), { mode: 0o600 });
+  fs.renameSync(temporary, file);
+}
+
+function isRealDirectory(file) {
+  try {
+    const stat = fs.lstatSync(file);
+    return stat.isDirectory() && !stat.isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The signed-in profile a managed Google sign-in moved into, read from
+ * Chrome's `Local State`; null when only the default profile is signed in or none is.
+ */
+function signedInProfileDirectory(profileDir) {
+  const profile = readJson(path.join(profileDir, "Local State")).profile || {};
+  const cache =
+    profile.info_cache && typeof profile.info_cache === "object" ? profile.info_cache : {};
+  const signedIn = Object.keys(cache)
+    .filter(
+      (name) =>
+        PROFILE_DIRECTORY_RE.test(name) &&
+        isRealDirectory(path.join(profileDir, name)) &&
+        Boolean(cache[name]?.user_name || cache[name]?.gaia_id),
+    )
+    .sort();
+  const chosen = signedIn.includes(profile.last_used) ? profile.last_used : signedIn[0];
+  return chosen && chosen !== "Default" ? chosen : null;
+}
+
+function readLogTail(logPath) {
+  try {
+    return fs.readFileSync(logPath, "utf8").trim().slice(-LOG_TAIL_CHARS);
+  } catch {
+    return "";
+  }
+}
+
+function defaultProcessCommand(pid) {
+  return new Promise((resolve) => {
+    execFile("/bin/ps", ["-ww", "-o", "command=", "-p", String(pid)], (error, stdout) => {
+      resolve(error ? null : String(stdout).trim() || null);
+    });
+  });
+}
+
+/**
+ * The launch transport seam: start Chrome with its DevTools on a pipe (fds
+ * 3/4), stderr to `logPath`. Returns `{ pid, transport, exited, kill }`, where
+ * `exited` resolves once with `{ code, signal, error? }`.
+ */
+function launchPipeChrome({ executablePath, args, env, logPath, spawnProcess = spawn }) {
+  const logFd = fs.openSync(logPath, "w", 0o600);
+  let child;
+  try {
+    child = spawnProcess(executablePath, args, {
+      env,
+      stdio: ["ignore", "ignore", logFd, "pipe", "pipe"],
+    });
+  } finally {
+    fs.closeSync(logFd);
+  }
+  const exited = new Promise((resolve) => {
+    child.once("exit", (code, signal) => resolve({ code, signal }));
+    child.once("error", (error) => resolve({ code: null, signal: null, error }));
+  });
+  const transport = createPipeTransport({ writable: child.stdio[3], readable: child.stdio[4] });
+  return {
+    pid: child.pid,
+    transport,
+    exited,
+    kill(signal) {
+      try {
+        return child.kill(signal);
+      } catch {
+        return false;
+      }
+    },
+  };
+}
+
+const delay = (ms) =>
+  new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+
+/**
+ * One Mac Chrome. `ensure()` starts it lazily and resolves with its persistent
+ * `CdpConnection`; concurrent calls share one launch. Emits `started`,
+ * `exited` (a crash, with `restartInMs`), `launch_failed` and `stopped`.
+ */
+class MacChrome extends EventEmitter {
+  constructor({
+    userDataPath,
+    server,
+    user,
+    platform = process.platform,
+    executablePath = CHROME_EXECUTABLE,
+    launcher = launchPipeChrome,
+    userInfo = () => os.userInfo(),
+    processCommand = defaultProcessCommand,
+    kill = (pid, signal) => process.kill(pid, signal),
+    now = Date.now,
+    restartBackoffMs = RESTART_BACKOFF_MS,
+    stableRunMs = STABLE_RUN_MS,
+    idleStopMs = IDLE_STOP_MS,
+    launchTimeoutMs = LAUNCH_TIMEOUT_MS,
+    stopGraceMs = STOP_GRACE_MS,
+    killGraceMs = KILL_GRACE_MS,
+    commandTimeoutMs,
+    log = () => {},
+  }) {
+    super();
+    this.userDataPath = userDataPath;
+    this.paths = macChromePaths(userDataPath, { server, user });
+    this.platform = platform;
+    this.executablePath = executablePath;
+    this.launcher = launcher;
+    this.userInfo = userInfo;
+    this.processCommand = processCommand;
+    this.kill = kill;
+    this.now = now;
+    this.restartBackoffMs = restartBackoffMs.length > 0 ? restartBackoffMs : RESTART_BACKOFF_MS;
+    this.stableRunMs = stableRunMs;
+    this.idleStopMs = idleStopMs;
+    this.launchTimeoutMs = launchTimeoutMs;
+    this.stopGraceMs = stopGraceMs;
+    this.killGraceMs = killGraceMs;
+    this.commandTimeoutMs = commandTimeoutMs;
+    this.log = log;
+
+    this.state = MAC_CHROME_STATES.stopped;
+    this.chrome = null;
+    this.connection = null;
+    this.startedAt = 0;
+    this.failures = 0;
+    this.lastError = null;
+    this.launchGeneration = 0;
+    this.attempt = null;
+    this.waiters = null;
+    this.restartTimer = null;
+    this.idleTimer = null;
+    this.lastActivityAt = 0;
+    this.holds = 0;
+    this.shuttingDown = null;
+  }
+
+  /** Resolve with the running Chrome's connection, launching it if needed. */
+  ensure() {
+    if (this.state === MAC_CHROME_STATES.quit) {
+      return Promise.reject(new MacChromeError("quitting", "Omnigent is quitting"));
+    }
+    if (this.platform !== "darwin") {
+      return Promise.reject(
+        new MacChromeError("unsupported_platform", "Mac Chrome needs the desktop app on macOS"),
+      );
+    }
+    this.touch();
+    if (this.state === MAC_CHROME_STATES.running) return Promise.resolve(this.connection);
+    if (this.shuttingDown) return this.shuttingDown.then(() => this.ensure());
+    const ready = this.nextReady();
+    if (this.state === MAC_CHROME_STATES.stopped) this.startAttempt();
+    return ready;
+  }
+
+  /** Start Chrome in the background if this profile has run before; returns whether it did. */
+  prelaunch() {
+    if (this.platform !== "darwin" || this.state === MAC_CHROME_STATES.quit) return false;
+    if (!fs.existsSync(path.join(this.paths.profile, "Local State"))) return false;
+    this.ensure().catch((error) => this.log(`Mac Chrome pre-launch failed: ${error.message}`));
+    return true;
+  }
+
+  /** Record a viewer or agent action, which postpones the idle stop. */
+  touch() {
+    this.lastActivityAt = this.now();
+  }
+
+  /** Keep Chrome from idling out until the returned release is called (for example an open viewer). */
+  hold() {
+    this.holds += 1;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.holds -= 1;
+      this.touch();
+    };
+  }
+
+  status() {
+    return {
+      state: this.state,
+      pid: this.chrome?.pid ?? null,
+      failures: this.failures,
+      lastError: this.lastError?.message ?? null,
+    };
+  }
+
+  /** The `--profile-directory` the next launch uses: the recorded one, else a signed-in one. */
+  profileDirectory() {
+    const recorded = readJson(this.paths.meta).profileDirectory;
+    if (
+      typeof recorded === "string" &&
+      PROFILE_DIRECTORY_RE.test(recorded) &&
+      isRealDirectory(path.join(this.paths.profile, recorded))
+    ) {
+      return recorded;
+    }
+    return signedInProfileDirectory(this.paths.profile);
+  }
+
+  /** Remember the profile a managed sign-in created, so later launches skip Chrome's profile picker. */
+  recordProfileDirectory(name) {
+    if (typeof name !== "string" || !PROFILE_DIRECTORY_RE.test(name)) {
+      throw new MacChromeError("unsafe_path", `Refusing Chrome profile directory ${String(name)}`);
+    }
+    if (!isRealDirectory(path.join(this.paths.profile, name))) {
+      throw new MacChromeError("unsafe_path", `Chrome has no profile directory ${name}`);
+    }
+    ensureSafeDirectory(this.userDataPath, this.paths.parts);
+    writeJson(this.paths.meta, { ...readJson(this.paths.meta), profileDirectory: name });
+    return name;
+  }
+
+  /** Stop Chrome; a later `ensure()` launches it again. */
+  stop(reason = "stopped") {
+    return this.shutDown(reason, MAC_CHROME_STATES.stopped);
+  }
+
+  /** Stop Chrome for good, as the app quits. */
+  quit() {
+    return this.shutDown("quit", MAC_CHROME_STATES.quit);
+  }
+
+  nextReady() {
+    if (!this.waiters) {
+      let resolve;
+      let reject;
+      const promise = new Promise((resolveReady, rejectReady) => {
+        resolve = resolveReady;
+        reject = rejectReady;
+      });
+      // A pre-launch has no caller to see a failure; it is logged instead.
+      promise.catch(() => {});
+      this.waiters = { promise, resolve, reject };
+    }
+    return this.waiters.promise;
+  }
+
+  settleWaiters(error, connection) {
+    const waiters = this.waiters;
+    this.waiters = null;
+    if (!waiters) return;
+    if (error) waiters.reject(error);
+    else waiters.resolve(connection);
+  }
+
+  startAttempt() {
+    this.state = MAC_CHROME_STATES.starting;
+    const generation = ++this.launchGeneration;
+    const attempt = this.launch(generation).finally(() => {
+      if (this.attempt === attempt) this.attempt = null;
+    });
+    this.attempt = attempt;
+  }
+
+  async launch(generation) {
+    let handle = null;
+    let connection = null;
+    try {
+      if (!fs.existsSync(this.executablePath)) {
+        throw new MacChromeError(
+          "chrome_not_installed",
+          `Google Chrome is not installed at ${this.executablePath}`,
+        );
+      }
+      ensureSafeDirectory(this.userDataPath, [...this.paths.parts, "profile"]);
+      await this.stopLeftover();
+      if (generation !== this.launchGeneration) return;
+      handle = this.launcher({
+        executablePath: this.executablePath,
+        args: chromeLaunchArgs({
+          profileDir: this.paths.profile,
+          profileDirectory: this.profileDirectory(),
+        }),
+        env: chromeEnvironment(this.userInfo()),
+        logPath: this.paths.log,
+      });
+      connection = new CdpConnection(handle.transport, { commandTimeoutMs: this.commandTimeoutMs });
+      // The pipe's first reply is the readiness signal; there is no port file to poll.
+      let version;
+      try {
+        version = await connection.send(
+          "Browser.getVersion",
+          {},
+          { timeoutMs: this.launchTimeoutMs },
+        );
+      } catch (sendError) {
+        // The pipe usually closes just before the exit is reported; prefer the exit's reason.
+        const exit = await Promise.race([
+          handle.exited,
+          delay(EXIT_REPORT_WAIT_MS).then(() => null),
+        ]);
+        if (!exit) throw sendError;
+        throw new MacChromeError(
+          "launch_failed",
+          exit.error
+            ? `Could not start Google Chrome: ${exit.error.message}`
+            : `Chrome exited during startup (${exit.signal || `code ${exit.code}`})`,
+        );
+      }
+      if (generation !== this.launchGeneration) {
+        await this.terminate(handle, connection);
+        return;
+      }
+      this.chrome = handle;
+      this.connection = connection;
+      this.startedAt = this.now();
+      this.lastError = null;
+      this.state = MAC_CHROME_STATES.running;
+      this.touch();
+      this.watch(handle, connection);
+      this.scheduleIdleCheck(this.idleStopMs);
+      this.emit("started", { pid: handle.pid, version });
+      this.settleWaiters(null, connection);
+    } catch (caught) {
+      if (handle) await this.terminate(handle, connection);
+      if (generation !== this.launchGeneration) return;
+      const tail = handle ? readLogTail(this.paths.log) : "";
+      const error =
+        caught instanceof MacChromeError
+          ? caught
+          : new MacChromeError("launch_failed", `Chrome did not start: ${caught.message}`);
+      if (tail) error.message = `${error.message}\n${tail}`;
+      this.lastError = error;
+      this.log(`Mac Chrome launch failed: ${error.message.split("\n")[0]}`);
+      if (error.reason === "chrome_not_installed" || error.reason === "unsafe_path") {
+        this.state = MAC_CHROME_STATES.stopped;
+        this.emit("launch_failed", { error, restartInMs: null });
+      } else {
+        const restartInMs = this.scheduleRestart();
+        this.emit("launch_failed", { error, restartInMs });
+      }
+      this.settleWaiters(error);
+    }
+  }
+
+  watch(handle, connection) {
+    // A pipe that closes while Chrome lingers leaves it unusable: give it the kill grace to exit.
+    connection.once("close", () => {
+      if (this.chrome !== handle) return;
+      delay(this.killGraceMs).then(() => {
+        if (this.chrome === handle) handle.kill("SIGKILL");
+      });
+    });
+    handle.exited.then(({ code, signal }) => {
+      if (this.chrome !== handle) return;
+      this.chrome = null;
+      this.connection = null;
+      this.clearIdleTimer();
+      connection.close();
+      if (this.now() - this.startedAt >= this.stableRunMs) this.failures = 0;
+      this.lastError = new MacChromeError(
+        "chrome_exited",
+        `Chrome exited unexpectedly (${signal || `code ${code}`})`,
+      );
+      this.log(`Mac Chrome ${this.lastError.message}`);
+      const restartInMs = this.scheduleRestart();
+      this.emit("exited", { code, signal, restartInMs });
+    });
+  }
+
+  scheduleRestart() {
+    const restartInMs =
+      this.restartBackoffMs[Math.min(this.failures, this.restartBackoffMs.length - 1)];
+    this.failures += 1;
+    this.state = MAC_CHROME_STATES.restarting;
+    this.restartTimer = setTimeout(() => {
+      this.restartTimer = null;
+      if (this.state === MAC_CHROME_STATES.restarting) this.startAttempt();
+    }, restartInMs);
+    return restartInMs;
+  }
+
+  // One timer per idle period, not per action: `touch()` only stamps a time.
+  scheduleIdleCheck(afterMs) {
+    this.clearIdleTimer();
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = null;
+      if (this.state !== MAC_CHROME_STATES.running) return;
+      const idleFor = this.now() - this.lastActivityAt;
+      if (this.holds > 0) this.scheduleIdleCheck(this.idleStopMs);
+      else if (idleFor >= this.idleStopMs) {
+        this.log("Mac Chrome idle; stopping");
+        this.stop("idle").catch(() => {});
+      } else this.scheduleIdleCheck(this.idleStopMs - idleFor);
+    }, afterMs);
+  }
+
+  clearIdleTimer() {
+    if (this.idleTimer) clearTimeout(this.idleTimer);
+    this.idleTimer = null;
+  }
+
+  shutDown(reason, finalState) {
+    if (this.state === MAC_CHROME_STATES.quit) return this.shuttingDown ?? Promise.resolve();
+    if (this.shuttingDown) {
+      // A quit during a stop rides on it; the stop then ends in the quit state.
+      if (finalState === MAC_CHROME_STATES.quit) this.state = MAC_CHROME_STATES.quit;
+      return this.shuttingDown;
+    }
+    const shuttingDown = this.stopChrome(reason, finalState).finally(() => {
+      if (this.shuttingDown === shuttingDown) this.shuttingDown = null;
+    });
+    this.shuttingDown = shuttingDown;
+    return shuttingDown;
+  }
+
+  async stopChrome(reason, finalState) {
+    const wasActive = this.state !== MAC_CHROME_STATES.stopped;
+    this.launchGeneration += 1;
+    if (this.restartTimer) clearTimeout(this.restartTimer);
+    this.restartTimer = null;
+    this.clearIdleTimer();
+    const handle = this.chrome;
+    const connection = this.connection;
+    this.chrome = null;
+    this.connection = null;
+    this.state = finalState === MAC_CHROME_STATES.quit ? finalState : MAC_CHROME_STATES.stopping;
+    this.settleWaiters(
+      new MacChromeError(
+        reason === "quit" ? "quitting" : "stopped",
+        reason === "quit" ? "Omnigent is quitting" : "Mac Chrome was stopped",
+      ),
+    );
+    const attempt = this.attempt;
+    if (handle) await this.terminate(handle, connection);
+    // A launch cut short by the generation bump stops the Chrome it started itself.
+    if (attempt) await attempt;
+    if (this.state !== MAC_CHROME_STATES.quit) this.state = MAC_CHROME_STATES.stopped;
+    this.failures = 0;
+    if (wasActive) this.emit("stopped", { reason });
+  }
+
+  // Browser.close lets Chrome flush cookies and Preferences; signals are the fallback.
+  async terminate(handle, connection) {
+    let gone = false;
+    const exited = handle.exited.then(() => {
+      gone = true;
+    });
+    const exitWithin = (ms) => Promise.race([exited, delay(ms)]);
+    if (connection && !connection.closed) {
+      connection.send("Browser.close", {}, { timeoutMs: this.stopGraceMs }).catch(() => {});
+      await exitWithin(this.stopGraceMs);
+    }
+    if (!gone) {
+      handle.kill("SIGTERM");
+      await exitWithin(this.killGraceMs);
+    }
+    if (!gone) {
+      handle.kill("SIGKILL");
+      await exitWithin(this.killGraceMs);
+    }
+    connection?.close();
+    if (!gone) this.log(`Mac Chrome pid ${handle.pid} did not exit`);
+  }
+
+  // A Chrome an earlier app run left on this profile holds its SingletonLock, and a new one would exit at once.
+  async stopLeftover() {
+    let lock;
+    try {
+      lock = fs.readlinkSync(path.join(this.paths.profile, "SingletonLock"));
+    } catch {
+      return;
+    }
+    const pid = Number(/-(\d+)$/.exec(lock)?.[1]);
+    if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid) return;
+    const ownsProfile = (command) =>
+      typeof command === "string" &&
+      command.startsWith(`${this.executablePath} `) &&
+      !command.includes(" --type=") &&
+      command.includes(` --user-data-dir=${this.paths.profile} `);
+    for (const signal of ["SIGTERM", "SIGKILL"]) {
+      // oxlint-disable-next-line no-await-in-loop -- SIGKILL only once SIGTERM's grace has run out
+      if (!ownsProfile(await this.processCommand(pid))) return;
+      this.log(`Stopping leftover Mac Chrome pid ${pid} with ${signal}`);
+      try {
+        this.kill(pid, signal);
+      } catch (error) {
+        if (error.code === "ESRCH") return;
+        throw error;
+      }
+      const deadline = this.now() + this.killGraceMs;
+      while (this.now() < deadline) {
+        // oxlint-disable-next-line no-await-in-loop -- polls until the leftover exits
+        await delay(100);
+        // oxlint-disable-next-line no-await-in-loop -- polls until the leftover exits
+        if (!ownsProfile(await this.processCommand(pid))) return;
+      }
+    }
+  }
+}
+
+/** One Mac Chrome per (server, user), all stopped together on quit. */
+function createMacChromeOwners(options) {
+  const owners = new Map();
+  return {
+    get({ server, user }) {
+      const { root } = macChromePaths(options.userDataPath, { server, user });
+      let owner = owners.get(root);
+      if (!owner) {
+        owner = new MacChrome({ ...options, server, user });
+        owners.set(root, owner);
+      }
+      return owner;
+    },
+    all() {
+      return [...owners.values()];
+    },
+    async quitAll() {
+      await Promise.all([...owners.values()].map((owner) => owner.quit()));
+    },
+  };
+}
+
+module.exports = {
+  CHROME_DEVICE_SCALE_FACTOR,
+  CHROME_EXECUTABLE,
+  CHROME_WINDOW_SIZE,
+  IDLE_STOP_MS,
+  MAC_CHROME_STATES,
+  MacChrome,
+  MacChromeError,
+  RESTART_BACKOFF_MS,
+  STABLE_RUN_MS,
+  chromeEnvironment,
+  chromeLaunchArgs,
+  createMacChromeOwners,
+  launchPipeChrome,
+  macChromePaths,
+  profilePathPart,
+  signedInProfileDirectory,
+};
