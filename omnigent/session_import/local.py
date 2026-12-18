@@ -101,9 +101,10 @@ IMPORT_TRIMMED_NOTICE_CODE = "import_history_trimmed"
 _IMPORT_TRIMMED_NOTICE_RESPONSE_ID = "import:trimmed"
 
 # Most bytes of a transcript the import reads, from where the read starts; the import
-# says the history past them was left out. ``None`` reads every transcript whole. Qwen
-# and Pi transcripts, Codex forks without a compaction, and Claude ``full_history``
-# imports are always read whole.
+# says the history past them was left out. A Qwen or Pi transcript, whose current branch
+# ends at its last record, is read that far back from its end instead, and the import
+# says the earlier history was left out. ``None`` reads every transcript whole. Codex
+# forks without a compaction and Claude ``full_history`` imports are always read whole.
 IMPORT_READ_BUDGET_BYTES: int | None = None
 
 
@@ -118,6 +119,28 @@ def _trimmed_history_notice(dropped: int | None, kept: int) -> NewConversationIt
         left_out = "later history was left out"
     else:
         left_out = f"the {dropped:,} later {'item was' if dropped == 1 else 'items were'} left out"
+    return _history_notice(
+        "Later history not imported",
+        f"This session was too long to import in full, so only its first "
+        f"{kept:,} {imported} imported; {left_out}.",
+    )
+
+
+def _earlier_history_notice(kept: int) -> NewConversationItem:
+    """The visible first item of an import read from the transcript's end.
+
+    The earlier history was never read, so the notice doesn't claim a number.
+    """
+    imported = "item was" if kept == 1 else "items were"
+    return _history_notice(
+        "Earlier history not imported",
+        f"This session was too long to import in full, so only its last {kept:,} "
+        f"{imported} imported; earlier history was left out.",
+    )
+
+
+def _history_notice(title: str, message: str) -> NewConversationItem:
+    """An import's notice item, saying part of the history was left out."""
     return NewConversationItem(
         type="error",
         response_id=_IMPORT_TRIMMED_NOTICE_RESPONSE_ID,
@@ -125,11 +148,8 @@ def _trimmed_history_notice(dropped: int | None, kept: int) -> NewConversationIt
             source="execution",
             code=IMPORT_TRIMMED_NOTICE_CODE,
             level="info",
-            title="Later history not imported",
-            message=(
-                f"This session was too long to import in full, so only its first "
-                f"{kept:,} {imported} imported; {left_out}."
-            ),
+            title=title,
+            message=message,
         ),
     )
 
@@ -156,15 +176,22 @@ def _cap_session_items(session: LocalSessionImport) -> LocalSessionImport:
     """Fit a session's history under the import cap, the one place an import is trimmed.
 
     A read the budget stopped early (``later_history_omitted``) ends with the notice that
-    later history was left out; otherwise a history over the cap ends with one counting
-    what it left out. The resend a too-large refusal needs is computed from the whole
-    history read, before anything is dropped.
+    later history was left out, and one read from the transcript's end that left history
+    out (``earlier_history_omitted``) starts with the notice that earlier history was
+    left out; otherwise a history over the cap ends with one counting what it left out.
+    The resend a too-large refusal needs is computed from the whole history read, before
+    anything is dropped.
     """
     stopped_early = session.later_history_omitted
-    if not stopped_early and len(session.items) <= IMPORT_MAX_ITEMS:
+    earlier_omitted = session.earlier_history_omitted
+    if not stopped_early and not earlier_omitted and len(session.items) <= IMPORT_MAX_ITEMS:
         return session
-    items, dropped = _fit_under_cap(session.items, stopped_early=stopped_early)
-    resend_items, resend_dropped = _resend_past_cap(session.items, stopped_early=stopped_early)
+    items, dropped = _fit_under_cap(
+        session.items, stopped_early=stopped_early, earlier_omitted=earlier_omitted
+    )
+    resend_items, resend_dropped = _resend_past_cap(
+        session.items, stopped_early=stopped_early, earlier_omitted=earlier_omitted
+    )
     return dataclasses.replace(
         session,
         items=items,
@@ -175,14 +202,19 @@ def _cap_session_items(session: LocalSessionImport) -> LocalSessionImport:
 
 
 def _fit_under_cap(
-    items: Sequence[NewConversationItem], *, stopped_early: bool
+    items: Sequence[NewConversationItem], *, stopped_early: bool, earlier_omitted: bool = False
 ) -> tuple[tuple[NewConversationItem, ...], int]:
     """``(items, dropped)`` that one import request sends, as :func:`cap_import_items`.
 
     After an early stop the items always end with the notice that later history was left
-    out, after the first ones that fit with it, and ``dropped`` is ``0``: the rest was
-    never read, so it isn't counted.
+    out, after the first ones that fit with it. When earlier history was left out they
+    start with the notice that says so, before the last ones that fit with it, so the
+    newest history is kept. Either way ``dropped`` is ``0``: what was left out was never
+    read, so it isn't counted.
     """
+    if earlier_omitted:
+        kept = tuple(items[max(len(items) - (IMPORT_MAX_ITEMS - 1), 0) :])
+        return (_earlier_history_notice(len(kept)), *kept), 0
     if not stopped_early:
         return cap_import_items(items, max_items=IMPORT_MAX_ITEMS)
     kept = tuple(items[: IMPORT_MAX_ITEMS - 1])
@@ -190,19 +222,23 @@ def _fit_under_cap(
 
 
 def _resend_past_cap(
-    items: Sequence[NewConversationItem], *, stopped_early: bool
+    items: Sequence[NewConversationItem], *, stopped_early: bool, earlier_omitted: bool = False
 ) -> tuple[tuple[NewConversationItem, ...] | None, int]:
     """The history from the latest compaction that the cap cut off, fitted for a resend.
 
     A request the server refuses as too large is re-sent from the last compaction.
-    The capped items keep that compaction only when it falls within the cap, so a
-    later one is cut off and the resend would fall back to an older compaction.
-    Returns ``(items, dropped)`` for the suffix from the full history's compaction,
-    with the same notice as the first request, or ``(None, 0)`` when the capped items
-    already hold it and the resend is exact.
+    The capped items keep that compaction only when it falls within the ones the first
+    request keeps (its first, or its last when earlier history was left out), so
+    otherwise the resend would fall back to an older compaction or find none. Returns
+    ``(items, dropped)`` for the suffix from the full history's compaction, with the
+    later notice the first request has, or ``(None, 0)`` when the capped items already
+    hold it and the resend is exact.
     """
     suffix = from_last_compaction(items)
-    if suffix is None or len(items) - len(suffix) < IMPORT_MAX_ITEMS - 1:
+    if suffix is None:
+        return None, 0
+    first_kept = max(len(items) - (IMPORT_MAX_ITEMS - 1), 0) if earlier_omitted else 0
+    if first_kept <= len(items) - len(suffix) < first_kept + IMPORT_MAX_ITEMS - 1:
         return None, 0
     return _fit_under_cap(suffix, stopped_early=stopped_early)
 
@@ -251,6 +287,9 @@ class TranscriptRead:
     # The read budget ended the read before the transcript's end, so later history was
     # not read. Such a read is never complete.
     stopped_early: bool = False
+    # The read started past the transcript's beginning, and the history it kept goes on
+    # before it, so earlier history was not read.
+    earlier_history_omitted: bool = False
 
     def stop_early(self) -> None:
         """Record that the read ended before the transcript's end, not at it."""
@@ -276,9 +315,9 @@ def raise_without_history(source: str, session_id: str, read: TranscriptRead) ->
         )
     if read.replaced:
         raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
-    if read.stopped_early:
+    if read.stopped_early or read.earlier_history_omitted:
         raise SessionReadBudgetError(
-            f"{label} session {session_id!r} has no history before the read budget ends"
+            f"{label} session {session_id!r} has no history within the read budget"
         )
     if not read.complete:
         raise OSError(f"{label} session {session_id!r} was not read to its end")
@@ -356,14 +395,14 @@ def _count_line(line: _TranscriptLine, read: TranscriptRead) -> dict[str, object
 
 
 def _transcript_records(
-    path: Path, read: TranscriptRead, *, byte_limit: int | None = None
+    path: Path, read: TranscriptRead, *, byte_offset: int = 0, byte_limit: int | None = None
 ) -> Iterator[tuple[str, dict[str, object]]]:
     """Yield ``(line, record)`` for each JSON-object line of a JSONL transcript.
 
-    Counts what the reader can't use of the other lines. ``byte_limit`` bounds the read
-    as :func:`_transcript_lines` does.
+    Counts what the reader can't use of the other lines. ``byte_offset`` and
+    ``byte_limit`` bound the read as :func:`_transcript_lines` does.
     """
-    for line in _transcript_lines(path, read, byte_limit=byte_limit):
+    for line in _transcript_lines(path, read, byte_offset=byte_offset, byte_limit=byte_limit):
         record = _count_line(line, read)
         if record is not None:
             yield line.text, record
@@ -377,6 +416,20 @@ def _over_read_budget(path: Path) -> bool:
         return path.stat().st_size > IMPORT_READ_BUDGET_BYTES
     except OSError:
         return False
+
+
+def _tail_window_start(path: Path) -> int:
+    """Where a read of a transcript's end starts when it's over the budget, else ``0``.
+
+    That is the first line start at most the budget from the end, found over a memory map
+    so no line is read; the line the edge cuts into isn't read at all.
+    """
+    budget = IMPORT_READ_BUDGET_BYTES
+    if budget is None or not _over_read_budget(path):
+        return 0
+    with path.open("rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as view:
+        newline = view.find(b"\n", max(len(view) - budget - 1, 0))
+        return len(view) if newline < 0 else newline + 1
 
 
 # The records a budgeted read can start at; the format's own reader confirms each.
@@ -2004,15 +2057,20 @@ def _qwen_message_data(record: dict[str, object]) -> dict[str, object] | None:
 
 
 def _qwen_active_branch(
-    records: list[dict[str, object]], read: TranscriptRead
+    records: list[dict[str, object]], read: TranscriptRead, *, starts_mid_file: bool = False
 ) -> list[dict[str, object]]:
     """Return Qwen records on the current leaf's root-to-leaf path.
 
     A duplicate id, a cycle or a missing parent leaves no path to read; that is
-    recorded in ``read`` rather than read as an empty transcript.
+    recorded in ``read`` rather than read as an empty transcript. With
+    ``starts_mid_file`` the records are the transcript's end: a parent before them ends
+    the path there, and ``read`` records that earlier history was left out, as it does
+    for a transcript without parent links.
     """
     linked = [record for record in records if isinstance(record.get("uuid"), str)]
     if not linked or all("parentUuid" not in record for record in linked):
+        if starts_mid_file:
+            read.earlier_history_omitted = True
         return records
     by_id = {record["uuid"]: record for record in linked}
     if len(by_id) != len(linked):
@@ -2031,6 +2089,10 @@ def _qwen_active_branch(
         branch.append(current)
         parent_id = current.get("parentUuid")
         if parent_id is None:
+            branch.reverse()
+            return branch
+        if starts_mid_file and isinstance(parent_id, str) and parent_id not in by_id:
+            read.earlier_history_omitted = True
             branch.reverse()
             return branch
         if not isinstance(parent_id, str) or parent_id not in by_id:
@@ -2065,15 +2127,18 @@ def load_qwen_session(
     transcript_path = matches[0]
 
     read = TranscriptRead()
+    # Past the budget only the transcript's end is read: the current branch ends there.
+    byte_offset = _tail_window_start(transcript_path)
     records: list[dict[str, object]] = []
-    for _, record in _transcript_records(transcript_path, read):
+    for _, record in _transcript_records(transcript_path, read, byte_offset=byte_offset):
         if not isinstance(record.get("type"), str):
             read.undecodable += 1
         records.append(record)
 
     workspace: str | None = None
     items: list[NewConversationItem] = []
-    for record_number, record in enumerate(_qwen_active_branch(records, read), start=1):
+    branch = _qwen_active_branch(records, read, starts_mid_file=bool(byte_offset))
+    for record_number, record in enumerate(branch, start=1):
         if workspace is None:
             cwd = record.get("cwd")
             if isinstance(cwd, str) and cwd.strip():
@@ -2101,6 +2166,7 @@ def load_qwen_session(
         external_session_id=_qwen_session_locator(transcript_path),
         workspace=workspace,
         items=tuple(items),
+        earlier_history_omitted=read.earlier_history_omitted,
     )
 
 
@@ -2220,16 +2286,21 @@ def _pi_message_content(content: object, *, role: str) -> list[dict[str, object]
 
 
 def _pi_active_branch(
-    records: list[dict[str, object]], read: TranscriptRead
+    records: list[dict[str, object]], read: TranscriptRead, *, starts_mid_file: bool = False
 ) -> list[dict[str, object]]:
     """Return Pi entries on the current leaf's root-to-leaf path.
 
     A duplicate id, a cycle or a missing parent is recorded in ``read``, so the branch
-    reads as unreadable rather than empty.
+    reads as unreadable rather than empty. With ``starts_mid_file`` the entries are the
+    transcript's end, after its header: a parent before them ends the path there, and
+    ``read`` records that earlier history was left out, as it does for a linear
+    transcript.
     """
     header = next((record for record in records if record.get("type") == "session"), {})
     version = header.get("version")
     if not isinstance(version, int) or version < 2:
+        if starts_mid_file:
+            read.earlier_history_omitted = True
         legacy_parent_id: str | None = None
         migrated: list[dict[str, object]] = []
         for index, record in enumerate(records):
@@ -2255,6 +2326,8 @@ def _pi_active_branch(
     if not entries:
         return []
     if all("parentId" not in entry for entry in entries):
+        if starts_mid_file:
+            read.earlier_history_omitted = True
         return entries
     by_id = {entry["id"]: entry for entry in entries}
     if len(by_id) != len(entries):
@@ -2272,6 +2345,10 @@ def _pi_active_branch(
         branch.append(current)
         parent_id = current.get("parentId")
         if parent_id is None:
+            branch.reverse()
+            return branch
+        if starts_mid_file and isinstance(parent_id, str) and parent_id not in by_id:
+            read.earlier_history_omitted = True
             branch.reverse()
             return branch
         if not isinstance(parent_id, str) or parent_id not in by_id:
@@ -2500,7 +2577,20 @@ def load_pi_session(
     transcript_path = matches[0]
     read = TranscriptRead()
     records: list[dict[str, object]] = []
-    for _, record in _transcript_records(transcript_path, read):
+    # Past the budget only the transcript's end is read, where the current branch ends;
+    # the header that names the session and its workspace is read first, within the budget.
+    byte_offset = _tail_window_start(transcript_path)
+    if byte_offset:
+        header_read = TranscriptRead()
+        first = next(
+            _transcript_records(transcript_path, header_read, byte_limit=IMPORT_READ_BUDGET_BYTES),
+            None,
+        )
+        if first is None and header_read.stopped_early:
+            raise_without_history("pi", session_id, header_read)
+        if first is not None and first[1].get("type") == "session":
+            records.append(first[1])
+    for _, record in _transcript_records(transcript_path, read, byte_offset=byte_offset):
         message = record.get("message")
         if not isinstance(record.get("type"), str):
             read.undecodable += 1
@@ -2517,7 +2607,12 @@ def load_pi_session(
         )
     workspace_value = header.get("cwd")
     workspace = workspace_value.strip() if isinstance(workspace_value, str) else None
-    branch = _pi_active_branch(records, read)
+    # A whole read calls the walk as it always has.
+    branch = (
+        _pi_active_branch(records, read, starts_mid_file=True)
+        if byte_offset
+        else _pi_active_branch(records, read)
+    )
     entry_positions: dict[str, int] = {}
     items = tuple(
         item
@@ -2535,6 +2630,7 @@ def load_pi_session(
         external_session_id=session_id,
         workspace=workspace or None,
         items=items,
+        earlier_history_omitted=read.earlier_history_omitted,
     )
 
 
@@ -2826,7 +2922,9 @@ def load_local_session(
     :data:`IMPORT_MAX_ITEMS` keeps its first items (after any compaction trim
     the harness loader applied). A Claude, Codex, Kiro or Kimi transcript is read
     no further than :data:`IMPORT_READ_BUDGET_BYTES`, and one the budget stopped ends
-    with a notice that later history was left out. ``full_history`` keeps a large
+    with a notice that later history was left out. A Qwen or Pi transcript is read only
+    that far back from its end, and one whose current branch goes back further starts
+    with a notice that earlier history was left out. ``full_history`` keeps a large
     Claude Code session whole; other harnesses ignore it.
     """
     return _cap_session_items(

@@ -7450,6 +7450,8 @@ class _SessionImportResult:
     trimmed_item_count: int = 0
     # An uncounted amount of later history was left out (a read budget stopped early).
     later_history_omitted: bool = False
+    # An uncounted amount of earlier history was left out (read from the transcript's end).
+    earlier_history_omitted: bool = False
     # Only the history from the last compaction onward was sent, because the
     # whole session was rejected as too large.
     trimmed: bool = False
@@ -7626,6 +7628,8 @@ def _echo_import_failure(prefix: str, outcome: _SessionImportResult) -> None:
 
 def _trimmed_note(result: _SessionImportResult) -> str:
     """`` (later N left out: too long to import in full)`` for a trimmed import."""
+    if result.earlier_history_omitted:
+        return " (earlier history left out: too long to import in full)"
     if result.later_history_omitted:
         return " (later history left out: too long to import in full)"
     if result.trimmed_item_count <= 0:
@@ -8026,6 +8030,7 @@ def import_session_command(
             link=conversation_url(base_url, session_id),
             trimmed_item_count=trimmed_item_count,
             later_history_omitted=imported.later_history_omitted,
+            earlier_history_omitted=imported.earlier_history_omitted,
             trimmed=trimmed,
         )
 

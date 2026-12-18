@@ -108,6 +108,9 @@ class LocalSessionImport:
     # ``omnigent.session_import.local.IMPORT_READ_BUDGET_BYTES``. The loader sets it, and
     # ``load_local_session`` then ends the items with the notice that says so.
     later_history_omitted: bool = False
+    # True when a read from the transcript's end (a budgeted Qwen or Pi read) left out
+    # the history before it; ``load_local_session`` starts the items with the notice.
+    earlier_history_omitted: bool = False
     # The history a resend from the last compaction sends, when the item cap cut that
     # compaction off, already capped with its own notice (``None`` when
     # ``from_last_compaction(items)`` is exact). ``resend_trimmed_item_count`` counts the

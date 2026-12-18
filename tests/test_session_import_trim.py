@@ -1003,3 +1003,211 @@ class CodexBudgetTest(BudgetTestCase):
         with self.assertRaises(SessionReadBudgetError):
             load_local_session("codex", _CODEX_ID)
         assert max(reads) <= 4096 + 1
+
+
+def _tree_history(*, giant: str = "") -> list[tuple[str, str | None, str]]:
+    """``(id, parent, text)`` in file order: an abandoned branch, then the current one.
+
+    The current branch has a sibling off ``c15`` that it moved on from, and ends at the
+    last record. The abandoned branch's last record holds ``giant``.
+    """
+    nodes: list[tuple[str, str | None, str]] = [("r0", None, "root")]
+    nodes += [(f"a{n}", "r0" if n == 1 else f"a{n - 1}", f"abandoned {n}") for n in range(1, 6)]
+    nodes[-1] = (nodes[-1][0], nodes[-1][1], "abandoned 5" + giant)
+    nodes += [(f"c{n}", "r0" if n == 1 else f"c{n - 1}", f"current {n}") for n in range(1, 16)]
+    nodes.append(("s1", "c15", "sibling"))
+    nodes += [(f"c{n}", f"c{n - 1}", f"current {n}") for n in range(16, 26)]
+    return nodes
+
+
+class TailWindowTest(BudgetTestCase):
+    """A Qwen or Pi transcript past the budget is read from its end, where its branch ends."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        env = {
+            "QWEN_HOME": str(self.home / ".qwen"),
+            "PI_CODING_AGENT_DIR": str(self.home / ".pi"),
+        }
+        self.enterContext(mock.patch.dict(os.environ, env))
+
+    def write(self, source: str, records: list[dict[str, Any]]) -> Path:
+        path = (
+            self.home / f".{source}" / ("projects/p/chats" if source == "qwen" else "sessions/p")
+        )
+        path = path / f"{source}-tree.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+        return path
+
+    def qwen(self, nodes: list[tuple[str, str | None, str]]) -> Path:
+        return self.write(
+            "qwen",
+            [
+                {
+                    "uuid": node_id,
+                    "parentUuid": parent,
+                    "type": "user",
+                    "cwd": "/w",
+                    "message": {"role": "user", "parts": [{"text": text}]},
+                }
+                for node_id, parent, text in nodes
+            ],
+        )
+
+    def pi(self, nodes: list[tuple[str, str | None, str]], *, version: int = 3) -> Path:
+        header = {"type": "session", "version": version, "id": "pi-tree", "cwd": "/w"}
+        entries: list[dict[str, Any]] = [
+            {
+                "type": "message",
+                "id": node_id,
+                "parentId": parent,
+                "message": {"role": "user", "content": [{"type": "text", "text": text}]},
+            }
+            for node_id, parent, text in nodes
+        ]
+        return self.write("pi", [header, *entries])
+
+    @staticmethod
+    def budget_from(path: Path, node_id: str) -> int:
+        """The budget whose window starts at the line of the record ``node_id``."""
+        lines = path.read_bytes().splitlines(keepends=True)
+        start = next(n for n, line in enumerate(lines) if f'"{node_id}"'.encode() in line)
+        return sum(len(line) for line in lines[start:])
+
+    def test_the_window_keeps_the_end_of_the_current_branch(self) -> None:
+        for source, session_id in (("qwen", "qwen-tree"), ("pi", "pi-tree")):
+            with self.subTest(source=source):
+                writer = self.qwen if source == "qwen" else self.pi
+                path = writer(_tree_history(giant=" " + "G" * 20_000))
+                full = self.full_read(source, session_id)
+                budget = self.budget_from(path, "c8")
+                self.budget(budget)
+                reads = self.reads(path)
+                session = load_local_session(source, session_id)  # type: ignore[arg-type]
+                # The full read's branch is the root, then c1 to c25: c8 is its ninth item.
+                assert session.items[1:] == full.items[8:]
+                assert _err(session.items[0]).message == (
+                    "This session was too long to import in full, so only its last 18 items "
+                    "were imported; earlier history was left out."
+                )
+                assert "sibling" not in [_text(item) for item in session.items[1:]]
+                assert (session.earlier_history_omitted, session.later_history_omitted) == (
+                    True,
+                    False,
+                )
+                assert session.workspace == full.workspace == "/w"
+                assert max(reads) <= budget + 1
+
+    def test_a_linear_legacy_pi_window_keeps_all_of_it(self) -> None:
+        # A legacy transcript has no parent links, so its window is all one branch, and
+        # whatever came before it was left out.
+        nodes: list[tuple[str, str | None, str]] = [
+            (f"e{n}", None, f"legacy {n}") for n in range(40)
+        ]
+        path = self.pi(nodes, version=1)
+        legacy = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        for entry in legacy[1:]:
+            del entry["id"], entry["parentId"]
+        path.write_text("".join(json.dumps(r) + "\n" for r in legacy), encoding="utf-8")
+        self.budget(self.budget_from(path, "legacy 30"))
+        session = load_local_session("pi", "pi-tree")
+        assert [_text(item) for item in session.items[1:]] == [
+            f"legacy {n}" for n in range(30, 40)
+        ]
+        assert _err(session.items[0]).title == "Earlier history not imported"
+        assert session.earlier_history_omitted is True
+
+    def test_a_window_without_a_readable_branch_is_unreadable(self) -> None:
+        # A duplicate id in the window is still a broken parent chain, and a window whose
+        # branch holds no history is a budget stop, not an empty session; neither is read
+        # past the window.
+        duplicate = _tree_history(giant=" " + "G" * 20_000)
+        duplicate.append(("c20", "c25", "duplicate of c20"))
+        no_history: list[tuple[str, str | None, str]] = [
+            (f"r{n}", None if n == 0 else f"r{n - 1}", f"prompt {n}") for n in range(5)
+        ]
+        cases: list[tuple[list[tuple[str, str | None, str]], str, type[Exception], str]] = [
+            (duplicate, "c8", FileNotFoundError, "broken parent chain"),
+            (no_history, "q0", SessionReadBudgetError, "within the read budget"),
+        ]
+        for nodes, start, error, message in cases:
+            with self.subTest(error=error.__name__):
+                path = self.qwen(nodes)
+                if error is SessionReadBudgetError:
+                    quiet = [
+                        {
+                            "uuid": f"q{n}",
+                            "parentUuid": "r4" if n == 0 else f"q{n - 1}",
+                            "type": "system",
+                        }
+                        for n in range(5)
+                    ]
+                    with path.open("a", encoding="utf-8") as handle:
+                        handle.write("".join(json.dumps(r) + "\n" for r in quiet))
+                budget = self.budget_from(path, start)
+                self.budget(budget)
+                reads = self.reads(path)
+                with self.assertRaises(error) as raised:
+                    load_local_session("qwen", "qwen-tree")
+                assert message in str(raised.exception)
+                assert max(reads) <= budget + 1
+
+    def test_a_transcript_within_the_budget_is_read_as_before(self) -> None:
+        # Within the budget the read is whole; a budget that leaves out the first
+        # history record starts the import past it, with the notice.
+        nodes: list[tuple[str, str | None, str]] = [
+            ("r0", None, "root"),
+            *((f"c{n}", "r0" if n == 1 else f"c{n - 1}", f"t{n}") for n in range(1, 6)),
+        ]
+        for source, session_id in (("qwen", "qwen-tree"), ("pi", "pi-tree")):
+            with self.subTest(source=source):
+                path = (self.qwen if source == "qwen" else self.pi)(nodes)
+                whole = self.full_read(source, session_id)
+                self.budget(path.stat().st_size)
+                assert load_local_session(source, session_id) == whole  # type: ignore[arg-type]
+                self.budget(self.budget_from(path, "c1"))
+                short = load_local_session(source, session_id)  # type: ignore[arg-type]
+                assert short.items[1:] == whole.items[1:]
+                assert _err(short.items[0]).title == "Earlier history not imported"
+
+    def test_a_window_over_the_cap_keeps_its_last_items_and_resends_its_compaction(self) -> None:
+        # The window holds 20 items under a cap of 10: the import keeps its last 9. Its
+        # compaction is the 6th, which that cut leaves out, so the resend starts there.
+        nodes: list[tuple[str, str | None, str]] = [
+            (f"e{n}", None if n == 0 else f"e{n - 1}", f"old {n}") for n in range(30)
+        ]
+        nodes += [(f"w{n}", "e29" if n == 0 else f"w{n - 1}", f"window {n}") for n in range(5)]
+        path = self.pi(nodes)
+        records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        compaction = {
+            "type": "compaction",
+            "id": "k0",
+            "parentId": "w4",
+            "firstKeptEntryId": "w4",
+            "summary": "window summary",
+        }
+        later = [
+            {
+                "type": "message",
+                "id": f"x{n}",
+                "parentId": "k0" if n == 0 else f"x{n - 1}",
+                "message": {"role": "user", "content": [{"type": "text", "text": f"after {n}"}]},
+            }
+            for n in range(14)
+        ]
+        path.write_text(
+            "".join(json.dumps(r) + "\n" for r in [*records, compaction, *later]), encoding="utf-8"
+        )
+        self.budget(self.budget_from(path, "window 0"))
+        with mock.patch.object(local_module, "IMPORT_MAX_ITEMS", 10):
+            session = load_local_session("pi", "pi-tree")
+        assert _err(session.items[0]).title == "Earlier history not imported"
+        assert [_text(item) for item in session.items[1:]] == [f"after {n}" for n in range(5, 14)]
+        assert (session.trimmed_item_count, session.earlier_history_omitted) == (0, True)
+        assert session.resend_items is not None
+        assert [i.type for i in session.resend_items] == ["compaction"] + ["message"] * 8 + [
+            "error"
+        ]
+        assert _err(session.resend_items[-1]).message.endswith("the 6 later items were left out.")
+        assert session.resend_trimmed_item_count == 6

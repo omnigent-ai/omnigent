@@ -224,6 +224,37 @@ class CliTrimTest(LoaderTrimTestCase):
         assert "Run the same command again" not in result.output
         post.assert_not_called()
 
+    def test_a_read_from_the_end_says_earlier_history_was_left_out(self) -> None:
+        # A Pi transcript past the budget is read from its end, where its branch ends.
+        write_pi_transcript(self.home, _PI_ID, [("prompt", f"p{n}") for n in range(30)])
+        path = self.home / ".pi" / "agent" / "sessions" / "project" / f"{_PI_ID}.jsonl"
+        lines = path.read_bytes().splitlines(keepends=True)
+        budget = sum(len(line) for line in lines[-5:])
+        self.enterContext(mock.patch.object(local_module, "IMPORT_READ_BUDGET_BYTES", budget))
+        posts: list[dict[str, Any]] = []
+
+        def _post(url: str, *, json: dict[str, Any], **kwargs: Any) -> httpx.Response:
+            posts.append(json)
+            body = {
+                "session_id": "conv_new",
+                "status": "imported",
+                "item_count": len(json["items"]),
+            }
+            return httpx.Response(201, json=body, request=httpx.Request("POST", url))
+
+        self.enterContext(mock.patch("httpx.post", side_effect=_post))
+        result = _import_from(self.home, "--harness", "pi", "--session", _PI_ID)
+        assert result.exit_code == 0, result.output
+        (payload,) = posts
+        assert payload["items"][0]["data"]["title"] == "Earlier history not imported"
+        assert [item["data"]["content"][0]["text"] for item in payload["items"][1:]] == [
+            f"p{n}" for n in range(25, 30)
+        ]
+        assert (
+            "Imported 6 item(s) (earlier history left out: too long to import in full) into"
+            in result.output
+        )
+
 
 def _import_from(home: Path, *args: str) -> Any:
     """Run ``omnigent import`` against ``_BASE`` with every harness's sessions under ``home``."""
