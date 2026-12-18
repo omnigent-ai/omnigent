@@ -825,7 +825,7 @@ describe("sharing the updates socket between tabs", () => {
     expect(latestWs().closeCount).toBe(1);
   });
 
-  it("pauses after three refused upgrades until a project switch or a new subscription", async () => {
+  it("resumes ticket push on the root socket after three failed project opens", async () => {
     stubBrowser(false, true);
     await loadTab();
     const { resolveServerInfo } = await import("./capabilities");
@@ -833,37 +833,63 @@ describe("sharing the updates socket between tabs", () => {
     await resolveServerInfo();
     const leave = showFactoryProject("first");
     const ticket = { project_id: "first", ticket_id: "ticket" };
-    const unwatch = watchTicketActivity(ticket, vi.fn());
-    function refuseThreeOpens() {
-      const initial = FakeWebSocket.instances.length;
-      for (let attempt = 0; attempt < 3; attempt++) {
-        expect(FakeWebSocket.instances).toHaveLength(initial + attempt);
-        latestWs().close(1006);
-        vi.advanceTimersByTime(60_000);
-      }
-      expect(FakeWebSocket.instances).toHaveLength(initial + 2);
+    const listener = vi.fn();
+    const unwatch = watchTicketActivity(ticket, listener);
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      expect(FakeWebSocket.instances).toHaveLength(attempt);
+      expect(new URL(latestWs().url).pathname).toBe("/v1/projects/first/factory/updates");
+      latestWs().close(1006);
+      expect(FakeWebSocket.instances).toHaveLength(attempt);
+      vi.advanceTimersByTime(RECONNECT_CEILING_MS);
     }
-    refuseThreeOpens();
+    const root = latestWs();
+    expect(new URL(root.url).pathname).toBe("/v1/factory/updates");
+    root.open();
+    expect(root.sent).toEqual([{ type: "watch", session_ids: [], tickets: [ticket] }]);
+    const activity = { type: "ticket_activity", ...ticket, position: 12 };
+    root.emit(activity);
+    expect(listener.mock.calls.at(-1)?.[0]).toEqual(activity);
+
+    // A successful root handshake says nothing about the project route.
+    root.close();
+    vi.advanceTimersByTime(RECONNECT_CEILING_MS);
+    expect(latestWs()).not.toBe(root);
+    expect(latestWs().url).toBe(root.url);
+    unwatch();
+    const stop = watchTicketActivity(ticket, listener);
+    expect(new URL(latestWs().url).pathname).toBe("/v1/projects/first/factory/updates");
+    stop();
+    leave();
+  });
+
+  it("re-arms project routing when the displayed project changes after fallback", async () => {
+    stubBrowser(false, true);
+    await loadTab();
+    const { resolveServerInfo } = await import("./capabilities");
+    const { showFactoryProject, watchTicketActivity } = await import("./ticketActivityUpdates");
+    await resolveServerInfo();
+    const leave = showFactoryProject("first");
+    const unwatch = watchTicketActivity({ project_id: "first", ticket_id: "ticket" }, vi.fn());
+    // A successful project handshake breaks the streak, even if it closes immediately.
+    latestWs().close(1006);
+    vi.advanceTimersByTime(RECONNECT_CEILING_MS);
+    latestWs().open();
+    latestWs().close();
+    vi.advanceTimersByTime(RECONNECT_CEILING_MS);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      expect(new URL(latestWs().url).pathname).toBe("/v1/projects/first/factory/updates");
+      latestWs().close(1006);
+      vi.advanceTimersByTime(RECONNECT_CEILING_MS);
+    }
+    const root = latestWs();
+    expect(new URL(root.url).pathname).toBe("/v1/factory/updates");
+    root.open();
     leave();
     const close = showFactoryProject("second");
     vi.advanceTimersByTime(500);
-    expect(FakeWebSocket.instances).toHaveLength(4);
+    expect(root.closeCount).toBe(1);
     expect(new URL(latestWs().url).pathname).toBe("/v1/projects/second/factory/updates");
-    // One successful handshake breaks the streak, even if the socket closes immediately.
-    latestWs().close(1006);
-    vi.advanceTimersByTime(60_000);
-    latestWs().open();
-    latestWs().close();
-    vi.advanceTimersByTime(60_000);
-    refuseThreeOpens();
-    const paused = latestWs();
-    const extra = watchTicketActivity(ticket, vi.fn());
-    expect(latestWs()).toBe(paused);
-    extra();
     unwatch();
-    const stop = watchTicketActivity(ticket, vi.fn());
-    expect(latestWs()).not.toBe(paused);
-    stop();
     close();
   });
 

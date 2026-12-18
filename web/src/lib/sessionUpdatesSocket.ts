@@ -80,7 +80,7 @@ export const HEARTBEAT_WATCHDOG_MS = 70_000;
 // The server closes a rate-limited socket with 1013, try again later.
 const RATE_LIMITED_CLOSE_CODE = 1013;
 const PROJECT_MOVED_CLOSE_CODE = 4411;
-const MAX_REFUSED_PROJECT_OPENS = 3;
+const MAX_FAILED_PROJECT_OPENS = 3;
 const FACTORY_UPDATES_PATH = "/v1/factory/updates";
 let factoryProjectId: string | null = null;
 
@@ -113,9 +113,9 @@ export const HEALTHY_CONNECTION_MS = 5_000;
  *
  * @returns The fully-qualified WebSocket URL.
  */
-function buildUpdatesUrl(path = "/v1/sessions/updates"): string {
-  if (path === FACTORY_UPDATES_PATH && factoryProjectId !== null) {
-    const key = encodeURIComponent(factoryProjectId);
+function buildUpdatesUrl(path = "/v1/sessions/updates", projectId = factoryProjectId): string {
+  if (path === FACTORY_UPDATES_PATH && projectId !== null) {
+    const key = encodeURIComponent(projectId);
     return resolveWebSocketUrl(`/v1/projects/${key}/factory/updates?${SLICE_KEY_PARAM}=${key}`);
   }
   if (!isHostRoutingEnabled()) return resolveWebSocketUrl(path);
@@ -143,7 +143,7 @@ export class SessionUpdatesSocket implements UpdatesTransport {
   private connected = false;
   private failedAttempts = 0;
   private retriedMove = false;
-  private refusedProjectOpens = 0;
+  private failedProjectOpens = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   // When the pending reconnect was scheduled, and when it is due.
   private reconnectScheduledAt = 0;
@@ -174,6 +174,14 @@ export class SessionUpdatesSocket implements UpdatesTransport {
     this.path = path;
   }
 
+  // A restart and a rejected upgrade look alike. Retry on the root route with
+  // the same watches and backoff, keeping the tab-sharing group project-specific.
+  private get routedProjectId(): string | null {
+    return this.path === FACTORY_UPDATES_PATH && this.failedProjectOpens < MAX_FAILED_PROJECT_OPENS
+      ? factoryProjectId
+      : null;
+  }
+
   /** Open the connection (idempotent). */
   start(): void {
     if (this.started) return;
@@ -184,7 +192,7 @@ export class SessionUpdatesSocket implements UpdatesTransport {
       document.addEventListener("visibilitychange", this.onVisibilityChange);
     }
     this.unsubscribeRecovered = subscribeServerRecovered(this.onServerRecovered);
-    if (this.path === FACTORY_UPDATES_PATH && factoryProjectId !== null) this.redial();
+    if (this.routedProjectId !== null) this.redial();
     else this.connect();
   }
 
@@ -192,7 +200,7 @@ export class SessionUpdatesSocket implements UpdatesTransport {
   stop(): void {
     this.started = false;
     this.retriedMove = false;
-    this.refusedProjectOpens = 0;
+    this.failedProjectOpens = 0;
     // A later start() ramps from the base again instead of inheriting a
     // saturated delay from an outage that may be long over.
     this.failedAttempts = 0;
@@ -312,11 +320,11 @@ export class SessionUpdatesSocket implements UpdatesTransport {
    * Reconnect right away when the routing key changed since this connection
    * opened (the modal host resolves after the socket may already be up), so the
    * stream lands on the replica that receives the user's discovery events.
-   * A pending retry picks up the new route. A refused project has no retry pending.
+   * A pending retry picks up the new route.
    */
   refreshRouting(): void {
     if (!this.started || this.connectedUrl === buildUpdatesUrl(this.path)) return;
-    this.refusedProjectOpens = 0;
+    this.failedProjectOpens = 0;
     this.retriedMove = false;
     if (this.reconnectTimer !== null) return;
     this.stop();
@@ -325,9 +333,10 @@ export class SessionUpdatesSocket implements UpdatesTransport {
 
   private connect(): void {
     this.openedAt = null;
+    const projectId = this.routedProjectId;
     let ws: WebSocket;
     try {
-      this.connectedUrl = buildUpdatesUrl(this.path);
+      this.connectedUrl = buildUpdatesUrl(this.path, projectId);
       ws = new WebSocket(this.connectedUrl);
     } catch (err) {
       // Construction can throw on a malformed URL / blocked context; treat
@@ -342,7 +351,7 @@ export class SessionUpdatesSocket implements UpdatesTransport {
     this.serverWatched = new Set();
     ws.onopen = () => {
       this.openedAt = Date.now();
-      this.refusedProjectOpens = 0;
+      if (projectId !== null) this.failedProjectOpens = 0;
       this.setConnected(true);
       // Start the silence watchdog: from here we expect at least a
       // heartbeat within the window or we treat the link as dead.
@@ -367,10 +376,7 @@ export class SessionUpdatesSocket implements UpdatesTransport {
       // after opening keeps backing off instead of redialing every 250 ms.
       if (wasHealthy) this.failedAttempts = 0;
       if (!this.started) return;
-      const moved =
-        this.path === FACTORY_UPDATES_PATH &&
-        factoryProjectId !== null &&
-        event.code === PROJECT_MOVED_CLOSE_CODE;
+      const moved = projectId !== null && event.code === PROJECT_MOVED_CLOSE_CODE;
       if (moved && !this.retriedMove) {
         // A new owner can accept immediately, but a stale router must not spin.
         this.retriedMove = true;
@@ -487,11 +493,7 @@ export class SessionUpdatesSocket implements UpdatesTransport {
    */
   private scheduleReconnect(afterHealthyConnection = false): void {
     if (!this.started || this.reconnectTimer !== null) return;
-    if (this.path === FACTORY_UPDATES_PATH && factoryProjectId !== null && this.openedAt === null) {
-      // A rejected upgrade has no HTTP status in the browser. Leave polling in charge.
-      this.refusedProjectOpens += 1;
-      if (this.refusedProjectOpens >= MAX_REFUSED_PROJECT_OPENS) return;
-    }
+    if (this.routedProjectId !== null && this.openedAt === null) this.failedProjectOpens += 1;
     this.failedAttempts += 1;
     const hidden = !afterHealthyConnection && isPageHidden();
     this.hiddenRetryPending = hidden;
