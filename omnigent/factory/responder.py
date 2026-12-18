@@ -291,7 +291,8 @@ _CLAUSE_BREAK_TEXT = r"[.;,!?:\n\u2013\u2014]|\s-+\s|\b(?:and|but|or|so|then)\b"
 _CLAUSE_BREAK = re.compile(_CLAUSE_BREAK_TEXT, re.IGNORECASE)
 _CLAUSE_OPENING = re.compile(rf"(?:{_CLAUSE_BREAK_TEXT})?\s*", re.IGNORECASE)
 _REVIEW_ASK = re.compile(
-    r"\b(?:please (?:re-?)?review|ready for (?:another |a |your |my |the |final )*(?:re-?)?review|"
+    r"\b(?:please (?:re-?)?review|"
+    r"ready\s+for\s+(?:(?:another|a|second|your|my|the|final)\s+)*(?:re-?)?review|"
     r"(?:can|could) you (?:re-?)?review|re-?review please|"
     r"request(?:ing)? (?:a |another )?(?:re-?)?review|ptal)\b"
     # A clause that opens with an imperative review: "Fixed it and review now.", "Review, please."
@@ -303,7 +304,6 @@ _REVIEW_ASK = re.compile(
 )
 _NOT_BLOCKING = re.compile(
     r"\b(?:no|non|not|zero|nothing|without)[\s-]+(?:\w+\s+)?(?:blocking|blocked|blockers?)\b"
-    r"|\bno (?:further |more )?(?:changes?|fix(?:es)?) (?:requested|needed)\b"
     # An empty blocker summary: "Blocking: none.", "Blockers - n/a".
     r"|\b(?:blocking|blockers?)(?:\s+issues?)?(?:\s*[:=\-\u2013\u2014])?\s*(?:none|nothing|n/a|0)"
     r"(?=\s*(?:[.;,!?)\n]|$))",
@@ -320,6 +320,10 @@ _ACKNOWLEDGEMENT = re.compile(
     r"ack(?:ed|nowledged)?|no blockers?(?: left| remaining)?|nothing blocking|non-?blocking)\b",
     re.IGNORECASE,
 )
+# "No changes requested" is an approval only when nothing else in the comment asks for one.
+_NO_CHANGES = re.compile(
+    r"\bno (?:further |more )?(?:changes?|fix(?:es)?) (?:requested|needed)\b", re.IGNORECASE
+)
 # Filler that can sit around an acknowledgement without asking for anything.
 _FILLER = re.compile(
     r"\b(?:a|an|the|it|is|this|that|so|and|yes|ok|okay|good|great|nice|all)\b", re.IGNORECASE
@@ -328,9 +332,9 @@ _FILLER = re.compile(
 
 def _is_acknowledgement_only(text: str) -> bool:
     """True when *text* holds an approval, thanks or empty blocker summary and nothing else."""
-    if not _ACKNOWLEDGEMENT.search(text) and not _NOT_BLOCKING.search(text):
+    if not any(pattern.search(text) for pattern in (_ACKNOWLEDGEMENT, _NOT_BLOCKING, _NO_CHANGES)):
         return False
-    cleared = _NOT_BLOCKING.sub(" ", _ACKNOWLEDGEMENT.sub(" ", text))
+    cleared = _NO_CHANGES.sub(" ", _NOT_BLOCKING.sub(" ", _ACKNOWLEDGEMENT.sub(" ", text)))
     return not re.search(r"[\w?]", _FILLER.sub(" ", cleared))
 
 
@@ -358,9 +362,11 @@ def relay_ask(
     *mentioned* the Reviewer or name a commit not among *reviewed*, else ``info``.
     """
     if author in _TO_WORKER:
-        if mentioned or _CHANGE_ASK.search(_NOT_BLOCKING.sub("", text)):
+        if mentioned:
             return "address"
-        return "info" if _is_acknowledgement_only(text) else "read"
+        if _is_acknowledgement_only(text):
+            return "info"
+        return "address" if _CHANGE_ASK.search(_NOT_BLOCKING.sub("", text)) else "read"
     if mentioned or _asks_for_review(text):
         return "review"
     signed = [sha.lower() for sha in reviewed if _SHA_LIKE.fullmatch(sha.lower())]
