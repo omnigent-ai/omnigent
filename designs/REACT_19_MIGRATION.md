@@ -296,6 +296,7 @@ All of PRs 1–4 must stay green on 18 (CI). Their Test Plans include a local fu
   - `no-restricted-properties`: the same names as `React.<name>` / `ReactDOM.<name>`, for default imports.
   - `src/lib/routing.tsx`, `identity.ts` and `capabilities.ts` turn `no-restricted-imports` off for one unrelated import. A later override restores the React entries for them. `typescript/no-restricted-imports` is the same rule in oxlint, so it can't hold a second list.
   - Can't be linted: ref as a prop, `<Context>` used as a provider, ref callbacks that return a cleanup (18 ignores it), and `<title>`/`<meta>`/`<link>` hoisting and stylesheet `precedence`. Reviews and E2E (runtime 18) cover them. New subpaths such as `react-dom/static` fail the build, because the installed 18 lacks them.
+- `AGENTS.md` "React versions (web)": tests run on 19 and the app on 18, and the cases lint can't catch.
 - CI commands are unchanged; the suite now runs on 19.
 - Test Plan: full suite green on 19. Removing the hook, or only its remap, fails setup before collection.
 
@@ -395,7 +396,7 @@ All of PRs 1–4 must stay green on 18 (CI). Their Test Plans include a local fu
 ### PR 10 (later): remove 18
 
 - The installed `react`/`react-dom` move to 19.
-- Delete the aliases, shims, proxies, React 19 entry and loader, HTML rewrite, build check, selector, error-boundary action, lint bans, the `react19` flag and the test hook.
+- Delete the aliases, shims, proxies, React 19 entry and loader, HTML rewrite, build check, selector, error-boundary action, lint bans, the `react19` flag, the test hook and the `AGENTS.md` React versions section.
 - Revisit `forwardRef` / `<Ctx.Provider>` usage.
 
 ## Order
