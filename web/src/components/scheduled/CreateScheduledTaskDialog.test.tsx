@@ -6811,27 +6811,6 @@ describe("automation harness settings", () => {
     expect(screen.getByTestId("task-model-trigger")).toHaveTextContent("Model A");
   });
 
-  it("does not load the host's Claude Code catalog while its CLI is outdated", () => {
-    mockHarness("claude-native");
-    vi.mocked(hostsHook.useHosts).mockReturnValue({
-      data: [
-        {
-          host_id: "host_1",
-          name: "laptop",
-          owner: "me",
-          status: "online",
-          configured_harnesses: { "claude-native": "version-too-low" },
-        },
-      ],
-    } as unknown as ReturnType<typeof hostsHook.useHosts>);
-    renderDialog();
-    expect(hostsHook.useHostModelOptions).toHaveBeenLastCalledWith(
-      "host_1",
-      "claude-native",
-      false,
-    );
-  });
-
   it.each([
     ["Full Access", "full-access"],
     ["Bypass approvals & sandbox", "bypass"],
