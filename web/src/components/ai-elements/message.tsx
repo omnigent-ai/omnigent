@@ -892,6 +892,9 @@ export const MessageResponse = memo(
                   // wrap-anywhere is inherited, giving every prose descendant (including inline code) a break opportunity.
                   className={cn(
                     "message-markdown size-full wrap-anywhere [&>*:first-child]:mt-0 [&>*:last-child]:mb-0",
+                    // Streamdown's memo ignores parseIncompleteMarkdown, so a settle with unchanged
+                    // text re-renders only through a prop it compares, such as className.
+                    isStreaming && "message-markdown-streaming",
                     className,
                   )}
                   plugins={STREAMDOWN_PLUGINS}

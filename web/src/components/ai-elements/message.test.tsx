@@ -422,7 +422,10 @@ describe("MessageResponse", () => {
     );
     expect(container.querySelector("[data-streamdown=strong]")?.textContent).toBe("bold");
 
-    rerender(<MessageResponse>{'The stray "__" mark.\n\nLast line.'}</MessageResponse>);
+    // The reply settles with the text its last delta already showed.
+    const text = 'The stray "__" mark.\n\nLast line.';
+    rerender(<MessageResponse isStreaming>{text}</MessageResponse>);
+    rerender(<MessageResponse>{text}</MessageResponse>);
     expect(container.textContent).toMatch(/Last line\.$/);
   });
 

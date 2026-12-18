@@ -453,19 +453,28 @@ describe("BlockRenderer dispatch", () => {
     expect(screen.getByText(/• second/)).toBeDefined();
   });
 
-  it("renders a settled streamed reply's markdown as written", () => {
+  it("renders a streamed reply's markdown as written once it settles", () => {
     // Unclosed syntax is closed only while text streams, so a settled reply matches its reload.
-    const { container } = render(
+    const view = (item: RenderItem, sessionStatus: "running" | "idle") => (
       <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
-        <BlockRenderer
-          items={[
-            { kind: "text", itemId: "t1", text: "*settled", final: true, streamKey: "text#0" },
-          ]}
-          sessionStatus="idle"
-        />
-      </FileViewerContext.Provider>,
+        <BlockRenderer items={[item]} sessionStatus={sessionStatus} />
+      </FileViewerContext.Provider>
     );
+    const { container, rerender } = render(
+      view(
+        { kind: "text", itemId: "live:t1", text: "*settled", final: false, streamKey: "text#0" },
+        "running",
+      ),
+    );
+    expect(container.querySelector("em")).toHaveTextContent("settled");
 
+    // The turn ends after its last delta already showed, so the text is unchanged.
+    rerender(
+      view(
+        { kind: "text", itemId: "t1", text: "*settled", final: true, streamKey: "text#0" },
+        "idle",
+      ),
+    );
     expect(container.querySelector("em")).toBeNull();
     expect(container).toHaveTextContent("*settled");
   });
