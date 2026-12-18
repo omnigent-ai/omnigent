@@ -297,6 +297,34 @@ def _digest_event(
     )
 
 
+def test_ticket_digest_keeps_owner_context_per_ticket_and_sender() -> None:
+    actor = EventActor(user_id=OWNER, session_id="c" * 32)
+    events = [
+        _digest_event(
+            index,
+            ticket_id,
+            actor,
+            "comment",
+            {"text": "Follow-up needed", "ticket_owner_id": owner_id},
+        )
+        for index, ticket_id, owner_id in (
+            (1, "a" * 32, "first@example.test"),
+            (2, "b" * 32, "second@example.test"),
+            (3, "a" * 32, None),
+        )
+    ]
+    text = ticket_batch_turn(events)
+    first, second = text.split(f"Ticket `{'b' * 32}`", 1)
+    assert 'Ticket owner at event: "first@example.test"' in first
+    assert "Ticket owner at event: null" in first
+    assert "second@example.test" not in first
+    assert 'Ticket owner at event: "second@example.test"' in second
+    assert "first@example.test" not in second
+    assert f"From session {actor.session_id}:" in first
+    assert f"From session {actor.session_id}:" in second
+    assert all(event.actor == actor for event in events)
+
+
 def test_ticket_digest_groups_senders_and_fences_its_text_once() -> None:
     """One digest groups by ticket then sender, names each sender once, states the notice
     once, trims long comments, and keeps forged closers and sender lines inside the fence."""

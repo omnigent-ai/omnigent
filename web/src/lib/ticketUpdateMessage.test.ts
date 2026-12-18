@@ -447,6 +447,21 @@ describe("review handoffs", () => {
 
 describe("router digests", () => {
   const other = "b".repeat(32);
+  it("accepts per-ticket ownership context in the existing sender headers", () => {
+    const lines = [
+      `Ticket \`${ticketId}\``,
+      'From Worker (session 1111): [Ticket owner at event: "first@example.test"]',
+      "- comment (agents): First follow-up",
+      `Ticket \`${other}\``,
+      "From Worker (session 1111): [Ticket owner at event: null]",
+      "- comment (agents): Second follow-up",
+    ];
+    const original = lines.map((line) => line.split(" [Ticket owner at event:")[0]!);
+    expect(parseTicketUpdateMessage(digest(lines))).toEqual(
+      parseTicketUpdateMessage(digest(original)),
+    );
+    expect(parseTicketUpdateMessage(digest(lines))?.ticketIds).toEqual([ticketId, other]);
+  });
   const digestCases = [
     {
       line: "- stage: Building → Agent review",
