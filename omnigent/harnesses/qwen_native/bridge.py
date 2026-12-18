@@ -635,7 +635,12 @@ def write_qwen_system_settings(
     named = inherited.get(QWEN_SYSTEM_SETTINGS_ENV_VAR)
     source = Path(named) if named else default_settings_path
     settings: dict[str, Any] = {}
-    if named or source.is_file():
+    try:
+        source_exists = source.is_file()
+    except OSError:
+        # An unreadable platform default is treated like a missing one.
+        source_exists = False
+    if named or source_exists:
         loaded = json.loads(source.read_text(encoding="utf-8"))
         if not isinstance(loaded, dict):
             raise ValueError(f"{source} is not a JSON object")
@@ -650,9 +655,14 @@ def write_qwen_system_settings(
     path = qwen_system_settings_path(bridge_dir)
     tmp = path.with_name(f"{_QWEN_SETTINGS_FILE}.{secrets.token_hex(8)}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(json.dumps(settings, indent=2, sort_keys=True) + "\n")
-    os.replace(tmp, path)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(settings, indent=2, sort_keys=True) + "\n")
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
     defaults = inherited.get(QWEN_SYSTEM_DEFAULTS_ENV_VAR) or str(
         source.parent / "system-defaults.json"
     )
@@ -853,6 +863,11 @@ def _run_tmux(socket_path: str, *args: str) -> None:
 _INTERRUPTED_TURNS: set[str] = set()
 
 
+def turn_is_marked_interrupted(bridge_dir: Path) -> bool:
+    """Whether this session's current turn carries an interrupt mark."""
+    return str(bridge_dir) in _INTERRUPTED_TURNS
+
+
 def mark_turn_interrupted(bridge_dir: Path) -> None:
     """Record that this session's current turn is being interrupted."""
     _INTERRUPTED_TURNS.add(str(bridge_dir))
@@ -885,12 +900,14 @@ def inject_interrupt(bridge_dir: Path, *, timeout_s: float = _TMUX_READY_TIMEOUT
     """
     info = _wait_for_tmux_info(bridge_dir, timeout_s=timeout_s)
     # Marked first, so a turn end Qwen writes right after Escape is never confirmed.
+    added = not turn_is_marked_interrupted(bridge_dir)
     mark_turn_interrupted(bridge_dir)
     try:
         # No ``-l``: tmux must interpret ``Escape`` as a key name.
         _run_tmux(info["socket_path"], "send-keys", "-t", info["tmux_target"], "Escape")
-    except RuntimeError:
-        clear_turn_interrupted(bridge_dir)
+    except (RuntimeError, OSError):
+        if added:
+            clear_turn_interrupted(bridge_dir)
         raise
 
 

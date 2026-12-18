@@ -48,6 +48,8 @@ def _launch(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     sandbox: OSEnvSandboxSpec | object | None,
+    *,
+    configured_window: int | None = _CONTEXT_WINDOW,
 ) -> dict[str, str]:
     """Run the qwen auto-create path up to the terminal spec; return its env overrides."""
     workspace = tmp_path / "ws"
@@ -57,12 +59,14 @@ def _launch(
     monkeypatch.setattr(qn_main, "resolve_qwen_executable", lambda *a, **k: "/bin/qwen")
 
     async def _fake_snapshot(**_kwargs: object) -> dict[str, object]:
-        return {"workspace": str(workspace), "context_window": _CONTEXT_WINDOW}
+        # The server always reports a window, inferred when the agent sets none.
+        return {"workspace": str(workspace), "context_window": 128000}
 
     monkeypatch.setattr(orch, "_fetch_native_launch_snapshot", _fake_snapshot)
     registry = _FakeRegistry()
+    os_env = None if sandbox is _NO_OS_ENV else OSEnvSpec(type="caller_process", sandbox=sandbox)  # type: ignore[arg-type]
     agent = SimpleNamespace(
-        os_env=None if sandbox is _NO_OS_ENV else OSEnvSpec(type="caller_process", sandbox=sandbox)  # type: ignore[arg-type]
+        executor=SimpleNamespace(context_window=configured_window), os_env=os_env
     )
 
     async def _run() -> None:
@@ -115,8 +119,9 @@ def _with_window(settings: dict[str, object]) -> dict[str, object]:
         pytest.param(None, True, id="os-env-without-sandbox"),
         pytest.param(OSEnvSandboxSpec(type="none"), True, id="unsandboxed"),
         pytest.param(
+            # The host can't tell whether the sandbox lets Qwen read that file: leave it alone.
             OSEnvSandboxSpec(type="linux_bwrap", env_passthrough=[QWEN_SYSTEM_SETTINGS_ENV_VAR]),
-            True,
+            None,
             id="sandbox-passes-it-through",
         ),
         pytest.param(OSEnvSandboxSpec(type="linux_bwrap"), False, id="sandbox-filters-it"),
@@ -127,7 +132,7 @@ def test_qwen_native_launch_adds_the_window_to_the_settings_qwen_would_load(
     monkeypatch: pytest.MonkeyPatch,
     bridge_root: Path,
     sandbox: OSEnvSandboxSpec | object | None,
-    child_sees_ci_file: bool,
+    child_sees_ci_file: bool | None,
 ) -> None:
     """The System-scope file starts from what the launched Qwen would read, plus the window."""
     ci_file = tmp_path / "ci" / "settings.json"
@@ -138,6 +143,10 @@ def test_qwen_native_launch_adds_the_window_to_the_settings_qwen_would_load(
 
     env = _launch(tmp_path, monkeypatch, sandbox)
 
+    if child_sees_ci_file is None:
+        assert QWEN_SYSTEM_SETTINGS_ENV_VAR not in env
+        assert not any(bridge_root.rglob("qwen_system_settings.json"))
+        return
     settings_path = Path(env[QWEN_SYSTEM_SETTINGS_ENV_VAR])
     assert settings_path.is_relative_to(bridge_root)
     source = ci_file if child_sees_ci_file else qwen_default_system_settings_path()
@@ -146,6 +155,16 @@ def test_qwen_native_launch_adds_the_window_to_the_settings_qwen_would_load(
     # Qwen looks for its System defaults beside the settings file it would have read.
     assert env[QWEN_SYSTEM_DEFAULTS_ENV_VAR] == str(source.parent / "system-defaults.json")
     assert json.loads(ci_file.read_text()) == _CI_SETTINGS
+
+
+def test_qwen_native_launch_leaves_qwen_settings_alone_without_a_configured_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bridge_root: Path
+) -> None:
+    """An inferred window (observed, metadata or fallback) must not override Qwen's own."""
+    env = _launch(tmp_path, monkeypatch, OSEnvSandboxSpec(type="none"), configured_window=None)
+
+    assert QWEN_SYSTEM_SETTINGS_ENV_VAR not in env
+    assert not any(bridge_root.rglob("qwen_system_settings.json"))
 
 
 def test_qwen_system_settings_start_from_the_platform_default_and_keep_named_defaults(

@@ -889,10 +889,6 @@ class _PiNativeLaunchConfig:
     :param reasoning_effort: Persisted per-session effort, e.g. ``"high"``.
         Consumed by the pi-native launch as ``--thinking``; ``None`` leaves
         Pi's model default in place.
-    :param context_window: Agent's effective context window in tokens from the
-        session snapshot, or ``None`` when unset. Consumed by the qwen-native
-        launch to convey the configured window to Qwen Code (via a System-scope
-        settings file); other paths ignore it.
     :param native_usage_baseline: Server-recorded own-session tokens for Pi
         restarts that lost their local bridge state; absent on older servers.
     """
@@ -906,7 +902,6 @@ class _PiNativeLaunchConfig:
     fork_carry_history: bool = False
     model_override: str | None = None
     reasoning_effort: str | None = None
-    context_window: int | None = None
     native_usage_baseline: dict[str, int | float] | None = None
 
 
@@ -1554,16 +1549,6 @@ async def _pi_native_launch_config(
                 f"Invalid model_override for session {session_id!r}: {exc}"
             ) from exc
     reasoning_effort = snapshot.get("reasoning_effort")
-    # The snapshot's ``context_window`` is already the effective window; only a
-    # positive int is meaningful, so anything else leaves the harness default.
-    raw_context_window = snapshot.get("context_window")
-    context_window = (
-        raw_context_window
-        if isinstance(raw_context_window, int)
-        and not isinstance(raw_context_window, bool)
-        and raw_context_window > 0
-        else None
-    )
     baseline = snapshot.get("native_usage_baseline")
     usage_fields = (
         "cumulative_input_tokens",
@@ -1597,7 +1582,6 @@ async def _pi_native_launch_config(
         reasoning_effort=reasoning_effort
         if isinstance(reasoning_effort, str) and reasoning_effort
         else None,
-        context_window=context_window,
         native_usage_baseline=native_usage_baseline,
     )
 
@@ -4792,15 +4776,30 @@ async def _build_qwen_fork_recording(
     return qwen_session_id
 
 
-def _qwen_settings_env_inherited(agent_os_env: OSEnvSpec | None) -> dict[str, str]:
+def _configured_context_window(agent_spec: AgentSpec | ResolvedSpec | None) -> int | None:
+    """Return the agent's own configured context window, or ``None`` when unset.
+
+    The session snapshot's window is inferred (last observed, model metadata, a
+    fallback), so only a window the agent's spec sets is passed to the harness.
+    """
+    spec = agent_spec.spec if isinstance(agent_spec, ResolvedSpec) else agent_spec
+    window = getattr(getattr(spec, "executor", None), "context_window", None)
+    if isinstance(window, int) and not isinstance(window, bool) and window > 0:
+        return window
+    return None
+
+
+def _qwen_settings_env_inherited(agent_os_env: OSEnvSpec | None) -> dict[str, str] | None:
     """Return the Qwen settings variables the launched Qwen process would inherit.
 
-    An active sandbox passes a parent variable only when ``env_passthrough``
-    names it (see :func:`omnigent.inner.os_env.build_helper_env`). With no sandbox
-    spec, or ``type: none``, the terminal copies the runner's whole environment.
+    With no sandbox spec, or ``type: none``, the terminal copies the runner's whole
+    environment. An active sandbox passes a parent variable only when
+    ``env_passthrough`` names it (see :func:`omnigent.inner.os_env.build_helper_env`),
+    but may still hide the file it names; that settings file is not copied out.
 
-    :param agent_os_env: The agent's os_env, or ``None`` for the platform sandbox.
-    :returns: e.g. ``{"QWEN_CODE_SYSTEM_SETTINGS_PATH": "/etc/ci/settings.json"}``.
+    :param agent_os_env: The agent's os_env, or ``None`` when it declares none.
+    :returns: e.g. ``{"QWEN_CODE_SYSTEM_SETTINGS_PATH": "/etc/ci/settings.json"}``, or
+        ``None`` when the launch must leave Qwen's own settings alone.
     """
     from omnigent.harnesses.qwen_native.bridge import (
         QWEN_SYSTEM_DEFAULTS_ENV_VAR,
@@ -4810,11 +4809,14 @@ def _qwen_settings_env_inherited(agent_os_env: OSEnvSpec | None) -> dict[str, st
     sandbox = agent_os_env.sandbox if agent_os_env is not None else None
     unsandboxed = sandbox is None or sandbox.type == "none"
     passthrough = set((sandbox.env_passthrough or []) if sandbox is not None else [])
-    return {
+    inherited = {
         name: os.environ[name]
         for name in (QWEN_SYSTEM_SETTINGS_ENV_VAR, QWEN_SYSTEM_DEFAULTS_ENV_VAR)
         if os.environ.get(name) and (unsandboxed or name in passthrough)
     }
+    if not unsandboxed and QWEN_SYSTEM_SETTINGS_ENV_VAR in inherited:
+        return None
+    return inherited
 
 
 async def _auto_create_qwen_terminal(
@@ -4977,13 +4979,15 @@ async def _auto_create_qwen_terminal(
     # absent or zero window leaves qwen on its own model default.
     agent_os_env = _agent_os_env_from_spec(agent_spec)
     qwen_env: dict[str, str] = {}
-    if launch_config.context_window:
+    context_window = _configured_context_window(agent_spec)
+    inherited_settings = _qwen_settings_env_inherited(agent_os_env)
+    if context_window and inherited_settings is not None:
         try:
             qwen_env.update(
                 write_qwen_system_settings(
                     bridge_dir,
-                    context_window=launch_config.context_window,
-                    inherited=_qwen_settings_env_inherited(agent_os_env),
+                    context_window=context_window,
+                    inherited=inherited_settings,
                     default_settings_path=qwen_default_system_settings_path(),
                 )
             )
@@ -5010,9 +5014,8 @@ async def _auto_create_qwen_terminal(
         str(out_path),
     ]
     # Inherit the agent's os_env so its declared sandbox (e.g. ``type: none``),
-    # egress_rules and env_passthrough are honoured. Without ``sandbox`` here
-    # and ``parent_os_env`` below, launch_required_terminal falls back to
-    # _default_sandbox_for_platform (linux_bwrap), overriding the YAML config.
+    # egress_rules and env_passthrough are honoured; with no sandbox declared the
+    # terminal runs unsandboxed with the runner's environment.
     terminal_view = await resource_registry.launch_required_terminal(
         session_id=session_id,
         terminal_name="qwen",

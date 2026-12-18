@@ -875,6 +875,41 @@ async def test_a_failed_turn_end_post_keeps_the_interrupt_for_its_retry(tmp_path
     assert "turn_completed" not in client.posts[-1][1]["data"]
 
 
+async def test_an_interrupt_during_a_turn_end_post_marks_the_next_turn(tmp_path: Path) -> None:
+    """An interrupt landing while the last turn end is being posted marks the next turn."""
+
+    class _InterruptingClient(_RecordingClient):
+        async def post(self, url: str, *, json: dict) -> httpx.Response:
+            if not self.posts:
+                qnb.mark_turn_interrupted(tmp_path)
+            return await super().post(url, json=json)
+
+    client = _InterruptingClient()
+    state = _ForwardState(offset=0, seen_uuids=[])
+    qnb.mark_turn_interrupted(tmp_path)
+    for uuid in ("stopped", "next"):
+        turn_end = fwd._TerminalStatus(uuid=uuid, status="idle", output="", response_id=uuid)
+        await fwd._deliver_forward_actions(  # type: ignore[arg-type]
+            client, session_id="conv_1", bridge_dir=tmp_path, state=state, actions=[turn_end]
+        )
+
+    assert ["turn_completed" in body["data"] for _, body in client.posts] == [False, False]
+
+
+def test_a_failed_escape_keeps_an_earlier_interrupt_mark(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A second Stop whose tmux call fails must not undo the first Stop's mark."""
+    write_tmux_target(tmp_path, socket_path=Path("/tmp/q.sock"), tmux_target="sess:0.0")
+    qnb.mark_turn_interrupted(tmp_path)
+    monkeypatch.setattr(qnb.subprocess, "run", lambda *_a, **_k: _FakeProc(1, stderr="gone"))
+
+    with pytest.raises(RuntimeError):
+        qnb.inject_interrupt(tmp_path, timeout_s=1.0)
+
+    assert qnb.take_turn_interrupted(tmp_path)
+
+
 async def test_partial_batch_failure_retries_only_terminal_with_buffered_output(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
