@@ -124,8 +124,7 @@ from omnigent.inner.terminal_lifecycle import (
 from omnigent.native import bridge_labels, native_bridge_common, policy_allow_cache
 from omnigent.util.reasoning_effort import CLAUDE_EFFORTS
 
-# One-shot framework context, keyed by prompt digest: a prompt Claude
-# queued mid-turn takes only its own entry when its hook runs.
+# One-shot framework context shared by the injector and Claude's prompt hook.
 CLAUDE_FRAMEWORK_CONTEXT_FILE = "pending_framework_context.json"
 CLAUDE_STARTUP_CONTEXT_FILE = "startup_context.txt"
 CLAUDE_STARTUP_PROMPT_FILE = "startup_prompt.txt"
@@ -143,13 +142,53 @@ def write_startup_instructions_update(bridge_dir: Path, text: str) -> None:
     _write_private_file(bridge_dir / CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE, text)
 
 
-# An entry older than this may belong to a prompt dropped before submission.
-_PENDING_FRAMEWORK_CONTEXT_TTL_S = 600.0
+_INJECTED_ENTRY: ContextVar[str | None] = ContextVar("claude_injected_entry", default=None)
+
+
+@contextlib.contextmanager
+def injecting_entry(entry_id: str) -> Iterator[None]:
+    """Identify this injection to tmux without putting anything in the composer."""
+    token = _INJECTED_ENTRY.set(entry_id)
+    try:
+        yield
+    finally:
+        _INJECTED_ENTRY.reset(token)
+
+
+def _submitted_entry(bridge_dir: Path) -> str | None:
+    """Only a pane driven exclusively by the injector can vouch for its last Enter."""
+    import subprocess
+
+    try:
+        target = read_tmux_target(bridge_dir)
+        if target is None:
+            return None
+        result = subprocess.run(
+            [
+                "tmux",
+                "-S",
+                target["socket_path"],
+                "display-message",
+                "-p",
+                "-t",
+                target["tmux_target"],
+                "#{@track_input}:#{@other_writes}:#{@submitted_entry}",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=1.0,
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    tracked, _, state = result.stdout.strip().partition(":")
+    other_writes, _, entry_id = state.partition(":")
+    return entry_id if tracked == "1" and other_writes == "0" and entry_id else None
 
 
 def _prompt_digest(prompt: str) -> str:
-    """Match whitespace-normalized submissions without saving a second copy of the text."""
-    return hashlib.sha256(" ".join(prompt.split()).encode()).hexdigest()
+    """Reject edits, including whitespace changes, without storing a copy of the prompt."""
+    return hashlib.sha256(prompt.encode()).hexdigest()
 
 
 def _framework_context_lock(bridge_dir: Path) -> FileLock:
@@ -169,6 +208,7 @@ def _read_pending_framework_context(bridge_dir: Path) -> list[dict[str, Any]]:
         entry
         for entry in data["entries"]
         if isinstance(entry, dict)
+        and isinstance(entry.get("id"), str)
         and isinstance(entry.get("prompt"), str)
         and isinstance(entry.get("notice"), str)
     ]
@@ -183,14 +223,6 @@ def _write_pending_framework_context(bridge_dir: Path, entries: list[dict[str, A
     _atomic_write_user_json(path, {"entries": entries})
 
 
-def _expired(entry: dict[str, Any], now: float) -> bool:
-    """Whether an entry is too old to trust; an entry with no stamp counts as expired."""
-    queued_at = entry.get("at")
-    if not isinstance(queued_at, (int, float)):
-        return True
-    return not 0 <= now - queued_at <= _PENDING_FRAMEWORK_CONTEXT_TTL_S
-
-
 def clear_pending_framework_context(bridge_dir: Path) -> None:
     """Drop every pending entry when a Claude process starts; none can be pending then."""
     if not bridge_dir.is_dir():
@@ -200,18 +232,18 @@ def clear_pending_framework_context(bridge_dir: Path) -> None:
 
 
 def add_pending_framework_context(
-    bridge_dir: Path, prompt: str, notice: str, entry_id: str
+    bridge_dir: Path, prompt: str, notice: str, entry_id: str, *, attachment_only: bool = False
 ) -> None:
-    """Queue *notice* behind earlier prompts under *entry_id*, for a later removal or withdrawal.
-
-    Each submission keeps its own entry, so the same text sent twice keeps two senders.
-    Entries are never evicted: an evicted copy could still be pending, and the next
-    note would then land on another message. The queue is cleared at each launch.
-    """
+    """Keep attribution out of the text-matched notice field read by older hooks."""
     with _framework_context_lock(bridge_dir):
         entries = _read_pending_framework_context(bridge_dir)
         entries.append(
-            {"id": entry_id, "prompt": _prompt_digest(prompt), "notice": notice, "at": time.time()}
+            {
+                "id": entry_id,
+                "prompt": _prompt_digest(prompt),
+                "notice": notice if attachment_only else "",
+                "bound_notice": "" if attachment_only else notice,
+            }
         )
         _write_pending_framework_context(bridge_dir, entries)
 
@@ -234,43 +266,38 @@ def withdraw_pending_framework_note(bridge_dir: Path, entry_id: str) -> None:
     with _framework_context_lock(bridge_dir):
         entries = _read_pending_framework_context(bridge_dir)
         withdrawn = [
-            {**entry, "notice": ""} if entry.get("id") == entry_id else entry for entry in entries
+            {**entry, "notice": "", "bound_notice": ""} if entry.get("id") == entry_id else entry
+            for entry in entries
         ]
         if withdrawn != entries:
             _write_pending_framework_context(bridge_dir, withdrawn)
 
 
 def take_pending_framework_context(bridge_dir: Path, prompt: str | None) -> str | None:
-    """Consume the oldest entry for *prompt* and return its note, if it is trusted.
-
-    An entry can outlive a prompt that was dropped before submission, so a note is
-    trusted only when every queued copy of this text names the same sender, is a real
-    note, and is not expired. Otherwise no note is shown, and the copies that remain
-    become no-note markers, so nothing later is trusted. The oldest copy is always
-    consumed, which keeps the queue aligned with what Claude submits next.
-    """
-    if prompt is None or not (bridge_dir / CLAUDE_FRAMEWORK_CONTEXT_FILE).exists():
+    """Consume one submission. A mismatch also retires any outstanding attribution."""
+    if not (bridge_dir / CLAUDE_FRAMEWORK_CONTEXT_FILE).exists():
         return None
     with _framework_context_lock(bridge_dir):
         entries = _read_pending_framework_context(bridge_dir)
-        digest = _prompt_digest(prompt)
-        group = [index for index, entry in enumerate(entries) if entry["prompt"] == digest]
-        if not group:
+        digest = _prompt_digest(prompt) if prompt is not None else None
+        matches = [entry for entry in entries if entry["prompt"] == digest]
+        # Only independent attachment notices can survive a different submission.
+        remaining = [
+            entry
+            for entry in entries
+            if entry["prompt"] != digest and entry["notice"] and "bound_notice" in entry
+        ]
+        _write_pending_framework_context(bridge_dir, remaining)
+        if len(matches) != 1:
             return None
-        index = group[0]
-        now = time.time()
-        notices = {entries[i]["notice"] for i in group}
-        trusted = (
-            len(notices) == 1
-            and "" not in notices
-            and not any(_expired(entries[i], now) for i in group)
-        )
-        if not trusted:
-            for i in group[1:]:
-                entries[i] = {**entries[i], "notice": ""}
-        note = entries[index]["notice"] if trusted else None
-        _write_pending_framework_context(bridge_dir, entries[:index] + entries[index + 1 :])
-        return note
+        entry = matches[0]
+        bound = entry.get("bound_notice")
+        if not isinstance(bound, str):
+            # Older entries can contain a sender in the unverified notice field.
+            return None
+        if bound:
+            return bound if _submitted_entry(bridge_dir) == entry["id"] else None
+        return entry["notice"] or None
 
 
 _logger = logging.getLogger(__name__)
@@ -5953,7 +5980,13 @@ def _paste_and_submit(
         if transcript_path is not None and native_session_id is not None
         else None
     )
-    _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
+    # Record the private id alongside Enter, outside the editable paste. A blind
+    # submit cannot establish which draft reached Claude.
+    entry_id = _INJECTED_ENTRY.get()
+    stamp = (
+        (";", "set-option", "-g", "@submitted_entry", entry_id) if entry_id and draft_seen else ()
+    )
+    _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter", *stamp)
     delivery_diagnostics.record_details(submit_sent=True)
     if not draft_seen:
         delivery_diagnostics.record_details(verification="unverified")
@@ -7320,6 +7353,10 @@ def _run_tmux(socket_path: str, *args: str, allow_missing_target: bool = False) 
     if operation == "send-keys" and "-t" in args:
         target = args[args.index("-t") + 1]
         args = ("copy-mode", "-q", "-t", target, ";", *args)
+    entry_id = _INJECTED_ENTRY.get()
+    if entry_id and operation in ("send-keys", "paste-buffer"):
+        # Cancel only our own increment from the terminal's input hooks.
+        args = (*args, ";", "set-option", "-gF", "@other_writes", "#{e|-:#{@other_writes},1}")
     cmd = ["tmux", "-S", socket_path, *args]
     try:
         proc = subprocess.run(

@@ -2037,6 +2037,19 @@ class TerminalInstance:
                     f"wait-for -S {_TMUX_START_ON_ATTACH_CHANNEL}",
                 ]
             )
+        if self.name == "claude":
+            # Count writes from launch. The bridge accounts for its own writes in
+            # the same tmux command sequence. Interactive clients can type directly.
+            count_write = 'set-option -gF @other_writes "#{e|+:#{@other_writes},1}"'
+            option_commands.extend(
+                [
+                    ["set-option", "-g", "@other_writes", "0"],
+                    ["set-hook", "-g", "after-send-keys", count_write],
+                    ["set-hook", "-g", "after-paste-buffer", count_write],
+                    ["set-hook", "-g", "client-attached[1]", count_write],
+                    ["set-option", "-g", "@track_input", "1"],
+                ]
+            )
         # ``pane-died`` is a window-scope hook that fires when remain-on-exit
         # keeps the pane alive after the inner process exits. We need to set
         # it AFTER new-session (not before) because window scope requires an

@@ -4701,7 +4701,9 @@ def test_framework_context_hook_consumes_hidden_notice(
 ) -> None:
     """The hook returns the hidden context for its own prompt once, then removes it."""
     path = tmp_path / "pending_framework_context.json"
-    claude_native_bridge.add_pending_framework_context(tmp_path, "go", "downscaled", "entry")
+    claude_native_bridge.add_pending_framework_context(
+        tmp_path, "go", "downscaled", "entry", attachment_only=True
+    )
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"prompt": "go"})))
 
     assert claude_native_hook.main(["framework-context", "--bridge-dir", str(tmp_path)]) == 0
@@ -18070,7 +18072,7 @@ def test_framework_context_hook_starts_python_only_for_pending_context(
         context_file.write_text("generated context", encoding="utf-8")
     else:
         claude_native_bridge.add_pending_framework_context(
-            tmp_path, "go", "generated context", "entry"
+            tmp_path, "go", "generated context", "entry", attachment_only=True
         )
     outputs = [run(real_hook), run(real_hook)]
 

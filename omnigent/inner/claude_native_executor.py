@@ -34,6 +34,7 @@ from omnigent.harnesses.claude_native.bridge import (
     has_pending_user_prompt,
     inject_slash_command,
     inject_user_message,
+    injecting_entry,
     input_box_reads_clear,
     is_auth_slash_command,
     kill_session,
@@ -168,7 +169,7 @@ class ClaudeNativeExecutor(Executor):
         return True
 
     def preserves_framework_notices(self) -> bool:
-        """:returns: ``True``: a mid-turn message keeps its sender notice for its prompt hook."""
+        """:returns: ``True``: the prompt hook can verify a mid-turn sender."""
         return True
 
     async def enqueue_session_message(self, session_key: str, content: EnqueuedContent) -> bool:
@@ -200,7 +201,7 @@ class ClaudeNativeExecutor(Executor):
             return False
         try:
             async with self._inject_lock:
-                await self._inject_prompt(text, framework_notices(content))
+                await self._inject_prompt(text, content)
         except RuntimeError:
             return False
         return True
@@ -208,7 +209,7 @@ class ClaudeNativeExecutor(Executor):
     async def _inject_turn(
         self,
         text: str,
-        notices: list[str],
+        content: EnqueuedContent,
         wanted_model: str | None,
         wanted_model_arg: str | None,
     ) -> None:
@@ -233,7 +234,7 @@ class ClaudeNativeExecutor(Executor):
                 # Track the routed id, not the alias: the next turn's
                 # comparison is against what routing asked for.
                 self._applied_model = wanted_model
-            await self._inject_prompt(text, notices)
+            await self._inject_prompt(text, content)
 
     async def _hold_message(self, refusal: RuntimeError, deadline: float) -> bool:
         """
@@ -363,12 +364,13 @@ class ClaudeNativeExecutor(Executor):
             ),
         )
 
-    async def _inject_prompt(self, text: str, notices: list[str]) -> None:
+    async def _inject_prompt(self, text: str, content: EnqueuedContent) -> None:
         """Inject user text with its one-shot context, held under the injection lock."""
         self._require_active_session()
         # Every injection queues an entry, even with no note, so a same-text prompt from
         # someone else can't take this one's note. The hook only runs once Claude takes it.
-        entry_id = secrets.token_hex(8)
+        notices = framework_notices(content)
+        entry_id = secrets.token_hex(16)
         try:
             await to_thread_joined(
                 add_pending_framework_context,
@@ -376,13 +378,15 @@ class ClaudeNativeExecutor(Executor):
                 text,
                 "\n\n".join(notices),
                 entry_id,
+                attachment_only=notices == framework_notices(content, written=False),
             )
         except BaseException:
             # Nothing was typed yet; runs after the write, even if a cancel landed during it.
             await to_thread_joined(remove_pending_framework_context, self._bridge_dir, entry_id)
             raise
         try:
-            await self._inject(partial(inject_user_message, self._bridge_dir, content=text))
+            with injecting_entry(entry_id):
+                await self._inject(partial(inject_user_message, self._bridge_dir, content=text))
         except BaseException as exc:
             if _refused_before_submit(exc):
                 # Claude never took this prompt, so its entry goes and a retry queues its own.
@@ -440,8 +444,8 @@ class ClaudeNativeExecutor(Executor):
         if not _session_is_active(self._bridge_dir, self._request_session_id):
             yield ExecutorError(message=_STALE_SESSION_MESSAGE, undelivered=True)
             return
-        text = _latest_user_text(messages, self._bridge_dir)
-        notices = _latest_framework_notices(messages)
+        content = _latest_user_content(messages)
+        text = _content_to_text(content, self._bridge_dir)
         if not text:
             yield ExecutorError(message="Claude native turn had no user text to send")
             return
@@ -493,7 +497,7 @@ class ClaudeNativeExecutor(Executor):
                 hold_deadline: float | None = None
                 while True:
                     try:
-                        await self._inject_turn(text, notices, wanted_model, wanted_model_arg)
+                        await self._inject_turn(text, content, wanted_model, wanted_model_arg)
                         break
                     except (
                         ClaudeUserPromptPending,
@@ -807,22 +811,11 @@ def _delivery_disk_full(bridge_dir: Path) -> bool:
     return False
 
 
-def _latest_user_text(messages: list[Message], bridge_dir: Path) -> str:
-    """
-    Return the latest user text from executor messages.
-
-    Multimodal content blocks (images, files) are materialized to the
-    session attachment cache and referenced by path in the returned text so
-    Claude Code can read them via its Read tool.
-
-    :param messages: Conversation history in executor message shape.
-    :param bridge_dir: Session bridge path identifying the attachment cache.
-    :returns: Concatenated latest user message text, or ``""`` when
-        no user text is present.
-    """
+def _latest_user_content(messages: list[Message]) -> EnqueuedContent:
+    """Keep the latest user text and its structured notices together."""
     for message in reversed(messages):
         if message.get("role") == "user":
-            return _content_to_text(message.get("content"), bridge_dir)
+            return message.get("content") or ""
     return ""
 
 
@@ -863,11 +856,3 @@ def _content_to_text(content: EnqueuedContent, bridge_dir: Path) -> str:
         parts = attachment_lines + text_parts
         return "\n\n".join(parts)
     return ""
-
-
-def _latest_framework_notices(messages: list[Message]) -> list[str]:
-    """Return framework context attached to the latest user turn."""
-    for message in reversed(messages):
-        if message.get("role") == "user":
-            return framework_notices(message.get("content"))
-    return []

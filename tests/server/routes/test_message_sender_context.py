@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import shutil
 import sys
 from collections import Counter
 from collections.abc import AsyncIterator
@@ -41,6 +42,7 @@ from omnigent.server.routes._sessions.orchestration import (
 from omnigent.server.schemas import SessionEventInput
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.native_bridge import isolated_subprocess_bridge_root
 from tests._helpers.statements import recorded_statements
 from tests.server.test_factory_access import _app, _set_opt_in
 from tests.server.test_project_access_provider import ALICE, BOB, _seed_session
@@ -461,63 +463,97 @@ async def test_undelivered_claude_native_message_stores_the_typed_text(
     assert saved.data.content == typed
 
 
+@pytest.mark.parametrize(
+    "edited", ["from alice", "from   bob", None], ids=["edit", "spacing", "discard"]
+)
 def test_queued_prompt_never_takes_another_prompts_context(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    edited: str | None,
 ) -> None:
     from omnigent.harnesses.claude_native import hook
 
     add_pending_framework_context(tmp_path, "from bob", sender_notice(BOB), "bob")
-    for prompt, expected in [("from alice", None), ("  from   bob ", sender_notice(BOB))]:
-        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"prompt": prompt})))
+    # A discard produces no hook. Immediately retyping the original must be safe either way.
+    for prompt in ([edited] if edited else []) + ["from bob"]:
+        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"prompt": prompt, "id": "bob"})))
         assert hook.main(["framework-context", "--bridge-dir", str(tmp_path)]) == 0
-        out = capsys.readouterr().out
-        assert (
-            json.loads(out)["hookSpecificOutput"]["additionalContext"] if out else None
-        ) == expected
-    assert take_pending_framework_context(tmp_path, "from bob") is None
+        assert capsys.readouterr().out == ""
+        assert not (tmp_path / "pending_framework_context.json").exists()
 
 
 @pytest.mark.parametrize("first", ["", sender_notice(ALICE), sender_notice(BOB)])
 def test_identical_prompts_need_unambiguous_senders(tmp_path: Path, first: str) -> None:
     add_pending_framework_context(tmp_path, "yes", first, "first")
     add_pending_framework_context(tmp_path, "yes", sender_notice(BOB), "second")
-    expected = first if first == sender_notice(BOB) else None
-    assert [take_pending_framework_context(tmp_path, "yes") for _ in range(2)] == [
-        expected,
-        expected,
-    ]
+    assert [take_pending_framework_context(tmp_path, "yes") for _ in range(2)] == [None, None]
 
 
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="requires a real tmux binary")
+@pytest.mark.parametrize("submission", ["injected", "edited", "discarded"])
 async def test_claude_native_names_queued_and_idle_senders(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, submission: str
 ) -> None:
-    from omnigent.inner import claude_native_executor
+    from omnigent.harnesses.claude_native import bridge
     from omnigent.inner.claude_native_executor import ClaudeNativeExecutor
-
-    typed_text: list[str] = []
-
-    def type_into_terminal(_bridge_dir: Path, *, content: str, **_kwargs: Any) -> None:
-        typed_text.append(content)
-
-    monkeypatch.setattr(claude_native_executor, "inject_user_message", type_into_terminal)
+    from omnigent.inner.terminal import TerminalInstance
     from omnigent.runtime.harnesses._executor_adapter import _extract_injection_content
 
-    executor = ClaudeNativeExecutor(tmp_path)
-    queued = runner_message_content(
-        [{"type": "input_text", "text": "review"}], ALICE, "claude-native"
-    )
-    content = _extract_injection_content(
-        queued,
-        preserve_content_blocks=False,
-        keep_framework_notices=executor.preserves_framework_notices(),
-    )
-    assert await executor.enqueue_session_message("session-key", content)
-    turn = runner_message_content([{"type": "input_text", "text": "ship"}], BOB, "claude-native")
-    async for _ in executor.run_turn([{"role": "user", "content": turn}], [], ""):
-        pass
-    assert typed_text == ["review", "ship"]
-    assert take_pending_framework_context(tmp_path, "ship") == sender_notice(BOB)
-    assert take_pending_framework_context(tmp_path, "review") == sender_notice(ALICE)
+    # A line echoed once is a draft. cat repeats it when Enter reaches the pane.
+    capture = bridge._capture_pane
+
+    def composer(socket_path: str, target: str, **kwargs: Any) -> str:
+        pane = capture(socket_path, target, **kwargs)
+        draft = next((text for text in ("review", "ship") if pane.count(text) % 2), "")
+        return f"──────────────────────────────\n❯ {draft}\n──────────────────────────────\n"
+
+    monkeypatch.setattr(bridge, "_capture_pane", composer)
+    with isolated_subprocess_bridge_root(monkeypatch) as directory:
+        bridge_dir = directory / "bridge"
+        executor = ClaudeNativeExecutor(bridge_dir)
+        queued = runner_message_content(
+            [{"type": "input_text", "text": "review"}], ALICE, "claude-native"
+        )
+        content = _extract_injection_content(
+            queued,
+            preserve_content_blocks=False,
+            keep_framework_notices=executor.preserves_framework_notices(),
+        )
+        terminal = TerminalInstance(
+            name="claude",
+            session_key="main",
+            socket_path=directory / "tmux.sock",
+            private_dir=tmp_path,
+            command="cat",
+        )
+        try:
+            await terminal.launch(cwd=tmp_path)
+            bridge.write_tmux_target(
+                bridge_dir, socket_path=terminal.socket_path, tmux_target=terminal.tmux_target
+            )
+            assert await executor.enqueue_session_message("session-key", content)
+            pane = capture(str(terminal.socket_path), terminal.tmux_target)
+            [pending] = json.loads(
+                (bridge_dir / bridge.CLAUDE_FRAMEWORK_CONTEXT_FILE).read_text()
+            )["entries"]
+            assert "review" in pane and pending["id"] not in pane and "Message sender" not in pane
+            if submission == "injected":
+                assert take_pending_framework_context(bridge_dir, "review") == sender_notice(ALICE)
+                turn = runner_message_content(
+                    [{"type": "input_text", "text": "ship"}], BOB, "claude-native"
+                )
+                async for _ in executor.run_turn([{"role": "user", "content": turn}], [], ""):
+                    pass
+                assert take_pending_framework_context(bridge_dir, "ship") == sender_notice(BOB)
+                assert take_pending_framework_context(bridge_dir, "ship") is None
+            else:
+                if submission == "edited":
+                    assert take_pending_framework_context(bridge_dir, "review ") is None
+                assert await terminal.send("review") == {"status": "sent"}
+                assert take_pending_framework_context(bridge_dir, "review") is None
+        finally:
+            await terminal.close()
 
 
 @pytest.mark.parametrize("harness", sorted(NATIVE_HARNESSES))
