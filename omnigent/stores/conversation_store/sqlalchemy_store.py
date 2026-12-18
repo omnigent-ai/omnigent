@@ -9749,10 +9749,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                     (current_workspace_id(), source_conversation_id),
                 )
                 is None
-                # A delete that started may have removed items this copy needed.
+                # A delete that started may have removed items this copy needed. The
+                # locking read also holds back a delete's marker until this commits.
                 or session.get(
                     SqlConversationLabel,
                     (current_workspace_id(), source_conversation_id, _DELETING_LABEL_KEY),
+                    with_for_update=self._supports_for_update,
                 )
                 is not None
             ):
