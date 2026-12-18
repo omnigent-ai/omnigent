@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
+import threading
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -317,6 +321,83 @@ async def test_claude_native_reconnect_reports_claude_codes_answer(
     assert (unknown.status_code, unknown.json()) == (404, {"error": "mcp_server_unknown"})
     unconfirmed = await _call_native(controls, "POST", RECONNECT, json={"name": "slow"})
     assert (unconfirmed.status_code, unconfirmed.json()["error"]) == (504, "mcp_reconnect_timeout")
+
+
+async def test_cancelled_reconnect_finishes_before_the_next_reconnect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.harnesses.claude_native import mcp_controls
+    from omnigent.runner import claude_native_mcp_controls as controls_module
+
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    transcript = tmp_path / "session.jsonl"
+    transcript.touch()
+    (bridge_dir / "state.json").write_text(json.dumps({"transcript_path": str(transcript)}))
+    first_entered = threading.Event()
+    release_first = threading.Event()
+    first_recorded = threading.Event()
+    second_entered = threading.Event()
+    calls_lock = threading.Lock()
+    calls = 0
+
+    def inject(_bridge_dir: Path, **kwargs: Any) -> None:
+        nonlocal calls
+        assert kwargs["command"] == "/mcp reconnect docs"
+        with calls_lock:
+            calls += 1
+            attempt = calls
+        if attempt == 1:
+            first_entered.set()
+            assert release_first.wait(5)
+        else:
+            second_entered.set()
+            assert first_recorded.wait(5)
+        records = [
+            {
+                "type": "system",
+                "content": "<command-name>/mcp</command-name>"
+                "<command-args>reconnect docs</command-args>",
+            },
+            {
+                "type": "system",
+                "content": f"<local-command-stdout>reply {attempt}</local-command-stdout>",
+            },
+        ]
+        with transcript.open("a", encoding="utf-8") as handle:
+            handle.writelines(json.dumps(record) + "\n" for record in records)
+        if attempt == 1:
+            first_recorded.set()
+
+    async def live_bridge(_session_id: str) -> Path:
+        return bridge_dir
+
+    controls, _registry = _claude_native_controls(monkeypatch, _ClaudeCode({}), pane=_Pane(True))
+    monkeypatch.setattr(controls, "_live_bridge_dir", live_bridge)
+    monkeypatch.setattr(controls_module, "run_mcp_command", mcp_controls.run_mcp_command)
+    # Control transcript ordering without launching a terminal.
+    monkeypatch.setattr(mcp_controls, "inject_slash_command", inject)
+    first = asyncio.create_task(_call_native(controls, "POST", RECONNECT, json={"name": "docs"}))
+    second = None
+    try:
+        assert await asyncio.to_thread(first_entered.wait, 5)
+        first.cancel()
+        second = asyncio.create_task(
+            _call_native(controls, "POST", RECONNECT, json={"name": "docs"})
+        )
+        # The second injector runs early only if cancellation releases the session lock.
+        await asyncio.to_thread(second_entered.wait, 1)
+        release_first.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(first, 5)
+        response = await asyncio.wait_for(second, 5)
+        assert response.status_code == 200
+        assert response.json()["reconnect_error"] == "reply 2"
+        assert calls == 2
+    finally:
+        release_first.set()
+        first_recorded.set()
+        await asyncio.gather(first, *(task for task in (second,) if task), return_exceptions=True)
 
 
 async def test_claude_native_toggle_outcome_is_the_saved_choice(

@@ -20,6 +20,7 @@ from omnigent.harnesses.claude_native.mcp_controls import (
     read_disabled_mcp_servers,
     run_mcp_command,
 )
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.runner.app_support import _client_safe_error_detail
 from omnigent.runner.native import (
     _claude_native_bridge_id_for_session,
@@ -104,7 +105,8 @@ class ClaudeNativeMcpControls:
                 self._known_servers.setdefault(session_id, set()).update(before or ())
             reply: McpCommandReply | None
             try:
-                reply = await asyncio.to_thread(
+                # Keep the session locked until a cancelled command finishes using the pane.
+                reply = await to_thread_joined(
                     run_mcp_command,
                     bridge_dir,
                     action,
