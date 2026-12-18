@@ -115,6 +115,7 @@ class Feature(StrEnum):
     IMPORT_PROGRESS = "import_progress"
     IMPORT_CONCURRENT_SAVES = "import_concurrent_saves"
     IMPORT_SKIP_KNOWN = "import_skip_known"
+    AHP_HOST = "ahp_host"
 
 
 class FeatureIntent(StrEnum):
@@ -815,6 +816,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="server",
         review_by_release="0.34.0",
         frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.AHP_HOST,
+        description=(
+            "Serve the Agent Host Protocol at /v1/ahp so VS Code can list, open and "
+            "drive sessions in its own chat view"
+        ),
+        owner="server",
+        review_by_release="0.33.0",
+        frontend_visible=False,
+        default_enabled=False,
     ),
 )
 

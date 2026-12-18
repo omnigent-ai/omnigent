@@ -54,6 +54,28 @@ def _background_session_title_harness_supported(harness: str | None) -> bool:
     return canonical is not None and canonical in background_title_generators()
 
 
+def _publish_title(session_id: str, title: str) -> None:
+    """Tell live session-stream subscribers about a background rename.
+
+    Clients that keep a session open (the web UI, AHP clients such as VS
+    Code) otherwise keep showing the seed title until they reload.
+    """
+    from omnigent.runtime import session_stream
+    from omnigent.server.schemas import SessionTitleEvent
+
+    event = SessionTitleEvent(type="session.title", conversation_id=session_id, title=title)
+    try:
+        session_stream.publish(session_id, event.model_dump())
+    except Exception:
+        # The rename already landed; the live push is best effort.
+        _logger.warning(
+            "background session title publish failed session=%s",
+            session_id,
+            exc_info=True,
+            extra={"session_id": session_id},
+        )
+
+
 @dataclass(frozen=True)
 class BackgroundTitleRequest:
     """Immutable session inputs for isolated title inference."""
@@ -599,6 +621,7 @@ class BackgroundSessionTitleCoordinator:
                 title,
             )
             if updated is not None:
+                _publish_title(session_id, title)
                 self._recheck_first_turn_later(refinement, first_turn, (reply, title))
             _logger.info(
                 "background session title refinement completed session=%s renamed=%s "
@@ -725,6 +748,7 @@ class BackgroundSessionTitleCoordinator:
                 session_triggers.notify(
                     "session.renamed", request.session_id, conversation=updated
                 )
+                _publish_title(request.session_id, title)
             _logger.info(
                 "background session title completed session=%s renamed=%s elapsed_ms=%.1f",
                 request.session_id,

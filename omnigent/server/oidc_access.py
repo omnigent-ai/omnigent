@@ -33,9 +33,12 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from omnigent.server.admin_list import AdminList, MtimeCachedIdentitySet, resolve_data_dir
+
+if TYPE_CHECKING:
+    from omnigent.server.oidc import OIDCConfig
 
 
 def resolve_allowed_domains_path() -> Path:
@@ -125,3 +128,29 @@ class OidcAdmissionPolicy:
         if self._invited_lookup is not None and self._invited_lookup.is_email_invited(email):
             return True
         return False
+
+
+def build_oidc_admission_policy(
+    config: OIDCConfig,
+    admin_list: AdminList,
+    invite_store: InvitedEmailLookup | None,
+    config_allowed_domains: frozenset[str] | None = None,
+) -> OidcAdmissionPolicy:
+    """Build the admission policy for an OIDC server's sign-ins.
+
+    Web sign-in and VS Code's AHP sign-in share it, so both admit the same users.
+
+    :param config: The server's OIDC config (domains, whether invites are on).
+    :param admin_list: File-backed admin roster.
+    :param invite_store: Invited-email lookup; used only when invites are on.
+    :param config_allowed_domains: Domains from the server config's
+        ``allowed_domains:`` key.
+    :returns: The policy.
+    """
+    return OidcAdmissionPolicy(
+        env_allowed_domains=config.allowed_domains,
+        domains_file_path=resolve_allowed_domains_path(),
+        admin_list=admin_list,
+        invited_lookup=invite_store if config.allow_invites else None,
+        config_allowed_domains=config_allowed_domains,
+    )
