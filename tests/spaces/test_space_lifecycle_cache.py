@@ -133,10 +133,13 @@ def test_a_creation_whose_write_passes_its_deadline_leaves_no_space(
 ) -> None:
     # Expire the fence after creation becomes visible, then verify rollback removes stored and
     # cached state.
+    from omnigent.server.auth import LEVEL_READ
     from omnigent.spaces.access import PermissionStoreSpaceAccess
-    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+    from tests.spaces.grant_store import SpaceGrantStore
 
-    access = PermissionStoreSpaceAccess(spaces.store, SqlAlchemyPermissionStore(db_uri))
+    grants = SpaceGrantStore(db_uri)
+    grants.ensure_user(person(2))
+    access = PermissionStoreSpaceAccess(spaces.store, grants)
     cache = SpaceCache()
     service = SpaceService(spaces.store, access, SpaceViewer(person(1)), cache=cache)
     reader = SpaceService(spaces.store, access, SpaceViewer(person(1)), cache=cache)
@@ -153,6 +156,8 @@ def test_a_creation_whose_write_passes_its_deadline_leaves_no_space(
             if item["name"] == name:
                 warmed.append(item["id"])
                 reader.get(item["id"])
+                grants.grant_for_space(person(2), item["id"], LEVEL_READ)
+                assert grants.list_for_space(item["id"])[0]
 
     _late_on_the_third_staged_file(monkeypatch, warm_the_space)
 
@@ -166,6 +171,7 @@ def test_a_creation_whose_write_passes_its_deadline_leaves_no_space(
     left = [item["name"] for item in service.list_owned()["items"]]
     assert left == (["Board"] if operation == "copy" else [])
     assert len(warmed) == 1
+    assert not grants.list_for_space(warmed[0])[0]
     with pytest.raises(NotFound):
         reader.get(warmed[0])
 
