@@ -39,8 +39,11 @@ vi.mock("@/hooks/useWorkspaceChangedFiles", () => ({
 }));
 vi.mock("@/store/chatStore", () => ({ useChatStore: () => undefined }));
 
+import { captureDownloads } from "@/test/downloadTestHelpers";
+import { SLICE_KEY_PARAM } from "@/lib/routingKey";
 import { clearHostKeyless, markHostKeyless, setSessionHost } from "@/lib/sessionHost";
 import {
+  downloadApiFile,
   downloadWorkspaceFile,
   fetchFileContent,
   fetchFileContentViaRest,
@@ -70,13 +73,16 @@ describe("downloadWorkspaceFile base-path handling", () => {
   it("prefixes the standalone download anchor with the configured base path", async () => {
     window.__OMNIGENT_BASE_PATH__ = "/proxy/6767";
     isDatabricksWorkspace.mockReturnValue(false);
-    const appendSpy = vi.spyOn(document.body, "append").mockImplementation(() => {});
+    const downloads = captureDownloads();
+    const content = "/v1/projects/project/files/file/content";
 
     await downloadWorkspaceFile("sess_abc", "src/main.py");
+    await downloadApiFile(content, "notes.txt");
 
-    expect(appendSpy).toHaveBeenCalledTimes(1);
-    const anchor = appendSpy.mock.calls[0]?.[0] as HTMLAnchorElement;
-    expect(anchor.getAttribute("href")).toBe(`/proxy/6767${RAW_URL}`);
+    expect(downloads).toEqual([
+      [`/proxy/6767${RAW_URL}`, "main.py"],
+      [`/proxy/6767${content}?${SLICE_KEY_PARAM}=project`, "notes.txt"],
+    ]);
     expect(authenticatedFetch).not.toHaveBeenCalled();
   });
 
