@@ -120,6 +120,11 @@ def _codex_composer_interactive(pane: str) -> bool:
         if not row.startswith(_CODEX_COMPOSER_GLYPH):
             continue
         composer_text = row[len(_CODEX_COMPOSER_GLYPH) :].strip()
+        # The hook-review menu uses the composer glyph for its selected option.
+        if "Hooks need review" in pane and composer_text.startswith(
+            ("1. Review hooks", "2. Trust all and continue", "3. Continue without trusting")
+        ):
+            return False
         return composer_text not in _CODEX_DISABLED_COMPOSER_TEXT
     return False
 

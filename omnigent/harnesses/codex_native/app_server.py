@@ -11,6 +11,7 @@ import logging
 import os
 import re
 import shlex
+import shutil
 import socket
 import sys
 import tempfile
@@ -2582,6 +2583,51 @@ def _build_native_codex_app_server_argv(
     return [tagged_argv0, *launch_args, *overrides, "app-server", "--listen", listen_url]
 
 
+def _copy_plugin_cache(shared: Path, parent: Path) -> tempfile.TemporaryDirectory[str]:
+    """Stage a complete copy off the event loop without following links outside plugins."""
+    temporary = tempfile.TemporaryDirectory(dir=parent, prefix=".resume-")
+    try:
+        shutil.copytree(shared, Path(temporary.name) / "snapshot", symlinks=True)
+    except BaseException:
+        temporary.cleanup()
+        raise
+    return temporary
+
+
+@contextlib.asynccontextmanager
+async def _resume_plugin_cache(codex_home: Path) -> AsyncIterator[None]:
+    """Keep a host plugin update from invalidating hook hashes during a persistent resume."""
+    cache = codex_home / "plugins" / "cache"
+    if not cache.is_symlink() or cache.parent.is_symlink():
+        yield
+        return
+    shared = (_codex_home_config_source_from_env() / "plugins" / "cache").resolve()
+    if not shared.is_dir() or cache.parent.resolve().is_relative_to(shared):
+        yield
+        return
+
+    try:
+        temporary = await asyncio.to_thread(_copy_plugin_cache, shared, cache.parent)
+    except OSError:
+        # A concurrent update can remove a file mid-copy. Never trust a partial snapshot.
+        _logger.warning("Could not snapshot Codex plugins; retaining shared cache", exc_info=True)
+        yield
+        return
+    snapshot = Path(temporary.name).resolve() / "snapshot"
+    link = snapshot.parent / "link"
+    try:
+        link.symlink_to(snapshot, target_is_directory=True)
+        link.replace(cache)
+        yield
+    finally:
+        try:
+            if cache.is_symlink() and cache.readlink() == snapshot:
+                link.symlink_to(shared, target_is_directory=True)
+                link.replace(cache)
+        finally:
+            await asyncio.to_thread(temporary.cleanup)
+
+
 @dataclass
 class CodexNativeAppServer:
     """
@@ -2642,6 +2688,7 @@ class CodexNativeAppServer:
         trust keeps that interactive screen from stranding a resumed web
         session (see :func:`trust_all_codex_hooks`). Interactive CLI
         sessions leave it disabled so a human reviews their own hooks.
+    :param isolate_resume_plugins: Pin the shared plugin cache for a runner-owned resume.
     :param policy_notice_pending: One-shot flag: ``True`` once a degrade
         reason is recorded, until the runner's terminal-ensure handler
         surfaces it to Omnigent (which posts a single durable banner). Prevents
@@ -2690,6 +2737,10 @@ class CodexNativeAppServer:
     writable_roots: tuple[str, ...] = ()
     app_server_command: tuple[str, ...] = ()
     active_harnesses: Collection[str] | None = None
+    isolate_resume_plugins: bool = False
+    _plugin_cache_stack: contextlib.AsyncExitStack = field(
+        default_factory=contextlib.AsyncExitStack, init=False
+    )
     stderr_capture_error_type: str | None = field(default=None, init=False)
     # First TLS certificate failure the launcher printed; mirrored into the
     # bridge so the forwarder can fail a stuck turn with the cause.
@@ -2768,6 +2819,10 @@ class CodexNativeAppServer:
         )
         self.process_owner_lock = acquire_codex_native_process_owner_lock()
         try:
+            if self.isolate_resume_plugins:
+                await self._plugin_cache_stack.enter_async_context(
+                    _resume_plugin_cache(self.codex_home)
+                )
             self.proc = await asyncio.create_subprocess_exec(
                 *argv,
                 stdin=asyncio.subprocess.DEVNULL,
@@ -2782,6 +2837,7 @@ class CodexNativeAppServer:
             if self.process_owner_lock is not None:
                 self.process_owner_lock.close()
                 self.process_owner_lock = None
+            await self._plugin_cache_stack.aclose()
             raise
         if self.process_owner_lock is not None:
             register_codex_native_process(
@@ -3425,6 +3481,7 @@ class CodexNativeAppServer:
             unregister_codex_native_process(self.process_registry_tag)
         if self.process_owner_lock is not None:
             self.process_owner_lock.close()
+        await self._plugin_cache_stack.aclose()
         try:
             if self.stderr_task is not None and self._stderr_diagnostics is not None:
                 # The process has exited; allow buffered output to reach EOF.
@@ -4499,6 +4556,7 @@ def build_codex_native_server(
     bypass_sandbox: bool = False,
     trust_project: bool = False,
     trust_all_hooks: bool = False,
+    isolate_resume_plugins: bool = False,
     reasoning_effort: str | None = None,
     model_catalog_rows: list[_JsonObject] | None = None,
     reconcile_process_registry: bool = True,
@@ -4549,6 +4607,7 @@ def build_codex_native_server(
         startup hook-review screen on a persistent ``resume`` attach (see
         :func:`trust_all_codex_hooks`). Interactive CLI sessions leave it
         disabled so a human reviews their own new or changed hooks.
+    :param isolate_resume_plugins: Pin the shared plugin cache for a runner-owned resume.
     :param reasoning_effort: Session-persisted reasoning effort to pin into
         the private ``config.toml`` at start (see
         :func:`_pin_codex_config_effort`), e.g. ``"ultra"``. ``None`` keeps
@@ -4636,6 +4695,7 @@ def build_codex_native_server(
         model_catalog_rows=model_catalog_rows,
         trust_project=trust_project,
         trust_all_hooks=trust_all_hooks,
+        isolate_resume_plugins=isolate_resume_plugins,
         reconcile_process_registry=reconcile_process_registry,
         writable_roots=tuple(codex_workspace_roots(terminal_launch_args, cwd)[1]),
         app_server_command=_configured_app_server_command(),

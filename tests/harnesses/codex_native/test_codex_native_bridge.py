@@ -80,6 +80,15 @@ def test_codex_terminal_interactive_requires_thread_and_enabled_composer(
     assert codex_terminal_interactive(bridge_dir, "› Input disabled.") is False
     assert codex_terminal_interactive(bridge_dir, "› Shutting down...") is False
     assert codex_terminal_interactive(bridge_dir, "Codex is starting") is False
+    review = (
+        "Hooks need review\n  1 hook is new or changed.\n\n"
+        "› 1. Review hooks\n  2. Trust all and continue\n"
+        "  3. Continue without trusting (hooks won't run)\n\n  enter confirm · esc skip"
+    )
+    for option in ("1.", "2.", "3."):
+        selected = review.replace("› 1.", "  1.").replace(f"  {option}", f"› {option}")
+        assert not codex_terminal_interactive(bridge_dir, selected)
+    assert codex_terminal_interactive(bridge_dir, f"{review}\n› 1. Draft reply")
 
 
 def test_codex_mcp_config_overrides_isolate_the_bridge_relay(tmp_path: Path) -> None:

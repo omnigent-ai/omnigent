@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 
 from omnigent.harnesses.codex_native.app_server import (
+    _resume_plugin_cache,
     trust_all_codex_hooks,
     trust_codex_router_hooks,
 )
@@ -16,6 +17,7 @@ from tests.harnesses.codex_native.app_server._support import (
     _OUR_COMMAND,
     _USER_COMMAND,
     _batchwrite_calls,
+    _disable_codex_startup_rpc,
     _FakeCodexClient,
     _hook,
     _test_app_server,
@@ -222,6 +224,66 @@ async def test_trust_step_trusts_user_hooks_only_when_trust_all_enabled(
         for write in _batchwrite_calls(client):
             trusted.update(write.params["edits"][0]["value"])
         assert set(trusted) == expected
+
+
+async def test_resume_pins_plugins_only_for_the_lifetime_of_the_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A host update must not invalidate the hook hashes checked before TUI attach."""
+    source = tmp_path / "source"
+    cache = source / "plugins/cache"
+    plugin = Path("example/tools/1.0/hooks/hooks.json")
+    (cache / plugin).parent.mkdir(parents=True)
+    (cache / plugin).write_text("original")
+    monkeypatch.setenv("CODEX_HOME", str(source))
+    _disable_codex_startup_rpc(monkeypatch)
+    home = tmp_path / "codex-home"
+    active = home / "plugins/cache"
+    server = _test_app_server(tmp_path, home, tmp_path / "bridge", tmp_path)
+    server.reconcile_process_registry = False
+    server.trust_all_hooks = True
+    await server.start()
+    try:
+        assert active.samefile(cache)
+    finally:
+        await server.close()
+
+    server.isolate_resume_plugins = True
+    await server.start()
+    try:
+        snapshot = active.resolve()
+        (cache / plugin).write_text("changed")
+        (cache / "new-plugin").mkdir()
+        assert (active / plugin).read_text() == "original"
+        assert not (active / "new-plugin").exists()
+    finally:
+        await server.close()
+    assert not snapshot.exists()
+    assert active.samefile(cache)
+    assert (active / plugin).read_text() == "changed"
+
+
+async def test_resume_copy_failure_leaves_the_shared_cache_intact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A disappearing plugin version must not expose a partially copied cache."""
+    source = tmp_path / "source"
+    shared = source / "plugins/cache"
+    shared.mkdir(parents=True)
+    home = tmp_path / "codex-home"
+    cache = home / "plugins/cache"
+    cache.parent.mkdir(parents=True)
+    cache.symlink_to(shared, target_is_directory=True)
+    monkeypatch.setenv("CODEX_HOME", str(source))
+
+    def interrupted_copy(src: Path, dst: Path, *, symlinks: bool) -> None:
+        dst.mkdir()
+        raise FileNotFoundError("concurrent update")
+
+    monkeypatch.setattr("shutil.copytree", interrupted_copy)
+    async with _resume_plugin_cache(home):
+        assert cache.samefile(shared)
+    assert list(cache.parent.iterdir()) == [cache]
 
 
 async def test_policy_hook_command_runs_python_isolated() -> None:

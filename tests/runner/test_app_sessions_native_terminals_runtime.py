@@ -1000,6 +1000,7 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
 
     assert terminal_view.id == "terminal_codex_main"
     assert app_server.started is True
+    assert build_calls[0]["isolate_resume_plugins"] is True
     expected_codex_home = codex_native_bridge.codex_home_for_bridge_dir(bridge_dir)
     assert app_server.codex_home == expected_codex_home
     # The terminal-reuse check reads the app-server's stop record from this directory.

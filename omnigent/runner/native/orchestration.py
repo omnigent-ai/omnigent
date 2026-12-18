@@ -6346,6 +6346,7 @@ async def _auto_create_codex_terminal(
         # Persist trust for every merged hook so the review finds nothing to
         # review. See trust_all_codex_hooks.
         trust_all_hooks=True,
+        isolate_resume_plugins=launch_config.external_session_id is not None,
         # The host-global background janitor reconciles crash-leftover
         # app-servers. A targeted same-session reap remains synchronous only
         # for the resume path where an old writer can block correctness.
