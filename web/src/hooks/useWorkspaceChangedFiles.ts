@@ -1121,6 +1121,8 @@ interface DirListingPage {
   /** True when the listing was truncated (`has_more`), so a file missing
    * from `files` may simply live past the page limit — absence unproven. */
   truncated: boolean;
+  /** True when kept from an earlier listing while the runner was unavailable. */
+  fromCache?: true;
 }
 
 const FILE_EXISTENCE_SCAN_LIMIT = 10_000;
@@ -1229,6 +1231,7 @@ export function useWorkspaceFileExists(
   trusted = false,
 ): WorkspaceFileExistence {
   const serveable = useWorkspaceServeable(conversationId);
+  const runnerOnline = useSessionRunnerOnline(conversationId);
   const candidate = path && (trusted || looksLikeWorkspaceFilePath(path)) ? path : null;
   // Parent of a root-level file (no slash) is "" — the workspace root
   // listing. For an absolute candidate the parent keeps its leading slash
@@ -1253,13 +1256,14 @@ export function useWorkspaceFileExists(
       // An unavailable runner keeps the last listing's hits, so a verified file stays a
       // link; marked truncated, its misses no longer prove absence.
       const cached = queryClient.getQueryData<DirListingPage | null>(queryKey);
-      return cached ? { ...cached, truncated: true } : null;
+      return cached ? { ...cached, truncated: true, fromCache: true } : null;
     },
     enabled: !!conversationId && parentDir !== null && serveable !== false,
     // Longer TTL than the root/changed-files queries (5s): a referenced file's
     // existence rarely changes mid-conversation, and this fires per inline
-    // path span, so a 30s cache keeps repeated mentions from re-listing.
-    staleTime: 30_000,
+    // path span, so a 30s cache keeps repeated mentions from re-listing. A kept
+    // listing goes stale once the runner is back, so the next check re-lists.
+    staleTime: (q) => (q.state.data?.fromCache && runnerOnline === true ? 0 : 30_000),
   });
   // No candidate = the check was SKIPPED (not path-shaped and untrusted),
   // not run-and-found-nothing — it must never read as "verified absent".
