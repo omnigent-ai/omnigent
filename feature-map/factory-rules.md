@@ -3,13 +3,13 @@
 Factory projects with explicit beta availability show Rules beside Board and
 Summary. Board stays the default. Rules reads existing settings and bounded
 identity/share pages. Only project owners can edit work rules inline under
-**Approvals**.
+**Ticket kinds** and **Approvals**.
 
 ## Sub-features
 
-- `navigation`: `tab=rules` selects Rules. Its five sections are Mandate (the
-  default), Stages, Approvals, Ownership & access, and Advanced. The
-  `rules_section` values are `mandate`, `stages`, `approvals`, `people`, and
+- `navigation`: `tab=rules` selects Rules. Its seven sections are Mandate (the
+  default), Stages, Ticket kinds, Approvals, Agent teams, Ownership & access, and Advanced. The
+  `rules_section` values are `mandate`, `stages`, `kinds`, `approvals`, `team`, `people`, and
   `advanced`; the legacy `tools` value opens Advanced, and absent/unknown values
   select Mandate. There is no Project tools tab. This key is independent of
   Summary's `section`. View and section links push normal browser history and
@@ -21,8 +21,8 @@ identity/share pages. Only project owners can edit work rules inline under
   chat messages and ticket drafts, Summary window and board scroll. Phone ticket overlays
   cover the main view. Rules scroll is retained per project and section.
 - `contents`: Only the selected section is visible. Mandate shows the agent
-  instructions; Stages shows the stages/review stage; Approvals shows
-  configured ticket kinds, start guidance, landing profiles and team routing.
+  instructions; Stages shows the stages/review stage; Ticket kinds shows filing permissions,
+  start guidance and landing profiles. Approvals shows approval rules, reviewers and routing.
   Ownership & access shows the caller's access and permitted sharing details;
   Advanced holds Session defaults: Managers pick Default model and Default effort
   from dropdowns filled from the project agent's model list and its supported
@@ -85,7 +85,7 @@ identity/share pages. Only project owners can edit work rules inline under
 Open an enabled Factory project and select Rules. Choose a section in Rules'
 navigation, or use Copy URL in Ownership & access to share that section. A role's
 **Edit** on the Lead's team card in chat opens that role in Agent teams.
-Under **Approvals**, owners can choose **Edit work rules**. Switch views with an
+Under **Ticket kinds**, owners can choose **Edit work rules**. Switch views with an
 unsent ticket comment or chat message, then return: the open panel and draft remain.
 Use ticket search in the board controls row to return to matching tickets on Board.
 

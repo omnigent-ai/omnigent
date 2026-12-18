@@ -8,6 +8,7 @@ import {
   FileTextIcon,
   ListOrderedIcon,
   Settings2Icon,
+  TagsIcon,
   UsersIcon,
 } from "lucide-react";
 import { Link, useNavigate, useSearchParams } from "@/lib/routing";
@@ -18,6 +19,7 @@ import { FactoryReviewerStatus } from "./FactoryReviewerStatus";
 const sections = [
   { key: "mandate", label: "Mandate", icon: FileTextIcon },
   { key: "stages", label: "Stages", icon: ListOrderedIcon },
+  { key: "kinds", label: "Ticket kinds", icon: TagsIcon },
   { key: "approvals", label: "Approvals", icon: BadgeCheckIcon },
   { key: "team", label: "Agent teams", icon: BotIcon },
   { key: "people", label: "Ownership & access", icon: UsersIcon },

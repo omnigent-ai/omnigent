@@ -27,7 +27,8 @@ import { FactorySessionDefaults } from "./FactorySessionDefaults";
 import { AttentionCount } from "./FactoryAttentionBadges";
 import { pendingProposalsLabel, usePendingMandateProposals } from "./usePendingMandateProposals";
 
-export type RulesSectionKey = "mandate" | "stages" | "approvals" | "team" | "people" | "advanced";
+export type RulesSectionKey =
+  "mandate" | "stages" | "kinds" | "approvals" | "team" | "people" | "advanced";
 
 function denied(error: unknown) {
   return error instanceof ApiError && [401, 403, 404].includes(error.status);
@@ -272,25 +273,8 @@ export function FactoryRulesOverview({
           {settings.review_stage === null && <p>Review stage: None configured</p>}
         </Section>
       </div>
-      <div hidden={selected !== "approvals"} className="space-y-4">
-        <h3 className="text-lg font-medium">Approvals</h3>
-        {work && approvals ? (
-          <Section title="Approval rules">
-            <FactoryApprovalRules
-              key={projectId}
-              projectId={projectId}
-              work={work}
-              rules={approvals}
-              defaults={settings.approval_defaults ?? []}
-              fingerprint={owner ? settings.work_rules_fingerprint : undefined}
-            />
-          </Section>
-        ) : (
-          <p className="text-muted-foreground">
-            Effective sign-off policy: Not available yet. Check the ticket for current requirements.
-          </p>
-        )}
-        <Section title="Ticket kinds and configured work rules">
+      <div hidden={selected !== "kinds"} className="space-y-4">
+        <Section title="Ticket kinds">
           <p className="text-muted-foreground">
             Configured values only. This view does not calculate filing permissions, landing
             decisions or the effective sign-off policy for a ticket.
@@ -301,7 +285,7 @@ export function FactoryRulesOverview({
               projectId={projectId}
               rules={work}
               unified={approvals !== undefined}
-              active={active && selected === "approvals"}
+              active={active && selected === "kinds"}
             />
           )}
           {!work ? (
@@ -340,6 +324,25 @@ export function FactoryRulesOverview({
             ))
           )}
         </Section>
+      </div>
+      <div hidden={selected !== "approvals"} className="space-y-4">
+        <h3 className="text-lg font-medium">Approvals</h3>
+        {work && approvals ? (
+          <Section title="Approval rules">
+            <FactoryApprovalRules
+              key={projectId}
+              projectId={projectId}
+              work={work}
+              rules={approvals}
+              defaults={settings.approval_defaults ?? []}
+              fingerprint={owner ? settings.work_rules_fingerprint : undefined}
+            />
+          </Section>
+        ) : (
+          <p className="text-muted-foreground">
+            Effective sign-off policy: Not available yet. Check the ticket for current requirements.
+          </p>
+        )}
         <Section
           title="Reviewers, roles and routing"
           edit={manage ? { label: "Edit team and routing", open: onTeam } : undefined}
