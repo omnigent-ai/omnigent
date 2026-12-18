@@ -330,7 +330,15 @@ def source_permission_mode(source: Conversation) -> str | None:
     for harness in PERMISSION_LAUNCH_ARGS:
         if mode := _launch_permission_mode(source, harness):
             return mode
-    # Partial or custom Codex settings still represent an explicit choice.
+    from omnigent.harnesses.codex_native.launch_args import codex_config_profile
+
+    # Partial or custom Codex settings, a file profile included, still represent an
+    # explicit choice.
+    try:
+        if codex_config_profile(source.terminal_launch_args) is not None:
+            return "custom"
+    except ValueError:
+        return "custom"
     return "custom" if _codex_permission_settings(source.terminal_launch_args) != {} else None
 
 

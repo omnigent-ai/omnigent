@@ -5044,6 +5044,8 @@ async def test_factory_agent_interprets_profile_arguments_for_the_targets_harnes
         ("auto", "named"),
         ("sdk-named", "bundle"),
         ("approve-for-me", "json"),
+        ("codex-profile", "json"),
+        ("codex-profile", "named"),
         *[
             (parent, path)
             for parent in ("codex-wrapper", "codex-override", "claude-wrapper", "claude-override")
@@ -5072,7 +5074,7 @@ async def test_factory_child_keeps_default_when_parent_mode_is_not_inherited(
         child_harness = "codex-native"
     elif mode in ("role-auto", "auto", "sdk-named"):
         native_parent = CLAUDE_NATIVE_CODING_AGENT
-    elif mode == "approve-for-me":
+    elif mode in ("approve-for-me", "codex-profile"):
         native_parent = CODEX_NATIVE_CODING_AGENT
         child_harness = "codex-native"
     if mode == "sdk-named":
@@ -5097,6 +5099,9 @@ async def test_factory_child_keeps_default_when_parent_mode_is_not_inherited(
             launch_args = PERMISSION_LAUNCH_ARGS["claude-native"]["auto"]
         elif mode == "approve-for-me":
             launch_args = PERMISSION_LAUNCH_ARGS["codex-native"][mode]
+        elif mode == "codex-profile":
+            # A file profile can hold any policy, so it is an explicit choice no preset names.
+            launch_args = ["--profile", "restricted"]
     elif mode == "read-only":
         parent_agent_id = await _upload_native_worker(client)
         launch_args = PERMISSION_LAUNCH_ARGS["codex-native"][mode]
