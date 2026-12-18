@@ -161,17 +161,17 @@ def material_approval_change(
         state = load_approval_state(event, fingerprint=before)
     except (ValueError, KeyError) as exc:
         raise _conflict("The stored approval state is unreadable") from exc
-    if state.material_fingerprint != before:
-        raise _conflict("Approval context is inconsistent; ask the owner to repair it")
+    stored_state = state
+    state = state.material_changed(before)
     updates = {
         field: getattr(change, field)
         for field in ("title", "description", "owner_id", "labels")
         if getattr(change, field) is not None
     }
     after = material_ticket_fingerprint(replace(ticket, **updates))
-    if before == after:
-        return change
     state = state.material_changed(after)
+    if state is stored_state:
+        return change
     event_change = approval_state_change(state, operation={"action": "material_change"})
     return replace(change, events=(*change.events, event_change))
 
@@ -208,11 +208,12 @@ def ticket_approval_action(
             current = replace(caller, project=project, level=min(level or 0, caller.level))
             tickets.require_level(current, LEVEL_READ)
             try:
-                state = load_approval_state(event, fingerprint=material_ticket_fingerprint(ticket))
+                fingerprint = material_ticket_fingerprint(ticket)
+                state = load_approval_state(event, fingerprint=fingerprint).material_changed(
+                    fingerprint
+                )
             except (ValueError, KeyError) as exc:
                 raise _conflict("The stored approval state is unreadable") from exc
-            if state.material_fingerprint != material_ticket_fingerprint(ticket):
-                raise _conflict("Approval context is inconsistent; ask the owner to repair it")
             return _view(factory, current, ticket, state, event, session)
 
         result = factory.tickets.read_approval_context(caller.project.id, ticket_id, read=read)
@@ -251,15 +252,13 @@ def ticket_approval_action(
         tickets.require_level(current, required_level)
         rules = _rules(project)
         try:
-            state = load_approval_state(event, fingerprint=material_ticket_fingerprint(ticket))
+            fingerprint = material_ticket_fingerprint(ticket)
+            stored_state = load_approval_state(event, fingerprint=fingerprint)
+            state = stored_state.material_changed(fingerprint)
         except (ValueError, KeyError) as exc:
             raise _conflict("The stored approval state is unreadable") from exc
         if {grant.signer_id for grant in state.grants} - signer_ids:
             raise _conflict("Approval signers changed; reload before continuing")
-        if state.material_fingerprint != material_ticket_fingerprint(ticket):
-            raise _conflict(
-                "Approval context is inconsistent; reload or ask the owner to repair it"
-            )
         view = _view(factory, current, ticket, state, event, session)
         if snapshot != view["snapshot"]:
             raise _conflict("The ticket or approval policy changed; reload before continuing")
@@ -377,7 +376,7 @@ def ticket_approval_action(
             changed_state = state.register_target(
                 target_id or "", target_name or "", revision or ""
             )
-            if changed_state is state:
+            if changed_state is state and state is stored_state:
                 response.update(view)
                 return TicketChange()
             state = changed_state
