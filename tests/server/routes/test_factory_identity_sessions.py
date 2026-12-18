@@ -3477,14 +3477,28 @@ async def test_no_sub_agent_that_skips_approval_runs_as_an_identity(
         assert refused.status_code == 400 and "launch args" in refused.text, refused.text
     assert {row.id for row in conversations.list_conversations(limit=100).data} == before
     if parent == NATIVE_PARENT_AGENT_ID:
+        from omnigent.server.routes._sessions import orchestration
+
+        snapshot = orchestration._get_session_snapshot
+        creation_agent_reads = []
+
+        async def capture_creation_agent_reads(*args: Any, **kwargs: Any) -> Any:
+            # Count creation before response enrichment reads the agent again.
+            creation_agent_reads.append(sum("FROM agents" in sql for sql in statements))
+            return await snapshot(*args, **kwargs)
+
+        monkeypatch.setattr(orchestration, "_get_session_snapshot", capture_creation_agent_reads)
         ordinary = _agent_in(db_uri, project_id, agent_id=parent)
+        named = _agent_in(db_uri, project_id, agent_id=parent, sub_agent_name="default_native")
         read_only = PERMISSION_LAUNCH_ARGS["codex-native"]["read-only"]
         manual = PERMISSION_LAUNCH_ARGS["codex-native"]["ask-for-approval"]
-        for features, name, expected, expected_count in (
-            ("factory", "read_only", read_only, 34),
-            ("", "read_only", read_only, 34),
-            ("", "default_native", ["--dangerously-bypass-approvals-and-sandbox"], 34),
-            ("factory", "default_native", manual, 36),
+        automatic = PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"]
+        for features, name, expected, expected_count, source in (
+            ("factory", "read_only", read_only, 34, ordinary),
+            ("", "read_only", read_only, 34, ordinary),
+            ("", "default_native", ["--dangerously-bypass-approvals-and-sandbox"], 34, ordinary),
+            ("factory", "default_native", manual, 36, ordinary),
+            ("factory", "default_native", automatic, 36, named),
         ):
             client._transport.app.state.feature_flags = resolve_feature_flags(
                 {"OMNIGENT_FEATURES": features}
@@ -3494,7 +3508,7 @@ async def test_no_sub_agent_that_skips_approval_runs_as_an_identity(
                     "/v1/sessions",
                     json={
                         "agent_id": parent,
-                        "parent_session_id": ordinary[ORCHESTRATION_SOURCE_HEADER],
+                        "parent_session_id": source[ORCHESTRATION_SOURCE_HEADER],
                         "sub_agent_name": name,
                     },
                     headers=HEADERS,
@@ -3504,6 +3518,8 @@ async def test_no_sub_agent_that_skips_approval_runs_as_an_identity(
             assert saved is not None
             assert saved.terminal_launch_args == expected
             assert _application_statement_count(statements) == expected_count
+            if source is named:
+                assert creation_agent_reads[-1] == 1
 
     # The SDK role's explicit default is absent from native labels and launch args.
     native_child = await client.post(
@@ -5019,6 +5035,7 @@ async def test_factory_agent_interprets_profile_arguments_for_the_targets_harnes
         ("claude-auto", "named"),
         ("role-auto", "json"),
         ("auto", "named"),
+        ("sdk-named", "bundle"),
         ("approve-for-me", "json"),
         *[
             (parent, path)
@@ -5046,12 +5063,24 @@ async def test_factory_child_keeps_default_when_parent_mode_is_not_inherited(
     elif mode in ("claude-wrapper", "claude-override", "claude-auto"):
         native_parent = CLAUDE_NATIVE_CODING_AGENT
         child_harness = "codex-native"
-    elif mode in ("role-auto", "auto"):
+    elif mode in ("role-auto", "auto", "sdk-named"):
         native_parent = CLAUDE_NATIVE_CODING_AGENT
     elif mode == "approve-for-me":
         native_parent = CODEX_NATIVE_CODING_AGENT
         child_harness = "codex-native"
-    if native_parent is not None:
+    if mode == "sdk-named":
+        bundle = bundle_files(
+            {
+                "config.yaml": _spec("native-parent", "harness: claude-native", ("sdk_parent",)),
+                "agents/sdk_parent/config.yaml": (
+                    b"spec_version: 1\nname: sdk_parent\nexecutor:\n  type: claude_sdk\n"
+                ),
+            }
+        )
+        uploaded = await post_session_bundle(client.post, "/v1/sessions", bundle)
+        assert uploaded.status_code == 201, uploaded.text
+        parent_agent_id = uploaded.json()["agent_id"]
+    elif native_parent is not None:
         parent_agent_id = await _upload_native_worker(
             client,
             harness=native_parent.harness,
@@ -5092,9 +5121,13 @@ async def test_factory_child_keeps_default_when_parent_mode_is_not_inherited(
             == CLAUDE_NATIVE_CODING_AGENT.wrapper_label
         )
     else:
-        parent = _agent_in(db_uri, project_id, agent_id=parent_agent_id, launch_args=launch_args)[
-            ORCHESTRATION_SOURCE_HEADER
-        ]
+        parent = _agent_in(
+            db_uri,
+            project_id,
+            agent_id=parent_agent_id,
+            launch_args=launch_args,
+            sub_agent_name="sdk_parent" if mode == "sdk-named" else None,
+        )[ORCHESTRATION_SOURCE_HEADER]
     store = SqlAlchemyConversationStore(db_uri)
     if native_parent is not None:
         store.set_labels(parent, native_parent.presentation_labels)

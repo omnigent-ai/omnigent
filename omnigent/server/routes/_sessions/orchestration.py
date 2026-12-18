@@ -14350,9 +14350,27 @@ def _factory_worker_launch_args(
     if match == "needs-spec" and source is not None:
         if source_agent is None and agent_store is None:
             return fallback
-        source_harness = _resolve_harness(
-            source, agent=source_agent, agent_store=agent_store, agent_cache=agent_cache
-        )
+        if source.sub_agent_name:
+            if source_agent is None and agent_store is not None and source.agent_id is not None:
+                source_agent = agent_store.get(source.agent_id)
+            source_spec = (
+                _resolve_subagent_spec(
+                    agent=source_agent,
+                    sub_agent_name=source.sub_agent_name,
+                    agent_cache=agent_cache,
+                )
+                if source_agent is not None
+                else None
+            )
+            source_harness = (
+                resolve_launch_harness(source_agent, source.harness_override, source_spec)
+                if source_agent is not None and source_spec is not None
+                else None
+            )
+        else:
+            source_harness = _resolve_harness(
+                source, agent=source_agent, agent_store=agent_store, agent_cache=agent_cache
+            )
         match = _factory_parent_harness_match(source, harness, spec_harness=source_harness)
     return default if match == "match" else fallback
 
@@ -15379,6 +15397,13 @@ async def _create_session_from_existing_agent(
 
     # Apply only to new roles and workers. A continuation keeps its source's mode.
     worker_source = _parent_for_routing or created_by
+    worker_source_spec = None
+    if worker_source is not None and worker_source.agent_id == agent.id:
+        worker_source_spec = root_spec
+        if worker_source.sub_agent_name and root_spec is not None:
+            from omnigent.runtime.workflow import _find_spec_by_name
+
+            worker_source_spec = _find_spec_by_name(root_spec, worker_source.sub_agent_name)
     if (
         continuation is None
         and (project_identity_id is not None or worker_source is not None)
@@ -15399,12 +15424,12 @@ async def _create_session_from_existing_agent(
             ),
             agent_store=agent_store,
             agent_cache=agent_cache,
+            source_agent=(
+                agent if worker_source is not None and worker_source.agent_id == agent.id else None
+            ),
             source_harness=(
-                _spec_harness(root_spec)
-                if worker_source is not None
-                and worker_source.agent_id == agent.id
-                and worker_source.sub_agent_name is None
-                and root_spec is not None
+                resolve_launch_harness(agent, worker_source.harness_override, worker_source_spec)
+                if worker_source is not None and worker_source_spec is not None
                 else None
             ),
         )
