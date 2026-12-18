@@ -7866,8 +7866,13 @@ async def attach_local_terminal(
             done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             for task in pending:
                 task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
+            # A terminal probe can consume cancellation during TCP connect and resume polling.
+            # Bound cleanup and cancel any survivors again without delaying reconnect.
+            cleanup = asyncio.gather(*pending, return_exceptions=True)
+            await asyncio.wait({cleanup}, timeout=_CLAUDE_ATTACH_WS_CLOSE_TIMEOUT_S)
+            if not cleanup.done():
+                for task in pending:
+                    task.cancel()
             for task in done:
                 task.result()
         finally:
