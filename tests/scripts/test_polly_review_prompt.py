@@ -151,6 +151,8 @@ def test_prompt_references_readable_guidance_from_checkout(
         "correctness-only modifications to existing jobs",
         "one-shot per-request tasks tied to and joined with the request or its teardown",
         "client-side and CI jobs under this rule",
+        "doesn't free the loop, because it holds the GIL for the whole call;",
+        "the fix is to parse or encode less, and an offload alone doesn't clear it.",
         "Never suggest a rate limit, a throttle, a longer interval or a smaller workload.",
     ):
         assert phrase in normalized

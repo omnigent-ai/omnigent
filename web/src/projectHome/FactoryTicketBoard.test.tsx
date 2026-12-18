@@ -1,10 +1,22 @@
 // Ticket board journeys guard permissions, live updates, editing and responsive panel navigation.
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { toast } from "sonner";
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { chooseSummaryWindow } from "@/test/summaryWindow";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { fetchConversationById } from "@/hooks/useOpenSessionRow";
+import { sessionRowsPage } from "@/lib/sidebarData";
+import { wireListRow } from "@/test/sessionListWire";
+import { QueryClient, QueryClientProvider, QueryObserver } from "@tanstack/react-query";
 import { Link, MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import type * as IdentityModule from "@/lib/identity";
 import type * as NewChatDialogModule from "@/shell/NewChatDialog";
@@ -21,6 +33,7 @@ import {
   factorySharesKey,
   type FactorySettings,
   type FactorySpend,
+  type FactoryWorkRules,
   type TicketGroupLane,
 } from "@/lib/factoryApi";
 import { useProjectFolderMenu } from "@/shell/Sidebar";
@@ -49,7 +62,12 @@ import { useProjectToolsColumnStore } from "./FactoryProjectToolsRail";
 import { resetSharedWidthStoreForTesting } from "@/hooks/useResizablePanel";
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
 import { readPanelSizePreference } from "@/lib/panelSizePreferences";
-import { projectTicketChatSearch } from "./projectHomeNavigation";
+import { projectLeadLandingPath, projectTicketChatSearch } from "./projectHomeNavigation";
+import { useStartFactoryLead } from "./useFactoryLead";
+import { FactorySessionIdentity } from "./FactorySessionIdentity";
+import { resetSetupRunsForTesting } from "./FactorySetupProject";
+import { conversationRegistry } from "@/store/conversationRegistry";
+import { useChatStore } from "@/store/chatStore";
 import { SIGNED_OUT_DRAFT_OWNER } from "@/lib/workspaceDraftOwner";
 import { dropFactoryDrafts } from "./factoryTicketDrafts";
 import {
@@ -85,14 +103,17 @@ vi.mock("@/projectHome/ProjectSessionPanel", () => ({
   ProjectSessionPanel: ({
     sessionId,
     panelTitle,
+    notice,
     onClose,
   }: {
     sessionId: string;
     panelTitle?: string;
+    notice?: ReactNode;
     onClose: () => void;
   }) => (
     <section data-testid="project-session-panel">
       {panelTitle ?? `Chat with ${sessionId}`}
+      {notice && <div data-testid="project-session-panel-notice">{notice}</div>}
       <textarea aria-label="Message" />
       <Link to={`/c/${sessionId}`} aria-label="Open full session">
         Expand
@@ -199,6 +220,7 @@ function serve({
     path: string,
     body: unknown,
     url: URL,
+    headers: Headers,
   ) => Reply | undefined | Promise<Reply | undefined>;
 }): Recorded[] {
   const recorded: Recorded[] = [];
@@ -218,9 +240,14 @@ function serve({
     max_concurrent_helpers: 10,
   };
   const list = (data: unknown[]) => ({ object: "list", data, next_cursor: null });
-  async function answer(method: string, url: URL, body: unknown): Promise<Reply> {
+  async function answer(
+    method: string,
+    url: URL,
+    body: unknown,
+    headers?: HeadersInit,
+  ): Promise<Reply> {
     const path = url.pathname;
-    const fromOverride = await override?.(method, path, body, url);
+    const fromOverride = await override?.(method, path, body, url, new Headers(headers));
     if (fromOverride) return fromOverride;
     if (path === "/v1/me") return [200, { user_id: "owner@example.com" }];
     const project = `/v1/projects/${PROJECT_ID}`;
@@ -311,7 +338,7 @@ function serve({
             ? init.body
             : undefined;
       recorded.push({ method, path: `${url.pathname}${url.search}`, body });
-      const [status, reply, headers] = await answer(method, url, body);
+      const [status, reply, headers] = await answer(method, url, body, init?.headers);
       if (reply instanceof Response) return reply;
       return new Response(JSON.stringify(reply), {
         status,
@@ -406,6 +433,7 @@ function renderHome(
     serverInfo?: Partial<ServerInfo>;
     basename?: string;
     sideChat?: boolean;
+    fullSession?: ReactNode;
     reactStrictMode?: boolean;
   } = {},
 ) {
@@ -444,7 +472,10 @@ function renderHome(
                 }
               />
               <Route path="/elsewhere" element={<p>Elsewhere</p>} />
-              <Route path="/c/:sessionId" element={<p>Full session page</p>} />
+              <Route
+                path="/c/:sessionId"
+                element={options.fullSession ?? <p>Full session page</p>}
+              />
             </Routes>
             <LocationProbe sideChat={options.sideChat} />
           </MemoryRouter>
@@ -1524,10 +1555,8 @@ describe("Factory ticket label picker", () => {
         key: "assignee",
         value: storedValue,
       });
-      await user.click(screen.getByRole("option", { name: "+ New label" }));
       const key = screen.getByRole("textbox", { name: "Key" });
       const value = screen.getByRole("textbox", { name: "Value" });
-      expect(key).toHaveFocus();
       expect(screen.getByRole("button", { name: "Add" })).toBeDisabled();
       await user.type(key, "owner");
       await user.type(value, "payments{Enter}");
@@ -1537,9 +1566,9 @@ describe("Factory ticket label picker", () => {
       release?.();
       await within(panel).findByText("owner: payments");
       expect(value).toHaveValue("payments team");
-      await user.click(screen.getByRole("button", { name: "Cancel" }));
-      await user.click(screen.getByRole("option", { name: "+ New label" }));
-      await user.type(screen.getByRole("textbox", { name: "Key" }), "priority");
+      await user.clear(key);
+      await user.clear(value);
+      await user.type(key, "priority");
       expect(screen.getByText("Replaces priority: soon")).toBeInTheDocument();
       await user.type(screen.getByRole("textbox", { name: "Value" }), "later");
       await user.click(screen.getByRole("button", { name: "Add" }));
@@ -1559,7 +1588,7 @@ describe("Factory ticket label picker", () => {
     },
   );
 
-  it("moves between rows with arrows, toggles with Space and Enter, and cancels before closing", async () => {
+  it("moves between label rows with arrows, toggles with Space and Enter, and closes on Escape", async () => {
     const user = userEvent.setup();
     let labels = [
       { key: "review-owner", value: "" },
@@ -1584,19 +1613,15 @@ describe("Factory ticket label picker", () => {
     await within(panel).findByText("review-owner");
     const trigger = within(panel).getByRole("button", { name: "Add or remove labels" });
     await user.click(trigger);
+    await user.tab();
+    await user.tab();
     await user.keyboard("{ArrowDown} ");
     const owner = screen.getByRole("option", { name: "owner" });
     await waitFor(() => expect(owner).toHaveAttribute("aria-checked", "false"));
     await user.keyboard("{Enter}");
     await waitFor(() => expect(owner).toHaveAttribute("aria-checked", "true"));
-    await user.keyboard("{ArrowDown}{Enter}");
-    expect(screen.getByRole("textbox", { name: "Key" })).toHaveFocus();
-    await user.keyboard("{Escape}");
-    expect(screen.queryByRole("textbox", { name: "Key" })).toBeNull();
-    expect(screen.getByRole("option", { name: "+ New label" })).toHaveFocus();
-    await user.keyboard("{ArrowUp}{ArrowUp}");
+    await user.keyboard("{ArrowUp}");
     expect(screen.getByRole("option", { name: "review-owner" })).toHaveFocus();
-    await user.keyboard("{ArrowDown}{ArrowDown} ");
     await user.type(screen.getByRole("textbox", { name: "Key" }), "context{Enter}");
     await within(panel).findByText("context");
     expect(recorded.filter((request) => request.method === "PATCH").map((r) => r.body)).toEqual([
@@ -5760,7 +5785,748 @@ function serveRoster(...roles: Record<string, unknown>[]) {
       : undefined;
 }
 
+/** Answers the project's identities with just the Lead, whose session is *sessionId*. */
+function serveLeadSession(sessionId: string | null) {
+  const lead = rosterIdentity({
+    id: "orchestrator",
+    name: "Lead",
+    is_lead: true,
+    active_session_id: sessionId,
+    router: true,
+  });
+  return (_method: string, path: string): Reply | undefined =>
+    path === `/v1/projects/${PROJECT_ID}/identities`
+      ? [200, { object: "list", data: [lead], next_cursor: null, router_identity_id: null }]
+      : undefined;
+}
+
+describe("Set up my project", () => {
+  const chat = useChatStore.getState();
+  const send = vi.fn().mockResolvedValue(undefined);
+  const sendSlashCommand = vi.fn().mockResolvedValue(undefined);
+  beforeEach(() => {
+    send.mockClear();
+    sendSlashCommand.mockClear();
+    useChatStore.setState({ send, sendSlashCommand });
+    resetSetupRunsForTesting();
+  });
+  afterEach(() => {
+    useChatStore.setState({ send: chat.send, sendSlashCommand: chat.sendSlashCommand });
+    conversationRegistry.clear();
+  });
+
+  /** The Lead's session on a host and workspace, offering *skills* to its chat. */
+  function serveLeadChat(skills: string[], harness = "claude-sdk") {
+    return (_method: string, path: string): Reply | undefined => {
+      if (path === "/v1/sessions/lead-1")
+        return [
+          200,
+          {
+            id: "lead-1",
+            agent_id: "agent-lead",
+            host_id: "host-1",
+            workspace: "/work/payments",
+            harness,
+            project_id: PROJECT_ID,
+            labels: { "omnigent.project_identity_id": "orchestrator" },
+            created_at: 1,
+          },
+        ];
+      if (path === "/v1/skills")
+        return [200, { skills: skills.map((name) => ({ name, description: "" })) }];
+      return undefined;
+    };
+  }
+
+  it("lets the owner ask the Lead for an explanation or, with beta, team setup in the empty chat", async () => {
+    const roster = serveRoster();
+    const leadChat = serveLeadChat(["setup-project"]);
+    serve({
+      owned: true,
+      level: LEVEL_MANAGE,
+      betaAvailable: false,
+      override: (method, path) => roster(method, path) ?? leadChat(method, path),
+    });
+    conversationRegistry.acquire("lead-1");
+    const client = renderHome(true, "/c/lead-1", {
+      fullSession: (
+        <FactorySessionIdentity sessionId="lead-1" canGreetOwner>
+          Empty chat
+        </FactorySessionIdentity>
+      ),
+    });
+    const explain = "Explain how Factories work";
+    const setup = "Help me set up my team";
+    const button = await screen.findByRole("button", { name: explain });
+    expect(screen.queryByText(setup)).toBeNull();
+    expect(send).not.toHaveBeenCalled();
+    expect(sendSlashCommand).not.toHaveBeenCalled();
+    fireEvent.click(button);
+    expect(button).toBeDisabled();
+    expect(send).toHaveBeenCalledExactlyOnceWith(explain, "agent-lead", undefined, {
+      pinnedConversationId: "lead-1",
+      external: true,
+    });
+    client.setQueryData<FactorySettings>(
+      factoryKeys.settings(PROJECT_ID),
+      (settings) => settings && { ...settings, beta_available: true },
+    );
+    fireEvent.click(await screen.findByRole("button", { name: setup }));
+    await waitFor(() =>
+      expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith("setup-project", "", "agent-lead", {
+        pinnedConversationId: "lead-1",
+      }),
+    );
+  });
+
+  it.each([
+    ["the owner", true, LEVEL_EDIT, true, "", [], true],
+    ["a Manager", false, LEVEL_MANAGE, true, "", [], true],
+    ["an Editor", false, LEVEL_EDIT, true, "", [], false],
+    ["a project with a mandate", true, LEVEL_EDIT, true, "Ship the board.", [], false],
+    ["a team with a role", true, LEVEL_EDIT, true, "", [{ id: "builder", name: "Builder" }], false],
+    ["a project without the beta", true, LEVEL_EDIT, false, "", [], false],
+    ["a project with a mandate proposal waiting", true, LEVEL_EDIT, true, "", [], false],
+  ] as const)(
+    "shows it to %s only while the project needs setup",
+    async (_case, owned, level, betaAvailable, mandate, roles, shown) => {
+      const roster = serveRoster(...roles);
+      const proposals = _case.includes("proposal")
+        ? [{ id: "p1", text: "Ship daily.", source_session_id: "lead-1", updated_at: 1 }]
+        : [];
+      serve({
+        owned,
+        level,
+        betaAvailable,
+        extraSettings: () => ({ mandate }),
+        override: (method, path) => {
+          if (method === "GET" && path === `/v1/projects/${PROJECT_ID}/factory/mandate-proposals`)
+            return [200, { items: proposals, next_cursor: null }];
+          return roster(method, path);
+        },
+      });
+      renderHome(true);
+
+      // The Lead's rail button means the roster has loaded.
+      await screen.findByRole("button", { name: "Lead chat" });
+      await waitFor(() =>
+        expect(screen.queryByRole("button", { name: "Set up my project" }) !== null).toBe(shown),
+      );
+    },
+  );
+
+  it.each([
+    ["a skill invocation when the session offers it", ["setup-project"], "claude-sdk", "skill"],
+    ["the text when the session doesn't offer it yet", [], "claude-sdk", "text"],
+    [
+      "the text to a native terminal, which reads it itself",
+      ["setup-project"],
+      "claude-native",
+      "text",
+    ],
+  ] as const)("sends %s and opens the Lead's chat", async (_case, skills, harness, sent) => {
+    const roster = serveRoster();
+    const leadChat = serveLeadChat([...skills], harness);
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      betaAvailable: true,
+      override: (method, path) => roster(method, path) ?? leadChat(method, path),
+    });
+    renderHome(true);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Set up my project" }));
+    expect(await screen.findByRole("complementary", { name: "Lead chat" })).toBeVisible();
+    const pinned = { pinnedConversationId: "lead-1" };
+    if (sent === "skill") {
+      await waitFor(() =>
+        expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith(
+          "setup-project",
+          "",
+          "agent-lead",
+          pinned,
+        ),
+      );
+      expect(send).not.toHaveBeenCalled();
+    } else {
+      await waitFor(() =>
+        // Not the composer's own message, so its retry state stays as it is.
+        expect(send).toHaveBeenCalledExactlyOnceWith("/setup-project", "agent-lead", undefined, {
+          ...pinned,
+          external: true,
+        }),
+      );
+      expect(sendSlashCommand).not.toHaveBeenCalled();
+    }
+    // The prompt has done its job, so it doesn't offer a second run.
+    expect(screen.queryByRole("region", { name: "Set up this project" })).toBeNull();
+  });
+
+  it("keeps the prompt and sends nothing when the Lead can't start", async () => {
+    const error = vi.spyOn(toast, "error");
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      betaAvailable: true,
+      override: (method, path) =>
+        method === "POST" && path === `/v1/projects/${PROJECT_ID}/identities/orchestrator/session`
+          ? [
+              409,
+              {
+                error: {
+                  code: "factory_role_agent_required",
+                  message: "Connect a host to start the Lead",
+                },
+              },
+            ]
+          : serveLeadSession(null)(method, path),
+    });
+    renderHome(true);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Set up my project" }));
+    expect(await screen.findByRole("tabpanel", { name: "Team" })).toBeVisible();
+    expect(error).toHaveBeenCalledWith("Connect a host to start the Lead", expect.anything());
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /Set up my project/ })).toBeEnabled(),
+    );
+    expect(send).not.toHaveBeenCalled();
+    expect(sendSlashCommand).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["the Lead's session can't be read", 500, 200],
+    ["its skills can't be read", 200, 500],
+  ] as const)(
+    "says so and lets the viewer retry when %s",
+    async (_case, sessionStatus, skillsStatus) => {
+      const error = vi.spyOn(toast, "error");
+      const roster = serveRoster();
+      const leadChat = serveLeadChat(["setup-project"]);
+      serve({
+        owned: true,
+        level: LEVEL_EDIT,
+        betaAvailable: true,
+        override: (method, path) => {
+          if (path === "/v1/sessions/lead-1" && sessionStatus !== 200)
+            return [sessionStatus, { error: { code: "internal", message: "Unavailable" } }];
+          if (path === "/v1/skills" && skillsStatus !== 200)
+            return [skillsStatus, { error: { code: "internal", message: "Unavailable" } }];
+          return roster(method, path) ?? leadChat(method, path);
+        },
+      });
+      renderHome(true);
+
+      fireEvent.click(await screen.findByRole("button", { name: "Set up my project" }));
+      await waitFor(() =>
+        expect(error).toHaveBeenCalledWith("Couldn’t send /setup-project to the Lead. Try again."),
+      );
+      expect(screen.getByRole("button", { name: /Set up my project/ })).toBeEnabled();
+      // A failed read never falls back to sending the command as text.
+      expect(send).not.toHaveBeenCalled();
+      expect(sendSlashCommand).not.toHaveBeenCalled();
+    },
+  );
+
+  it("still sends after the viewer opens another view while the Lead starts", async () => {
+    let leadSession: string | null = null;
+    let finishStart: (() => void) | undefined;
+    const leadChat = serveLeadChat(["setup-project"]);
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      betaAvailable: true,
+      override: (method, path) => {
+        if (
+          method === "POST" &&
+          path === `/v1/projects/${PROJECT_ID}/identities/orchestrator/session`
+        )
+          return new Promise<Reply>((resolve) => {
+            finishStart = () => {
+              leadSession = "lead-1";
+              resolve([200, { session_id: "lead-1", started: true }]);
+            };
+          });
+        return serveLeadSession(leadSession)(method, path) ?? leadChat(method, path);
+      },
+    });
+    renderHome(true);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Set up my project" }));
+    await waitFor(() => expect(finishStart).toBeTypeOf("function"));
+    fireEvent.click(screen.getByRole("link", { name: "Summary" }));
+    await act(async () => finishStart!());
+
+    await waitFor(() =>
+      expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith("setup-project", "", "agent-lead", {
+        pinnedConversationId: "lead-1",
+      }),
+    );
+    // The view the viewer chose stays; the Lead's chat doesn't replace it.
+    expect(screen.getByTestId("location")).toHaveTextContent("tab=summary");
+    expect(screen.getByTestId("location")).not.toHaveTextContent("lead=open");
+    expect(screen.queryByRole("complementary", { name: "Lead chat" })).toBeNull();
+  });
+
+  it("sends to the session a fresh roster read names, not a replaced one cached earlier", async () => {
+    let leadSession: string | null = null;
+    let starts = 0;
+    const leadChat = serveLeadChat(["setup-project"]);
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      betaAvailable: true,
+      override: (method, path) => {
+        if (
+          method === "POST" &&
+          path === `/v1/projects/${PROJECT_ID}/identities/orchestrator/session`
+        ) {
+          starts += 1;
+          leadSession = "lead-1";
+          return [200, { identity_id: "orchestrator", session_id: "lead-1", created: true }];
+        }
+        return serveLeadSession(leadSession)(method, path) ?? leadChat(method, path);
+      },
+    });
+    // The board read the roster while the Lead's old session still existed.
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: 60_000 } },
+    });
+    const cached = serveLeadSession("lead-old")("GET", `/v1/projects/${PROJECT_ID}/identities`)!;
+    client.setQueryData(factoryKeys.identities(PROJECT_ID), cached[1]);
+    renderHome(true, "/projects/Payments", { client });
+
+    fireEvent.click(await screen.findByRole("button", { name: "Set up my project" }));
+    expect(await screen.findByRole("complementary", { name: "Lead chat" })).toBeVisible();
+    await waitFor(() =>
+      expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith("setup-project", "", "agent-lead", {
+        pinnedConversationId: "lead-1",
+      }),
+    );
+    expect(starts).toBe(1);
+    expect(screen.getByTestId("location")).toHaveTextContent("session=lead-1");
+  });
+
+  it("moves into the Lead's chat while it's open, and sends from there", async () => {
+    const roster = serveRoster();
+    const leadChat = serveLeadChat(["setup-project"]);
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      betaAvailable: true,
+      override: (method, path) => roster(method, path) ?? leadChat(method, path),
+    });
+    // The Lead's chat has loaded an empty transcript, as a new project's does.
+    conversationRegistry.acquire("lead-1");
+    renderHome(true, "/projects/Payments?session=lead-1");
+
+    const leadChatPanel = await screen.findByTestId("project-session-panel");
+    const prompt = await within(leadChatPanel).findByRole("region", {
+      name: "Set up this project",
+    });
+    // One prompt at a time: the board's moved into the chat.
+    expect(screen.getAllByRole("region", { name: "Set up this project" })).toHaveLength(1);
+    fireEvent.click(within(prompt).getByRole("button", { name: "Set up my project" }));
+
+    await waitFor(() =>
+      expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith("setup-project", "", "agent-lead", {
+        pinnedConversationId: "lead-1",
+      }),
+    );
+    expect(screen.queryByRole("region", { name: "Set up this project" })).toBeNull();
+    // Sent once, it doesn't come back above the board when the chat closes.
+    fireEvent.click(screen.getByRole("button", { name: "Lead chat" }));
+    await waitFor(() => expect(screen.queryByTestId("project-session-panel")).toBeNull());
+    expect(screen.queryByRole("region", { name: "Set up this project" })).toBeNull();
+  });
+
+  it.each([
+    ["a project with a mandate", "Ship the board.", []],
+    ["a project with a mandate proposal waiting", "", [{ id: "p1", text: "Ship daily." }]],
+  ] as const)("passes the Lead's chat no notice for %s", async (_case, mandate, proposals) => {
+    const roster = serveRoster();
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      betaAvailable: true,
+      extraSettings: () => ({ mandate }),
+      override: (method, path) =>
+        method === "GET" && path === `/v1/projects/${PROJECT_ID}/factory/mandate-proposals`
+          ? [
+              200,
+              {
+                items: proposals.map((item) => ({
+                  ...item,
+                  source_session_id: null,
+                  updated_at: 1,
+                })),
+                next_cursor: null,
+              },
+            ]
+          : roster(method, path),
+    });
+    renderHome(true, "/projects/Payments?session=lead-1");
+
+    expect(await screen.findByTestId("project-session-panel")).toBeVisible();
+    // A notice that would render nothing still takes the panel's space, so none is passed.
+    await waitFor(() => expect(screen.queryByTestId("project-session-panel-notice")).toBeNull());
+    expect(screen.queryByRole("region", { name: "Set up this project" })).toBeNull();
+  });
+
+  it.each([
+    ["still loading its history", { loadingConversation: true }],
+    [
+      "already holding messages",
+      {
+        blocks: [
+          {
+            type: "text_done",
+            ctx: { agent: null, depth: 0, turn: 0, timestamp: 0, responseId: "r1", itemId: "i1" },
+            fullText: "Let's set up Payments.",
+            hasCodeBlocks: false,
+          },
+        ],
+      },
+    ],
+  ] as const)("keeps the Lead's chat clear while its transcript is %s", async (_case, state) => {
+    serve({ owned: true, level: LEVEL_EDIT, betaAvailable: true, override: serveRoster() });
+    conversationRegistry.acquire("lead-1").setState(state as never);
+    renderHome(true, "/projects/Payments?session=lead-1");
+
+    expect(await screen.findByTestId("project-session-panel")).toBeVisible();
+    await screen.findByRole("button", { name: "Lead chat" });
+    // An ongoing setup gets no prompt above it, and none moves back to the board meanwhile.
+    expect(screen.queryByTestId("project-session-panel-notice")).toBeNull();
+    expect(screen.queryByRole("region", { name: "Set up this project" })).toBeNull();
+  });
+
+  it("shows above the board again once the viewer closes the Lead's chat unsent", async () => {
+    serve({ owned: true, level: LEVEL_EDIT, betaAvailable: true, override: serveRoster() });
+    conversationRegistry.acquire("lead-1");
+    renderHome(true, "/projects/Payments?session=lead-1");
+
+    const leadChatPanel = await screen.findByTestId("project-session-panel");
+    await within(leadChatPanel).findByRole("region", { name: "Set up this project" });
+    fireEvent.click(screen.getByRole("button", { name: "Lead chat" }));
+    await waitFor(() => expect(screen.queryByTestId("project-session-panel")).toBeNull());
+    expect(screen.getByRole("region", { name: "Set up this project" })).toBeVisible();
+  });
+
+  it("holds the prompt back until the proposals are read", async () => {
+    let answerProposals: ((items: unknown[]) => void) | undefined;
+    const roster = serveRoster();
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      betaAvailable: true,
+      override: (method, path) =>
+        method === "GET" && path === `/v1/projects/${PROJECT_ID}/factory/mandate-proposals`
+          ? new Promise<Reply>((resolve) => {
+              answerProposals = (items) => resolve([200, { items, next_cursor: null }]);
+            })
+          : roster(method, path),
+    });
+    renderHome(true);
+
+    await screen.findByRole("button", { name: "Lead chat" });
+    await waitFor(() => expect(answerProposals).toBeTypeOf("function"));
+    // A proposal may already be waiting, so there's nothing to click yet.
+    expect(screen.queryByRole("button", { name: "Set up my project" })).toBeNull();
+    await act(async () => answerProposals!([]));
+    expect(await screen.findByRole("button", { name: "Set up my project" })).toBeEnabled();
+  });
+
+  it("says why the Lead didn't start even after the viewer opened another view", async () => {
+    const error = vi.spyOn(toast, "error");
+    let failStart: (() => void) | undefined;
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      betaAvailable: true,
+      override: (method, path) => {
+        if (
+          method === "POST" &&
+          path === `/v1/projects/${PROJECT_ID}/identities/orchestrator/session`
+        )
+          return new Promise<Reply>((resolve) => {
+            failStart = () =>
+              resolve([
+                409,
+                {
+                  error: {
+                    code: "factory_role_agent_required",
+                    message: "Connect a host to start the Lead",
+                  },
+                },
+              ]);
+          });
+        return serveLeadSession(null)(method, path);
+      },
+    });
+    renderHome(true);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Set up my project" }));
+    await waitFor(() => expect(failStart).toBeTypeOf("function"));
+    fireEvent.click(screen.getByRole("link", { name: "Summary" }));
+    await act(async () => failStart!());
+
+    await waitFor(() =>
+      expect(error).toHaveBeenCalledWith("Connect a host to start the Lead", expect.anything()),
+    );
+    // The view the viewer chose stays; Team doesn't open over it.
+    expect(screen.getByTestId("location")).toHaveTextContent("tab=summary");
+    expect(screen.getByTestId("location")).not.toHaveTextContent("tool=team");
+    expect(send).not.toHaveBeenCalled();
+    expect(sendSlashCommand).not.toHaveBeenCalled();
+  });
+
+  it("starts a Lead with no session first, then sends to it", async () => {
+    let leadSession: string | null = null;
+    let finishStart: (() => void) | undefined;
+    const leadChat = serveLeadChat(["setup-project"]);
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      betaAvailable: true,
+      override: (method, path) => {
+        if (
+          method === "POST" &&
+          path === `/v1/projects/${PROJECT_ID}/identities/orchestrator/session`
+        )
+          return new Promise<Reply>((resolve) => {
+            finishStart = () => {
+              leadSession = "lead-1";
+              resolve([200, { session_id: "lead-1", started: true }]);
+            };
+          });
+        return serveLeadSession(leadSession)(method, path) ?? leadChat(method, path);
+      },
+    });
+    renderHome(true);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Set up my project" }));
+    await waitFor(() => expect(finishStart).toBeTypeOf("function"));
+    // The button waits on the start rather than dropping the click.
+    const button = screen.getByRole("button", { name: /Set up my project/ });
+    expect(button).toBeDisabled();
+    expect(button).toHaveAttribute("aria-busy", "true");
+    expect(sendSlashCommand).not.toHaveBeenCalled();
+    await act(async () => finishStart!());
+
+    expect(await screen.findByRole("complementary", { name: "Lead chat" })).toBeVisible();
+    await waitFor(() =>
+      expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith("setup-project", "", "agent-lead", {
+        pinnedConversationId: "lead-1",
+      }),
+    );
+  });
+});
+
 describe("Factory team session panel", () => {
+  it("opens the Lead's chat when the page asks for it", async () => {
+    serve({ owned: true, level: LEVEL_EDIT, override: serveRoster() });
+    renderHome(true, "/projects/Payments?lead=open");
+
+    expect(await screen.findByRole("complementary", { name: "Lead chat" })).toBeVisible();
+    expect(screen.getByTestId("location")).toHaveTextContent(
+      /^\/projects\/Payments\?session=lead-1$/,
+    );
+  });
+
+  it("reads the roster afresh, so a replaced Lead session doesn't open", async () => {
+    let releaseRoster: (() => void) | undefined;
+    const current = serveLeadSession("lead-1");
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (method, path) => {
+        const reply = current(method, path);
+        if (!reply) return undefined;
+        return new Promise<Reply>((resolve) => {
+          releaseRoster = () => resolve(reply);
+        });
+      },
+    });
+    // A roster read moments ago is still fresh, so only the request's own read replaces it.
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: 60_000 } },
+    });
+    const stale = serveLeadSession("lead-old")("GET", `/v1/projects/${PROJECT_ID}/identities`)!;
+    client.setQueryData(factoryKeys.identities(PROJECT_ID), stale[1]);
+    renderHome(true, "/projects/Payments?lead=open", { client });
+
+    await waitFor(() => expect(releaseRoster).toBeTypeOf("function"));
+    expect(screen.getByTestId("location")).toHaveTextContent("?lead=open");
+    await act(async () => releaseRoster!());
+    expect(await screen.findByRole("complementary", { name: "Lead chat" })).toBeVisible();
+    expect(screen.getByTestId("location")).toHaveTextContent(
+      /^\/projects\/Payments\?session=lead-1$/,
+    );
+  });
+
+  it("drops the request and says so when the roster can't be read", async () => {
+    const error = vi.spyOn(toast, "error");
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (_method, path) =>
+        path === `/v1/projects/${PROJECT_ID}/identities`
+          ? [500, { error: { code: "internal", message: "Unavailable" } }]
+          : undefined,
+    });
+    renderHome(true, "/projects/Payments?lead=open");
+
+    await waitFor(() =>
+      expect(error).toHaveBeenCalledWith("Couldn’t open Lead chat. Try again.", expect.anything()),
+    );
+    // The request is dropped from the address a render after the toast.
+    await waitFor(() =>
+      expect(screen.getByTestId("location")).toHaveTextContent(/^\/projects\/Payments$/),
+    );
+    expect(screen.queryByRole("complementary", { name: "Lead chat" })).toBeNull();
+  });
+
+  it("waits for a Lead whose session is starting, then opens its chat", async () => {
+    let finishStart: (() => void) | undefined;
+    let leadSession: string | null = null;
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (method, path) => {
+        if (
+          method === "POST" &&
+          path === `/v1/projects/${PROJECT_ID}/identities/orchestrator/session`
+        )
+          return new Promise<Reply>((resolve) => {
+            finishStart = () => {
+              leadSession = "lead-1";
+              resolve([200, { session_id: "lead-1", started: true }]);
+            };
+          });
+        return serveLeadSession(leadSession)(method, path);
+      },
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const start = renderHook(() => useStartFactoryLead(), {
+      wrapper: ({ children }) => (
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      ),
+    });
+    act(() => start.result.current.mutate(PROJECT_ID));
+    renderHome(true, "/projects/Payments?lead=open", { client });
+
+    await screen.findByTestId("factory-ticket-board");
+    await waitFor(() => expect(finishStart).toBeTypeOf("function"));
+    expect(screen.queryByRole("complementary", { name: "Lead chat" })).toBeNull();
+    expect(screen.queryByRole("tabpanel", { name: "Team" })).toBeNull();
+    expect(screen.getByTestId("location")).toHaveTextContent("?lead=open");
+
+    await act(async () => finishStart!());
+    expect(await screen.findByRole("complementary", { name: "Lead chat" })).toBeVisible();
+    expect(screen.getByTestId("location")).toHaveTextContent(
+      /^\/projects\/Payments\?session=lead-1$/,
+    );
+  });
+
+  it("opens the Team tool for a Lead with no session, where it starts", async () => {
+    const info = vi.spyOn(toast, "info");
+    serve({ owned: true, level: LEVEL_EDIT, override: serveLeadSession(null) });
+    renderHome(true, "/projects/Payments?lead=open");
+
+    const team = await screen.findByRole("tabpanel", { name: "Team" });
+    expect(within(team).getByText("No session")).toBeVisible();
+    expect(screen.getByTestId("location")).toHaveTextContent(/^\/projects\/Payments\?tool=team$/);
+    expect(screen.queryByRole("complementary", { name: "Lead chat" })).toBeNull();
+    expect(info).toHaveBeenCalledWith("Lead has no session", expect.anything());
+  });
+
+  it.each([
+    [503, "runner_unavailable", "The role session is still starting, retry the request", 2],
+    [503, "runner_unavailable", "No session plane is available", 1],
+    [400, "factory_role_agent_required", "Connect a host to start the Lead", 1],
+  ] as const)(
+    "handles a Lead start response of %s %s (%s)",
+    async (status, code, message, attempts) => {
+      const error = vi.spyOn(toast, "error");
+      const info = vi.spyOn(toast, "info");
+      const startPath = `/v1/projects/${PROJECT_ID}/identities/orchestrator/session`;
+      let roster = serveLeadSession(null);
+      const requests = serve({
+        owned: true,
+        level: LEVEL_EDIT,
+        override: (method, path) =>
+          method === "POST" && path === startPath
+            ? [status, { error: { code, message } }]
+            : roster(method, path),
+      });
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const start = renderHook(() => useStartFactoryLead(), {
+        wrapper: ({ children }) => (
+          <QueryClientProvider client={client}>{children}</QueryClientProvider>
+        ),
+      });
+      const session = await act(() =>
+        start.result.current.mutateAsync(PROJECT_ID).catch(() => undefined),
+      );
+      const path = projectLeadLandingPath("Payments", PROJECT_ID, session, true)!;
+      renderHome(true, path, { client });
+      expect(requests.filter((request) => request.path === startPath)).toHaveLength(attempts);
+      if (attempts === 2) {
+        await waitFor(() =>
+          expect(info).toHaveBeenCalledWith("The Lead is still starting", expect.anything()),
+        );
+        expect(screen.getByTestId("location")).toHaveTextContent("lead=open");
+        expect(error).not.toHaveBeenCalled();
+        roster = serveLeadSession("lead-1");
+        const ready = roster("GET", `/v1/projects/${PROJECT_ID}/identities`)!;
+        client.setQueryData(factoryKeys.identities(PROJECT_ID), ready[1]);
+        expect(await screen.findByRole("complementary", { name: "Lead chat" })).toBeVisible();
+      } else {
+        expect(await screen.findByRole("tabpanel", { name: "Team" })).toBeVisible();
+        expect(error).toHaveBeenCalledWith(message, expect.anything());
+      }
+    },
+  );
+
+  it("keeps a panel the viewer opens while the Lead's session starts", async () => {
+    let finishStart: (() => void) | undefined;
+    let leadSession: string | null = null;
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (method, path) => {
+        if (
+          method === "POST" &&
+          path === `/v1/projects/${PROJECT_ID}/identities/orchestrator/session`
+        )
+          return new Promise<Reply>((resolve) => {
+            finishStart = () => {
+              leadSession = "lead-1";
+              resolve([200, { session_id: "lead-1", started: true }]);
+            };
+          });
+        return serveLeadSession(leadSession)(method, path);
+      },
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const start = renderHook(() => useStartFactoryLead(), {
+      wrapper: ({ children }) => (
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      ),
+    });
+    act(() => start.result.current.mutate(PROJECT_ID));
+    renderHome(true, "/projects/Payments?lead=open", { client });
+    await screen.findByTestId("factory-ticket-board");
+    await waitFor(() => expect(finishStart).toBeTypeOf("function"));
+
+    fireEvent.click(await screen.findByRole("button", { name: /New ticket/ }));
+    expect(screen.getByRole("region", { name: "New ticket" })).toBeVisible();
+    await act(async () => finishStart!());
+    await waitFor(() => expect(screen.getByTestId("location")).not.toHaveTextContent("lead=open"));
+    expect(screen.getByRole("region", { name: "New ticket" })).toBeVisible();
+    expect(screen.queryByRole("complementary", { name: "Lead chat" })).toBeNull();
+    expect(screen.getByTestId("location")).toHaveTextContent("ticket=new");
+  });
+
   it("opens under the app's StrictMode effect replay", async () => {
     serve({ owned: true, level: LEVEL_EDIT, override: serveRoster() });
     renderHome(true, undefined, { reactStrictMode: true });
@@ -6940,6 +7706,119 @@ describe("Factory project tools", () => {
     );
     await waitFor(() => expect(screen.queryByTestId("factory-team-editor")).toBeNull());
   }
+
+  it("tracks prompts on current shared team sessions even with Team closed", async () => {
+    const designer = { id: "designer", name: "Designer", active_session_id: "designer-1" };
+    const roster = serveRoster(designer);
+    let detailStatus = 200;
+    const requests = serve({
+      owned: false,
+      level: LEVEL_READ,
+      override: (method, path) =>
+        path === "/v1/sessions/designer-1"
+          ? [
+              detailStatus,
+              {
+                id: "designer-1",
+                project_id: PROJECT_ID,
+                updated_at: 1_700_000_001,
+                pending_elicitations: [{}],
+              },
+            ]
+          : roster(method, path),
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const key = ["project-sessions", "Payments"];
+    function update(lead: number, design: number) {
+      client.setQueryData(key, {
+        pages: [
+          sessionRowsPage([
+            wireListRow("lead-1", {
+              project_id: PROJECT_ID,
+              status: "running",
+              pending_elicitations_count: lead,
+            }),
+            wireListRow("designer-1", {
+              project_id: PROJECT_ID,
+              pending_elicitations_count: design,
+            }),
+            wireListRow("designer-2", { project_id: "other", pending_elicitations_count: 1 }),
+          ]),
+        ],
+        pageParams: [undefined],
+      });
+    }
+    // The session list arrives after a cold start without a session, ticket or open tool.
+    expect(client.getQueryCache().getAll()).toHaveLength(0);
+    renderHome(false, "/projects/Payments", { client, factoryAvailable: true });
+    update(2, 1);
+    const stop = new QueryObserver(client, { queryKey: key, staleTime: Infinity }).subscribe(
+      () => {},
+    );
+    const team = await screen.findByRole("tab", { name: "Team: Needs response" });
+    const dot = () => within(team).queryByTestId("attention-dot");
+    expect(dot()).toBeVisible();
+    expect(screen.queryByRole("tabpanel", { name: "Team" })).toBeNull();
+    expect(
+      requests.filter(({ path }) => path.startsWith(`/v1/projects/${PROJECT_ID}/identities`)),
+    ).toHaveLength(1);
+    act(() => update(1, 0));
+    await act(async () => {
+      await client
+        .fetchQuery({
+          queryKey: key,
+          staleTime: 0,
+          queryFn: () => Promise.reject(new Error("Temporarily unavailable")),
+        })
+        .catch(() => {});
+    });
+    expect(dot()).toBeVisible();
+    act(() => update(1, 0));
+    fireEvent.click(team);
+    expect(await screen.findByRole("link", { name: "Lead" })).toHaveAccessibleDescription(
+      "Needs response",
+    );
+    expect(dot()).toBeVisible();
+    fireEvent.click(team);
+    act(() => update(0, 0));
+    expect(dot()).toBeNull();
+    // A newer authorized read reports a prompt before the list catches up.
+    const readDesigner = () =>
+      client.fetchQuery({
+        queryKey: ["conversation-backfill", "designer-1"],
+        queryFn: () => fetchConversationById("designer-1", client),
+      });
+    await act(readDesigner);
+    expect(dot()).toBeVisible();
+    act(() => update(0, 1));
+    async function failDetailRead(status: number) {
+      detailStatus = status;
+      await act(async () => {
+        await expect(readDesigner()).rejects.toThrow(String(status));
+      });
+      expect(dot()).toBeNull();
+    }
+    await failDetailRead(403);
+    await failDetailRead(503);
+    // Removing the Lead rebuilds the roster while the refused role still has a stale list row.
+    act(() => {
+      client.setQueryData(factoryKeys.identities(PROJECT_ID), { data: [rosterIdentity(designer)] });
+    });
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Lead chat" })).toBeNull());
+    expect(dot()).toBeNull();
+    detailStatus = 200;
+    await act(readDesigner);
+    expect(dot()).toBeVisible();
+    const replacement = serveRoster({ ...designer, active_session_id: "designer-2" });
+    act(() => {
+      client.setQueryData(
+        factoryKeys.identities(PROJECT_ID),
+        replacement("GET", `/v1/projects/${PROJECT_ID}/identities`)![1],
+      );
+    });
+    await waitFor(() => expect(dot()).toBeNull());
+    stop();
+  });
 
   // Choosing through the standard menu must clear the board’s missing-reviewer warning.
   it("marks Team while review has no reviewer, points to choosing one, and clears once chosen", async () => {
@@ -12000,6 +12879,79 @@ it.each([
   expect(activity?.lines.map((line) => line.title) ?? []).toEqual(titles);
 });
 
+describe("Rules sharing", () => {
+  it.each([
+    { owner: true, level: LEVEL_MANAGE, label: "Owner", shares: "empty" },
+    { owner: false, level: LEVEL_MANAGE, label: "Manager", shares: "empty" },
+    { owner: false, level: LEVEL_MANAGE, label: "Manager", shares: "populated" },
+    { owner: false, level: LEVEL_MANAGE, label: "Manager", shares: "continuation" },
+    { owner: false, level: LEVEL_READ, label: "Viewer", shares: "denied" },
+    { owner: false, level: LEVEL_EDIT, label: "Editor", shares: "denied" },
+  ])(
+    "shows caller identity and explicit grants: $label, $shares",
+    async ({ owner, level, label, shares }) => {
+      const recorded = serve({
+        owned: owner,
+        level,
+        betaAvailable: true,
+        override: (_method, path, _body, url) => {
+          if (path !== `/v1/projects/${PROJECT_ID}/factory/shares`) return undefined;
+          return [
+            200,
+            {
+              data:
+                shares === "populated" || url.searchParams.has("after")
+                  ? [{ user_id: "viewer@example.test", level: "viewer", factory_enabled: true }]
+                  : [],
+              next_cursor:
+                shares === "continuation" && !url.searchParams.has("after") ? "access-next" : null,
+            },
+          ];
+        },
+      });
+      const client = renderHome(true, "/projects/Payments?tab=rules&rules_section=people", {
+        sidebar: owner,
+      });
+      const section = within(await screen.findByRole("region", { name: "Ownership & access" }));
+      expect(
+        section.getByText(
+          `${owner ? "You own this project." : "You do not own this project."} Your access: ${label}.`,
+        ),
+      ).toBeVisible();
+      if (shares === "denied") {
+        expect(
+          section.getByText("Only a Manager or the owner can view shared access."),
+        ).toBeVisible();
+        expect(recorded.filter(({ path }) => path.includes("/factory/shares"))).toEqual([]);
+      } else {
+        await section.findByText("The owner has implicit access and is not listed here.");
+        expect(section.queryByText(/Loaded shares/)).toBeNull();
+        if (shares !== "populated") {
+          expect(
+            section.getByText(
+              shares === "continuation" ? "No explicit shares loaded yet." : "No explicit shares.",
+            ),
+          ).toBeVisible();
+          expect(section.queryByRole("list")).toBeNull();
+          expect(section.queryByText("Explicit shared-access grants:")).toBeNull();
+        }
+        if (shares === "continuation") {
+          expect(section.queryByText("No explicit shares.")).toBeNull();
+          fireEvent.click(section.getByRole("button", { name: "Load more access" }));
+        }
+        if (shares !== "empty") {
+          expect(await section.findByText("viewer@example.test · viewer")).toBeVisible();
+          expect(section.getByText("Explicit shared-access grants:")).toBeVisible();
+          expect(section.getAllByRole("listitem")).toHaveLength(1);
+          expect(section.queryByText(/No explicit shares/)).toBeNull();
+        }
+        expect(section.queryByRole("button", { name: "Load more access" })).toBeNull();
+      }
+      client.clear();
+    },
+  );
+});
+
 describe("Rules contents", () => {
   const rows = [
     { level: LEVEL_READ, owner: false },
@@ -12154,7 +13106,14 @@ describe("Rules contents", () => {
       });
       expect(edits).toEqual(
         level >= LEVEL_MANAGE
-          ? ["Edit mandate", "Edit stages", "Edit team and routing", "Edit access"]
+          ? [
+              "Edit mandate",
+              "Edit stages",
+              ...(owner ? ["Edit work rules"] : []),
+              "Edit team and routing",
+              "Edit access",
+              ...(owner ? ["Edit board readers"] : []),
+            ]
           : level >= LEVEL_EDIT
             ? ["Edit stages"]
             : [],
@@ -12348,6 +13307,233 @@ describe("Rules contents", () => {
     }
     client.clear();
   }
+
+  describe("owner work rules", () => {
+    const project = `/v1/projects/${PROJECT_ID}`;
+    const entry = "/projects/Payments?tab=rules&rules_section=approvals";
+    const owner = { allowed: true, requires: ["approved"] };
+    const feature = {
+      id: "feature",
+      name: "Feature",
+      file_by: "existing_editors",
+      start: { instructions: "", extra: true },
+      land: { owner, non_owner: { allowed: true, requires: ["approved", "product-ok"] } },
+    };
+    const bug = { id: "bug", name: "Bug" };
+    const defaults = { format: 1, kinds: [feature, bug], extra: "keep" };
+    const updated = {
+      ...feature,
+      name: "Enhancement",
+      file_by: "owner",
+      start: { ...feature.start, instructions: "Plan" },
+      land: {
+        owner,
+        non_owner: { allowed: false, requires: ["approved", "product-ok", "risk-ok"] },
+      },
+    };
+    const updatedBug = { ...bug, start: { instructions: "Reproduce" } };
+    const updatedRules = { ...defaults, kinds: [updated, bug] };
+    const savedRules = { ...defaults, kinds: [updated, updatedBug] };
+    const regions = () =>
+      screen.getAllByRole("region", { name: "Ticket kinds and configured work rules" });
+
+    function serveWorkRules() {
+      const server = {
+        saved: undefined as FactoryWorkRules | undefined,
+        revision: 0,
+        refuse: false,
+      };
+      const preconditions: (string | null)[] = [];
+      const recorded = serve({
+        owned: true,
+        level: LEVEL_MANAGE,
+        betaAvailable: true,
+        extraSettings: () => ({
+          work_rules: server.saved ?? defaults,
+          work_rules_fingerprint: String(server.revision),
+        }),
+        override(method, path, body, _url, headers) {
+          if (path === project)
+            return [200, { config: { factory: { enabled: true, work_rules: server.saved } } }];
+          if (method === "PATCH" && path === `${project}/factory/settings`) {
+            const ifMatch = headers.get("If-Match");
+            preconditions.push(ifMatch);
+            if (server.refuse) return [422, { detail: [{ msg: "Shorten the instructions" }] }];
+            if (ifMatch !== null && ifMatch !== `"${server.revision}"`)
+              return [
+                409,
+                {
+                  error: {
+                    code: "conflict",
+                    message: "Work rules changed elsewhere. Reload before saving.",
+                  },
+                },
+              ];
+            server.saved = (body as { work_rules: FactoryWorkRules }).work_rules;
+            server.revision++;
+            return [
+              200,
+              {
+                enabled: true,
+                beta_available: true,
+                permission_level: LEVEL_MANAGE,
+                stages: { stages: [] },
+                mandate: "",
+                work_rules: server.saved,
+                work_rules_fingerprint: String(server.revision),
+              },
+            ];
+          }
+          return serveLead(method, path);
+        },
+      });
+      const writes = () =>
+        recorded.filter(({ method }) => method === "PATCH").map(({ body }) => body);
+      return { server, writes, preconditions };
+    }
+
+    async function openEditor(source: string | RegExp = /Backend defaults/) {
+      const client = renderHome(true, entry);
+      await screen.findByText(source);
+      const rules = within(regions()[0]);
+      const click = (name: string) => fireEvent.click(rules.getByRole("button", { name }));
+      const change = (name: string, value: string) =>
+        fireEvent.change(rules.getByLabelText(name), { target: { value } });
+      click("Edit work rules");
+      return { client, rules, click, change };
+    }
+
+    it("discards a cancelled draft without writing settings", async () => {
+      const { writes } = serveWorkRules();
+      const { rules, click, change } = await openEditor();
+      expect(await rules.findByRole("button", { name: "Save work rules" })).toBeDisabled();
+      change("Kind name", "Discard");
+      click("Cancel");
+      expect(writes()).toEqual([]);
+      click("Edit work rules");
+      expect(await rules.findByLabelText("Kind name")).toHaveValue("Feature");
+    });
+
+    it("retains refused edits and saves only work rules on retry", async () => {
+      const { server, writes, preconditions } = serveWorkRules();
+      server.refuse = true;
+      const { rules, click, change } = await openEditor();
+      const landing = within(await rules.findByRole("group", { name: "Non-owner landing" }));
+      expect(landing.getByRole("checkbox", { name: "Review" })).toBeDisabled();
+      expect(landing.getByRole("checkbox", { name: "Product approval" })).toBeDisabled();
+      fireEvent.click(landing.getByRole("checkbox", { name: "Risk approval" }));
+      change("Non-owner landing", "blocked");
+      fireEvent.click(rules.getByRole("checkbox", { name: "Owner-only filing" }));
+      change("Kind name", "Enhancement");
+      change("Start guidance", "Plan first");
+      const otherClient = renderHome(true, entry);
+      await waitFor(() => expect(regions()).toHaveLength(2));
+      click("Save work rules");
+      expect(await rules.findByRole("alert")).toHaveTextContent("Shorten the instructions");
+      expect(rules.getByLabelText("Start guidance")).toHaveValue("Plan first");
+      server.refuse = false;
+      change("Start guidance", "Plan");
+      click("Save work rules");
+      await rules.findByText("Saved project rules");
+      expect(preconditions).toEqual(['"0"', '"0"']);
+      expect(writes()[1]).toEqual({ work_rules: updatedRules });
+      expect(otherClient.getQueryData(factoryKeys.settings(PROJECT_ID))).toMatchObject({
+        work_rules: defaults,
+      });
+    });
+
+    it("retains a stale draft and preserves the registry across retry and reload", async () => {
+      const { server, writes, preconditions } = serveWorkRules();
+      const stale = await openEditor();
+      await stale.rules.findByLabelText("Ticket kind");
+      stale.change("Ticket kind", "1");
+      // Another tab saves after this editor has read the defaults.
+      server.saved = updatedRules;
+      server.revision++;
+      stale.change("Kind name", "Defect");
+      stale.click("Save work rules");
+      expect(await stale.rules.findByRole("alert")).toHaveTextContent(
+        "Not saved: Work rules changed elsewhere. Reload before saving.",
+      );
+      expect(stale.rules.getByLabelText("Kind name")).toHaveValue("Defect");
+      expect(server.saved).toEqual(updatedRules);
+      stale.click("Cancel");
+      stale.click("Edit work rules");
+      await stale.rules.findByLabelText("Ticket kind");
+      stale.change("Ticket kind", "1");
+      stale.change("Start guidance", "Reproduce");
+      stale.click("Save work rules");
+      await stale.rules.findByRole("button", { name: "Edit work rules" });
+      expect(server.saved).toEqual(savedRules);
+
+      cleanup();
+      stale.client.clear();
+      const { rules, click, change } = await openEditor("Saved project rules");
+      expect(await rules.findByLabelText("Kind name")).toHaveValue("Enhancement");
+      expect(rules.getByLabelText("Non-owner landing")).toBeDisabled();
+      expect(rules.getByRole("checkbox", { name: "Owner-only filing" })).toBeDisabled();
+      change("Ticket kind", "2");
+      change("Kind ID", "feature");
+      expect(rules.getByRole("alert")).toHaveTextContent("already registered");
+      expect(rules.getByRole("button", { name: "Save work rules" })).toBeDisabled();
+      change("Kind ID", "incident");
+      change("Kind name", "Incident");
+      change("Owner landing", "blocked");
+      change("Non-owner landing", "allowed");
+      click("Save work rules");
+      await rules.findByRole("heading", { name: /Incident/ });
+      expect(preconditions).toEqual(['"0"', '"1"', '"2"']);
+      expect(writes()[2]).toEqual({
+        work_rules: {
+          ...defaults,
+          kinds: [
+            updated,
+            updatedBug,
+            {
+              id: "incident",
+              name: "Incident",
+              land: { owner: { ...owner, allowed: false }, non_owner: owner },
+            },
+          ],
+        },
+      });
+    });
+  });
+
+  it("requires a fresh work rules read on reopen and lets the owner retry a failure", async () => {
+    const settingsPath = `/v1/projects/${PROJECT_ID}/factory`;
+    let fail = false;
+    const recorded = serve({
+      owned: true,
+      level: LEVEL_MANAGE,
+      betaAvailable: true,
+      extraSettings: () => ({ work_rules: { format: 1, kinds: [{ id: "bug", name: "Bug" }] } }),
+      override(method, path) {
+        if (fail && method === "GET" && path === settingsPath) return [503, {}];
+        return serveLead(method, path);
+      },
+    });
+    renderHome(true, "/projects/Payments?tab=rules&rules_section=approvals");
+    const rules = within(
+      await screen.findByRole("region", { name: "Ticket kinds and configured work rules" }),
+    );
+    const reads = () =>
+      recorded.filter(({ method, path }) => method === "GET" && path === settingsPath);
+    const initialReads = reads().length;
+    fireEvent.click(rules.getByRole("button", { name: "Edit work rules" }));
+    expect(rules.getByText("Loading work rules…")).toBeVisible();
+    fireEvent.click(await rules.findByRole("button", { name: "Cancel" }));
+    expect(reads()).toHaveLength(initialReads + 1);
+    fail = true;
+    fireEvent.click(rules.getByRole("button", { name: "Edit work rules" }));
+    expect(await rules.findByRole("alert")).toHaveTextContent("Couldn’t load work rules");
+    expect(rules.queryByLabelText("Kind name")).toBeNull();
+    expect(reads()).toHaveLength(initialReads + 2);
+    fail = false;
+    fireEvent.click(rules.getByRole("button", { name: "Try again" }));
+    expect(await rules.findByLabelText("Kind name")).toHaveValue("Bug");
+    expect(reads()).toHaveLength(initialReads + 3);
+  });
 
   it.each(rows)("keeps Rules truthful and edits permission-gated: %j", (row) => checkRules(row));
 

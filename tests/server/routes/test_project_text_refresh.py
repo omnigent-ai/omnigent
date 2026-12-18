@@ -36,6 +36,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import recorded_statements
+from tests.budgets import budget
 from tests.server.helpers import (
     build_agent_bundle,
     record_calling_threads,
@@ -198,7 +199,7 @@ async def _settle() -> None:
             for task in asyncio.all_tasks()
         )
 
-    await poll_until_async(lambda: not running(), timeout_s=10.0, interval_s=0.01)
+    await poll_until_async(lambda: not running(), timeout_s=budget(10.0), interval_s=0.01)
 
 
 @contextmanager

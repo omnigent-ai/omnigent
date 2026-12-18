@@ -100,6 +100,8 @@ from omnigent.util.json_types import JsonObject as _JsonObject
 _logger = logging.getLogger(__name__)
 
 _AGENT_NAME = "codex-native-ui"
+# Call id prefix of the end-of-turn diff summary, which the model never sees.
+_TURN_DIFF_CALL_ID_PREFIX = "codex_turn_diff_"
 _SUBSCRIBE_RETRY_DELAY_SECONDS = 0.2
 # Bounds the first ``thread/resume`` attempt, which holds the session's delivery
 # scope: an unanswered resume would otherwise block every live post. Each timed-out
@@ -122,6 +124,9 @@ _UNLOADED_SUBAGENT_FRAGMENT = "cannot resume an unloaded multi-agent v2 sub-agen
 _POST_MAX_ATTEMPTS = 3
 _POST_RETRY_DELAY_SECONDS = 0.1
 _POST_RETRY_MAX_DELAY_SECONDS = 30.0
+# Each timed-out attempt doubles the next deadline up to this cap; a fixed
+# deadline below the server's latency would never be acknowledged.
+_POST_RETRY_MAX_TIMEOUT_SECONDS = 60.0
 _POST_RETRY_STATUS_CODES = frozenset({408, 409, 425, 429, 500, 502, 503, 504})
 _DURABLE_ITEM_POST_TIMEOUT_SECONDS = 5.0
 _SOURCE_ID_MAX_CHARS = 256
@@ -7867,7 +7872,7 @@ async def _flush_turn_diff(
     if not diff:
         return
     response_id = _response_id(_params_with_turn_id(params, turn_id))
-    call_id = f"codex_turn_diff_{turn_id}"
+    call_id = f"{_TURN_DIFF_CALL_ID_PREFIX}{turn_id}"
     thread_id = _thread_id_from_params(params) or "thread"
     source_id = f"{thread_id}:{turn_id}:turn-diff"
     async with _conversation_item_delivery_scope(session_id):
@@ -10890,6 +10895,8 @@ async def _post_session_event_inner(
     :param timeout: Optional per-request timeout in seconds overriding the
         client default, e.g. ``5.0``. Replay passes a short value so a hung
         server fails fast instead of stalling resume on the 30s client default.
+        A retry after a timed-out attempt doubles it, up to
+        :data:`_POST_RETRY_MAX_TIMEOUT_SECONDS`.
     :returns: A :class:`_PostResult` carrying the final response, or — for a
         legacy conversation item without ``source_id`` — whether the POST was
         abandoned after an ambiguous transport failure versus a proven-
@@ -10942,6 +10949,13 @@ async def _post_session_event_inner(
                 response = await client.post(url, json=payload)
             else:
                 response = await client.post(url, json=payload, timeout=timeout)
+        except DatabricksAuthError as exc:
+            if max_attempts is not None:
+                raise
+            # Keep the durable item's exact source id while credential lookup recovers.
+            _log_unbounded_post_retry(event_type, session_id, attempt, exc=exc)
+            await _sleep(_post_retry_delay(attempt))
+            continue
         except httpx.HTTPError as exc:
             # Legacy conversation items without a source id are not
             # idempotent, so an ambiguous response-loss failure must not be
@@ -10967,6 +10981,8 @@ async def _post_session_event_inner(
             if _is_final_post_attempt(attempt, max_attempts):
                 _log_post_transport_failure(event_type, exc, max_attempts)
                 return _PostResult(response=None, transport_error=type(exc).__name__)
+            if timeout is not None and isinstance(exc, httpx.TimeoutException):
+                timeout = max(timeout, min(timeout * 2, _POST_RETRY_MAX_TIMEOUT_SECONDS))
             _log_unbounded_post_retry(event_type, session_id, attempt, exc=exc)
             await _sleep(_post_retry_delay(attempt))
             continue
@@ -11121,7 +11137,7 @@ def _log_unbounded_post_retry(
     session_id: str,
     attempt: int,
     *,
-    exc: httpx.HTTPError | None = None,
+    exc: httpx.HTTPError | DatabricksAuthError | None = None,
     response: httpx.Response | None = None,
 ) -> None:
     """Log sparse progress for a durable event retrying until recovery."""

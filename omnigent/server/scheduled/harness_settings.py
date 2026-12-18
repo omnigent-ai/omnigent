@@ -16,12 +16,15 @@ from omnigent.native.permission_modes import (
     APPROVAL_SKIPPING_PERMISSION_MODES,
     PERMISSION_LAUNCH_ARGS,
     PERMISSION_MODE_CONCEPTS,
+    SPEC_PERMISSION_MODE_KEYS,
+    created_session_launch_args,
 )
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.routes._sessions.common import (
     _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
     _CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY,
 )
+from omnigent.spec import ExecutorSpec
 from omnigent.stores.conversation_store import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
     CREATED_BY_SESSION_LABEL_KEY,
@@ -82,7 +85,9 @@ def validate_scheduled_permission_mode(mode: str | None) -> str | None:
     return mode
 
 
-async def _scheduled_agent_executor(agent: Any, agent_cache: Any) -> tuple[str | None, Any]:
+async def _scheduled_agent_executor(
+    agent: Any, agent_cache: Any
+) -> tuple[str | None, ExecutorSpec | None]:
     """Load the saved agent's executor; ``(None, None)`` when it cannot be loaded."""
     if agent is None or agent_cache is None or getattr(agent, "bundle_location", None) is None:
         return None, None
@@ -123,6 +128,27 @@ def permission_mode_launch_options(
     return list(args) or None, labels
 
 
+def factory_scheduled_launch_args(
+    harness: str | None, executor: ExecutorSpec | None, source: Conversation | None
+) -> list[str] | None:
+    """Keep a safe, supported spec mode or apply the Factory default for this run."""
+    from omnigent.factory.role_launch import factory_default_launch_args
+
+    if executor is None or harness not in ("claude-native", "codex-native"):
+        return None
+    mode = next(
+        (executor.config[key] for key in SPEC_PERMISSION_MODE_KEYS if key in executor.config),
+        None,
+    )
+    if isinstance(mode, str):
+        try:
+            return created_session_launch_args(harness, mode)
+        except ValueError:
+            # An inherited skip mode or a mode for another harness cannot govern this run.
+            pass
+    return factory_default_launch_args(harness, source=source)
+
+
 async def role_source_launch_options(
     source: Conversation,
     agent: Any,
@@ -131,6 +157,7 @@ async def role_source_launch_options(
     *,
     harness_override: str | None = None,
     preserve_source_permissions: bool = False,
+    factory_active: bool = False,
 ) -> tuple[list[str] | None, dict[str, str]] | None:
     """Validate role-derived scheduled copies before persistence or dispatch.
 
@@ -150,27 +177,29 @@ async def role_source_launch_options(
     require_role_labels(source.labels)
     if agent is None:
         raise OmnigentError("The role's automation agent is missing", code=ErrorCode.INVALID_INPUT)
-    await asyncio.to_thread(
+    spec = await asyncio.to_thread(
         require_cached_agent_keeps_approval,
         agent_cache,
         agent,
         "This role's automation",
         harness_override=harness_override,
     )
-    harness = (
-        canonicalize_harness(harness_override) or harness_override
-        if harness_override
-        else await scheduled_agent_harness(agent, agent_cache)
-    )
+    raw = harness_override or spec.executor.config.get("harness") or spec.executor.type
+    harness = canonicalize_harness(raw) or raw
     if harness is None:
         raise OmnigentError(
             "Cannot resolve the role's automation harness", code=ErrorCode.INVALID_INPUT
         )
-    args = (
-        role_relaunch_args(harness, source.labels, source.terminal_launch_args)
-        if preserve_source_permissions
-        else role_permission_args(harness, permission_mode)
-    )
+    if preserve_source_permissions:
+        args = role_relaunch_args(harness, source.labels, source.terminal_launch_args)
+    else:
+        args = (
+            factory_scheduled_launch_args(harness, spec.executor, source)
+            if factory_active and permission_mode is None
+            else None
+        )
+        if args is None:
+            args = role_permission_args(harness, permission_mode)
     labels = {ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1"}
     label = _REPORTED_PERMISSION_MODE_LABEL_KEYS.get(harness)
     if label is not None:
@@ -287,6 +316,30 @@ def session_permission_mode(session: Conversation, harness: str) -> str | None:
     ):
         return reported
     return _launch_permission_mode(session, harness)
+
+
+def source_permission_mode(source: Conversation) -> str | None:
+    """Read a source's mode even when its child cannot inherit it, without loading its agent."""
+    for key in _REPORTED_PERMISSION_MODE_LABEL_KEYS.values():
+        if reported := source.labels.get(key):
+            return reported
+    if source.labels.get(CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) == "1":
+        return "bypass"
+    if not source.terminal_launch_args:
+        return None
+    for harness in PERMISSION_LAUNCH_ARGS:
+        if mode := _launch_permission_mode(source, harness):
+            return mode
+    from omnigent.harnesses.codex_native.launch_args import codex_config_profile
+
+    # Partial or custom Codex settings, a file profile included, still represent an
+    # explicit choice.
+    try:
+        if codex_config_profile(source.terminal_launch_args) is not None:
+            return "custom"
+    except ValueError:
+        return "custom"
+    return "custom" if _codex_permission_settings(source.terminal_launch_args) != {} else None
 
 
 def session_skips_scheduled_task_review(session: Conversation, harness: str | None) -> bool:
@@ -492,20 +545,37 @@ async def validate_scheduled_permission_support(
     agent: Any,
     agent_cache: Any,
     continues_session: bool = False,
-) -> None:
+    one_time_session: Conversation | None = None,
+    source: Conversation | None = None,
+) -> str | None:
     """Reject modes belonging to a different harness, or an inherited approval-skipping mode.
 
     :param continues_session: Whether the task continues a session. Without a mode of its
         own, the task wakes that session in the session's mode, so nothing is inherited.
+    :param one_time_session: A session that fire must wake and cannot replace.
     """
     if permission_mode is None:
         if continues_session:
-            return
+            return None
         problem = await inherited_approval_skipping_problem(agent, agent_cache)
         if problem is not None:
             raise OmnigentError(problem, code=ErrorCode.INVALID_INPUT)
-        return
-    harness = await scheduled_agent_harness(agent, agent_cache)
+        if source is None:
+            return None
+    if one_time_session is not None:
+        from omnigent.server.routes._sessions.helpers import _resolve_harness
+
+        harness = await asyncio.to_thread(
+            _resolve_harness, one_time_session, agent=agent, agent_cache=agent_cache
+        )
+    else:
+        harness = await scheduled_agent_harness(agent, agent_cache)
+    if source is not None:
+        await role_source_launch_options(
+            source, agent, permission_mode, agent_cache, harness_override=harness
+        )
+    if permission_mode is None:
+        return harness
     if harness is None:
         raise OmnigentError(
             "Cannot resolve the agent's harness to validate permission_mode; try again later",
@@ -517,3 +587,4 @@ async def validate_scheduled_permission_support(
             f"{_permission_mode_choices(harness)}",
             code=ErrorCode.INVALID_INPUT,
         )
+    return harness

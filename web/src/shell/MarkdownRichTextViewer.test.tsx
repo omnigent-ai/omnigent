@@ -22,7 +22,9 @@ import type * as workspaceImage from "./TipTapWorkspaceImage";
 // Stub TipTap so jsdom doesn't need a real ProseMirror DOM environment.
 vi.mock("@tiptap/react", () => ({
   useEditor: vi.fn().mockReturnValue(null),
-  EditorContent: () => null,
+  EditorContent: (props: { className?: string }) => (
+    <div data-testid="editor-content" className={props.className} />
+  ),
 }));
 vi.mock("@tiptap/markdown", () => ({
   Markdown: { configure: vi.fn().mockReturnValue({}) },
@@ -169,6 +171,18 @@ afterEach(() => {
   vi.unstubAllGlobals();
   window.getSelection()?.removeAllRanges();
   cleanup();
+});
+
+describe("MarkdownRichTextViewer large documents", () => {
+  it("marks a long document so offscreen blocks skip layout", () => {
+    renderViewer("a".repeat(64 * 1024 + 1));
+    expect(screen.getByTestId("editor-content")).toHaveClass("tiptap-md-large");
+  });
+
+  it("leaves a short document on full layout", () => {
+    renderViewer("# Short");
+    expect(screen.getByTestId("editor-content")).not.toHaveClass("tiptap-md-large");
+  });
 });
 
 describe("MarkdownRichTextViewer read-only copy button", () => {

@@ -2,8 +2,9 @@ import {
   useProjectFileScope,
   projectFileContentUrl,
   decodeProjectText,
+  type ProjectDocumentSource,
 } from "@/projectHome/projectFileViewerScope";
-import { factoryKeys, readProjectFileContent } from "@/lib/factoryApi";
+import { factoryKeys, readProjectFileContent, type ProjectFile } from "@/lib/factoryApi";
 // TanStack Query wrapper around the resources filesystem file-content endpoint:
 // `GET /v1/sessions/{sessionId}/resources/environments/{environmentId}/filesystem/{path}`.
 //
@@ -13,9 +14,11 @@ import { factoryKeys, readProjectFileContent } from "@/lib/factoryApi";
 
 import { useEffect, useRef } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { isProjectTextFile } from "@/lib/attachments";
 import { withBasePath } from "@/lib/basePath";
 import { isDatabricksWorkspace, isHostRoutingEnabled, resolveMediaUrl } from "@/lib/host";
 import { authenticatedFetch } from "@/lib/identity";
+import { mimeEssence } from "@/lib/imageSource";
 import { getSessionHost, isHostKeyless } from "@/lib/sessionHost";
 import { readVideoResponse } from "@/lib/videoFetch";
 import { readFileViaWorkspaceApi } from "@/lib/workspaceApi";
@@ -35,6 +38,8 @@ import { useChatStore } from "@/store/chatStore";
 const DEFAULT_ENVIRONMENT_ID = "default";
 
 export interface FileContentResponse {
+  /** Keep the text, format and revision together across independent metadata refreshes. */
+  projectEditSource?: ProjectDocumentSource;
   /** Original data-file bytes as base64, separate from Source's UTF-8 coordinates. */
   tableContent?: string;
   /** Project previews retain fetched bytes without expanding media into base64. */
@@ -387,6 +392,49 @@ export function fileContentQuery(serverId: string, path: string, sshTarget?: str
   };
 }
 
+/** Build the same Source and table previews from downloaded bytes or a successful text save. */
+export async function projectFilePreview(
+  file: ProjectFile,
+  path: string,
+  { signal, savedText }: { signal?: AbortSignal; savedText?: string } = {},
+): Promise<FileContentResponse> {
+  const mime = mimeEssence(file.content_type);
+  const limit = mime.startsWith("video/")
+    ? 50 * 1024 * 1024
+    : mime === "application/pdf"
+      ? 8 * 1024 * 1024
+      : 10 * 1024 * 1024;
+  if (file.bytes > limit) throw new Error("File is too large to preview. Download to open it.");
+  const blob =
+    savedText === undefined
+      ? await readProjectFileContent(file.url, signal)
+      : new Blob([savedText]);
+  if (blob.size > limit) throw new Error("File is too large to preview. Download to open it.");
+  const text = isProjectTextFile(mime, file.filename);
+  if (savedText === undefined && text && blob.size > 2 * 1024 * 1024)
+    throw new Error("File is too large to preview. Download to open it.");
+  const decoded = text ? await decodeProjectText(blob, file.revision) : null;
+  let tableContent: string | undefined;
+  if (["text/csv", "text/tab-separated-values"].includes(mime)) {
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    let binary = "";
+    for (let offset = 0; offset < bytes.length; offset += 32768)
+      binary += String.fromCharCode(...bytes.subarray(offset, offset + 32768));
+    tableContent = btoa(binary);
+  }
+  return {
+    object: "session.environment.filesystem.file_content",
+    path,
+    projectEditSource: decoded?.projectEditSource,
+    content_type: file.content_type,
+    encoding: decoded ? "utf-8" : "base64",
+    content: decoded?.content ?? "",
+    tableContent,
+    blob: decoded ? undefined : blob,
+    bytes: blob.size,
+  };
+}
+
 /**
  * Fetch the content of a workspace file for the given conversation.
  *
@@ -455,40 +503,7 @@ export function useFileContent(
           queryKey: [...factoryKeys.file(project.projectId, project.file.id), "content", "viewer"],
           queryFn: async ({ signal }: { signal: AbortSignal }): Promise<FileContentResponse> => {
             await fileWritesSettled(conversationId!, path!);
-            const limit = project.file.content_type.startsWith("video/")
-              ? 50 * 1024 * 1024
-              : project.file.content_type.split(";", 1)[0] === "application/pdf"
-                ? 8 * 1024 * 1024
-                : 10 * 1024 * 1024;
-            if (project.file.bytes > limit)
-              throw new Error("File is too large to preview. Download to open it.");
-            const blob = await readProjectFileContent(project.file.url, signal);
-            if (blob.size > limit)
-              throw new Error("File is too large to preview. Download to open it.");
-            const mime = project.file.content_type.split(";", 1)[0];
-            const text =
-              mime.startsWith("text/") || ["application/json", "application/xml"].includes(mime);
-            if (text && blob.size > 2 * 1024 * 1024)
-              throw new Error("File is too large to preview. Download to open it.");
-            const content = text ? await decodeProjectText(blob) : null;
-            let tableContent: string | undefined;
-            if (["text/csv", "text/tab-separated-values"].includes(mime)) {
-              const bytes = new Uint8Array(await blob.arrayBuffer());
-              let binary = "";
-              for (let offset = 0; offset < bytes.length; offset += 32768)
-                binary += String.fromCharCode(...bytes.subarray(offset, offset + 32768));
-              tableContent = btoa(binary);
-            }
-            return {
-              object: "session.environment.filesystem.file_content",
-              path: path!,
-              content_type: project.file.content_type,
-              encoding: content === null ? "base64" : "utf-8",
-              content: content ?? "",
-              tableContent,
-              blob: content === null ? blob : undefined,
-              bytes: blob.size,
-            };
+            return projectFilePreview(project.file, path!, { signal });
           },
         }
       : {}),

@@ -8,7 +8,12 @@ import type { Comment } from "@/hooks/useComments";
 import { CodeViewer, type CodeViewerProps } from "./CodeViewer";
 import { FileViewerContext } from "./FileViewerContext";
 import { ImageLightboxProvider } from "@/components/ImageLightbox";
-import { HTML_PREVIEW_SANDBOX, MAX_RICH_MARKDOWN_BYTES } from "./codeViewerHelpers";
+import {
+  HTML_PREVIEW_SANDBOX,
+  MAX_COMMENTABLE_PREVIEW_MARKDOWN_BYTES,
+  MAX_RICH_MARKDOWN_BYTES,
+  isMarkdownTooLargeForRichView,
+} from "./codeViewerHelpers";
 import { BRIDGE_MSG } from "./htmlCommentBridge";
 import { connectHtmlPreviewBridge, requestedScrollRestore } from "@/test/htmlPreviewBridge";
 import { highlightCode } from "@/components/ai-elements/code-block";
@@ -143,6 +148,7 @@ interface ViewerOptions {
   conversationId?: string;
   viewMode?: "editor" | "preview" | "source" | "diff";
   truncated?: boolean;
+  markdownOverCommentLimit?: boolean;
   markdownSourceFallback?: boolean;
   mediaActive?: boolean;
   position?: { line: number; endLine?: number };
@@ -172,6 +178,7 @@ function viewerElement(content: string, panelOpen: boolean, path: string, opts: 
   return (
     <CodeViewer
       markdownSourceFallback={opts.markdownSourceFallback ?? false}
+      markdownOverCommentLimit={opts.markdownOverCommentLimit}
       position={opts.position}
       conversationId={opts.conversationId ?? "conv_1"}
       path={path}
@@ -1506,8 +1513,40 @@ it.each([true, false])(
   },
 );
 
+describe("explicit Preview above the comment limit", () => {
+  const overLimit = "# Over limit\n\n" + "a".repeat(MAX_COMMENTABLE_PREVIEW_MARKDOWN_BYTES + 1);
+
+  it("keeps Preview chunked and offers the edit hint below the rich editor limit", async () => {
+    renderViewer(overLimit, true, "medium.md", { viewMode: "preview", onRequestEditMode: vi.fn() });
+    expect(await screen.findByRole("heading", { name: "Over limit" })).toBeVisible();
+    expect(screen.getByRole("button", { name: /switch to edit mode/i })).toBeDefined();
+    expect(document.querySelector("[data-md-chunk]")).not.toBeNull();
+  });
+
+  it("opens Source for medium Markdown in editable Monaco", async () => {
+    renderViewer(overLimit, true, "medium.md", { viewMode: "source" });
+    expect(await screen.findByTestId("monaco-editor-stub")).toBeVisible();
+  });
+
+  it("keeps the latched Source editor when saved content falls below the comment limit", async () => {
+    renderViewer("# Small", true, "medium.md", {
+      viewMode: "source",
+      markdownOverCommentLimit: true,
+    });
+    expect(await screen.findByTestId("monaco-editor-stub")).toBeVisible();
+  });
+
+  it("keeps a small Preview on full layout with no hint", async () => {
+    renderViewer("# Small", true, "small.md", { viewMode: "preview", onRequestEditMode: vi.fn() });
+    expect(await screen.findByRole("heading", { name: "Small" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: /switch to edit mode/i })).toBeNull();
+    expect(document.querySelector("[data-md-chunk]")).toBeNull();
+  });
+});
+
 describe("large Markdown source fallback", () => {
-  const large = "# Large heading\n\n" + "a".repeat(MAX_RICH_MARKDOWN_BYTES + 1);
+  // A fenced body crosses the limit without a megabyte of inline Markdown parsing.
+  const large = "# Large heading\n\n~~~\n" + "a".repeat(MAX_RICH_MARKDOWN_BYTES + 1) + "\n~~~";
 
   it("edits in Monaco from source mode", async () => {
     vi.mocked(highlightCode).mockClear();
@@ -1521,17 +1560,19 @@ describe("large Markdown source fallback", () => {
   it("renders the preview, whose edit hint opens source", async () => {
     vi.mocked(highlightCode).mockClear();
     const onRequestEditMode = vi.fn();
+    const markdownSourceFallback = isMarkdownTooLargeForRichView("markdown", large);
+    expect(markdownSourceFallback).toBe(true);
     renderViewer(large, true, "large.md", {
       viewMode: "preview",
-      markdownSourceFallback: true,
+      markdownSourceFallback,
       onRequestEditMode,
     });
     expect(await screen.findByRole("heading", { name: "Large heading" })).toBeVisible();
     expect(screen.queryByTestId("monaco-editor-stub")).not.toBeInTheDocument();
     expect(highlightCode).not.toHaveBeenCalled();
-    expect(document.querySelector(".markdown-preview")?.className).toContain(
-      "content-visibility:auto",
-    );
+    const preview = document.querySelector(".markdown-preview");
+    expect(preview?.textContent?.length).toBeGreaterThan(MAX_RICH_MARKDOWN_BYTES);
+    expect(preview?.className).toContain("content-visibility:auto");
     fireEvent.click(screen.getByRole("button", { name: /switch to edit mode/i }));
     expect(onRequestEditMode).toHaveBeenCalledOnce();
   });

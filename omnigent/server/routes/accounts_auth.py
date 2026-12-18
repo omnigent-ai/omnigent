@@ -30,7 +30,7 @@ import logging
 import re
 import secrets
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 from fastapi import APIRouter, Request
 from pydantic import BaseModel, Field
@@ -144,6 +144,19 @@ class ChangePasswordRequest(BaseModel):
 
     old_password: str = Field(min_length=1, max_length=1024)
     new_password: str = Field(min_length=_MIN_PASSWORD_LENGTH, max_length=1024)
+
+
+class _PasswordUpdated(NamedTuple):
+    """A password write done off the event loop, for its route to finish.
+
+    :param generation: The account generation after the write, or
+        ``None`` when the user no longer exists.
+    :param new_password: The minted plaintext for an admin reset, or
+        ``None`` for a self-serve change.
+    """
+
+    generation: str | None
+    new_password: str | None = None
 
 
 def _set_session_cookie(
@@ -276,6 +289,11 @@ def create_accounts_auth_router(
     # off the loop. The lock is held until the worker settles, cancellation
     # included.
     login_lock = asyncio.Lock()
+    # Admin resets and self-serve changes hash (and a change first verifies) a
+    # password, the same deliberately expensive work, and each checks the account
+    # before writing it. Keep them single-flight with each other, as they were on
+    # the event loop: one runs at a time, to completion, cancellation included.
+    password_lock = asyncio.Lock()
 
     _secure = config.secure_cookies
     _session_cookie = config.session_cookie_name
@@ -420,7 +438,7 @@ def create_accounts_auth_router(
         user_id = auth_provider.get_user_id(request)
         if user_id is None:
             return JSONResponse(status_code=401, content={"error": "not authenticated"})
-        user = account_store.get_user(user_id)
+        user = await asyncio.to_thread(account_store.get_user, user_id)
         if user is None:
             # Cookie validated but user row gone — admin deleted them
             # mid-session. Surface as 401 so the frontend re-logs in.
@@ -440,7 +458,9 @@ def create_accounts_auth_router(
     @router.post("/invite")
     async def invite(request: Request, body: InviteRequest) -> Response:
         """Mint a single-use invite URL (admin only)."""
-        admin_id = auth_provider.get_user_id(request)
+        return await to_thread_joined(_invite, auth_provider.get_user_id(request), body)
+
+    def _invite(admin_id: str | None, body: InviteRequest) -> Response:
         if admin_id is None or not effective_admin(account_store.is_admin(admin_id)):
             return JSONResponse(status_code=403, content={"error": "admin only"})
 
@@ -679,7 +699,9 @@ def create_accounts_auth_router(
         user_id = auth_provider.get_user_id(request)
         if user_id is None:
             return JSONResponse(status_code=401, content={"error": "not authenticated"})
+        return await to_thread_joined(_magic_mint, user_id)
 
+    def _magic_mint(user_id: str) -> Response:
         token_id = secrets.token_urlsafe(32)
         now = int(time.time())
         account_store.create_token(
@@ -711,7 +733,9 @@ def create_accounts_auth_router(
         token_id = request.query_params.get("t", "").strip()
         if not token_id:
             return RedirectResponse(url=f"{config.base_url}/login?magic=missing", status_code=302)
+        return await to_thread_joined(_magic_redeem, token_id)
 
+    def _magic_redeem(token_id: str) -> Response:
         now = int(time.time())
         token = account_store.redeem_token(token_id, kind="magic", now_epoch_seconds=now)
         if token is None or token.user_id is None:
@@ -751,7 +775,9 @@ def create_accounts_auth_router(
     @router.get("/users")
     async def list_users(request: Request) -> Response:
         """List all users (admin only)."""
-        admin_id = auth_provider.get_user_id(request)
+        return await asyncio.to_thread(_list_users, auth_provider.get_user_id(request))
+
+    def _list_users(admin_id: str | None) -> Response:
         if admin_id is None or not effective_admin(account_store.is_admin(admin_id)):
             return JSONResponse(status_code=403, content={"error": "admin only"})
 
@@ -835,19 +861,14 @@ def create_accounts_auth_router(
         Also revokes the user's existing sessions and CLI logins.
         """
         admin_id = auth_provider.get_user_id(request)
-        if admin_id is None or not effective_admin(account_store.is_admin(admin_id)):
+        if admin_id is None:
             return JSONResponse(status_code=403, content={"error": "admin only"})
-
-        user = account_store.get_user(user_id)
-        if user is None:
-            return JSONResponse(status_code=404, content={"error": "not found"})
-
-        new_password = secrets.token_urlsafe(16)
-        with target_account_scope(user_id, user.account_generation):
-            generation = account_store.update_password(
-                user_id, hash_password(new_password), revoke_sessions=True
-            )
-        auth_provider.revoke_user_sessions(user_id)
+        async with password_lock:
+            outcome = await to_thread_joined(_reset_user_password, admin_id, user_id)
+            if isinstance(outcome, Response):
+                return outcome
+            auth_provider.revoke_user_sessions(user_id)
+        generation, new_password = outcome
         _logger.info(
             "auth/users/reset: %s reset by %s",
             _redact_for_log(user_id),
@@ -863,6 +884,21 @@ def create_accounts_auth_router(
             _reissue_session_cookie(resp, admin_id, generation)
         return resp
 
+    def _reset_user_password(admin_id: str, user_id: str) -> Response | _PasswordUpdated:
+        if not effective_admin(account_store.is_admin(admin_id)):
+            return JSONResponse(status_code=403, content={"error": "admin only"})
+
+        user = account_store.get_user(user_id)
+        if user is None:
+            return JSONResponse(status_code=404, content={"error": "not found"})
+
+        new_password = secrets.token_urlsafe(16)
+        with target_account_scope(user_id, user.account_generation):
+            generation = account_store.update_password(
+                user_id, hash_password(new_password), revoke_sessions=True
+            )
+        return _PasswordUpdated(generation, new_password)
+
     @router.post("/users/me/password")
     async def change_own_password(request: Request, body: ChangePasswordRequest) -> Response:
         """Self-serve password change (requires old password).
@@ -874,7 +910,20 @@ def create_accounts_auth_router(
         user_id = auth_provider.get_user_id(request)
         if user_id is None:
             return JSONResponse(status_code=401, content={"error": "not authenticated"})
+        async with password_lock:
+            outcome = await to_thread_joined(_change_own_password, user_id, body)
+            if isinstance(outcome, Response):
+                return outcome
+            auth_provider.revoke_user_sessions(user_id)
+        _logger.info("auth/users/me/password: changed for %s", _redact_for_log(user_id))
+        resp = Response(status_code=204)
+        if outcome.generation is not None:
+            _reissue_session_cookie(resp, user_id, outcome.generation)
+        return resp
 
+    def _change_own_password(
+        user_id: str, body: ChangePasswordRequest
+    ) -> Response | _PasswordUpdated:
         current_hash = account_store.get_password_hash(user_id)
         if current_hash is None:
             # User exists (cookie valid) but has no password — they
@@ -892,12 +941,7 @@ def create_accounts_auth_router(
         generation = account_store.update_password(
             user_id, hash_password(body.new_password), revoke_sessions=True
         )
-        auth_provider.revoke_user_sessions(user_id)
-        _logger.info("auth/users/me/password: changed for %s", _redact_for_log(user_id))
-        resp = Response(status_code=204)
-        if generation is not None:
-            _reissue_session_cookie(resp, user_id, generation)
-        return resp
+        return _PasswordUpdated(generation)
 
     return router
 

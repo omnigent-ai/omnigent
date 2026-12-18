@@ -1225,8 +1225,23 @@ def contained_realpath(candidate: str, prefix: str) -> str | None:
     if not probe.endswith(os.sep):
         probe += os.sep
     if probe.startswith(prefix):
-        return probe.rstrip(os.sep) or os.sep
+        resolved = probe.rstrip(os.sep) or os.sep
+        if has_unresolved_symlink(resolved):
+            return None
+        return resolved
     return None
+
+
+def has_unresolved_symlink(path: str) -> bool:
+    """Return whether a resolved absolute path still contains a symlink."""
+    current = path
+    while True:
+        if os.path.islink(current):
+            return True
+        parent = os.path.dirname(current)
+        if parent == current:
+            return False
+        current = parent
 
 
 @dataclass(frozen=True)

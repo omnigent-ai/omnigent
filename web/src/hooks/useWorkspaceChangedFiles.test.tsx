@@ -2003,6 +2003,8 @@ describe("resolveChatFilePath", () => {
     // [text, root, home, expected, why]
     ["src/app.ts", ROOT, HOME, rel("src/app.ts"), "plain relative path → unchanged"],
     ["foo.md", ROOT, HOME, rel("foo.md"), "bare relative basename → unchanged"],
+    ["./foo.html", ROOT, HOME, rel("foo.html"), "leading ./ names the same relative file"],
+    ["././src/app.ts", ROOT, HOME, rel("src/app.ts"), "repeated leading ./ → relative"],
     ["~/ws/foo.md", ROOT, HOME, abs("foo.md"), "tilde under root → root-level relative"],
     ["~/ws/src/app.ts", ROOT, HOME, abs("src/app.ts"), "tilde under root → nested relative"],
     ["/home/u/ws/src/app.ts", ROOT, HOME, abs("src/app.ts"), "absolute under root → relative"],
@@ -2036,6 +2038,11 @@ describe("resolveChatFilePath", () => {
     ["/etc/ssl/", ROOT, HOME, null, "outside path with trailing slash → a directory form"],
     ["~/ws/../secret.md", ROOT, HOME, null, "tilde with interior .. → unresolvable"],
     ["a/../b.md", ROOT, HOME, null, "relative with '..' segment → unresolvable"],
+    ["./../b.md", ROOT, HOME, null, "leading ./ before '..' → unresolvable"],
+    ["./a/./b.md", ROOT, HOME, null, "leading ./ before an interior '.' → unresolvable"],
+    ["./", ROOT, HOME, null, "the working folder itself, not a file"],
+    ["./~/secret.md", ROOT, HOME, null, "leading ./ before '~' → unresolvable"],
+    [".//etc/hosts", ROOT, HOME, null, "leading ./ before an absolute path → unresolvable"],
     // URLs / query / fragment can't name a workspace file — rejected up-front
     // so a trusted absolute path doesn't strip to a non-matching candidate.
     ["/home/u/ws/foo.md#L12", ROOT, HOME, null, "absolute with #fragment → unresolvable"],
