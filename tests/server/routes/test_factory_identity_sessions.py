@@ -6607,6 +6607,7 @@ async def test_role_start_distinguishes_an_absent_agent_from_a_deleted_selection
         "sharded-keyed-sandbox-http",
         "before-reply",
         "launch-failed",
+        "move-failed",
         "lost-bind",
         "remote",
         "connected-host",
@@ -6618,6 +6619,7 @@ async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
     from unittest.mock import Mock
 
     from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
+    from omnigent.entities import NewConversationItem
     from omnigent.planes.api import RoleSessionReply
     from omnigent.server.managed_hosts import parse_sandbox_config
     from omnigent.server.routes import _host_launch
@@ -6639,17 +6641,18 @@ async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
     created = asyncio.Event()
     observed = asyncio.Event()
     snapshots = []
+    fail_launch = placement in {"launch-failed", "move-failed"}
 
     async def record_launch(**kwargs: Any) -> None:
         launches.append(kwargs)
         if placement == "before-reply":
             await created.wait()
-        if placement in {"before-reply", "launch-failed"} and len(launches) == 1:
+        if (placement == "before-reply" or fail_launch) and len(launches) == 1:
             session = store.get_conversation(kwargs["session_id"])
             identity = identities.get_identity(pid, LEAD_IDENTITY_UUID)
             snapshots.append((session, identity.active_session_id))
             observed.set()
-            if placement == "launch-failed":
+            if fail_launch:
                 kwargs["tracker"].fail(session.id, "provisioning failed")
 
     launch_task = Mock(wraps=routes_core._start_managed_launch_task)
@@ -6657,7 +6660,7 @@ async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
     monkeypatch.setattr(routes_core, "_run_managed_launch", record_launch)
     repository = {"url": "https://git.example.com/team/app.git", "branch": "main"}
     config: dict[str, Any] = {"agent_id": PROJECT_AGENT_ID, "repository": repository}
-    if placement != "connected-host":
+    if placement not in {"connected-host", "move-failed"}:
         config.update(host_id="__sandbox__", sandbox_provider="daytona")
     else:
         config.update(host_id=_online_host(app, monkeypatch), workspace="/work/app")
@@ -6686,7 +6689,7 @@ async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
             return reply
 
         monkeypatch.setattr(app.state.role_sessions, "create", withhold_reply)
-    elif placement == "launch-failed":
+    elif fail_launch:
         app.state.startup_inputs = app.state.session_inputs
     elif placement == "lost-bind":
         winner = store.create_conversation(
@@ -6726,14 +6729,35 @@ async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
     if placement in {"remote", "before-reply"}:
         bind.assert_called_once_with(pid, LEAD_IDENTITY_UUID, session_id, expected=None)
         assert identities.get_identity(pid, LEAD_IDENTITY_UUID).active_session_id == session_id
-    if placement == "launch-failed":
+    if placement == "move-failed":
+        assert store.get_conversation(session_id).host_id == config["host_id"]
+        [message] = store.append(
+            session_id,
+            [NewConversationItem(response_id="resp_review", **_message("Review this."))],
+        )
+        path = f"/v1/sessions/{session_id}"
+        released = await client.patch(path, headers=HEADERS, json={"runner_id": ""})
+        assert released.status_code == 200, released.text
+        moved = await client.post(f"{path}/managed-host", headers=HEADERS, json={})
+        assert moved.status_code == 202, moved.text
+    if fail_launch:
         await poll_until_async(
-            lambda: store.get_conversation(session_id).labels.get(STARTUP_LABEL) == "failed",
+            lambda: (
+                (session := store.get_conversation(session_id)).runner_id is None
+                and session.host_id is None
+                and session.labels.get(STARTUP_LABEL) == "failed"
+            ),
             timeout_s=5,
         )
         assert snapshots[0][1] == session_id
         restarted = await _start(client, pid, "orchestrator")
         assert restarted.status_code == 200, restarted.text
+        if placement == "move-failed":
+            assert restarted.json() == {**started.json(), "created": False}
+            assert store.get_item(session_id, message.id) == message
+            assert identities.get_identity(pid, LEAD_IDENTITY_UUID).active_session_id == session_id
+            bind.assert_called_once_with(pid, LEAD_IDENTITY_UUID, session_id, expected=None)
+            return
         replacement = restarted.json()["session_id"]
         assert replacement != session_id and restarted.json()["created"]
         assert identities.get_identity(pid, LEAD_IDENTITY_UUID).active_session_id == replacement

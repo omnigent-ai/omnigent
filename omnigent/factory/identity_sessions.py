@@ -70,6 +70,7 @@ from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
     ROLE_LAUNCH_WITHDRAWN_LABEL_KEY,
     STARTUP_LABEL,
+    STARTUP_SETTLED_BY_LABEL,
     runner_seen_is_fresh,
 )
 from omnigent.telemetry.surface import resolve_session_surface
@@ -878,6 +879,7 @@ async def _start_identity_session(
                 and session.host_id is None
                 and session.runner_id is None
                 and session.labels.get(STARTUP_LABEL) == "failed"
+                and STARTUP_SETTLED_BY_LABEL not in session.labels
             )
         )
 
