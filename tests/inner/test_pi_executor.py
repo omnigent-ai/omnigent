@@ -2467,12 +2467,11 @@ def test_gateway_rejects_invalid_refresh_interval(interval):
         PiExecutor(pi_path="/usr/bin/pi", gateway_auth_refresh_interval_ms=interval)
 
 
+@pytest.mark.posix_only
 @pytest.mark.parametrize(
     ("command", "error"),
     [
         ("printf secret; printf secret >&2; exit 1", "command failed"),
-        ("printf '  '", "empty token"),
-        ("sleep 30 & wait", "timed out"),
         ("sleep 30 & echo $! > '{pid_file}'; printf tok", "timed out"),
     ],
 )

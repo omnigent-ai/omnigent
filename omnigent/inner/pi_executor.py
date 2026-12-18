@@ -125,7 +125,7 @@ from .executor import (
     TurnComplete,
     pending_interruption_marker,
 )
-from .model_credential import _authoritative_expiry
+from .model_credential import _authoritative_expiry, static_printf_secret
 from .sandbox import harness_sandbox_preparation, validate_harness_sandbox
 
 logger = logging.getLogger(__name__)
@@ -185,10 +185,18 @@ CodexEvent: TypeAlias = dict[str, Any]  # type: ignore[explicit-any]
 async def _fetch_shell_command_token(command: str, *, timeout_s: float | None = None) -> str:
     """Resolve a token with a deadline, without exposing helper output on failure.
 
-    Runs ``command`` through ``sh -c`` on POSIX and the Windows default shell
-    (``cmd.exe`` / ``%COMSPEC%``) on Windows, so Windows commands must use
-    Windows-compatible shell syntax.
+    Framework-generated static-key commands (``printf %s <shlex.quote(key)>``)
+    are decoded directly without spawning a shell so they work identically on
+    Windows and POSIX. Dynamic commands run through ``sh -c`` on POSIX and the
+    Windows default shell (``cmd.exe`` / ``%COMSPEC%``) on Windows, so Windows
+    commands must use Windows-compatible shell syntax.
     """
+    static_secret = static_printf_secret(command)
+    if static_secret is not None:
+        token = static_secret.strip()
+        if not token:
+            raise _GatewayAuthError("Pi gateway auth command returned an empty token")
+        return token
     if timeout_s is None:
         timeout_s = _GATEWAY_AUTH_TIMEOUT_S
     if IS_WINDOWS:

@@ -1100,6 +1100,15 @@ def test_process_age_ms_is_none_when_the_process_is_unreadable(
 async def test_pi_gateway_auth_helper_runs_and_kills_tree_cross_platform(tmp_path: Path) -> None:
     """Pi's gateway auth helper runs under the platform shell and reaps its tree on timeout."""
     from omnigent.inner import pi_executor
+    from omnigent.onboarding.provider_config import FamilyConfig
+    from omnigent.runtime.workflow import _provider_auth_command
+
+    quoted_token = "tok with 'quotes' & $var %TEMP%"
+    family = FamilyConfig(base_url="https://gateway.invalid/openai", api_key=quoted_token)
+    assert (
+        await pi_executor._fetch_shell_command_token(_provider_auth_command(family))
+        == quoted_token
+    )
 
     py = f'"{sys.executable}"'
     assert (
