@@ -103,9 +103,15 @@ page load, and Not now (closing the prompt) refuses that call and asks again on 
 When Spaces are on and the project has no other editors (no Edit or Manage grant to
 another user), the Lead offers a "<project name> overview" Space for the Home tab. It builds the
 Space when none is linked, declares `tickets.read` so the Space reads tickets live, publishes
-it, and asks the owner to link it through **⋯ → Home space**. Once `home_space_id` is set,
-the Lead keeps that Space current and doesn't replace it unless the owner asks. A shared
-project gets no Home space guidance from the Lead.
+it, and links it itself with `home_space_set`, then tells the owner in one sentence that the
+overview is on the Home tab. The tool is the Lead's own session only (whichever role routes
+events), for the project's owner: the Space must be the owner's, published and not a template,
+and it can't unlink. If the tool refuses, the Lead points the owner to **⋯ → Home space**. Once
+`home_space_id` is set, the Lead keeps that Space current with new revisions and replaces it
+with another of the owner's Spaces only when the owner asks or it rebuilds the page as a new
+Space; it never deletes it. An open board without a Home space re-reads the project's settings
+on its existing 30 s clock (owners with Spaces on only), so the Home tab appears within about
+30 seconds without a reload. A shared project gets no Home space guidance from the Lead.
 
 ## Driving it with the repro environment
 

@@ -83,13 +83,16 @@ def link_home_space(
         space_store, space
     ):
         raise space_missing
-    previous = home_space_id_or_none(factory_settings(project.config).get(HOME_SPACE_SETTING))
+    previous: str | None = None
 
     def authorize(locked: Project, session: Session) -> None:
-        # Still the owner's project on the locked row.
+        # Still the owner's project on the locked row; what it replaces is read there too,
+        # on every attempt, so a concurrent owner change is what the receipt names.
+        nonlocal previous
         del session
         if locked.user_id != owner:
             raise not_found()
+        previous = home_space_id_or_none(factory_settings(locked.config).get(HOME_SPACE_SETTING))
 
     updated = factory.settings.update(
         project.id,

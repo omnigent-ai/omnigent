@@ -325,6 +325,32 @@ describe("Factory Home Space", () => {
     }
   });
 
+  it.each([
+    ["spaces are off", { spaces: false, owned: true, linked: null }],
+    ["the viewer is not the owner", { spaces: true, owned: false, linked: null }],
+    ["a Home space is already linked", { spaces: true, owned: true, linked: "overview_1" }],
+  ])("does not re-read settings on the board's clock when %s", async (_name, scenario) => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      ownership.owned = scenario.owned;
+      const server = stubServer({ homeSpaceId: scenario.linked });
+      renderWithProviders(
+        <FactoryProjectGate projectName="Payments" searchQuery="" sessionsBoard={<div />} />,
+        { spaces: scenario.spaces },
+      );
+      await screen.findByRole("navigation", { name: "Project views" });
+      const settingsReads = () =>
+        server.requests.filter((r) => r.path === `${PROJECT}/factory` && r.method === "GET").length;
+      const before = settingsReads();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(65_000);
+      });
+      expect(settingsReads()).toBe(before);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("hides the Home tab when spaces is disabled or the viewer is not the owner", async () => {
     stubServer({ homeSpaceId: "overview_1" });
     const { unmount } = renderWithProviders(

@@ -520,9 +520,8 @@ async def _set_home_space(call: _Call, arguments: BaseModel) -> dict[str, Any]:
             call.caller,
             action="Linking the project's Home space",
             refusal=refusal,
+            lead_only=True,
         )
-        if identities.router_identity(call.factory, project) != LEAD_IDENTITY_UUID:
-            raise refusal
         state = request.app.state
         spaces_on = bool(getattr(state, "spaces_available", lambda: False)())
         space_store = getattr(state, "space_store", None)

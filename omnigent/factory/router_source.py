@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 from omnigent.errors import OmnigentError
 from omnigent.factory.access import FactoryCaller
+from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
 from omnigent.factory.runtime import (
     COORDINATION_LABEL_KEYS,
     LIVE_IDENTITY_LABEL_KEYS,
@@ -31,10 +32,14 @@ def require_router_source(
     *,
     action: str,
     refusal: OmnigentError,
+    lead_only: bool = False,
 ) -> tuple[Conversation, Project]:
     """The session *request* verifiably comes from, and its project, when that session is
     the project's live router and not a side chat of it. Raises *refusal* otherwise, or
     ``require_coordination``'s refusal for a side chat.
+
+    With *lead_only*, the session must instead be the Lead's own live session, whichever
+    role the project routes events to.
 
     The session header must name the caller's verified session, and the runner token
     must be bound to that session's runner.
@@ -62,7 +67,20 @@ def require_router_source(
     project = factory.project(caller.project.id)
     if project is None or not factory.project_active(project):
         raise refusal
-    router = factory.live_router_session(project, conversation=source)
+    if lead_only:
+        lead = factory.identities.get_identity(project.id, LEAD_IDENTITY_UUID)
+        router = (
+            factory.live_identity_session(
+                project,
+                lead,
+                read_only=True,
+                conversation=source if source_id == lead.active_session_id else None,
+            )
+            if lead is not None
+            else None
+        )
+    else:
+        router = factory.live_router_session(project, conversation=source)
     if router is None or router.id != source_id:
         raise refusal
     factory.require_coordination(
