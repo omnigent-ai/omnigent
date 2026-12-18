@@ -53,6 +53,7 @@ from omnigent.runner.transports.ws_tunnel.serve import (
     serve_tunnel,
 )
 from omnigent.telemetry.request_headers import client_user_agent
+from omnigent.util.tunnel_deflate import tunnel_client_extensions
 
 
 @dataclass
@@ -1352,6 +1353,7 @@ async def test_serve_tunnel_once_sends_bearer_header(
         max_size: int
         ping_interval: float
         ping_timeout: float
+        extensions: list[object]
 
     captured: dict[str, str | _ConnectKwargs] = {}
 
@@ -1471,6 +1473,9 @@ async def test_serve_tunnel_once_sends_bearer_header(
     # an SSLContext isn't equality-comparable to a literal).
     kwargs = dict(captured["kwargs"])
     assert isinstance(kwargs.pop("ssl"), ssl.SSLContext)
+    # The tunnel offers permessage-deflate that sends large messages raw.
+    extensions = kwargs.pop("extensions")
+    assert [type(e) for e in extensions] == [type(e) for e in tunnel_client_extensions()]
     # The runner also sends the first-party Origin sentinel so the server's
     # CSWSH origin guard admits the tunnel (a non-browser client), in
     # addition to the bearer and tunnel-binding token.
