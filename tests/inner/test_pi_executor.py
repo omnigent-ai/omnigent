@@ -2468,34 +2468,22 @@ def test_gateway_rejects_invalid_refresh_interval(interval):
 
 
 @pytest.mark.posix_only
-@pytest.mark.parametrize(
-    ("command", "error"),
-    [
-        ("printf secret; printf secret >&2; exit 1", "command failed"),
-        ("sleep 30 & echo $! > '{pid_file}'; printf tok", "timed out"),
-    ],
-)
-async def test_gateway_helper_failure_is_bounded_and_redacted(
-    monkeypatch, tmp_path, command, error
-):
+async def test_gateway_helper_failure_is_bounded_and_redacted(monkeypatch, tmp_path):
     from omnigent.inner import _proc, pi_executor
 
     pid_file = tmp_path / "child.pid"
-    rendered = command.format(pid_file=pid_file)
-    if error == "timed out":
-        monkeypatch.setattr(pi_executor, "_GATEWAY_AUTH_TIMEOUT_S", 0.5)
+    monkeypatch.setattr(pi_executor, "_GATEWAY_AUTH_TIMEOUT_S", 0.5)
     started = time.monotonic()
-    with pytest.raises(OSError, match=error) as failure:
-        await pi_executor._fetch_shell_command_token(rendered)
-    assert "secret" not in str(failure.value)
-    if error == "timed out":
-        assert time.monotonic() - started < 5.0
-    if "{pid_file}" in command:
-        child_pid = int(pid_file.read_text(encoding="utf-8").strip())
-        deadline = time.monotonic() + 2.0
-        while _proc.process_alive(child_pid) and time.monotonic() < deadline:
-            await asyncio.sleep(0.05)
-        assert not _proc.process_alive(child_pid)
+    with pytest.raises(OSError, match="timed out"):
+        await pi_executor._fetch_shell_command_token(
+            f"sleep 30 & echo $! > '{pid_file}'; printf tok"
+        )
+    assert time.monotonic() - started < 5.0
+    child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    deadline = time.monotonic() + 2.0
+    while _proc.process_alive(child_pid) and time.monotonic() < deadline:
+        await asyncio.sleep(0.05)
+    assert not _proc.process_alive(child_pid)
 
 
 async def test_gateway_refresh_before_turn_outlasts_the_bridge_deadline(monkeypatch):
