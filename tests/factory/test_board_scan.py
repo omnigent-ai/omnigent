@@ -2173,3 +2173,21 @@ async def test_a_negative_scan_interval_turns_the_scan_off_until_it_changes(scan
     clock.now += board_scan.SCAN_SECONDS
     await worker._board_scan.maybe_scan(leased=False)
     assert len(_reminders(board, project, ticket)) == 1
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        (5, 5.0),
+        (-1, None),
+        (0, 60.0),
+        (float("nan"), 60.0),
+        (float("inf"), 60.0),
+        (float("-inf"), 60.0),
+        (True, 60.0),
+        ("5", 60.0),
+    ],
+)
+def test_only_a_finite_negative_value_turns_a_loop_off(value, expected):
+    # Every cadence hook shares this normalization, so a malformed value never stops a loop.
+    assert board_scan.seconds_or_off(value, 60.0) == expected

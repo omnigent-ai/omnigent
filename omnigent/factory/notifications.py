@@ -615,16 +615,17 @@ class FactoryNotifications:
         """Share each tick's ownership answers across the outbox and board scan."""
         assert self._owned_projects is not None
         while True:
+            await self._read_scale()
+            if self._scale is None:
+                await asyncio.sleep(POLL_SECONDS)
+                continue
             try:
                 resolve = self._runtime.project_ownership.for_tick(self._owned_projects)
                 await self.run_pass(resolve=resolve)
                 await self._board_scan.maybe_scan(leased=False, resolve=resolve)
             except Exception:
                 _logger.exception("Could not deliver Factory ticket activity")
-            await self._read_scale()
-            await asyncio.sleep(
-                POLL_SECONDS if self._scale is None else LEASE_POLL_SECONDS * self._scale
-            )
+            await asyncio.sleep(LEASE_POLL_SECONDS * self._scale)
 
     async def _run(self) -> None:
         timed = True

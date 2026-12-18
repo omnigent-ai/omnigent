@@ -125,17 +125,15 @@ def wait_origin(events: list[ScanEvent], raw: str) -> ScanEvent | None:
 def seconds_or_off(value: object, default: float) -> float | None:
     """*value* as a positive number of seconds, ``None`` (off) when negative, else *default*.
 
-    A deployment turns a loop off with a negative value. Zero, NaN and non-numbers keep
-    *default*, so an unset or malformed hook never stops the loop.
+    A deployment turns a loop off with a finite negative value. Zero, NaN, infinities and
+    non-numbers keep *default*, so an unset or malformed hook never stops the loop.
     """
     if isinstance(value, bool) or not isinstance(value, int | float):
         return default
     seconds = float(value)
-    if math.isnan(seconds) or seconds == 0:
+    if not math.isfinite(seconds) or seconds == 0:
         return default
-    if seconds < 0:
-        return None
-    return seconds if math.isfinite(seconds) else default
+    return None if seconds < 0 else seconds
 
 
 class BoardScanDelivery(Protocol):

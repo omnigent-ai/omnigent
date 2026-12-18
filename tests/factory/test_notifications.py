@@ -2562,6 +2562,57 @@ async def test_foreign_page_advances_without_retry(board: _Board, monkeypatch: p
 
 
 @pytest.mark.asyncio
+async def test_a_negative_interval_scale_stops_the_project_poll_until_it_changes(
+    board, monkeypatch
+) -> None:
+    # The sharded loop reads the scale before its pass, so while off it reads nothing and
+    # delivers nothing; the first pass after the scale turns positive resumes delivery.
+    sleeps: list[float] = []
+    slept = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def sleep(seconds):
+        sleeps.append(seconds)
+        slept.set()
+        await resume.wait()
+        resume.clear()
+
+    monkeypatch.setattr(
+        notifications, "asyncio", SimpleNamespace(**(vars(asyncio) | {"sleep": sleep}))
+    )
+    checked = AsyncMock(return_value={"quiet"})
+    scale = [-1.0]
+    worker = FactoryNotifications(
+        board.factory,
+        board.sent,
+        owned_projects=checked,
+        elect_scanner=lambda: True,
+        interval_scale=lambda: scale[0],
+    )
+    worker._defer_batch((0, "quiet", "input"))
+    try:
+        with recorded_statements(engines=[sa.Engine]) as statements:
+            worker.start(turn_end_enabled=lambda: True)
+            await asyncio.wait_for(slept.wait(), 5)
+            slept.clear()
+            resume.set()
+            await asyncio.wait_for(slept.wait(), 5)
+        assert statements == []
+        checked.assert_not_called()
+        assert sleeps == [notifications.POLL_SECONDS, notifications.POLL_SECONDS]
+        scale[0] = 1.0
+        slept.clear()
+        with recorded_statements(engines=[sa.Engine]) as resumed:
+            resume.set()
+            await asyncio.wait_for(slept.wait(), 5)
+        checked.assert_awaited_once_with(("quiet",))
+        assert any("project_ticket_events" in sql for sql in resumed)
+        assert sleeps[-1] == notifications.LEASE_POLL_SECONDS
+    finally:
+        await worker.stop()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("digests, scans", [(False, 5), (True, 7), (True, 0)])
 async def test_project_poll_skips_outbox_election(board, monkeypatch, digests, scans):
     interval = asyncio.get_running_loop().create_future()
