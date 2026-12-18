@@ -9,6 +9,7 @@ import {
   applyNotModified,
   applyRead,
   applyWrite,
+  clearStamps,
   emptyEntry,
   mergeEntries,
   type Identity,
@@ -169,6 +170,65 @@ export class PullRequestMetadataClient {
       this.views.set(id, view);
     }
     return view;
+  }
+
+  /**
+   * The entry a session's host holds for `url`, as the repository's effective reader, or
+   * nothing when no reader has answered for it.
+   */
+  lookup(sessionId: string, githubHost: string, url: string): CatalogEntry | undefined {
+    const parsed = parseCodeHostPullRequestUrl(url, [githubHost]);
+    if (!parsed) return undefined;
+    const probe: CatalogReader = { sessionId, githubHost, hostId: "", login: "" };
+    const effective = this.effective.get(repositoryKey(probe, parsed.repository));
+    if (!effective) return undefined;
+    return this.get({
+      pr: pullRequestKey(parsed.url),
+      reader: { sessionId, githubHost, hostId: effective.hostId, login: effective.login },
+    });
+  }
+
+  /** The login answering for a session's repository now, if any answered. */
+  effectiveReader(
+    sessionId: string,
+    githubHost: string,
+    repository: string,
+  ): EffectiveReader | undefined {
+    return this.effective.get(
+      repositoryKey({ sessionId, githubHost, hostId: "", login: "" }, repository),
+    );
+  }
+
+  /**
+   * A host's clock stepped back: its readers' entries keep their values but lose their stamps
+   * and ETags, so the next answer replaces them and reads every group in full.
+   */
+  clearStamps(sessionId: string, hostId: string): void {
+    for (const [id, entry] of this.entries) {
+      const reader = entry.key.reader;
+      if (reader.sessionId !== sessionId || reader.hostId !== hostId) continue;
+      const draft = structuredClone(entry);
+      clearStamps(draft);
+      this.entries.set(id, draft);
+      this.pendingUpserts.add(id);
+      this.changed(id);
+    }
+    for (const [key, effective] of this.effective) {
+      const [owner] = JSON.parse(key) as [string];
+      if (owner === sessionId && effective.hostId === hostId)
+        this.effective.set(key, { ...effective, readAt: 0 });
+    }
+    this.scheduleFlush();
+  }
+
+  /** The device store, for the scheduler's rate window; null while memory only. */
+  get persistentStore(): PullRequestMetadataStore | null {
+    return this.store;
+  }
+
+  /** The namespace this client keeps, or null for memory only. */
+  get namespace(): Namespace | null {
+    return this.options.namespace;
   }
 
   subscribe(key: CatalogKey, listener: () => void): () => void {

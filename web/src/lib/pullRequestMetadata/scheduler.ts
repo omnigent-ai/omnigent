@@ -1,0 +1,751 @@
+// When the catalog asks hosts about pull requests, and in which calls. Surfaces say what they
+// show; the scheduler coalesces what's due into one call per session host at a time, cold-fills
+// what was never seen and revalidates the rest, within 6 calls a minute per reader across tabs.
+
+import { PullRequestListField } from "@/gen/omnigent/api/workspace/v1alpha1/workspace_pb";
+
+import {
+  answerRows,
+  answerStamp,
+  recordColdFillRow,
+  recordRevalidateRow,
+  type AnswerStamp,
+  type RowOutcome,
+  type SentValidators,
+} from "./answers";
+import type { PullRequestMetadataClient } from "./client";
+import {
+  browserChannel,
+  memoryRateWindow,
+  RATE_WINDOW_MS,
+  storeRateWindow,
+  type ChannelFactory,
+  type LeaderLocks,
+  type RateWindow,
+  type ReleaseLock,
+  type SchedulerChannel,
+} from "./leadership";
+import { confirmationInterval, DUE_STEP_MS, probeGroups, roundDue, type Activity } from "./pacing";
+import {
+  COLD_FILL_CAPABILITY,
+  REVALIDATE_CAPABILITY,
+  type ListStatsCall,
+  type MetadataTransport,
+  type ValidatorsInit,
+} from "./transport";
+import type { CatalogEntry, CatalogField } from "./types";
+
+export const CALLS_PER_READER_PER_MINUTE = 6;
+/** Per tab, where tabs can't elect a leader to share one window. */
+export const CALLS_PER_TAB_WITHOUT_LOCKS = 2;
+export const MAX_PULL_REQUESTS_PER_CALL = 25;
+/** A host answering without naming a login this many times in a row reads as before. */
+export const UNRESOLVED_STRIKES = 3;
+/** A forwarded key the leader hasn't heard again for this long is dropped. */
+const FORWARDED_TTL_MS = 2 * RATE_WINDOW_MS;
+/** A cold fill that failed or was deferred is tried again no sooner than this. */
+const COLD_RETRY_MS = 60_000;
+export const SCHEDULER_CHANNEL = "omnigent-pr-metadata-scheduler";
+/** A hidden tab that hasn't heard a leader for this long may lead. */
+const LEADER_SILENCE_MS = 30_000;
+
+/** A pull request a surface shows, on one session's host. */
+export interface Target {
+  sessionId: string;
+  githubHost: string;
+  url: string;
+}
+
+export interface Need {
+  fields: readonly CatalogField[];
+  /** visible: on screen; near: rendered or about to be; background: kept warm only. */
+  visibility: "visible" | "near" | "background";
+}
+
+export interface ActivitySource {
+  current: () => Activity;
+  subscribe: (listener: () => void) => () => void;
+}
+
+export interface SchedulerOptions {
+  client: PullRequestMetadataClient;
+  transport: MetadataTransport;
+  /** The flag, re-read before every call. */
+  enabled: () => boolean;
+  activity?: ActivitySource;
+  /** Web Locks, or null to schedule this tab alone. */
+  locks?: LeaderLocks | null;
+  channel?: ChannelFactory;
+  now?: () => number;
+  /** This tab's id among the namespace's tabs. */
+  tabId?: string;
+}
+
+type Mode = "cold_fill" | "revalidate";
+
+interface TargetState {
+  target: Target;
+  needs: Map<number, Need>;
+  /** Forwarded by another tab, until it expires unless resent. */
+  forwarded?: { need: Need; expiresAt: number };
+  prefetch?: Need;
+  refresh: boolean;
+  refreshWaiters: (() => void)[];
+  askedAt?: number;
+  checksAskedAt?: number;
+  reviewsAskedAt?: number;
+  coldTriedAt?: number;
+  inFlight: boolean;
+}
+
+interface HostState {
+  strikes: number;
+  disabled: boolean;
+  clock?: { bootId: string; hostId: string; maxReadAt: number };
+}
+
+type ForwardedKey = Target & { need: Need; refresh: boolean };
+
+type ChannelMessage =
+  | { type: "leader"; namespace: string; tabId: string; visible: boolean }
+  | { type: "want-leader"; namespace: string; tabId: string }
+  | { type: "stepped-down"; namespace: string; tabId: string }
+  | { type: "keys"; namespace: string; tabId: string; keys: ForwardedKey[] };
+
+const FIELD_REQUESTS: Partial<Record<CatalogField, PullRequestListField>> = {
+  title: PullRequestListField.TITLE,
+  author: PullRequestListField.AUTHOR,
+  reviewers: PullRequestListField.REVIEWERS,
+  reviews: PullRequestListField.REVIEWERS,
+  labels: PullRequestListField.LABELS,
+  ci: PullRequestListField.REQUIRED_CHECKS,
+};
+
+function targetKey(target: Target): string {
+  return JSON.stringify([
+    target.sessionId,
+    target.githubHost.toLowerCase(),
+    target.url.toLowerCase(),
+  ]);
+}
+
+function readerKey(target: Target): string {
+  return JSON.stringify([target.sessionId, target.githubHost.toLowerCase()]);
+}
+
+const documentActivity = (): ActivitySource => {
+  let lastInput = Date.now();
+  const listeners = new Set<() => void>();
+  const onInput = () => {
+    lastInput = Date.now();
+  };
+  const onVisibility = () => {
+    for (const listener of listeners) listener();
+  };
+  return {
+    current: () => ({
+      visible: typeof document === "undefined" || document.visibilityState !== "hidden",
+      idleMs: Date.now() - lastInput,
+    }),
+    subscribe: (listener) => {
+      if (listeners.size === 0 && typeof window !== "undefined") {
+        window.addEventListener("pointerdown", onInput);
+        window.addEventListener("keydown", onInput);
+        document.addEventListener("visibilitychange", onVisibility);
+      }
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+        if (listeners.size === 0 && typeof window !== "undefined") {
+          window.removeEventListener("pointerdown", onInput);
+          window.removeEventListener("keydown", onInput);
+          document.removeEventListener("visibilitychange", onVisibility);
+        }
+      };
+    },
+  };
+};
+
+export class PullRequestMetadataScheduler {
+  private readonly options: SchedulerOptions;
+  private readonly client: PullRequestMetadataClient;
+  private readonly now: () => number;
+  private readonly activity: ActivitySource;
+  private readonly tabId: string;
+  private readonly targets = new Map<string, TargetState>();
+  private readonly hosts = new Map<string, HostState>();
+  private readonly inFlight = new Set<string>();
+  /** Repositories whose REST and GraphQL rollups disagreed, by session host and name. */
+  private readonly graphqlOnly = new Set<string>();
+  private readonly memoryWindow: RateWindow;
+  private sharedWindow: RateWindow | null = null;
+  private role: "leader" | "forwarder" | "solo";
+  private release: ReleaseLock | null = null;
+  private channel: SchedulerChannel | null = null;
+  private leaderVisible = true;
+  /** When this tab last heard of a leader, itself included when it stepped down. */
+  private leaderHeardAt: number | null = null;
+  private stepDownAsked = false;
+  private timer: ReturnType<typeof setTimeout> | null = null;
+  private pumping = false;
+  private pumpAgain = false;
+  private closed = false;
+  private nextNeed = 1;
+  private readonly stopActivity: () => void;
+  private readonly hostListeners = new Set<() => void>();
+
+  constructor(options: SchedulerOptions) {
+    this.options = options;
+    this.client = options.client;
+    this.now = options.now ?? Date.now;
+    this.activity = options.activity ?? documentActivity();
+    this.tabId = options.tabId ?? globalThis.crypto.randomUUID();
+    const locks = options.locks === undefined ? null : options.locks;
+    this.role = locks ? "forwarder" : "solo";
+    this.memoryWindow = memoryRateWindow(
+      this.role === "solo" && this.client.namespace
+        ? CALLS_PER_TAB_WITHOUT_LOCKS
+        : CALLS_PER_READER_PER_MINUTE,
+    );
+    if (locks) this.channel = (options.channel ?? browserChannel)(SCHEDULER_CHANNEL);
+    if (this.channel) this.channel.onmessage = (event) => void this.receive(event.data);
+    this.stopActivity = this.activity.subscribe(() => this.onActivity());
+  }
+
+  /**
+   * The leader's window lives in the namespace's IndexedDB record once the catalog has loaded,
+   * so every tab and a new leader share it; a tab on its own, or memory only, counts alone.
+   */
+  private rateWindow(): RateWindow {
+    const store = this.client.persistentStore;
+    if (this.role === "solo" || !store) return this.memoryWindow;
+    this.sharedWindow ??= storeRateWindow(store, CALLS_PER_READER_PER_MINUTE);
+    return this.sharedWindow;
+  }
+
+  private get namespace(): string {
+    return this.client.namespace?.id ?? "memory";
+  }
+
+  /** Show `target` with `need` until the returned function is called. */
+  want(target: Target, need: Need): () => void {
+    const state = this.state(target);
+    const id = this.nextNeed++;
+    state.needs.set(id, need);
+    this.schedule();
+    return () => {
+      state.needs.delete(id);
+      this.drop(state);
+    };
+  }
+
+  /** Read `target`'s fields once, as a nearby row would, if the catalog has none. */
+  prefetch(target: Target, fields: readonly CatalogField[]): void {
+    this.state(target).prefetch = { fields, visibility: "near" };
+    this.schedule();
+  }
+
+  /** The user asked: confirm these now, merged pull requests included, within the cap. */
+  refresh(targets: readonly Target[]): Promise<void> {
+    const done = targets.map(
+      (target) =>
+        new Promise<void>((resolve) => {
+          const state = this.state(target);
+          state.refresh = true;
+          state.refreshWaiters.push(resolve);
+        }),
+    );
+    this.schedule();
+    return Promise.all(done).then(() => undefined);
+  }
+
+  /** Whether the session's host answered without a login too often, or without stamps. */
+  hostDisabled(sessionId: string): boolean {
+    return this.hosts.get(sessionId)?.disabled === true;
+  }
+
+  /** Called when a host turns the catalog off for its session. */
+  subscribeHosts(listener: () => void): () => void {
+    this.hostListeners.add(listener);
+    return () => this.hostListeners.delete(listener);
+  }
+
+  close(): void {
+    this.closed = true;
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = null;
+    this.stopActivity();
+    this.channel?.close();
+    this.channel = null;
+    this.release?.();
+    this.release = null;
+    for (const state of this.targets.values()) for (const waiter of state.refreshWaiters) waiter();
+    this.targets.clear();
+  }
+
+  private state(target: Target): TargetState {
+    const key = targetKey(target);
+    let state = this.targets.get(key);
+    if (!state) {
+      state = { target, needs: new Map(), refresh: false, refreshWaiters: [], inFlight: false };
+      this.targets.set(key, state);
+    }
+    return state;
+  }
+
+  private drop(state: TargetState): void {
+    const idle =
+      state.needs.size === 0 &&
+      !state.forwarded &&
+      !state.prefetch &&
+      !state.refresh &&
+      !state.inFlight;
+    if (idle) this.targets.delete(targetKey(state.target));
+  }
+
+  private host(sessionId: string): HostState {
+    let host = this.hosts.get(sessionId);
+    if (!host) this.hosts.set(sessionId, (host = { strikes: 0, disabled: false }));
+    return host;
+  }
+
+  /** Run a pass now, after the current task; never more than one at a time. */
+  private schedule(): void {
+    if (this.closed) return;
+    queueMicrotask(() => void this.pump());
+  }
+
+  private onActivity(): void {
+    const visible = this.activity.current().visible;
+    if (this.role === "leader")
+      this.post({ type: "leader", namespace: this.namespace, tabId: this.tabId, visible });
+    if (this.role === "forwarder" && visible && !this.leaderVisible)
+      this.post({ type: "want-leader", namespace: this.namespace, tabId: this.tabId });
+    if (this.role === "leader" && visible) this.stepDownAsked = false;
+    this.schedule();
+  }
+
+  private post(message: ChannelMessage): void {
+    this.channel?.postMessage(message);
+  }
+
+  private async receive(data: unknown): Promise<void> {
+    const message = data as ChannelMessage | null;
+    if (this.closed || !message || message.namespace !== this.namespace) return;
+    if (message.type === "leader") {
+      this.leaderVisible = message.visible;
+      this.leaderHeardAt = this.now();
+      if (this.role === "forwarder") {
+        // A new leader, or one that changed: tell it what this tab still needs.
+        this.forward();
+        if (this.activity.current().visible && !message.visible)
+          this.post({ type: "want-leader", namespace: this.namespace, tabId: this.tabId });
+      }
+    } else if (message.type === "want-leader") {
+      if (this.role === "leader" && !this.activity.current().visible) {
+        this.stepDownAsked = true;
+        this.stepDownIfIdle();
+      }
+    } else if (message.type === "stepped-down") {
+      if (this.role === "forwarder" && this.activity.current().visible) await this.tryLead();
+    } else if (message.type === "keys" && this.role === "leader") {
+      for (const key of message.keys) this.acceptForwarded(key);
+      // A hidden leader's timers are throttled: forwarded keys go as soon as a slot is free.
+      this.schedule();
+    }
+  }
+
+  private acceptForwarded(key: ForwardedKey): void {
+    const state = this.state(key);
+    state.forwarded = { need: key.need, expiresAt: this.now() + FORWARDED_TTL_MS };
+    if (key.refresh) state.refresh = true;
+  }
+
+  private stepDownIfIdle(): void {
+    if (!this.stepDownAsked || this.inFlight.size > 0 || this.role !== "leader") return;
+    this.stepDownAsked = false;
+    this.role = "forwarder";
+    this.leaderHeardAt = this.now();
+    this.release?.();
+    this.release = null;
+    this.post({ type: "stepped-down", namespace: this.namespace, tabId: this.tabId });
+  }
+
+  /**
+   * A shown tab may take the lock whenever it's free. A hidden one only when no leader has been
+   * heard for a while, as when the leader's tab closed, so it doesn't win back a lock it just
+   * handed to a shown tab.
+   */
+  private mayLead(): boolean {
+    if (this.activity.current().visible || this.leaderHeardAt === null) return true;
+    return this.now() - this.leaderHeardAt >= LEADER_SILENCE_MS;
+  }
+
+  private async tryLead(): Promise<boolean> {
+    const locks = this.options.locks;
+    if (!locks || this.role !== "forwarder") return this.role !== "forwarder";
+    const release = await locks.tryAcquire(`omnigent-pr-metadata:${this.namespace}`);
+    if (!release) return false;
+    if (this.closed) {
+      release();
+      return false;
+    }
+    this.release = release;
+    this.role = "leader";
+    this.post({
+      type: "leader",
+      namespace: this.namespace,
+      tabId: this.tabId,
+      visible: this.activity.current().visible,
+    });
+    this.schedule();
+    return true;
+  }
+
+  /** Send the leader every key this tab has due, with how it's shown here. */
+  private forward(): void {
+    const now = this.now();
+    const keys: ForwardedKey[] = [];
+    for (const state of this.targets.values()) {
+      const need = this.strongestNeed(state, now, false);
+      if (!need && !state.refresh) continue;
+      keys.push({
+        ...state.target,
+        need: need ?? { fields: [], visibility: "visible" },
+        refresh: state.refresh,
+      });
+      if (state.refresh) {
+        // This tab can't see the leader's answer arrive: the request is handed over.
+        state.refresh = false;
+        for (const waiter of state.refreshWaiters.splice(0)) waiter();
+      }
+    }
+    if (keys.length)
+      this.post({ type: "keys", namespace: this.namespace, tabId: this.tabId, keys });
+  }
+
+  /** The most urgent need for a key: this tab's own, or one another tab forwarded. */
+  private strongestNeed(state: TargetState, now: number, includeForwarded = true): Need | null {
+    const needs = [...state.needs.values()];
+    if (state.prefetch) needs.push(state.prefetch);
+    if (includeForwarded && state.forwarded) {
+      if (state.forwarded.expiresAt > now) needs.push(state.forwarded.need);
+      else state.forwarded = undefined;
+    }
+    const visible = this.activity.current().visible;
+    const rank = (need: Need) =>
+      need.visibility === "visible" && (visible || need === state.forwarded?.need)
+        ? 2
+        : need.visibility === "background"
+          ? 0
+          : 1;
+    if (!needs.length) return null;
+    const best = Math.max(...needs.map(rank));
+    const fields = [...new Set(needs.flatMap((need) => need.fields))];
+    return { fields, visibility: best === 2 ? "visible" : best === 1 ? "near" : "background" };
+  }
+
+  /** When `state` is next due, how, and how urgently; null when it isn't. */
+  private due(
+    state: TargetState,
+    now: number,
+  ): { at: number; mode: Mode; priority: number } | null {
+    if (state.inFlight || this.hostDisabled(state.target.sessionId)) return null;
+    const need = this.strongestNeed(state, now);
+    const entry = this.client.lookup(
+      state.target.sessionId,
+      state.target.githubHost,
+      state.target.url,
+    );
+    const mode: Mode = entry ? "revalidate" : "cold_fill";
+    if (state.refresh) return { at: now, mode, priority: 3 };
+    if (!need || need.visibility === "background") return null;
+    if (!entry) {
+      const retryAt = state.coldTriedAt === undefined ? now : state.coldTriedAt + COLD_RETRY_MS;
+      return { at: retryAt, mode, priority: need.visibility === "visible" ? 2 : 1 };
+    }
+    // A cached entry is confirmed only while it's shown; `near` waits for the next look.
+    if (need.visibility !== "visible") return null;
+    const interval = confirmationInterval(entry, this.activity.current());
+    if (interval === null) return null;
+    const at = state.askedAt === undefined ? now : roundDue(state.askedAt + interval);
+    return { at, mode, priority: 2 };
+  }
+
+  private async pump(): Promise<void> {
+    if (this.pumping) {
+      this.pumpAgain = true;
+      return;
+    }
+    this.pumping = true;
+    try {
+      await this.passUntilSettled();
+    } finally {
+      this.pumping = false;
+    }
+  }
+
+  /** One pass, then another while something asked for one during it. */
+  private async passUntilSettled(): Promise<void> {
+    this.pumpAgain = false;
+    await this.pass();
+    if (this.pumpAgain && !this.closed) await this.passUntilSettled();
+  }
+
+  private async pass(): Promise<void> {
+    if (this.closed || !this.options.enabled()) return;
+    if (this.role === "forwarder" && !(this.mayLead() && (await this.tryLead()))) {
+      this.forward();
+      this.wakeAt(this.nextDue(this.now()));
+      return;
+    }
+    const now = this.now();
+    const byReader = new Map<string, { state: TargetState; mode: Mode; priority: number }[]>();
+    let wake: number | null = null;
+    for (const state of this.targets.values()) {
+      const due = this.due(state, now);
+      if (!due) continue;
+      if (due.at > now) {
+        wake = wake === null ? due.at : Math.min(wake, due.at);
+        continue;
+      }
+      const capability = due.mode === "revalidate" ? REVALIDATE_CAPABILITY : COLD_FILL_CAPABILITY;
+      // A host that doesn't list the mode gets nothing; its surfaces read as before.
+      if (!this.options.transport.serves(state.target.sessionId, capability)) continue;
+      const key = readerKey(state.target);
+      const list = byReader.get(key) ?? [];
+      list.push({ state, mode: due.mode, priority: due.priority });
+      byReader.set(key, list);
+    }
+    // Each reader's call is reserved and sent on its own: one reader's full window never
+    // holds back another's.
+    const retries = await Promise.all(
+      [...byReader].map(([key, list]) => this.startCall(key, list)),
+    );
+    for (const retry of retries)
+      if (retry !== null) wake = wake === null ? retry : Math.min(wake, retry);
+    this.wakeAt(wake);
+  }
+
+  /**
+   * Reserve a slot for one reader's most urgent keys and send them in one call.
+   *
+   * @returns When to try again if the reader's window is full, else null.
+   */
+  private async startCall(
+    key: string,
+    list: { state: TargetState; mode: Mode; priority: number }[],
+  ): Promise<number | null> {
+    if (this.inFlight.has(key)) return null;
+    list.sort((left, right) => right.priority - left.priority);
+    const mode = list[0].mode;
+    const batch = list
+      .filter((item) => item.mode === mode)
+      .slice(0, MAX_PULL_REQUESTS_PER_CALL)
+      .map((item) => item.state);
+    if (!(await this.rateWindow().reserve(key, this.now()))) {
+      // The minute's calls are spent: try again when the window can have room.
+      return roundDue(this.now() + DUE_STEP_MS);
+    }
+    if (this.closed || !this.options.enabled()) return null;
+    void this.send(key, mode, batch);
+    return null;
+  }
+
+  private nextDue(now: number): number | null {
+    let wake: number | null = null;
+    for (const state of this.targets.values()) {
+      const due = this.due(state, now);
+      if (due && due.at > now) wake = wake === null ? due.at : Math.min(wake, due.at);
+    }
+    return wake;
+  }
+
+  private wakeAt(time: number | null): void {
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = null;
+    if (time === null || this.closed) return;
+    this.timer = setTimeout(() => this.schedule(), Math.max(0, time - this.now()));
+  }
+
+  private validators(
+    state: TargetState,
+    entry: CatalogEntry,
+    now: number,
+  ): {
+    init: ValidatorsInit;
+    sent: SentValidators;
+  } {
+    const probes = probeGroups(
+      entry,
+      { checks: state.checksAskedAt, reviews: state.reviewsAskedAt },
+      now,
+    );
+    const { pull, reviews, checks } = entry.validators;
+    const checksSent = checks?.group === "checks" ? checks : undefined;
+    const repository = JSON.stringify([
+      state.target.sessionId,
+      entry.data.repository.toLowerCase(),
+    ]);
+    return {
+      init: {
+        pull: pull?.group === "pull" ? pull.etag : "",
+        reviews: reviews?.group === "reviews" ? reviews.etag : "",
+        headSha: checksSent?.headSha ?? entry.data.headSha ?? "",
+        checkRuns: checksSent?.runs ?? [],
+        status: checksSent?.status ?? "",
+        probeChecks: probes.checks,
+        probeReviews: probes.reviews,
+        requiredChecks: entry.data.requiredChecks?.names ?? [],
+        requiredChecksKnown: entry.data.requiredChecks?.known === true,
+        ciGraphqlOnly: this.graphqlOnly.has(repository),
+        baseRef: entry.data.baseRef ?? "",
+      },
+      sent: { pull, reviews, checks: checksSent },
+    };
+  }
+
+  private async send(key: string, mode: Mode, batch: TargetState[]): Promise<void> {
+    const now = this.now();
+    const { sessionId, githubHost } = batch[0].target;
+    const sent = new Map<string, SentValidators>();
+    const call: ListStatsCall = {
+      prUrls: [],
+      revalidate: mode === "revalidate",
+      validators: {},
+      fields: [],
+    };
+    const fields = new Set<PullRequestListField>();
+    for (const state of batch) {
+      state.inFlight = true;
+      call.prUrls.push(state.target.url);
+      const need = this.strongestNeed(state, now);
+      if (mode === "revalidate") {
+        const entry = this.client.lookup(sessionId, githubHost, state.target.url);
+        if (entry) {
+          const { init, sent: validators } = this.validators(state, entry, now);
+          call.validators[state.target.url] = init;
+          sent.set(state.target.url, validators);
+          if (init.probeChecks) state.checksAskedAt = now;
+          if (init.probeReviews) state.reviewsAskedAt = now;
+        }
+      } else {
+        for (const field of need?.fields ?? []) {
+          const requested = FIELD_REQUESTS[field];
+          if (requested !== undefined) fields.add(requested);
+        }
+      }
+    }
+    call.fields = [...fields].sort((left, right) => left - right);
+    this.inFlight.add(key);
+    let answer: unknown = null;
+    let failed = false;
+    try {
+      answer = await this.options.transport.listStats(sessionId, call);
+    } catch {
+      failed = true;
+    }
+    this.inFlight.delete(key);
+    if (!this.closed && !failed)
+      this.recordAnswer(mode, sessionId, githubHost, answer, batch, sent);
+    for (const state of batch) {
+      state.inFlight = false;
+      if (failed) state.askedAt = this.now();
+      if (failed && mode === "cold_fill") state.coldTriedAt = this.now();
+      if (state.refresh) {
+        state.refresh = false;
+        for (const waiter of state.refreshWaiters.splice(0)) waiter();
+      }
+      if (state.prefetch && !failed) state.prefetch = undefined;
+      this.drop(state);
+    }
+    this.stepDownIfIdle();
+    this.schedule();
+  }
+
+  private recordAnswer(
+    mode: Mode,
+    sessionId: string,
+    githubHost: string,
+    answer: unknown,
+    batch: TargetState[],
+    sent: Map<string, SentValidators>,
+  ): void {
+    const stamp = answerStamp(answer);
+    const rows = answerRows(answer, mode);
+    if (!stamp || !rows) {
+      // An answer no metadata host would send: the host rolled back, so read as before.
+      this.disableHost(sessionId);
+      return;
+    }
+    this.noteClock(sessionId, stamp);
+    const byUrl = new Map(rows.map((row) => [String(row.url ?? "").toLowerCase(), row]));
+    const outcomes: RowOutcome[] = [];
+    for (const state of batch) {
+      const row = byUrl.get(state.target.url.toLowerCase());
+      if (!row) continue;
+      const refresh = state.refresh;
+      let outcome: RowOutcome;
+      if (mode === "cold_fill") {
+        outcome = recordColdFillRow(this.client, sessionId, githubHost, stamp, row, refresh);
+      } else {
+        const recorded = recordRevalidateRow(
+          this.client,
+          sessionId,
+          githubHost,
+          stamp,
+          row,
+          sent.get(state.target.url) ?? {},
+          refresh,
+        );
+        outcome = recorded.outcome;
+        const entry = this.client.lookup(sessionId, githubHost, state.target.url);
+        if (recorded.ciDisagrees && entry)
+          this.graphqlOnly.add(JSON.stringify([sessionId, entry.data.repository.toLowerCase()]));
+      }
+      outcomes.push(outcome);
+      if (outcome === "deferred") continue;
+      state.askedAt = this.now();
+      if (mode === "cold_fill") state.coldTriedAt = this.now();
+    }
+    const host = this.host(sessionId);
+    if (outcomes.some((outcome) => outcome === "recorded" || outcome === "missing"))
+      host.strikes = 0;
+    else if (outcomes.length && outcomes.every((outcome) => outcome === "unresolved")) {
+      host.strikes += 1;
+      if (host.strikes >= UNRESOLVED_STRIKES) this.disableHost(sessionId);
+    }
+  }
+
+  /**
+   * A new boot of the host whose stamps are older than the newest seen means its clock
+   * stepped back: its entries lose their stamps, so its next answers replace them.
+   */
+  private noteClock(sessionId: string, stamp: AnswerStamp): void {
+    const host = this.host(sessionId);
+    const previous = host.clock;
+    if (
+      previous &&
+      previous.hostId === stamp.hostId &&
+      previous.bootId !== stamp.bootId &&
+      stamp.readAt < previous.maxReadAt
+    ) {
+      this.client.clearStamps(sessionId, stamp.hostId);
+      host.clock = { bootId: stamp.bootId, hostId: stamp.hostId, maxReadAt: stamp.readAt };
+      return;
+    }
+    host.clock = {
+      bootId: stamp.bootId,
+      hostId: stamp.hostId,
+      maxReadAt: Math.max(stamp.readAt, previous?.hostId === stamp.hostId ? previous.maxReadAt : 0),
+    };
+  }
+
+  private disableHost(sessionId: string): void {
+    const host = this.host(sessionId);
+    if (host.disabled) return;
+    host.disabled = true;
+    this.client.forget({ sessionId });
+    for (const listener of this.hostListeners) listener();
+  }
+}
