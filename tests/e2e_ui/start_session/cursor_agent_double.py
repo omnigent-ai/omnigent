@@ -4,15 +4,9 @@
 import json
 import os
 import sys
-import time
 
 ARGS = sys.argv[1:]
 VERSION = "2026.09.26-dd393fe"
-
-log_path = os.environ.get("CURSOR_AGENT_DOUBLE_LOG")
-if log_path:
-    with open(log_path, "a", encoding="utf-8") as fh:
-        fh.write(json.dumps({"argv": ARGS, "cwd": os.getcwd(), "time": time.time()}) + "\n")
 
 if "--version" in ARGS or "-v" in ARGS:
     print(VERSION)

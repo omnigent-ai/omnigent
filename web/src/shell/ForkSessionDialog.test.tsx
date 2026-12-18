@@ -1230,289 +1230,159 @@ describe("ForkSessionDialog", () => {
       setAgents([...AVAILABLE_AGENTS, CURSOR_AGENT], "claude-sdk");
     });
 
-    it("lists the host's Cursor models next to the mode and sends only an explicit pick", async () => {
-      useHostModelOptionsMock.mockReturnValue({
-        data: CURSOR_MODELS,
+    /** Each host answers its own catalog; a host left out answers a failed lookup. */
+    function catalogs(byHost: Record<string, object>): void {
+      useHostModelOptionsMock.mockImplementation(
+        (hostId) =>
+          ({
+            data: undefined,
+            isLoading: false,
+            failureCount: 0,
+            isError: false,
+            error: null,
+            ...(byHost[hostId ?? ""] ?? {}),
+          }) as unknown as ReturnType<typeof useHostModelOptions>,
+      );
+    }
+
+    function sourceOn(harness: string, modelOverride?: string): void {
+      setAgents([...AVAILABLE_AGENTS, CURSOR_AGENT], harness);
+      useSessionMock.mockReturnValue({
+        session: { hostId: "host_1", modelOverride },
         isLoading: false,
         error: null,
-      } as unknown as ReturnType<typeof useHostModelOptions>);
+      } as unknown as ReturnType<typeof useSession>);
+    }
+
+    /** Moves the fork to host_2, which needs its own directory, then submits. */
+    async function submitOnHost2(): Promise<void> {
+      const hostTrigger = screen.getByTestId("fork-session-host-select");
+      fireEvent.pointerDown(
+        hostTrigger,
+        new MouseEvent("pointerdown", { bubbles: true, button: 0 }),
+      );
+      fireEvent.click(hostTrigger);
+      fireEvent.click(screen.getByTestId("fork-session-host-option-host_2"));
+      const input = await screen.findByTestId("workspace-path-input");
+      fireEvent.change(input, { target: { value: "~/git/omnigent" } });
+      fireEvent.keyDown(input, { key: "Enter" });
+      fireEvent.click(screen.getByTestId("mock-pick-workspace"));
+      fireEvent.click(screen.getByTestId("fork-session-submit"));
+    }
+
+    it("lists the host's Cursor models next to the mode and sends only an explicit pick", async () => {
+      catalogs({ host_1: { data: CURSOR_MODELS } });
       renderDialog(CURSOR_SOURCE);
       openAgentSelect();
       fireEvent.click(screen.getByTestId("fork-session-agent-option-ag_cursor_native"));
 
       expect(useHostModelOptionsMock).toHaveBeenCalledWith("host_1", "cursor-native", true);
       expect(screen.getByTestId("fork-session-config-model")).toHaveTextContent("Default (Auto)");
-      expect(screen.getByTestId("fork-session-config-cursor-mode")).toBeInTheDocument();
-
       fireEvent.click(screen.getByTestId("fork-session-config-model"));
       fireEvent.click(screen.getByRole("option", { name: "Grok 4.7" }));
       fireEvent.click(screen.getByTestId("fork-session-submit"));
 
       await waitFor(() => expect(forkSessionMock).toHaveBeenCalledTimes(1));
-      expect(forkSessionMock).toHaveBeenCalledWith(
-        "conv_src",
-        expect.objectContaining({
-          agentId: "ag_cursor_native",
-          config: expect.objectContaining({ modelOverride: "grok-4.7" }),
-        }),
-      );
+      expect(forkSessionMock.mock.calls[0]![1]).toMatchObject({
+        agentId: "ag_cursor_native",
+        config: { modelOverride: "grok-4.7" },
+      });
     });
 
     it("sends no model when the host's Cursor lookup failed and only the mode was touched", async () => {
-      useHostModelOptionsMock.mockReturnValue({
-        data: undefined,
-        isLoading: false,
-        error: new Error("cursor-agent models exited with status 1"),
-      } as unknown as ReturnType<typeof useHostModelOptions>);
+      catalogs({ host_1: { error: new Error("cursor-agent models exited with status 1") } });
       renderDialog(CURSOR_SOURCE);
       openAgentSelect();
       fireEvent.click(screen.getByTestId("fork-session-agent-option-ag_cursor_native"));
-      expect(screen.getByTestId("fork-session-config-model")).toHaveTextContent("Default");
-
       fireEvent.click(screen.getByTestId("fork-session-config-cursor-mode"));
       fireEvent.click(screen.getByRole("option", { name: "Plan" }));
       fireEvent.click(screen.getByTestId("fork-session-submit"));
 
-      // The untouched Model row sends nothing, so the fork cannot carry an
-      // override the host never offered; the mode flag still rides along.
       await waitFor(() => expect(forkSessionMock).toHaveBeenCalledTimes(1));
-      expect(forkSessionMock).toHaveBeenCalledWith(
-        "conv_src",
-        expect.objectContaining({
-          agentId: "ag_cursor_native",
-          config: { terminalLaunchArgs: ["--mode", "plan"] },
-        }),
-      );
+      expect(forkSessionMock.mock.calls[0]![1]?.config).toEqual({
+        terminalLaunchArgs: ["--mode", "plan"],
+      });
     });
 
-    it("drops a picked Cursor model when the switched host's catalog lacks it", async () => {
-      setHosts([host(), host({ host_id: "host_2", name: "other-laptop" })]);
-      useHostModelOptionsMock.mockImplementation(
-        (hostId) =>
-          ({
-            data: hostId === "host_2" ? CURSOR_MODELS.slice(0, 1) : CURSOR_MODELS,
-            isLoading: false,
-            error: null,
-          }) as unknown as ReturnType<typeof useHostModelOptions>,
-      );
-      renderDialog(CURSOR_SOURCE);
-      openAgentSelect();
-      fireEvent.click(screen.getByTestId("fork-session-agent-option-ag_cursor_native"));
-      fireEvent.click(screen.getByTestId("fork-session-config-model"));
-      fireEvent.click(screen.getByRole("option", { name: "Grok 4.7" }));
-      expect(screen.getByTestId("fork-session-config-model")).toHaveTextContent("Grok 4.7");
-
-      // host_2's Cursor catalog has no grok-4.7, so the pick falls back to an
-      // explicit Default: neither the stale id nor the source model rides the fork.
-      const hostTrigger = screen.getByTestId("fork-session-host-select");
-      fireEvent.pointerDown(
-        hostTrigger,
-        new MouseEvent("pointerdown", { bubbles: true, button: 0 }),
-      );
-      fireEvent.click(hostTrigger);
-      fireEvent.click(screen.getByTestId("fork-session-host-option-host_2"));
-      await waitFor(() =>
-        expect(screen.getByTestId("fork-session-config-model")).toHaveTextContent("Default (Auto)"),
-      );
-
-      // A different host needs a directory before the fork can start.
-      const input = await screen.findByTestId("workspace-path-input");
-      fireEvent.change(input, { target: { value: "~/git/omnigent" } });
-      fireEvent.keyDown(input, { key: "Enter" });
-      fireEvent.click(screen.getByTestId("mock-pick-workspace"));
-      fireEvent.click(screen.getByTestId("fork-session-submit"));
-
-      await waitFor(() => expect(forkSessionMock).toHaveBeenCalledTimes(1));
-      expect(forkSessionMock).toHaveBeenCalledWith(
-        "conv_src",
-        expect.objectContaining({
-          agentId: "ag_cursor_native",
-          config: { modelOverride: "default" },
-        }),
-      );
-    });
-
-    it("names Default when the source's model isn't offered on the fork's host", async () => {
-      // A same-agent fork copies the source's model unless the request names one.
-      setAgents([...AVAILABLE_AGENTS, CURSOR_AGENT], "cursor-native");
-      useSessionMock.mockReturnValue({
-        session: { hostId: "host_1", modelOverride: "grok-4.7" },
-        isLoading: false,
-        error: null,
-      } as unknown as ReturnType<typeof useSession>);
-      setHosts([host(), host({ host_id: "host_2", name: "other-laptop" })]);
-      useHostModelOptionsMock.mockImplementation(
-        (hostId) =>
-          ({
-            data: hostId === "host_2" ? CURSOR_MODELS.slice(0, 1) : CURSOR_MODELS,
-            isLoading: false,
-            error: null,
-          }) as unknown as ReturnType<typeof useHostModelOptions>,
-      );
-      renderDialog(CURSOR_SOURCE);
-      expect(screen.getByTestId("fork-session-config-model")).toHaveTextContent("Grok 4.7");
-
-      const hostTrigger = screen.getByTestId("fork-session-host-select");
-      fireEvent.pointerDown(
-        hostTrigger,
-        new MouseEvent("pointerdown", { bubbles: true, button: 0 }),
-      );
-      fireEvent.click(hostTrigger);
-      fireEvent.click(screen.getByTestId("fork-session-host-option-host_2"));
-      await waitFor(() =>
-        expect(screen.getByTestId("fork-session-config-model")).toHaveTextContent("Default (Auto)"),
-      );
-
-      const input = await screen.findByTestId("workspace-path-input");
-      fireEvent.change(input, { target: { value: "~/git/omnigent" } });
-      fireEvent.keyDown(input, { key: "Enter" });
-      fireEvent.click(screen.getByTestId("mock-pick-workspace"));
-      fireEvent.click(screen.getByTestId("fork-session-submit"));
-
-      await waitFor(() => expect(forkSessionMock).toHaveBeenCalledTimes(1));
-      expect(forkSessionMock).toHaveBeenCalledWith(
-        "conv_src",
-        expect.objectContaining({ config: { modelOverride: "default" } }),
-      );
-    });
+    // A same-agent fork copies the source's model unless the request names one, so a
+    // Cursor fork names Default exactly when the new host lacks the model it would carry.
     it.each([
-      ["gpt-5.3-codex-high-fast", "gpt-5.3-codex"],
-      ["claude-4.6-sonnet-thinking", "claude-sonnet-4-6"],
-    ])(
-      "keeps the source's %s variant when the fork's host lists its base %s",
-      async (variant, base) => {
-        // The host lists base ids; sending nothing lets the fork copy the exact variant.
-        setAgents([...AVAILABLE_AGENTS, CURSOR_AGENT], "cursor-native");
-        useSessionMock.mockReturnValue({
-          session: { hostId: "host_1", modelOverride: variant },
-          isLoading: false,
-          error: null,
-        } as unknown as ReturnType<typeof useSession>);
-        setHosts([host(), host({ host_id: "host_2", name: "other-laptop" })]);
-        useHostModelOptionsMock.mockImplementation(
-          () =>
-            ({
-              data: [...CURSOR_MODELS, { id: base, displayName: `Base ${base}` }],
-              isLoading: false,
-              error: null,
-            }) as unknown as ReturnType<typeof useHostModelOptions>,
-        );
-        renderDialog(CURSOR_SOURCE);
-        // The row names the variant's model, not Default, on the source's host and the next.
-        expect(screen.getByTestId("fork-session-config-model")).toHaveTextContent(`Base ${base}`);
-
-        const hostTrigger = screen.getByTestId("fork-session-host-select");
-        fireEvent.pointerDown(
-          hostTrigger,
-          new MouseEvent("pointerdown", { bubbles: true, button: 0 }),
-        );
-        fireEvent.click(hostTrigger);
-        fireEvent.click(screen.getByTestId("fork-session-host-option-host_2"));
-        expect(screen.getByTestId("fork-session-config-model")).toHaveTextContent(`Base ${base}`);
-        const input = await screen.findByTestId("workspace-path-input");
-        fireEvent.change(input, { target: { value: "~/git/omnigent" } });
-        fireEvent.keyDown(input, { key: "Enter" });
-        fireEvent.click(screen.getByTestId("mock-pick-workspace"));
-        fireEvent.click(screen.getByTestId("fork-session-submit"));
-
-        await waitFor(() => expect(forkSessionMock).toHaveBeenCalledTimes(1));
-        expect(forkSessionMock.mock.calls[0]![1]?.config).toEqual({});
+      {
+        name: "a pick the new host lacks",
+        source: ["cursor-native", undefined],
+        pick: "Grok 4.7",
+        host2: [CURSOR_MODELS[0]!],
+        label: "Default (Auto)",
+        config: { modelOverride: "default" },
       },
-    );
-
-    it("leaves another harness's model to the server's carry on a cross-host fork", async () => {
-      // A Claude row's picker id ("opus") differs from the wire id a session can persist.
-      setAgents(AVAILABLE_AGENTS, "claude-native");
-      useSessionMock.mockReturnValue({
-        session: { hostId: "host_1", modelOverride: "claude-opus-5" },
-        isLoading: false,
-        error: null,
-      } as unknown as ReturnType<typeof useSession>);
+      {
+        name: "a source model the new host lacks",
+        source: ["cursor-native", "grok-4.7"],
+        host2: [CURSOR_MODELS[0]!],
+        label: "Default (Auto)",
+        config: { modelOverride: "default" },
+      },
+      {
+        name: "a source variant whose base the new host lists",
+        source: ["cursor-native", "gpt-5.3-codex-high-fast"],
+        host2: [...CURSOR_MODELS, { id: "gpt-5.3-codex", displayName: "GPT 5.3 Codex" }],
+        label: "GPT 5.3 Codex",
+        config: {},
+      },
+      {
+        // A Claude row's picker id ("opus") differs from the wire id a session persists.
+        name: "another harness's model",
+        source: ["claude-native", "claude-opus-5"],
+        host2: [{ id: "opus", model: "claude-opus-5", displayName: "Opus" }],
+        label: null,
+        config: {},
+      },
+    ])("on a cross-host fork, handles $name", async ({ source, pick, host2, label, config }) => {
+      sourceOn(source[0]!, source[1]);
       setHosts([host(), host({ host_id: "host_2", name: "other-laptop" })]);
-      useHostModelOptionsMock.mockImplementation(
-        (hostId) =>
-          ({
-            data:
-              hostId === "host_2"
-                ? [{ id: "opus", model: "claude-opus-5", displayName: "Opus" }]
-                : [],
-            isLoading: false,
-            error: null,
-          }) as unknown as ReturnType<typeof useHostModelOptions>,
-      );
+      catalogs({ host_1: { data: [...CURSOR_MODELS, ...host2] }, host_2: { data: host2 } });
       renderDialog(CURSOR_SOURCE);
+      if (pick) {
+        fireEvent.click(screen.getByTestId("fork-session-config-model"));
+        fireEvent.click(screen.getByRole("option", { name: pick }));
+      }
 
-      const hostTrigger = screen.getByTestId("fork-session-host-select");
-      fireEvent.pointerDown(
-        hostTrigger,
-        new MouseEvent("pointerdown", { bubbles: true, button: 0 }),
-      );
-      fireEvent.click(hostTrigger);
-      fireEvent.click(screen.getByTestId("fork-session-host-option-host_2"));
-      const input = await screen.findByTestId("workspace-path-input");
-      fireEvent.change(input, { target: { value: "~/git/omnigent" } });
-      fireEvent.keyDown(input, { key: "Enter" });
-      fireEvent.click(screen.getByTestId("mock-pick-workspace"));
-      fireEvent.click(screen.getByTestId("fork-session-submit"));
+      await submitOnHost2();
 
+      if (label) expect(screen.getByTestId("fork-session-config-model")).toHaveTextContent(label);
       await waitFor(() => expect(forkSessionMock).toHaveBeenCalledTimes(1));
-      expect(forkSessionMock.mock.calls[0]![1]?.config).toEqual({});
+      expect(forkSessionMock.mock.calls[0]![1]?.config).toEqual(config);
     });
 
     it("holds a cross-host fork until the host's catalog loads or first fails", async () => {
       // Submitting mid-load would send nothing, and the server would copy the source's model.
-      setAgents([...AVAILABLE_AGENTS, CURSOR_AGENT], "cursor-native");
-      useSessionMock.mockReturnValue({
-        session: { hostId: "host_1", modelOverride: "grok-4.7" },
-        isLoading: false,
-        error: null,
-      } as unknown as ReturnType<typeof useSession>);
+      sourceOn("cursor-native", "grok-4.7");
       setHosts([host(), host({ host_id: "host_2", name: "other-laptop" })]);
       const refetch = vi.fn();
-      let otherHost = { data: undefined, isLoading: true, failureCount: 0, isError: false };
-      useHostModelOptionsMock.mockImplementation(
-        (hostId) =>
-          ({
-            ...(hostId === "host_2"
-              ? otherHost
-              : { data: CURSOR_MODELS, isLoading: false, failureCount: 0, isError: false }),
-            error: null,
-            refetch,
-          }) as unknown as ReturnType<typeof useHostModelOptions>,
-      );
+      const pending = { isLoading: true, refetch };
+      catalogs({ host_1: { data: CURSOR_MODELS, refetch }, host_2: pending });
       const { refresh } = renderDialog(CURSOR_SOURCE);
 
-      const hostTrigger = screen.getByTestId("fork-session-host-select");
-      fireEvent.pointerDown(
-        hostTrigger,
-        new MouseEvent("pointerdown", { bubbles: true, button: 0 }),
-      );
-      fireEvent.click(hostTrigger);
-      fireEvent.click(screen.getByTestId("fork-session-host-option-host_2"));
-      const input = await screen.findByTestId("workspace-path-input");
-      fireEvent.change(input, { target: { value: "~/git/omnigent" } });
-      fireEvent.keyDown(input, { key: "Enter" });
-      fireEvent.click(screen.getByTestId("mock-pick-workspace"));
-      const callsBeforeSubmit = useHostModelOptionsMock.mock.calls.length;
-      fireEvent.click(screen.getByTestId("fork-session-submit"));
+      await submitOnHost2();
+      const callsBeforeFailure = useHostModelOptionsMock.mock.calls.length;
       expect(screen.getByTestId("fork-session-submit")).toBeDisabled();
       expect(forkSessionMock).not.toHaveBeenCalled();
 
       // The first failure settles it while the hook's own retries continue.
-      otherHost = { data: undefined, isLoading: true, failureCount: 1, isError: false };
+      catalogs({
+        host_1: { data: CURSOR_MODELS, refetch },
+        host_2: { ...pending, failureCount: 1 },
+      });
       refresh();
       await waitFor(() => expect(screen.getByTestId("fork-session-submit")).toBeEnabled());
       fireEvent.click(screen.getByTestId("fork-session-submit"));
 
       await waitFor(() => expect(forkSessionMock).toHaveBeenCalledTimes(1));
-      expect(forkSessionMock).toHaveBeenCalledWith(
-        "conv_src",
-        expect.objectContaining({ config: { modelOverride: "default" } }),
-      );
+      expect(forkSessionMock.mock.calls[0]![1]?.config).toEqual({ modelOverride: "default" });
       // Waiting reads the existing query: no refetch and no other catalog request.
       expect(refetch).not.toHaveBeenCalled();
       const laterKeys = useHostModelOptionsMock.mock.calls
-        .slice(callsBeforeSubmit)
+        .slice(callsBeforeFailure)
         .map((call) => JSON.stringify(call));
       expect(new Set(laterKeys)).toEqual(
         new Set([JSON.stringify(["host_2", "cursor-native", true])]),

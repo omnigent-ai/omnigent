@@ -2338,31 +2338,31 @@ describe("NewChatLandingScreen initial picker loading", () => {
     );
   });
 
-  it.each([{ harness: "opencode-native", label: "OpenCode" }])(
-    "does not request unrelated model catalogs for $label",
-    ({ harness, label }) => {
-      mockAgents([
-        {
-          id: "a_no_models",
-          name: `${harness}-ui`,
-          display_name: label,
-          description: null,
-          harness,
-          skills: [],
-        },
-      ]);
-      mockModelQueries(() => pendingModels);
-      renderLanding();
+  it.each([
+    // Cursor lists its own catalog; see the next case.
+    { harness: "opencode-native", label: "OpenCode" },
+  ])("does not request unrelated model catalogs for $label", ({ harness, label }) => {
+    mockAgents([
+      {
+        id: "a_no_models",
+        name: `${harness}-ui`,
+        display_name: label,
+        description: null,
+        harness,
+        skills: [],
+      },
+    ]);
+    mockModelQueries(() => pendingModels);
+    renderLanding();
 
-      expect(expectReadyPicker()).toHaveAccessibleName(new RegExp(label));
-      expect(useHostModelOptionsMock).toHaveBeenCalledWith(
-        "host_1",
-        "claude-native",
-        false,
-        expect.any(Object),
-      );
-    },
-  );
+    expect(expectReadyPicker()).toHaveAccessibleName(new RegExp(label));
+    expect(useHostModelOptionsMock).toHaveBeenCalledWith(
+      "host_1",
+      "claude-native",
+      false,
+      expect.any(Object),
+    );
+  });
 
   it("waits only for the selected host's Cursor catalog before showing Cursor", () => {
     mockAgents([
@@ -9694,10 +9694,13 @@ describe("NewChatLandingScreen Cursor launch-time models", () => {
     fireEvent.click(screen.getByTestId("new-chat-landing-agent-model-grok-4.7"));
     closeMenu();
     expect(screen.getByTestId("new-chat-landing-agent-select")).toHaveTextContent("Grok 4.7");
+    // Cursor's execution mode still rides the hand menu next to the model.
+    pickPermissionOption("plan");
 
     const { body } = await submitAndReadBody();
     expect(body.model_override).toBe("grok-4.7");
     expect(body.reasoning_effort).toBeUndefined();
+    expect(body.terminal_launch_args).toEqual(["--mode", "plan"]);
     expect(sessionCreates()).toHaveLength(1);
   });
 
