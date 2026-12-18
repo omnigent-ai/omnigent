@@ -280,6 +280,27 @@ describe("macChromeViewerIpc", () => {
     assert.deepEqual(shown[0].buttons, ["OK"]);
   });
 
+  it("reaches Chrome for a copy through the host, as the viewer does", async () => {
+    const owner = fakeChromeOwner();
+    let connect = null;
+    const harness = ipcHarness(owner, {
+      copySignIns: async (options) => {
+        connect = options.connect;
+        return { status: "ok" };
+      },
+    });
+    const { tabsFor } = harness.host;
+    let viaHost = 0;
+    harness.host.tabsFor = async (...args) => {
+      viaHost += 1;
+      return tabsFor(...args);
+    };
+    await harness.invoke(CHANNELS.copy, { domains: ["example.com"] });
+    const connection = await connect();
+    assert.equal(viaHost, 1);
+    assert.equal(connection, owner.connection);
+  });
+
   it("refuses a malformed session id", async () => {
     const harness = ipcHarness(fakeChromeOwner());
     const reply = await harness.invoke(CHANNELS.attach, { sessionId: "../x" });
@@ -396,7 +417,13 @@ describe("macChromeViewerIpc", () => {
 
   it("runs a copy and a reset of one Chrome one at a time", async () => {
     const owner = fakeChromeOwner();
-    const harness = ipcHarness(owner, { confirmCopy: async () => true });
+    // A copy that reaches Chrome at once; never this Mac's own profile.
+    const harness = ipcHarness(owner, {
+      copySignIns: async ({ connect }) => {
+        await connect().catch(() => {});
+        return { status: "ok" };
+      },
+    });
     const order = [];
     let finishReset;
     owner.reset = () =>
