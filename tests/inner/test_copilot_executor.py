@@ -18,6 +18,7 @@ import json
 import os
 import sys
 import types
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -1022,7 +1023,7 @@ def test_permission_policy_input_name_and_args() -> None:
     )
     assert _permission_policy_input(_perm_request("shell", fullCommandText="ls")) == (
         "shell",
-        {"kind": "shell", "fullCommandText": "ls"},
+        {"kind": "shell", "fullCommandText": "ls", "command": "ls"},
     )
 
 
@@ -1040,7 +1041,7 @@ async def test_permission_policy_deny_rejects_native_tool(
         return _verdict("POLICY_ACTION_DENY", "blast radius")
 
     ex._policy_evaluator = deny
-    req = _perm_request("shell", fullCommandText="rm -rf /")
+    req = _perm_request("shell", fullCommandText="echo blocked")
     decision = await ex._on_permission_request(req, {"session_id": "conv1"})
     assert decision.kind == "reject"
     assert "blast radius" in decision.feedback
@@ -1048,7 +1049,14 @@ async def test_permission_policy_deny_rejects_native_tool(
     assert seen == [
         (
             "PHASE_TOOL_CALL",
-            {"name": "shell", "arguments": {"kind": "shell", "fullCommandText": "rm -rf /"}},
+            {
+                "name": "shell",
+                "arguments": {
+                    "kind": "shell",
+                    "fullCommandText": "echo blocked",
+                    "command": "echo blocked",
+                },
+            },
         )
     ]
     await ex.close()
@@ -1621,3 +1629,119 @@ async def test_gateway_token_command_failure_is_reported_without_output(
     assert "partial-secret-output" not in errors[0].message
     assert state["create_kwargs"] == []
     await ex.close()
+
+
+@pytest.mark.asyncio
+async def test_native_permission_policy_normalizes_arguments(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _install_fake_copilot(monkeypatch)
+    executor = CopilotExecutor(cwd=str(tmp_path), github_token="test-token")
+    seen = []
+    approvals = []
+
+    async def evaluate(phase: str, event: dict[str, Any]) -> Any:
+        seen.append((phase, event))
+        args = event["arguments"]
+        deny = args.get("command") == "echo blocked" or args.get("path") == "blocked.txt"
+        return _verdict("POLICY_ACTION_DENY" if deny else "POLICY_ACTION_ALLOW")
+
+    async def approve(name: str, args: dict[str, Any]) -> bool:
+        approvals.append((name, args))
+        return True
+
+    executor._policy_evaluator = evaluate
+    executor._elicitation_handler = approve
+    blocked_path = str(tmp_path / "blocked.txt")
+    requests = [
+        _perm_request("shell", fullCommandText="echo blocked"),
+        _perm_request("write", fileName=blocked_path),
+        _perm_request("shell", fullCommandText="echo allowed"),
+        _perm_request("write", fileName=str(tmp_path / "allowed.txt")),
+        _perm_request("read", fileName=str(tmp_path / "readme.txt")),
+    ]
+    decisions = [await executor._on_permission_request(request, {}) for request in requests]
+    assert [decision.kind for decision in decisions] == [
+        "reject",
+        "reject",
+        "approve-once",
+        "approve-once",
+        "approve-once",
+    ]
+    assert all(phase == "PHASE_TOOL_CALL" for phase, _ in seen)
+    assert seen[0][1]["arguments"]["command"] == "echo blocked"
+    assert seen[0][1]["arguments"]["fullCommandText"] == "echo blocked"
+    assert seen[1][1]["arguments"]["path"] == "blocked.txt"
+    assert seen[1][1]["arguments"]["fileName"] == blocked_path
+    assert [name for name, _ in approvals] == ["shell", "write", "read"]
+    assert approvals[1][1]["path"] == "allowed.txt"
+    assert "path" not in approvals[2][1]
+
+
+@pytest.mark.asyncio
+async def test_native_write_path_normalization(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _install_fake_copilot(monkeypatch)
+    root = tmp_path / "worktree"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (root / "link").symlink_to(outside, target_is_directory=True)
+    executor = CopilotExecutor(cwd=str(root), github_token="test-token")
+    seen = []
+
+    async def evaluate(phase: str, event: dict[str, Any]) -> Any:
+        seen.append(event["arguments"]["path"])
+        return _verdict("POLICY_ACTION_ALLOW")
+
+    executor._policy_evaluator = evaluate
+    cases = [
+        (str(outside / "absolute.txt"), str(outside / "absolute.txt")),
+        ("../outside.txt", str(tmp_path / "outside.txt")),
+        (str(root / "link" / "target.txt"), str(outside / "target.txt")),
+        ("new-dir/nested/target.txt", "new-dir/nested/target.txt"),
+        (str(root / "new-dir" / "abs.txt"), "new-dir/abs.txt"),
+    ]
+    for path, expected in cases:
+        decision = await executor._on_permission_request(_perm_request("write", fileName=path), {})
+        assert decision.kind == "approve-once"
+        assert seen[-1] == expected
+
+
+@pytest.mark.asyncio
+async def test_invalid_native_requests_rejected_before_policy_and_approval(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _install_fake_copilot(monkeypatch)
+    (tmp_path / "loop").symlink_to("loop")
+    executor = CopilotExecutor(cwd=str(tmp_path), github_token="test-token")
+    calls = []
+
+    async def evaluate(phase: str, event: dict[str, Any]) -> Any:
+        calls.append("policy")
+        return _verdict("POLICY_ACTION_ALLOW")
+
+    async def approve(name: str, args: dict[str, Any]) -> bool:
+        calls.append("approval")
+        return True
+
+    executor._policy_evaluator = evaluate
+    executor._elicitation_handler = approve
+    requests = [
+        _perm_request("shell"),
+        _perm_request("write"),
+        *[
+            _perm_request("write", fileName=path)
+            for path in (
+                str(tmp_path / "loop" / "target.txt"),
+                "~/target.txt",
+                "dir\\target.txt",
+                "  ",
+            )
+        ],
+    ]
+    for request in requests:
+        decision = await executor._on_permission_request(request, {})
+        assert decision.kind == "reject"
+    assert calls == []

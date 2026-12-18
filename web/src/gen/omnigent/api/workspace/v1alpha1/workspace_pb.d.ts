@@ -766,7 +766,8 @@ export declare type ComparisonUnavailable = Message<"omnigent.api.workspace.v1al
   shallow: boolean;
 
   /**
-   * For GIT_FAILED: Git's last error line, or the signal that stopped it.
+   * For GIT_FAILED: the command and exit code, a known problem, or the signal
+   * that stopped it. Git's output is included only when verbose errors are enabled.
    *
    * @generated from field: string detail = 4;
    */

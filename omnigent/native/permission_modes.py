@@ -226,3 +226,51 @@ def inherited_permission_mode(
         if mode_concept == concept and mode != "default"
     ]
     return matches[0] if len(matches) == 1 else None
+
+
+# Each harness's automatic-review mode: a reviewer, not a person, answers approval
+# prompts, and a risky action is still refused.
+AUTOMATIC_REVIEW_PERMISSION_MODES: dict[str, str] = {
+    "claude-native": "auto",
+    "codex-native": "approve-for-me",
+    "cursor-native": "auto-review",
+    "devin-native": "smart",
+}
+
+
+def automatic_review_launch_args(harness: str | None) -> list[str] | None:
+    """
+    Launch args that start *harness* in its automatic-review mode.
+
+    :param harness: The new session's canonical harness, e.g. ``"codex-native"``.
+    :returns: The CLI args, or ``None`` when the harness has no such mode, so it
+        keeps its own default rather than any mode that skips approval.
+    """
+    mode = AUTOMATIC_REVIEW_PERMISSION_MODES.get(harness or "")
+    if mode is None:
+        return None
+    return created_session_launch_args(harness, mode)
+
+
+# Each harness's explicit manual mode: a person answers every approval prompt. It is
+# named on the command line because launching without a flag takes the CLI's own
+# default, which the user's CLI settings may point at an automatic reviewer. Codex's
+# is Ask for approval: Approve for me's sandbox, with a person as the reviewer. Cursor
+# and Devin have no flag for their prompting default, so they keep it.
+MANUAL_REVIEW_PERMISSION_MODES: dict[str, str] = {
+    "claude-native": "default",
+    "codex-native": "ask-for-approval",
+}
+
+
+def manual_review_launch_args(harness: str | None) -> list[str] | None:
+    """
+    Launch args that start *harness* in its explicit manual mode.
+
+    :param harness: The new session's canonical harness, e.g. ``"claude-native"``.
+    :returns: The CLI args, or ``None`` when the harness has no flag for it.
+    """
+    mode = MANUAL_REVIEW_PERMISSION_MODES.get(harness or "")
+    if mode is None:
+        return None
+    return created_session_launch_args(harness, mode)

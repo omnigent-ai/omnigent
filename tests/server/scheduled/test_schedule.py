@@ -15,6 +15,7 @@ from omnigent.server.scheduled.schedule import (
     sandbox_host_id,
     timer_interval,
     timer_rule,
+    trigger_service_name,
 )
 
 
@@ -85,6 +86,7 @@ def test_trigger_automations_are_recognized_by_their_opening_sentence(task, sour
     # The trigger form's saved state line can come first.
     saved = f'<!-- omnigent-trigger v1 {{"source": "{source.lower()}"}} -->\n{opening}'
     assert is_trigger_automation(replace(task, prompt=saved, session_mode="continue"))
+    assert trigger_service_name(saved) == source
     # A trigger keeps one session, and the sentence has to open the prompt.
     assert not is_trigger_automation(replace(task, prompt=opening, session_mode="new"))
     assert not is_trigger_automation(
