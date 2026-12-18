@@ -889,6 +889,24 @@ def host_chrome_agent_tools_stamp() -> bool | None:
         return False
 
 
+def chrome_browser_stamp() -> bool | None:
+    """
+    Whether ``chrome_browser`` is on right now, stamped beside the host-Chrome answer.
+
+    A runner marks desktop browser actions for the owner's Mac Chrome only while it is,
+    so a connected runner hears a live flip at its next message, with no polling.
+    ``None`` outside a server; a failing provider stamps off, the flag's default.
+    """
+    current = _serving_feature_flags
+    if current is None:
+        return None
+    try:
+        return current().enabled(Feature.CHROME_BROWSER)
+    except Exception:  # off is the safe side: it only withholds a stamp
+        _logger.warning("Couldn't read chrome_browser; stamping off", exc_info=True)
+        return False
+
+
 def github_read_budget_stamp() -> bool | None:
     """
     Whether ``github_read_budget`` is on right now, stamped on the GitHub reads a server

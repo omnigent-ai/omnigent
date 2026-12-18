@@ -70,10 +70,25 @@ from omnigent.server.schemas import (
     BrowserActionRequestEvent,
 )
 from omnigent.stores import ConversationStore
-from omnigent.stores.conversation_store import CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY
+from omnigent.stores.conversation_store import (
+    CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,
+    SIDE_CHAT_LABEL_KEY,
+    SIDE_CHAT_SOURCE_LABEL_KEY,
+    Conversation,
+)
 from omnigent.stores.permission_store import PermissionStore
+from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY
 
 _logger = logging.getLogger(__name__)
+
+# What a stamped request reads of its session once, for both the binding and the
+# ownership check of ``runner_hosts_session``, which reads the closed and side-chat labels.
+_MAC_CHROME_SESSION_LABEL_KEYS = (
+    CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,
+    CLOSED_LABEL_KEY,
+    SIDE_CHAT_LABEL_KEY,
+    SIDE_CHAT_SOURCE_LABEL_KEY,
+)
 
 
 class MacChromeRefusal(StrEnum):
@@ -151,8 +166,14 @@ def register_browser_routes(
         :raises OmnigentError: 404 if no session exists.
         """
         user_id = _get_user_id(request, auth_provider)
-        await _require_access_and_level(
-            user_id, session_id, LEVEL_EDIT, permission_store, conversation_store
+        stamped = body.get("mac_chrome_eligible") is True and _mac_chrome_on(request)
+        access = await _require_access_and_level(
+            user_id,
+            session_id,
+            LEVEL_EDIT,
+            permission_store,
+            conversation_store,
+            label_keys=_MAC_CHROME_SESSION_LABEL_KEYS if stamped else None,
         )
         action = body.get("action")
         args = body.get("args")
@@ -165,11 +186,13 @@ def register_browser_routes(
             args = {}
         mac_chrome = False
         binding = None
-        if body.get("mac_chrome_eligible") is True and _mac_chrome_on(request):
-            conversation = await asyncio.to_thread(
+        if stamped:
+            # Read once: the authorization's row, or (for admins and servers without
+            # permissions, which don't return one) a fetch with the same labels.
+            conversation = access.conversation or await asyncio.to_thread(
                 conversation_store.get_conversation,
                 session_id,
-                label_keys=(CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,),
+                label_keys=_MAC_CHROME_SESSION_LABEL_KEYS,
             )
             # Editors, admins and other sessions' agents can reach this route too; the
             # result of an owner's signed-in Chrome must go only to the owner's runner.
@@ -181,6 +204,7 @@ def register_browser_routes(
                 auth_provider=auth_provider,
                 conversation_store=conversation_store,
                 permission_store=permission_store,
+                conversation_cache={conversation.id: conversation},
             )
             if mac_chrome and conversation is not None:
                 binding = conversation.labels.get(CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY)
@@ -305,12 +329,20 @@ def register_browser_routes(
         :raises OmnigentError: 404 if no session exists.
         """
         user_id = _get_user_id(request, auth_provider)
-        await _require_access_and_level(
-            user_id, session_id, LEVEL_EDIT, permission_store, conversation_store
-        )
         claim = body or BrowserActionClaimRequest()
+        access = await _require_access_and_level(
+            user_id,
+            session_id,
+            LEVEL_EDIT,
+            permission_store,
+            conversation_store,
+            # The owner check needs no labels; an embedded claim reads as before.
+            label_keys=() if claim.executor == "mac_chrome" else None,
+        )
         if claim.executor == "mac_chrome":
-            refusal = await mac_chrome_refusal(request, user_id, session_id, action_id, claim)
+            refusal = await mac_chrome_refusal(
+                request, user_id, session_id, action_id, claim, access.conversation
+            )
             if refusal is not None or claim.decline:
                 mac_action = _mac_chrome_action(session_id, action_id)
                 # The bound device won't take it, so embedded claims needn't wait for it.
@@ -373,6 +405,7 @@ def register_browser_routes(
         session_id: str,
         action_id: str,
         claim: BrowserActionClaimRequest,
+        conversation: Conversation | None,
     ) -> MacChromeRefusal | None:
         """Why this ``mac_chrome`` claim can't take the lease; ``None`` when it may.
 
@@ -380,12 +413,16 @@ def register_browser_routes(
         any claim. The live binding is the last thing read: the checks after it run in
         the same tick as the caller's lease, so an unbind or rebind that finished
         before the read always refuses the old device.
+
+        :param conversation: The session as authorization read it; ``None`` (for admins
+            and servers without permissions) reads it here.
         """
         if not _mac_chrome_on(request):
             return MacChromeRefusal.TURNED_OFF
-        conversation = await asyncio.to_thread(
-            conversation_store.get_conversation, session_id, label_keys=()
-        )
+        if conversation is None:
+            conversation = await asyncio.to_thread(
+                conversation_store.get_conversation, session_id, label_keys=()
+            )
         # The Mac Chrome is signed in as its owner, so editors and admins can't claim.
         if conversation is None or not await asyncio.to_thread(
             is_session_owner,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import threading
 import time
 from collections.abc import AsyncIterator
@@ -26,6 +27,7 @@ from omnigent.server.routes.sessions import routes_browser
 from omnigent.stores.conversation_store import CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests._helpers.statements import recorded_statements
 from tests.server.helpers import create_test_agent
 from tests.server.integration.test_browser_action_bridge import _drain_until_action_request
 
@@ -391,6 +393,58 @@ async def test_with_chrome_browser_off_the_stamp_is_ignored(
     assert event["mac_chrome_eligible"] is False
     assert event["bound_device"] is None
     assert sessions_routes._browser_action_mac_chrome == {}
+
+
+async def _recorded_request(
+    client: httpx.AsyncClient, session: str, db_uri: str, *, eligible: bool | None
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """The event of one runner ``action_request`` and the SQL it ran, own work only.
+
+    An unrecorded request first warms the per-server caches, so both runs compare alike.
+    """
+    warm_task, _warm_event = await _park(client, session, eligible=eligible)
+    await _abandon(warm_task)
+    with recorded_statements(db_uri, own_work_only=True) as statements:
+        request_task, event = await _park(client, session, eligible=eligible)
+    await _abandon(request_task)
+    return event, list(statements)
+
+
+def _session_reads(statements: list[str]) -> int:
+    return sum(1 for statement in statements if re.search(r"\bFROM conversations\b", statement))
+
+
+async def test_an_eligible_request_reads_its_session_no_more_than_any_other(
+    auth_client: httpx.AsyncClient, session_id: str, db_uri: str
+) -> None:
+    await _bind(auth_client, session_id, "device-1")
+    plain_event, plain = await _recorded_request(auth_client, session_id, db_uri, eligible=None)
+    stamped_event, stamped = await _recorded_request(
+        auth_client, session_id, db_uri, eligible=True
+    )
+
+    assert plain_event is not None and stamped_event is not None
+    assert stamped_event["bound_device"] == "device-1"
+    # The authorization's row serves the binding and the runner's ownership check.
+    assert _session_reads(stamped) == _session_reads(plain) >= 1
+
+
+@pytest.mark.parametrize("features", [(), (Feature.CHROME_BROWSER_AGENT_TOOLS,)])
+async def test_with_chrome_browser_off_a_stamped_request_runs_no_extra_sql(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    session_id: str,
+    db_uri: str,
+    features: tuple[Feature, ...],
+) -> None:
+    await _bind(auth_client, session_id, "device-1")
+    _set_flags(auth_app, *features)
+    _plain_event, plain = await _recorded_request(auth_client, session_id, db_uri, eligible=None)
+    _stamped_event, stamped = await _recorded_request(
+        auth_client, session_id, db_uri, eligible=True
+    )
+
+    assert stamped == plain
 
 
 # ── mac_chrome claim ─────────────────────────────────────────────

@@ -45,6 +45,7 @@ from omnigent.runner.chrome_browser_agent_routing import (
     apply_host_chrome_answer,
     host_chrome_browser_enabled,
     mac_chrome_eligible,
+    record_chrome_browser_answer,
     refresh_host_chrome_after_reconnect,
 )
 from omnigent.runner.chrome_browser_state import (
@@ -658,30 +659,40 @@ async def test_a_host_owned_chrome_rules_out_mac_chrome_only_while_agents_drive_
         assert chrome.connections
 
 
-async def test_a_live_flip_of_chrome_browser_reaches_the_stamp(
+async def test_a_live_flip_of_chrome_browser_reaches_the_stamp_through_the_servers_messages(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from omnigent.tools.browser_agent_tools import (
+        CHROME_BROWSER_TURN_KEY,
+        HOST_CHROME_AGENT_TOOLS_TURN_KEY,
+    )
+
     monkeypatch.delenv(chrome_browser.CHROME_BROWSER_CDP_URL_ENV, raising=False)
     monkeypatch.delenv(CHROME_BROWSER_STATE_FILE_ENV, raising=False)
-    monkeypatch.setattr(chrome_browser_agent_routing, "_LIVE_RECHECK_S", 0.05)
     features = {"chrome_browser": False}
     requests: list[str] = []
-
-    async def heard_within(expected: bool, timeout_s: float = 5.0) -> bool:
-        deadline = asyncio.get_running_loop().time() + timeout_s
-        while await mac_chrome_eligible(client, _spec()) is not expected:
-            if asyncio.get_running_loop().time() > deadline:
-                return False
-            await asyncio.sleep(0.02)
-        return True
-
     async with _info_client(features, requests) as client:
         assert await mac_chrome_eligible(client, _spec()) is False
-        # No message or reconnect tells the runner; the off answer just ages out.
+        assert requests == ["/v1/info"]
         features["chrome_browser"] = True
-        assert await heard_within(True)
-        features["chrome_browser"] = False
-        assert await heard_within(False)
+        # The off answer stays cached: nothing polls the server while it's off.
+        assert await mac_chrome_eligible(client, _spec()) is False
+
+        async def turn(message: dict[str, object]) -> bool:
+            # What the runner does with each turn message the server stamps.
+            await apply_host_chrome_answer(client, message.get(HOST_CHROME_AGENT_TOOLS_TURN_KEY))
+            record_chrome_browser_answer(client, message.get(CHROME_BROWSER_TURN_KEY))
+            return await mac_chrome_eligible(client, _spec())
+
+        # Host Chrome's combined answer stays off with its agent tools off; the server's
+        # own chrome_browser answer carries the flip.
+        assert await turn({HOST_CHROME_AGENT_TOOLS_TURN_KEY: False, CHROME_BROWSER_TURN_KEY: True})
+        assert not await turn(
+            {HOST_CHROME_AGENT_TOOLS_TURN_KEY: False, CHROME_BROWSER_TURN_KEY: False}
+        )
+        # An older server's message carries no answer, and changes nothing.
+        assert not await turn({HOST_CHROME_AGENT_TOOLS_TURN_KEY: False})
+    assert requests == ["/v1/info"]
 
 
 async def test_a_host_that_turned_its_chrome_off_keeps_agents_off_it(
@@ -2650,7 +2661,7 @@ async def test_requests_after_the_guard_retires_are_refused_not_let_through(
 
 
 @pytest.mark.parametrize("answer", [True, False, None])
-def test_the_session_init_envelope_carries_the_servers_host_chrome_answer(
+def test_the_session_init_envelope_carries_the_servers_chrome_browser_answers(
     answer: bool | None,
 ) -> None:
     from omnigent.entities import Conversation
@@ -2669,14 +2680,19 @@ def test_the_session_init_envelope_carries_the_servers_host_chrome_answer(
         root_conversation_id="conv_x",
     )
     payload = build_runner_session_init_payload(
-        conversation, server_version="0.0.0-test", chrome_browser_agent_tools=answer
+        conversation,
+        server_version="0.0.0-test",
+        chrome_browser_agent_tools=answer,
+        chrome_browser=answer,
     )
     if answer is None:
-        # An older server leaves it out.
+        # An older server leaves them out.
         payload[SESSION_INIT_PAYLOAD_KEY].pop("chrome_browser_agent_tools", None)
+        payload[SESSION_INIT_PAYLOAD_KEY].pop("chrome_browser", None)
     envelope = parse_runner_session_init_envelope(payload)
     assert envelope is not None
     assert envelope.chrome_browser_agent_tools is answer
+    assert envelope.chrome_browser is answer
 
 
 def _pid_beside(state_file: Path) -> Path:
