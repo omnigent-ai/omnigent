@@ -2040,6 +2040,14 @@ async def test_allowed_override_cannot_admit_disallowed_native_wrapper_agent(
         )
         assert unrestricted_src.status_code == 201, unrestricted_src.text
         src_id = unrestricted_src.json()["id"]
+        # Create now labels the wrapper from the selected harness, so stamp the stored
+        # cursor wrapper a pre-existing source carries.
+        from omnigent._wrapper_labels import CURSOR_NATIVE_WRAPPER_VALUE, WRAPPER_LABEL_KEY
+        from omnigent.runtime import get_conversation_store
+
+        get_conversation_store().set_labels(
+            src_id, {WRAPPER_LABEL_KEY: CURSOR_NATIVE_WRAPPER_VALUE}
+        )
 
         state["allowed"] = ["codex-native"]
         fork_resp = await client.post(f"/v1/sessions/{src_id}/fork", json={})

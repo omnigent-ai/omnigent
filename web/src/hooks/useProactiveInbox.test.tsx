@@ -155,10 +155,12 @@ it("does not let a poll that lands mid-update restore the old state", async () =
   const stalePoll = deferred<SuggestionPage>();
   vi.mocked(listSuggestions).mockReturnValueOnce(stalePoll.promise);
   void act(() => void result.current.refetch());
+  const pollSignal = vi.mocked(listSuggestions).mock.lastCall?.[2];
   const patch = deferred<SuggestionUpdateResult>();
   vi.mocked(updateSuggestion).mockReturnValueOnce(patch.promise);
 
   act(() => void result.current.update("sug", { resolution: "not_now" }));
+  expect(pollSignal?.aborted).toBe(true);
   expect(result.current.items).toEqual([]);
   expect(result.current.unreadCount).toBe(0);
 
@@ -169,8 +171,40 @@ it("does not let a poll that lands mid-update restore the old state", async () =
   await act(async () =>
     patch.resolve(saved({ ...item, status: "dismissed", resolution: "not_now" })),
   );
-  await waitFor(() => expect(listSuggestions).toHaveBeenLastCalledWith(null, ["unread", "read"]));
+  await waitFor(() =>
+    expect(listSuggestions).toHaveBeenLastCalledWith(
+      null,
+      ["unread", "read"],
+      expect.objectContaining({ aborted: false }),
+    ),
+  );
   expect(result.current.items).toEqual([]);
+});
+
+it("stops a multi-page refresh only when the last Inbox reader leaves", async () => {
+  const firstPage = { ...page([item], 1), nextCursor: "1:sug" };
+  const list = vi
+    .mocked(listSuggestions)
+    .mockResolvedValueOnce(firstPage)
+    .mockResolvedValueOnce(page([], 1));
+  const sidebar = renderHook(() => useProactiveInbox(true), { wrapper });
+  const inbox = renderHook(() => useProactiveInbox(true), { wrapper });
+  await waitFor(() => expect(inbox.result.current.hasNextPage).toBe(true));
+  await act(() => inbox.result.current.fetchNextPage());
+  expect(list).toHaveBeenCalledTimes(2);
+
+  const poll = deferred<SuggestionPage>();
+  list.mockClear().mockReturnValueOnce(poll.promise);
+  fireEvent.focus(window);
+  const signal = list.mock.lastCall?.[2];
+  inbox.unmount();
+  expect(signal?.aborted).toBe(false);
+  sidebar.unmount();
+  expect(signal?.aborted).toBe(true);
+
+  // Even a transport that delivers a buffered response must not start the next page.
+  await act(async () => poll.resolve(firstPage));
+  expect(list).toHaveBeenCalledTimes(1);
 });
 
 it("pages with the server cursor for the requested states", async () => {
@@ -182,7 +216,7 @@ it("pages with the server cursor for the requested states", async () => {
   await waitFor(() => expect(result.current.hasNextPage).toBe(true));
   await act(() => result.current.fetchNextPage());
 
-  expect(listSuggestions).toHaveBeenLastCalledWith("10:abc", ["unread"]);
+  expect(listSuggestions).toHaveBeenLastCalledWith("10:abc", ["unread"], expect.any(AbortSignal));
   await waitFor(() => expect(result.current.items).toEqual([item]));
 });
 

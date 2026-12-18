@@ -949,22 +949,32 @@ async def test_removing_a_link_drops_only_its_queued_forwards(
     removed. A claimed forward, a forward from another manager that's still linked, and an
     ordinary message that imitates a forward are left alone, and the Lead's transcript
     says what was dropped."""
+    from dataclasses import replace
+
     from starlette.datastructures import Headers
 
+    from omnigent.factory.beta.kinds import DOC_KINDS
     from omnigent.server.factory_turn_cap import entries, terminal_input
     from omnigent.server.schemas import SessionEventInput
     from omnigent.server.startup_inputs import session_inputs
     from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
     from tests._helpers.polling import poll_until_async
+    from tests.factory.test_beta_claims import _link as seed_link
     from tests.server.helpers import register_test_runner
 
     env = manager
     env.app.state.factory_forwarded_caps_enabled = lambda: True
-    linked = await env.client.post(
-        f"/v1/projects/{env.project}/slack/links", json={"channel_id": "C0STILLLINKED"}
+    # The second link models data from before the one-link limit.
+    other_binding = uuid.uuid4().hex
+    with monkeypatch.context() as legacy:
+        kind = slack_link.BINDING_KIND
+        legacy.setitem(DOC_KINDS, kind, replace(DOC_KINDS[kind], cap=50))
+        seed_link(env.beta, env.project, other_binding, "C0STILLLINKED")
+    repaired = await env.client.post(
+        f"/v1/projects/{env.project}/slack/links/{other_binding}/repair"
     )
-    assert linked.status_code == 200, linked.text
-    other = env.tasks.get(linked.json()["manager_task_id"]).session_id
+    assert repaired.status_code == 200, repaired.text
+    other = env.tasks.get(repaired.json()["manager_task_id"]).session_id
     other_headers = {**_bind_runner(env.db_uri, other), ORCHESTRATION_SOURCE_HEADER: other}
     sent: list[dict[str, Any]] = []
     runner = _fake_runner(monkeypatch, sent)
@@ -1140,10 +1150,19 @@ async def test_ticket_thread_reports_find_saved_labels_and_enforce_posting_limit
     manager: Any, reply_permalink: bool
 ) -> None:
     """Saved labels and caller roles must be rechecked when reserving, not just when filed."""
+    from pydantic import BaseModel, ConfigDict, Field, StrictBool
+
     from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
     from omnigent.factory.instructions import FactoryInstructionsProvider
     from tests.factory._beta_helpers import FakeClock
     from tests.server.test_factory_tools import _call, _with_tools
+
+    class LegacyReplyRecord(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+
+        reservation: str = Field(pattern=r"^[0-9a-f]{64}$")
+        ok: StrictBool
+        slack_ts: str | None = Field(default=None, max_length=32)
 
     env = manager
     clock = FakeClock()
@@ -1183,11 +1202,55 @@ async def test_ticket_thread_reports_find_saved_labels_and_enforce_posting_limit
         "slack-thread",
         "slack_thread_reply_slot",
         "No slot, no post",
+        "refused_before_send=true",
+        "after_waiting",
         "in the Slack thread:",
     ):
         assert rule in guidance
     posts = []
     text = f"The result is ready. /projects/{env.project}/tickets/{ticket_id}"
+    failed, refused_slot = await _call(
+        env.client, headers, "slack_thread_reply_slot", ticket_id=ticket_id, text=text
+    )
+    assert not failed, refused_slot
+    for invalid in (
+        {"ok": True, "refused_before_send": True, "retry_after": 60},
+        {"ok": False, "refused_before_send": True},
+        {"ok": False, "refused_before_send": True, "retry_after": -1},
+        {"ok": False, "refused_before_send": True, "retry_after": True},
+        {"ok": False, "refused_before_send": True, "retry_after": 1.5},
+        {"ok": False, "retry_after": 60},
+        {
+            "ok": False,
+            "refused_before_send": True,
+            "retry_after": 60,
+            "slack_ts": "1700000001.000100",
+        },
+    ):
+        failed, invalid_record = await _call(
+            env.client,
+            headers,
+            "slack_thread_reply_record",
+            reservation=refused_slot["reservation"],
+            **invalid,
+        )
+        assert failed, invalid_record
+    failed, recorded = await _call(
+        env.client,
+        headers,
+        "slack_thread_reply_record",
+        reservation=refused_slot["reservation"],
+        ok=False,
+        refused_before_send=True,
+        retry_after=60,
+    )
+    assert not failed and recorded == {"recorded": True}, recorded
+    clock.now += 59
+    failed, waiting = await _call(
+        env.client, headers, "slack_thread_reply_slot", ticket_id=ticket_id, text=text
+    )
+    assert failed and "try again after 1s" in waiting, waiting
+    clock.now += 1
     for number in range(10):
         clock.now += 5
         message = text if number == 0 else f"Update {number}: {text}"
@@ -1198,13 +1261,22 @@ async def test_ticket_thread_reports_find_saved_labels_and_enforce_posting_limit
         assert (slot["channel_id"], slot["thread_ts"]) == ("C0FORWARD", "1700000000.000100")
         posts.append((slot["channel_id"], slot["thread_ts"], message))
         clock.now += 5
+        record_body: dict[str, Any] = {
+            "reservation": slot["reservation"],
+            "ok": True,
+            "slack_ts": f"1700000001.{number:06d}",
+        }
+        if number == 0:
+            assert slot["attempt"] == 1
+            record_body["attempt"] = slot["attempt"]
+        else:
+            assert "attempt" not in slot
+            LegacyReplyRecord.model_validate(record_body)
         failed, recorded = await _call(
             env.client,
             headers,
             "slack_thread_reply_record",
-            reservation=slot["reservation"],
-            ok=True,
-            slack_ts=f"1700000001.{number:06d}",
+            **record_body,
         )
         assert not failed and recorded == {"recorded": True}, recorded
         if number == 0:
@@ -1232,6 +1304,25 @@ async def test_ticket_thread_reports_find_saved_labels_and_enforce_posting_limit
             failed, refused = await _call(env.client, caller, tool, **arguments)
             assert failed and "current router" in refused, refused
     clock.now += 3600
+    for message in ("Terminal refusal", "Uncertain post"):
+        failed, terminal_slot = await _call(
+            env.client, headers, "slack_thread_reply_slot", ticket_id=ticket_id, text=message
+        )
+        assert not failed, terminal_slot
+        if message == "Terminal refusal":
+            failed, recorded = await _call(
+                env.client,
+                headers,
+                "slack_thread_reply_record",
+                reservation=terminal_slot["reservation"],
+                ok=False,
+            )
+            assert not failed and recorded == {"recorded": True}, recorded
+        clock.now += 3600
+        failed, duplicate = await _call(
+            env.client, headers, "slack_thread_reply_slot", ticket_id=ticket_id, text=message
+        )
+        assert failed and "Duplicate" in duplicate, duplicate
     failed, live = await _call(
         env.client, headers, "slack_thread_reply_slot", ticket_id=ticket_id, text="Before unlink"
     )

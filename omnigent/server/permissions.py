@@ -18,7 +18,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from omnigent.entities import Conversation, ResolvedAccess
 from omnigent.server.auth import LEVEL_MANAGE, LEVEL_OWNER, effective_admin
 from omnigent.server.sharing_settings import effective_public_level
-from omnigent.stores.conversation_store import ConversationStore
+from omnigent.stores.conversation_store import BoundedSessionOwner, ConversationStore
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.util.uuid import uuid_to_bytes
 
@@ -33,6 +33,13 @@ def session_owner_id(
     if permission_store is None:
         return None
     return conversation_store.get_session_owner(conversation.root_conversation_id, owner_only=True)
+
+
+def session_memory_owner_id(
+    conversation_store: ConversationStore, conversation: Conversation
+) -> BoundedSessionOwner:
+    """Resolve the root owner for memory without an unbounded grant scan."""
+    return conversation_store.get_session_owner_bounded(conversation.root_conversation_id)
 
 
 class ProjectSessionAccess(Protocol):
