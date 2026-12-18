@@ -88,6 +88,61 @@ def test_raise_for_status_429_raises_rate_limited_error() -> None:
     assert isinstance(exc_info.value, OmnigentError)
 
 
+@pytest.mark.parametrize(
+    ("headers", "body", "retry_after_s", "message"),
+    [
+        ({"retry-after": "7"}, {}, 7.0, "Rate limited by the server; retry in 7 s."),
+        (
+            {"retry-after": "12"},
+            {"error": {"limit": {"retry_after_s": 30}}},
+            12.0,
+            "Rate limited by the server; retry in 12 s.",
+        ),
+        (
+            {},
+            {"error": {"code": "rate_limited", "limit": {"retry_after_s": 9}}},
+            9.0,
+            "Rate limited by the server; retry in 9 s.",
+        ),
+        (
+            {"retry-after": "0"},
+            "Too Many Requests",
+            None,
+            "Rate limited by the server; retry shortly.",
+        ),
+        (None, {"message": "platform limit"}, None, "Rate limited by the server; retry shortly."),
+    ],
+    ids=["header", "header_before_body", "body_limit", "no_usable_wait", "platform_body"],
+)
+def test_raise_for_status_429_carries_the_servers_wait(
+    headers: dict[str, str] | None,
+    body: dict[str, object] | str,
+    retry_after_s: float | None,
+    message: str,
+) -> None:
+    from omnigent_client._errors import RateLimitedError, raise_for_status
+
+    with pytest.raises(RateLimitedError) as exc_info:
+        raise_for_status(429, body, headers)
+
+    assert exc_info.value.retry_after_s == retry_after_s
+    assert str(exc_info.value) == message
+
+
+def test_raise_for_status_429_reads_an_http_date_retry_after() -> None:
+    from datetime import UTC, datetime, timedelta
+    from email.utils import format_datetime
+
+    from omnigent_client._errors import RateLimitedError, raise_for_status
+
+    retry_at = format_datetime(datetime.now(UTC) + timedelta(seconds=90), usegmt=True)
+    with pytest.raises(RateLimitedError) as exc_info:
+        raise_for_status(429, {}, {"retry-after": retry_at})
+
+    assert exc_info.value.retry_after_s is not None
+    assert 80 <= exc_info.value.retry_after_s <= 90
+
+
 def test_raise_for_status_stale_cursor_raises_stale_cursor_error() -> None:
     """``stale_cursor`` is classified by code so a paging walk can restart.
 

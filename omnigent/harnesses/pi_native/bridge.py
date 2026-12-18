@@ -400,8 +400,11 @@ def write_extension_files(
         excluding child sessions; ``None`` retains local-only restoration.
     :returns: ``(extension_path, config_path)``.
     """
+    from omnigent.native.native_policy_hook import _EVALUATE_POLICY_RETRY_BUDGET_S
+
     bridge_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     payload: _JsonObject = {
+        "policyRetryBudgetMs": int(_EVALUATE_POLICY_RETRY_BUDGET_S * 1000),
         "sessionId": session_id,
         "serverUrl": server_url.rstrip("/"),
         "conversationUrl": conversation_url,
@@ -463,7 +466,10 @@ def refresh_config_auth_headers(bridge_dir: Path, auth_headers: dict[str, str]) 
     if not isinstance(payload, dict):
         return False
     existing = payload.get("authHeaders") or {}
-    merged = {**existing, **auth_headers}
+    # Header names are case-insensitive: a fresh "User-Agent" replaces a stored "user-agent".
+    fresh_names = {name.lower() for name in auth_headers}
+    merged = {key: value for key, value in existing.items() if key.lower() not in fresh_names}
+    merged.update(auth_headers)
     if merged == existing:
         return False
     payload["authHeaders"] = merged
