@@ -94,6 +94,11 @@ import {
   macChromeViewerBridge,
 } from "./macChromeLocalSocket";
 import { macChromeSetupBackend } from "./macChromeSetupApi";
+import {
+  agentUsesThisMacChrome,
+  forgetAgentUsesThisMacChrome,
+  onAgentUsesThisMacChrome,
+} from "./macChromeAgentSessions";
 import { macChromeBridge } from "@/lib/macChrome";
 import {
   actsOnPage,
@@ -421,7 +426,8 @@ export function ChromeBrowserPane({
   const setupBackendRef = useRef(setupBackend);
   setupBackendRef.current = setupBackend;
   // Which Chrome the next connection dials: the host's, or this desktop's Mac Chrome, and why.
-  const transportRef = useRef<"host" | "mac" | "mac-offline">("host");
+  // "mac-agent": the session's agent acts in this Mac's Chrome, so the tab shows that one.
+  const transportRef = useRef<"host" | "mac" | "mac-offline" | "mac-agent">("host");
   const socketRef = useRef<ChromeBrowserSocket | null>(null);
   const addressBarRef = useRef<HTMLInputElement | null>(null);
   // As in a new browser tab, the address bar takes the first keystrokes, from empty.
@@ -754,8 +760,23 @@ export function ChromeBrowserPane({
     let keyless = false;
     // Whether this run asked if the session has a Mac Chrome; the answer holds until the next run.
     let macAsked = false;
-    // Each run asks the host first, so a host that has gained a Chrome since wins.
-    transportRef.current = "host";
+    // Each run asks the host first, so a host that has gained a Chrome since wins, unless the
+    // session's agent acts in this Mac's Chrome: the tab shows the Chrome the agent drives.
+    const showsAgentsMac = () =>
+      macBridge !== null && !readOnly && agentUsesThisMacChrome(conversationId);
+    transportRef.current = showsAgentsMac() ? "mac-agent" : "host";
+    // The agent's first action here moves the tab off a host Chrome the agent doesn't use.
+    const unsubscribeAgentMac = onAgentUsesThisMacChrome(conversationId, () => {
+      if (disposed || transportRef.current !== "host" || !showsAgentsMac()) return;
+      transportRef.current = "mac-agent";
+      if (retryTimer !== null) clearTimeout(retryTimer);
+      retryTimer = null;
+      const shown = socketRef.current;
+      socketRef.current = null;
+      shown?.close(1000);
+      setStatus("connecting");
+      connect();
+    });
     let macFrameTimer: ReturnType<typeof setTimeout> | null = null;
     let hostProbeTimer: ReturnType<typeof setInterval> | null = null;
     const stopMacTimers = () => {
@@ -1026,6 +1047,7 @@ export function ChromeBrowserPane({
     connect();
     return () => {
       disposed = true;
+      unsubscribeAgentMac();
       stopMacTimers();
       liveRef.current = false;
       design.disconnect();
@@ -1449,6 +1471,7 @@ export function ChromeBrowserPane({
       if (sessionRef.current !== session) return;
       setMacConsent(op === "revoke" ? null : answer);
       if (op === "revoke") {
+        forgetAgentUsesThisMacChrome(session);
         setNotice("This session's agent asks again before it uses your Mac's Chrome.");
       }
     } catch {
