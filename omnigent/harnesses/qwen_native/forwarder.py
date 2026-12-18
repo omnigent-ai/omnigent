@@ -261,9 +261,18 @@ def _write_state(bridge_dir: Path, state: _ForwardState) -> bool:
 
 
 def clear_qwen_bridge_state(bridge_dir: Path) -> None:
-    """Remove the persisted forward cursor so a re-created terminal starts clean."""
+    """Remove the persisted forward cursor so a re-created terminal starts clean.
+
+    A background count the server still shows survives the reset as an owed zero, so
+    the new terminal's first idle edge clears it rather than omitting the field.
+    """
+    owed = _read_state(bridge_dir).background_reported_count
     with contextlib.suppress(OSError):
         (bridge_dir / _STATE_FILE).unlink()
+    if owed > 0:
+        _write_state(
+            bridge_dir, _ForwardState(offset=0, seen_uuids=[], background_reported_count=owed)
+        )
     clear_turn_interrupted(bridge_dir)
 
 
@@ -552,11 +561,13 @@ def _read_new_forward_events(
             # empty; it must not restate an earlier line.
             last_assistant_text = ""
         terminal = _event_to_terminal(event, last_assistant_text, last_assistant_stop_reason)
-        if terminal is not None and terminal.uuid not in encountered:
-            terminal.offset = record_offset
-            terminal.running_background_count = len(shells.running_ids)
-            actions.append(terminal)
-            encountered.add(terminal.uuid)
+        if terminal is not None:
+            if terminal.uuid not in encountered:
+                terminal.offset = record_offset
+                terminal.running_background_count = len(shells.running_ids)
+                actions.append(terminal)
+                encountered.add(terminal.uuid)
+            # A turn end closes its turn whether or not this read delivers it.
             last_assistant_text = ""
             last_assistant_stop_reason = None
     return actions, new_offset, last_assistant_text, last_assistant_stop_reason

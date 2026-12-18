@@ -1052,17 +1052,21 @@ async def _poll_forwarder(
 
 
 class _FailingFirstPostClient(_RecordingClient):
-    """Fails the first POST of one event type before it reaches the server."""
+    """Fails one POST of an event type (the first, or the one after *skip* of them) once."""
 
-    def __init__(self, event_type: str) -> None:
+    def __init__(self, event_type: str, *, skip: int = 0) -> None:
         super().__init__()
         self._event_type = event_type
+        self._skip = skip
+        self._seen = 0
         self._failed = False
 
     async def post(self, url: str, *, json: dict) -> httpx.Response:
         if json["type"] == self._event_type and not self._failed:
-            self._failed = True
-            raise httpx.ConnectError("server unavailable")
+            if self._seen == self._skip:
+                self._failed = True
+                raise httpx.ConnectError("server unavailable")
+            self._seen += 1
         return await super().post(url, json=json)
 
 
@@ -1513,6 +1517,43 @@ def test_stop_marks_and_takes_from_two_threads_need_the_lock(tmp_path: Path) -> 
         qnb.clear_turn_interrupted(tmp_path)
 
     assert errors == []
+
+
+async def test_a_relaunch_clears_a_background_count_the_server_still_shows(tmp_path: Path) -> None:
+    """After a relaunch resets the bridge, the first shell-free idle edge sends an explicit 0."""
+    events = events_file_path(tmp_path)
+    events.write_bytes(
+        _shell_call_bytes("call-1")
+        + _shell_result_bytes("call-1", "bg_1a2b3c4d")
+        + _turn_bytes("a")
+    )
+    client = _RecordingClient()
+    await _poll_forwarder(client, tmp_path, fwd._ForwardState(offset=0, seen_uuids=[]))
+
+    fwd.clear_qwen_bridge_state(tmp_path)
+    events.write_bytes(_turn_bytes("b") + _turn_bytes("c"))
+    await _poll_forwarder(client, tmp_path, fwd._read_state(tmp_path))
+
+    counts = [status.get("background_task_count") for status in _status_bodies(client)]
+    assert counts == [1, 0, None]
+
+
+async def test_a_replayed_turn_end_still_closes_its_turn(tmp_path: Path) -> None:
+    """A delivered message_stop re-read on retry resets the answer for the next edge."""
+    events_file_path(tmp_path).write_bytes(
+        _turn_bytes("first")
+        + _ev_bytes({"type": "result", "uuid": "r1", "result": "", "is_error": False})
+    )
+    client = _FailingFirstPostClient("external_session_status", skip=1)
+    state = fwd._ForwardState(offset=0, seen_uuids=[])
+
+    with pytest.raises(httpx.ConnectError):
+        await _poll_forwarder(client, tmp_path, state)
+    await _poll_forwarder(client, tmp_path, state)
+
+    first, second = _status_bodies(client)
+    assert first["output"] == "first"
+    assert second["output"] == ""
 
 
 async def test_failed_idle_post_retries_with_the_same_background_count(tmp_path: Path) -> None:
