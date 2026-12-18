@@ -108,6 +108,9 @@ class Feature(StrEnum):
     SCHEDULED_RUN_SANDBOX_CLEANUP = "scheduled_run_sandbox_cleanup"
     INBOX_SUBAGENT_READ_ONLY = "inbox_subagent_read_only"
     MCP_GRANT_SWEEP = "mcp_grant_sweep"
+    IMPORT_PROGRESS = "import_progress"
+    IMPORT_CONCURRENT_SAVES = "import_concurrent_saves"
+    IMPORT_SKIP_KNOWN = "import_skip_known"
 
 
 class FeatureIntent(StrEnum):
@@ -793,6 +796,36 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="web",
         review_by_release="0.33.0",
     ),
+    FeatureDefinition(
+        feature=Feature.IMPORT_PROGRESS,
+        description=(
+            "Local session imports ask their host for progress frames and a heartbeat every "
+            "10 s, and the server streams them as progress lines"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.IMPORT_CONCURRENT_SAVES,
+        description=(
+            "Local session imports save several sessions at once, up to the deployment's "
+            "import_save_concurrency"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.IMPORT_SKIP_KNOWN,
+        description=(
+            "A re-run of an interrupted local import probes the sessions it remembers and has "
+            "the host skip those the store still has"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
+    ),
 )
 
 
@@ -913,6 +946,46 @@ def github_etag_reads_stamp() -> bool | None:
     except Exception:  # off is the safe side: it adds no calls
         _logger.warning("Couldn't read github_etag_reads; stamping off", exc_info=True)
         return False
+
+
+def _import_feature_enabled(feature: Feature) -> bool:
+    """A local-import gate's live value; off outside a server, and when the provider fails."""
+    current = _serving_feature_flags
+    if current is None:
+        return False
+    try:
+        return current().enabled(feature)
+    except Exception:  # every import gate is off unless it is known to be on
+        _logger.warning("Couldn't read %s; treating it as off", feature.value, exc_info=True)
+        return False
+
+
+def import_progress_enabled() -> bool:
+    """
+    Whether a local import asks its host for progress frames and heartbeats, right now.
+
+    Read on each import request, and again as the host's frames arrive, so turning it
+    off stops the heartbeats of imports already running.
+    """
+    return _import_feature_enabled(Feature.IMPORT_PROGRESS)
+
+
+def import_concurrent_saves_enabled() -> bool:
+    """
+    Whether a local import may save several sessions at once, right now.
+
+    Read per request and at each admission of a concurrent save, so turning it off admits
+    no new overlap while the saves already running finish.
+    """
+    return _import_feature_enabled(Feature.IMPORT_CONCURRENT_SAVES)
+
+
+def import_skip_known_enabled() -> bool:
+    """
+    Whether a re-run of an interrupted local import probes its remembered sessions and has
+    the host skip the ones the store still has. Read before any probe, so off costs no reads.
+    """
+    return _import_feature_enabled(Feature.IMPORT_SKIP_KNOWN)
 
 
 def deployment_gate_enabled(gate: DeploymentGate, name: str) -> bool:

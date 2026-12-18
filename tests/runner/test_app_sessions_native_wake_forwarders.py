@@ -20,6 +20,7 @@ from omnigent.runner import app as runner_app_mod
 from omnigent.runner import subagent_work
 from omnigent.runner.resource_registry import SessionResourceRegistry
 from omnigent.spec.types import AgentSpec, ExecutorSpec
+from omnigent.util import http_retry
 from tests.runner.helpers import NullServerClient
 
 
@@ -32,11 +33,13 @@ class _WakePost:
         ``"/v1/sessions/0349c7f62dcaa06b868e9c088c39f062/events"``.
     :param notice: The injected notice text pulled out of the request body.
     :param created_by: Optional attribution actor sent with the wake notice.
+    :param stable_id: The trigger identity sent with the wake notice.
     """
 
     url: str
     notice: str
     created_by: str | None = None
+    stable_id: str | None = None
 
 
 class _QueuedResponseServerClient:
@@ -80,6 +83,7 @@ class _QueuedResponseServerClient:
                 url=url,
                 notice=notice,
                 created_by=created_by if isinstance(created_by, str) else None,
+                stable_id=json["data"].get("stable_id"),
             )
         )
         assert self._responses, (
@@ -150,6 +154,82 @@ async def test_wake_post_retries_transient_503_then_succeeds(
     assert len(_no_wake_backoff) == 1, (
         f"Expected one backoff before the single retry, got {_no_wake_backoff}."
     )
+
+
+def _rate_limited_wake(parent_id: str) -> httpx.Response:
+    """A wake POST's 429 with ``Retry-After: 2``, as a rate limiter sends it."""
+    request = httpx.Request("POST", f"http://test/v1/sessions/{parent_id}/events")
+    return httpx.Response(
+        429,
+        request=request,
+        headers={"Retry-After": "2"},
+        json={"error": {"code": "rate_limited"}},
+    )
+
+
+@pytest.fixture
+def _rate_limit_clock(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """Run the shared rate-limit wait on a fake clock with the lowest jitter; return its sleeps."""
+    now = [0.0]
+    sleeps: list[float] = []
+
+    async def _sleep(delay: float) -> None:
+        sleeps.append(delay)
+        now[0] += delay
+
+    monkeypatch.setattr(http_retry.random, "random", lambda: 0.0)
+    monkeypatch.setattr(http_retry, "_clock", lambda: now[0])
+    monkeypatch.setattr(http_retry, "_sleep", _sleep)
+    return sleeps
+
+
+async def test_wake_post_waits_out_a_rate_limit_with_the_same_stable_id(
+    _no_wake_backoff: list[float],
+    _rate_limit_clock: list[float],
+) -> None:
+    """A 429 on the wake is sent again after Retry-After, as the same trigger, until it lands."""
+    parent_id = "9b1f2c64d0e84a5cb7c1e3f5a6d8b2c4"
+    client = _QueuedResponseServerClient(
+        [
+            _rate_limited_wake(parent_id),
+            _rate_limited_wake(parent_id),
+            _wake_response(200, parent_id),
+        ]
+    )
+
+    delivered = await subagent_work._deliver_subagent_wake_post(
+        client,  # type: ignore[arg-type]
+        parent_id,
+        "[System: worker completed]",
+        stable_id="trigger-1",
+    )
+
+    assert delivered is True
+    assert [call.stable_id for call in client.calls] == ["trigger-1"] * 3
+    # Each re-send waited the 2 s hint; the 3-attempt 5xx retry wasn't spent on it.
+    assert _rate_limit_clock == [2.0, 2.0]
+    assert _no_wake_backoff == []
+
+
+async def test_wake_post_rate_limited_past_its_budget_fails_without_more_retries(
+    _no_wake_backoff: list[float],
+    _rate_limit_clock: list[float],
+) -> None:
+    """A limit that outlasts the wake's budget fails once, rather than starting the wait over."""
+    parent_id = "4e7d9a0b1c2f43e5a6b7c8d9e0f1a2b3"
+    client = _QueuedResponseServerClient([_rate_limited_wake(parent_id) for _ in range(12)])
+
+    delivered = await subagent_work._deliver_subagent_wake_post(
+        client,  # type: ignore[arg-type]
+        parent_id,
+        "[System: worker completed]",
+    )
+
+    assert delivered is False
+    assert sum(_rate_limit_clock) == pytest.approx(subagent_work._WAKE_POST_RATE_LIMIT_BUDGET_S)
+    assert len(client.calls) == len(_rate_limit_clock) + 1
+    assert len({call.stable_id for call in client.calls}) == 1
+    assert _no_wake_backoff == []
 
 
 async def test_wake_post_carries_dispatch_actor() -> None:

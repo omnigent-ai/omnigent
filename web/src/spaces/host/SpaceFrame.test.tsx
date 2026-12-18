@@ -60,6 +60,14 @@ import * as sessionsApi from "@/lib/sessionsApi";
 import { ApiError } from "@/lib/apiError";
 import * as projectsApi from "@/lib/projectsApi";
 import type * as spaceTickets from "./spaceTickets";
+import { subscribeSpacePush } from "./spacePushSocket";
+import type * as spacePushSocket from "./spacePushSocket";
+
+// The real subscription runs unless a test reads the listener the frame hands it.
+vi.mock("./spacePushSocket", async (importActual) => {
+  const actual = await importActual<typeof spacePushSocket>();
+  return { ...actual, subscribeSpacePush: vi.fn(actual.subscribeSpacePush) };
+});
 
 // The frame's ticket reads go to this spy, so a test sees which project and viewer they were for.
 const ticketRead = vi.hoisted(() =>
@@ -1914,6 +1922,65 @@ describe("SpaceFrame", () => {
     });
   });
 
+  describe("on a surface that does not show it", () => {
+    function onSurface(ticketsActive: boolean | undefined) {
+      const element = (shown: boolean | undefined) => (
+        <MemoryRouter>
+          <SpaceFrame
+            app={APP}
+            content={CONTENT}
+            onRevisionChanged={() => {}}
+            ticketsActive={shown}
+          />
+        </MemoryRouter>
+      );
+      const view = render(element(ticketsActive));
+      const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
+      const frameWindow = frame.contentWindow as Window;
+      vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
+      const mount = mountOf(frame);
+      greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...mount });
+      const port = FakeMessageChannel.created[0].port1;
+      const sent = () =>
+        port.postMessage.mock.calls.map(([message]) => message as Record<string, unknown>);
+      const visibility = () =>
+        sent()
+          .filter((message) => message.event === "ui.visibility")
+          .map((message) => message.hidden);
+      return {
+        sent,
+        visibility,
+        show: (shown: boolean) => view.rerender(element(shown)),
+      };
+    }
+
+    it("tells the frame it is hidden while its surface does not show it, and shown again after", () => {
+      const { sent, visibility, show } = onSurface(false);
+
+      const init = sent().find((message) => message.kind === "init") as {
+        context: { hidden?: boolean };
+      };
+      expect(init.context.hidden).toBe(true);
+      // The bridge hears the same at connect, so the frame's polls wait while it is off screen.
+      expect(visibility()).toEqual([true]);
+
+      show(true);
+      expect(visibility()).toEqual([true, false]);
+      show(false);
+      expect(visibility()).toEqual([true, false, true]);
+    });
+
+    it("leaves a frame whose caller does not say it is hidden on screen", () => {
+      const { sent, visibility } = onSurface(undefined);
+
+      const init = sent().find((message) => message.kind === "init") as {
+        context: { hidden?: boolean };
+      };
+      expect(init.context.hidden).toBe(false);
+      expect(visibility()).toEqual([]);
+    });
+  });
+
   describe("kept off screen by the frame cache", () => {
     const SESSIONS_CONTENT = { ...CONTENT, capabilities: ["data.read", "sessions.read"] };
     function parkable(
@@ -3259,5 +3326,67 @@ describe("frame error reports and open timing", () => {
     report(frame, { category: "script_error", detail: "TypeError" });
 
     expect(reported()).not.toHaveBeenCalled();
+  });
+});
+
+describe("space push", () => {
+  it("opens no push and posts no push events when the server names no owner key", () => {
+    const { frame } = renderFrame();
+    const frameWindow = frame().contentWindow as Window;
+    vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
+    const { frameId, nonce } = mountOf(frame());
+    greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, frameId, nonce });
+    const port = (FakeMessageChannel.created.at(-1) as FakeMessageChannel).port1;
+
+    // Without a key the real subscription declines, so the frame polls exactly as before push.
+    expect(vi.mocked(subscribeSpacePush).mock.results.at(-1)?.value).toBeNull();
+    const pushEvents = port.postMessage.mock.calls.filter(([message]) =>
+      String((message as { event?: string }).event ?? "").startsWith("space."),
+    );
+    expect(pushEvents).toEqual([]);
+  });
+
+  it("relays live state and pushed changes from the subscription to the frame's port", () => {
+    const { frame } = renderFrame();
+    const frameWindow = frame().contentWindow as Window;
+    vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
+    const { frameId, nonce } = mountOf(frame());
+    greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, frameId, nonce });
+    const port = (FakeMessageChannel.created.at(-1) as FakeMessageChannel).port1;
+    const subscribed = vi.mocked(subscribeSpacePush).mock.calls.at(-1);
+    expect(subscribed?.[0]).toBe("app-1");
+    const listener = subscribed?.[2];
+    if (!listener) throw new Error("the frame did not subscribe to push");
+
+    act(() => listener.onLive(true));
+    expect(port.postMessage).toHaveBeenLastCalledWith(
+      expect.objectContaining({ event: "space.push", live: true }),
+    );
+
+    act(() =>
+      listener.onFrame({ kind: "snapshot", collections: { cards: [{ id: "a", version: "2" }] } }),
+    );
+    expect(port.postMessage).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        event: "space.snapshot",
+        collections: { cards: [{ id: "a", version: "2" }] },
+      }),
+    );
+
+    const entries = { cards: [{ id: "a", version: "3", deleted: false }] };
+    act(() => listener.onFrame({ kind: "changed", scope: "shared", changed: entries }));
+    expect(port.postMessage).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        event: "space.changes",
+        changed: ["cards"],
+        resync: false,
+        entries,
+      }),
+    );
+
+    act(() => listener.onFrame({ kind: "resync" }));
+    expect(port.postMessage).toHaveBeenLastCalledWith(
+      expect.objectContaining({ event: "space.changes", changed: [], resync: true }),
+    );
   });
 });

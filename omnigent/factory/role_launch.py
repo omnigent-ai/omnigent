@@ -24,6 +24,14 @@ ROLE_LAUNCH_FLAGS: frozenset[str] = frozenset()
 _DEFAULT_MODES = {"claude-native": "default", "codex-native": "approve-for-me"}
 
 
+class MissingRolePermissionDefault(OmnigentError):
+    """The harness needs an explicit mode to keep role approvals enabled."""
+
+
+class UnsupportedRolePermissionMode(OmnigentError):
+    """The harness cannot express this role mode with explicit permission flags."""
+
+
 def role_requires_approval(labels: Mapping[str, Any]) -> bool:
     """Whether a role or its descendant must preserve approval prompts."""
     return PROJECT_IDENTITY_LABEL_KEY in labels or ROLE_APPROVAL_REQUIRED_LABEL_KEY in labels
@@ -51,6 +59,15 @@ def require_role_launch_flags(args: object) -> None:
         )
 
 
+def role_create_permission_args(harness: str | None, mode: str) -> list[str] | None:
+    """A role override must be a valid session-create choice and preserve approval."""
+    try:
+        created_session_launch_args(harness, mode)
+    except ValueError as exc:
+        raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
+    return role_permission_args(harness, mode)
+
+
 def role_permission_args(harness: str | None, mode: str | None) -> list[str] | None:
     """Generate explicit safe permission flags, refusing unsupported native modes."""
     if mode in APPROVAL_SKIPPING_PERMISSION_MODES:
@@ -61,14 +78,17 @@ def role_permission_args(harness: str | None, mode: str | None) -> list[str] | N
     if not harness or not harness.endswith("-native"):
         return None
     selected = _DEFAULT_MODES.get(harness) if mode in (None, "default", "normal") else mode
+    if selected is None:
+        raise MissingRolePermissionDefault(
+            f"A Factory role can't start: {harness!r} has no explicit approval-asking default",
+            code=ErrorCode.INVALID_INPUT,
+        )
     try:
-        if selected is None:
-            raise ValueError(f"{harness!r} has no explicit approval-asking default")
         args = created_session_launch_args(harness, selected)
         if not args:
             raise ValueError(f"{harness!r} has no explicit flag for mode {selected!r}")
     except ValueError as exc:
-        raise OmnigentError(
+        raise UnsupportedRolePermissionMode(
             f"A Factory role can't start: {exc}", code=ErrorCode.INVALID_INPUT
         ) from exc
     return args
