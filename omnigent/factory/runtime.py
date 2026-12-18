@@ -671,12 +671,12 @@ class FactoryRuntime:
             else self._background_enabled()
         )
 
-    def project_active(self, project: Project) -> bool:
-        """Whether Factory is enabled for the owner and project, with a Lead witness."""
+    def project_active(self, project: Project, *, lead_exists: bool | None = None) -> bool:
+        """Whether Factory is enabled, reusing a supplied transactional Lead witness."""
         return (
             self._enabled_for(project.user_id)
             and factory_enabled(project.config)
-            and self.settings.lead_exists(project.id)
+            and (self.settings.lead_exists(project.id) if lead_exists is None else lead_exists)
         )
 
     def session_active(self, conversation: Conversation, owner_id: str | None) -> bool:

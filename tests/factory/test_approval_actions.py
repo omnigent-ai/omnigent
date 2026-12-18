@@ -1,19 +1,105 @@
-"""Observed material drift invalidates grants without making reads write state."""
+"""Approval views use fresh membership and material context without writing state."""
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from omnigent.errors import OmnigentError
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import approval_actions, tickets
 from omnigent.factory.approval_actions import material_approval_change, ticket_approval_action
 from omnigent.factory.approval_state import load_approval_state
+from omnigent.factory.sharing_policy import SharingPolicyProvider
 from omnigent.factory.ticket_store import TicketChange
+from omnigent.server.auth import SharingMode
 from tests._helpers.statements import is_write_statement, recorded_statements
-from tests.factory.test_signoffs import EDITOR, OWNER, _caller, _explicit_approval_policy
+from tests.factory.test_signoffs import EDITOR, MANAGER, OWNER, _caller, _explicit_approval_policy
 from tests.factory.test_signoffs import board as board
+
+
+def test_shared_approval_view_reads_each_membership_once_and_refreshes_after_revocation(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlalchemy as sa
+
+    from omnigent.db.account_authority import account_checks_scope
+    from omnigent.db.db_models import SqlProjectIdentity, current_workspace_id
+    from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+
+    _explicit_approval_policy(board)
+    factory, _project = board
+    owner, editor, manager = (_caller(board, person) for person in (OWNER, EDITOR, MANAGER))
+    ticket_id = tickets.create_ticket(factory, owner, title="Shared approval view")["id"]
+    initial = ticket_approval_action(factory, editor, ticket_id)
+    ticket_approval_action(
+        factory,
+        editor,
+        ticket_id,
+        action="approve",
+        key="legal-review",
+        snapshot=initial["snapshot"],
+    )
+    mode = SharingMode.ON
+    monkeypatch.setattr(
+        factory,
+        "_access_provider",
+        SharingPolicyProvider(
+            factory.access_provider,
+            state=SimpleNamespace(sharing_mode=lambda: mode),
+            conversations=factory.conversation_store,
+        ),
+    )
+    with recorded_statements(db_uri) as statements:
+        view = ticket_approval_action(factory, manager, ticket_id)
+    assert view["satisfied"]
+    assert view["grants"][0]["signer_id"] == EDITOR
+    assert manager.principal_id != owner.principal_id
+    assert sum("FROM project_identities" in sql for sql in statements) == 1
+    assert sum("FROM project_shares" in sql for sql in statements) == 2
+    assert sum("FROM users" in sql for sql in statements) == 2
+    assert not any(is_write_statement(sql) for sql in statements)
+    mode = SharingMode.OFF
+    with pytest.raises(OmnigentError) as paused:
+        ticket_approval_action(factory, manager, ticket_id)
+    assert paused.value.code == ErrorCode.FORBIDDEN
+    mode = SharingMode.READ_ONLY
+    capped = ticket_approval_action(factory, manager, ticket_id)
+    assert not capped["satisfied"] and not capped["requirements"][0]["eligible"]
+    mode = SharingMode.ON
+    assert ticket_approval_action(factory, manager, ticket_id)["satisfied"]
+    with account_checks_scope(False), recorded_statements(db_uri) as unsupported_reads:
+        unsupported = ticket_approval_action(factory, manager, ticket_id)
+    assert not unsupported["satisfied"] and not unsupported["requirements"][0]["eligible"]
+    assert not any("FROM users" in sql for sql in unsupported_reads)
+    assert ticket_approval_action(factory, manager, ticket_id)["satisfied"]
+    factory.access_provider.revoke(owner.project, EDITOR, actor=OWNER)
+    stale = ticket_approval_action(factory, manager, ticket_id)
+    assert not stale["satisfied"]
+    factory.access_provider.revoke(owner.project, MANAGER, actor=OWNER)
+    with recorded_statements(db_uri) as refused_reads, pytest.raises(OmnigentError) as refused:
+        ticket_approval_action(factory, manager, ticket_id)
+    assert refused.value.code == ErrorCode.FORBIDDEN
+    assert sum("FROM project_identities" in sql for sql in refused_reads) == 1
+    assert sum("FROM project_shares" in sql for sql in refused_reads) == 2
+    assert not any(is_write_statement(sql) for sql in refused_reads)
+    with factory.tickets._session_immediate("remove_approval_view_lead") as session:
+        session.execute(
+            sa.delete(SqlProjectIdentity).where(
+                SqlProjectIdentity.workspace_id == current_workspace_id(),
+                SqlProjectIdentity.project_id == owner.project.id,
+                SqlProjectIdentity.id == LEAD_IDENTITY_UUID,
+            )
+        )
+    with (
+        recorded_statements(db_uri) as missing_lead_reads,
+        pytest.raises(OmnigentError) as missing,
+    ):
+        ticket_approval_action(factory, manager, ticket_id)
+    assert missing.value.code == ErrorCode.NOT_FOUND
+    assert sum("FROM project_identities" in sql for sql in missing_lead_reads) == 1
+    assert not any("FROM project_shares" in sql for sql in missing_lead_reads)
 
 
 @pytest.mark.parametrize("scoped", [False, True])

@@ -7,6 +7,7 @@ import json
 import re
 import time
 import uuid
+from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any
 
@@ -34,7 +35,7 @@ from omnigent.factory.approval_state import (
     encode_approval_state,
     load_approval_state,
 )
-from omnigent.factory.project_settings import factory_settings
+from omnigent.factory.project_settings import factory_enabled, factory_settings
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.ticket_store import Ticket, TicketChange, TicketEvent
 from omnigent.factory.work_rules import ApprovalWorkRules, project_work_rules
@@ -76,6 +77,16 @@ def _snapshot(caller: FactoryCaller, ticket: Ticket, event: TicketEvent | None) 
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
+def _view_signers(
+    factory: FactoryRuntime, caller: FactoryCaller, state: ApprovalState, session: Session
+) -> dict[str, SignerFacts]:
+    ids = sorted(
+        {grant.signer_id for grant in state.grants}
+        | ({caller.principal_id} if caller.principal_id else set())
+    )
+    return factory.approval_signer_facts(caller.project, ids, session=session)
+
+
 def _view(
     factory: FactoryRuntime,
     caller: FactoryCaller,
@@ -83,13 +94,12 @@ def _view(
     state: ApprovalState,
     event: TicketEvent | None,
     session: Session,
+    *,
+    signers: Mapping[str, SignerFacts] | None = None,
 ) -> dict[str, Any]:
     rules = _rules(caller.project)
-    ids = sorted(
-        {grant.signer_id for grant in state.grants}
-        | ({caller.principal_id} if caller.principal_id else set())
-    )
-    signers = factory.approval_signer_facts(caller.project, ids, session=session)
+    if signers is None:
+        signers = _view_signers(factory, caller, state, session)
     actor = signers.get(caller.principal_id or "", SignerFacts(None, True, None, False))
     actor = replace(actor, is_human=caller.source_session_id is None)
     labels = {item["key"]: item.get("value", "") for item in ticket.labels}
@@ -249,19 +259,42 @@ def ticket_approval_action(
         def read(
             session: Session, project: Project, ticket: Ticket, event: TicketEvent | None
         ) -> dict[str, Any]:
-            if not factory.project_active(project):
+            if not factory.enabled_for(project.user_id) or not factory_enabled(project.config):
                 raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
-            level = factory.project_level(project, caller.principal_id, session=session)
-            current = replace(caller, project=project, level=min(level or 0, caller.level))
-            tickets.require_level(current, LEVEL_READ)
+
+            def authorize(
+                membership: SignerFacts | None = None, *, lead_exists: bool | None = None
+            ) -> FactoryCaller:
+                if not factory.project_active(project, lead_exists=lead_exists):
+                    raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+                level = (
+                    membership.level
+                    if membership is not None and membership.membership_checked
+                    else factory.project_level(project, caller.principal_id, session=session)
+                )
+                current = replace(caller, project=project, level=min(level or 0, caller.level))
+                tickets.require_level(current, LEVEL_READ)
+                return current
+
             try:
                 fingerprint = material_ticket_fingerprint(ticket)
                 state = load_approval_state(event, fingerprint=fingerprint).material_changed(
                     fingerprint
                 )
             except (ValueError, KeyError) as exc:
+                authorize()
                 raise _conflict("The stored approval state is unreadable") from exc
-            return _view(factory, current, ticket, state, event, session)
+            signers = _view_signers(factory, replace(caller, project=project), state, session)
+            lead_exists = next(
+                (
+                    fact.lead_exists
+                    for fact in signers.values()
+                    if fact.membership_checked and fact.lead_exists is not None
+                ),
+                None,
+            )
+            current = authorize(signers.get(caller.principal_id or ""), lead_exists=lead_exists)
+            return _view(factory, current, ticket, state, event, session, signers=signers)
 
         result = factory.tickets.read_approval_context(caller.project.id, ticket_id, read=read)
         if result is None:

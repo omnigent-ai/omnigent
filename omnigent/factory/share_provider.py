@@ -216,11 +216,27 @@ class SqlProjectShareProvider:
                 )
                 for user_id in sorted(set(user_ids))
             }
+        users = sorted(set(user_ids))
+        lead_exists = (
+            factory_enabled(project.config)
+            and session.get(
+                SqlProjectIdentity, (current_workspace_id(), project.id, LEAD_IDENTITY_UUID)
+            )
+            is not None
+            if any(user != project.user_id for user in users)
+            else None
+        )
         result = {}
-        for user_id in sorted(set(user_ids)):
+        for user_id in users:
             user = session.get(SqlUser, (current_workspace_id(), user_id))
             lineage = account_registration(user.created_at) if user is not None else None
-            level = self.level_in_transaction(project, user_id, session=session)
+            level = (
+                LEVEL_MANAGE
+                if user_id == project.user_id
+                else self._stored_level(session, project, user_id)
+                if lead_exists
+                else None
+            )
             available = (
                 user is not None
                 and user.id == user_id
@@ -238,6 +254,8 @@ class SqlProjectShareProvider:
                 unavailable_reason=None
                 if available
                 else "Account registration or current project access is unavailable",
+                membership_checked=True,
+                lead_exists=lead_exists,
             )
         return result
 

@@ -91,6 +91,9 @@ class SignerFacts:
     available: bool
     identity_lineage: str | None = None
     unavailable_reason: str | None = None
+    # Transaction-local access evidence, independent of account-registration availability.
+    membership_checked: bool = False
+    lead_exists: bool | None = None
 
 
 @dataclass(frozen=True)
