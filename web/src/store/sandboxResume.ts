@@ -94,8 +94,7 @@ function dispatch(sessionId: string, event: SandboxResumeEvent): void {
         : resumedAt,
   });
   syncTicker();
-  // The toast covers a resume started from ⌘K or a closed panel. A session no view shows keeps
-  // its failure for its notice: a toast couldn't say which session it means.
+  // Only a watched session toasts; otherwise its Resume notice shows the failure on return.
   if (next?.phase === "failed" && previous?.phase !== "failed" && watchers.has(sessionId)) {
     toast.error(next.message, {
       id: `sandbox-resume:${sessionId}`,
