@@ -505,7 +505,7 @@ def test_delete_conversation_logs_root_cleanup_failure_after_its_rows_are_gone(
     comment_deletes = []
 
     def fail_second_cleanup_batch(_connection, _cursor, statement, *_args):
-        if statement.startswith("DELETE FROM comments"):
+        if statement.startswith("DELETE FROM omnigent_conversation_metadata"):
             comment_deletes.append(statement)
             if len(comment_deletes) == 2:
                 raise OperationalError(statement, None, Exception("database unavailable"))

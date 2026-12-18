@@ -82,11 +82,10 @@ from omnigent.db.utils import (
     SchemaPolicy,
     _supports_fts5,
     build_search_snippet,
+    delete_fts_by_conversation_ids,
     delete_fts_rowid_range,
-    delete_fts_rowids,
     ensure_fts_table,
     extract_search_text,
-    fts_rowid_page,
     generate_conversation_id,
     generate_item_id,
     get_or_create_conversation_engine,
@@ -235,7 +234,7 @@ _MAX_EXTERNAL_ID_PROBES = 200
 # Subtree deletion and fork copies run in bounded transactions of these sizes.
 _SUBTREE_PARENT_BATCH_SIZE = 500
 _SUBTREE_CHILD_PAGE_SIZE = 500
-_SEARCH_ROWID_PAGE_SIZE = 500
+_DELETE_DEPENDENT_PAGE_SIZE = 100
 _DELETE_CONVERSATION_BATCH_SIZE = 100
 _FORK_COPY_CHUNK_SIZE = 500
 # Marks a conversation whose delete has started; a fork of it does not publish.
@@ -9744,9 +9743,12 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         def insert_ap(session: Session) -> SqlConversation:
             if (
+                # Locked, so the source's delete cannot remove it and its marker
+                # between these two reads.
                 session.get(
                     SqlConversation,
                     (current_workspace_id(), source_conversation_id),
+                    with_for_update=self._supports_for_update,
                 )
                 is None
                 # A delete that started may have removed items this copy needed. The
@@ -9825,7 +9827,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 staged_item_keys.extend((row["id"], row["created_at"]) for row in item_rows)
                 staged_search_ranges.extend(search_ranges)
                 copied_count += len(source_items)
-                if len(source_items) < _FORK_COPY_CHUNK_SIZE or after[0] >= copy_through:
+                if len(source_items) < _FORK_COPY_CHUNK_SIZE:
                     break
             return copied_count
 
@@ -10151,7 +10153,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             label_keys = (
                 origin_label_keys if notify_deleted else (SCHEDULED_TASK_ORIGIN_LABEL_KEY,)
             )
-            for label_ids in batched(subtree_ids, _DELETE_LABEL_BATCH_SIZE):
+            for label_ids in batched(subtree_ids, origin_read_size):
                 with self._conv_session("select_subtree_origin_labels") as ap_sess:
                     label_rows = ap_sess.execute(
                         select(
@@ -10175,6 +10177,15 @@ class SqlAlchemyConversationStore(ConversationStore):
                         ] = value
             return subtree_ids
 
+        label_page_size = min(_DELETE_LABEL_BATCH_SIZE, _max_bound_parameters(dialect_name) - 2)
+
+        # Ids plus the two origin keys and the scope fit one statement.
+        origin_read_size = min(_DELETE_LABEL_BATCH_SIZE, _max_bound_parameters(dialect_name) - 3)
+        # A batch's ids plus the kept label keys and the scope fit one statement.
+        conversation_batch_size = min(
+            _DELETE_CONVERSATION_BATCH_SIZE, _max_bound_parameters(dialect_name) - 4
+        )
+
         def delete_label_page(ap_sess: Session, batch_id: str, *, keep_origins: bool) -> int:
             stmt = select(SqlConversationLabel.key).where(
                 SqlConversationLabel.workspace_id == current_workspace_id(),
@@ -10183,9 +10194,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             if keep_origins:
                 stmt = stmt.where(SqlConversationLabel.key.not_in(kept_label_keys))
             keys = list(
-                ap_sess.scalars(
-                    stmt.order_by(SqlConversationLabel.key).limit(_DELETE_LABEL_BATCH_SIZE)
-                )
+                ap_sess.scalars(stmt.order_by(SqlConversationLabel.key).limit(label_page_size))
             )
             if keys:
                 ap_sess.execute(
@@ -10207,7 +10216,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                             ap_sess, label_owner, keep_origins=keep_origins
                         ),
                     )
-                    == _DELETE_LABEL_BATCH_SIZE
+                    == label_page_size
                 ):
                     pass
 
@@ -10242,26 +10251,16 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
 
         def delete_search_rows(conversation_ids: Iterable[str]) -> None:
-            # The SQLite search index has no conversation lookup, so one pass walks it
-            # by rowid, a bounded page per read, deleting the deleted conversations' rows.
-            if not _supports_fts5(dialect_name):
-                return
-            deleted = set(conversation_ids)
-            delete_size = _max_bound_parameters(dialect_name) - 1
-            after = 0
-            while deleted:
-                with self._conv_session("read_search_rowid_page") as ap_sess:
-                    page = fts_rowid_page(ap_sess, after, _SEARCH_ROWID_PAGE_SIZE)
-                matches = [rowid for rowid, owner in page if owner in deleted]
-                for rowids in batched(matches, delete_size):
-                    run_write_transaction(
-                        self._conv_session_immediate,
-                        "delete_conversation_search_rows",
-                        lambda ap_sess, batch=rowids: delete_fts_rowids(ap_sess, batch),
-                    )
-                if len(page) < _SEARCH_ROWID_PAGE_SIZE:
-                    return
-                after = page[-1][0]
+            # The SQLite search index has no conversation lookup, so this filters it in
+            # SQLite as before: one scan for any tree that fits one statement's binds.
+            for search_ids in batched(conversation_ids, _max_bound_parameters(dialect_name)):
+                run_write_transaction(
+                    self._conv_session_immediate,
+                    "delete_conversation_search_rows",
+                    lambda ap_sess, batch=search_ids: delete_fts_by_conversation_ids(
+                        ap_sess, list(batch)
+                    ),
+                )
 
         def mark_deleting(ap_sess: Session, batch_ids: Sequence[str]) -> None:
             # A plain insert, so a failing label-write path cannot block the delete.
@@ -10332,27 +10331,6 @@ class SqlAlchemyConversationStore(ConversationStore):
                 if role_ids
                 else {}
             )
-            session.execute(
-                delete(SqlComment).where(
-                    SqlComment.workspace_id == current_workspace_id(),
-                    SqlComment.conversation_id.in_(batch_ids),
-                )
-            )
-            session.execute(
-                delete(SqlPolicy).where(
-                    SqlPolicy.workspace_id == current_workspace_id(),
-                    # ix_policies_scope_session leads with scope; without it MySQL
-                    # cannot seek on session_id and scans the workspace's policies.
-                    SqlPolicy.scope == encode_policy_scope("session"),
-                    SqlPolicy.session_id.in_(batch_ids),
-                )
-            )
-            session.execute(
-                delete(SqlSessionPermission).where(
-                    SqlSessionPermission.workspace_id == current_workspace_id(),
-                    SqlSessionPermission.conversation_id.in_(batch_ids),
-                )
-            )
             metadata_delete = delete(SqlConversationMetadata).where(
                 SqlConversationMetadata.workspace_id == current_workspace_id(),
                 SqlConversationMetadata.id.in_(batch_ids),
@@ -10401,12 +10379,91 @@ class SqlAlchemyConversationStore(ConversationStore):
                 else []
             )
 
+        session_scope = encode_policy_scope("session")
+        # The page's keys plus two scope binds fit one statement.
+        dependent_page_size = min(
+            _DELETE_DEPENDENT_PAGE_SIZE, _max_bound_parameters(self._engine.dialect.name) - 2
+        )
+
+        def delete_dependent_page(session: Session, owner_id: str) -> int:
+            """Delete one page of a conversation's comments, policies or grants."""
+            ws = current_workspace_id()
+            comment_ids = list(
+                session.scalars(
+                    select(SqlComment.id)
+                    .where(SqlComment.workspace_id == ws, SqlComment.conversation_id == owner_id)
+                    .order_by(SqlComment.id)
+                    .limit(dependent_page_size)
+                )
+            )
+            if comment_ids:
+                session.execute(
+                    delete(SqlComment).where(
+                        SqlComment.workspace_id == ws,
+                        SqlComment.conversation_id == owner_id,
+                        SqlComment.id.in_(comment_ids),
+                    )
+                )
+                return len(comment_ids)
+            # ix_policies_scope_session leads with scope; without it MySQL
+            # cannot seek on session_id and scans the workspace's policies.
+            policy_ids = list(
+                session.scalars(
+                    select(SqlPolicy.id)
+                    .where(
+                        SqlPolicy.workspace_id == ws,
+                        SqlPolicy.scope == session_scope,
+                        SqlPolicy.session_id == owner_id,
+                    )
+                    .order_by(SqlPolicy.id)
+                    .limit(dependent_page_size)
+                )
+            )
+            if policy_ids:
+                session.execute(
+                    delete(SqlPolicy).where(
+                        SqlPolicy.workspace_id == ws, SqlPolicy.id.in_(policy_ids)
+                    )
+                )
+                return len(policy_ids)
+            user_ids = list(
+                session.scalars(
+                    select(SqlSessionPermission.user_id)
+                    .where(
+                        SqlSessionPermission.workspace_id == ws,
+                        SqlSessionPermission.conversation_id == owner_id,
+                    )
+                    .order_by(SqlSessionPermission.user_id)
+                    .limit(dependent_page_size)
+                )
+            )
+            if user_ids:
+                session.execute(
+                    delete(SqlSessionPermission).where(
+                        SqlSessionPermission.workspace_id == ws,
+                        SqlSessionPermission.conversation_id == owner_id,
+                        SqlSessionPermission.user_id.in_(user_ids),
+                    )
+                )
+            return len(user_ids)
+
+        def delete_dependents(batch_ids: Sequence[str]) -> None:
+            # Comments, then policies, then grants, one bounded page per transaction.
+            for owner_id in batch_ids:
+                while run_write_transaction(
+                    self._session_immediate,
+                    "delete_conversation_dependent_page",
+                    lambda session, owner=owner_id: delete_dependent_page(session, owner),
+                ):
+                    pass
+
         def delete_metadata_batches(
             batch_ids: Sequence[str],
             retained_tasks: dict[str, str],
             deleted_labels: dict[str, dict[str, str]],
             entries: dict[str, DeletedConversation],
         ) -> None:
+            delete_dependents(batch_ids)
             for metadata_ids in batched(batch_ids, _DELETE_METADATA_BATCH_SIZE):
                 for entry in run_write_transaction(
                     self._session_immediate,
@@ -10453,7 +10510,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     # Reversed breadth-first order deletes every child before its parent,
                     # and the root last.
                     batches = [
-                        *batched(pass_ids[:0:-1], _DELETE_CONVERSATION_BATCH_SIZE),
+                        *batched(pass_ids[:0:-1], conversation_batch_size),
                         (conversation_id,),
                     ]
                     try:

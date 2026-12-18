@@ -15,7 +15,7 @@ from typing import Any, Literal
 from unittest.mock import MagicMock, patch
 
 import pytest
-from sqlalchemy import event, text
+from sqlalchemy import event, select, text
 from sqlalchemy.dialects import mysql, postgresql, sqlite
 from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
 from sqlalchemy.orm import Session
@@ -3252,7 +3252,10 @@ async def test_delete_conversation_scopes_policy_cleanup(
     deletes: list[str] = []
 
     def capture(conn, cursor, statement, parameters, context, executemany):
-        if statement.lstrip().upper().startswith("DELETE FROM POLICIES"):
+        sql = statement.lstrip().upper()
+        if sql.startswith("DELETE FROM POLICIES") or (
+            sql.startswith("SELECT POLICIES.ID") and "SESSION_ID" in sql
+        ):
             deletes.append(statement)
 
     event.listen(engine, "before_cursor_execute", capture)
@@ -3261,8 +3264,10 @@ async def test_delete_conversation_scopes_policy_cleanup(
     finally:
         event.remove(engine, "before_cursor_execute", capture)
 
-    assert len(deletes) == 1
-    assert "scope" in deletes[0]
+    # One page read seeks on the scope, then the page goes by primary key.
+    page_reads = [sql for sql in deletes if sql.lstrip().upper().startswith("SELECT")]
+    assert page_reads and all("scope" in sql for sql in page_reads)
+    assert len([sql for sql in deletes if sql.lstrip().upper().startswith("DELETE")]) == 1
     with engine.begin() as connection:
         remaining = {row[0] for row in connection.execute(select(SqlPolicy.id)).fetchall()}
     assert remaining == {kept_policy.id, default_policy.id}
@@ -4796,16 +4801,12 @@ def test_fork_does_not_publish_while_its_source_is_being_deleted(
     assert asyncio.run(conversation_store.delete_conversation(source.id)) is True
 
 
-def test_subtree_search_cleanup_pages_the_index_by_rowid(
+def test_subtree_search_cleanup_filters_in_sqlite_once(
     conversation_store: SqlAlchemyConversationStore,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Search rows go in bounded rowid pages, and other conversations keep theirs."""
-    import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
-
+    """Search rows go in one in-engine statement, and other conversations keep theirs."""
     if conversation_store._conv_engine.dialect.name != "sqlite":
         pytest.skip("SQLite full-text index only")
-    monkeypatch.setattr(store_mod, "_SEARCH_ROWID_PAGE_SIZE", 2)
     tree_ids = _conversation_tree(conversation_store)
     other = conversation_store.create_conversation()
     conversation_store.append(other.id, [_user_message(f"other {index}") for index in range(3)])
@@ -4814,14 +4815,117 @@ def test_subtree_search_cleanup_pages_the_index_by_rowid(
         assert asyncio.run(conversation_store.delete_conversation(tree_ids[0])) is True
 
     search_sql = [" ".join(s.split()) for s in statements if "conversation_items_fts" in s]
-    pages = [s for s in search_sql if s.startswith("SELECT rowid")]
-    deletes = [s for s in search_sql if s.startswith("DELETE")]
-    # Fifteen search rows at two per page take eight page reads.
-    assert len(pages) == 8
-    assert all("LIMIT" in page for page in pages)
-    assert deletes and all("WHERE rowid IN" in statement for statement in deletes)
+    assert len(search_sql) == 1
+    assert search_sql[0].startswith("DELETE FROM conversation_items_fts WHERE conversation_id IN")
     assert _search_rows(conversation_store, tree_ids) == 0
     assert _search_rows(conversation_store, [other.id]) == 3
+
+
+def test_fork_copies_position_ties_at_the_tail_across_a_chunk(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Items sharing the last position all copy, even when a chunk ends among them."""
+    import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
+    from omnigent.db.db_models import SqlConversation, SqlConversationItem
+
+    monkeypatch.setattr(store_mod, "_FORK_COPY_CHUNK_SIZE", 2)
+    source = conversation_store.create_conversation()
+    items = conversation_store.append(source.id, [_user_message(f"item {i}") for i in range(3)])
+    # The database does not enforce unique positions; tie the last two at the tail.
+    with conversation_store._conv_session_immediate("tie_tail_positions") as session:
+        row = session.scalar(
+            select(SqlConversationItem).where(
+                SqlConversationItem.conversation_id == source.id,
+                SqlConversationItem.id == items[2].id,
+            )
+        )
+        assert row is not None
+        row.position = 1
+        conversation = session.get(SqlConversation, (0, source.id))
+        assert conversation is not None
+        conversation.next_position = 2
+
+    fork = conversation_store.fork_conversation(source.id)
+
+    assert len(conversation_store.list_items(fork.id).data) == 3
+    assert _stored_positions(conversation_store, fork.id) == [0, 1, 2]
+
+
+@pytest.mark.parametrize("table", ["comments", "policies", "permissions"])
+def test_subtree_delete_pages_dependent_rows(
+    conversation_store: SqlAlchemyConversationStore,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    table: str,
+) -> None:
+    """Comments, session policies and grants go in bounded pages, one per transaction."""
+    import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
+    from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
+    from omnigent.stores.policy_store.sqlalchemy_store import SqlAlchemyPolicyStore
+
+    monkeypatch.setattr(store_mod, "_DELETE_DEPENDENT_PAGE_SIZE", 2)
+    doomed = conversation_store.create_conversation()
+    for index in range(5):
+        if table == "comments":
+            SqlAlchemyCommentStore(db_uri).add(
+                conversation_id=doomed.id,
+                path=f"f{index}.py",
+                body="b",
+                start_index=0,
+                end_index=1,
+            )
+        elif table == "policies":
+            SqlAlchemyPolicyStore(db_uri).create(
+                uuid.uuid4().hex, doomed.id, f"p{index}", "python", "mod.fn"
+            )
+        else:
+            permissions = SqlAlchemyPermissionStore(db_uri)
+            permissions.ensure_user(f"user{index}@example.com")
+            permissions.grant(f"user{index}@example.com", doomed.id, LEVEL_READ)
+    sql_table = {
+        "comments": "comments",
+        "policies": "policies",
+        "permissions": "session_permissions",
+    }[table]
+    engine = get_or_create_engine(db_uri)
+    deleted_per_commit: list[int] = [0]
+
+    def count_deleted(conn, cursor, statement, parameters, context, executemany) -> None:
+        if re.match(rf"\s*DELETE FROM {sql_table}\b", statement, re.IGNORECASE):
+            deleted_per_commit[-1] += cursor.rowcount
+
+    def next_commit(conn) -> None:
+        deleted_per_commit.append(0)
+
+    event.listen(engine, "after_cursor_execute", count_deleted)
+    event.listen(engine, "commit", next_commit)
+    try:
+        assert asyncio.run(conversation_store.delete_conversation(doomed.id)) is True
+    finally:
+        event.remove(engine, "after_cursor_execute", count_deleted)
+        event.remove(engine, "commit", next_commit)
+
+    assert [count for count in deleted_per_commit if count] == [2, 2, 1]
+    with engine.connect() as conn:
+        assert conn.execute(text(f"SELECT COUNT(*) FROM {sql_table}")).scalar_one() == 0
+
+
+def test_fork_publication_locks_the_source_and_its_marker(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Where FOR UPDATE exists, publication reads the source row and marker locked."""
+    if not conversation_store._supports_for_update:
+        pytest.skip("SQLite serializes the publish transaction instead")
+    source = conversation_store.create_conversation()
+    conversation_store.append(source.id, [_user_message("item")])
+
+    with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
+        conversation_store.fork_conversation(source.id)
+
+    locked = [" ".join(s.split()) for s in statements if "FOR UPDATE" in s.upper()]
+    assert any(s.startswith("SELECT conversations.") for s in locked)
+    assert any(s.startswith("SELECT conversation_labels.") for s in locked)
 
 
 def test_failed_root_row_delete_keeps_its_owner_and_project_for_a_retry(
@@ -7636,7 +7740,8 @@ def test_fork_copies_history_in_bounded_chunks(
         if s.lstrip().startswith("SELECT conversation_items.")
         and "ORDER BY conversation_items.position, conversation_items.id" in s
     ]
-    assert len(chunk_reads) == 3
+    # Three full chunks, then the empty read that ends the walk.
+    assert len(chunk_reads) == 4
     assert all("LIMIT" in s for s in chunk_reads)
     fork_items = conversation_store.list_items(fork.id).data
     assert [item.type for item in fork_items] == [item.type for item in source_items]
