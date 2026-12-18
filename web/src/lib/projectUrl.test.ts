@@ -9,7 +9,20 @@ it("keys downloads and images once and keeps navigation links clean", () => {
   expect(withProjectSliceKey(`${content}?name=a%20b#section`)).toBe(keyed);
   expect(withProjectSliceKey(keyed)).toBe(keyed);
   expect(projectFileLinkWithoutSliceKey(content, "navigation")).toBe(content);
-  expect(projectFileLinkWithoutSliceKey(keyed, "navigation")).toBe(`${content}?name=a+b#section`);
+  expect(projectFileLinkWithoutSliceKey(keyed, "navigation")).toBe(`${content}?name=a%20b#section`);
+});
+
+const key = `${SLICE_KEY_PARAM}=project`;
+it.each([
+  [`?${key}&comment=a%20b`, "?comment=a%20b"],
+  [`?name=a%2fb&${key}&comment=a%20b`, "?name=a%2fb&comment=a%20b"],
+  [`?${key}`, ""],
+  [`?${key}&comment=a%20b&${key}`, "?comment=a%20b"],
+])("removes only the routing key from %s during navigation", (query, expected) => {
+  const file = `${window.location.origin}${content}`;
+  expect(projectFileLinkWithoutSliceKey(`${file}${query}#section`, "navigation")).toBe(
+    `${file}${expected}#section`,
+  );
 });
 
 it.each([

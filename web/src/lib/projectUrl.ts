@@ -37,6 +37,17 @@ export function withProjectSliceKey(href: string): string {
   return href;
 }
 
+/** Filter the original query so deleting the key cannot re-encode other parameters. */
+export function projectHrefWithoutSliceKey(url: URL, href = url.href): string {
+  if (!url.searchParams.has(SLICE_KEY_PARAM)) return href;
+  return href.replace(/\?([^#]*)/, (_, query: string) => {
+    const remaining = query
+      .split("&")
+      .filter((part) => !new URLSearchParams(`?${part}`).has(SLICE_KEY_PARAM));
+    return remaining.length ? `?${remaining.join("&")}` : "";
+  });
+}
+
 /**
  * A project-file link without its own project's routing key, wherever the key sits, so
  * keyed and unkeyed forms compare equal. Null for other links or for another project's key.
@@ -52,9 +63,9 @@ export function projectFileLinkWithoutSliceKey(
     if (projectId === null) return null;
     if (url.searchParams.getAll(SLICE_KEY_PARAM).some((key) => key !== projectId)) return null;
     // Pins compare canonical URLs. Navigation keeps the authored path for deployment rebasing.
-    if (usage === "navigation" && !url.searchParams.has(SLICE_KEY_PARAM)) return href;
+    if (usage === "navigation") return projectHrefWithoutSliceKey(url, href);
     url.searchParams.delete(SLICE_KEY_PARAM);
-    return usage === "navigation" ? projectFileHref(url, href) : url.href;
+    return url.href;
   } catch {
     return null;
   }

@@ -11,6 +11,7 @@ import { useWorkspaceDraftOwner } from "@/lib/workspaceDraftOwner";
 import { useParams, useSearchParams, useRebasePath, useLocation } from "@/lib/routing";
 import { projectHomePath } from "./projectHomeNavigation";
 import { stripBasePath, withBasePath } from "@/lib/basePath";
+import { projectHrefWithoutSliceKey } from "@/lib/projectUrl";
 import { SLICE_KEY_PARAM } from "@/lib/routingKey";
 import { Maximize2Icon, Minimize2Icon, XIcon } from "lucide-react";
 import {
@@ -1027,11 +1028,9 @@ export function ProjectFileViewerHost({
         const viewer = hosted
           ? url
           : projectFileViewerUrl(rebasePath, projectName, projectId, fileId);
-        if (hosted) {
-          viewer.pathname = withBasePath(url.pathname);
-          viewer.searchParams.delete(SLICE_KEY_PARAM);
-        } else if (comment) viewer.searchParams.set("comment", comment);
-        window.open(viewer.href, "_blank", "noopener,noreferrer");
+        if (hosted) viewer.pathname = withBasePath(url.pathname);
+        else if (comment) viewer.searchParams.set("comment", comment);
+        window.open(projectHrefWithoutSliceKey(viewer), "_blank", "noopener,noreferrer");
       } else void open(fileId, null, comment);
       return true;
     },

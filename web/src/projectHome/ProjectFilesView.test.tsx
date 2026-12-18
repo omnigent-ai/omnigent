@@ -1360,6 +1360,14 @@ describe("Factory files", () => {
         const contentLink = (id: string, query = "") =>
           `${authoredBase}/v1/projects/project/files/${id}/content${query}`;
         state.content = `[External guide](https://example.com/guide)\n\n[Relative notes](notes.txt)\n\n[Related notes](${contentLink("other")})\n\n[Download](${contentLink("other", "?download=1")})\n\n[Same-file review](${contentLink("file", "?comment=target")})\n\n[Session conversation](/c/conversation-id)\n\n[Other project](/projects/Other?projectId=other&artifact=file)\n\n[Protocol-relative guide](//docs.example.test/guide)`;
+        if (canonical) {
+          state.content += `\n\n[Hosted review](${viewerLink("other", "&comment=a%20b#section")})`;
+          const keyedReview = viewerLink(
+            "other",
+            `&${SLICE_KEY_PARAM}=project&comment=a%20b#section`,
+          );
+          state.content += `\n\n[Keyed review](${keyedReview})`;
+        }
         state.comments = [
           comment,
           { ...comment, id: "target", body: "Target review", status: "addressed" },
@@ -1556,6 +1564,12 @@ describe("Factory files", () => {
         );
         // A different-file link must not unmount an unsent body and its original anchor.
         await expectGuardedLink();
+        if (canonical) {
+          for (const name of ["Hosted review", "Keyed review"]) {
+            fireEvent.click(preview().getByRole("link", { name }));
+            expect.soft(opened.pop(), name).toBe(viewerLink("other", "&comment=a%20b#section"));
+          }
+        }
         expect(comments().getByLabelText("File comment")).toHaveValue(
           "Keep the original link excerpt",
         );
