@@ -13,10 +13,15 @@ import sqlalchemy as sa
 
 from omnigent.db import current_query_name
 from omnigent.db.compression import EncryptedTextPayload, decode, encode_encrypted
-from omnigent.db.db_models import MAX_STORED_VALUE_BYTES, SqlSessionJournalEntry
+from omnigent.db.db_models import (
+    MAX_STORED_VALUE_BYTES,
+    SqlSessionJournalEntry,
+    SqlSessionJournalHead,
+)
 from omnigent.db.utils import get_or_create_engine, shared_read_scope
 from omnigent.entities import MessageData, NewConversationItem
 from omnigent.entities.session_journal import (
+    JOURNAL_MAX_ENTRIES_ENV,
     InvalidJournalEntryError,
     JournalFullError,
     StepNotReadyError,
@@ -1314,10 +1319,71 @@ def test_a_deployment_encrypts_content_a_batch_at_a_time(
         _note(bloated, "k4")
 
 
+def test_a_continued_session_keeps_writing_past_ten_thousand_journal_entries(
+    journal: SessionJournalStore, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv(JOURNAL_MAX_ENTRIES_ENV, raising=False)
+    first = journal.append(
+        SESSION, "plan", _plan("a", "b"), idempotency_key="plan", scheduled_task_run_id=RUN
+    ).entry
+    seed = journal.append(
+        SESSION, "note", {"body": "Run 1"}, idempotency_key="seed", scheduled_task_run_id=RUN
+    ).entry
+    # Earlier occurrences of the automation have filled positions up to 10,000.
+    engine = sa.create_engine(db_uri)
+    with engine.begin() as connection:
+        template = dict(
+            connection.execute(
+                sa.select(SqlSessionJournalEntry.__table__).where(
+                    SqlSessionJournalEntry.id == seed.id
+                )
+            )
+            .mappings()
+            .one()
+        )
+        connection.execute(
+            sa.insert(SqlSessionJournalEntry),
+            [
+                {
+                    **template,
+                    "position": position,
+                    "id": f"{2**127 + position:032x}",
+                    "idempotency_key": f"seed:{position}",
+                }
+                for position in range(seed.position + 1, 10_000)
+            ],
+        )
+        connection.execute(
+            sa.update(SqlSessionJournalHead)
+            .where(SqlSessionJournalHead.conversation_id == SESSION)
+            .values(next_position=10_000)
+        )
+    engine.dispose()
+
+    done = journal.append(
+        SESSION,
+        "status",
+        {"status": "done", "text": "Finished a"},
+        idempotency_key="a-done",
+        step="a",
+        scheduled_task_run_id=RUN,
+    ).entry
+    replan = journal.append(
+        SESSION, "plan", _plan("a", "b", "c"), idempotency_key="replan", scheduled_task_run_id=RUN
+    ).entry
+    assert [done.position, replan.position] == [10_000, 10_001]
+    assert journal.run_latest_plans([first]) == [replan]
+    # A limit lowered below existing positions refuses new entries, not the run's newest plan.
+    monkeypatch.setenv(JOURNAL_MAX_ENTRIES_ENV, "100")
+    with pytest.raises(JournalFullError, match=JOURNAL_MAX_ENTRIES_ENV):
+        _note(journal, "after-lowering")
+    assert journal.run_latest_plans([first]) == [replan]
+
+
 def test_a_full_journal_refuses_new_entries_but_returns_retried_ones(
     journal: SessionJournalStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(session_journal_store, "JOURNAL_MAX_ENTRIES", 3)
+    monkeypatch.setenv(JOURNAL_MAX_ENTRIES_ENV, "3")
     journal.append(SESSION, "plan", _plan("a"), idempotency_key="k0", start_run=False)
     _note(journal, "k1")
     _note(journal, "k2")
@@ -1326,7 +1392,7 @@ def test_a_full_journal_refuses_new_entries_but_returns_retried_ones(
     assert _note(journal, "k1").created is False
     assert [entry.position for entry in journal.list_entries(SESSION).entries] == [0, 1, 2]
     # A continued occurrence needs room for its boundary, copied plan and status.
-    monkeypatch.setattr(session_journal_store, "JOURNAL_MAX_ENTRIES", 5)
+    monkeypatch.setenv(JOURNAL_MAX_ENTRIES_ENV, "5")
     with pytest.raises(JournalFullError):
         journal.append(
             SESSION,
@@ -1336,7 +1402,7 @@ def test_a_full_journal_refuses_new_entries_but_returns_retried_ones(
             scheduled_task_run_id=RUN,
         )
     assert [entry.position for entry in journal.list_entries(SESSION).entries] == [0, 1, 2]
-    monkeypatch.setattr(session_journal_store, "JOURNAL_MAX_ENTRIES", 6)
+    monkeypatch.setenv(JOURNAL_MAX_ENTRIES_ENV, "6")
     next_run = journal.append(
         SESSION,
         "status",

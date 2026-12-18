@@ -19,11 +19,16 @@ The journal store runs them on every append, so every write path applies them.
 
 from __future__ import annotations
 
+import functools
 import json
+import logging
+import os
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
+
+_logger = logging.getLogger(__name__)
 
 JOURNAL_KINDS: tuple[str, ...] = (
     "status",
@@ -53,12 +58,46 @@ PLAN_SOURCES: tuple[str, ...] = ("agent", "workflow")
 IDEMPOTENCY_KEY_MAX_CHARS = 128
 # One page of a journal read; the agent's tool reads at most 100 entries at a time.
 JOURNAL_PAGE_MAX = 1000
-# A session's journal holds at most this many entries, run boundaries included.
-JOURNAL_MAX_ENTRIES = 10_000
+# A session's journal holds at most this many entries, run boundaries included,
+# unless a server operator sets JOURNAL_MAX_ENTRIES_ENV.
+JOURNAL_MAX_ENTRIES = 1_000_000
+JOURNAL_MAX_ENTRIES_ENV = "OMNIGENT_SESSION_JOURNAL_MAX_ENTRIES"
+# Positions are stored in a 32-bit column, so no journal can hold more entries.
+JOURNAL_MAX_ENTRIES_CEILING = 2**31 - 1
 
 
 class InvalidJournalEntryError(ValueError):
     """An entry's fields fail validation; the message says which and why."""
+
+
+def journal_max_entries() -> int:
+    """The most entries a session's journal may hold on this server.
+
+    :returns: :data:`JOURNAL_MAX_ENTRIES_ENV` when it is a whole number from 1 to
+        :data:`JOURNAL_MAX_ENTRIES_CEILING`, otherwise :data:`JOURNAL_MAX_ENTRIES`.
+    """
+    return _parse_journal_max_entries(os.environ.get(JOURNAL_MAX_ENTRIES_ENV, "").strip())
+
+
+@functools.cache
+def _parse_journal_max_entries(raw: str) -> int:
+    """Parse the setting, warning once per invalid value."""
+    if not raw:
+        return JOURNAL_MAX_ENTRIES
+    try:
+        value = int(raw)
+    except ValueError:
+        value = 0
+    if 1 <= value <= JOURNAL_MAX_ENTRIES_CEILING:
+        return value
+    _logger.warning(
+        "%s=%r must be a whole number from 1 to %d; using the default of %d entries",
+        JOURNAL_MAX_ENTRIES_ENV,
+        raw,
+        JOURNAL_MAX_ENTRIES_CEILING,
+        JOURNAL_MAX_ENTRIES,
+    )
+    return JOURNAL_MAX_ENTRIES
 
 
 class JournalEntryTooLargeError(InvalidJournalEntryError):
@@ -79,10 +118,13 @@ class JournalEntryTooLargeError(InvalidJournalEntryError):
 
 
 class JournalFullError(InvalidJournalEntryError):
-    """The session's journal already holds :data:`JOURNAL_MAX_ENTRIES` entries."""
+    """The session's journal already holds :func:`journal_max_entries` entries."""
 
     def __init__(self, limit: int) -> None:
-        super().__init__(f"the session's journal holds at most {limit} entries")
+        message = f"the session's journal holds at most {limit} entries"
+        if limit < JOURNAL_MAX_ENTRIES_CEILING:
+            message += f"; the server's {JOURNAL_MAX_ENTRIES_ENV} setting raises the limit"
+        super().__init__(message)
         self.limit = limit
 
 

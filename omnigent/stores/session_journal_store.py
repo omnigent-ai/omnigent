@@ -49,7 +49,7 @@ from omnigent.db.utils import (
 from omnigent.entities.session_journal import (
     IDEMPOTENCY_KEY_MAX_CHARS,
     JOURNAL_KINDS,
-    JOURNAL_MAX_ENTRIES,
+    JOURNAL_MAX_ENTRIES_CEILING,
     JOURNAL_PAGE_MAX,
     InvalidJournalEntryError,
     JournalAppend,
@@ -59,6 +59,7 @@ from omnigent.entities.session_journal import (
     JournalPage,
     StepNotReadyError,
     WorkflowRunPage,
+    journal_max_entries,
     normalize_content,
     normalize_step_id,
 )
@@ -445,7 +446,7 @@ class SessionJournalStore:
         :raises InvalidJournalEntryError: If a field is invalid.
         :raises JournalEntryTooLargeError: If the stored content is too large.
         :raises JournalFullError: If the journal already holds
-            :data:`~omnigent.entities.session_journal.JOURNAL_MAX_ENTRIES` entries.
+            :func:`~omnigent.entities.session_journal.journal_max_entries` entries.
         :raises StepNotReadyError: If a status names a step whose dependencies in
             the current plan aren't all done.
         :raises JournalSessionNotFoundError: If the session doesn't exist.
@@ -559,11 +560,9 @@ class SessionJournalStore:
                     **({"graph_revision": graph_revision} if graph_revision is not None else {}),
                 }
                 entry_text = self._stored_contents([entry_content])[0]
-            if (
-                position + 1 + int(starts_run) + int(copied_plan_text is not None)
-                > JOURNAL_MAX_ENTRIES
-            ):
-                raise JournalFullError(JOURNAL_MAX_ENTRIES)
+            limit = journal_max_entries()
+            if position + 1 + int(starts_run) + int(copied_plan_text is not None) > limit:
+                raise JournalFullError(limit)
             stamp = now_epoch()
             entry_id = uuid.uuid4().hex
             if starts_run:
@@ -753,7 +752,8 @@ class SessionJournalStore:
                             entries.conversation_id == plan.conversation_id,
                             entries.kind == _PLAN_KIND,
                             entries.position >= plan.position,
-                            entries.position < func.coalesce(next_boundary, JOURNAL_MAX_ENTRIES),
+                            entries.position
+                            < func.coalesce(next_boundary, JOURNAL_MAX_ENTRIES_CEILING),
                         )
                         .order_by(entries.position.desc())
                         .limit(1),
