@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -12,6 +13,7 @@ from sqlalchemy import delete
 
 from omnigent.db.db_models import SqlConversationItem, current_workspace_id
 from omnigent.entities.conversation import MessageData, NewConversationItem
+from omnigent.factory.project_settings import factory_settings
 from omnigent.mcp_selection import FACTORY_MCP_SERVICE
 from omnigent.server.auth import LEVEL_EDIT
 from omnigent.server.routes._sessions.helpers import _publish_status
@@ -23,6 +25,7 @@ from omnigent.server.routes._sessions.orchestration import (
 from omnigent.server.schemas import SessionEventInput
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests._helpers.space_seed import published_space
 from tests._helpers.statements import recorded_statements
 from tests.server.routes.test_factory_identity_sessions import (
     ALICE,
@@ -32,6 +35,7 @@ from tests.server.routes.test_factory_identity_sessions import (
     client_for,  # noqa: F401
 )
 from tests.server.routes.test_factory_routes import BOB
+from tests.server.test_factory_lead_home_space_set import _lead_with_spaces
 from tests.server.test_factory_tools import _call, _session_of, _with_tools
 
 
@@ -557,3 +561,85 @@ async def test_factory_turn_actor_uses_only_the_active_opening_input(
             assert "LIMIT" in item_reads[0]
     finally:
         _publish_status(session_id, "idle", persist_live_status=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", ["/v1/factory/mcp", f"/v1/mcp/{FACTORY_MCP_SERVICE}"])
+@pytest.mark.parametrize("opener", ["editor", "owner"])
+async def test_the_home_space_tool_acts_for_the_author_of_the_turns_opening_input(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    tmp_path: Path,
+    endpoint: str,
+    opener: str,
+) -> None:
+    """A later message by the owner doesn't make an editor-opened turn the owner's call."""
+    client, project_id, lead, spaces = await _lead_with_spaces(client_for, db_uri, tmp_path)
+    session_id, _ = _session_of(lead)
+    space = published_space(spaces, owner=ALICE)
+    author = "editor@example.com" if opener == "editor" else ALICE
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    if opener == "editor":
+        permissions.ensure_user(author)
+        permissions.grant(author, session_id, LEVEL_EDIT)
+    store = SqlAlchemyConversationStore(db_uri)
+    conversation = store.get_conversation(session_id)
+    assert conversation is not None
+    async with httpx.AsyncClient(
+        base_url="http://runner",
+        transport=httpx.MockTransport(lambda request: httpx.Response(202, json={"queued": True})),
+    ) as runner:
+        opening_id = await _forward_event_to_runner(
+            session_id,
+            conversation,
+            SessionEventInput(**_message("Open the turn")),
+            store,
+            runner,
+            created_by=author,
+        )
+        runtime_id = f"resp_{uuid.uuid4().hex}"
+        await _deliver_runner_events(
+            store,
+            session_id,
+            [
+                {
+                    "type": "response.in_progress",
+                    "response": {"id": runtime_id, "model": "test"},
+                    "persisted_item_id": opening_id,
+                }
+            ],
+        )
+        # The owner's message arrives mid-turn and becomes the session's latest actor.
+        await _forward_event_to_runner(
+            session_id,
+            conversation,
+            SessionEventInput(**_message("Owner input")),
+            store,
+            runner,
+            created_by=ALICE,
+        )
+    called = await client.post(
+        endpoint,
+        headers={
+            **lead,
+            "X-Omnigent-Session-Id": session_id,
+            "X-Omnigent-Turn-Id": runtime_id,
+            "X-Omnigent-Turn-Item-Id": opening_id,
+        },
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "home_space_set", "arguments": {"space_id": space}},
+        },
+    )
+    assert called.status_code == 200, called.text
+    result = called.json()["result"]
+    stored = client._transport.app.state.factory.project(project_id)
+    linked = factory_settings(stored.config).get("home_space_id")
+    if opener == "owner":
+        assert not result.get("isError"), result
+        assert linked == space
+    else:
+        assert result.get("isError"), result
+        assert linked is None

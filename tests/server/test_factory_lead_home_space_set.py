@@ -117,8 +117,10 @@ async def test_the_lead_links_and_replaces_the_owners_published_space_and_the_ca
         def reads(pattern: str) -> int:
             return sum(1 for sql in statements if re.search(pattern, sql))
 
+        # Any placeholder style: SQLite's "?", PostgreSQL's "%(name)s", MySQL's "%s".
         row = (
-            r"FROM conversations\s+WHERE conversations.workspace_id = \? AND conversations.id = \?"
+            r"FROM conversations\s+WHERE conversations\.workspace_id = \S+"
+            r" AND conversations\.id = \S+"
         )
         assert reads(row) == 4, statements
         assert reads(r"FROM omnigent_conversation_metadata") == 6
