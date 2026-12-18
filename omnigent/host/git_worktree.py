@@ -12,6 +12,7 @@ import logging
 import os
 import re
 import subprocess
+import threading
 import time
 from collections.abc import Mapping
 from contextvars import ContextVar
@@ -32,7 +33,8 @@ _GIT_TIMEOUT_S: float = 120.0
 WORKTREE_CREATE_BUDGET_S: float = 3600.0
 
 # Share of a create budget (at most _GIT_TIMEOUT_S) held back for rolling back a
-# failed pinned checkout, so even the failure reply arrives within the budget.
+# failed create's new branch or pinned checkout, so even the failure reply arrives
+# within the budget.
 _ROLLBACK_RESERVE_FRACTION: float = 0.25
 
 # ``(deadline, budget_s)`` of the create running in this context. Every git
@@ -118,6 +120,13 @@ def _sanitize_dirname(branch_name: str) -> str:
     return branch_name.strip("/").replace("/", "-")
 
 
+def _git_environment() -> dict[str, str]:
+    """Return the environment git commands run with."""
+    # Keep failure diagnostics stable for repository classification, and
+    # fail a credential prompt at once instead of holding the create budget.
+    return {**os.environ, "LC_ALL": "C", "GIT_TERMINAL_PROMPT": "0"}
+
+
 def _exec_git(
     args: list[str], *, cwd: str, timeout: float, extra_env: Mapping[str, str] | None = None
 ) -> subprocess.CompletedProcess[str]:
@@ -133,9 +142,7 @@ def _exec_git(
     return subprocess.run(
         ["git", *args],
         cwd=cwd,
-        # Keep failure diagnostics stable for repository classification, and
-        # fail a credential prompt at once instead of holding the create budget.
-        env={**os.environ, "LC_ALL": "C", "GIT_TERMINAL_PROMPT": "0", **(extra_env or {})},
+        env={**_git_environment(), **(extra_env or {})},
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
@@ -464,60 +471,110 @@ def _local_branch_exists(repo_root: str, branch_name: str) -> bool:
     )
 
 
-def _create_branch(
-    repo_path: str, repo_root: str, branch_name: str, base_branch: str | None
-) -> str:
-    """Create ``branch_name`` as ``git worktree add -b`` would and return its commit.
+def _create_branch(repo_path: str, branch_name: str, base_branch: str | None) -> str:
+    """Create ``branch_name`` as ``git worktree add -b`` would.
 
     :param repo_path: Selected checkout whose ``HEAD`` is the default start point.
-    :param repo_root: Main work-tree root, e.g. ``"/Users/alice/myrepo"``.
     :param branch_name: Branch to create, e.g. ``"worktree-1a2b3c4d"``.
     :param base_branch: Start point, e.g. ``"origin/main"``; ``None`` uses ``HEAD``.
-    :returns: The commit the new branch points at.
-    :raises WorktreeError: If git cannot create or resolve the branch.
+    :returns: The commit the start point resolved to before the branch existed, so
+        another command moving the new branch cannot change it.
+    :raises WorktreeError: If git cannot resolve the start point or create the branch.
     """
-    created = _run_git(
-        ["branch", "--end-of-options", branch_name, base_branch or "HEAD"], cwd=repo_path
+    start = base_branch or "HEAD"
+    resolved = _run_git(
+        ["rev-parse", "--verify", "--end-of-options", f"{start}^{{commit}}"], cwd=repo_path
     )
+    if resolved.returncode != 0:
+        raise _git_error("could not resolve the branch start point", resolved)
+    created = _run_git(["branch", "--end-of-options", branch_name, start], cwd=repo_path)
     if created.returncode != 0:
         raise _git_error("could not create branch", created)
-    commit = _run_git(["rev-parse", "--verify", f"refs/heads/{branch_name}"], cwd=repo_root)
-    if commit.returncode != 0:
-        raise _git_error("could not resolve the new branch", commit)
-    return commit.stdout.strip()
+    return resolved.stdout.strip()
 
 
-def _delete_unused_branch(repo_root: str, branch_name: str, created_commit: str) -> None:
+def _delete_unused_branch(
+    repo_root: str, branch_name: str, created_commit: str, *, deadline: float
+) -> None:
     """Delete a branch this create made after its ``git worktree add`` failed.
 
     Git keeps the branch when populating the worktree fails, so a retry with the
-    same name would be refused. The branch is kept if a worktree has it checked
-    out or it no longer points at ``created_commit``. Failures are logged; the
-    add error is what the caller reports.
+    same name would be refused. A ref transaction locks the branch while it is
+    checked and its tracking config removed, so other git commands cannot move,
+    replace or recreate it meanwhile, and a ``git worktree add`` checking it out
+    fails. The branch is kept if it no longer points at ``created_commit``, is now
+    a symbolic ref, or a worktree has it checked out. Failures are logged; the add
+    error is what the caller reports.
 
     :param repo_root: Main work-tree root, e.g. ``"/Users/alice/myrepo"``.
     :param branch_name: The branch :func:`_create_branch` made, e.g. ``"worktree-1a2b3c4d"``.
     :param created_commit: The commit :func:`_create_branch` returned.
+    :param deadline: :func:`time.monotonic` value by which the create must reply.
     """
     try:
-        if any(worktree.branch == branch_name for worktree in list_worktrees(repo_path=repo_root)):
-            return
-        deleted = _run_git(
-            ["update-ref", "-d", f"refs/heads/{branch_name}", created_commit], cwd=repo_root
-        )
-        if deleted.returncode == 0:
-            _run_git(["config", "--remove-section", f"branch.{branch_name}"], cwd=repo_root)
-    except WorktreeError:
+        timeout = _rollback_timeout(deadline, _GIT_TIMEOUT_S)
+        with subprocess.Popen(
+            ["git", "update-ref", "--stdin"],
+            cwd=repo_root,
+            env=_git_environment(),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        ) as transaction:
+            # Ending git also ends a blocked read; on POSIX, git removes its locks on SIGTERM.
+            watchdog = threading.Timer(timeout, transaction.terminate)
+            watchdog.start()
+            try:
+                outcome, reason = _delete_branch_if_unused(
+                    transaction, repo_root, branch_name, created_commit
+                )
+            finally:
+                watchdog.cancel()
+    except (OSError, WorktreeError):
         _logger.warning(
             "Could not delete branch %s after a failed add", branch_name, exc_info=True
         )
         return
-    if deleted.returncode != 0:
-        _logger.warning(
-            "Could not delete branch %s after a failed add: %s",
-            branch_name,
-            deleted.stderr.strip(),
-        )
+    if outcome != "commit: ok\n":
+        _logger.warning("Kept branch %s after a failed add: %s", branch_name, reason)
+
+
+def _delete_branch_if_unused(
+    transaction: subprocess.Popen[str], repo_root: str, branch_name: str, created_commit: str
+) -> tuple[str, str]:
+    """Run a ``git update-ref --stdin`` session that deletes an unused branch.
+
+    :param transaction: The running ``git update-ref --stdin`` process.
+    :param repo_root: Main work-tree root, e.g. ``"/Users/alice/myrepo"``.
+    :param branch_name: Branch to delete, e.g. ``"worktree-1a2b3c4d"``.
+    :param created_commit: The commit the branch must still point at.
+    :returns: git's remaining stdout (``"commit: ok\n"`` once deleted) and why the branch
+        was kept otherwise.
+    :raises WorktreeError: If checking the branch fails.
+    """
+    if transaction.stdin is None or transaction.stdout is None:
+        raise WorktreeError("git update-ref --stdin has no pipes")
+    ref = f"refs/heads/{branch_name}"
+    transaction.stdin.write(f"start\noption no-deref\ndelete {ref} {created_commit}\nprepare\n")
+    transaction.stdin.flush()
+    ending, kept = "", "git update-ref ended before deleting it"
+    # From "prepare: ok" until the session ends, git holds the branch's ref lock.
+    if [transaction.stdout.readline(), transaction.stdout.readline()] == [
+        "start: ok\n",
+        "prepare: ok\n",
+    ]:
+        symbolic = _run_git(["symbolic-ref", "--quiet", ref], cwd=repo_root).returncode == 0
+        if not symbolic and all(
+            worktree.branch != branch_name for worktree in list_worktrees(repo_path=repo_root)
+        ):
+            _run_git(["config", "--remove-section", f"branch.{branch_name}"], cwd=repo_root)
+            ending = "commit\n"
+        else:
+            kept = "it is checked out or no longer a plain branch"
+    # A session that ends without "commit" aborts and releases the lock.
+    outcome, error = transaction.communicate(ending)
+    return outcome, error.strip() or kept
 
 
 def _resolve_worktree_path(repo_root: str, branch_name: str) -> Path:
@@ -643,9 +700,9 @@ def create_worktree(
     :param timeout_s: Seconds the whole create may take. Fetch,
         ``worktree add`` and ``checkout`` share what remains of it;
         metadata commands keep their own short bound within it. When a failed
-        pinned checkout may need rolling back, those commands stop early
-        so the rollback also finishes within ``timeout_s``. ``None`` uses
-        :data:`WORKTREE_CREATE_BUDGET_S`.
+        create may need rolling back (a new branch or a pinned checkout), those
+        commands stop early so the rollback also finishes within ``timeout_s``.
+        ``None`` uses :data:`WORKTREE_CREATE_BUDGET_S`.
     :returns: The worktree root, branch, and relocated selected directory.
     :raises WorktreeError: If the branch name is invalid, the path is
         not a git repo, the base ref can't be resolved, the branch can't
@@ -723,9 +780,9 @@ def _create_worktree(
         raise WorktreeError(
             f"a branch named {branch_name!r} already exists; choose a different branch name"
         )
-    # A pinned checkout (see below) is rolled back if it fails, inside the same budget.
+    # A failed create's new branch or pinned checkout is rolled back inside the same budget.
     work_deadline = deadline
-    if relative_directory:
+    if relative_directory or not existing_branch:
         work_deadline -= min(_GIT_TIMEOUT_S, budget_s * _ROLLBACK_RESERVE_FRACTION)
         _CREATE_DEADLINE.set((work_deadline, budget_s))
     if base_branch is not None:
@@ -761,19 +818,22 @@ def _create_worktree(
     created_commit: str | None = None
     if not existing_branch:
         # Creating the branch first shows it is this request's to delete if the add fails.
-        created_commit = _create_branch(repo_path, repo_root, branch_name, base_branch)
+        created_commit = _create_branch(repo_path, branch_name, base_branch)
         if validated_commit is not None:
             # The branch already tracks the requested ref; the pinned commit is checked out below.
             add_args.insert(2, "--no-checkout")
-    result = _run_git_within_budget(
-        add_args, cwd=repo_path, deadline=work_deadline, budget_s=budget_s
-    )
-    if result.returncode != 0:
+    try:
+        result = _run_git_within_budget(
+            add_args, cwd=repo_path, deadline=work_deadline, budget_s=budget_s
+        )
+        if result.returncode != 0:
+            raise _git_error("git worktree add failed", result)
+    except WorktreeError:
         if created_commit is not None:
-            # The cleanup may use the reserve kept back for a pinned rollback.
+            # The cleanup may use the reserve kept back for it.
             _CREATE_DEADLINE.set((deadline, budget_s))
-            _delete_unused_branch(repo_root, branch_name, created_commit)
-        raise _git_error("git worktree add failed", result)
+            _delete_unused_branch(repo_root, branch_name, created_commit, deadline=deadline)
+        raise
     if validated_commit is not None:
         try:
             if existing_branch:
