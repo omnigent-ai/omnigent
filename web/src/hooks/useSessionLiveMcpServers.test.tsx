@@ -71,6 +71,63 @@ describe("useSessionLiveMcpServers", () => {
     expect(result.current.error?.message).toBe(message);
   });
 
+  it("stops polling stale pending data on refusal but recovers from transient failures", async () => {
+    vi.useFakeTimers();
+    authenticatedFetch
+      .mockResolvedValueOnce(json({ live: true, servers: [{ name: "docs", status: "pending" }] }))
+      .mockResolvedValueOnce(json({ detail: "Busy" }, 503))
+      .mockResolvedValueOnce(json({ detail: "No access" }, 403))
+      .mockResolvedValueOnce(json({ live: true, servers: [] }));
+    const { result, rerender } = renderHook(
+      (enabled) => useSessionLiveMcpServers("conv_a", enabled),
+      { initialProps: true, wrapper: wrapperFor(client) },
+    );
+    await act(() => vi.advanceTimersByTimeAsync(10_000));
+    expect(authenticatedFetch).toHaveBeenCalledTimes(3);
+    expect(result.current.error?.message).toBe("No access");
+    rerender(false);
+    rerender(true);
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    expect(authenticatedFetch).toHaveBeenCalledTimes(4);
+    expect(result.current.isSuccess).toBe(true);
+  });
+
+  it("pauses only the reconnecting session's poll until its new snapshot arrives", async () => {
+    vi.useFakeTimers();
+    const pending = { live: true, servers: [{ name: "docs", status: "pending" }] };
+    let finish!: (response: Response) => void;
+    authenticatedFetch.mockImplementation((path: string) =>
+      path.endsWith("/reconnect")
+        ? new Promise<Response>((resolve) => {
+            finish = resolve;
+          })
+        : Promise.resolve(json(pending)),
+    );
+    const { result } = renderHook(
+      () => {
+        useSessionLiveMcpServers("conv_a", true);
+        useSessionLiveMcpServers("conv_b", true);
+        return useReconnectLiveMcpServer("conv_a");
+      },
+      { wrapper: wrapperFor(client) },
+    );
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    act(() => result.current.reconnect("docs"));
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    await act(() => vi.advanceTimersByTimeAsync(6_000));
+    const reads = (id: string) =>
+      authenticatedFetch.mock.calls.filter(
+        ([path]) => path === `/v1/sessions/${id}/live-mcp-servers`,
+      );
+    expect(reads("conv_a")).toHaveLength(1);
+    expect(reads("conv_b")).toHaveLength(4);
+
+    finish(json(pending));
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    await act(() => vi.advanceTimersByTimeAsync(2_000));
+    expect(reads("conv_a")).toHaveLength(2);
+  });
+
   it("asks nothing while disabled and re-reads only while a server is connecting", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
     const { rerender } = renderHook(({ enabled }) => useSessionLiveMcpServers("conv_a", enabled), {

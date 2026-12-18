@@ -9,6 +9,7 @@ import {
 } from "@tanstack/react-query";
 import { useCallback, useState } from "react";
 import { authenticatedFetch } from "@/lib/identity";
+import { isLastingRefusal } from "@/lib/queryRetry";
 import { apiErrorFromResponse } from "@/lib/sessionsApi";
 
 /** One MCP server as the session's harness reports it. */
@@ -92,8 +93,18 @@ async function postLiveMcpReconnect(
   return (await response.json()) as SessionLiveMcpServers;
 }
 
+function usePendingReconnect(sessionId: string | null) {
+  // The observer tracks only its latest call, so ask the cache what each session has running.
+  const pendingTargets = useMutationState({
+    filters: { mutationKey: LIVE_MCP_RECONNECT_MUTATION_KEY, status: "pending" },
+    select: (pending) => pending.state.variables as LiveMcpReconnectTarget | undefined,
+  });
+  return pendingTargets.find((target) => target?.sessionId === sessionId);
+}
+
 /** Read the session harness's MCP connections; re-read on each enable. */
 export function useSessionLiveMcpServers(sessionId: string | null, enabled: boolean) {
+  const reconnecting = usePendingReconnect(sessionId);
   return useQuery({
     queryKey: sessionLiveMcpServersQueryKey(sessionId),
     queryFn:
@@ -102,10 +113,13 @@ export function useSessionLiveMcpServers(sessionId: string | null, enabled: bool
         : skipToken,
     staleTime: 0,
     retry: false,
-    refetchInterval: (query) =>
-      query.state.data?.servers.some((server) => server.status === "pending")
+    refetchInterval: ({ state }) => {
+      // Reconnect supplies a fresh snapshot or invalidates the query on failure.
+      if (reconnecting || isLastingRefusal(state.error)) return false;
+      return state.data?.servers.some((server) => server.status === "pending")
         ? LIVE_MCP_PENDING_POLL_MS
-        : false,
+        : false;
+    },
   });
 }
 
@@ -143,11 +157,7 @@ export function useReconnectLiveMcpServer(sessionId: string | null) {
       void client.invalidateQueries({ queryKey: sessionLiveMcpServersQueryKey(target) });
     },
   });
-  // The observer tracks only its latest call, so ask the cache what each session has running.
-  const pendingTargets = useMutationState({
-    filters: { mutationKey: LIVE_MCP_RECONNECT_MUTATION_KEY, status: "pending" },
-    select: (pending) => pending.state.variables as LiveMcpReconnectTarget | undefined,
-  });
+  const pending = usePendingReconnect(sessionId);
   const reconnect = useCallback(
     (name: string) => {
       if (sessionId !== null) mutate({ sessionId, name });
@@ -157,7 +167,6 @@ export function useReconnectLiveMcpServer(sessionId: string | null) {
   const clearError = useCallback(() => {
     if (sessionId !== null) setError(sessionId, null);
   }, [sessionId, setError]);
-  const pending = pendingTargets.find((target) => target?.sessionId === sessionId);
   return {
     reconnect,
     reconnectingName: pending?.name ?? null,
