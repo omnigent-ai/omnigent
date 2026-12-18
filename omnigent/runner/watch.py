@@ -29,6 +29,7 @@ import os
 import signal
 import time
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -720,6 +721,7 @@ async def execute_watch_set(
     runner_workspace: str | Path | None = None,
     agent_spec: object = None,
     session_inbox: asyncio.Queue[dict[str, Any]] | None = None,
+    session_inboxes: Mapping[str, asyncio.Queue[dict[str, Any]]] | None = None,
     watch_approval_checked: bool = False,
 ) -> str:
     """
@@ -754,6 +756,10 @@ async def execute_watch_set(
                     "(enable async tools so sys_read_inbox is available)"
                 )
             }
+        )
+    if session_inboxes is not None and session_inboxes.get(conversation_id) is not session_inbox:
+        return json.dumps(
+            {"error": "session was deleted or replaced before watcher registration completed"}
         )
 
     if not _has_unsandboxed_host_command_authority(agent_spec):
@@ -824,6 +830,11 @@ async def execute_watch_set(
                 _unregister_if_owned(conversation_id, watch_id, baseline_task)
                 return json.dumps({"error": "initial baseline check exceeded ttl_seconds"})
             baseline_digest = res.stdout.digest
+
+    if session_inboxes is not None and session_inboxes.get(conversation_id) is not session_inbox:
+        return json.dumps(
+            {"error": "session was deleted or replaced before watcher registration completed"}
+        )
 
     task = asyncio.create_task(
         _watch_loop(

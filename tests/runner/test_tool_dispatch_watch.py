@@ -108,6 +108,8 @@ async def test_validate_watch_set_args_contract_and_malformed_launch_strings() -
         ({"command": "echo hi", "note": "n" * (MAX_WATCH_NOTE_CHARS + 1)}, "note"),
         ({"command": "echo hi\x00bad"}, "NUL"),
         ({"command": "echo \ud800"}, "surrogate"),
+        ({"command": "echo hi", "ttl_seconds": 10**400}, "finite"),
+        ({"command": "echo hi", "interval_seconds": -(10**400)}, "finite"),
     ):
         err = validate_watch_set_args(bad_args)
         assert isinstance(err, str)
@@ -185,6 +187,52 @@ async def test_watch_refuses_older_server_missing_inbox_and_confined_environment
         )
         assert "inbox" in json.loads(no_inbox_raw)["error"]
         assert not marker.exists()
+
+        # Stale captured inbox after session deletion must reject without recreating timers
+        # or running the command; a live inbox succeeds (positive control).
+        live_inboxes: dict[str, asyncio.Queue[dict[str, Any]]] = {}
+        stale_inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        deleted_raw = await execute_tool(
+            tool_name="sys_watch_set",
+            arguments=json.dumps({"command": cmd, "interval_seconds": 60}),
+            conversation_id="conv_watch_deleted",
+            server_client=client,
+            agent_spec=_unsandboxed_spec(),
+            session_inbox=stale_inbox,
+            session_inboxes=live_inboxes,
+            watch_approval_checked=True,
+        )
+        assert "deleted or replaced" in json.loads(deleted_raw)["error"]
+        assert "conv_watch_deleted" not in runner_app._session_timers
+        assert not marker.exists()
+
+        live_inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        live_inboxes["conv_watch_live_ctrl"] = live_inbox
+        live_raw = await execute_tool(
+            tool_name="sys_watch_set",
+            arguments=json.dumps(
+                {
+                    "command": f"{sys.executable} -c 'print(1)'",
+                    "baseline": "1",
+                    "interval_seconds": 60,
+                }
+            ),
+            conversation_id="conv_watch_live_ctrl",
+            server_client=client,
+            agent_spec=_unsandboxed_spec(),
+            session_inbox=live_inbox,
+            session_inboxes=live_inboxes,
+            watch_approval_checked=True,
+        )
+        live_res = json.loads(live_raw)
+        assert live_res["status"] == "watching"
+        await execute_tool(
+            tool_name="sys_watch_cancel",
+            arguments=json.dumps({"watch_id": live_res["watch_id"]}),
+            conversation_id="conv_watch_live_ctrl",
+            server_client=client,
+            agent_spec=_unsandboxed_spec(),
+        )
 
     confined_specs = [
         None,

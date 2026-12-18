@@ -79,7 +79,10 @@ def _validate_bounded_number(
     """Validate a finite, non-bool numeric argument within ``[minimum, maximum]``."""
     if not isinstance(raw, (int, float)) or isinstance(raw, bool):
         return f"{name} must be a number"
-    value = float(raw)
+    try:
+        value = float(raw)
+    except OverflowError:
+        return f"{name} must be a finite number"
     if not math.isfinite(value):
         return f"{name} must be a finite number"
     if value < minimum or value > maximum:

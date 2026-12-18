@@ -370,7 +370,11 @@ def register_mcp_routes(
                     return request_compaction(target)
 
                 try:
+                    entry_inbox = _session_inboxes.get(session_id)
                     dispatch_workspace = await _session_runtime_cwd(session_id)
+                    live_inbox = _session_inboxes.get(session_id)
+                    if entry_inbox is not None and live_inbox is not entry_inbox:
+                        live_inbox = None
                     output = await execute_tool(
                         tool_name=tool_name,
                         arguments=_json.dumps(arguments),
@@ -385,7 +389,8 @@ def register_mcp_routes(
                         runner_workspace=dispatch_workspace,
                         local_tool_workdir=spec_workdir,
                         mcp_manager=None,
-                        session_inbox=_session_inboxes.get(session_id),
+                        session_inbox=live_inbox,
+                        session_inboxes=_session_inboxes,
                         session_async_tasks=_session_async_tasks.get(session_id),
                         harness_client=None,
                         publish_event=_publish_event,

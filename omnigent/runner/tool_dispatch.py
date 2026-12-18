@@ -9014,6 +9014,7 @@ async def execute_tool(
     caller_user_id: str | None = None,
     session_workspace: Path | UnknownSessionWorkspace | None = None,
     watch_approval_checked: bool = False,
+    session_inboxes: Mapping[str, asyncio.Queue[_JsonObject]] | None = None,
 ) -> str:
     """
     Execute a tool and return the output string.
@@ -9314,6 +9315,7 @@ async def execute_tool(
                     runner_workspace=runner_workspace,
                     agent_spec=agent_spec,
                     session_inbox=session_inbox,
+                    session_inboxes=session_inboxes,
                     watch_approval_checked=watch_approval_checked,
                 )
             else:

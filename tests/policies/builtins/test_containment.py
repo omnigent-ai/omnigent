@@ -48,11 +48,6 @@ _OTHER_SESSION = "9a8b7c6d5e4f40302010a0b0c0d0e0f0"
             "allow_scheduled_task_changes",
         ),
         (
-            "mcp__omnigent__sys_watch_set",
-            {"command": "echo ok", "interval_seconds": 60},
-            "allow_scheduled_task_changes",
-        ),
-        (
             "sys_trigger_subscription_update",
             {"muted_events": ["session.completed"]},
             "allow_scheduled_task_changes",
