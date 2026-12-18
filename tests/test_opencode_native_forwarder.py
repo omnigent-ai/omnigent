@@ -2103,12 +2103,12 @@ async def test_subagent_child_is_minted_with_its_tool_call() -> None:
     }
 
 
-@pytest.mark.parametrize("first_start_fails", [False, True], ids=["minted", "retried"])
+@pytest.mark.parametrize("failing_start", [None, "placeholder", "type_report"])
 async def test_subagent_progress_before_created_reports_the_type_once_known(
-    first_start_fails: bool,
+    failing_start: str | None,
 ) -> None:
     server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
-    server.failing_subagent_starts = int(first_start_fails)
+    server.failing_subagent_starts = int(failing_start == "placeholder")
     fwd = _forwarder(server, opencode)
     await fwd.handle_event(_step_started("msg_1"))
     await fwd.handle_event(
@@ -2127,9 +2127,10 @@ async def test_subagent_progress_before_created_reports_the_type_once_known(
             metadata={"sessionID": "ses_child", "status": "running"},
         )
     )
+    server.failing_subagent_starts += int(failing_start == "type_report")
     await fwd.handle_event(_child_created("ses_child"))
     await fwd.handle_event(_child_created("ses_child"))
-    # A child event retries a failed registration.
+    # A child event retries a failed registration or type report.
     await fwd.handle_event(_event("session.step.started", sessionID="ses_child"))
     starts = [b["data"] for _u, b in server.posts if b["type"] == "external_subagent_start"]
     placeholder = {
@@ -2140,16 +2141,18 @@ async def test_subagent_progress_before_created_reports_the_type_once_known(
     }
     # A retry resends the placeholder type, which keys the child on the server,
     # so it adopts a row the failed POST may have created.
-    retried = [{**placeholder, "description": "Explore the repo"}] if first_start_fails else []
+    retried = [{**placeholder, "description": "Explore the repo"}]
+    typed = {
+        "subagent_id": "ses_child",
+        "agent_type": "explore",
+        "description": "Explore the repo",
+        "tool_use_id": "call_sub",
+    }
     assert starts == [
         {**placeholder, "description": ""},
-        *retried,
-        {
-            "subagent_id": "ses_child",
-            "agent_type": "explore",
-            "description": "Explore the repo",
-            "tool_use_id": "call_sub",
-        },
+        *(retried if failing_start == "placeholder" else []),
+        typed,
+        *([typed] if failing_start == "type_report" else []),
     ]
 
 

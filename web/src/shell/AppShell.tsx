@@ -1,6 +1,7 @@
 import { withBasePath } from "@/lib/basePath";
 import { handOffClaudeDraft } from "@/lib/claudeTerminalDraft";
 import { sessionIdAtPath } from "@/lib/sessionRoutes";
+import { sessionOwnModel } from "@/lib/subagentIdentity";
 import { useWarmSwitchConversationId } from "@/lib/warmSessionSwitch";
 import {
   useLoadedConversation,
@@ -571,7 +572,7 @@ function useHeaderConversation(conversationId: string | undefined, conversations
     boundAgent,
     permissionLevel,
     isChildSession,
-    parentModel: parentSession?.llmModel ?? null,
+    parentModel: sessionOwnModel(parentSession),
     conversationTitle: headerConversationTitle,
     projectName: headerProjectName,
     projectIcon: headerProjectIcon,

@@ -10950,9 +10950,15 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         sessionModelSeeded: false,
         pendingModelChange: null,
       });
-      // A sub-agent's header and composer read its own model from the snapshot.
+      // Sub-agent identity text compares models read from these snapshots.
       queryClient?.setQueryData<Session>(["session", event.conversationId], (snapshot) =>
-        snapshot?.parentSessionId ? { ...snapshot, subagentModel: event.model } : snapshot,
+        snapshot
+          ? {
+              ...snapshot,
+              llmModel: event.model,
+              ...(snapshot.parentSessionId ? { subagentModel: event.model } : {}),
+            }
+          : snapshot,
       );
       return;
     case "error":
@@ -11749,6 +11755,13 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       // new child without waiting for the next poll or manual refresh.
       if (event.conversationId && queryClient) {
         refreshChildSessions(queryClient, event.conversationId);
+      }
+      // A late-reported type republishes this event for an existing child.
+      if (event.childSessionId && queryClient) {
+        void queryClient.invalidateQueries({
+          queryKey: ["session", event.childSessionId],
+          exact: true,
+        });
       }
       return;
     case "session_superseded":

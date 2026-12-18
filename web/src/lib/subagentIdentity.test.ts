@@ -1,6 +1,11 @@
 // Reading a spawn call's requested type and model, and comparing model ids across gateways.
 import { describe, expect, it } from "vitest";
-import { isSameModel, spawnRequestIdentity, subagentIdentityText } from "./subagentIdentity";
+import {
+  isSameModel,
+  sessionOwnModel,
+  spawnRequestIdentity,
+  subagentIdentityText,
+} from "./subagentIdentity";
 
 describe("spawnRequestIdentity", () => {
   it.each([
@@ -85,6 +90,28 @@ describe("isSameModel", () => {
     [null, "claude-haiku-4-5", false],
   ])("%s vs parent %s → %s", (model, parent, expected) => {
     expect(isSameModel(model, parent)).toBe(expected);
+  });
+});
+
+describe("sessionOwnModel", () => {
+  it("uses a sub-agent's own reported model, not its configured fallback", () => {
+    expect(
+      sessionOwnModel({
+        parentSessionId: "conv_root",
+        llmModel: "fallback",
+        subagentModel: "haiku",
+      }),
+    ).toBe("haiku");
+    expect(
+      sessionOwnModel({ parentSessionId: "conv_root", llmModel: "fallback", subagentModel: null }),
+    ).toBeNull();
+  });
+
+  it("uses a top-level session's model", () => {
+    expect(sessionOwnModel({ parentSessionId: null, llmModel: "opus", subagentModel: null })).toBe(
+      "opus",
+    );
+    expect(sessionOwnModel(undefined)).toBeNull();
   });
 });
 

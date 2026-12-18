@@ -89,8 +89,9 @@ export function subagentIdentitySummary({
   model: string | null | undefined;
   parentModel?: string | null;
 }): string | null {
-  const agentType =
-    reportedType && reportedType.toLowerCase() === name?.trim().toLowerCase() ? null : reportedType;
+  const typeText = reportedType?.trim().toLowerCase();
+  const repeatsLabel = [name, leading].some((label) => label?.trim().toLowerCase() === typeText);
+  const agentType = typeText && !repeatsLabel ? reportedType : null;
   if (!agentType && !model) return null;
   const modelText = model
     ? `${shortModelName(model)}${isSameModel(model, parentModel) ? " (inherited)" : ""}`

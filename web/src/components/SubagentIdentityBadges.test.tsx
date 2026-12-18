@@ -55,4 +55,13 @@ describe("subagentIdentitySummary", () => {
       subagentIdentitySummary({ name: "explore", agentType: "explore", model: null }),
     ).toBeNull();
   });
+
+  it("drops a padded type that repeats the leading vendor text", () => {
+    expect(
+      subagentIdentitySummary({ leading: "Codex", agentType: " codex ", model: null }),
+    ).toBeNull();
+    expect(
+      subagentIdentitySummary({ leading: "Codex", agentType: "codex", model: "gpt-5.4-mini" }),
+    ).toBe("Codex · gpt-5.4-mini");
+  });
 });

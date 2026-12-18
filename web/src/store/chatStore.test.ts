@@ -2407,7 +2407,7 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
       expect(state.sessionModelOverride).toBe("sonnet");
     });
 
-    it("updates a sub-agent's cached snapshot with its reported model", () => {
+    it("updates cached snapshots with each reported model", () => {
       client.setQueryData<Partial<Session>>(["session", "conv_child1"], {
         id: "conv_child1",
         parentSessionId: "conv_parent",
@@ -2419,20 +2419,23 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
         parentSessionId: null,
         llmModel: "claude-opus-4-8",
       });
-      for (const conversationId of ["conv_child1", "conv_root"]) {
-        handleSessionEvent({ type: "session_model", conversationId, model: "claude-haiku-4-5" });
+      // A first report replaces the configured model; a later one replaces the first.
+      for (const model of ["claude-sonnet-5", "claude-haiku-4-5"]) {
+        for (const conversationId of ["conv_child1", "conv_root"]) {
+          handleSessionEvent({ type: "session_model", conversationId, model });
+        }
       }
       expect(client.getQueryData(["session", "conv_child1"])).toEqual({
         id: "conv_child1",
         parentSessionId: "conv_parent",
-        llmModel: "claude-opus-4-8",
+        llmModel: "claude-haiku-4-5",
         subagentModel: "claude-haiku-4-5",
       });
       // A top-level session has no sub-agent model.
       expect(client.getQueryData(["session", "conv_root"])).toEqual({
         id: "conv_root",
         parentSessionId: null,
-        llmModel: "claude-opus-4-8",
+        llmModel: "claude-haiku-4-5",
       });
     });
 
@@ -4321,6 +4324,19 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
         parentId: "conv_race",
       });
       expect(parent.get().awaitingSideChatFor).toBeNull();
+    });
+
+    it("refetches the child's own snapshot so a late-reported type shows", () => {
+      const spy = vi.spyOn(client, "invalidateQueries");
+      handleSessionEvent({
+        type: "session_created",
+        conversationId: "conv_parent",
+        childSessionId: "conv_child",
+        agentId: "ag_xyz",
+        parentSessionId: "conv_parent",
+      } as SessionCreatedEvent);
+      expect(spy).toHaveBeenCalledWith({ queryKey: ["session", "conv_child"], exact: true });
+      spy.mockRestore();
     });
 
     it("is a no-op (sub-agent rendering is future work — R8)", () => {

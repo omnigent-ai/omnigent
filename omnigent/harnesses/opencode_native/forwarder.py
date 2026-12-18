@@ -682,6 +682,9 @@ class OpenCodeNativeForwarder:
             return None
         if turn.conversation_id is None:
             await self._start_child_conversation(session_id)
+        elif (untyped := self._untyped_children.get(session_id)) and untyped.late_agent:
+            # A failed late-type report retries on the child's next event.
+            await self._report_late_child_agent(session_id, untyped)
         return turn if turn.conversation_id is not None else None
 
     def _is_root(self, turn: _SessionTurn) -> bool:
@@ -1786,8 +1789,10 @@ class OpenCodeNativeForwarder:
     async def _report_late_child_agent(self, child_id: str, child: _PendingChild) -> None:
         """Re-post a registered child's start with the agent ``session.created`` named."""
         self._untyped_children[child_id] = child
-        if await self._post_child_start(child_id, child, child.late_agent) is not None:
-            self._untyped_children.pop(child_id, None)
+        if await self._post_child_start(child_id, child, child.late_agent) is None:
+            _logger.warning("OpenCode subagent type report failed for child session=%s", child_id)
+            return
+        self._untyped_children.pop(child_id, None)
 
     async def _link_child_to_call(self, parent: _SessionTurn, child_id: str, call_id: str) -> None:
         """Bind a child session to its parent ``subagent`` call and mint it."""

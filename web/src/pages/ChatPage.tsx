@@ -248,6 +248,7 @@ import {
 import { useReportConversationShown } from "@/hooks/useReportConversationShown";
 import { useSession } from "@/hooks/useSession";
 import { subagentIdentitySummary } from "@/components/SubagentIdentityBadges";
+import { sessionOwnModel } from "@/lib/subagentIdentity";
 import { useOpenGithubTab } from "@/shell/FileViewerContext";
 import { useTabsSidebar } from "@/shell/useTabsSidebar";
 import { useSessionHostOnline, useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
@@ -2599,7 +2600,7 @@ function SubagentComposerTray({
     leading: nativeCodingAgentForSubagentWrapper(wrapperLabel)?.displayName,
     agentType: session?.agentType,
     model: session?.subagentModel,
-    parentModel: parentSession?.llmModel,
+    parentModel: sessionOwnModel(parentSession),
   });
   return (
     <div

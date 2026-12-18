@@ -6,6 +6,7 @@ import { useSession } from "@/hooks/useSession";
 import { Link, useLocation } from "@/lib/routing";
 import { sessionNavigationSearch } from "@/lib/sessionNavigation";
 import { readSubagentActivity } from "@/lib/subagentActivity";
+import { sessionOwnModel } from "@/lib/subagentIdentity";
 import { useOpenSubagentInPanel } from "@/shell/subagentPanelOpener";
 
 export function SubagentActivityMessage({
@@ -79,7 +80,7 @@ function SubagentActivityIdentity({
   title: string;
 }) {
   const child = useDescendantSession(conversationId, childSessionId);
-  const parentModel = useSession(conversationId).session?.llmModel ?? null;
+  const parentModel = sessionOwnModel(useSession(conversationId).session);
   if (!child) return null;
   return (
     <SubagentIdentityBadges

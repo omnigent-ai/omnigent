@@ -41,7 +41,7 @@ import {
 import { Link, useLocation } from "@/lib/routing";
 import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import { SubagentIdentityBadges } from "@/components/SubagentIdentityBadges";
-import { isSameModel } from "@/lib/subagentIdentity";
+import { isSameModel, sessionOwnModel } from "@/lib/subagentIdentity";
 import { Button } from "@/components/ui/button";
 import { RunningDot } from "@/components/RunningDot";
 import { shortModelName } from "@/components/CostRoutingControl";
@@ -97,7 +97,7 @@ export function SubagentsPanel({ conversationId, rootSessionId }: SubagentsPanel
   // Loaded only with the session overview feature on.
   const costs = useAgentCosts(rootSessionId).data ?? undefined;
   // Shares MainRow's snapshot query; marks a sub-agent's model as inherited.
-  const rootModel = useSession(rootSessionId).session?.llmModel ?? null;
+  const rootModel = sessionOwnModel(useSession(rootSessionId).session);
   const [viewMode, setViewMode] = useState<ViewMode>("list");
   const [collapsedRows, setCollapsedRows] = useState<Record<string, boolean>>({});
   const toggleCollapsedRow = (id: string) => {

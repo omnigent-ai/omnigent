@@ -3,6 +3,7 @@
 // null so their badge is hidden rather than guessed.
 
 import { comparableModelId } from "./codexNativeModels";
+import type { Session } from "./types";
 
 /** Tool names that spawn a sub-agent, mapped to the argument keys naming its type. */
 const SPAWN_TOOL_TYPE_KEYS = new Map<string, readonly string[]>([
@@ -114,6 +115,18 @@ export function isSameModel(
 ): boolean {
   if (!model || !otherModel) return false;
   return comparableModel(model) === comparableModel(otherModel);
+}
+
+/**
+ * The model a session runs, to mark its sub-agents' models as inherited. A
+ * sub-agent's `llmModel` can be a configured default, so it uses its own
+ * reported model and stays null while that is unknown.
+ */
+export function sessionOwnModel(
+  session: Pick<Session, "parentSessionId" | "llmModel" | "subagentModel"> | null | undefined,
+): string | null {
+  if (!session) return null;
+  return (session.parentSessionId ? session.subagentModel : session.llmModel) ?? null;
 }
 
 /** Join nonempty identity parts, omitting adjacent case-insensitive duplicates. */
