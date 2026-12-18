@@ -8951,6 +8951,53 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     await loop;
   });
 
+  it("runs the active-session status reconcile tick as a poll host task", async () => {
+    seedSession("conv_status_poll_host", []);
+    const sink = pushableStream();
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/v1/sessions/conv_status_poll_host/stream") {
+        init?.signal?.addEventListener("abort", () =>
+          sink.error(new DOMException("aborted", "AbortError")),
+        );
+        return mockResponse(null, { bodyStream: sink.stream });
+      }
+      return defaultFetchHandler(input, init);
+    });
+    const kinds: string[] = [];
+    setOmnigentHostConfig({
+      runBackgroundTask: (kind, task) => {
+        kinds.push(kind);
+        task();
+      },
+    });
+    onTestFinished(() => setOmnigentHostConfig({}));
+    const controller = new AbortController();
+    const bound = bindConversationForTest("conv_status_poll_host", {
+      abortController: controller,
+      sessionStatus: "running",
+      status: "idle",
+      activeResponse: {
+        responseId: "resp_status_poll",
+        state: "completed",
+        error: null,
+        completedAt: Date.now(),
+      },
+    });
+
+    const loop = startStreamPump("conv_status_poll_host", controller, bound.set, bound.get);
+    await drainAsync();
+    expect(kinds).toEqual([]);
+
+    await advanceWithHeartbeats(sink, ACTIVE_SESSION_STATUS_RECONCILE_INTERVAL_MS);
+    await drainAsync();
+
+    expect(kinds).toEqual(["poll"]);
+    controller.abort();
+    await drainAsync(2);
+    await loop;
+  });
+
   it("drops a waiting interrupt when a reconnect finds its turn ended", async () => {
     seedSession("conv_stop_gap", []);
     const sinks: ReturnType<typeof pushableStream>[] = [];
