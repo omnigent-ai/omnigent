@@ -15,9 +15,9 @@ from typing import Any, Literal
 from unittest.mock import MagicMock, patch
 
 import pytest
-from sqlalchemy import event, text
+from sqlalchemy import event, select, text
 from sqlalchemy.dialects import mysql, postgresql, sqlite
-from sqlalchemy.exc import DBAPIError, OperationalError
+from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from omnigent.db.utils import get_or_create_engine
@@ -78,6 +78,12 @@ class _CommitSerializationFailure(Exception):
     """Synthetic CockroachDB serialization failure."""
 
     sqlstate = "40001"
+
+
+@pytest.fixture(autouse=True)
+def bounded_fork_copy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fork with paging on; the off-path test turns it back off."""
+    monkeypatch.setattr("omnigent.server.feature_flags.bounded_fork_copy_enabled", lambda: True)
 
 
 class _RetryOnceMaker:
@@ -6912,15 +6918,18 @@ def test_fork_item_chunks_respect_byte_budget(
     assert [item.data for item in copied] == [item.data for item in source_items]
 
 
+@pytest.mark.parametrize("copy_chunk_size", [500, 2])
 def test_fork_chunk_failure_rolls_back_partial_copy(
     conversation_store: SqlAlchemyConversationStore,
     monkeypatch: pytest.MonkeyPatch,
+    copy_chunk_size: int,
 ) -> None:
     """A chunk INSERT failing mid-copy leaves no destination or partial items.
 
-    The copy executes one multi-row INSERT per chunk, so earlier chunks may
-    already be on the wire when a later one fails; the whole copy rides the
-    single fork transaction, so nothing may survive the failure.
+    The copy executes one multi-row INSERT per statement chunk, so earlier
+    statements may already be on the wire when a later one fails. With a
+    copy chunk of 2, the first chunk's transaction has already committed and
+    the failure must discard it; nothing may survive either way.
     """
     import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
     from omnigent.db.db_models import SqlConversationItem
@@ -6929,6 +6938,7 @@ def test_fork_chunk_failure_rolls_back_partial_copy(
     # Force small chunks: 5 items copy as 2+2+1, so the second statement
     # fails after the first has already executed.
     monkeypatch.setattr(store_mod, "_SQLITE_MAX_BOUND_PARAMETERS", 2 * columns)
+    monkeypatch.setattr(store_mod, "_FORK_COPY_CHUNK_SIZE", copy_chunk_size)
     source = conversation_store.create_conversation()
     source_items = conversation_store.append(
         source.id,
@@ -6962,17 +6972,625 @@ def test_fork_chunk_failure_rolls_back_partial_copy(
             if item_inserts == 2:
                 raise RuntimeError("second chunk fails")
 
+    fork_id = "ef" * 16
     event.listen(conversation_store._conv_engine, "before_cursor_execute", fail_second_chunk)
     try:
-        with pytest.raises(RuntimeError, match="second chunk fails"):
-            conversation_store.fork_conversation(source.id)
+        with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
+            with pytest.raises(RuntimeError, match="second chunk fails"):
+                conversation_store.fork_conversation(source.id, conversation_id=fork_id)
     finally:
         event.remove(conversation_store._conv_engine, "before_cursor_execute", fail_second_chunk)
 
     assert item_inserts == 2
     # Neither the destination conversation nor any partial items survive.
     assert count_rows() == before
+    assert _search_rows(conversation_store, [fork_id]) in (0, None)
+    search_deletes = [s for s in statements if "DELETE FROM conversation_items_fts" in s]
+    # The staged search rows go by rowid; nothing scans the index by conversation.
+    assert all("rowid BETWEEN" in statement for statement in search_deletes)
     assert conversation_store.list_items(source.id, limit=1000).data == source_items
+
+
+def _search_rows(store: SqlAlchemyConversationStore, conversation_ids: list[str]) -> int | None:
+    """Count SQLite full-text rows for the conversations, or ``None`` without FTS5."""
+    if store._conv_engine.dialect.name != "sqlite":
+        return None
+    placeholders = ", ".join(f":id{index}" for index in range(len(conversation_ids)))
+    with store._conv_engine.connect() as conn:
+        return conn.execute(
+            text(
+                "SELECT COUNT(*) FROM conversation_items_fts "
+                f"WHERE conversation_id IN ({placeholders})"
+            ),
+            {f"id{index}": value for index, value in enumerate(conversation_ids)},
+        ).scalar_one()
+
+
+def test_fork_with_paging_off_reads_once_and_publishes_with_its_items(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Off, a fork reads its history once and commits it with the fork, as before."""
+    import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
+
+    monkeypatch.setattr("omnigent.server.feature_flags.bounded_fork_copy_enabled", lambda: False)
+    monkeypatch.setattr(store_mod, "_FORK_COPY_CHUNK_SIZE", 2)
+    source = conversation_store.create_conversation()
+    conversation_store.append(source.id, [_user_message(f"item {index}") for index in range(5)])
+    engine = conversation_store._conv_engine
+    inserted_per_commit: list[set[str]] = [set()]
+
+    def note_insert(conn, cursor, statement, parameters, context, executemany) -> None:
+        match = re.match(r"\s*INSERT INTO (\w+)", statement, re.IGNORECASE)
+        if match:
+            inserted_per_commit[-1].add(match[1])
+
+    def next_commit(conn) -> None:
+        inserted_per_commit.append(set())
+
+    event.listen(engine, "after_cursor_execute", note_insert)
+    event.listen(engine, "commit", next_commit)
+    try:
+        with recorded_statements(engines=[engine]) as statements:
+            fork = conversation_store.fork_conversation(source.id)
+    finally:
+        event.remove(engine, "after_cursor_execute", note_insert)
+        event.remove(engine, "commit", next_commit)
+
+    history_reads = [
+        s
+        for s in statements
+        if s.lstrip().startswith("SELECT conversation_items.")
+        and "conversation_items.response_id !=" in s
+    ]
+    assert len(history_reads) == 1
+    assert "LIMIT" not in history_reads[0]
+    assert not [s for s in statements if "conversation_items.position = " in s]
+    item_commits = [tables for tables in inserted_per_commit if "conversation_items" in tables]
+    assert len(item_commits) == 1 and "conversations" in item_commits[0]
+    assert _stored_positions(conversation_store, fork.id) == list(range(5))
+
+
+def test_fork_keeps_its_copy_when_a_committed_publish_then_fails(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failure after the publish commits must not delete the published fork's rows."""
+    import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
+
+    monkeypatch.setattr(store_mod, "_FORK_COPY_CHUNK_SIZE", 2)
+    source = conversation_store.create_conversation()
+    conversation_store.append(source.id, [_user_message(f"item {index}") for index in range(5)])
+    fork_id = "bc" * 16
+    published: list[bool] = []
+    raised: list[bool] = []
+
+    def note_publish(conn, cursor, statement, parameters, context, executemany) -> None:
+        if statement.lstrip().startswith("INSERT INTO conversations "):
+            published.append(True)
+
+    def fail_after_publish_commit(session: Session) -> None:
+        # The commit has happened; cleanup of the connection then fails.
+        if published and not raised:
+            raised.append(True)
+            raise RuntimeError("connection close fails")
+
+    engine = conversation_store._conv_engine
+    event.listen(engine, "before_cursor_execute", note_publish)
+    event.listen(Session, "after_commit", fail_after_publish_commit)
+    try:
+        with pytest.raises(RuntimeError, match="connection close fails"):
+            conversation_store.fork_conversation(source.id, conversation_id=fork_id)
+    finally:
+        event.remove(engine, "before_cursor_execute", note_publish)
+        event.remove(Session, "after_commit", fail_after_publish_commit)
+
+    assert _stored_positions(conversation_store, fork_id) == list(range(5))
+    assert _search_rows(conversation_store, [fork_id]) in (5, None)
+    with conversation_store._session("read_fork_reservation") as session:
+        head = session.execute(
+            text("SELECT COUNT(*) FROM session_journal_heads WHERE conversation_id = :id"),
+            {"id": bytes.fromhex(fork_id)},
+        ).scalar_one()
+    assert head == 1
+
+
+def test_fork_discards_a_page_whose_commit_then_fails_so_a_retry_copies_once(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A page that commits and then reports failure is still discarded before the id is freed."""
+    import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
+
+    monkeypatch.setattr(store_mod, "_FORK_COPY_CHUNK_SIZE", 2)
+    source = conversation_store.create_conversation()
+    conversation_store.append(source.id, [_user_message(f"item {index}") for index in range(5)])
+    fork_id = "bd" * 16
+    staged: list[bool] = []
+    raised: list[bool] = []
+
+    def note_page(conn, cursor, statement, parameters, context, executemany) -> None:
+        if statement.lstrip().startswith("INSERT INTO conversation_items "):
+            staged.append(True)
+
+    def fail_after_page_commit(session: Session) -> None:
+        # The first page has committed; the connection then fails.
+        if staged and not raised:
+            raised.append(True)
+            raise RuntimeError("connection close fails")
+
+    engine = conversation_store._conv_engine
+    event.listen(engine, "before_cursor_execute", note_page)
+    event.listen(Session, "after_commit", fail_after_page_commit)
+    try:
+        with pytest.raises(RuntimeError, match="connection close fails"):
+            conversation_store.fork_conversation(source.id, conversation_id=fork_id)
+    finally:
+        event.remove(engine, "before_cursor_execute", note_page)
+        event.remove(Session, "after_commit", fail_after_page_commit)
+
+    assert raised
+    assert _stored_positions(conversation_store, fork_id) == []
+    assert _search_rows(conversation_store, [fork_id]) in (0, None)
+
+    conversation_store.fork_conversation(source.id, conversation_id=fork_id)
+
+    assert _stored_positions(conversation_store, fork_id) == list(range(5))
+    assert _search_rows(conversation_store, [fork_id]) in (5, None)
+
+
+def test_fork_with_paging_off_does_not_look_up_stale_compaction_anchors(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Off, a compaction pointing at a missing item adds no lookup."""
+    monkeypatch.setattr("omnigent.server.feature_flags.bounded_fork_copy_enabled", lambda: False)
+    source = conversation_store.create_conversation()
+    conversation_store.append(
+        source.id,
+        [
+            _user_message("before"),
+            *(
+                NewConversationItem(
+                    type="compaction",
+                    response_id=f"resp_{index}",
+                    data=CompactionData(
+                        summary="Earlier", last_item_id=uuid.uuid4().hex, token_count=1
+                    ),
+                )
+                for index in range(3)
+            ),
+        ],
+    )
+
+    with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
+        fork = conversation_store.fork_conversation(source.id)
+
+    item_reads = [s for s in statements if s.lstrip().startswith("SELECT conversation_items.")]
+    # The one history read, and nothing per stale anchor.
+    assert len([s for s in item_reads if "conversation_items.id = " in s]) == 0
+    assert len(conversation_store.list_items(fork.id).data) == 4
+
+
+def test_fork_whose_cleanup_fails_stays_hidden_and_keeps_its_id(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rows a failed cleanup leaves are invisible, and no later fork adopts them."""
+    import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
+
+    monkeypatch.setattr(store_mod, "_FORK_COPY_CHUNK_SIZE", 2)
+    source = conversation_store.create_conversation()
+    conversation_store.append(source.id, [_user_message(f"item {index}") for index in range(5)])
+    fork_id = "cd" * 16
+    item_inserts = 0
+
+    def fail_copy_and_cleanup(conn, cursor, statement, parameters, context, executemany):
+        nonlocal item_inserts
+        if statement.lstrip().startswith("INSERT INTO conversation_items "):
+            item_inserts += 1
+            if item_inserts == 2:
+                raise RuntimeError("copy fails")
+        if statement.lstrip().startswith("DELETE FROM conversation_items"):
+            raise RuntimeError("cleanup fails")
+
+    event.listen(conversation_store._conv_engine, "before_cursor_execute", fail_copy_and_cleanup)
+    try:
+        with pytest.raises(RuntimeError, match="copy fails"):
+            conversation_store.fork_conversation(source.id, conversation_id=fork_id)
+    finally:
+        event.remove(
+            conversation_store._conv_engine, "before_cursor_execute", fail_copy_and_cleanup
+        )
+
+    assert _stored_positions(conversation_store, fork_id) == [0, 1]
+    assert conversation_store.get_conversation(fork_id) is None
+    assert fork_id not in {conv.id for conv in conversation_store.list_conversations().data}
+    # The journal reservation stays, so the id is never published with these rows.
+    with pytest.raises(IntegrityError):
+        conversation_store.fork_conversation(source.id, conversation_id=fork_id)
+    assert _stored_positions(conversation_store, fork_id) == [0, 1]
+    fork = conversation_store.fork_conversation(source.id)
+    assert len(conversation_store.list_items(fork.id).data) == 5
+
+
+def test_fork_cleanup_keeps_a_conversation_created_under_its_id(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Another create taking the fork's id mid-copy keeps only its own items."""
+    import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
+
+    monkeypatch.setattr(store_mod, "_FORK_COPY_CHUNK_SIZE", 2)
+    source = conversation_store.create_conversation()
+    conversation_store.append(source.id, [_user_message(f"item {index}") for index in range(5)])
+    fork_id = "ab" * 16
+    created: list[str] = []
+    chunk_inserted: list[bool] = []
+
+    def note_chunk_insert(conn, cursor, statement, parameters, context, executemany) -> None:
+        if statement.lstrip().startswith("INSERT INTO conversation_items "):
+            chunk_inserted.append(True)
+
+    def create_after_first_chunk(session: Session, transaction: object) -> None:
+        if created or not chunk_inserted:
+            return
+        created.append(fork_id)
+        conversation_store.create_conversation(conversation_id=fork_id)
+        conversation_store.append(fork_id, [_user_message("its own")])
+
+    event.listen(conversation_store._conv_engine, "after_cursor_execute", note_chunk_insert)
+    event.listen(Session, "after_transaction_end", create_after_first_chunk)
+    try:
+        with pytest.raises(Exception):  # noqa: B017 - the publish loses the id race
+            conversation_store.fork_conversation(source.id, conversation_id=fork_id)
+    finally:
+        event.remove(conversation_store._conv_engine, "after_cursor_execute", note_chunk_insert)
+        event.remove(Session, "after_transaction_end", create_after_first_chunk)
+
+    assert created == [fork_id]
+    assert conversation_store.get_conversation(fork_id) is not None
+    items = conversation_store.list_items(fork_id).data
+    assert [part["text"] for item in items for part in item.data.content] == ["its own"]  # type: ignore[union-attr]
+    assert _search_rows(conversation_store, [fork_id]) in (1, None)
+
+
+@pytest.mark.parametrize("max_binds", [100, 999])
+def test_fork_cleanup_fits_each_bind_ceiling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, max_binds: int
+) -> None:
+    """A failed fork's cleanup fits a 100- or 999-parameter ceiling at its default size."""
+    import sqlite3
+
+    import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
+
+    # A 100-parameter ceiling is what a D1 statement allows.
+    monkeypatch.setattr(store_mod, "_SQLITE_MAX_BOUND_PARAMETERS", max_binds)
+    store = SqlAlchemyConversationStore(f"sqlite:///{tmp_path / 'ceiling.db'}")
+    source = store.create_conversation()
+    for start in range(0, 600, 5):
+        store.append(
+            source.id, [_user_message(f"item {index}") for index in range(start, start + 5)]
+        )
+    capped: list[bool] = []
+
+    def cap_binds(dbapi_connection, _record, _proxy) -> None:
+        limit = max_binds if capped else 32766
+        dbapi_connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, limit)
+
+    search_inserts = 0
+
+    def fail_second_copy_chunk(conn, cursor, statement, parameters, context, executemany):
+        nonlocal search_inserts
+        if statement.lstrip().startswith("INSERT INTO conversation_items_fts"):
+            search_inserts += 1
+            # 500 copied rows take two search statements; the third starts chunk two.
+            if search_inserts == 3:
+                capped.append(True)
+                raise RuntimeError("second chunk fails")
+
+    event.listen(store._conv_engine, "checkout", cap_binds)
+    event.listen(store._conv_engine, "before_cursor_execute", fail_second_copy_chunk)
+    fork_id = "fe" * 16
+    try:
+        with pytest.raises(RuntimeError, match="second chunk fails"):
+            store.fork_conversation(source.id, conversation_id=fork_id)
+        assert _stored_positions(store, fork_id) == []
+    finally:
+        event.remove(store._conv_engine, "checkout", cap_binds)
+        event.remove(store._conv_engine, "before_cursor_execute", fail_second_copy_chunk)
+    assert len(_stored_positions(store, source.id)) == 600
+
+
+@pytest.mark.parametrize("delete_kind", ["marked_drain", "one_transaction"])
+def test_fork_does_not_publish_a_source_deleted_between_its_chunks(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+    delete_kind: str,
+) -> None:
+    """A delete that removes the source's items mid-copy makes the fork fail, not publish."""
+    import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
+    from omnigent.db.db_models import SqlConversationItem, SqlConversationLabel
+
+    monkeypatch.setattr(store_mod, "_FORK_COPY_CHUNK_SIZE", 2)
+    source = conversation_store.create_conversation()
+    conversation_store.append(source.id, [_user_message(f"item {index}") for index in range(5)])
+    fork_id = "dc" * 16
+    chunk_inserted: list[bool] = []
+    interleaved: list[bool] = []
+
+    def note_chunk_insert(conn, cursor, statement, parameters, context, executemany) -> None:
+        if statement.lstrip().startswith("INSERT INTO conversation_items "):
+            chunk_inserted.append(True)
+
+    def delete_after_first_chunk(session: Session, transaction: object) -> None:
+        if not chunk_inserted or interleaved:
+            return
+        interleaved.append(True)
+        if delete_kind == "one_transaction":
+            assert asyncio.run(conversation_store.delete_conversation(source.id)) is True
+            return
+        # A delete that drains items before its row marks the source first.
+        with conversation_store._conv_session_immediate("mark_and_drain") as writer:
+            writer.add(
+                SqlConversationLabel(
+                    workspace_id=0,
+                    conversation_id=source.id,
+                    key="omnigent.deleting",
+                    value="1",
+                    updated_at=1,
+                )
+            )
+            writer.flush()
+            writer.execute(
+                SqlConversationItem.__table__.delete().where(
+                    SqlConversationItem.conversation_id == source.id
+                )
+            )
+
+    engine = conversation_store._conv_engine
+    event.listen(engine, "before_cursor_execute", note_chunk_insert)
+    event.listen(Session, "after_transaction_end", delete_after_first_chunk)
+    try:
+        with pytest.raises(LookupError):
+            conversation_store.fork_conversation(source.id, conversation_id=fork_id)
+    finally:
+        event.remove(engine, "before_cursor_execute", note_chunk_insert)
+        event.remove(Session, "after_transaction_end", delete_after_first_chunk)
+
+    assert interleaved
+    assert conversation_store.get_conversation(fork_id) is None
+    assert _stored_positions(conversation_store, fork_id) == []
+
+
+def test_fork_publication_locks_the_source_and_its_marker(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Where FOR UPDATE exists, publication reads the source row and marker locked."""
+    if not conversation_store._supports_for_update:
+        pytest.skip("SQLite serializes the publish transaction instead")
+    source = conversation_store.create_conversation()
+    conversation_store.append(source.id, [_user_message("item")])
+
+    with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
+        conversation_store.fork_conversation(source.id)
+
+    locked = [" ".join(s.split()) for s in statements if "FOR UPDATE" in s.upper()]
+    assert any(s.startswith("SELECT conversations.") for s in locked)
+    assert any(s.startswith("SELECT conversation_labels.") for s in locked)
+
+
+def test_fork_copies_position_ties_at_the_tail_across_a_chunk(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Items sharing the last position all copy, even when a chunk ends among them."""
+    import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
+    from omnigent.db.db_models import SqlConversation, SqlConversationItem
+
+    monkeypatch.setattr(store_mod, "_FORK_COPY_CHUNK_SIZE", 2)
+    source = conversation_store.create_conversation()
+    items = conversation_store.append(source.id, [_user_message(f"item {i}") for i in range(3)])
+    # The database does not enforce unique positions; tie the last two at the tail.
+    with conversation_store._conv_session_immediate("tie_tail_positions") as session:
+        row = session.scalar(
+            select(SqlConversationItem).where(
+                SqlConversationItem.conversation_id == source.id,
+                SqlConversationItem.id == items[2].id,
+            )
+        )
+        assert row is not None
+        row.position = 1
+        conversation = session.get(SqlConversation, (0, source.id))
+        assert conversation is not None
+        conversation.next_position = 2
+
+    fork = conversation_store.fork_conversation(source.id)
+
+    assert len(conversation_store.list_items(fork.id).data) == 3
+    assert _stored_positions(conversation_store, fork.id) == [0, 1, 2]
+
+
+def test_fork_fails_when_too_many_items_share_a_position(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A tie group past the cap fails the fork instead of an unbounded read."""
+    import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
+    from omnigent.db.db_models import SqlConversationItem
+
+    monkeypatch.setattr(store_mod, "_FORK_COPY_CHUNK_SIZE", 2)
+    monkeypatch.setattr(store_mod, "_FORK_POSITION_TIE_LIMIT", 2)
+    source = conversation_store.create_conversation()
+    items = conversation_store.append(source.id, [_user_message(f"item {i}") for i in range(3)])
+    with conversation_store._conv_session_immediate("tie_positions") as session:
+        for item in items:
+            row = session.scalar(
+                select(SqlConversationItem).where(
+                    SqlConversationItem.conversation_id == source.id,
+                    SqlConversationItem.id == item.id,
+                )
+            )
+            assert row is not None
+            row.position = 0
+    fork_id = "aa" * 16
+
+    with pytest.raises(ValueError, match="share position 0"):
+        conversation_store.fork_conversation(source.id, conversation_id=fork_id)
+
+    assert conversation_store.get_conversation(fork_id) is None
+    assert _stored_positions(conversation_store, fork_id) == []
+
+
+def test_fork_copies_history_in_bounded_chunks(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A chunked copy matches the source and remaps compaction cursors across chunks."""
+    import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
+
+    monkeypatch.setattr(store_mod, "_FORK_COPY_CHUNK_SIZE", 2)
+    later_item_id = "ab" * 16
+    source = conversation_store.create_conversation()
+    first, _ = conversation_store.append(
+        source.id, [_user_message("zero", "resp_1"), _user_message("one", "resp_1")]
+    )
+    conversation_store.append(
+        source.id,
+        [
+            NewConversationItem(
+                type="compaction",
+                response_id="resp_2",
+                data=CompactionData(summary="Earlier", last_item_id=first.id, token_count=1),
+            ),
+            # Positions 2 and 3 share a chunk; this cursor points into the next one.
+            NewConversationItem(
+                type="compaction",
+                response_id="resp_2",
+                data=CompactionData(summary="Later", last_item_id=later_item_id, token_count=1),
+            ),
+            _user_message("four", "resp_2").model_copy(update={"stable_id": later_item_id}),
+            _user_message("five", "resp_2"),
+        ],
+    )
+    source_items = conversation_store.list_items(source.id).data
+
+    engine = conversation_store._conv_engine
+    inserted_per_commit: list[int] = [0]
+
+    def count_inserted(conn, cursor, statement, parameters, context, executemany) -> None:
+        if statement.lstrip().startswith("INSERT INTO conversation_items "):
+            inserted_per_commit[-1] += cursor.rowcount
+
+    def next_commit(conn) -> None:
+        inserted_per_commit.append(0)
+
+    event.listen(engine, "after_cursor_execute", count_inserted)
+    event.listen(engine, "commit", next_commit)
+    try:
+        with recorded_statements(engines=[engine]) as statements:
+            fork = conversation_store.fork_conversation(source.id)
+    finally:
+        event.remove(engine, "after_cursor_execute", count_inserted)
+        event.remove(engine, "commit", next_commit)
+
+    assert [count for count in inserted_per_commit if count] == [2, 2, 2]
+    item_inserts = [
+        s for s in statements if s.lstrip().startswith("INSERT INTO conversation_items ")
+    ]
+    assert len(item_inserts) == 3
+    chunk_reads = [
+        s
+        for s in statements
+        if s.lstrip().startswith("SELECT conversation_items.")
+        and ("ORDER BY conversation_items.position" in s or "position = " in s)
+        and "conversation_items.response_id !=" in s
+    ]
+    # Three full pages each with the read of their last position, then the empty
+    # page that ends the walk; every read is LIMIT-capped.
+    assert len(chunk_reads) == 7
+    assert all("LIMIT" in s for s in chunk_reads)
+    fork_items = conversation_store.list_items(fork.id).data
+    assert [item.type for item in fork_items] == [item.type for item in source_items]
+    assert [item.created_at for item in fork_items] == [item.created_at for item in source_items]
+    assert not {item.id for item in fork_items} & {item.id for item in source_items}
+    for copied, original in zip(fork_items, source_items, strict=True):
+        if copied.type == "message":
+            assert copied.data == original.data
+    earlier, later = fork_items[2].data, fork_items[3].data
+    assert isinstance(earlier, CompactionData) and isinstance(later, CompactionData)
+    assert earlier.last_item_id == fork_items[0].id
+    assert later.last_item_id == fork_items[4].id
+    assert _stored_positions(conversation_store, fork.id) == list(range(6))
+    assert _stored_next_position(conversation_store, fork.id) == 6
+
+
+def test_fork_chunk_reads_use_the_position_index(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every fork read seeks the position index, which serves its whole ordering."""
+    import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
+
+    if conversation_store._conv_engine.dialect.name != "sqlite":
+        pytest.skip("SQLite query-plan assertion")
+    monkeypatch.setattr(store_mod, "_FORK_COPY_CHUNK_SIZE", 2)
+    source = conversation_store.create_conversation()
+    conversation_store.append(source.id, [_user_message(f"item {index}") for index in range(5)])
+    queries: list[tuple[str, Any]] = []
+
+    def capture(_conn, _cursor, statement, parameters, _context, _executemany):
+        if statement.lstrip().upper().startswith("SELECT"):
+            queries.append((statement, parameters))
+
+    event.listen(conversation_store._conv_engine, "before_cursor_execute", capture)
+    try:
+        conversation_store.fork_conversation(source.id)
+    finally:
+        event.remove(conversation_store._conv_engine, "before_cursor_execute", capture)
+
+    def plans_for(fragment: str) -> list[str]:
+        with conversation_store._conv_engine.connect() as conn:
+            return [
+                str(conn.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters).all())
+                for statement, parameters in queries
+                if fragment in " ".join(statement.split())
+            ]
+
+    copy_plans = plans_for("ORDER BY conversation_items.position LIMIT")
+    tie_plans = plans_for("AND conversation_items.position = ?")
+    assert len(copy_plans) == 3 and tie_plans
+    for plan in [*copy_plans, *tie_plans]:
+        assert "ix_conversation_items_conversation_id_position" in plan, plan
+        # The index serves the whole ordering; no sort runs before the LIMIT.
+        assert "TEMP B-TREE" not in plan, plan
+        assert "SEARCH" in plan and "SCAN" not in plan, plan
+    assert "position>? AND position<?" in copy_plans[-1], copy_plans[-1]
+
+
+@pytest.mark.parametrize(
+    ("up_to_response_id", "tail_scans", "truncated"),
+    [("resp_003", 0, False), ("resp_002", 1, True)],
+)
+def test_fork_reads_the_source_tail_from_its_position_counter(
+    conversation_store: SqlAlchemyConversationStore,
+    up_to_response_id: str,
+    tail_scans: int,
+    truncated: bool,
+) -> None:
+    """A cutoff at the counter's last slot skips the MAX(position) scan of the source."""
+    source = conversation_store.create_conversation()
+    _append_three_responses(conversation_store, source.id)
+    conversation_store.set_labels(source.id, {"kept": "yes"})
+
+    with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
+        fork = conversation_store.fork_conversation(
+            source.id, up_to_response_id=up_to_response_id, carry_history_into_native=True
+        )
+
+    max_scans = [s for s in statements if "max(conversation_items.position)" in s]
+    assert len([s for s in max_scans if "response_id" not in s]) == tail_scans
+    assert len(conversation_store.list_items(fork.id).data) == (4 if truncated else 6)
 
 
 @pytest.mark.parametrize("up_to_response_id", [None, "resp_001", "resp_002"])
@@ -8937,7 +9555,8 @@ def test_fork_retry_reuses_prepared_ids_and_encoded_payloads(
 
     fork = store.fork_conversation(source.id)
 
-    assert retrying_ap_maker.attempts == 2
+    # The item chunk fails once and is retried, then the conversation row publishes.
+    assert retrying_ap_maker.attempts == 3
     # Copied payloads reuse the source's stored encoding verbatim (only
     # compaction payloads re-encode, and this source has none), so a retry
     # replays SQL alone: zero decode/encode hook calls on either attempt.

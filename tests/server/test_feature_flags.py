@@ -675,6 +675,8 @@ def test_import_gates_are_off_outside_a_server_and_follow_the_serving_provider()
         Feature.IMPORT_PROGRESS: feature_flags.import_progress_enabled,
         Feature.IMPORT_CONCURRENT_SAVES: feature_flags.import_concurrent_saves_enabled,
         Feature.IMPORT_SKIP_KNOWN: feature_flags.import_skip_known_enabled,
+        # Not an import gate, but read live with the same off-by-default contract.
+        Feature.BOUNDED_FORK_COPY: feature_flags.bounded_fork_copy_enabled,
     }
     definitions = {definition.feature: definition for definition in FEATURE_DEFINITIONS}
     for feature in gates:

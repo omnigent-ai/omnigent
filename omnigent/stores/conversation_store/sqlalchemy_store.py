@@ -84,6 +84,7 @@ from omnigent.db.utils import (
     _supports_fts5,
     build_search_snippet,
     delete_fts_by_conversation_ids,
+    delete_fts_rowid_range,
     ensure_fts_table,
     extract_search_text,
     generate_conversation_id,
@@ -231,6 +232,13 @@ _DELETE_LABEL_BATCH_SIZE = 100
 # Remembered external ids checked per call. An id past the bound is not reported present,
 # so its session is read again, which is safe.
 _MAX_EXTERNAL_ID_PROBES = 200
+# Fork copies run in bounded transactions of this many items.
+_FORK_COPY_CHUNK_SIZE = 500
+# Most items one fork reads at a single position; positions are unique in practice.
+_FORK_POSITION_TIE_LIMIT = 500
+# Set on a conversation by a delete that drains its items before its row; a fork of
+# it does not publish. Recognized here ahead of such a delete.
+_DELETING_LABEL_KEY = "omnigent.deleting"
 _FAMILY_READ_BATCH_SIZE = 10
 # Children one sub-agent label lookup statement examines, and matches one hydration reads.
 _CHILD_LABEL_WINDOW = 500
@@ -1216,6 +1224,8 @@ def _fetch_search_snippets(
 # 100 binds; SQLite's floor is 999 on pre-3.32 builds (MySQL allows 65535).
 _D1_MAX_BOUND_PARAMETERS = 100
 _SQLITE_MAX_BOUND_PARAMETERS = 999
+# Most item keys one delete takes; the dialect's bind ceiling can lower it.
+_DELETE_ITEM_CHUNK_SIZE = 500
 # Byte budget for dialects without a per-statement packet limit. MySQL reads
 # the connection's actual max_allowed_packet instead (see
 # _bulk_insert_budget_bytes).
@@ -1240,12 +1250,21 @@ def _bulk_insert_max_rows(dialect_name: str, column_count: int) -> int:
     :param column_count: Number of physical columns each row binds.
     :returns: Rows per statement, at least 1.
     """
-    max_parameters = (
+    return max(1, _max_bound_parameters(dialect_name) // column_count)
+
+
+def _max_bound_parameters(dialect_name: str) -> int:
+    """Bind parameters one statement may carry on *dialect_name*."""
+    return (
         _D1_MAX_BOUND_PARAMETERS
         if dialect_name == "cloudflare_d1"
         else _SQLITE_MAX_BOUND_PARAMETERS
     )
-    return max(1, max_parameters // column_count)
+
+
+def _item_key_batch_size(dialect_name: str) -> int:
+    """Item keys per delete: two binds per ``(id, created_at)`` plus two scope binds."""
+    return max(1, min(_DELETE_ITEM_CHUNK_SIZE, (_max_bound_parameters(dialect_name) - 2) // 2))
 
 
 def _bulk_insert_budget_bytes(session: Session, dialect_name: str) -> int:
@@ -1306,10 +1325,9 @@ def _bulk_insert_conversation_items(session: Session, rows: list[dict[str, Any]]
     :func:`_bulk_insert_max_rows` and :func:`_bulk_insert_budget_bytes`),
     with each row's contribution estimated conservatively
     (:func:`_estimated_row_bytes`); a row larger than the byte budget goes
-    in a statement of its own. The whole copy rides the caller's single
-    fork transaction.
+    in a statement of its own. The rows ride the caller's transaction.
 
-    :param session: Active SQLAlchemy session (one fork transaction).
+    :param session: Active SQLAlchemy session (one fork copy chunk).
     :param rows: Pre-built item value dicts keyed by mapped table column.
         An unknown key fails statement compilation loudly instead of being
         silently dropped.
@@ -8905,8 +8923,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         """
         Deep-copy a conversation and its items into a new conversation.
 
-        Reads the source conversation and all its items in one
-        transaction, creates a new top-level ``SqlConversation``
+        Reads the source conversation, then copies its items in bounded
+        keyset chunks that stay invisible until the new top-level
+        ``SqlConversation`` row publishes the fork. Creates it
         (``kind="default"``, ``parent_conversation_id=None``)
         with the source's ``reasoning_effort``,
         ``terminal_launch_args``, and (unless overridden)
@@ -9135,6 +9154,10 @@ class SqlAlchemyConversationStore(ConversationStore):
         ``conversation_id``. The public method generates a fresh id; this seam
         lets a subclass inject one (MAS's WHS-homed store injects the WHS node id
         so a forked session keeps a single identity across storage backends)."""
+        from omnigent.server.feature_flags import bounded_fork_copy_enabled
+
+        # Paging adds reads and commits per page, so it waits for its own gate.
+        bounded_copy = bounded_fork_copy_enabled()
         now = now_epoch()
         new_conv_id = conversation_id
         creating_clone = cloned_agent_bundle_location is not None
@@ -9229,6 +9252,14 @@ class SqlAlchemyConversationStore(ConversationStore):
                 "session_overrides": fork_overrides,
             }
 
+            def max_source_position(read_sess: Session) -> int | None:
+                return read_sess.execute(
+                    select(func.max(SqlConversationItem.position)).where(
+                        SqlConversationItem.workspace_id == current_workspace_id(),
+                        SqlConversationItem.conversation_id == source_conversation_id,
+                    )
+                ).scalar_one()
+
             # Resolve the truncation cutoff: the position of the LAST item
             # of the selected response, so the fork never ends mid-turn.
             # When the selected response is also the conversation's last
@@ -9251,13 +9282,11 @@ class SqlAlchemyConversationStore(ConversationStore):
                         f"response not found in conversation "
                         f"{source_conversation_id!r}: {up_to_response_id!r}"
                     )
-                last_position = session.execute(
-                    select(func.max(SqlConversationItem.position)).where(
-                        SqlConversationItem.workspace_id == current_workspace_id(),
-                        SqlConversationItem.conversation_id == source_conversation_id,
-                    )
-                ).scalar_one()
-                truncated = cutoff_position < last_position
+                # Positions stay below the allocator, so a cutoff at its last slot
+                # copies everything; otherwise a deleted tail may leave a gap.
+                if source.next_position is None or cutoff_position < source.next_position - 1:
+                    last_position = max_source_position(session)
+                    truncated = last_position is not None and cutoff_position < last_position
             if before_item_id is not None:
                 if up_to_response_id is not None:
                     raise ValueError("up_to_response_id and before_item_id are mutually exclusive")
@@ -9280,244 +9309,21 @@ class SqlAlchemyConversationStore(ConversationStore):
                     raise ValueError("copy_items=False excludes a history cutoff")
                 truncated = True
 
-            # Copy items ordered by position so the fork preserves
-            # the original chronological order.
-            items_query = (
-                select(SqlConversationItem)
-                .where(
-                    SqlConversationItem.workspace_id == current_workspace_id(),
-                    SqlConversationItem.conversation_id == source_conversation_id,
-                    SqlConversationItem.response_id != PENDING_INPUT_RESPONSE_ID,
+            # Copy through the tail as of now, so items appended while the chunks
+            # copy stay with the source.
+            copy_through = cutoff_position
+            if copy_items and copy_through is None and bounded_copy:
+                copy_through = (
+                    source.next_position - 1
+                    if source.next_position is not None
+                    else max_source_position(session)
                 )
-                .order_by(SqlConversationItem.position.asc())
-            )
-            if cutoff_position is not None:
-                items_query = items_query.where(SqlConversationItem.position <= cutoff_position)
-            if session.get_bind().dialect.driver == "mysqldb":
-                # mysqlclient's buffered cursor keeps the whole native result while it
-                # builds the rows, about doubling a long history's peak memory; streamed,
-                # the read peaks at the rows' own size. PyMySQL builds rows as it reads,
-                # so it keeps its default cursor.
-                items_query = items_query.execution_options(stream_results=True)
-            source_items = session.execute(items_query).scalars().all() if copy_items else []
             # The fork carries the journal its history wrote: all of it, or for a
             # truncated fork what was written by its last copied item. A side chat
             # is about the session, not a continuation, so it starts with none, as
             # does a fork whose caller leaves the journal behind.
             copy_journal = copy_journal and copy_items and side_chat_parent_id is None
             journal_through: list[str] | None = [] if cutoff_position is not None else None
-            remapped_journal_data: dict[int, str] = {}
-            if copy_journal:
-                marker_positions = [
-                    pos
-                    for pos, item in enumerate(source_items)
-                    if decode_item_type(item.type) == "resource_event"
-                    and item.response_id.startswith("journal_")
-                ]
-                decoded_markers = (
-                    self._decode_item_data_batch(
-                        [source_items[pos].data for pos in marker_positions]
-                    )
-                    if marker_positions
-                    else []
-                )
-                changed_positions: list[int] = []
-                changed_markers: list[str] = []
-                for pos, payload in zip(marker_positions, decoded_markers, strict=True):
-                    data = json.loads(payload)
-                    resource = data.get("resource")
-                    if data.get("resource_type") != "journal" or not isinstance(resource, dict):
-                        continue
-                    entry_id = resource.get("entry_id")
-                    if not isinstance(entry_id, str):
-                        continue
-                    try:
-                        entry_id = uuid_to_bytes(entry_id).hex()
-                    except ValueError:
-                        continue
-                    if journal_through is not None:
-                        journal_through.append(entry_id)
-                    resource["entry_id"] = fork_journal_entry_id(new_conv_id, entry_id)
-                    if data.get("resource_id") == entry_id:
-                        data["resource_id"] = resource["entry_id"]
-                    changed_positions.append(pos)
-                    changed_markers.append(json.dumps(data))
-                if changed_markers:
-                    remapped_journal_data = dict(
-                        zip(
-                            changed_positions,
-                            self._encode_item_data_batch(changed_markers),
-                            strict=True,
-                        )
-                    )
-                if journal_through == []:
-                    copy_journal = False
-
-            # Compaction cursors refer to item IDs. Since every copied item gets
-            # a fresh ID, build the complete mapping before copying any payloads
-            # so compaction records can point at the fork's boundary item.
-            copy_prefix = (
-                new_conv_id[:SIDE_CHAT_COPY_ID_PREFIX_LEN]
-                if side_chat_parent_id is not None
-                else ""
-            )
-            copied_item_ids = {
-                src_item.id: copy_prefix
-                + generate_item_id(decode_item_type(src_item.type))[len(copy_prefix) :]
-                for src_item in source_items
-            }
-
-            # A fork binds its own workspace. Keep the source diagnosis as a
-            # historical notice, preserving item order and compaction cursors.
-            error_positions = [
-                pos
-                for pos, item in enumerate(source_items)
-                if decode_item_type(item.type) == "error"
-            ]
-            remapped_error_data: dict[int, str] = {}
-            remapped_error_search_text: dict[int, str | None] = {}
-            if error_positions:
-                decoded_errors = self._decode_item_data_batch(
-                    [source_items[pos].data for pos in error_positions]
-                )
-                changed_positions: list[int] = []
-                changed_errors: list[str] = []
-                for pos, payload in zip(error_positions, decoded_errors, strict=True):
-                    error_data = json.loads(payload)
-                    if error_data.get("code") != ErrorCode.WORKSPACE_MISSING:
-                        continue
-                    error_data.update(
-                        code="source_workspace_missing",
-                        level="info",
-                        title="The original session’s workspace was unavailable.",
-                        cause=None,
-                        remediation=None,
-                    )
-                    changed_positions.append(pos)
-                    changed_errors.append(json.dumps(error_data))
-                    remapped_error_search_text[pos] = self._item_search_text(
-                        NewConversationItem(
-                            type="error",
-                            response_id=source_items[pos].response_id,
-                            data=parse_item_data("error", error_data),
-                        )
-                    )
-                if changed_errors:
-                    remapped_error_data = dict(
-                        zip(
-                            changed_positions,
-                            self._encode_item_data_batch(changed_errors),
-                            strict=True,
-                        )
-                    )
-            # Payload rewrites use batch codecs before the insert transaction;
-            # a CockroachDB retry repeats SQL only. Unchanged payloads reuse
-            # their stored encoding, avoiding per-item codec round-trips.
-            compaction_positions = [
-                pos
-                for pos, src_item in enumerate(source_items)
-                if decode_item_type(src_item.type) == "compaction"
-            ]
-            remapped_compaction_data: dict[int, str] = {}
-            if compaction_positions:
-                decoded_compactions = self._decode_item_data_batch(
-                    [source_items[pos].data for pos in compaction_positions]
-                )
-                remapped: list[str] = []
-                for decoded_data in decoded_compactions:
-                    compaction_data = json.loads(decoded_data)
-                    boundary_id = compaction_data.get("last_item_id")
-                    mapped_boundary_id = copied_item_ids.get(boundary_id)
-                    if mapped_boundary_id is not None:
-                        compaction_data["last_item_id"] = mapped_boundary_id
-                    # Replay snapshots own attachment references just like message rows.
-                    if file_id_map:
-                        for message in compaction_data.get("compacted_messages") or []:
-                            if isinstance(message, dict):
-                                _remap_item_file_references(message, file_id_map, new_conv_id)
-                    remapped.append(json.dumps(compaction_data))
-                remapped_compaction_data = dict(
-                    zip(
-                        compaction_positions,
-                        self._encode_item_data_batch(remapped),
-                        strict=True,
-                    )
-                )
-
-            # Copied items reference session-scoped files by file_id
-            # (message attachment blocks, file resource events) that the
-            # fork does not own. When the caller copied those files into
-            # the fork, rewrite the references to the fork's own copies.
-            remapped_file_data: dict[int, str] = {}
-            if file_id_map:
-                file_ref_positions = [
-                    pos
-                    for pos, src_item in enumerate(source_items)
-                    if decode_item_type(src_item.type) in ("message", "resource_event")
-                ]
-                if file_ref_positions:
-                    decoded_payloads = self._decode_item_data_batch(
-                        [source_items[pos].data for pos in file_ref_positions]
-                    )
-                    changed_positions: list[int] = []
-                    changed_payloads: list[str] = []
-                    for ref_pos, decoded_payload in zip(
-                        file_ref_positions, decoded_payloads, strict=True
-                    ):
-                        item_data = json.loads(decoded_payload)
-                        if _remap_item_file_references(item_data, file_id_map, new_conv_id):
-                            changed_positions.append(ref_pos)
-                            changed_payloads.append(json.dumps(item_data))
-                    if changed_payloads:
-                        remapped_file_data = dict(
-                            zip(
-                                changed_positions,
-                                self._encode_item_data_batch(changed_payloads),
-                                strict=True,
-                            )
-                        )
-
-            prepared_item_rows: list[dict[str, Any]] = []
-            fts_rows: list[tuple[str, str, str]] = []
-            for pos, src_item in enumerate(source_items):
-                # Rewrite referenced IDs and historical workspace notices;
-                # other payloads are copied verbatim.
-                new_item_id = copied_item_ids[src_item.id]
-                search_text = remapped_error_search_text.get(pos, src_item.search_text)
-                # Forked items keep the source item's original timestamp
-                # (#6924); only the conversation row itself is stamped `now`.
-                prepared_item_rows.append(
-                    {
-                        "id": new_item_id,
-                        # Complete primary keys let the copies ride multi-row
-                        # INSERTs (see _bulk_insert_conversation_items).
-                        "workspace_id": src_item.workspace_id,
-                        "conversation_id": new_conv_id,
-                        "response_id": src_item.response_id,
-                        "created_at": src_item.created_at,
-                        "status": src_item.status,
-                        "position": pos,
-                        "type": src_item.type,
-                        "data": remapped_compaction_data.get(
-                            pos,
-                            remapped_file_data.get(
-                                pos,
-                                remapped_journal_data.get(
-                                    pos, remapped_error_data.get(pos, src_item.data)
-                                ),
-                            ),
-                        ),
-                        "search_text": search_text,
-                        "created_by": src_item.created_by,
-                    }
-                )
-                fts_rows.append((new_item_id, new_conv_id, search_text or ""))
-
-            # The clone copied len(source_items) items at dense positions
-            # 0..N-1, so its position allocator starts at N. Seed it from the
-            # snapshot (not the source row's counter) so the fork is correct
-            # even when the source predates the counter.
-            new_conv_values["next_position"] = len(source_items)
 
             # Cloned agent: the row itself is written to the Omnigent DB after
             # the AP session commits (see the block below the with-statement);
@@ -9656,32 +9462,449 @@ class SqlAlchemyConversationStore(ConversationStore):
             if extra_labels:
                 fork_labels.update(extra_labels)
 
-        def insert_ap(session: Session) -> SqlConversation:
+        copy_prefix = (
+            new_conv_id[:SIDE_CHAT_COPY_ID_PREFIX_LEN] if side_chat_parent_id is not None else ""
+        )
+        copied_item_ids: dict[str, str] = {}
+
+        def new_copy_item_id(encoded_type: int) -> str:
+            return (
+                copy_prefix + generate_item_id(decode_item_type(encoded_type))[len(copy_prefix) :]
+            )
+
+        def reserve_later_item_id(
+            read_sess: Session, item_id: str, chunk_last: SqlConversationItem
+        ) -> str | None:
+            """Map an item this copy has not reached yet; ``None`` if it is not copied."""
+            # A whole-history copy has already mapped every item it copies.
+            if not bounded_copy or copy_through is None:
+                return None
+            try:
+                uuid_to_bytes(item_id)
+            except ValueError:
+                return None
+            row = read_sess.execute(
+                select(
+                    SqlConversationItem.type,
+                    SqlConversationItem.position,
+                    SqlConversationItem.response_id,
+                )
+                .where(
+                    SqlConversationItem.workspace_id == current_workspace_id(),
+                    SqlConversationItem.conversation_id == source_conversation_id,
+                    SqlConversationItem.id == item_id,
+                )
+                # created_at completes the key, so bound the match explicitly.
+                .limit(1)
+            ).first()
             if (
+                row is None
+                or row.response_id == PENDING_INPUT_RESPONSE_ID
+                or row.position > copy_through
+                or (row.position, item_id) <= (chunk_last.position, chunk_last.id)
+            ):
+                return None
+            copied_item_ids[item_id] = new_copy_item_id(row.type)
+            return copied_item_ids[item_id]
+
+        def prepare_chunk(
+            read_sess: Session, source_items: Sequence[SqlConversationItem], first_position: int
+        ) -> tuple[list[dict[str, Any]], list[tuple[str, str, str]]]:
+            """Build one chunk's copies; ``first_position`` is the fork position of its first."""
+            remapped_journal_data: dict[int, str] = {}
+            if copy_journal:
+                marker_positions = [
+                    pos
+                    for pos, item in enumerate(source_items)
+                    if decode_item_type(item.type) == "resource_event"
+                    and item.response_id.startswith("journal_")
+                ]
+                decoded_markers = (
+                    self._decode_item_data_batch(
+                        [source_items[pos].data for pos in marker_positions]
+                    )
+                    if marker_positions
+                    else []
+                )
+                changed_positions: list[int] = []
+                changed_markers: list[str] = []
+                for pos, payload in zip(marker_positions, decoded_markers, strict=True):
+                    data = json.loads(payload)
+                    resource = data.get("resource")
+                    if data.get("resource_type") != "journal" or not isinstance(resource, dict):
+                        continue
+                    entry_id = resource.get("entry_id")
+                    if not isinstance(entry_id, str):
+                        continue
+                    try:
+                        entry_id = uuid_to_bytes(entry_id).hex()
+                    except ValueError:
+                        continue
+                    if journal_through is not None:
+                        journal_through.append(entry_id)
+                    resource["entry_id"] = fork_journal_entry_id(new_conv_id, entry_id)
+                    if data.get("resource_id") == entry_id:
+                        data["resource_id"] = resource["entry_id"]
+                    changed_positions.append(pos)
+                    changed_markers.append(json.dumps(data))
+                if changed_markers:
+                    remapped_journal_data = dict(
+                        zip(
+                            changed_positions,
+                            self._encode_item_data_batch(changed_markers),
+                            strict=True,
+                        )
+                    )
+
+            # Compaction cursors refer to item IDs. Every copied item gets a fresh
+            # ID, mapped before payloads are copied so a compaction record can
+            # point at the fork's boundary item, even one in a later chunk.
+            for src_item in source_items:
+                if src_item.id not in copied_item_ids:
+                    copied_item_ids[src_item.id] = new_copy_item_id(src_item.type)
+
+            # A fork binds its own workspace. Keep the source diagnosis as a
+            # historical notice, preserving item order and compaction cursors.
+            error_positions = [
+                pos
+                for pos, item in enumerate(source_items)
+                if decode_item_type(item.type) == "error"
+            ]
+            remapped_error_data: dict[int, str] = {}
+            remapped_error_search_text: dict[int, str | None] = {}
+            if error_positions:
+                decoded_errors = self._decode_item_data_batch(
+                    [source_items[pos].data for pos in error_positions]
+                )
+                changed_positions: list[int] = []
+                changed_errors: list[str] = []
+                for pos, payload in zip(error_positions, decoded_errors, strict=True):
+                    error_data = json.loads(payload)
+                    if error_data.get("code") != ErrorCode.WORKSPACE_MISSING:
+                        continue
+                    error_data.update(
+                        code="source_workspace_missing",
+                        level="info",
+                        title="The original session’s workspace was unavailable.",
+                        cause=None,
+                        remediation=None,
+                    )
+                    changed_positions.append(pos)
+                    changed_errors.append(json.dumps(error_data))
+                    remapped_error_search_text[pos] = self._item_search_text(
+                        NewConversationItem(
+                            type="error",
+                            response_id=source_items[pos].response_id,
+                            data=parse_item_data("error", error_data),
+                        )
+                    )
+                if changed_errors:
+                    remapped_error_data = dict(
+                        zip(
+                            changed_positions,
+                            self._encode_item_data_batch(changed_errors),
+                            strict=True,
+                        )
+                    )
+            # Payload rewrites use batch codecs before the insert transaction;
+            # a CockroachDB retry repeats SQL only. Unchanged payloads reuse
+            # their stored encoding, avoiding per-item codec round-trips.
+            compaction_positions = [
+                pos
+                for pos, src_item in enumerate(source_items)
+                if decode_item_type(src_item.type) == "compaction"
+            ]
+            remapped_compaction_data: dict[int, str] = {}
+            if compaction_positions:
+                decoded_compactions = self._decode_item_data_batch(
+                    [source_items[pos].data for pos in compaction_positions]
+                )
+                remapped: list[str] = []
+                for decoded_data in decoded_compactions:
+                    compaction_data = json.loads(decoded_data)
+                    boundary_id = compaction_data.get("last_item_id")
+                    mapped_boundary_id = copied_item_ids.get(boundary_id)
+                    if mapped_boundary_id is None and isinstance(boundary_id, str):
+                        mapped_boundary_id = reserve_later_item_id(
+                            read_sess, boundary_id, source_items[-1]
+                        )
+                    if mapped_boundary_id is not None:
+                        compaction_data["last_item_id"] = mapped_boundary_id
+                    # Replay snapshots own attachment references just like message rows.
+                    if file_id_map:
+                        for message in compaction_data.get("compacted_messages") or []:
+                            if isinstance(message, dict):
+                                _remap_item_file_references(message, file_id_map, new_conv_id)
+                    remapped.append(json.dumps(compaction_data))
+                remapped_compaction_data = dict(
+                    zip(
+                        compaction_positions,
+                        self._encode_item_data_batch(remapped),
+                        strict=True,
+                    )
+                )
+
+            # Copied items reference session-scoped files by file_id
+            # (message attachment blocks, file resource events) that the
+            # fork does not own. When the caller copied those files into
+            # the fork, rewrite the references to the fork's own copies.
+            remapped_file_data: dict[int, str] = {}
+            if file_id_map:
+                file_ref_positions = [
+                    pos
+                    for pos, src_item in enumerate(source_items)
+                    if decode_item_type(src_item.type) in ("message", "resource_event")
+                ]
+                if file_ref_positions:
+                    decoded_payloads = self._decode_item_data_batch(
+                        [source_items[pos].data for pos in file_ref_positions]
+                    )
+                    changed_positions: list[int] = []
+                    changed_payloads: list[str] = []
+                    for ref_pos, decoded_payload in zip(
+                        file_ref_positions, decoded_payloads, strict=True
+                    ):
+                        item_data = json.loads(decoded_payload)
+                        if _remap_item_file_references(item_data, file_id_map, new_conv_id):
+                            changed_positions.append(ref_pos)
+                            changed_payloads.append(json.dumps(item_data))
+                    if changed_payloads:
+                        remapped_file_data = dict(
+                            zip(
+                                changed_positions,
+                                self._encode_item_data_batch(changed_payloads),
+                                strict=True,
+                            )
+                        )
+
+            prepared_item_rows: list[dict[str, Any]] = []
+            fts_rows: list[tuple[str, str, str]] = []
+            for pos, src_item in enumerate(source_items):
+                # Rewrite referenced IDs and historical workspace notices;
+                # other payloads are copied verbatim.
+                new_item_id = copied_item_ids[src_item.id]
+                search_text = remapped_error_search_text.get(pos, src_item.search_text)
+                # Forked items keep the source item's original timestamp
+                # (#6924); only the conversation row itself is stamped `now`.
+                prepared_item_rows.append(
+                    {
+                        "id": new_item_id,
+                        # Complete primary keys let the copies ride multi-row
+                        # INSERTs (see _bulk_insert_conversation_items).
+                        "workspace_id": src_item.workspace_id,
+                        "conversation_id": new_conv_id,
+                        "response_id": src_item.response_id,
+                        "created_at": src_item.created_at,
+                        "status": src_item.status,
+                        "position": first_position + pos,
+                        "type": src_item.type,
+                        "data": remapped_compaction_data.get(
+                            pos,
+                            remapped_file_data.get(
+                                pos,
+                                remapped_journal_data.get(
+                                    pos, remapped_error_data.get(pos, src_item.data)
+                                ),
+                            ),
+                        ),
+                        "search_text": search_text,
+                        "created_by": src_item.created_by,
+                    }
+                )
+                fts_rows.append((new_item_id, new_conv_id, search_text or ""))
+            return prepared_item_rows, fts_rows
+
+        def insert_ap(session: Session) -> SqlConversation:
+            new_conv = SqlConversation(**new_conv_values)
+            session.add(new_conv)
+            if whole_copy_rows:
+                # Flush the parent conversation before the item copies so the
+                # parent-before-items write order holds regardless of autoflush.
+                session.flush()
+                insert_item_chunk(session, whole_copy_rows, whole_copy_fts_rows)
+            # Checked after the copy, so the source stays locked only until this commits.
+            if (
+                # Locked, so the source's delete cannot remove it and its marker
+                # between these two reads.
                 session.get(
                     SqlConversation,
                     (current_workspace_id(), source_conversation_id),
+                    with_for_update=self._supports_for_update,
                 )
                 is None
+                # A delete that started may have removed items this copy needed. The
+                # locking read also holds back a delete's marker until this commits.
+                or session.get(
+                    SqlConversationLabel,
+                    (current_workspace_id(), source_conversation_id, _DELETING_LABEL_KEY),
+                    with_for_update=self._supports_for_update,
+                )
+                is not None
             ):
                 raise LookupError(f"conversation not found: {source_conversation_id!r}")
-            new_conv = SqlConversation(**new_conv_values)
-            session.add(new_conv)
-            # Flush the parent conversation before the item copies so the
-            # parent-before-items write order holds regardless of autoflush.
-            session.flush()
-            # Explicit multi-row INSERTs avoid comment-sensitive MySQL
-            # executemany rewriting (see _bulk_insert_conversation_items).
-            _bulk_insert_conversation_items(session, prepared_item_rows)
-            insert_fts_bulk(session, fts_rows)
             if fork_labels:
                 _upsert_labels(session, new_conv_id, fork_labels, now)
+            # Every statement has run; a failure from here on may follow a commit.
+            session.flush()
+            publish_reached_commit[0] = True
             return new_conv
 
-        # Journal rows are invisible until the conversation is published. A failed
-        # batch must not expose a fork with only part of its plan history.
+        # Set once the publish has only its commit left, so a later failure is uncertain.
+        publish_reached_commit = [False]
+
+        # Off, the whole history rides the publish transaction, as before.
+        whole_copy_rows: list[dict[str, Any]] = []
+        whole_copy_fts_rows: list[tuple[str, str, str]] = []
+
+        def copy_items_whole() -> int:
+            """Read the whole history in one read and prepare it for the publish."""
+            if not copy_items:
+                return 0
+            with self._conv_session("read_fork_source_items") as read_sess:
+                source_items = (
+                    read_sess.execute(
+                        source_items_query(read_sess).order_by(SqlConversationItem.position)
+                    )
+                    .scalars()
+                    .all()
+                )
+                rows, fts_rows = prepare_chunk(read_sess, source_items, 0)
+            whole_copy_rows.extend(rows)
+            whole_copy_fts_rows.extend(fts_rows)
+            return len(source_items)
+
+        # Exactly what this attempt staged, so cleanup never touches another writer's rows.
+        staged_item_keys: list[list[tuple[str, int]]] = []
+        staged_search_ranges: list[tuple[int, int]] = []
+
+        def insert_item_chunk(
+            session: Session,
+            item_rows: list[dict[str, Any]],
+            chunk_fts_rows: list[tuple[str, str, str]],
+        ) -> list[tuple[int, int]]:
+            # Explicit multi-row INSERTs avoid comment-sensitive MySQL
+            # executemany rewriting (see _bulk_insert_conversation_items).
+            _bulk_insert_conversation_items(session, item_rows)
+            return insert_fts_bulk(session, chunk_fts_rows)
+
+        def source_items_query(read_sess: Session) -> Select[tuple[SqlConversationItem]]:
+            query = select(SqlConversationItem).where(
+                SqlConversationItem.workspace_id == current_workspace_id(),
+                SqlConversationItem.conversation_id == source_conversation_id,
+                SqlConversationItem.response_id != PENDING_INPUT_RESPONSE_ID,
+            )
+            if copy_through is not None:
+                query = query.where(SqlConversationItem.position <= copy_through)
+            if read_sess.get_bind().dialect.driver == "mysqldb":
+                # mysqlclient's buffered cursor holds the whole native result while it
+                # builds the rows; streamed, a read peaks at its own size.
+                query = query.execution_options(stream_results=True)
+            return query
+
+        def read_source_chunk(
+            read_sess: Session, after: int | None
+        ) -> tuple[list[SqlConversationItem], int | None]:
+            """Read whole positions after *after*; return them and the last full position."""
+            dialect_name = read_sess.get_bind().dialect.name
+            page_query = source_items_query(read_sess)
+            if after is not None:
+                page_query = page_query.where(
+                    keyset_after(dialect_name, (SqlConversationItem.position,), (after,))
+                )
+            # ix_conversation_items_conversation_id_position serves position order; it
+            # has no id, so a chunk never splits a position and ties sort in memory.
+            page = (
+                read_sess.execute(
+                    page_query.order_by(SqlConversationItem.position).limit(_FORK_COPY_CHUNK_SIZE)
+                )
+                .scalars()
+                .all()
+            )
+            if len(page) < _FORK_COPY_CHUNK_SIZE:
+                return sorted(page, key=lambda item: (item.position, item.id)), None
+            last_position = page[-1].position
+            # Complete keys only: the page usually holds the whole position already, so
+            # no payload is read twice; only ties the page missed are fetched.
+            tied_keys = read_sess.execute(
+                select(SqlConversationItem.id, SqlConversationItem.created_at)
+                .where(
+                    SqlConversationItem.workspace_id == current_workspace_id(),
+                    SqlConversationItem.conversation_id == source_conversation_id,
+                    SqlConversationItem.response_id != PENDING_INPUT_RESPONSE_ID,
+                    SqlConversationItem.position == last_position,
+                )
+                .limit(_FORK_POSITION_TIE_LIMIT + 1)
+            ).all()
+            if len(tied_keys) > _FORK_POSITION_TIE_LIMIT:
+                raise ValueError(
+                    f"more than {_FORK_POSITION_TIE_LIMIT} items of conversation "
+                    f"{source_conversation_id!r} share position {last_position}"
+                )
+            items = list(page)
+            in_page = {(item.id, item.created_at) for item in page}
+            missing = sorted(tuple(key) for key in tied_keys if tuple(key) not in in_page)
+            # Full primary keys, two binds each, within the bind ceiling and 500 keys.
+            key_batch = min(400, (_max_bound_parameters(dialect_name) - 8) // 2)
+            for missing_keys in batched(missing, key_batch):
+                items.extend(
+                    read_sess.execute(
+                        source_items_query(read_sess).where(
+                            tuple_(SqlConversationItem.id, SqlConversationItem.created_at).in_(
+                                missing_keys
+                            )
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+            return sorted(items, key=lambda item: (item.position, item.id)), last_position
+
+        def copy_items_in_chunks() -> int:
+            """Stage the copied items in bounded transactions and return how many."""
+            copied_count = 0
+            after: int | None = None
+            while copy_through is not None:
+                with self._conv_session("read_fork_source_items") as read_sess:
+                    source_items, next_after = read_source_chunk(read_sess, after)
+                    if not source_items:
+                        break
+                    item_rows, chunk_fts_rows = prepare_chunk(
+                        read_sess, source_items, copied_count
+                    )
+                # Recorded before the commit: a commit that succeeds and then reports a
+                # failure still leaves these rows for cleanup to find.
+                staged_item_keys.append([(row["id"], row["created_at"]) for row in item_rows])
+
+                def stage_chunk(
+                    session: Session,
+                    rows: list[dict[str, Any]] = item_rows,
+                    fts: list[tuple[str, str, str]] = chunk_fts_rows,
+                ) -> None:
+                    # Each attempt's ranges; a rolled-back attempt's match nothing
+                    # under this conversation id.
+                    staged_search_ranges.extend(insert_item_chunk(session, rows, fts))
+
+                run_write_transaction(
+                    self._conv_session_immediate, "insert_fork_item_chunk", stage_chunk
+                )
+                copied_count += len(source_items)
+                if next_after is None:
+                    break
+                after = next_after
+            return copied_count
+
+        # Items and journal rows are staged in bounded transactions and stay invisible
+        # until the conversation row publishes the fork; a failure discards them, so no
+        # fork appears with only part of its history.
         reserve_fork_journal(self._session_immediate, new_conv_id)
         try:
+            # The clone copies its items at dense positions 0..N-1, so its position
+            # allocator starts at N, not at the source row's counter.
+            new_conv_values["next_position"] = (
+                copy_items_in_chunks() if bounded_copy else copy_items_whole()
+            )
+            if journal_through == []:
+                copy_journal = False
             if copy_journal:
                 copy_journal_for_fork(
                     self._session_immediate,
@@ -9695,7 +9918,18 @@ class SqlAlchemyConversationStore(ConversationStore):
                 insert_ap,
             )
         except BaseException:
-            discard_fork_journal(self._session_immediate, new_conv_id)
+            if publish_reached_commit[0] and not self._fork_publication_rolled_back(new_conv_id):
+                # The publish may have committed; its rows belong to the fork now.
+                _logger.warning("Kept the copy of fork %s after an uncertain publish", new_conv_id)
+                raise
+            try:
+                self._discard_fork_items(new_conv_id, staged_item_keys, staged_search_ranges)
+            except Exception:
+                # The journal reservation stays, so no later fork reuses this id and
+                # adopts the hidden rows.
+                _logger.exception("Failed to discard the partial copy of fork %s", new_conv_id)
+            else:
+                discard_fork_journal(self._session_immediate, new_conv_id)
             raise
 
         # Write fork metadata (and cloned agent if any) to the Omnigent DB.
@@ -10179,6 +10413,56 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
 
         return True
+
+    def _discard_fork_items(
+        self,
+        fork_id: str,
+        item_key_pages: Sequence[Sequence[tuple[str, int]]],
+        search_ranges: Sequence[tuple[int, int]],
+    ) -> None:
+        """Remove the rows an unpublished fork staged, one bounded transaction per chunk.
+
+        Deletes by the staged primary keys and search rowids, so a conversation
+        another writer created under the same id keeps its own rows.
+        """
+
+        def delete_items(session: Session, keys: tuple[tuple[str, int], ...]) -> None:
+            session.execute(
+                delete(SqlConversationItem).where(
+                    SqlConversationItem.workspace_id == current_workspace_id(),
+                    SqlConversationItem.conversation_id == fork_id,
+                    tuple_(SqlConversationItem.id, SqlConversationItem.created_at).in_(keys),
+                )
+            )
+
+        # Primary-key order within the fixed workspace and conversation: (id, created_at),
+        # sorted per staged page so each sort stays bounded.
+        batch_size = _item_key_batch_size(self._conv_engine.dialect.name)
+        for keys in (
+            batch for page in item_key_pages for batch in batched(sorted(page), batch_size)
+        ):
+            run_write_transaction(
+                self._conv_session_immediate,
+                "discard_fork_item_chunk",
+                lambda session, batch=keys: delete_items(session, batch),
+            )
+        for search_range in search_ranges:
+            run_write_transaction(
+                self._conv_session_immediate,
+                "discard_fork_search_rows",
+                lambda session, rowids=search_range: delete_fts_rowid_range(
+                    session, fork_id, rowids
+                ),
+            )
+
+    def _fork_publication_rolled_back(self, fork_id: str) -> bool:
+        """Whether a failed publish definitely left no conversation row for *fork_id*."""
+        try:
+            with self._conv_session("check_fork_publication") as session:
+                return session.get(SqlConversation, (current_workspace_id(), fork_id)) is None
+        except Exception:  # an unreadable outcome must not authorize deleting the copy
+            _logger.warning("Couldn't read fork %s's publication", fork_id, exc_info=True)
+            return False
 
     def _delete_session_journals(self, conversation_ids: list[str]) -> None:
         """Delete journals in bounded transactions.
