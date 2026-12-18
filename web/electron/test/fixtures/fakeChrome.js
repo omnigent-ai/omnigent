@@ -29,7 +29,7 @@ if (config.record) {
   const entries = readRecord();
   const userDataDir = process.argv.find((arg) => arg.startsWith("--user-data-dir="))?.slice(16);
   // What the profile held when this Chrome started, e.g. whether a reset had deleted it yet.
-  let profileEntries = [];
+  let profileEntries;
   try {
     profileEntries = userDataDir ? fs.readdirSync(userDataDir) : [];
   } catch {
