@@ -280,6 +280,58 @@ describe("Space page", () => {
     expect(opened.searchParams.get("prompt")).toMatch(/Watch our checkout error rate$/);
   });
 
+  describe("a Resume and an Open that overlap", () => {
+    const draft = spaceFixture({
+      id: "watch",
+      name: "Checkout watch",
+      published_revision: null,
+      draft: { description: "Watch our checkout error rate" },
+    });
+    let answerDraft: (space: typeof draft) => void = () => {};
+    let answerSession: (sessionId: string) => void = () => {};
+    beforeEach(() => {
+      vi.mocked(listSpaces).mockResolvedValue([BOARD, draft]);
+      vi.mocked(getSpace).mockReturnValue(
+        new Promise((resolve) => {
+          answerDraft = resolve;
+        }),
+      );
+      vi.mocked(getSpaceSession).mockReturnValue(
+        new Promise<string>((resolve) => {
+          answerSession = resolve;
+        }),
+      );
+      vi.mocked(linkSpaceToSession).mockResolvedValue([]);
+    });
+    const location = () => screen.getByLabelText("location");
+
+    it("opens the space when it was clicked after Resume, whichever answers first", async () => {
+      renderWithSpaces(<SpaceListPage />, { path: "/space" });
+      fireEvent.click(
+        await screen.findByRole("button", { name: "Resume building Checkout watch" }),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Open Launch board" }));
+      await waitFor(() => expect(getSpaceSession).toHaveBeenCalledWith("board"));
+      await act(async () => answerDraft(draft));
+      expect(location()).toHaveTextContent(/^\/space$/);
+      act(() => answerSession("session-board"));
+      await waitFor(() => expect(location()).toHaveTextContent("/c/session-board?space=board"));
+    });
+
+    it("resumes the build when Resume was clicked after the space", async () => {
+      renderWithSpaces(<SpaceListPage />, { path: "/space" });
+      fireEvent.click(await screen.findByRole("button", { name: "Open Launch board" }));
+      await waitFor(() => expect(getSpaceSession).toHaveBeenCalledWith("board"));
+      fireEvent.click(screen.getByRole("button", { name: "Resume building Checkout watch" }));
+      // The space's spinner gives way to the newer action at once.
+      expect(screen.queryByTestId("space-row-opening")).toBeNull();
+      await act(async () => answerSession("session-board"));
+      expect(location()).toHaveTextContent(/^\/space$/);
+      act(() => answerDraft(draft));
+      await waitFor(() => expect(location()).toHaveTextContent("space_start=watch"));
+    });
+  });
+
   it("doesn't reopen a draft the server says a session has already started", async () => {
     const listed = spaceFixture({
       id: "watch",

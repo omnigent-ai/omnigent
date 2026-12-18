@@ -1,7 +1,14 @@
 // Opens a space from the Spaces menu without leaving the page first. The page stays while the
 // space's session is looked up, then the session opens with the space loading in its own place:
 // the side panel, or the full-screen space area. A link page would cover the whole content area.
-import { type MouseEvent, useCallback, useContext, useEffect, useRef, useState } from "react";
+import {
+  type MouseEvent,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useSyncExternalStore,
+} from "react";
 import { useQueryClient } from "@tanstack/react-query";
 
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
@@ -14,8 +21,36 @@ import { startSpaceOpen } from "./openSpace";
 import { IN_APP_SPACE_OPEN, appPathFromUrl } from "./spaceNavigation";
 import { ensureSpace } from "./spaceQueries";
 
-// The latest open, across every row and list: starting one leaves any earlier one behind.
+// The latest open, across every row and list: starting one, or another action that moves the
+// page, leaves any earlier one behind. Its space shows a spinner until it opens or gives way.
 let latestOpen = 0;
+let openingSpace: { token: number; spaceId: string } | null = null;
+const openingListeners = new Set<() => void>();
+const startListeners = new Set<() => void>();
+
+function setOpeningSpace(next: { token: number; spaceId: string } | null): void {
+  openingSpace = next;
+  for (const listener of openingListeners) listener();
+}
+
+function subscribeOpening(listener: () => void): () => void {
+  openingListeners.add(listener);
+  return () => openingListeners.delete(listener);
+}
+
+const openingSpaceId = () => openingSpace?.spaceId ?? null;
+
+/** Leaves any open still under way behind, for another action that moves the page. */
+export function supersedeSpaceOpens(): void {
+  latestOpen += 1;
+  setOpeningSpace(null);
+}
+
+/** Calls `listener` when an open starts, so another pending action can give way to it. */
+export function onSpaceOpenStart(listener: () => void): () => void {
+  startListeners.add(listener);
+  return () => startListeners.delete(listener);
+}
 
 /** Whether a click should open in place: a plain primary click, not one for a new tab. */
 export function isPlainSpaceClick(event: MouseEvent<HTMLElement>): boolean {
@@ -52,20 +87,23 @@ export function useOpenSpaceInPlace(): {
       current.current.mounted = false;
     };
   }, []);
-  const [openingId, setOpeningId] = useState<string | null>(null);
+  const openingId = useSyncExternalStore(subscribeOpening, openingSpaceId, openingSpaceId);
 
   const open = useCallback(
     (spaceOrId: Space | string) => {
       const spaceId = typeof spaceOrId === "string" ? spaceOrId : spaceOrId.id;
       const startedAt = current.current.locationKey;
       const token = ++latestOpen;
+      for (const listener of startListeners) listener();
       const latest = () => token === latestOpen;
       // A viewer who went elsewhere meanwhile, or chose another space, stays with that.
       const stillHere = () =>
         latest() && current.current.mounted && current.current.locationKey === startedAt;
       const fullScreen = current.current.isMobile || spaceOpensFullScreen(spaceId);
-      setOpeningId(spaceId);
-      const settle = () => setOpeningId((id) => (id === spaceId ? null : id));
+      setOpeningSpace({ token, spaceId });
+      const settle = () => {
+        if (openingSpace?.token === token) setOpeningSpace(null);
+      };
       // Only the first move checks the page: a later one (the server naming another session)
       // replaces the page this one opened, and the open checks for itself that it still stands.
       let moved = false;
@@ -83,14 +121,16 @@ export function useOpenSpaceInPlace(): {
         ? ensureSpace(queryClient, spaceOrId)
         : Promise.resolve(spaceOrId)
       )
-        .then(
-          (space) =>
-            startSpaceOpen(space, go, {
-              fullScreen,
-              loadedRows: current.current.loadedRows,
-              queryClient,
-            }).done,
-        )
+        .then((space) => {
+          // The open also picks the space's tab beside the session, so a superseded one
+          // must not start.
+          if (!stillHere()) return undefined;
+          return startSpaceOpen(space, go, {
+            fullScreen,
+            loadedRows: current.current.loadedRows,
+            queryClient,
+          }).done;
+        })
         .catch(showFailure)
         .finally(settle);
     },

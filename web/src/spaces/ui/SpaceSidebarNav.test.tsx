@@ -19,6 +19,7 @@ import {
   noteSpaceHandoffCover,
   resetSpaceRailRequests,
   setFullScreenSpace,
+  useSpaceRailRequest,
 } from "@/lib/spaceRailTabs";
 import {
   getSpace,
@@ -26,7 +27,7 @@ import {
   getSpaceShelf,
   linkSpaceToSession,
 } from "@/spaces/api/spaceApi";
-import { openSpaceInSession } from "@/spaces/host/spaceSession";
+import { openSpaceInSession, spaceRailKey } from "@/spaces/host/spaceSession";
 import { PINNED_SPACES_COLLAPSED_STORAGE_KEY, SpaceSidebarNav } from "./SpaceSidebarNav";
 import { SPACE_SHELF_KEY, spaceSessionKey, useShowSpaceInSession } from "./spaceQueries";
 import { renderWithSpaces, SPACES_INFO, spaceFixture } from "./testUtils";
@@ -116,8 +117,11 @@ describe("Space in the sidebar", () => {
 
   describe("opens that overlap or are left behind", () => {
     const answers = new Map<string, (sessionId: string) => void>();
+    // The rows read their spaces' sessions as they mount; only lookups after that are the opens'.
+    let opening = false;
     beforeEach(() => {
       answers.clear();
+      opening = false;
       vi.mocked(getSpaceShelf).mockResolvedValue({
         pinned: [
           { id: "board", name: "Launch board" },
@@ -126,16 +130,22 @@ describe("Space in the sidebar", () => {
         hasOwned: true,
       });
       vi.mocked(getSpace).mockImplementation(async (spaceId) => spaceFixture({ id: spaceId }));
-      vi.mocked(getSpaceSession).mockImplementation(
-        (spaceId) =>
-          new Promise<string>((resolve) => {
-            answers.set(spaceId, resolve);
-          }),
+      vi.mocked(getSpaceSession).mockImplementation(async (spaceId) =>
+        opening
+          ? new Promise<string>((resolve) => {
+              answers.set(spaceId, resolve);
+            })
+          : null,
       );
       vi.mocked(linkSpaceToSession).mockResolvedValue([]);
     });
     const clickPin = async (name: string) => {
       const pinned = await screen.findByRole("list", { name: "Pinned spaces" });
+      // The rows' own reads come first.
+      await waitFor(() =>
+        expect(vi.mocked(getSpaceSession).mock.calls.length).toBeGreaterThanOrEqual(2),
+      );
+      opening = true;
       fireEvent.click(within(pinned).getByRole("link", { name }));
     };
 
@@ -156,6 +166,30 @@ describe("Space in the sidebar", () => {
       await act(async () => {});
       expect(location).toHaveTextContent("/c/session-kpi?space=kpi");
       expect(linkSpaceToSession).toHaveBeenCalledWith("kpi", "session-kpi", true, {});
+    });
+
+    it("doesn't start an open whose space answers after a newer one", async () => {
+      let answerBoard: (space: ReturnType<typeof spaceFixture>) => void = () => {};
+      vi.mocked(getSpace).mockImplementation(async (spaceId) =>
+        spaceId === "board"
+          ? new Promise((resolve) => {
+              answerBoard = resolve;
+            })
+          : spaceFixture({ id: spaceId }),
+      );
+      renderWithSpaces(<SpaceSidebarNav active={false} />, { path: "/c/another" });
+      await clickPin("Launch board");
+      await clickPin("KPI story");
+      await waitFor(() => expect(answers.has("kpi")).toBe(true));
+      await act(async () => answers.get("kpi")?.("session-kpi"));
+      const location = screen.getByLabelText("location");
+      await waitFor(() => expect(location).toHaveTextContent("/c/session-kpi?space=kpi"));
+
+      await act(async () => answerBoard(spaceFixture({ id: "board" })));
+      // The older open neither asks for its session nor picks its tab beside one.
+      expect(answers.has("board")).toBe(false);
+      expect(useSpaceRailRequest.getState().requested?.key).toBe(spaceRailKey("kpi"));
+      expect(location).toHaveTextContent("/c/session-kpi?space=kpi");
     });
 
     it("leaves a viewer who went elsewhere during the lookup there", async () => {

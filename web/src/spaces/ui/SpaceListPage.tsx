@@ -46,7 +46,7 @@ import { markSpaceSessionPending } from "@/spaces/host/spaceSession";
 import { DeleteSpaceDialog } from "./DeleteSpaceDialog";
 import { SpaceErrorNotice } from "./SpaceErrorNotice";
 import { SPACE_INTRO, SpaceStartDialog } from "./SpaceStart";
-import { useOpenSpaceInPlace } from "./useOpenSpaceInPlace";
+import { onSpaceOpenStart, supersedeSpaceOpens, useOpenSpaceInPlace } from "./useOpenSpaceInPlace";
 import { MAX_SPACE_NAME_LENGTH } from "./SpaceTemplateGallery";
 import { appPathFromUrl, spaceErrorMessage } from "./spaceNavigation";
 import {
@@ -95,6 +95,8 @@ async function resumeDraft(
   queryClient: QueryClient,
 ): Promise<void> {
   cancelPendingResume();
+  // The build it opens replaces any space still being opened from the menu.
+  supersedeSpaceOpens();
   const request = new AbortController();
   pendingResume = request;
   let current: Space;
@@ -381,8 +383,10 @@ export function SpaceListPage() {
   const spaces = useSpaces();
   // A row's space opens beside a session, which must list it before the page moves there.
   useLinkedSpacesSync();
-  // Leaving the list cancels a Resume still waiting on the server.
+  // Leaving the list, or opening a space from it or the sidebar, cancels a Resume still waiting
+  // on the server.
   useEffect(() => cancelPendingResume, []);
+  useEffect(() => onSpaceOpenStart(cancelPendingResume), []);
   const info = useServerInfo();
   // Shared with you needs something that can share with the viewer, not the grants this
   // server keeps: a deployment's own access rules can share without them.
