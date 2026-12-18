@@ -41,6 +41,8 @@ function readRatio(): number {
 }
 
 interface CanvasControls {
+  /** A conversation pane is open; the bare board keeps its header mounted, hidden. */
+  conversationOpen: boolean;
   compact: boolean;
   focused: boolean;
   closeConversation: () => void;
@@ -117,12 +119,13 @@ export function CanvasWorkspace({
   }, [navigate, searchParams]);
   const controls = useMemo(
     () => ({
+      conversationOpen: Boolean(conversationId),
       compact,
       focused,
       closeConversation,
       toggleFocus: () => (focused ? showCanvas() : setFocused(true)),
     }),
-    [compact, focused, closeConversation, showCanvas],
+    [conversationId, compact, focused, closeConversation, showCanvas],
   );
 
   const resize = (next: number) => {
@@ -146,6 +149,9 @@ export function CanvasWorkspace({
         ref={container}
         className="canvas-workspace relative flex min-h-0 min-w-0 flex-1"
         data-testid="canvas-workspace"
+        // A focused conversation restores the board on Escape, so page-wide Escape
+        // shortcuts leave it alone.
+        data-escape-owner={focused ? "" : undefined}
       >
         <section
           aria-label="Canvas pane"

@@ -128,12 +128,11 @@ def _pick_conversation_for_resume(
         :returns: Selected conversation id, ``None`` on cancel /
             empty list.
         """
-        # Deferred import: ``omnigent_client`` carries the full SDK
-        # surface and is only needed for the picker, not for every
-        # ``omnigent`` invocation.
-        from omnigent_client import OmnigentClient
+        # Deferred import: the SDK client is only needed for the picker, not for
+        # every ``omnigent`` invocation. It waits out a rate-limited list.
+        from omnigent.cli_auth import open_sdk_client
 
-        async with OmnigentClient(base_url=base_url, headers=headers) as client:
+        async with open_sdk_client(base_url, headers=headers) as client:
             return await pick_conversation_cross_agent_from_sdk(
                 client, owner_user_id=owner_user_id
             )
@@ -288,6 +287,12 @@ def _dispatch_wrapper(
     run_native = resolve_hook_for_key(native_agent.key, "run_native")
     if run_native is None:
         return False
+    if server is not None:
+        # The wrapper attaches through this machine's host daemon, which the
+        # `claude` / `codex` commands start before launching; resume must too.
+        from omnigent.cli import _ensure_backend
+
+        server = _ensure_backend(server)
     run_native(server=server, session_id=session_id, extra_args=())
     return True
 
