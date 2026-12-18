@@ -153,7 +153,6 @@ export function ensureSpace(queryClient: QueryClient, spaceId: string): Promise<
   return queryClient.ensureQueryData({
     queryKey: spaceKey(spaceId),
     queryFn: ({ signal }) => getSpace(spaceId, signal),
-    retry: retrySpaceQuery,
   });
 }
 

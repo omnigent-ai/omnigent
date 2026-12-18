@@ -62,7 +62,11 @@ describe("Space in the sidebar", () => {
     vi.mocked(getSpace).mockResolvedValue(spaceFixture({ id: "kpi", name: "KPI story" }));
     let answer: (sessionId: string) => void = () => {};
     vi.mocked(getSpaceSession).mockImplementation(async (spaceId) =>
-      spaceId === "kpi" ? new Promise<string>((resolve) => (answer = resolve)) : null,
+      spaceId === "kpi"
+        ? new Promise<string>((resolve) => {
+            answer = resolve;
+          })
+        : null,
     );
     vi.mocked(linkSpaceToSession).mockResolvedValue([]);
     const onNavigate = vi.fn();

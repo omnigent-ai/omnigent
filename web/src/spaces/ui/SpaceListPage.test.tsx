@@ -101,7 +101,9 @@ describe("Space page", () => {
     // space full screen, without the space's own page covering the screen first.
     let answer: (sessionId: string) => void = () => {};
     vi.mocked(getSpaceSession).mockReturnValue(
-      new Promise<string>((resolve) => (answer = resolve)),
+      new Promise<string>((resolve) => {
+        answer = resolve;
+      }),
     );
     vi.mocked(linkSpaceToSession).mockResolvedValue([]);
     const open = within(yours).getByRole("button", { name: "Open Launch board" });
