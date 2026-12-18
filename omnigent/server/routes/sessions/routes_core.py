@@ -348,6 +348,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
+    STARTUP_LABEL,
     ConversationNotFoundError,
     muted_label_key,
     pinned_label_key,
@@ -1323,7 +1324,7 @@ def register_core_routes(
         requested_host_id: str | None = None,
         caller_slice_keyed: bool = False,
         held_runner_id: str | None = None,
-        before_start: Callable[[], Awaitable[None]] | None = None,
+        before_start: Callable[[], Awaitable[bool | None]] | None = None,
         stopped_session_id: str | None = None,
     ) -> None:
         """
@@ -1369,8 +1370,8 @@ def register_core_routes(
             until the sandbox binds; see :func:`_run_managed_launch`.
         :param before_start: Run once the launch is visible to message
             handling (startup label and tracker entry) and before it starts,
-            e.g. a move detaching the old host. If it raises, the launch never
-            starts and the error propagates; the caller withdraws it.
+            e.g. a move detaching the old host. A role that lost its bind
+            returns False to withdraw the launch.
         :raises OmnigentError: If managed hosts aren't configured or the
             provider isn't offered.
         """
@@ -1456,9 +1457,8 @@ def register_core_routes(
             await _settled_write(
                 session_id, conversation_store.set_labels, session_id, managed_labels
             )
-        if getattr(request.app.state, "startup_inputs", None) is not None:
-            from omnigent.server.startup_inputs import STARTUP_LABEL
-
+        startup = getattr(request.app.state, "startup_inputs", None)
+        if startup is not None:
             await _settled_write(
                 session_id, conversation_store.set_labels, session_id, {STARTUP_LABEL: "pending"}
             )
@@ -1473,7 +1473,23 @@ def register_core_routes(
             provider=sandbox_provider or sandbox_config.default.provider,
         )
         if before_start is not None:
-            await before_start()
+            if held_runner_id is not None:
+                await before_start()
+            else:
+                # Let the bind settle before a cancelled create rolls back its session.
+                try:
+                    bound = await await_joined(before_start())
+                except (Exception, asyncio.CancelledError):
+                    managed_launches.finish(session_id)
+                    raise
+                if bound is False:
+                    managed_launches.finish(session_id)
+                    _publish_sandbox_status(session_id, "ready")
+                    if startup is not None:
+                        await _settled_write(
+                            session_id, conversation_store.delete_label, session_id, STARTUP_LABEL
+                        )
+                    return
         launch = _run_managed_launch(
             session_id=session_id,
             # On auth-disabled servers user_id is None; the sandbox
@@ -1504,7 +1520,7 @@ def register_core_routes(
             host_store=host_store_for_managed,
             sandbox_config=sandbox_config,
             tracker=managed_launches,
-            startup=getattr(request.app.state, "startup_inputs", None),
+            startup=startup,
             held_runner_id=held_runner_id,
             sandbox_profiles=profile_catalog,
         )
@@ -2601,6 +2617,9 @@ def register_core_routes(
             launch_host_id = resolved_body.host_id
             try:
                 if resolved_body.host_type == "managed" and resp.runner_id is None:
+                    bind_role = (
+                        getattr(request.state, "bind_role_session", None) if role_session else None
+                    )
                     await _schedule_managed_launch(
                         request,
                         session_id=resp.id,
@@ -2612,6 +2631,7 @@ def register_core_routes(
                         caller_slice_keyed=(
                             role_session is not None and role_session.caller_slice_keyed
                         ),
+                        before_start=functools.partial(bind_role, resp.id) if bind_role else None,
                         stopped_session_id=role_session.stopped_session_id
                         if role_session
                         else None,

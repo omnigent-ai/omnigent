@@ -1600,8 +1600,8 @@ async def test_list_card_stall_reads_stay_flat_as_the_page_grows(board: Any, db_
     file_stalled_cards(99)
     hundred_cards = await selects()
     assert len(hundred_cards) == len(one_card), hundred_cards
-    # The page's own role reads; the stall check reuses them instead of adding a fourth.
-    assert sum("project_identities" in sql for sql in one_card) == 3, one_card
+    # One Lead check and one role lookup. The stall check reuses the roles.
+    assert sum("project_identities" in sql for sql in one_card) == 2, one_card
     # The stall clock's whole cost is its one batched activity read, as the PR promises.
     from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 
@@ -1678,7 +1678,7 @@ async def test_list_card_query_budget_is_constant(
 
     extra = len(selects(observed)) - len(selects(baseline))
     assert extra == {"direct": 11, "project": 15, "restricted": 17}[access_mode], selects(observed)
-    assert len(selects(observed)) == {"direct": 15, "project": 21, "restricted": 23}[access_mode]
+    assert len(selects(observed)) == {"direct": 14, "project": 19, "restricted": 21}[access_mode]
     assert len(listed["data"]) == count
     assert all(row["card_status"]["agents_total"] == 4 for row in listed["data"])
     assert all(len(row["card_status"]["agents"]) == 3 for row in listed["data"])

@@ -363,6 +363,7 @@ class ServerInfoResponse(BaseModel):
     factory_ticket_events_newest_first: bool = False
     durable_initial_input: bool = False
     ticket_activity_push: bool = False
+    factory_project_updates: bool = False
     sandbox_provider: str | None
     sandbox_providers: list[str]
     # UI-relevant capability flags per launchable provider, e.g.
@@ -5331,6 +5332,9 @@ def create_app(
                 and app.state.feature_flags.may_be_enabled(Feature.FACTORY),
                 "durable_initial_input": startup_inputs is not None,
                 "ticket_activity_push": (
+                    app.state.factory is not None and app.state.factory.may_be_enabled()
+                ),
+                "factory_project_updates": (
                     app.state.factory is not None and app.state.factory.may_be_enabled()
                 ),
                 "sandbox_provider": sandbox_provider,
