@@ -64,6 +64,7 @@ from omnigent.runtime.harnesses._scaffold import HarnessApp, PolicyVerdictPayloa
 from omnigent.runtime.prompt import dedupe_tool_output_images
 from omnigent.runtime.tool_output import cap_tool_output
 from omnigent.server.ask_user_question import structured_ask_user_question
+from omnigent.server.exit_plan_mode import EXIT_PLAN_MODE_TOOL, exit_plan_mode_extra
 from omnigent.server.schemas import (
     CreateResponseRequest,
     ElicitationRequestParams,
@@ -330,6 +331,13 @@ class ExecutorAdapter(HarnessApp):
         ):
             executor._ask_question_handler = (  # type: ignore[attr-defined]
                 self._stable_ask_question_handler
+            )
+        # The claude-sdk executor shows ExitPlanMode as the plan review card.
+        if (
+            hasattr(executor, "_plan_review_handler") and executor._plan_review_handler is None  # type: ignore[attr-defined]
+        ):
+            executor._plan_review_handler = (  # type: ignore[attr-defined]
+                self._stable_plan_review_handler
             )
         if getattr(executor, "_policy_evaluator", None) is None:
             executor._policy_evaluator = self._stable_policy_evaluator  # type: ignore[attr-defined]
@@ -1033,13 +1041,14 @@ class ExecutorAdapter(HarnessApp):
         *,
         requested_schema: dict[str, Any] | None = None,
         ask_user_question: dict[str, Any] | None = None,
+        exit_plan_mode: dict[str, Any] | None = None,
         phase: str = "tool_call",
     ) -> ElicitationRequestParams:
         """Build the approval-card params for a tool-permission elicitation.
 
         With *requested_schema* the card renders one button per choice instead of
         Approve/Reject; with *ask_user_question* it renders that question form;
-        without either, the usual binary card.
+        with *exit_plan_mode* the plan review card; otherwise the usual binary card.
         """
         # Build a concise preview: truncate long args so the UI widget
         # stays readable. 300 chars matches AP's policy-engine preview.
@@ -1051,9 +1060,11 @@ class ExecutorAdapter(HarnessApp):
 
         label = self._harness_label
         # Extra field, stamped only when present so other cards serialize unchanged.
-        extras: dict[str, Any] = (
-            {"ask_user_question": ask_user_question} if ask_user_question else {}
-        )
+        extras: dict[str, Any] = {}
+        if ask_user_question:
+            extras["ask_user_question"] = ask_user_question
+        if exit_plan_mode:
+            extras["exit_plan_mode"] = exit_plan_mode
         return ElicitationRequestParams(
             mode="form",
             message=f"{label} wants to use **{tool_name}**",
@@ -1171,6 +1182,32 @@ class ExecutorAdapter(HarnessApp):
             )
         # Dismissing a question is an answer, not a cancel: the turn continues.
         return "The user dismissed the question without answering."
+
+    async def _stable_plan_review_handler(
+        self,
+        tool_input: dict[str, Any],
+    ) -> ElicitationResult:
+        """Stable bridge for a claude-sdk ``ExitPlanMode`` call: the plan review card.
+
+        Unlike the binary permission card, a decline is "Reject with feedback",
+        so it never cancels the turn; the model stays in plan mode and revises.
+
+        :param tool_input: The ExitPlanMode input, e.g. ``{"plan": "# Plan"}``.
+        :returns: The card's verdict; ``cancel`` when no turn is active.
+        """
+        ctx = self._current_ctx
+        if ctx is None:
+            _logger.error("plan-review callback fired with no active turn context; cancelling")
+            return ElicitationResult(action="cancel")
+        elicitation_id = f"elicit_{secrets.token_hex(16)}"
+        # Own phase so the REPL's "approve always" cache never approves a plan.
+        params = self._permission_card(
+            EXIT_PLAN_MODE_TOOL,
+            tool_input,
+            exit_plan_mode=exit_plan_mode_extra(tool_input),
+            phase="pre_tool_use",
+        )
+        return await ctx.elicit(elicitation_id, params)
 
     def _stable_tool_retry_notifier(
         self,

@@ -4407,6 +4407,7 @@ async def test_elicitation_choice_handler_declines_without_a_turn() -> None:
         "_elicitation_choice_handler",
         "_form_elicitation_handler",
         "_ask_question_handler",
+        "_plan_review_handler",
         "_tool_retry_notifier",
     ],
 )
@@ -4805,6 +4806,17 @@ async def test_ask_question_handler_denies_without_an_active_turn() -> None:
         {"questions": [{"question": "Q", "options": ["a", "b"]}]}
     )
     assert out == "AskUserQuestion is unavailable outside an active Omnigent turn."
+
+
+@pytest.mark.asyncio
+async def test_plan_review_handler_cancels_without_an_active_turn() -> None:
+    """An orphaned ExitPlanMode callback has no turn to show the plan in."""
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+
+    adapter = ExecutorAdapter(executor_factory=lambda: _StubExecutor())
+    assert adapter._current_ctx is None
+    result = await adapter._stable_plan_review_handler({"plan": "# Plan"})
+    assert result.action == "cancel"
 
 
 @pytest.mark.asyncio
