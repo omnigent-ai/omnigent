@@ -9476,6 +9476,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             read_sess: Session, item_id: str, chunk_last: SqlConversationItem
         ) -> str | None:
             """Map an item this copy has not reached yet; ``None`` if it is not copied."""
+            # A whole-history copy has already mapped every item it copies.
+            if not bounded_copy or copy_through is None:
+                return None
             try:
                 uuid_to_bytes(item_id)
             except ValueError:
@@ -9496,7 +9499,6 @@ class SqlAlchemyConversationStore(ConversationStore):
             ).first()
             if (
                 row is None
-                or copy_through is None
                 or row.response_id == PENDING_INPUT_RESPONSE_ID
                 or row.position > copy_through
                 or (row.position, item_id) <= (chunk_last.position, chunk_last.id)
@@ -9741,7 +9743,13 @@ class SqlAlchemyConversationStore(ConversationStore):
                 insert_item_chunk(session, whole_copy_rows, whole_copy_fts_rows)
             if fork_labels:
                 _upsert_labels(session, new_conv_id, fork_labels, now)
+            # Every statement has run; a failure from here on may follow a commit.
+            session.flush()
+            publish_reached_commit[0] = True
             return new_conv
+
+        # Set once the publish has only its commit left, so a later failure is uncertain.
+        publish_reached_commit = [False]
 
         # Off, the whole history rides the publish transaction, as before.
         whole_copy_rows: list[dict[str, Any]] = []
@@ -9765,7 +9773,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             return len(source_items)
 
         # Exactly what this attempt staged, so cleanup never touches another writer's rows.
-        staged_item_keys: list[tuple[str, int]] = []
+        staged_item_keys: list[list[tuple[str, int]]] = []
         staged_search_ranges: list[tuple[int, int]] = []
 
         def insert_item_chunk(
@@ -9793,17 +9801,20 @@ class SqlAlchemyConversationStore(ConversationStore):
             return query
 
         def read_source_chunk(
-            read_sess: Session, start: int
+            read_sess: Session, after: int | None
         ) -> tuple[list[SqlConversationItem], int | None]:
-            """Read whole positions from *start*; return them and the next start, if any."""
+            """Read whole positions after *after*; return them and the last full position."""
+            dialect_name = read_sess.get_bind().dialect.name
+            page_query = source_items_query(read_sess)
+            if after is not None:
+                page_query = page_query.where(
+                    keyset_after(dialect_name, (SqlConversationItem.position,), (after,))
+                )
             # ix_conversation_items_conversation_id_position serves position order; it
             # has no id, so a chunk never splits a position and ties sort in memory.
             page = (
                 read_sess.execute(
-                    source_items_query(read_sess)
-                    .where(SqlConversationItem.position >= start)
-                    .order_by(SqlConversationItem.position)
-                    .limit(_FORK_COPY_CHUNK_SIZE)
+                    page_query.order_by(SqlConversationItem.position).limit(_FORK_COPY_CHUNK_SIZE)
                 )
                 .scalars()
                 .all()
@@ -9811,50 +9822,49 @@ class SqlAlchemyConversationStore(ConversationStore):
             if len(page) < _FORK_COPY_CHUNK_SIZE:
                 return sorted(page, key=lambda item: (item.position, item.id)), None
             last_position = page[-1].position
-            # Keys only: the page usually holds the whole position already, so no
-            # payload is read twice; only ties the page missed are fetched.
-            tied_ids = (
-                read_sess.execute(
-                    select(SqlConversationItem.id)
-                    .where(
-                        SqlConversationItem.workspace_id == current_workspace_id(),
-                        SqlConversationItem.conversation_id == source_conversation_id,
-                        SqlConversationItem.response_id != PENDING_INPUT_RESPONSE_ID,
-                        SqlConversationItem.position == last_position,
-                    )
-                    .limit(_FORK_POSITION_TIE_LIMIT + 1)
+            # Complete keys only: the page usually holds the whole position already, so
+            # no payload is read twice; only ties the page missed are fetched.
+            tied_keys = read_sess.execute(
+                select(SqlConversationItem.id, SqlConversationItem.created_at)
+                .where(
+                    SqlConversationItem.workspace_id == current_workspace_id(),
+                    SqlConversationItem.conversation_id == source_conversation_id,
+                    SqlConversationItem.response_id != PENDING_INPUT_RESPONSE_ID,
+                    SqlConversationItem.position == last_position,
                 )
-                .scalars()
-                .all()
-            )
-            if len(tied_ids) > _FORK_POSITION_TIE_LIMIT:
+                .limit(_FORK_POSITION_TIE_LIMIT + 1)
+            ).all()
+            if len(tied_keys) > _FORK_POSITION_TIE_LIMIT:
                 raise ValueError(
                     f"more than {_FORK_POSITION_TIE_LIMIT} items of conversation "
                     f"{source_conversation_id!r} share position {last_position}"
                 )
             items = list(page)
-            missing = set(tied_ids) - {item.id for item in page}
-            # The id lists stay within the dialect's bind ceiling and the 500-key cap.
-            id_batch = min(400, _max_bound_parameters(read_sess.get_bind().dialect.name) - 8)
-            for missing_ids in batched(sorted(missing), id_batch):
+            in_page = {(item.id, item.created_at) for item in page}
+            missing = sorted(tuple(key) for key in tied_keys if tuple(key) not in in_page)
+            # Full primary keys, two binds each, within the bind ceiling and 500 keys.
+            key_batch = min(400, (_max_bound_parameters(dialect_name) - 8) // 2)
+            for missing_keys in batched(missing, key_batch):
                 items.extend(
                     read_sess.execute(
                         source_items_query(read_sess).where(
-                            SqlConversationItem.id.in_(missing_ids)
+                            tuple_(SqlConversationItem.id, SqlConversationItem.created_at).in_(
+                                missing_keys
+                            )
                         )
                     )
                     .scalars()
                     .all()
                 )
-            return sorted(items, key=lambda item: (item.position, item.id)), last_position + 1
+            return sorted(items, key=lambda item: (item.position, item.id)), last_position
 
         def copy_items_in_chunks() -> int:
             """Stage the copied items in bounded transactions and return how many."""
             copied_count = 0
-            start: int | None = 0
-            while copy_through is not None and start is not None:
+            after: int | None = None
+            while copy_through is not None:
                 with self._conv_session("read_fork_source_items") as read_sess:
-                    source_items, start = read_source_chunk(read_sess, start)
+                    source_items, next_after = read_source_chunk(read_sess, after)
                     if not source_items:
                         break
                     item_rows, chunk_fts_rows = prepare_chunk(
@@ -9867,9 +9877,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                         session, rows, fts
                     ),
                 )
-                staged_item_keys.extend((row["id"], row["created_at"]) for row in item_rows)
+                staged_item_keys.append([(row["id"], row["created_at"]) for row in item_rows])
                 staged_search_ranges.extend(search_ranges)
                 copied_count += len(source_items)
+                if next_after is None:
+                    break
+                after = next_after
             return copied_count
 
         # Items and journal rows are staged in bounded transactions and stay invisible
@@ -9897,6 +9910,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                 insert_ap,
             )
         except BaseException:
+            if publish_reached_commit[0] and not self._fork_publication_rolled_back(new_conv_id):
+                # The publish may have committed; its rows belong to the fork now.
+                _logger.warning("Kept the copy of fork %s after an uncertain publish", new_conv_id)
+                raise
             try:
                 self._discard_fork_items(new_conv_id, staged_item_keys, staged_search_ranges)
             except Exception:
@@ -10392,7 +10409,7 @@ class SqlAlchemyConversationStore(ConversationStore):
     def _discard_fork_items(
         self,
         fork_id: str,
-        item_keys: Sequence[tuple[str, int]],
+        item_key_pages: Sequence[Sequence[tuple[str, int]]],
         search_ranges: Sequence[tuple[int, int]],
     ) -> None:
         """Remove the rows an unpublished fork staged, one bounded transaction per chunk.
@@ -10410,9 +10427,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
             )
 
-        # Primary-key order within the fixed workspace and conversation: (id, created_at).
-        ordered_keys = sorted(item_keys)
-        for keys in batched(ordered_keys, _item_key_batch_size(self._conv_engine.dialect.name)):
+        # Primary-key order within the fixed workspace and conversation: (id, created_at),
+        # sorted per staged page so each sort stays bounded.
+        batch_size = _item_key_batch_size(self._conv_engine.dialect.name)
+        for keys in (
+            batch for page in item_key_pages for batch in batched(sorted(page), batch_size)
+        ):
             run_write_transaction(
                 self._conv_session_immediate,
                 "discard_fork_item_chunk",
@@ -10426,6 +10446,15 @@ class SqlAlchemyConversationStore(ConversationStore):
                     session, fork_id, rowids
                 ),
             )
+
+    def _fork_publication_rolled_back(self, fork_id: str) -> bool:
+        """Whether a failed publish definitely left no conversation row for *fork_id*."""
+        try:
+            with self._conv_session("check_fork_publication") as session:
+                return session.get(SqlConversation, (current_workspace_id(), fork_id)) is None
+        except Exception:  # an unreadable outcome must not authorize deleting the copy
+            _logger.warning("Couldn't read fork %s's publication", fork_id, exc_info=True)
+            return False
 
     def _delete_session_journals(self, conversation_ids: list[str]) -> None:
         """Delete journals in bounded transactions.

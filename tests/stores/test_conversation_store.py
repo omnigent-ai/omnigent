@@ -7051,6 +7051,83 @@ def test_fork_with_paging_off_reads_once_and_publishes_with_its_items(
     assert _stored_positions(conversation_store, fork.id) == list(range(5))
 
 
+def test_fork_keeps_its_copy_when_a_committed_publish_then_fails(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failure after the publish commits must not delete the published fork's rows."""
+    import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
+
+    monkeypatch.setattr(store_mod, "_FORK_COPY_CHUNK_SIZE", 2)
+    source = conversation_store.create_conversation()
+    conversation_store.append(source.id, [_user_message(f"item {index}") for index in range(5)])
+    fork_id = "bc" * 16
+    published: list[bool] = []
+    raised: list[bool] = []
+
+    def note_publish(conn, cursor, statement, parameters, context, executemany) -> None:
+        if statement.lstrip().startswith("INSERT INTO conversations "):
+            published.append(True)
+
+    def fail_after_publish_commit(session: Session) -> None:
+        # The commit has happened; cleanup of the connection then fails.
+        if published and not raised:
+            raised.append(True)
+            raise RuntimeError("connection close fails")
+
+    engine = conversation_store._conv_engine
+    event.listen(engine, "before_cursor_execute", note_publish)
+    event.listen(Session, "after_commit", fail_after_publish_commit)
+    try:
+        with pytest.raises(RuntimeError, match="connection close fails"):
+            conversation_store.fork_conversation(source.id, conversation_id=fork_id)
+    finally:
+        event.remove(engine, "before_cursor_execute", note_publish)
+        event.remove(Session, "after_commit", fail_after_publish_commit)
+
+    assert _stored_positions(conversation_store, fork_id) == list(range(5))
+    assert _search_rows(conversation_store, [fork_id]) in (5, None)
+    with conversation_store._session("read_fork_reservation") as session:
+        head = session.execute(
+            text("SELECT COUNT(*) FROM session_journal_heads WHERE conversation_id = :id"),
+            {"id": bytes.fromhex(fork_id)},
+        ).scalar_one()
+    assert head == 1
+
+
+def test_fork_with_paging_off_does_not_look_up_stale_compaction_anchors(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Off, a compaction pointing at a missing item adds no lookup."""
+    monkeypatch.setattr("omnigent.server.feature_flags.bounded_fork_copy_enabled", lambda: False)
+    source = conversation_store.create_conversation()
+    conversation_store.append(
+        source.id,
+        [
+            _user_message("before"),
+            *(
+                NewConversationItem(
+                    type="compaction",
+                    response_id=f"resp_{index}",
+                    data=CompactionData(
+                        summary="Earlier", last_item_id=uuid.uuid4().hex, token_count=1
+                    ),
+                )
+                for index in range(3)
+            ),
+        ],
+    )
+
+    with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
+        fork = conversation_store.fork_conversation(source.id)
+
+    item_reads = [s for s in statements if s.lstrip().startswith("SELECT conversation_items.")]
+    # The one history read, and nothing per stale anchor.
+    assert len([s for s in item_reads if "conversation_items.id = " in s]) == 0
+    assert len(conversation_store.list_items(fork.id).data) == 4
+
+
 def test_fork_whose_cleanup_fails_stays_hidden_and_keeps_its_id(
     conversation_store: SqlAlchemyConversationStore,
     monkeypatch: pytest.MonkeyPatch,
