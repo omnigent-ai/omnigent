@@ -1242,6 +1242,45 @@ class TailWindowTest(BudgetTestCase):
                 assert short.workspace == whole.workspace
                 assert max(reads) <= budget + 1
 
+    def test_a_compaction_whose_kept_entries_start_before_the_window_is_kept(self) -> None:
+        # The compaction keeps entries from e20 on, but the window starts at e25: the
+        # import keeps the compaction, with the kept entries the window holds, and a resend
+        # still starts at it. Read whole, it keeps all of them, as it always has.
+        nodes: list[tuple[str, str | None, str]] = [
+            (f"e{n}", None if n == 0 else f"e{n - 1}", f"entry {n}") for n in range(30)
+        ]
+        path = self.pi(nodes)
+        compaction = {
+            "type": "compaction",
+            "id": "k0",
+            "parentId": "e29",
+            "firstKeptEntryId": "e20",
+            "summary": "kept summary",
+        }
+        after = {
+            "type": "message",
+            "id": "x0",
+            "parentId": "k0",
+            "message": {"role": "user", "content": [{"type": "text", "text": "after"}]},
+        }
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(compaction) + "\n" + json.dumps(after) + "\n")
+
+        def kept(session: Any) -> list[str]:
+            (data,) = [i.data for i in session.items if isinstance(i.data, CompactionData)]
+            assert isinstance(data, CompactionData) and data.summary == "kept summary"
+            assert data.compacted_messages is not None
+            return [message["content"][0]["text"] for message in data.compacted_messages[1:]]
+
+        whole = self.full_read("pi", "pi-tree")
+        assert kept(whole) == [f"entry {n}" for n in range(20, 30)]
+        self.budget(self.budget_from(path, "e25"))
+        session = load_local_session("pi", "pi-tree")
+        assert session.earlier_history_omitted is True
+        assert kept(session) == [f"entry {n}" for n in range(25, 30)]
+        suffix = from_last_compaction(session.items)
+        assert suffix is not None and [i.type for i in suffix] == ["compaction", "message"]
+
     def test_a_window_over_the_cap_keeps_its_last_items_and_resends_its_compaction(self) -> None:
         # The window holds 20 items under a cap of 10: the import keeps its last 9. Its
         # compaction is the 6th, which that cut leaves out, so the resend starts there.

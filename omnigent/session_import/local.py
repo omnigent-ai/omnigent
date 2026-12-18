@@ -2516,9 +2516,18 @@ def _pi_message_items(
 
 
 def _pi_compaction_item(
-    branch: list[dict[str, object]], index: int, entry_positions: dict[str, int]
+    branch: list[dict[str, object]],
+    index: int,
+    entry_positions: dict[str, int],
+    *,
+    window_ids: frozenset[str] | None = None,
 ) -> tuple[NewConversationItem, ...]:
-    """Keep a checkpoint alongside history for the shared native resume converter."""
+    """Keep a checkpoint alongside history for the shared native resume converter.
+
+    ``window_ids`` are the entry ids of a read from the transcript's end whose branch
+    goes back further: a kept range that starts at an id outside them starts before the
+    window, so the checkpoint keeps the entries of it the window holds.
+    """
     checkpoint = branch[index]
     summary = checkpoint.get("summary")
     if not isinstance(summary, str) or not summary.strip():
@@ -2529,6 +2538,13 @@ def _pi_compaction_item(
             entry_positions.setdefault(cast(str, record["id"]), position)
     first_kept = checkpoint.get("firstKeptEntryId")
     kept_index = entry_positions.get(first_kept) if isinstance(first_kept, str) else None
+    if (
+        kept_index is None
+        and window_ids is not None
+        and isinstance(first_kept, str)
+        and first_kept not in window_ids
+    ):
+        kept_index = 0
     # A damaged boundary cannot justify discarding any of the readable history.
     if kept_index is None or kept_index > index:
         return ()
@@ -2623,12 +2639,22 @@ def load_pi_session(
     workspace_value = header.get("cwd")
     workspace = workspace_value.strip() if isinstance(workspace_value, str) else None
     branch = _pi_active_branch(records, read, starts_mid_file=bool(byte_offset))
+    # A compaction can keep entries from before the window the branch was cut at.
+    window_ids = (
+        frozenset(
+            record["id"]
+            for record in records
+            if record.get("type") != "session" and isinstance(record.get("id"), str)
+        )
+        if read.earlier_history_omitted
+        else None
+    )
     entry_positions: dict[str, int] = {}
     items = tuple(
         item
         for index, record in enumerate(branch)
         for item in (
-            _pi_compaction_item(branch, index, entry_positions)
+            _pi_compaction_item(branch, index, entry_positions, window_ids=window_ids)
             if record.get("type") == "compaction"
             else _pi_message_items(record)
         )
