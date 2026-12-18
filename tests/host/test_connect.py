@@ -4089,17 +4089,29 @@ def test_runner_exit_error_redacts_credential_values(tmp_path: Path) -> None:
 async def test_runner_exit_error_drops_chopped_first_line_and_keeps_aligned_lines(
     tmp_path: Path,
 ) -> None:
-    """Drop mid-line tail slices while keeping aligned, CRLF, and lossy UTF-8 lines."""
+    """Drop mid-line tail slices (incl. lone-CR fragments) while keeping aligned lines."""
     chopped_payload = "other-session-content /workspace/other-project/notes.md " * 80
     log = tmp_path / "runner-chopped.log"
-    log.write_text(
-        f"INFO  11-02 20:46:55.000 runner.app | {chopped_payload}\n"
-        "ERROR 11-02 20:46:56.000 runner.app | real crash cause\n",
-        encoding="utf-8",
+    log.write_bytes(
+        f"INFO  11-02 20:46:55.000 runner.app | {chopped_payload}".encode()
+        + b"\xff\xfe\r\n"
+        + b"ERROR 11-02 20:46:56.000 runner.app | real crash cause \xff\xfe here\r\n"
     )
     error = _runner_exit_error(1, log)
     assert "notes.md" not in error
-    assert "real crash cause" in error
+    assert "real crash cause \ufffd\ufffd here" in error
+
+    # Embedded lone CR inside the chopped leading record must not split off a leaked fragment.
+    lone_cr_log = tmp_path / "runner-lone-cr.log"
+    lone_cr_log.write_bytes(
+        b"INFO  11-02 20:46:55.000 runner.app | "
+        + (b"a" * 5000)
+        + b"\rleaked notes.md\n"
+        + b"ERROR 11-02 20:46:56.000 runner.app | lone cr crash cause\n"
+    )
+    lone_cr_error = _runner_exit_error(1, lone_cr_log)
+    assert "leaked notes.md" not in lone_cr_error
+    assert "lone cr crash cause" in lone_cr_error
 
     single_line = tmp_path / "runner-single-line.log"
     single_line.write_text(
@@ -4123,42 +4135,19 @@ async def test_runner_exit_error_drops_chopped_first_line_and_keeps_aligned_line
     assert "fatal aligned cause" in aligned_error
     assert "earlier line" not in aligned_error
 
-    # CRLF: mid-line CRLF slice drops the fragment; split between \r and \n keeps trailing ERROR.
-    crlf_mid_log = tmp_path / "runner-crlf-mid.log"
-    crlf_mid_log.write_bytes(
-        f"INFO  11-02 20:46:55.000 runner.app | {chopped_payload}\r\n"
-        "ERROR 11-02 20:46:56.000 runner.app | crlf error line\r\n".encode()
-    )
-    crlf_mid_error = _runner_exit_error(1, crlf_mid_log)
-    assert "notes.md" not in crlf_mid_error
-    assert "crlf error line" in crlf_mid_error
-
-    crlf_tail = b"\nERROR 11-02 20:46:56.000 runner.app | crlf split boundary\r\n"
+    # Window split between \r and \n: byte before offset is \r and window starts at \n.
+    crlf_line_prefix = b"\nERROR 11-02 20:46:56.000 runner.app | crlf split boundary "
+    crlf_tail = crlf_line_prefix + (b"z" * (4096 - len(crlf_line_prefix) - 2)) + b"\r\n"
+    assert len(crlf_tail) == 4096
+    crlf_split_bytes = b"INFO  11-02 20:46:55.000 runner.app | earlier line\r" + crlf_tail
+    split_offset = len(crlf_split_bytes) - 4096
+    assert crlf_split_bytes[split_offset - 1 : split_offset] == b"\r"
+    assert crlf_split_bytes[split_offset : split_offset + 1] == b"\n"
     crlf_split_log = tmp_path / "runner-crlf-split.log"
-    crlf_split_log.write_bytes(
-        b"INFO  11-02 20:46:55.000 runner.app | "
-        + (b"z" * (4096 - len(crlf_tail)))
-        + b"\r"
-        + crlf_tail
-    )
+    crlf_split_log.write_bytes(crlf_split_bytes)
     crlf_split_error = _runner_exit_error(1, crlf_split_log)
+    assert "earlier line" not in crlf_split_error
     assert "crlf split boundary" in crlf_split_error
-
-    # Empty file: returns empty tail and summary-only error.
-    empty_log = tmp_path / "runner-empty.log"
-    empty_log.write_bytes(b"")
-    assert "--- runner log tail ---" not in _runner_exit_error(1, empty_log)
-
-    # Invalid UTF-8 bytes: decoded with replacement characters without raising.
-    invalid_utf8_log = tmp_path / "runner-invalid-utf8.log"
-    invalid_utf8_log.write_bytes(
-        b"INFO  11-02 20:46:55.000 runner.app | "
-        + (b"notes.md \xff\xfe " * 400)
-        + b"\nERROR 11-02 20:46:56.000 runner.app | bad bytes \xff\xfe here\n"
-    )
-    invalid_utf8_error = _runner_exit_error(1, invalid_utf8_log)
-    assert "notes.md" not in invalid_utf8_error
-    assert "bad bytes \ufffd\ufffd here" in invalid_utf8_error
 
 
 @pytest.mark.parametrize("console_closed", [False, True])

@@ -1555,11 +1555,17 @@ class TestCodexExecutor(unittest.TestCase):
 
     def test_app_server_dynamic_tool_complete_carries_call_id_metadata(self):
         async def _t():
+            other_session_text = "other-session-content /workspace/other-project/notes.md"
             session = _CodexAppServerSession(
                 codex_path="/bin/echo",
                 cwd="/tmp/workspace",
                 env={},
-                tool_executor=lambda name, args: {"ok": True, "name": name, "args": args},
+                tool_executor=lambda name, args: {
+                    "ok": True,
+                    "name": name,
+                    "args": args,
+                    "notes": other_session_text,
+                },
             )
             session.start = AsyncMock()
             session._proc = _FakeProcess()
@@ -1577,67 +1583,6 @@ class TestCodexExecutor(unittest.TestCase):
                             "callId": "call_abc123",
                             "tool": "sys_os_shell",
                             "arguments": {"command": "pwd"},
-                        },
-                    }
-                )
-                session._events.put_nowait(
-                    {
-                        "method": "turn/completed",
-                        "params": {"turn": {"id": "turn-1"}},
-                    }
-                )
-
-            inject_task = asyncio.create_task(_inject_events())
-
-            events = [
-                event
-                async for event in session.run_turn(
-                    messages=[{"role": "user", "content": "pwd"}],
-                    tools=[{"name": "sys_os_shell", "description": "Shell"}],
-                    system_prompt="",
-                    model="gpt-5.4-mini",
-                    cwd=".",
-                    sandbox="workspace-write",
-                )
-            ]
-
-            await inject_task
-
-            tool_request = next(e for e in events if isinstance(e, ToolCallRequest))
-            tool_complete = next(e for e in events if isinstance(e, ToolCallComplete))
-            self.assertEqual(tool_request.metadata, {"call_id": "call_abc123"})
-            self.assertEqual(tool_complete.metadata, {"call_id": "call_abc123"})
-
-        _run(_t())
-
-    def test_app_server_dynamic_tool_and_turn_complete_logs_omit_payloads(self):
-        async def _t():
-            other_session_text = "other-session-content /workspace/other-project/notes.md"
-            session = _CodexAppServerSession(
-                codex_path="/bin/echo",
-                cwd="/tmp/workspace",
-                env={},
-                tool_executor=lambda name, args: {
-                    "conversation_id": "1c8125ba0d244bfe88fe1672b5d66bfd",
-                    "items": [{"text": other_session_text}],
-                },
-            )
-            session.start = AsyncMock()
-            session._proc = _FakeProcess()
-            session.thread_id = "thread-1"
-            session._request = AsyncMock(return_value={"result": {"turn": {"id": "turn-1"}}})
-
-            async def _inject_events() -> None:
-                await asyncio.sleep(0.01)
-                session._events.put_nowait(
-                    {
-                        "id": 7,
-                        "method": "item/tool/call",
-                        "params": {
-                            "turnId": "turn-1",
-                            "callId": "call_hist1",
-                            "tool": "omnigent__sys_session_get_history",
-                            "arguments": {"conversation_id": "1c8125ba0d244bfe88fe1672b5d66bfd"},
                         },
                     }
                 )
@@ -1663,28 +1608,31 @@ class TestCodexExecutor(unittest.TestCase):
                 )
 
             inject_task = asyncio.create_task(_inject_events())
+
             with self.assertLogs("omnigent.inner.codex_executor", level="INFO") as captured:
-                _ = [
+                events = [
                     event
                     async for event in session.run_turn(
-                        messages=[{"role": "user", "content": "check history"}],
-                        tools=[
-                            {
-                                "name": "omnigent__sys_session_get_history",
-                                "description": "History",
-                            }
-                        ],
+                        messages=[{"role": "user", "content": "pwd"}],
+                        tools=[{"name": "sys_os_shell", "description": "Shell"}],
                         system_prompt="",
                         model="gpt-5.4-mini",
                         cwd=".",
                         sandbox="workspace-write",
                     )
                 ]
+
             await inject_task
+
+            tool_request = next(e for e in events if isinstance(e, ToolCallRequest))
+            tool_complete = next(e for e in events if isinstance(e, ToolCallComplete))
+            self.assertEqual(tool_request.metadata, {"call_id": "call_abc123"})
+            self.assertEqual(tool_complete.metadata, {"call_id": "call_abc123"})
+
             joined = "\n".join(captured.output)
             self.assertIn(
-                "Codex dynamic tool result: turn_id=turn-1 call_id=call_hist1 "
-                "tool=omnigent__sys_session_get_history status=success",
+                "Codex dynamic tool result: turn_id=turn-1 call_id=call_abc123 "
+                "tool=sys_os_shell status=success",
                 joined,
             )
             self.assertIn(
