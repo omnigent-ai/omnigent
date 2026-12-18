@@ -5990,11 +5990,8 @@ async def _auto_create_codex_terminal(
             # A workspace listing is not Codex's model/list, so only Codex rows seed the launch.
             _codex_catalog, _codex_catalog_was_stale = _launch_models.rows, _launch_models.stale
         if _codex_launch.model is None and _codex_launch.profile is None and _codex_catalog:
-            # A Default resume keeps the model the session last reported running
-            # while a fresh list still offers it: the catalog default can name
-            # another model (the first launch may have run before it was cached).
-            # A stale list keeps the bare launch below, since the reported model
-            # may have been retired since it was cached.
+            # A Default resume keeps its reported model while a fresh list offers it;
+            # a stale list may still name a model retired since it was cached.
             _resumed_slug = (
                 codex_reachable_model_slug(launch_config.reported_model, _codex_catalog)
                 if launch_config.reported_model
@@ -10882,10 +10879,7 @@ async def _auto_create_claude_terminal(
                     )
                     launch_model = unpinned_launch_model
         if launch_model is None and launch_catalog:
-            # A Default resume keeps the model the session last reported running
-            # while a fresh catalog still offers it: the catalog default can name
-            # another model. A stale catalog keeps the bare launch below, since the
-            # reported model may have been retired since it was cached.
+            # A Default resume keeps its reported model while a fresh catalog offers it.
             resumed_model: str | None = None
             reported_model = launch_metadata.reported_model
             from omnigent.models.claude_model_vocabulary import (

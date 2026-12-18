@@ -8712,6 +8712,10 @@ _ONE_M_DEFAULT_CATALOG = [
     {"id": "opus", "model": "claude-opus-5"},
     {"id": "opus[1m]", "model": "claude-opus-5[1m]", "isDefault": True},
 ]
+_PLAIN_DEFAULT_CATALOG = [
+    {"id": "opus", "model": "claude-opus-5", "isDefault": True},
+    {"id": "opus[1m]", "model": "claude-opus-5[1m]"},
+]
 _GLM = "my_catalog.my_schema.glm-5-3"
 # A non-Claude model listed twice: its report keeps [1m], so it must match exactly.
 _GLM_PLAIN_DEFAULT_CATALOG = [
@@ -8763,6 +8767,16 @@ _GLM_1M_DEFAULT_CATALOG = [
             _RESUMED_CLAUDE_SESSION,
             "claude-opus-5[1m]",
             id="1m-default",
+        ),
+        # A Claude report that kept [1m] names its row exactly.
+        pytest.param(
+            _PLAIN_DEFAULT_CATALOG,
+            False,
+            None,
+            "claude-opus-5[1m]",
+            _RESUMED_CLAUDE_SESSION,
+            "claude-opus-5[1m]",
+            id="1m-claude-plain-default",
         ),
         pytest.param(
             _GLM_PLAIN_DEFAULT_CATALOG,
