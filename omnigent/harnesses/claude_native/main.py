@@ -7902,12 +7902,18 @@ async def _close_ws_when_terminal_gone(
         when the terminal resource is stopped.
     :param poll_interval_s: Seconds to sleep between probes,
         e.g. ``0.25``.
-    :returns: None after closing the WebSocket, or when cancelled.
+    :returns: None when the WebSocket closes.
     """
+    await asyncio.sleep(poll_interval_s)
     while True:
-        await asyncio.sleep(poll_interval_s)
+        if ws.close_code is not None:
+            return
         terminal_gone = await terminal_gone_probe()
         if not terminal_gone:
+            # A probe can swallow both cancellations while the attach socket closes.
+            if ws.close_code is not None:
+                return
+            await asyncio.sleep(poll_interval_s)
             continue
 
         try:

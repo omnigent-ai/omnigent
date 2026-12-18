@@ -5856,6 +5856,7 @@ class _AttachWSStub:
         :param output_frames: Binary terminal output frames to emit
             before blocking forever, e.g. ``[b"tail"]``.
         """
+        self.close_code: int | None = None
         self.close_calls: list[tuple[int, str]] = []
         self.sent: list[str | bytes] = []
         self._output_frames = list(output_frames or [])
@@ -5896,6 +5897,7 @@ class _AttachWSStub:
         :param reason: WebSocket close reason.
         :returns: None.
         """
+        self.close_code = code
         self.close_calls.append((code, reason))
 
 
@@ -5999,23 +6001,34 @@ async def test_attach_local_terminal_closes_ws_when_terminal_probe_reports_gone(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("swallow_all_cancels", [False, True])
 async def test_attach_local_terminal_propagates_relay_close_during_offline_probe(
     monkeypatch: pytest.MonkeyPatch,
+    swallow_all_cancels: bool,
 ) -> None:
-    """A 503 probe that consumes cancellation must not hold up reconnect."""
+    """A 503 probe that consumes cancellation must not block or outlive reconnect."""
     probing = asyncio.Event()
+    release_probe = asyncio.Event()
+    get_calls = 0
     watcher: asyncio.Task[Any] | None = None
     state = _FakeTerminalServer(close_codes=[1011], close_after=probing)
     server = await _run_fake_ws_server(state)
 
     async def offline_get(client: httpx.AsyncClient, path: str) -> httpx.Response:
         """Model AnyIO consuming the attach cancellation during TCP connect."""
-        nonlocal watcher
+        nonlocal get_calls, watcher
+        get_calls += 1
         if not probing.is_set():
             watcher = asyncio.current_task()
             probing.set()
-            with contextlib.suppress(asyncio.CancelledError):
-                await asyncio.Future()
+            cancellations = 0
+            while not release_probe.is_set():
+                try:
+                    await release_probe.wait()
+                except asyncio.CancelledError:
+                    cancellations += 1
+                    if cancellations > 1 and not swallow_all_cancels:
+                        raise
         return httpx.Response(503)
 
     monkeypatch.setattr(httpx.AsyncClient, "get", offline_get)
@@ -6043,9 +6056,16 @@ async def test_attach_local_terminal_propagates_relay_close_during_offline_probe
             attach.result()
         assert closed.value.rcvd is not None and closed.value.rcvd.code == 1011
         assert watcher is not None
+        release_probe.set()
         await asyncio.wait({watcher}, timeout=budget(1))
-        assert watcher.cancelled()
+        if swallow_all_cancels:
+            assert watcher.done(), "watcher kept polling after attach returned"
+            watcher.result()
+            assert get_calls == 1
+        else:
+            assert watcher.cancelled()
     finally:
+        release_probe.set()
         if watcher is not None:
             watcher.cancel()
         attach.cancel()
