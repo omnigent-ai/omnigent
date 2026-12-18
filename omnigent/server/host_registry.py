@@ -1077,14 +1077,36 @@ class HostRegistry:
             gateway-backed rather than unavailable.
         """
         with self._lock:
-            reported = self._gateway_inference.get(_canonical_host_id(host_id))
+            return self._copy_gateway_inference(_canonical_host_id(host_id))
+
+    def _copy_gateway_inference(self, key: str) -> dict[str, bool] | None:
+        reported = self._gateway_inference.get(key)
         return dict(reported) if reported is not None else None
 
     def interactive_shells(self, host_id: str) -> list[str] | None:
         """Return the ordered shell inventory last reported by *host_id*."""
         with self._lock:
-            reported = self._interactive_shells.get(_canonical_host_id(host_id))
+            return self._copy_interactive_shells(_canonical_host_id(host_id))
+
+    def _copy_interactive_shells(self, key: str) -> list[str] | None:
+        reported = self._interactive_shells.get(key)
         return list(reported) if reported is not None else None
+
+    def get_with_reports(
+        self, host_id: str
+    ) -> tuple[HostConnection | None, dict[str, bool] | None, list[str] | None]:
+        """Read the current workspace's connection and the machine's last reports.
+
+        A host list can include thousands of offline hosts. Look up each key once
+        under the lock, including reports retained across disconnects.
+        """
+        key = _canonical_host_id(host_id)
+        with self._lock:
+            return (
+                self._hosts.get((current_workspace_id(), key)),
+                self._copy_gateway_inference(key),
+                self._copy_interactive_shells(key),
+            )
 
     async def admit_launch(
         self,
