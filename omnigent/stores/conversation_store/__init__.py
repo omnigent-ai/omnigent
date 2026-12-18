@@ -16,6 +16,9 @@ from omnigent.entities import (
     NewConversationItem,
     PagedList,
 )
+from omnigent.server_owned_labels import (
+    CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY as CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,
+)
 from omnigent.session_import import IMPORT_PROVENANCE_LABEL_KEYS
 from omnigent.session_recovery import SessionRecovery
 from omnigent.stores.conversation_store.activity_error import (
@@ -265,9 +268,6 @@ def muted_labels(user_id: str | None) -> dict[str, str]:
 ARCHIVED_AT_LABEL_KEY = "omnigent.archived_at"
 # A role restart can withdraw a create even when a concurrent attach already failed.
 ROLE_LAUNCH_WITHDRAWN_LABEL_KEY = "omnigent.sandbox.role_launch_withdrawn"
-# Server-owned: the one desktop device whose Mac Chrome may run this session's agent
-# browser actions, set only by its owner through the binding route.
-CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY = "omnigent.chrome_browser.desktop_device"
 
 # Server-owned origin, retained when a schedule's run history is deleted.
 SCHEDULED_TASK_ORIGIN_LABEL_KEY = "omnigent.scheduled_task_origin"

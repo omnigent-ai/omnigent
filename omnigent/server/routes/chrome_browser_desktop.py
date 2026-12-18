@@ -4,28 +4,24 @@ The desktop app can run Google Chrome on the owner's Mac, signed in as them. The
 binding names the one device whose Mac Chrome may run the session's agent browser
 actions (see ``browser/action_claim``'s ``mac_chrome`` executor). Only the session's
 owner may read or change it, with no admin bypass, and only while the server enables
-``desktop_chrome_browser``, read on each request.
+the Chrome browser (``chrome_browser``), read on each request.
 """
 
 from __future__ import annotations
 
 import asyncio
-from typing import Annotated, Final
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import LEVEL_OWNER, AuthProvider
-from omnigent.server.feature_flags import FeatureFlags, desktop_chrome_browser_enabled
 from omnigent.server.routes._auth_helpers import is_session_owner, require_access, require_user
+from omnigent.server.routes.chrome_browser_setup import require_chrome_browser
 from omnigent.stores import ConversationStore
 from omnigent.stores.conversation_store import CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY
 from omnigent.stores.permission_store import PermissionStore
-
-DESKTOP_CHROME_BROWSER_TURNED_OFF: Final[str] = (
-    "The desktop Chrome browser is turned off on this server."
-)
 
 # A desktop's own opaque id, e.g. a UUID it minted on first launch.
 DesktopDeviceId = Annotated[
@@ -37,13 +33,6 @@ class ChromeBrowserDesktopBinding(BaseModel):
     """The device a session's Chrome browser is bound to; ``null`` when unbound."""
 
     device_id: DesktopDeviceId | None = None
-
-
-def require_desktop_chrome_browser(request: Request) -> None:
-    """Answer 404 unless the server enables the desktop Chrome browser, read on each request."""
-    flags = getattr(request.app.state, "feature_flags", FeatureFlags())
-    if not desktop_chrome_browser_enabled(flags):
-        raise OmnigentError(DESKTOP_CHROME_BROWSER_TURNED_OFF, code=ErrorCode.NOT_FOUND)
 
 
 def create_chrome_browser_desktop_router(
@@ -60,7 +49,7 @@ def create_chrome_browser_desktop_router(
     :param permission_store: Session grants; ``None`` disables the owner check.
     :returns: An :class:`APIRouter` carrying ``GET`` and ``PUT``.
     """
-    router = APIRouter(dependencies=[Depends(require_desktop_chrome_browser)])
+    router = APIRouter(dependencies=[Depends(require_chrome_browser)])
 
     async def owned_binding(request: Request, session_id: str) -> str | None:
         user_id = require_user(request, auth_provider)

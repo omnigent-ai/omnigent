@@ -5816,11 +5816,13 @@ class BrowserActionRequestEvent(_SSEEventBase):
         ``"snapshot"``, ``"click"``, ``"type"``, ``"screenshot"``.
     :param args: Action arguments forwarded from the tool call, e.g.
         ``{"url": "https://example.com"}``.
-    :param mac_chrome_eligible: Whether the runner allows this action to run in
-        the owner's Mac Chrome; ``False`` when it didn't say (an older runner).
+    :param mac_chrome_eligible: Whether the owner's Mac Chrome may run this
+        action: the session's own runner marked it eligible while
+        ``chrome_browser`` was on. ``False``
+        for an older runner, or a request from anyone else.
     :param bound_device: The desktop device a ``mac_chrome`` claim must come from,
-        e.g. ``"device-1"``; ``None`` unless the action is eligible, agent tools
-        for the desktop Chrome browser are on and the session is bound.
+        e.g. ``"device-1"``; ``None`` unless the action is eligible and the
+        session is bound.
     """
 
     type: Literal["browser.action_request"]

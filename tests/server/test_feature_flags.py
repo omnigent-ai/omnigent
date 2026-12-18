@@ -81,8 +81,6 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "floating_composer": False,
         "chrome_browser": False,
         "chrome_browser_agent_tools": False,
-        "desktop_chrome_browser": False,
-        "desktop_chrome_browser_agent_tools": False,
         "shared_session_updates_socket": False,
         "reduced_ui_polling": True,
         "pull_requests_v2": False,

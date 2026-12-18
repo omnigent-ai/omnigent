@@ -2,12 +2,15 @@
 
 An action runs in the desktop app's embedded browser by default. A ``mac_chrome``
 claim runs it in Google Chrome on the session owner's Mac instead, signed in as
-them, so only the owner's desktop bound to the session may make one.
+them, so only the owner's desktop bound to the session may make one, and only for
+an action the session's own runner marked eligible. That desktop gets a short head
+start over embedded claims; after it, they take the action as before.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import secrets
 from typing import Any, Literal
 
@@ -34,7 +37,12 @@ from omnigent.server.auth import (
     LEVEL_EDIT,
     AuthProvider,
 )
-from omnigent.server.feature_flags import FeatureFlags, desktop_chrome_agent_tools_enabled
+from omnigent.server.feature_flags import (
+    Feature,
+    FeatureFlags,
+    deployment_gate_enabled,
+)
+from omnigent.server.routes._agent_origin import runner_hosts_session
 from omnigent.server.routes._auth_helpers import (
     get_user_id as _get_user_id,
 )
@@ -49,9 +57,10 @@ from omnigent.server.routes._sessions.common import (
     _BROWSER_ACTION_TIMEOUT_RESULT,
     _browser_action_claim_events,
     _browser_action_claims,
-    _browser_action_mac_chrome_devices,
+    _browser_action_mac_chrome,
     _browser_action_owners,
     _browser_action_registry,
+    _BrowserMacChromeAction,
     get_server_runner_router,
     set_server_runner_router,
 )
@@ -71,10 +80,14 @@ class BrowserActionClaimRequest(BaseModel):
     """The claiming desktop's device id, required for ``mac_chrome``."""
 
 
-def _desktop_chrome_agent_tools_on(request: Request) -> bool:
-    return desktop_chrome_agent_tools_enabled(
-        getattr(request.app.state, "feature_flags", FeatureFlags())
-    )
+def _mac_chrome_on(request: Request) -> bool:
+    """Whether the Chrome browser, Mac Chrome included, is on for this request, failing closed.
+
+    Not ``chrome_browser_agent_tools``: that holds agents back from the host's Chrome until
+    it has an egress proxy, while the desktop enforces its URL policy on the Mac.
+    """
+    flags = getattr(request.app.state, "feature_flags", FeatureFlags())
+    return deployment_gate_enabled(lambda: flags.enabled(Feature.CHROME_BROWSER), "chrome_browser")
 
 
 def register_browser_routes(
@@ -112,8 +125,10 @@ def register_browser_routes(
             ``"conv_abc123"``.
         :param body: ``{"action": <str>, "args": <dict>, "mac_chrome_eligible":
             <bool>}`` where ``action`` is the ``browser_`` tool name minus the
-            prefix, and ``mac_chrome_eligible`` (missing counts as false) says
-            the runner allows the owner's Mac Chrome to run it.
+            prefix, and ``mac_chrome_eligible`` says the runner allows the
+            owner's Mac Chrome to run it. It counts only from the session's own
+            runner (its tunnel token, on the owner's behalf); a missing stamp or
+            any other caller is not eligible.
         :returns: The renderer's action-result JSON, or the timeout result.
         :raises OmnigentError: 404 if no session exists.
         """
@@ -130,16 +145,27 @@ def register_browser_routes(
             )
         if not isinstance(args, dict):
             args = {}
-        mac_chrome_eligible = body.get("mac_chrome_eligible") is True
-        mac_chrome = mac_chrome_eligible and _desktop_chrome_agent_tools_on(request)
+        mac_chrome = False
         bound_device = None
-        if mac_chrome:
-            labels = await asyncio.to_thread(
-                conversation_store.get_labels,
+        if body.get("mac_chrome_eligible") is True and _mac_chrome_on(request):
+            conversation = await asyncio.to_thread(
+                conversation_store.get_conversation,
                 session_id,
-                (CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,),
+                label_keys=(CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,),
             )
-            bound_device = labels.get(CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY)
+            # Editors, admins and other sessions' agents can reach this route too; the
+            # result of an owner's signed-in Chrome must go only to the owner's runner.
+            mac_chrome = conversation is not None and await asyncio.to_thread(
+                runner_hosts_session,
+                request,
+                conversation,
+                owner=user_id,
+                auth_provider=auth_provider,
+                conversation_store=conversation_store,
+                permission_store=permission_store,
+            )
+            if mac_chrome and conversation is not None:
+                bound_device = conversation.labels.get(CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY)
 
         action_id = f"baction_{secrets.token_hex(16)}"
         future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
@@ -147,18 +173,27 @@ def register_browser_routes(
         _browser_action_registry[action_id] = future
         _browser_action_claim_events[action_id] = claimed
         _browser_action_owners[action_id] = session_id
+        from omnigent.server.routes import sessions as _sessions_facade
+
         if mac_chrome:
-            _browser_action_mac_chrome_devices[action_id] = bound_device
+            head_start_over = asyncio.Event()
+            if bound_device is None:
+                head_start_over.set()
+            _browser_action_mac_chrome[action_id] = _BrowserMacChromeAction(
+                bound_device=bound_device,
+                head_start_over=head_start_over,
+                head_start_ends_at=asyncio.get_running_loop().time()
+                + _sessions_facade._BROWSER_ACTION_MAC_CHROME_HEAD_START_S,
+            )
         try:
             event = BrowserActionRequestEvent(
                 type="browser.action_request",
                 action_id=action_id,
                 action=action,
                 args=args,
-                mac_chrome_eligible=mac_chrome_eligible,
+                mac_chrome_eligible=mac_chrome,
                 bound_device=bound_device,
             )
-            from omnigent.server.routes import sessions as _sessions_facade
 
             delivered = _sessions_facade.session_stream.publish(session_id, event.model_dump())
             if delivered == 0:
@@ -198,7 +233,7 @@ def register_browser_routes(
             _browser_action_claim_events.pop(action_id, None)
             _browser_action_owners.pop(action_id, None)
             _browser_action_claims.pop(action_id, None)
-            _browser_action_mac_chrome_devices.pop(action_id, None)
+            _browser_action_mac_chrome.pop(action_id, None)
 
     @router.post(
         "/sessions/{session_id}/browser/action_claim/{action_id}",
@@ -221,11 +256,16 @@ def register_browser_routes(
         else ``{"claimed": false}``.
 
         A ``mac_chrome`` claim is refused, without taking the lease, unless
-        agent tools for the desktop Chrome browser are on, the caller owns the
-        session (no admin bypass), the runner marked the action eligible, and
-        ``device_id`` is the device the session was bound to when the action
-        was issued. A refusal names its reason in ``refused``: ``turned_off``,
-        ``not_owner``, ``not_eligible``, ``not_bound`` or ``wrong_device``.
+        ``chrome_browser`` is on, the caller owns the session (no admin bypass), the session's runner marked the
+        action eligible, and ``device_id`` is the device the session was bound
+        to when the action was issued and still is. A refusal names its reason
+        in ``refused``: ``turned_off``, ``not_owner``, ``not_eligible``,
+        ``not_bound``, ``wrong_device`` or ``binding_changed``.
+
+        An embedded claim on an eligible, bound action first waits up to
+        ``_BROWSER_ACTION_MAC_CHROME_HEAD_START_S`` for the bound device, which
+        ends early when that device claims or is refused. Other embedded claims
+        don't wait.
 
         :param request: The inbound request, used for identity extraction.
         :param session_id: Session/conversation identifier, e.g.
@@ -243,32 +283,32 @@ def register_browser_routes(
         )
         claim = body or BrowserActionClaimRequest()
         if claim.executor == "mac_chrome":
-            if not _desktop_chrome_agent_tools_on(request):
-                return {"claimed": False, "refused": "turned_off"}
-            conversation = await asyncio.to_thread(
-                conversation_store.get_conversation, session_id, label_keys=()
+            refusal = await mac_chrome_refusal(request, user_id, session_id, action_id, claim)
+            if refusal is not None:
+                mac_action = _mac_chrome_action(session_id, action_id)
+                # The bound device can't take it, so embedded claims needn't wait for it.
+                # A non-owner naming that device can't end its head start.
+                if (
+                    mac_action is not None
+                    and claim.device_id == mac_action.bound_device
+                    and refusal.get("refused") != "not_owner"
+                ):
+                    mac_action.head_start_over.set()
+                return refusal
+        else:
+            mac_action = _mac_chrome_action(session_id, action_id)
+            remaining = (
+                mac_action.head_start_ends_at - asyncio.get_running_loop().time()
+                if mac_action is not None
+                else 0.0
             )
-            # The Mac Chrome is signed in as its owner, so editors and admins can't claim.
-            if conversation is None or not await asyncio.to_thread(
-                is_session_owner,
-                user_id,
-                conversation,
-                auth_provider=auth_provider,
-                permission_store=permission_store,
-            ):
-                return {"claimed": False, "refused": "not_owner"}
+            if mac_action is not None and remaining > 0:
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(mac_action.head_start_over.wait(), remaining)
         # Unknown / already-resolved action: nothing to claim. Checked after any
         # await, so a lease is never taken on an action already cleaned up.
         if _browser_action_owners.get(action_id) != session_id:
             return {"claimed": False}
-        if claim.executor == "mac_chrome":
-            if action_id not in _browser_action_mac_chrome_devices:
-                return {"claimed": False, "refused": "not_eligible"}
-            bound_device = _browser_action_mac_chrome_devices[action_id]
-            if bound_device is None:
-                return {"claimed": False, "refused": "not_bound"}
-            if claim.device_id != bound_device:
-                return {"claimed": False, "refused": "wrong_device"}
         # Single-winner lease via atomic setdefault: a losing racer sees the
         # winner's token, not its own, and bails.
         claim_token = secrets.token_hex(16)
@@ -278,7 +318,58 @@ def register_browser_routes(
         claimed = _browser_action_claim_events.get(action_id)
         if claimed is not None:
             claimed.set()
+        mac_action = _browser_action_mac_chrome.get(action_id)
+        if mac_action is not None:
+            # Waiting embedded claims now lose at once instead of at the head start's end.
+            mac_action.head_start_over.set()
         return {"claimed": True, "claim_token": claim_token}
+
+    def _mac_chrome_action(session_id: str, action_id: str) -> _BrowserMacChromeAction | None:
+        if _browser_action_owners.get(action_id) != session_id:
+            return None
+        return _browser_action_mac_chrome.get(action_id)
+
+    async def mac_chrome_refusal(
+        request: Request,
+        user_id: str | None,
+        session_id: str,
+        action_id: str,
+        claim: BrowserActionClaimRequest,
+    ) -> dict[str, Any] | None:
+        """Why this ``mac_chrome`` claim can't take the lease; ``None`` when it may.
+
+        The checks after the last await run in the same tick as the caller's lease,
+        so the action and its binding can't change between them.
+        """
+        if not _mac_chrome_on(request):
+            return {"claimed": False, "refused": "turned_off"}
+        conversation = await asyncio.to_thread(
+            conversation_store.get_conversation,
+            session_id,
+            label_keys=(CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,),
+        )
+        # The Mac Chrome is signed in as its owner, so editors and admins can't claim.
+        if conversation is None or not await asyncio.to_thread(
+            is_session_owner,
+            user_id,
+            conversation,
+            auth_provider=auth_provider,
+            permission_store=permission_store,
+        ):
+            return {"claimed": False, "refused": "not_owner"}
+        if _browser_action_owners.get(action_id) != session_id:
+            return {"claimed": False}
+        mac_action = _browser_action_mac_chrome.get(action_id)
+        if mac_action is None:
+            return {"claimed": False, "refused": "not_eligible"}
+        if mac_action.bound_device is None:
+            return {"claimed": False, "refused": "not_bound"}
+        if claim.device_id != mac_action.bound_device:
+            return {"claimed": False, "refused": "wrong_device"}
+        # An unbind or rebind since the action was issued revokes the old device.
+        if conversation.labels.get(CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY) != claim.device_id:
+            return {"claimed": False, "refused": "binding_changed"}
+        return None
 
     @router.post(
         "/sessions/{session_id}/browser/action_result/{action_id}",

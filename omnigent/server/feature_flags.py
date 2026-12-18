@@ -83,8 +83,6 @@ class Feature(StrEnum):
     WORKSPACE_SIDEBAR_V2 = "workspace_sidebar_v2"
     CHROME_BROWSER = "chrome_browser"
     CHROME_BROWSER_AGENT_TOOLS = "chrome_browser_agent_tools"
-    DESKTOP_CHROME_BROWSER = "desktop_chrome_browser"
-    DESKTOP_CHROME_BROWSER_AGENT_TOOLS = "desktop_chrome_browser_agent_tools"
     SPACES = "spaces"
     SPACE_SHARING = "space_sharing"
     SHARED_SESSION_UPDATES_SOCKET = "shared_session_updates_socket"
@@ -619,24 +617,6 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.30.0",
     ),
     FeatureDefinition(
-        feature=Feature.DESKTOP_CHROME_BROWSER,
-        description=(
-            "With chrome_browser on, the desktop app can run Google Chrome on the user's Mac "
-            "for the sessions they own and bind each session to one device"
-        ),
-        owner="server",
-        review_by_release="0.36.0",
-    ),
-    FeatureDefinition(
-        feature=Feature.DESKTOP_CHROME_BROWSER_AGENT_TOOLS,
-        description=(
-            "With desktop_chrome_browser on, the owner's bound desktop may run agents' "
-            "browser tools in their Mac's Chrome"
-        ),
-        owner="server",
-        review_by_release="0.36.0",
-    ),
-    FeatureDefinition(
         feature=Feature.REDUCED_UI_POLLING,
         description="Pause hidden-tab polls and slow healthy sidebar polling during live updates",
         owner="web",
@@ -907,24 +887,6 @@ def host_chrome_agent_tools_stamp() -> bool | None:
     except Exception:  # a live provider fails closed
         _logger.warning("Couldn't read the host Chrome agent flags; stamping off", exc_info=True)
         return False
-
-
-def desktop_chrome_browser_enabled(flags: FeatureFlags) -> bool:
-    """Whether the desktop's Mac Chrome is on for the current request, failing closed."""
-    return deployment_gate_enabled(
-        lambda: (
-            flags.enabled(Feature.CHROME_BROWSER) and flags.enabled(Feature.DESKTOP_CHROME_BROWSER)
-        ),
-        "desktop_chrome_browser",
-    )
-
-
-def desktop_chrome_agent_tools_enabled(flags: FeatureFlags) -> bool:
-    """Whether agents' browser tools may run in the owner's Mac Chrome, failing closed."""
-    return desktop_chrome_browser_enabled(flags) and deployment_gate_enabled(
-        lambda: flags.enabled(Feature.DESKTOP_CHROME_BROWSER_AGENT_TOOLS),
-        "desktop_chrome_browser_agent_tools",
-    )
 
 
 def github_read_budget_stamp() -> bool | None:

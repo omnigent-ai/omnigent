@@ -1056,12 +1056,12 @@
               }
             ],
             "default": null,
-            "description": "The desktop device a `mac_chrome` claim must come from, e.g. `\"device-1\"`; `None` unless the action is eligible, agent tools for the desktop Chrome browser are on and the session is bound.",
+            "description": "The desktop device a `mac_chrome` claim must come from, e.g. `\"device-1\"`; `None` unless the action is eligible and the session is bound.",
             "title": "Bound Device"
           },
           "mac_chrome_eligible": {
             "default": false,
-            "description": "Whether the runner allows this action to run in the owner's Mac Chrome; `False` when it didn't say (an older runner).",
+            "description": "Whether the owner's Mac Chrome may run this action: the session's own runner marked it eligible while `chrome_browser` was on. `False` for an older runner, or a request from anyone else.",
             "title": "Mac Chrome Eligible",
             "type": "boolean"
           },
