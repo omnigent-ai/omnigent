@@ -374,6 +374,21 @@ def test_claude_model_uses_the_only_family_an_openai_gateway_has(
     assert env["HARNESS_COPILOT_MODEL"] == "anthropic/claude-sonnet-4.5"
 
 
+def test_no_model_uses_the_family_that_has_a_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    openai_without_default = {
+        key: value for key, value in _COMPATIBLE_PROVIDER["openai"].items() if key != "models"
+    }
+    provider = {**_COMPATIBLE_PROVIDER, "openai": openai_without_default}
+    (tmp_path / "config.yaml").write_text(yaml.safe_dump({"providers": {"router": provider}}))
+    monkeypatch.setenv("ROUTER_KEY", "fixture-key")
+    env = _build_copilot_spawn_env(_make_spec(model=None, auth=ProviderAuth(name="router")))
+    assert env["HARNESS_COPILOT_PROVIDER_TYPE"] == "anthropic"
+    assert env["HARNESS_COPILOT_PROVIDER_BASE_URL"] == "https://llm.example.com"
+    assert env["HARNESS_COPILOT_MODEL"] == "claude-sonnet-4-6"
+
+
 def test_provider_without_an_anthropic_or_openai_family_is_rejected(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

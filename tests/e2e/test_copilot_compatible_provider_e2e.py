@@ -86,4 +86,6 @@ async def test_copilot_answers_through_a_compatible_provider(
 
     [turn] = [event for event in events if isinstance(event, TurnComplete)]
     assert turn.response is not None and _REPLY in turn.response, events
-    assert get_mock_requests(isolated_mock_llm_server_url, key=_MODEL)
+    requests = get_mock_requests(isolated_mock_llm_server_url, key=_MODEL)
+    # Chat Completions carries ``messages``; Responses carries ``input``.
+    assert requests and all(("messages" in body) is (wire_api == "chat") for body in requests)

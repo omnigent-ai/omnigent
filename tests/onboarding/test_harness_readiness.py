@@ -739,6 +739,8 @@ def test_copilot_ready_via_selected_compatible_provider(
             }
         )
     )
+    # A GitHub token does not make up for a selected provider that cannot launch.
+    monkeypatch.setenv("GH_TOKEN", "gho_ambient")
     assert configured_harness_map()["copilot"] is ready
 
 

@@ -308,15 +308,16 @@ def _harness_availability_core(harness: str) -> HarnessAvailability:
             gh_cli_github_token,
         )
 
-        if copilot_github_token_configured() or any(
-            os.environ.get(var) for var in COPILOT_TOKEN_ENV_VARS
-        ):
-            return True
+        # A selected provider is what launches, so a GitHub token can't stand in for it.
         if copilot_backend() == COPILOT_BACKEND_PROVIDER:
             try:
                 return copilot_selected_provider() is not None
             except OmnigentError:
                 return False
+        if copilot_github_token_configured() or any(
+            os.environ.get(var) for var in COPILOT_TOKEN_ENV_VARS
+        ):
+            return True
         try:
             if copilot_databricks_default_provider() is not None:
                 return True

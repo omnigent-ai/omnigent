@@ -2974,7 +2974,8 @@ def _configure_copilot_compatible_provider(env: dict[str, str], provider: Provid
 
     A Claude model uses the provider's ``anthropic`` family and any other model
     its ``openai`` family. A provider with only one of the two serves every
-    model through it, as an OpenAI-compatible gateway does for Claude ids.
+    model through it, as an OpenAI-compatible gateway does for Claude ids. With
+    no model set, a family that has a default model is preferred.
 
     :param env: Mutable spawn-env dict, modified in place.
     :param provider: The provider routing this launch.
@@ -2987,7 +2988,11 @@ def _configure_copilot_compatible_provider(env: dict[str, str], provider: Provid
     candidates = (
         (ANTHROPIC_FAMILY, OPENAI_FAMILY) if is_claude else (OPENAI_FAMILY, ANTHROPIC_FAMILY)
     )
-    family_name = next((name for name in candidates if name in provider.families), None)
+    configured = [name for name in candidates if name in provider.families]
+    if model is None:
+        # With no model to match, a family that has a default goes first.
+        configured.sort(key=lambda name: provider.family_default_model(name) is None)
+    family_name = configured[0] if configured else None
     family = provider.family(family_name) if family_name is not None else None
     if family_name is None or family is None:
         raise HarnessConfigurationError(
