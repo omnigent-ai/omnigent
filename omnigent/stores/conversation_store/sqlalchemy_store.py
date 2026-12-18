@@ -100,6 +100,7 @@ from omnigent.db.utils import (
     strip_nul_bytes,
 )
 from omnigent.entities import (
+    Agent,
     Conversation,
     ConversationItem,
     MessageData,
@@ -2047,6 +2048,31 @@ class SqlAlchemyConversationStore(ConversationStore):
                 cast(SqlConversation, row),
                 meta,
                 _fetch_labels(session, conversation_id, keys=label_keys),
+            )
+
+    def get_parent_launch_context(self, parent: Conversation) -> tuple[Conversation, Agent | None]:
+        """Read the inference snapshot and bound agent together using both primary keys."""
+        with self._session("get_parent_launch_context") as session:
+            row = session.execute(
+                select(SqlConversationMetadata.inference_snapshot, SqlAgent)
+                .outerjoin(
+                    SqlAgent,
+                    and_(
+                        SqlAgent.workspace_id == SqlConversationMetadata.workspace_id,
+                        SqlAgent.id == parent.agent_id,
+                    ),
+                )
+                .where(
+                    SqlConversationMetadata.workspace_id == current_workspace_id(),
+                    SqlConversationMetadata.id == parent.id,
+                )
+            ).one_or_none()
+            if row is None:
+                return parent, None
+            snapshot, agent = row
+            return (
+                replace(parent, inference_snapshot=json.loads(snapshot) if snapshot else None),
+                sql_agent_to_entity(agent, session_id=parent.id) if agent is not None else None,
             )
 
     def has_stored_conversation(self, conversation_id: str) -> bool:

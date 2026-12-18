@@ -50,6 +50,7 @@ from omnigent.entities import (
     ErrorData,
     MessageData,
     NewConversationItem,
+    Project,
     ResourceEventData,
     SlashCommandData,
     TerminalCommandData,
@@ -109,6 +110,7 @@ from omnigent.native.native_coding_agents import (
     native_coding_agent_for_wrapper_label,
 )
 from omnigent.native.permission_modes import (
+    SPEC_PERMISSION_MODE_KEYS,
     automatic_review_launch_args,
     manual_review_launch_args,
 )
@@ -8071,8 +8073,14 @@ async def _ensure_runner_session_initialized(
         from omnigent.server.runner_session_init import (
             is_session_agent_removed,
             runner_inference_verified,
+            runner_sub_agent_unresolved,
         )
 
+        if (unresolved := runner_sub_agent_unresolved(resp, conv.sub_agent_name)) is not None:
+            # The runner refuses to run this child; its next message says so too.
+            if require_success or raise_on_failure or conv.inference_snapshot is not None:
+                raise unresolved
+            return False
         if is_session_agent_removed(resp):
             # Forwarded anyway, the message gets the runner's own "this agent no
             # longer exists" reply; a caller that needs the runner ready gets it now.
@@ -14229,10 +14237,6 @@ def _created_session_title(body: SessionCreateInput, workflow: Workflow | None) 
     return workflow.name
 
 
-# Agent-spec keys with which a worker's own agent chooses its permission mode.
-_SPEC_PERMISSION_MODE_KEYS = ("permission_mode", "yolo", "exec_mode")
-
-
 def _spec_leaves_permission_mode_open(spec: AgentSpec | None) -> bool:
     """
     Whether *spec* was read and chooses no permission mode of its own, even its default.
@@ -14240,11 +14244,11 @@ def _spec_leaves_permission_mode_open(spec: AgentSpec | None) -> bool:
     A spec the server couldn't read might choose one, so it never counts as open.
 
     :param spec: The new session's agent spec, or ``None`` when it couldn't be loaded.
-    :returns: ``True`` when the spec sets none of :data:`_SPEC_PERMISSION_MODE_KEYS`.
+    :returns: ``True`` when the spec sets none of :data:`SPEC_PERMISSION_MODE_KEYS`.
     """
     if spec is None:
         return False
-    return not any(key in spec.executor.config for key in _SPEC_PERMISSION_MODE_KEYS)
+    return not any(key in spec.executor.config for key in SPEC_PERMISSION_MODE_KEYS)
 
 
 def _automatic_approval_launch_args(
@@ -14284,7 +14288,7 @@ def _automatic_approval_launch_args(
         return None
     harness = canonicalize_harness(selected_harness)
     if spec is not None and canonicalize_harness(_spec_harness(spec)) == harness:
-        if any(key in spec.executor.config for key in _SPEC_PERMISSION_MODE_KEYS):
+        if any(key in spec.executor.config for key in SPEC_PERMISSION_MODE_KEYS):
             return None
     if body.automatic_approval is False:
         return manual_review_launch_args(harness)
@@ -14297,6 +14301,109 @@ def _factory_project_active(factory: Any, project_id: str | None) -> bool:
         return False
     project = factory.project(project_id, refresh_gate=False)
     return project is not None and factory.project_active(project)
+
+
+def _factory_parent_harness_match(
+    parent: Conversation, child_harness: str | None, *, spec_harness: str | None = None
+) -> Literal["match", "mismatch", "needs-spec"]:
+    """Use only the validated override or bound spec. Clients can edit presentation labels."""
+    if child_harness not in ("claude-native", "codex-native"):
+        return "mismatch"
+    if not parent.harness_override:
+        if parent.agent_id is None:
+            return "mismatch"
+        if spec_harness is None:
+            return "needs-spec"
+    parent_harness = canonicalize_harness(parent.harness_override or spec_harness)
+    return "match" if parent_harness == child_harness else "mismatch"
+
+
+def _factory_worker_launch_args(
+    harness: str | None,
+    source: Conversation | None,
+    *,
+    headless: bool,
+    factory_active: Callable[[], bool],
+    agent_cache: AgentCache | None,
+    source_harness: str | None = None,
+    source_agent: Agent | None = None,
+    agent_store: AgentStore | None = None,
+) -> list[str] | None:
+    """Verify the parent's native harness only after the live project gate passes."""
+    from omnigent.factory.role_launch import factory_default_launch_args, role_requires_approval
+
+    match = (
+        _factory_parent_harness_match(source, harness, spec_harness=source_harness)
+        if source is not None
+        else "match"
+    )
+    default = (
+        factory_default_launch_args(harness, source=source, headless=headless)
+        if match != "mismatch"
+        else None
+    )
+    # Without flags a headless Codex worker bypasses approval and a role selects auto.
+    fallback = None
+    if (
+        match != "match"
+        and source is not None
+        and harness == "codex-native"
+        and (headless or role_requires_approval(source.labels))
+    ):
+        fallback = manual_review_launch_args(harness)
+    if not (default or fallback) or not factory_active():
+        return None
+    if match == "needs-spec" and source is not None:
+        if source_agent is None and agent_store is None:
+            return fallback
+        if source.sub_agent_name:
+            if source_agent is None and agent_store is not None and source.agent_id is not None:
+                source_agent = agent_store.get(source.agent_id)
+            source_spec = (
+                _resolve_subagent_spec(
+                    agent=source_agent,
+                    sub_agent_name=source.sub_agent_name,
+                    agent_cache=agent_cache,
+                )
+                if source_agent is not None
+                else None
+            )
+            source_harness = (
+                resolve_launch_harness(source_agent, source.harness_override, source_spec)
+                if source_agent is not None and source_spec is not None
+                else None
+            )
+        else:
+            source_harness = _resolve_harness(
+                source, agent=source_agent, agent_store=agent_store, agent_cache=agent_cache
+            )
+        match = _factory_parent_harness_match(source, harness, spec_harness=source_harness)
+    return default if match == "match" else fallback
+
+
+def _worker_factory_active(
+    request: Request,
+    project: Project | None,
+    parent: Conversation | None,
+) -> bool:
+    """Use the resolved project or the child's existing scope, without walking ancestry."""
+    factory = getattr(request.app.state, "factory", None)
+    if factory is None or not factory.may_be_enabled():
+        return False
+    if project is not None:
+        # project_active checks the owner flag and project opt-in before the Lead.
+        return factory.project_active(project)
+    if parent is None:
+        return False
+    project_id = parent.project_id or getattr(request.state, "child_project_id", None)
+    if project_id is None:
+        return False
+    owners = getattr(request.state, "parent_project_owners", {})
+    if project_id in owners:
+        # Access through a project already checked its opt-in and Lead. Recheck the live flag.
+        return factory.enabled_for(owners[project_id])
+    # A direct session grant can authorize the parent without loading its project.
+    return _factory_project_active(factory, project_id)
 
 
 def agent_home_factory_active(request: Request) -> bool:
@@ -14333,8 +14440,13 @@ def _creator_permission_launch_options(
     :param agent_cache: Cache used to load the creator's spec.
     :returns: Launch args and labels, or ``None`` for the new session's agent default.
     """
-    from omnigent.server.scheduled.harness_settings import creator_session_launch_options
+    from omnigent.server.scheduled.harness_settings import (
+        creator_session_launch_options,
+        source_permission_mode,
+    )
 
+    if not creator.terminal_launch_args and source_permission_mode(creator) is None:
+        return None
     creator_host_id = routing_host_id(creator, conversation_store)
     return creator_session_launch_options(
         creator,
@@ -14522,6 +14634,8 @@ async def _create_session_from_existing_agent(
             body=body,
             project_id=role_session.project_id,
             project_identity_id=role_session.identity_id,
+            # identity_session_settings checked project_active for this start.
+            factory_active=True,
             project=getattr(request.state, "role_project", None),
         )
     body = project_resolution.body
@@ -14700,13 +14814,16 @@ async def _create_session_from_existing_agent(
     # bindings and establish a parent-child relationship with a
     # session they don't control.
     if body.parent_session_id is not None:
-        await _require_access(
-            user_id,
-            body.parent_session_id,
-            LEVEL_READ,
-            permission_store,
-            conversation_store,
-        )
+        from omnigent.factory.runtime import capture_parent_project
+
+        with capture_parent_project(request):
+            await _require_access(
+                user_id,
+                body.parent_session_id,
+                LEVEL_READ,
+                permission_store,
+                conversation_store,
+            )
 
     from omnigent.factory.role_launch import (
         require_role_labels,
@@ -15103,16 +15220,8 @@ async def _create_session_from_existing_agent(
 
     # Native-terminal pass-through args.
     #
-    # Named sub-agent creates (``body.sub_agent_name`` set) DERIVE these
-    # from the trusted, server-loaded sub-spec only — any caller-supplied
-    # ``body.terminal_launch_args`` is ignored. This is the YOLO seam:
-    # claude-native maps ``permission_mode`` to ``--permission-mode``,
-    # codex-native defaults to full bypass
-    # (``--dangerously-bypass-approvals-and-sandbox``), and cursor-native
-    # defaults to ``--yolo`` so a headless worker can edit/run unattended
-    # without stalling on native approval prompts (opt out with
-    # ``yolo: false``). A caller cannot inject launch wiring by smuggling
-    # args through the spawn body.
+    # A named worker takes launch args only from its trusted sub-spec. Defer its
+    # headless defaults until Factory has had a chance to choose a safer mode.
     #
     # Sessions that resolve their own agent (top-level sessions and the
     # manual Add Agent child flow where ``sub_agent_name`` is null) keep
@@ -15127,19 +15236,7 @@ async def _create_session_from_existing_agent(
     sub_spec: AgentSpec | None = None
     if body.sub_agent_name:
         sub_spec = selection_spec
-        try:
-            validated_launch_args = (
-                _derive_terminal_launch_args_from_spec(
-                    sub_spec, headless_defaults=not approval_required
-                )
-                if sub_spec is not None and _spec_harness(sub_spec) == selected_harness
-                else None
-            )
-        except ValueError as exc:
-            raise OmnigentError(
-                f"invalid terminal_launch_args in sub-agent spec: {exc}",
-                code=ErrorCode.INVALID_INPUT,
-            ) from exc
+        validated_launch_args = None
     elif body.permission_mode is not None:
         validated_launch_args = permission_launch_args
     else:
@@ -15212,6 +15309,7 @@ async def _create_session_from_existing_agent(
     # Inherit the creator's mode only when the request, automation and readable spec
     # select none.
     creator_permission_labels: dict[str, str] = {}
+    creator_launch_options = None
     inherits_factory_mode = False
     if (
         inherits_modes
@@ -15302,6 +15400,56 @@ async def _create_session_from_existing_agent(
                 from omnigent.factory.role_launch import role_permission_args
 
                 validated_launch_args = role_permission_args(selected_harness, stored_mode)
+
+    # Apply only to new roles and workers. A continuation keeps its source's mode.
+    worker_source = _parent_for_routing or created_by
+    same_agent_source = worker_source is not None and worker_source.agent_id == agent.id
+    if (
+        continuation is None
+        and (project_identity_id is not None or worker_source is not None)
+        and validated_launch_args is None
+        and (needs_launch_args_from_spec or sub_spec is not None)
+        and creator_launch_options is None
+        and _spec_leaves_permission_mode_open(sub_spec or own_spec or approval_spec)
+    ):
+        validated_launch_args = await asyncio.to_thread(
+            _factory_worker_launch_args,
+            selected_harness,
+            worker_source,
+            headless=sub_spec is not None,
+            factory_active=lambda: (
+                factory_active
+                if factory_active is not None
+                else _worker_factory_active(request, launch_project, _parent_for_routing)
+            ),
+            agent_store=agent_store,
+            agent_cache=agent_cache,
+            source_agent=agent if same_agent_source else None,
+            # A named source's spec is resolved inside, only when its harness decides the default.
+            source_harness=(
+                resolve_launch_harness(agent, worker_source.harness_override, root_spec)
+                if same_agent_source
+                and worker_source is not None
+                and not worker_source.sub_agent_name
+                and root_spec is not None
+                else None
+            ),
+        )
+
+    if (
+        sub_spec is not None
+        and validated_launch_args is None
+        and _spec_harness(sub_spec) == selected_harness
+    ):
+        try:
+            validated_launch_args = _derive_terminal_launch_args_from_spec(
+                sub_spec, headless_defaults=not approval_required
+            )
+        except ValueError as exc:
+            raise OmnigentError(
+                f"invalid terminal_launch_args in sub-agent spec: {exc}",
+                code=ErrorCode.INVALID_INPUT,
+            ) from exc
 
     if approval_required or inherits_factory_mode:
         from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
@@ -15871,6 +16019,10 @@ def _create_session_from_bundle(
     created_by: str | None = None,
     agent_store: AgentStore | None = None,
     parent: Conversation | None = None,
+    request: Request | None = None,
+    project: Project | None = None,
+    parent_agent: Agent | None = None,
+    agent_cache: AgentCache | None = None,
 ) -> CreatedSessionResponse:
     """
     Validate, store, and persist a bundled session request.
@@ -15903,6 +16055,10 @@ def _create_session_from_bundle(
         gives every upload its own row.
     :param parent: The authorized parent session row of a child upload. A
         child whose spec sets no launch args starts in its current mode.
+    :param parent_agent: Parent agent joined to the inherited inference metadata.
+    :param agent_cache: Cache for verifying an active Factory parent's harness.
+    :param request: Request for checking a child upload's Factory project.
+    :param project: Project already loaded for this upload, if any.
     :returns: Response with the new session id.
     :raises OmnigentError: If bundle validation or agent insert
         integrity checks fail, or the parent session vanished
@@ -15935,19 +16091,31 @@ def _create_session_from_bundle(
 
     if metadata.parent_session_id is not None and parent is None:
         parent = conversation_store.get_conversation(metadata.parent_session_id)
+    factory_args = None
+    if (
+        parent is not None
+        and request is not None
+        and metadata.terminal_launch_args is None
+        and _spec_leaves_permission_mode_open(spec)
+    ):
+        factory_args = _factory_worker_launch_args(
+            _spec_harness(spec),
+            parent,
+            headless=True,
+            factory_active=lambda: _worker_factory_active(request, project, parent),
+            source_agent=parent_agent,
+            agent_cache=agent_cache,
+        )
     if parent is not None and role_requires_approval(parent.labels):
         from omnigent.factory.agent_rules import role_spec_launch_args
 
-        metadata = metadata.model_copy(
-            update={
-                "terminal_launch_args": role_spec_launch_args(
-                    spec, metadata.labels or {}, metadata.terminal_launch_args, "This role's child"
-                )
-            }
+        role_args = role_spec_launch_args(
+            spec, metadata.labels or {}, metadata.terminal_launch_args, "This role's child"
         )
+        metadata = metadata.model_copy(update={"terminal_launch_args": factory_args or role_args})
     elif metadata.parent_session_id is not None:
         try:
-            terminal_launch_args = _derive_terminal_launch_args_from_spec(spec)
+            terminal_launch_args = factory_args or _derive_terminal_launch_args_from_spec(spec)
         except ValueError as exc:
             raise OmnigentError(
                 f"invalid terminal_launch_args in bundled child spec: {exc}",
@@ -16268,8 +16436,11 @@ async def _handle_mcp_tools_call(
     *,
     actor: dict[str, str] | None = None,
     request: Request | None = None,
-    execute_tool: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
+    execute_tool: Callable[[dict[str, Any], dict[str, str] | None], Awaitable[dict[str, Any]]]
+    | None = None,
     credential_user: str | None = None,
+    ancestry: dict[str, Conversation | None] | None = None,
+    authorized_caller: str | None = None,
 ) -> Response:
     """
     Handle a ``tools/call`` JSON-RPC request for the MCP proxy endpoint.
@@ -16310,6 +16481,8 @@ async def _handle_mcp_tools_call(
         authenticated caller for direct calls, or ``None`` when unknown.
     :param credential_user: Authenticated caller whose registry grant is used;
         independent of the initiating policy actor.
+    :param ancestry: Conversation rows already loaded by this request's access checks.
+    :param authorized_caller: Caller whose Edit access was checked for this request.
     :returns: A JSON-RPC 2.0 response carrying the tool result as MCP
         ``content`` blocks, an ``InputRequiredResult`` on ASK, or an
         error response when the call is denied, the runner is
@@ -16391,8 +16564,12 @@ async def _handle_mcp_tools_call(
         pending = _pending_policy_ask_writes.get(elicitation_id_from_state)
         if pending is None:
             return _mcp_error_response(rpc_id, -32000, "Elicitation not found or already resolved")
-        identity = (session_id, namespaced_name, (actor or {}).get("run_as"), credential_user)
-        if not pending.from_mcp or pending.mcp_call_identity != identity:
+        call_identity = pending.mcp_call_identity
+        if not pending.from_mcp or call_identity is None:
+            return _mcp_error_response(rpc_id, -32000, "Approval does not match this call")
+        # Stored run_as always matches; session, tool and credentials must still match.
+        identity = (session_id, namespaced_name, call_identity[2], credential_user)
+        if call_identity != identity:
             return _mcp_error_response(rpc_id, -32000, "Approval does not match this call")
         if pending.reviewed_arguments is None or arguments != pending.reviewed_arguments:
             return _mcp_error_response(
@@ -16401,6 +16578,33 @@ async def _handle_mcp_tools_call(
         approval = input_responses.get(elicitation_id_from_state) or {}
         if approval.get("action") != "accept":
             return _mcp_error_response(rpc_id, -32000, "Tool call denied by user")
+
+        # Resume the reviewed actor while preserving the retry's current caps.
+        actor = dict(actor or {})
+        actor.pop("run_as", None)
+        if call_identity[2] is not None:
+            actor["run_as"] = call_identity[2]
+        actor = actor or None
+
+        permission_store = (
+            getattr(request.app.state, "permission_store", None) if request is not None else None
+        )
+        if (
+            call_identity[2] is not None
+            and call_identity[2] != authorized_caller
+            and permission_store is not None
+            and not await asyncio.to_thread(
+                check_session_access,
+                (actor or {}).get("run_as"),
+                session_id,
+                LEVEL_EDIT,
+                permission_store,
+                conversation_store,
+                conversation=conv,
+                ancestry=ancestry,
+            )
+        ):
+            return _mcp_error_response(rpc_id, -32000, "Approval does not match this call")
 
         # Re-evaluate policy on every retry; approval cannot override a denial.
         retry_ctx = EvaluationContext(
@@ -16550,7 +16754,7 @@ async def _handle_mcp_tools_call(
             None,
         )
     if execute_tool is not None:
-        exec_data = await execute_tool(arguments)
+        exec_data = await execute_tool(arguments, actor)
     elif registry_config is not None:
         from omnigent.server.registry_gateway import execute_registry_tool
 

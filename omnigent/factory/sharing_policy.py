@@ -120,20 +120,26 @@ class SharingPolicyProvider:
             return _capped(level, session_sharing.READ_ONLY_MODE_LEVELS)
         return level
 
-    def level(self, project: Project, user_id: str | None) -> int | None:
-        level = self.inner.level(project, user_id)
+    def _apply_level_policy(
+        self, project: Project, user_id: str | None, level: int | None
+    ) -> int | None:
         if project.user_id == user_id:
             # The owner is never capped on their own project.
             return level
         return self._project_level(level, factory_sharing_mode(self._state))
 
+    def level(self, project: Project, user_id: str | None) -> int | None:
+        return self._apply_level_policy(project, user_id, self.inner.level(project, user_id))
+
+    def level_for_active_project(self, project: Project, user_id: str | None) -> int | None:
+        """Keep the live sharing policy when the caller already checked activity."""
+        reader = getattr(self.inner, "level_for_active_project", self.inner.level)
+        return self._apply_level_policy(project, user_id, reader(project, user_id))
+
     def cleanup_level(self, project: Project, user_id: str | None) -> int | None:
         """Keep administrative sharing caps when cleanup ignores feature rollout flags."""
         reader = getattr(self.inner, "cleanup_level", self.inner.level)
-        level = reader(project, user_id)
-        if project.user_id == user_id:
-            return level
-        return self._project_level(level, factory_sharing_mode(self._state))
+        return self._apply_level_policy(project, user_id, reader(project, user_id))
 
     def level_in_transaction(
         self, project: Project, user_id: str | None, *, session: Session
@@ -145,9 +151,7 @@ class SharingPolicyProvider:
             if reader is not None
             else self.inner.level(project, user_id)
         )
-        if project.user_id == user_id:
-            return level
-        return self._project_level(level, factory_sharing_mode(self._state))
+        return self._apply_level_policy(project, user_id, level)
 
     def levels(self, project_ids: Sequence[str], user_id: str) -> dict[str, int]:
         mode = factory_sharing_mode(self._state)

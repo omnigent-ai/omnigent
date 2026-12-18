@@ -74,6 +74,11 @@ class BoundedSessionOwner:
 # Pending inputs share the item store, but are not harness transcript history yet.
 PENDING_INPUT_RESPONSE_ID = "pending_input"
 STARTUP_LABEL = "omnigent.startup"
+# The move claim a startup was withdrawn or failed under. A move settles while
+# it still holds the session, so a message held for it can be saved after; this
+# tells that message the startup is settled, while a later move's claim, held
+# before that move marks its own startup pending, isn't taken for it.
+STARTUP_SETTLED_BY_LABEL = "omnigent.startup.settled_by"
 # A withdrawn launch no longer accepts queued inputs.
 STARTUP_WITHDRAWN = "withdrawn"
 MAX_PENDING_INPUTS = 100
@@ -1082,6 +1087,10 @@ class ConversationStore(ABC):
             ``None``.
         """
         ...
+
+    def get_parent_launch_context(self, parent: Conversation) -> tuple[Conversation, Agent | None]:
+        """Refresh the authorized parent's inference snapshot with its agent when available."""
+        return parent, None
 
     @abstractmethod
     def find_conversation_by_external_session_id(
