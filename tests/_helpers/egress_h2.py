@@ -44,48 +44,15 @@ def unused_tcp_port() -> int:
 
 
 @contextlib.contextmanager
-def _open_tls_connect_tunnel(
+def _open_connect_socket(
     proxy_port: int,
     connect_target: str,
     server_hostname: str,
     ca_bundle_path: Path,
     *,
     alpn_protocols: Sequence[str] = ("h2",),
-) -> Iterator[ssl.SSLSocket]:
-    """Establish a CONNECT tunnel through the local proxy and complete TLS handshake."""
-    sock = socket.create_connection(("127.0.0.1", proxy_port), timeout=10)
-    try:
-        sock.sendall(
-            f"CONNECT {connect_target} HTTP/1.1\r\nHost: {connect_target}\r\n\r\n".encode()
-        )
-        head = b""
-        while b"\r\n\r\n" not in head:
-            chunk = sock.recv(4096)
-            if not chunk:
-                break
-            head += chunk
-        assert head.startswith(b"HTTP/1.1 200"), f"CONNECT rejected: {head!r}"
-
-        ctx = ssl.create_default_context(cafile=str(ca_bundle_path))
-        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-        ctx.set_alpn_protocols(list(alpn_protocols))
-        tls = ctx.wrap_socket(sock, server_hostname=server_hostname)
-        try:
-            yield tls
-        finally:
-            tls.close()
-    finally:
-        sock.close()
-
-
-def https_connect_request(
-    proxy_port: int,
-    connect_target: str,
-    server_hostname: str,
-    ca_bundle_path: Path,
-    request: bytes,
-) -> bytes:
-    """Send one HTTP/1.1 request over a CONNECT MITM TLS tunnel."""
+) -> Iterator[tuple[bytes, ssl.SSLSocket | None]]:
+    """Send CONNECT and wrap in TLS when accepted, yielding ``(connect_head, tls_or_none)``."""
     sock = socket.create_connection(("127.0.0.1", proxy_port), timeout=10)
     try:
         sock.sendall(
@@ -98,21 +65,63 @@ def https_connect_request(
                 break
             head += chunk
         if not head.startswith(b"HTTP/1.1 200"):
-            return head
+            yield head, None
+            return
         ctx = ssl.create_default_context(cafile=str(ca_bundle_path))
         ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-        ctx.set_alpn_protocols(["http/1.1"])
+        ctx.set_alpn_protocols(list(alpn_protocols))
         tls = ctx.wrap_socket(sock, server_hostname=server_hostname)
         try:
-            tls.sendall(request)
-            out = bytearray()
-            while chunk := tls.recv(4096):
-                out.extend(chunk)
-            return bytes(out)
+            yield head, tls
         finally:
             tls.close()
     finally:
         sock.close()
+
+
+@contextlib.contextmanager
+def _open_tls_connect_tunnel(
+    proxy_port: int,
+    connect_target: str,
+    server_hostname: str,
+    ca_bundle_path: Path,
+    *,
+    alpn_protocols: Sequence[str] = ("h2",),
+) -> Iterator[ssl.SSLSocket]:
+    """Establish a CONNECT tunnel through the local proxy and complete TLS handshake."""
+    with _open_connect_socket(
+        proxy_port,
+        connect_target,
+        server_hostname,
+        ca_bundle_path,
+        alpn_protocols=alpn_protocols,
+    ) as (head, tls):
+        assert tls is not None, f"CONNECT rejected: {head!r}"
+        yield tls
+
+
+def https_connect_request(
+    proxy_port: int,
+    connect_target: str,
+    server_hostname: str,
+    ca_bundle_path: Path,
+    request: bytes,
+) -> bytes:
+    """Send one HTTP/1.1 request over a CONNECT MITM TLS tunnel."""
+    with _open_connect_socket(
+        proxy_port,
+        connect_target,
+        server_hostname,
+        ca_bundle_path,
+        alpn_protocols=("http/1.1",),
+    ) as (head, tls):
+        if tls is None:
+            return head
+        tls.sendall(request)
+        out = bytearray()
+        while chunk := tls.recv(4096):
+            out.extend(chunk)
+        return bytes(out)
 
 
 def plain_http_proxy_request(proxy_port: int, request: bytes) -> bytes:

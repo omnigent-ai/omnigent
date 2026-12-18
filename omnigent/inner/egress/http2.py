@@ -361,6 +361,27 @@ def _parse_single_content_length(
     return next(iter(values)), True
 
 
+_FORBIDDEN_H1_TRAILER_NAMES = _HOP_BY_HOP_HEADERS | frozenset(
+    {b"te", b"host", b"content-length", b"trailer", b"authorization"}
+)
+
+
+def _filter_h1_trailers(
+    raw_headers: Iterable[tuple[bytes | str, bytes | str]],
+) -> list[tuple[bytes, bytes]]:
+    """Keep valid, RFC 9110-permitted trailer fields for HTTP/1.1 <-> HTTP/2 translation."""
+    trailers: list[tuple[bytes, bytes]] = []
+    for raw_name, raw_value in raw_headers:
+        name = _to_bytes(raw_name).lower()
+        value = _to_bytes(raw_value)
+        if name.startswith(b":") or name in _FORBIDDEN_H1_TRAILER_NAMES:
+            continue
+        if not _HTTP_HEADER_NAME_BYTES_RE.fullmatch(name) or not _is_safe_header_value(value):
+            raise ValueError("malformed HTTP trailer header")
+        trailers.append((name, value))
+    return trailers
+
+
 @dataclass
 class _Http1FallbackStream:
     """Inbound HTTP/2 stream streaming to an HTTP/1.1-only upstream."""
@@ -369,7 +390,10 @@ class _Http1FallbackStream:
     regular_headers: list[tuple[bytes, bytes]]
     content_length: int | None = None
     ended_on_headers: bool = False
+    use_chunked_req: bool = False
     body_queue: asyncio.Queue[tuple[bytes, int] | None] = field(default_factory=asyncio.Queue)
+    pending_trailers: list[tuple[bytes, bytes]] | None = None
+    trailers_rejected: bool = False
     pending_ack: int = 0
     prefetched_upstream: tuple[asyncio.StreamReader, asyncio.StreamWriter] | None = None
 
@@ -941,7 +965,15 @@ async def forward_http2_tunnel(
                 reader, writer = await (open_http1_upstream or open_upstream)()
             req = pending_stream.request
             expected_cl = pending_stream.content_length
-            use_chunked_req = not pending_stream.ended_on_headers and expected_cl is None
+            declares_trailers = any(
+                hdr_name == b"trailer" for hdr_name, _ in pending_stream.regular_headers
+            )
+            use_chunked_req = not pending_stream.ended_on_headers and (
+                expected_cl is None
+                or pending_stream.pending_trailers is not None
+                or declares_trailers
+            )
+            pending_stream.use_chunked_req = use_chunked_req
             lines = [
                 f"{req.method} {req.path} HTTP/1.1\r\n".encode("latin-1"),
                 f"Host: {req.authority}\r\n".encode("latin-1"),
@@ -950,10 +982,10 @@ async def forward_http2_tunnel(
                 if hdr_name in (b"host", b"content-length", b"connection"):
                     continue
                 lines.append(hdr_name + b": " + hdr_value + b"\r\n")
-            if expected_cl is not None:
-                lines.append(f"Content-Length: {expected_cl}\r\n".encode("ascii"))
-            elif use_chunked_req:
+            if use_chunked_req:
                 lines.append(b"Transfer-Encoding: chunked\r\n")
+            elif expected_cl is not None:
+                lines.append(f"Content-Length: {expected_cl}\r\n".encode("ascii"))
             elif req.method in ("POST", "PUT", "PATCH"):
                 lines.append(b"Content-Length: 0\r\n")
             lines.append(b"Connection: close\r\n\r\n")
@@ -983,10 +1015,20 @@ async def forward_http2_tunnel(
                         pending_stream.pending_ack = max(0, pending_stream.pending_ack - fc_len)
                         _safe_ack(client_h2, fc_len, stream_id)
                         await flush_client()
+                if pending_stream.trailers_rejected:
+                    raise ValueError(
+                        "HTTP/1.1 fallback cannot send trailers on Content-Length request "
+                        "without a Trailer header"
+                    )
                 if expected_cl is not None and sent_bytes != expected_cl:
                     raise ValueError("request body shorter than Content-Length")
                 if use_chunked_req:
-                    writer.write(b"0\r\n\r\n")
+                    trailer_block = [b"0\r\n"]
+                    if pending_stream.pending_trailers:
+                        for t_name, t_value in pending_stream.pending_trailers:
+                            trailer_block.append(t_name + b": " + t_value + b"\r\n")
+                    trailer_block.append(b"\r\n")
+                    writer.write(b"".join(trailer_block))
                     await writer.drain()
 
             async def _read_final_head(timeout: float | None) -> _Http1Head | None:
@@ -1098,6 +1140,7 @@ async def forward_http2_tunnel(
                 _flush_outbound_stream(client_h2, stream_id, state, ack_h2=None, ack_stream_id=0)
                 await flush_client()
 
+            response_trailers: list[tuple[bytes, bytes]] = []
             if head.chunked:
                 while True:
                     size_line = await asyncio.wait_for(reader.readline(), timeout=60)
@@ -1105,10 +1148,20 @@ async def forward_http2_tunnel(
                         raise OSError("truncated chunked upstream response")
                     chunk_remaining = int(size_line.split(b";", 1)[0].strip(), 16)
                     if chunk_remaining == 0:
+                        raw_resp_trailers: list[tuple[bytes, bytes]] = []
                         while True:
                             trailer_line = await asyncio.wait_for(reader.readline(), timeout=30)
                             if not trailer_line or trailer_line in (b"\r\n", b"\n"):
                                 break
+                            t_name_raw, sep, t_val_raw = trailer_line.partition(b":")
+                            if not sep:
+                                raise OSError("malformed chunked response trailer line")
+                            raw_resp_trailers.append((t_name_raw.strip(), t_val_raw.strip()))
+                        if raw_resp_trailers:
+                            try:
+                                response_trailers = _filter_h1_trailers(raw_resp_trailers)
+                            except ValueError as exc:
+                                raise OSError(str(exc)) from None
                         break
                     while chunk_remaining > 0:
                         piece = await asyncio.wait_for(
@@ -1137,6 +1190,8 @@ async def forward_http2_tunnel(
                     await _push_chunk(piece)
 
             if stream_id in u2c_states and h1_tasks.get(stream_id) is current_task:
+                if response_trailers:
+                    state.pending_trailers = response_trailers
                 state.end_stream_pending = True
                 response_completed = True
                 _flush_outbound_stream(client_h2, stream_id, state, ack_h2=None, ack_stream_id=0)
@@ -1390,11 +1445,22 @@ async def forward_http2_tunnel(
                     )
                     return
                 admitting_streams.pop(stream_id, None)
+                pending_req_trailers: list[tuple[bytes, bytes]] | None = None
+                if admit.pending_trailers is not None:
+                    try:
+                        pending_req_trailers = _filter_h1_trailers(admit.pending_trailers)
+                    except ValueError as exc:
+                        if h1_conn is not None:
+                            h1_conn[1].close()
+                        _mark_denied()
+                        await _send_client_error(stream_id, 400, str(exc), is_grpc=req.is_grpc)
+                        return
                 pending_h1 = _Http1FallbackStream(
                     request=req,
                     regular_headers=rewritten_headers,
                     content_length=content_length,
                     ended_on_headers=admit.ended_on_headers,
+                    pending_trailers=pending_req_trailers,
                     prefetched_upstream=h1_conn,
                 )
                 for chunk_bytes, fc_len in admit.pending_data:
@@ -1596,6 +1662,17 @@ async def forward_http2_tunnel(
                 if admit is not None:
                     admit.pending_trailers = _filter_h2_headers(event.headers)
                     admit.stream_ended = True
+                    continue
+                pending_h1 = h1_fallback_streams.pop(event.stream_id, None)
+                if pending_h1 is not None:
+                    if not pending_h1.use_chunked_req:
+                        pending_h1.trailers_rejected = True
+                    else:
+                        try:
+                            pending_h1.pending_trailers = _filter_h1_trailers(event.headers)
+                        except ValueError:
+                            pending_h1.trailers_rejected = True
+                    pending_h1.body_queue.put_nowait(None)
                     continue
                 up_conn = client_stream_conn.get(event.stream_id)
                 up_sid = up_conn.client_to_up.get(event.stream_id) if up_conn is not None else None

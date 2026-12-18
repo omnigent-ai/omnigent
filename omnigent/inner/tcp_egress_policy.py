@@ -22,10 +22,8 @@ _DNS_LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\Z")
 _BLOCKED_ZERO_NETWORK = ipaddress.ip_network("0.0.0.0/8")
 _BLOCKED_CONTROL = ipaddress.ip_network("100.100.100.200/32")
 _BLOCKED_IPV4_MAPPED = ipaddress.ip_network("::ffff:0:0/96")
-_BLOCKED_NAT64 = (
-    ipaddress.ip_network("64:ff9b::/96"),
-    ipaddress.ip_network("64:ff9b:1::/48"),
-)
+_NAT64_WELL_KNOWN_PREFIX = ipaddress.ip_network("64:ff9b::/96")
+_BLOCKED_NAT64_LOCAL = ipaddress.ip_network("64:ff9b:1::/48")
 _BLOCKED_IPV6_METADATA = (
     ipaddress.ip_network("fd00:ec2::/32"),
     ipaddress.ip_network("fd20:ce::254/128"),
@@ -37,11 +35,43 @@ _BLOCKED_OVERLAP_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, 
     ipaddress.ip_network("169.254.0.0/16"),
     ipaddress.ip_network("fe80::/10"),
     _BLOCKED_IPV4_MAPPED,
-    *_BLOCKED_NAT64,
+    _BLOCKED_NAT64_LOCAL,
     *_CLOUD_TRAP_NETWORKS,
     _BLOCKED_CONTROL,
     *_BLOCKED_IPV6_METADATA,
 )
+
+
+def _embedded_nat64_ipv4(address: ipaddress.IPv6Address) -> ipaddress.IPv4Address | None:
+    """Extract the embedded IPv4 address from RFC 6052 well-known NAT64 (64:ff9b::/96)."""
+    if address in _NAT64_WELL_KNOWN_PREFIX:
+        return ipaddress.IPv4Address(int(address) & 0xFFFFFFFF)
+    return None
+
+
+def _is_blocked_cidr_network(
+    network: ipaddress.IPv4Network | ipaddress.IPv6Network,
+) -> bool:
+    if isinstance(network, ipaddress.IPv6Network) and network.overlaps(_NAT64_WELL_KNOWN_PREFIX):
+        if network.prefixlen < 96:
+            return True
+        embedded_v4 = ipaddress.IPv4Network(
+            (int(network.network_address) & 0xFFFFFFFF, network.prefixlen - 96),
+            strict=True,
+        )
+        return _is_blocked_cidr_network(embedded_v4)
+    return (
+        network.prefixlen == 0
+        or network.is_loopback
+        or network.is_link_local
+        or network.is_multicast
+        or network.is_unspecified
+        or network.is_reserved
+        or any(
+            network.version == blocked.version and network.overlaps(blocked)
+            for blocked in _BLOCKED_OVERLAP_NETWORKS
+        )
+    )
 
 
 def parse_allowed_cidrs(raw_cidrs: object, *, label: str) -> tuple[str, ...]:
@@ -52,7 +82,8 @@ def parse_allowed_cidrs(raw_cidrs: object, *, label: str) -> tuple[str, ...]:
     :returns: Canonical CIDR strings in input order.
     :raises OmnigentError: If any entry is malformed or overlaps a blocked
         network (loopback, link-local, multicast, unspecified, reserved,
-        ``0.0.0.0/8``, IPv4-mapped IPv6, NAT64, or cloud IMDS/trap addresses).
+        ``0.0.0.0/8``, IPv4-mapped IPv6, NAT64-embedded blocked IPv4,
+        local-use NAT64 ``64:ff9b:1::/48``, or cloud IMDS/trap addresses).
     """
     if raw_cidrs is None:
         return ()
@@ -70,18 +101,7 @@ def parse_allowed_cidrs(raw_cidrs: object, *, label: str) -> tuple[str, ...]:
                 f"{label}.allowed_cidrs contains invalid CIDR",
                 code=ErrorCode.INVALID_INPUT,
             ) from exc
-        if (
-            network.prefixlen == 0
-            or network.is_loopback
-            or network.is_link_local
-            or network.is_multicast
-            or network.is_unspecified
-            or network.is_reserved
-            or any(
-                network.version == blocked.version and network.overlaps(blocked)
-                for blocked in _BLOCKED_OVERLAP_NETWORKS
-            )
-        ):
+        if _is_blocked_cidr_network(network):
             raise OmnigentError(
                 f"{label}.allowed_cidrs includes a blocked or unrestricted network",
                 code=ErrorCode.INVALID_INPUT,
@@ -93,7 +113,18 @@ def parse_allowed_cidrs(raw_cidrs: object, *, label: str) -> tuple[str, ...]:
 def is_blocked_tcp_address(
     address: ipaddress.IPv4Address | ipaddress.IPv6Address,
 ) -> bool:
-    """Exclude local, reserved, and cloud-control destinations even with a CIDR."""
+    """Exclude local, reserved, and cloud-control destinations even with a CIDR.
+
+    Well-known NAT64 addresses (``64:ff9b::/96``) are classified by their
+    embedded IPv4 address so public DNS64 destinations continue to work while
+    translated loopback, link-local, and cloud-control addresses are denied.
+    """
+    if isinstance(address, ipaddress.IPv6Address):
+        if address.ipv4_mapped is not None:
+            return True
+        nat64_v4 = _embedded_nat64_ipv4(address)
+        if nat64_v4 is not None:
+            return is_blocked_tcp_address(nat64_v4)
     return (
         address.is_loopback
         or address.is_link_local
@@ -101,11 +132,10 @@ def is_blocked_tcp_address(
         or address.is_unspecified
         or address.is_reserved
         or address in _BLOCKED_ZERO_NETWORK
-        or (isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None)
         or any(
             address in network
             for network in (
-                *_BLOCKED_NAT64,
+                _BLOCKED_NAT64_LOCAL,
                 *_CLOUD_TRAP_NETWORKS,
                 _BLOCKED_CONTROL,
                 *_BLOCKED_IPV6_METADATA,
@@ -115,9 +145,12 @@ def is_blocked_tcp_address(
 
 
 def is_public_tcp_address(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    """Site-local IPv6 needs an explicit grant; NAT64 ranges are always blocked."""
+    """Classify public destinations, resolving well-known NAT64 via embedded IPv4."""
     if isinstance(address, ipaddress.IPv6Address):
-        if address.is_site_local or any(address in net for net in _BLOCKED_NAT64):
+        nat64_v4 = _embedded_nat64_ipv4(address)
+        if nat64_v4 is not None:
+            return is_public_tcp_address(nat64_v4)
+        if address.is_site_local or address in _BLOCKED_NAT64_LOCAL:
             return False
     return address.is_global
 

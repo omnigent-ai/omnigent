@@ -218,20 +218,55 @@ def test_parse_allowed_cidrs_rejects_overlap_and_mapped_ranges(blocked_cidr: str
         parse_allowed_cidrs([blocked_cidr], label="test")
 
 
-def test_nat64_addresses_are_blocked_and_not_public() -> None:
+@pytest.mark.asyncio
+async def test_nat64_addresses_are_blocked_and_not_public(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import ipaddress
 
     from omnigent.inner.tcp_egress_policy import is_blocked_tcp_address, is_public_tcp_address
 
+    # Embedded blocked IPv4 (IMDS, loopback) and local-use NAT64 remain blocked.
     for addr_str in (
         "64:ff9b::a9fe:a9fe",
         "64:ff9b::7f00:1",
-        "64:ff9b::a00:1",
         "64:ff9b:1::a9fe:a9fe",
     ):
         addr = ipaddress.ip_address(addr_str)
         assert is_blocked_tcp_address(addr) is True
         assert is_public_tcp_address(addr) is False
+
+    # Embedded RFC 1918 private IPv4 (10.0.0.1) is non-public by default, while a
+    # scoped private NAT64 CIDR is accepted by parse_allowed_cidrs.
+    priv_nat64 = ipaddress.ip_address("64:ff9b::a00:1")
+    assert is_blocked_tcp_address(priv_nat64) is False
+    assert is_public_tcp_address(priv_nat64) is False
+    assert parse_allowed_cidrs(["64:ff9b::a00:0/104"], label="test") == ("64:ff9b::a00:0/104",)
+
+    # Embedded public IPv4 (93.184.216.34) stays permitted on DNS64/NAT64 networks
+    # and retains its original IPv6 address when pinned by EgressProxy.
+    pub_nat64 = ipaddress.ip_address("64:ff9b::5db8:d822")
+    assert is_blocked_tcp_address(pub_nat64) is False
+    assert is_public_tcp_address(pub_nat64) is True
+
+    proxy_ca_cert, proxy_ca_key = ensure_ca(cache_dir=tmp_path / "nat64-ca")
+    proxy = EgressProxy(
+        parse_rules(["GET public.example.test/**"]),
+        proxy_ca_cert,
+        proxy_ca_key,
+        block_private_destinations=True,
+    )
+    monkeypatch.setattr(
+        asyncio.get_running_loop(), "getaddrinfo", resolve_to_ips(["64:ff9b::5db8:d822"])
+    )
+    assert await proxy._assert_destination_allowed("public.example.test", 443) == (
+        "64:ff9b::5db8:d822"
+    )
+    monkeypatch.setattr(
+        asyncio.get_running_loop(), "getaddrinfo", resolve_to_ips(["64:ff9b::a9fe:a9fe"])
+    )
+    with pytest.raises(PermissionError, match="blocked"):
+        await proxy._assert_destination_allowed("public.example.test", 443)
 
 
 def test_uploaded_bundle_rejects_literal_mtls_paths_and_resolves_host_identity(
@@ -2377,6 +2412,33 @@ async def test_proxy_h2_client_falls_back_to_http1_only_upstream_and_pins_fallba
                 + b"\r\nConnection: close\r\n\r\n"
                 + body
             )
+        elif req_path == "/api/v1/trailers":
+            assert req_chunked
+            received_chunks = bytearray()
+            while True:
+                size_line = await reader.readline()
+                chunk_size = int(size_line.strip(), 16)
+                if chunk_size == 0:
+                    break
+                received_chunks.extend(await reader.readexactly(chunk_size))
+                await reader.readexactly(2)
+            req_trailers: dict[str, str] = {}
+            while True:
+                tline = await reader.readline()
+                if not tline or tline in (b"\r\n", b"\n"):
+                    break
+                k, _, v = tline.decode("latin-1").partition(":")
+                req_trailers[k.strip().lower()] = v.strip()
+            req_checksum = req_trailers.get("x-upload-checksum", "")
+            body = f"BODY:{received_chunks.decode()}|REQ_TR:{req_checksum}".encode()
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+                b"Transfer-Encoding: chunked\r\nTrailer: X-Resp-Checksum\r\n"
+                b"Connection: close\r\n\r\n"
+                + f"{len(body):x}\r\n".encode("ascii")
+                + body
+                + b"\r\n0\r\nX-Resp-Checksum: sha256=resp456\r\n\r\n"
+            )
         elif req_path == "/api/v1/te-header":
             # Misbehaving HTTP/1.1 upstream echoing request-only TE: gzip must have TE
             # stripped rather than failing h2 response-header encoding.
@@ -2686,6 +2748,28 @@ async def test_proxy_h2_client_falls_back_to_http1_only_upstream_and_pins_fallba
             ],
         )
         assert hdrs_bad[":status"] == "502"
+
+        # 9. Bidirectional trailers survive HTTP/2 <-> HTTP/1.1 chunked fallback.
+        hdrs_tr, body_tr, resp_tr = await asyncio.to_thread(
+            lambda: h2_client_exchange(
+                proxy_port,
+                f"{host}:{upstream_port}",
+                host,
+                proxy_bundle,
+                [
+                    (":method", "POST"),
+                    (":scheme", "https"),
+                    (":authority", f"{host}:{upstream_port}"),
+                    (":path", "/api/v1/trailers"),
+                    ("trailer", "x-upload-checksum"),
+                ],
+                request_body=b"payload-with-trailer",
+                request_trailers=[("x-upload-checksum", "sha256=req123")],
+            )
+        )
+        assert hdrs_tr[":status"] == "200"
+        assert body_tr == b"BODY:payload-with-trailer|REQ_TR:sha256=req123"
+        assert resp_tr["x-resp-checksum"] == "sha256=resp456"
     finally:
         await proxy.stop()
         upstream.close()
