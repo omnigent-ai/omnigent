@@ -12,7 +12,11 @@ import {
   setupResultFrom,
   UNREACHABLE,
 } from "./chromeBrowserSetupApi";
-import type { MacChromeRouteReply, MacChromeViewerBridge } from "./macChromeLocalSocket";
+import {
+  type MacChromeRouteReply,
+  type MacChromeViewerBridge,
+  macChromeUser,
+} from "./macChromeLocalSocket";
 
 /** The parts of the server's Chrome profile setup setting the Mac uses. */
 export interface DeploymentSignInSetting {
@@ -75,17 +79,17 @@ export function macChromeSetupBackend(
   return {
     // The Mac always has both: a window on its own screen, and the user's own Chrome to copy from.
     menuOptions: () => Promise.resolve({ signIn: true, copySignIns: true }),
-    getSetup: () => setup(() => bridge.signInStatus()),
+    getSetup: () => setup(() => bridge.signInStatus(macChromeUser())),
     startSetup: async (_sessionId, startUrl) => {
       const start = startUrl ?? (await setting()).setupStartUrl ?? undefined;
-      return setup(() => bridge.signIn(start));
+      return setup(() => bridge.signIn(start, macChromeUser()));
     },
-    cancelSetup: () => setup(() => bridge.cancelSignIn()),
-    reset: () => setup(() => bridge.resetBrowser()),
+    cancelSetup: () => setup(() => bridge.cancelSignIn(macChromeUser())),
+    reset: () => setup(() => bridge.resetBrowser(macChromeUser())),
     previewCopy: async () => {
       const { copySignInDomains } = await setting();
-      return copyReply(() => bridge.previewCopySignIns(copySignInDomains));
+      return copyReply(() => bridge.previewCopySignIns(copySignInDomains, macChromeUser()));
     },
-    copy: (_sessionId, domains) => copyReply(() => bridge.copySignIns(domains)),
+    copy: (_sessionId, domains) => copyReply(() => bridge.copySignIns(domains, macChromeUser())),
   };
 }

@@ -120,15 +120,20 @@ ipcRenderer.on("omnigent:mac-chrome-viewer-port", (event, message) => {
 /** The Chrome browser tab's view of, and sign-ins for, the desktop's Mac Chrome (macChromeViewerIpc.js). */
 function macChromeViewerBridge() {
   return {
-    attachViewer: (sessionId) =>
-      ipcRenderer.invoke("omnigent:mac-chrome:viewer-attach", { sessionId }),
-    signInStatus: () => ipcRenderer.invoke("omnigent:mac-chrome:sign-in-status"),
-    signIn: (startUrl) => ipcRenderer.invoke("omnigent:mac-chrome:sign-in-start", { startUrl }),
-    cancelSignIn: () => ipcRenderer.invoke("omnigent:mac-chrome:sign-in-cancel"),
-    previewCopySignIns: (domains) =>
-      ipcRenderer.invoke("omnigent:mac-chrome:copy-sign-ins-preview", { domains }),
-    copySignIns: (domains) => ipcRenderer.invoke("omnigent:mac-chrome:copy-sign-ins", { domains }),
-    resetBrowser: () => ipcRenderer.invoke("omnigent:mac-chrome:reset"),
+    // `userId`: the account the page is signed in as, whose own Chrome profile this is.
+    attachViewer: (sessionId, viewport, { userId } = {}) =>
+      ipcRenderer.invoke("omnigent:mac-chrome:viewer-attach", { sessionId, viewport, userId }),
+    signInStatus: ({ userId } = {}) =>
+      ipcRenderer.invoke("omnigent:mac-chrome:sign-in-status", { userId }),
+    signIn: (startUrl, { userId } = {}) =>
+      ipcRenderer.invoke("omnigent:mac-chrome:sign-in-start", { startUrl, userId }),
+    cancelSignIn: ({ userId } = {}) =>
+      ipcRenderer.invoke("omnigent:mac-chrome:sign-in-cancel", { userId }),
+    previewCopySignIns: (domains, { userId } = {}) =>
+      ipcRenderer.invoke("omnigent:mac-chrome:copy-sign-ins-preview", { domains, userId }),
+    copySignIns: (domains, { userId } = {}) =>
+      ipcRenderer.invoke("omnigent:mac-chrome:copy-sign-ins", { domains, userId }),
+    resetBrowser: ({ userId } = {}) => ipcRenderer.invoke("omnigent:mac-chrome:reset", { userId }),
   };
 }
 

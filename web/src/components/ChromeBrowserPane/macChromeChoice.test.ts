@@ -1,22 +1,31 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import { bindSession, macChromeDeviceId, sessionBinding } from "@/lib/macChrome";
-import { chooseMacChrome, takeOverOnThisMac } from "./macChromeChoice";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { bindSession, macChromeDeviceId } from "@/lib/macChrome";
+import { settingsRouteTable } from "@/test/settingsPageRoutes";
+import { chooseMacChrome, readSessionBinding, takeOverOnThisMac } from "./macChromeChoice";
 import type { MacChromeViewerBridge } from "./macChromeLocalSocket";
 
 vi.mock("@/lib/macChrome", () => ({
-  sessionBinding: vi.fn(),
   bindSession: vi.fn(async () => true),
   macChromeDeviceId: vi.fn(),
 }));
 
 const BRIDGE = { version: 1 } as MacChromeViewerBridge;
 const THIS_MAC = "mac-this";
+const BINDING_URL = "/v1/sessions/conv_1/resources/chrome_browser/desktop";
+
+let network = settingsRouteTable([]);
+/** The server's answer to the owner's binding read. */
+function binding(body: unknown, status = 200) {
+  network.set({ url: BINDING_URL, body, status });
+}
 
 beforeEach(() => {
-  vi.mocked(sessionBinding).mockReset();
+  network = settingsRouteTable([]);
+  vi.stubGlobal("fetch", network.fetch);
   vi.mocked(bindSession).mockClear();
   vi.mocked(macChromeDeviceId).mockResolvedValue(THIS_MAC);
 });
+afterEach(() => vi.unstubAllGlobals());
 
 const choose = (overrides: Partial<Parameters<typeof chooseMacChrome>[0]> = {}) =>
   chooseMacChrome({
@@ -27,44 +36,79 @@ const choose = (overrides: Partial<Parameters<typeof chooseMacChrome>[0]> = {}) 
     ...overrides,
   });
 
+describe("readSessionBinding", () => {
+  it("tells a refusal from a failed read", async () => {
+    binding({ device_id: "mac-a" });
+    expect(await readSessionBinding("conv_1")).toBe("mac-a");
+    binding({ device_id: null });
+    expect(await readSessionBinding("conv_1")).toBeNull();
+    binding({ error: { code: "forbidden" } }, 403);
+    expect(await readSessionBinding("conv_1")).toBe("refused");
+    binding({ detail: "Not Found" }, 404);
+    expect(await readSessionBinding("conv_1")).toBe("refused");
+    binding({ detail: "boom" }, 503);
+    expect(await readSessionBinding("conv_1")).toBe("error");
+  });
+});
+
 describe("chooseMacChrome", () => {
   it("shows this Mac's Chrome for an unbound session, and binds it here", async () => {
-    vi.mocked(sessionBinding).mockResolvedValue(null);
+    binding({ device_id: null });
     expect(await choose()).toEqual({ kind: "mac" });
     expect(bindSession).toHaveBeenCalledWith("conv_1", THIS_MAC);
   });
 
   it("shows this Mac's Chrome for a session bound here, without binding again", async () => {
-    vi.mocked(sessionBinding).mockResolvedValue(THIS_MAC);
+    binding({ device_id: THIS_MAC });
     expect(await choose()).toEqual({ kind: "mac" });
     expect(bindSession).not.toHaveBeenCalled();
   });
 
   it("says another Mac has it, and offers to move it here", async () => {
-    vi.mocked(sessionBinding).mockResolvedValue("mac-other");
+    binding({ device_id: "mac-other" });
     expect(await choose()).toEqual({ kind: "elsewhere", canTakeOver: true });
     expect(bindSession).not.toHaveBeenCalled();
   });
 
-  it("shows this Mac's Chrome on a server that can't bind sessions", async () => {
-    vi.mocked(sessionBinding).mockResolvedValue(undefined);
-    expect(await choose()).toEqual({ kind: "mac" });
+  it("never shows this Mac's Chrome to someone who isn't the owner", async () => {
+    binding({ error: { code: "forbidden" } }, 403);
+    expect(await choose()).toEqual({ kind: "none" });
     expect(bindSession).not.toHaveBeenCalled();
   });
 
+  it("never shows it on a server that can't bind sessions", async () => {
+    binding({ detail: "Not Found" }, 404);
+    expect(await choose()).toEqual({ kind: "none" });
+  });
+
+  it("asks again, rather than guessing, when the binding can't be read", async () => {
+    binding({ detail: "boom" }, 503);
+    expect(await choose()).toEqual({ kind: "retry" });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => Promise.reject(new TypeError("offline"))),
+    );
+    expect(await choose()).toEqual({ kind: "retry" });
+  });
+
   it("keeps an offline runner's session here only when it was already here", async () => {
-    vi.mocked(sessionBinding).mockResolvedValue(THIS_MAC);
+    binding({ device_id: THIS_MAC });
     expect(await choose({ hostReason: "offline" })).toEqual({ kind: "mac" });
-    vi.mocked(sessionBinding).mockResolvedValue(null);
+    binding({ device_id: null });
     expect(await choose({ hostReason: "offline" })).toEqual({ kind: "none" });
     expect(bindSession).not.toHaveBeenCalled();
   });
 
   it("points a plain browser or a view-only pane to the Mac", async () => {
-    vi.mocked(sessionBinding).mockResolvedValue("mac-other");
+    binding({ device_id: "mac-other" });
     expect(await choose({ bridge: null })).toEqual({ kind: "elsewhere", canTakeOver: false });
     expect(await choose({ readOnly: true })).toEqual({ kind: "elsewhere", canTakeOver: false });
-    vi.mocked(sessionBinding).mockResolvedValue(undefined);
+    binding({ error: { code: "forbidden" } }, 403);
+    expect(await choose({ bridge: null })).toEqual({ kind: "none" });
+  });
+
+  it("doesn't send a desktop that runs the session but can't show it to another Mac", async () => {
+    binding({ device_id: THIS_MAC });
     expect(await choose({ bridge: null })).toEqual({ kind: "none" });
   });
 

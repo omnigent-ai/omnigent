@@ -6,6 +6,8 @@
  * them leave the Mac.
  */
 
+import { getCurrentUserId } from "@/lib/identity";
+
 /** A route-shaped reply from Electron main: the server setup and copy routes' JSON. */
 export type MacChromeRouteReply = Record<string, unknown>;
 
@@ -15,15 +17,28 @@ export type MacChromeRouteReply = Record<string, unknown>;
  */
 export interface MacChromeViewerBridge {
   version: number;
+  /** `viewport`: the pane's size in CSS pixels, so the first picture is laid out for it. */
   attachViewer: (
     sessionId: string,
+    viewport?: { width: number; height: number },
+    options?: MacChromeUser,
   ) => Promise<{ status: string; attachId?: string; error?: string }>;
-  signInStatus: () => Promise<MacChromeRouteReply>;
-  signIn: (startUrl?: string) => Promise<MacChromeRouteReply>;
-  cancelSignIn: () => Promise<MacChromeRouteReply>;
-  previewCopySignIns: (domains: string[]) => Promise<MacChromeRouteReply>;
-  copySignIns: (domains: string[]) => Promise<MacChromeRouteReply>;
-  resetBrowser: () => Promise<MacChromeRouteReply>;
+  signInStatus: (options?: MacChromeUser) => Promise<MacChromeRouteReply>;
+  signIn: (startUrl?: string, options?: MacChromeUser) => Promise<MacChromeRouteReply>;
+  cancelSignIn: (options?: MacChromeUser) => Promise<MacChromeRouteReply>;
+  previewCopySignIns: (domains: string[], options?: MacChromeUser) => Promise<MacChromeRouteReply>;
+  copySignIns: (domains: string[], options?: MacChromeUser) => Promise<MacChromeRouteReply>;
+  resetBrowser: (options?: MacChromeUser) => Promise<MacChromeRouteReply>;
+}
+
+/** Whose Mac Chrome: each account signed in to a server has its own profile on the Mac. */
+export interface MacChromeUser {
+  userId?: string;
+}
+
+/** The account this page is signed in as, as the agent relay names it. */
+export function macChromeUser(): MacChromeUser {
+  return { userId: getCurrentUserId() ?? "local" };
 }
 
 /** The subset of a WebSocket the pane uses, which `MacChromeLocalSocket` also provides. */
@@ -118,11 +133,15 @@ export class MacChromeLocalSocket implements ChromeBrowserSocket {
   private port: MessagePort | null = null;
   private closed = false;
 
-  constructor(sessionId: string, bridge: MacChromeViewerBridge | null = macChromeViewerBridge()) {
+  constructor(
+    sessionId: string,
+    bridge: MacChromeViewerBridge | null = macChromeViewerBridge(),
+    viewport?: { width: number; height: number },
+  ) {
     this.bridge = bridge;
     listenForPorts();
     // After the caller has added its listeners, so even an immediate failure is heard.
-    void Promise.resolve().then(() => this.open(sessionId));
+    void Promise.resolve().then(() => this.open(sessionId, viewport));
   }
 
   addEventListener(type: "message", listener: (event: MessageEvent) => void): void;
@@ -135,10 +154,17 @@ export class MacChromeLocalSocket implements ChromeBrowserSocket {
     this.events.dispatchEvent(event);
   }
 
-  private async open(sessionId: string): Promise<void> {
+  private async open(
+    sessionId: string,
+    viewport: { width: number; height: number } | undefined,
+  ): Promise<void> {
     try {
       if (!this.bridge) throw new Error("This desktop app can't run a Mac Chrome.");
-      const reply = await this.bridge.attachViewer(sessionId);
+      const reply = await this.bridge.attachViewer(
+        sessionId,
+        viewport && viewport.width > 0 && viewport.height > 0 ? viewport : undefined,
+        macChromeUser(),
+      );
       if (reply.status === "setting_up") {
         this.finish(MAC_CHROME_CLOSE_SETTING_UP, "Signing in");
         return;

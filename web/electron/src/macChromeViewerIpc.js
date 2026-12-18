@@ -7,6 +7,7 @@
 // keeps its per-session tabs.
 
 const { randomUUID } = require("node:crypto");
+const { userIdOf } = require("./macChromeAgentIpc");
 const { VIEWER_CLOSE, attachMacChromeViewer } = require("./macChromeViewer");
 const {
   MacChromeSignInWindow,
@@ -42,9 +43,37 @@ function errorResult(error) {
 }
 
 function registerMacChromeViewerIpc(host, { ipcMain, MessageChannelMain, log = () => {} }) {
-  const ownerFor = (event) => host.ownerFor(event);
+  // Each signed-in account of a server has its own Mac Chrome profile.
+  const ownerFor = (event, args) => host.ownerFor(event, userIdOf(args));
   const viewersByOwner = new WeakMap();
+  // Copies and resets of one Chrome run one at a time, so a copy never lands in a reset profile.
+  const profileWorkByOwner = new WeakMap();
+  const profileWork = (owner, task) => {
+    const next = (profileWorkByOwner.get(owner) ?? Promise.resolve()).then(task, task);
+    profileWorkByOwner.set(
+      owner,
+      next.catch(() => {}),
+    );
+    return next;
+  };
   const signInByOwner = new WeakMap();
+  // Every open viewer, with the server and session it shows, for notices about their tabs.
+  const openViewers = new Map();
+  host.events?.on?.("agent-tab-blocked", ({ server, sessionId, url } = {}) => {
+    let site = "A page";
+    try {
+      site = new URL(url).host || site;
+    } catch {
+      /* no address to name */
+    }
+    for (const [viewer, shows] of openViewers) {
+      if (shows.server === server && shows.sessionId === sessionId) {
+        viewer.notice(
+          `${site} didn't load: in a tab the agent has used, pages on private or local addresses are blocked.`,
+        );
+      }
+    }
+  });
 
   const viewersOf = (owner) => {
     let viewers = viewersByOwner.get(owner);
@@ -67,14 +96,37 @@ function registerMacChromeViewerIpc(host, { ipcMain, MessageChannelMain, log = (
     for (const viewer of [...viewersOf(owner)]) viewer.close(code, reason);
   };
 
-  async function attach(event, sessionId) {
-    const owner = ownerFor(event);
-    if (signInOf(owner).running) return { status: "setting_up" };
+  // Neither viewers nor agents may reach the sign-in window, however they got there.
+  const signingIn = (owner) => Boolean(signInOf(owner).running) || owner.status?.().headed === true;
+
+  // A window that navigates, crashes or closes drops its viewers, as their port can't reach it.
+  const closeWithSender = (sender, viewer) => {
+    const closeViewer = () => viewer.close();
+    const onNavigation = (details) => {
+      if (details?.isMainFrame !== false && !details?.isSameDocument) closeViewer();
+    };
+    sender.once?.("destroyed", closeViewer);
+    sender.once?.("render-process-gone", closeViewer);
+    sender.on?.("did-start-navigation", onNavigation);
+    viewer.once("closed", () => {
+      sender.removeListener?.("destroyed", closeViewer);
+      sender.removeListener?.("render-process-gone", closeViewer);
+      sender.removeListener?.("did-start-navigation", onNavigation);
+    });
+  };
+
+  async function attach(event, args) {
+    const sessionId = sessionIdOf(args);
+    const viewport = args?.viewport;
+    const owner = ownerFor(event, args);
+    if (signingIn(owner)) return { status: "setting_up" };
     const viewers = viewersOf(owner);
     if (viewers.size >= MAX_VIEWERS_PER_CHROME) {
       return { status: "error", error: "Too many Chrome browser tabs are open." };
     }
     const { connection, tabs } = await host.tabsFor(owner, host.serverOf(event));
+    // A sign-in that started while Chrome was being reached must not be streamed.
+    if (signingIn(owner)) return { status: "setting_up" };
     const { port1, port2 } = new MessageChannelMain();
     const release = owner.hold();
     let viewer;
@@ -84,26 +136,39 @@ function registerMacChromeViewerIpc(host, { ipcMain, MessageChannelMain, log = (
         tabs,
         sessionId,
         port: port1,
+        viewport,
         log,
       });
     } catch (error) {
       release();
       throw error;
     }
-    viewers.add(viewer);
     viewer.once("closed", () => {
       viewers.delete(viewer);
+      openViewers.delete(viewer);
       release();
     });
+    if (signingIn(owner)) {
+      viewer.close(VIEWER_CLOSE.settingUp, "Signing in");
+      return { status: "setting_up" };
+    }
+    viewers.add(viewer);
+    openViewers.set(viewer, { server: host.serverOf(event), sessionId });
+    closeWithSender(event.sender, viewer);
     const attachId = randomUUID();
-    // contextBridge can't carry ports, so the preload re-posts it to the page by this id.
-    event.sender.postMessage(VIEWER_PORT_MESSAGE, { attachId }, [port2]);
+    try {
+      // contextBridge can't carry ports, so the preload re-posts it to the page by this id.
+      event.sender.postMessage(VIEWER_PORT_MESSAGE, { attachId }, [port2]);
+    } catch (error) {
+      viewer.close();
+      throw error;
+    }
     return { status: "ok", attachId };
   }
 
   ipcMain.handle(MAC_CHROME_VIEWER_CHANNELS.attach, async (event, args) => {
     try {
-      return await attach(event, sessionIdOf(args));
+      return await attach(event, args);
     } catch (error) {
       // The owner refuses viewers while its sign-in window is up, whoever opened it.
       if (error?.reason === "signing_in") return { status: "setting_up" };
@@ -111,9 +176,9 @@ function registerMacChromeViewerIpc(host, { ipcMain, MessageChannelMain, log = (
     }
   });
 
-  ipcMain.handle(MAC_CHROME_VIEWER_CHANNELS.signInStatus, (event) => {
+  ipcMain.handle(MAC_CHROME_VIEWER_CHANNELS.signInStatus, (event, args) => {
     try {
-      return signInOf(ownerFor(event)).status();
+      return signInOf(ownerFor(event, args)).status();
     } catch (error) {
       return errorResult(error);
     }
@@ -121,7 +186,7 @@ function registerMacChromeViewerIpc(host, { ipcMain, MessageChannelMain, log = (
 
   ipcMain.handle(MAC_CHROME_VIEWER_CHANNELS.signInStart, async (event, args) => {
     try {
-      const owner = ownerFor(event);
+      const owner = ownerFor(event, args);
       return await signInOf(owner).start(args?.startUrl, {
         beforeStop: () => closeViewers(owner, VIEWER_CLOSE.settingUp, "Signing in"),
       });
@@ -130,9 +195,9 @@ function registerMacChromeViewerIpc(host, { ipcMain, MessageChannelMain, log = (
     }
   });
 
-  ipcMain.handle(MAC_CHROME_VIEWER_CHANNELS.signInCancel, async (event) => {
+  ipcMain.handle(MAC_CHROME_VIEWER_CHANNELS.signInCancel, async (event, args) => {
     try {
-      return await signInOf(ownerFor(event)).cancel();
+      return await signInOf(ownerFor(event, args)).cancel();
     } catch (error) {
       return errorResult(error);
     }
@@ -141,7 +206,7 @@ function registerMacChromeViewerIpc(host, { ipcMain, MessageChannelMain, log = (
   ipcMain.handle(MAC_CHROME_VIEWER_CHANNELS.copyPreview, async (event, args) => {
     try {
       // Only a server window may ask, as for every other channel here.
-      ownerFor(event);
+      ownerFor(event, args);
       return await previewCopySignInsToMacChrome({ domains: args?.domains ?? [] });
     } catch (error) {
       return errorResult(error);
@@ -150,24 +215,24 @@ function registerMacChromeViewerIpc(host, { ipcMain, MessageChannelMain, log = (
 
   ipcMain.handle(MAC_CHROME_VIEWER_CHANNELS.copy, async (event, args) => {
     try {
-      const owner = ownerFor(event);
+      const owner = ownerFor(event, args);
       owner.touch();
-      return await copySignInsToMacChrome({
-        domains: args?.domains,
-        connect: () => owner.ensure(),
-        log,
-      });
+      return await profileWork(owner, () =>
+        copySignInsToMacChrome({ domains: args?.domains, connect: () => owner.ensure(), log }),
+      );
     } catch (error) {
       return errorResult(error);
     }
   });
 
-  ipcMain.handle(MAC_CHROME_VIEWER_CHANNELS.reset, async (event) => {
+  ipcMain.handle(MAC_CHROME_VIEWER_CHANNELS.reset, async (event, args) => {
     try {
-      const owner = ownerFor(event);
-      await signInOf(owner).cancel();
-      closeViewers(owner, VIEWER_CLOSE.failed, "The browser was reset");
-      return await resetMacChromeProfile(owner);
+      const owner = ownerFor(event, args);
+      return await profileWork(owner, async () => {
+        await signInOf(owner).cancel();
+        closeViewers(owner, VIEWER_CLOSE.failed, "The browser was reset");
+        return resetMacChromeProfile(owner);
+      });
     } catch (error) {
       return errorResult(error);
     }

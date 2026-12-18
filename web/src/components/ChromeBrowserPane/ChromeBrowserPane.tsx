@@ -409,6 +409,8 @@ export function ChromeBrowserPane({
   const [canTakeOver, setCanTakeOver] = useState(false);
   // The Mac's Chrome said ready but sent no picture in time.
   const [macStalled, setMacStalled] = useState(false);
+  // This session's agent consent for the Mac's Chrome: allowed, declined, or not asked (null).
+  const [macConsent, setMacConsent] = useState<boolean | null>(null);
   const macBridge = useMemo(() => macChromeViewerBridge(), []);
   const setupBackend = useMemo<ChromeBrowserSetupBackend>(
     () => (onMacChrome && macBridge ? macChromeSetupBackend(macBridge) : HOST_SETUP_BACKEND),
@@ -751,6 +753,8 @@ export function ChromeBrowserPane({
     let keyless = false;
     // Whether this run asked if the session has a Mac Chrome; the answer holds until the next run.
     let macAsked = false;
+    // Each run asks the host first, so a host that has gained a Chrome since wins.
+    transportRef.current = "host";
     let macFrameTimer: ReturnType<typeof setTimeout> | null = null;
     let hostProbeTimer: ReturnType<typeof setInterval> | null = null;
     const stopMacTimers = () => {
@@ -791,7 +795,7 @@ export function ChromeBrowserPane({
     const connect = () => {
       const onMac = transportRef.current !== "host" && macBridge !== null;
       const socket: ChromeBrowserSocket = onMac
-        ? new MacChromeLocalSocket(conversationId, macBridge)
+        ? new MacChromeLocalSocket(conversationId, macBridge, stageSizeRef.current)
         : new WebSocket(attachUrl(conversationId, readOnly, keyless));
       setOnMacChrome(onMac);
       setMacStalled(false);
@@ -954,6 +958,13 @@ export function ChromeBrowserPane({
               transportRef.current = hostReason === "offline" ? "mac-offline" : "mac";
               setStatus("connecting");
               connect();
+            } else if (choice.kind === "retry") {
+              if (!mayShowMac) return;
+              // The binding couldn't be read: never guess, ask the host and the server again.
+              macAsked = false;
+              failedAttempts += 1;
+              setStatus("reconnecting");
+              retryTimer = setTimeout(connect, nextReconnectDelay(failedAttempts));
             } else if (choice.kind === "elsewhere") {
               if (retryTimer !== null) clearTimeout(retryTimer);
               retryTimer = null;
@@ -1412,6 +1423,36 @@ export function ChromeBrowserPane({
     else setSetupError(result.error ?? "Browser setup couldn't be cancelled.");
   };
 
+  /** This session's answer to letting its agent use the Mac's Chrome, read as the menu opens. */
+  const refreshMacConsent = () => {
+    const mac = macChromeBridge();
+    if (!onMacChrome || mac === null) return;
+    const session = conversationId;
+    void mac
+      .consent(session, "get")
+      .then((answer) => {
+        if (sessionRef.current === session) setMacConsent(answer);
+      })
+      .catch(() => setMacConsent(null));
+  };
+
+  // A revoke forgets the answer, so the agent's next action asks; "ask" asks again now.
+  const changeMacConsent = async (op: "revoke" | "ask") => {
+    const mac = macChromeBridge();
+    if (mac === null) return;
+    const session = conversationId;
+    try {
+      const answer = await mac.consent(session, op, op === "ask" ? { again: true } : undefined);
+      if (sessionRef.current !== session) return;
+      setMacConsent(op === "revoke" ? null : answer);
+      if (op === "revoke") {
+        setNotice("This session's agent asks again before it uses your Mac's Chrome.");
+      }
+    } catch {
+      setNotice("That didn't work. Try again.");
+    }
+  };
+
   const resetBrowser = async () => {
     const session = conversationId;
     setResetBusy(true);
@@ -1546,7 +1587,7 @@ export function ChromeBrowserPane({
           !viewOnly &&
           serverHasSetup &&
           (status === "live" || status === "setting-up") && (
-            <DropdownMenu>
+            <DropdownMenu onOpenChange={(open) => open && refreshMacConsent()}>
               <DropdownMenuTrigger asChild>
                 <button type="button" aria-label="Browser menu" className={TOOLBAR_BUTTON}>
                   <EllipsisIcon className="size-4" />
@@ -1561,22 +1602,14 @@ export function ChromeBrowserPane({
                     Add sign-ins…
                   </DropdownMenuItem>
                 )}
-                {onMacChrome && macChromeBridge() !== null && (
-                  <DropdownMenuItem
-                    onSelect={() => {
-                      const session = conversationId;
-                      void macChromeBridge()
-                        ?.consent(session, "revoke")
-                        .then(() => {
-                          if (sessionRef.current !== session) return;
-                          setNotice(
-                            "This session's agent asks again before it uses your Mac's Chrome.",
-                          );
-                        })
-                        .catch(() => setNotice("That didn't work. Try again."));
-                    }}
-                  >
+                {onMacChrome && macConsent === true && (
+                  <DropdownMenuItem onSelect={() => void changeMacConsent("revoke")}>
                     Stop this session&apos;s agent using this Chrome
+                  </DropdownMenuItem>
+                )}
+                {onMacChrome && macConsent === false && (
+                  <DropdownMenuItem onSelect={() => void changeMacConsent("ask")}>
+                    Let this session&apos;s agent use this Chrome…
                   </DropdownMenuItem>
                 )}
                 <DropdownMenuItem
@@ -1759,7 +1792,6 @@ export function ChromeBrowserPane({
                       setNotice("This session couldn't move to this Mac. Try again.");
                       return;
                     }
-                    transportRef.current = "mac";
                     setCanTakeOver(false);
                     setAttempt((count) => count + 1);
                   });
