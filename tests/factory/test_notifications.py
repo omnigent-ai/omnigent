@@ -9,6 +9,7 @@ import random
 import threading
 import time
 import uuid
+from collections import deque
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from functools import partial
@@ -2383,10 +2384,12 @@ async def test_project_owners_split_delivery(board: _Board, monkeypatch, mode: s
     checked = []
     release = asyncio.Event()
 
-    async def owns_second(project_ids):
+    async def owned_projects(project_ids):
         checked.append(list(project_ids))
-        if mode == "exception" and first.id in project_ids:
-            raise RuntimeError("ownership unavailable")
+        if mode == "exception":
+            if first.id in project_ids:
+                raise RuntimeError("ownership unavailable")
+            return {third.id}
         if mode == "timeout":
             await release.wait()
         return {second.id, third.id} if second.id in project_ids else set()
@@ -2394,12 +2397,19 @@ async def test_project_owners_split_delivery(board: _Board, monkeypatch, mode: s
     if mode == "timeout":
         monkeypatch.setattr(background, "OWNED_PROJECTS_TIMEOUT_SECONDS", 0.01)
     other = _Sessions()
+    now = time.time() - notifications.RELAY_WINDOW_SECONDS - 1
     worker = FactoryNotifications(
         board.factory,
         other,
-        owned_projects=None if mode == "no-hook" else owns_second,
+        clock=lambda: now,
+        owned_projects=None if mode == "no-hook" else owned_projects,
         batch_writes_enabled=lambda: True,
     )
+    expired = (0, first.id, "expired")
+    fresh = (0, first.id, ticket)
+    worker._relays[expired] = deque([("old", now)])
+    now += notifications.RELAY_WINDOW_SECONDS + 1
+    worker._relays[fresh] = deque([("recent", now)])
     retry = (0, first.id, "input")
     worker._defer_batch(retry)
     second_retry = (0, second.id, "input")
@@ -2414,16 +2424,21 @@ async def test_project_owners_split_delivery(board: _Board, monkeypatch, mode: s
             assert set(other.to()) == {first_lead, second_lead, third_lead, away_lead}
             return
         assert second_retry in worker._retry_at
+        assert expired not in worker._relays
         if mode == "split":
+            assert fresh not in worker._relays
             assert retry not in worker._retry_at
             assert delivery not in worker._delivery_tasks
             assert delivery.cancelled()
         else:
+            assert worker._relays[fresh] == deque([("recent", now)])
             assert worker._retry_at[retry] == backoff
             assert worker._delivery_tasks[delivery] == first.id
             assert not delivery.done()
         if mode == "timeout":
+            now += notifications.RELAY_WINDOW_SECONDS
             await worker.run_pass()  # The previous lookup is still outstanding.
+            assert fresh not in worker._relays
             assert worker._retry_at[retry] == backoff
             assert worker._delivery_tasks[delivery] == first.id
             assert not delivery.done()
@@ -2434,8 +2449,8 @@ async def test_project_owners_split_delivery(board: _Board, monkeypatch, mode: s
     expected = [[first.id, second.id], [third.id]]
     assert checked == (expected[:1] if mode == "timeout" else expected)
     assert board.states(first, ticket) == [NOTIFICATION_PENDING] * 2
-    assert other.to() == ([second_lead] if mode == "split" else [])
-    reads = 2 if mode == "split" else 0  # immediate and digest
+    assert other.to() == {"split": [second_lead], "exception": [third_lead], "timeout": []}[mode]
+    reads = {"split": 2, "exception": 1, "timeout": 0}[mode]  # immediate and digest
     assert sum("FROM projects " in sql for sql in statements) == reads
     assert sum("FROM users " in sql for sql in statements) == reads
     replica = FactoryNotifications(

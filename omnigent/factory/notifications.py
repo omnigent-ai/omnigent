@@ -709,9 +709,10 @@ class FactoryNotifications:
             if key[1] in ownership.not_owned:
                 del self._candidate_cursors[key]
         for key, relays in list(self._relays.items()):
-            if key[1] in ownership.not_owned or (
-                key[1] in ownership.owned
-                and (not relays or self._clock() - relays[-1][1] >= RELAY_WINDOW_SECONDS)
+            if (
+                key[1] in ownership.not_owned
+                or not relays
+                or self._clock() - relays[-1][1] >= RELAY_WINDOW_SECONDS
             ):
                 del self._relays[key]
         for task, project_id in list(self._delivery_tasks.items()):
