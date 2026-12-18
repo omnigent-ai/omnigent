@@ -3061,7 +3061,13 @@ def _build_copilot_spawn_env(
     # Explicitly off unless a provider turns them on, so an inherited gateway
     # flag or endpoint can't override GitHub auth.
     env[_COPILOT_GATEWAY_ENV] = ""
-    env[_COPILOT_PROVIDER_BASE_URL_ENV] = ""
+    for key in (
+        _COPILOT_PROVIDER_BASE_URL_ENV,
+        _COPILOT_PROVIDER_TYPE_ENV,
+        _COPILOT_PROVIDER_AUTH_COMMAND_ENV,
+        _COPILOT_PROVIDER_WIRE_API_ENV,
+    ):
+        env[key] = ""
     if provider is not None and provider.kind == DATABRICKS_KIND:
         _configure_copilot_databricks_gateway(env, provider)
     elif provider is not None:

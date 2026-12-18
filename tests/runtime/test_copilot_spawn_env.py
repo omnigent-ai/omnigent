@@ -355,7 +355,8 @@ def test_provider_auth_naming_compatible_provider_routes_through_it(
     assert env["HARNESS_COPILOT_PROVIDER_BASE_URL"] == endpoint
     assert env["HARNESS_COPILOT_PROVIDER_TYPE"] == provider_type
     assert env["HARNESS_COPILOT_PROVIDER_AUTH_COMMAND"] == "printf %s fixture-key"
-    assert env.get("HARNESS_COPILOT_PROVIDER_WIRE_API") == wire_api
+    # Empty rather than absent, so an inherited wire API can't leak in.
+    assert env["HARNESS_COPILOT_PROVIDER_WIRE_API"] == (wire_api or "")
     assert env["HARNESS_COPILOT_MODEL"] == (model or "gpt-5-5")
     assert "HARNESS_COPILOT_GITHUB_TOKEN" not in env
 

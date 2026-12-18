@@ -76,13 +76,15 @@ async def test_copilot_answers_through_a_compatible_provider(
     monkeypatch.setattr(os, "environ", {**os.environ, **env})
     executor = copilot_harness._build_copilot_executor()
 
-    events = [
-        event
-        async for event in executor.run_turn(
-            [{"role": "user", "content": "Say the marker.", "session_id": "e2e"}], [], "SYS"
-        )
-    ]
-    await executor.close()
+    try:
+        events = [
+            event
+            async for event in executor.run_turn(
+                [{"role": "user", "content": "Say the marker.", "session_id": "e2e"}], [], "SYS"
+            )
+        ]
+    finally:
+        await executor.close()
 
     [turn] = [event for event in events if isinstance(event, TurnComplete)]
     assert turn.response is not None and _REPLY in turn.response, events

@@ -386,7 +386,8 @@ def copilot_selected_provider(config: dict[str, object] | None = None) -> Provid
     :returns: The ``providers:`` entry named by ``copilot.provider``, or ``None``
         when ``copilot.backend`` is not ``provider``.
     :raises OmnigentError: If ``backend: provider`` is set but ``copilot.provider``
-        names no configured provider, or one whose kind Copilot cannot call.
+        names no configured provider, or one whose kind or families Copilot
+        cannot call.
     """
     cfg = load_config() if config is None else config
     fields = _copilot_backend_fields(cfg)
@@ -394,11 +395,15 @@ def copilot_selected_provider(config: dict[str, object] | None = None) -> Provid
         return None
     name = fields.get(_PROVIDER_FIELD)
     entry = load_providers(cfg).get(str(name)) if name else None
-    if entry is None or entry.kind not in COPILOT_COMPATIBLE_PROVIDER_KINDS:
+    if (
+        entry is None
+        or entry.kind not in COPILOT_COMPATIBLE_PROVIDER_KINDS
+        or not {ANTHROPIC_FAMILY, OPENAI_FAMILY} & set(entry.families)
+    ):
         raise OmnigentError(
             "copilot.backend is 'provider', but copilot.provider does not name a "
-            "configured key, gateway or local provider. Fix copilot.provider in "
-            "~/.omnigent/config.yaml and retry.",
+            "configured key, gateway or local provider with an anthropic or openai "
+            "endpoint. Fix copilot.provider in ~/.omnigent/config.yaml and retry.",
             code=ErrorCode.INVALID_INPUT,
         )
     return entry

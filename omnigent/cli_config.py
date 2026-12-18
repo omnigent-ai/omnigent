@@ -3108,10 +3108,13 @@ def _manage_copilot_harness() -> None:
             effective = copilot_databricks_provider_for_default_model(config)
         except OmnigentError:
             picked = effective = None
+        provider_unusable = False
         try:
             compatible = copilot_selected_provider(config)
-        except OmnigentError:
-            compatible = None
+        except OmnigentError as exc:
+            # Launch fails the same way, so don't show a GitHub or Databricks header.
+            compatible, provider_unusable = None, True
+            status = status or str(exc)
 
         rows: list[_HarnessMenuRow] = []
         if picked is not None:
@@ -3143,6 +3146,8 @@ def _manage_copilot_harness() -> None:
 
         if compatible is not None:
             header = f"Copilot — using provider {compatible.name}"
+        elif provider_unusable:
+            header = "Copilot — selected provider is not usable"
         elif effective is not None:
             header = f"Copilot — using Databricks (profile {effective.profile})"
             if picked is not None and token_set:
@@ -4509,13 +4514,25 @@ def _run_configure_harnesses_interactive() -> None:
             _copilot_dbx = copilot_databricks_provider_for_default_model(config)
         except OmnigentError:
             _copilot_dbx = None
+        _copilot_provider_unusable = False
         try:
             _copilot_provider = copilot_selected_provider(config)
         except OmnigentError:
-            _copilot_provider = None
+            _copilot_provider, _copilot_provider_unusable = None, True
         if _copilot_provider is not None:
             rows.append(
                 (COPILOT_KEY, "Copilot", f"Provider · {_copilot_provider.name}", "ready", "")
+            )
+        elif _copilot_provider_unusable:
+            # Launch fails on this, so a GitHub token must not show as ready.
+            rows.append(
+                (
+                    COPILOT_KEY,
+                    "Copilot",
+                    "Provider not usable",
+                    "warn",
+                    "Fix copilot.provider in ~/.omnigent/config.yaml.",
+                )
             )
         elif _copilot_dbx is not None:
             rows.append(

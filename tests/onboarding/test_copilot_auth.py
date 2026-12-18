@@ -497,8 +497,17 @@ def test_selected_provider_returns_named_compatible_provider(tmp_path: Path) -> 
 
 @pytest.mark.parametrize(
     "providers",
-    [{}, {"router": {"kind": "databricks", "profile": "ws"}}],
-    ids=["missing", "databricks-kind"],
+    [
+        {},
+        {"router": {"kind": "databricks", "profile": "ws"}},
+        {
+            "router": {
+                "kind": "key",
+                "gemini": {"base_url": "https://llm.example.com", "api_key_ref": "env:ROUTER_KEY"},
+            }
+        },
+    ],
+    ids=["missing", "databricks-kind", "no-anthropic-or-openai-family"],
 )
 def test_selected_provider_rejects_unusable_provider(
     tmp_path: Path, providers: dict[str, object]
