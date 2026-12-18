@@ -127,10 +127,17 @@ describe("assistant workspace markdown images", () => {
   it("keys project images but leaves Markdown links unkeyed", async () => {
     const content = "/v1/projects/project/files/file/content";
     const keyed = `${content}?${SLICE_KEY_PARAM}=project`;
-    renderMarkdown(`![Screenshot](${content}) [Download](${content}) [Old link](${keyed})`);
+    const otherKey = `${content}?name=a%20b&${SLICE_KEY_PARAM}=other#section`;
+    renderMarkdown(
+      `![Screenshot](${content}) [Download](${content}) [Old link](${keyed}) [Other key](${otherKey})`,
+    );
     expect(await screen.findByRole("img", { name: "Screenshot" })).toHaveAttribute("src", keyed);
     expect(screen.getByRole("link", { name: "Download" })).toHaveAttribute("href", content);
     expect(screen.getByRole("link", { name: "Old link" })).toHaveAttribute("href", content);
+    expect(screen.getByRole("link", { name: "Other key" })).toHaveAttribute(
+      "href",
+      `${content}?name=a%20b#section`,
+    );
   });
 
   it.each([false, true])(

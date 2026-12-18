@@ -49,8 +49,8 @@ export function projectHrefWithoutSliceKey(url: URL, href = url.href): string {
 }
 
 /**
- * A project-file link without its own project's routing key, wherever the key sits, so
- * keyed and unkeyed forms compare equal. Null for other links or for another project's key.
+ * Navigation strips any routing key and preserves the authored path for deployment rebasing.
+ * Pins compare canonical URLs and reject another project's key.
  */
 export function projectFileLinkWithoutSliceKey(
   href: string,
@@ -61,9 +61,8 @@ export function projectFileLinkWithoutSliceKey(
     const url = new URL(href, document.baseURI);
     const projectId = projectFileProjectId(url);
     if (projectId === null) return null;
-    if (url.searchParams.getAll(SLICE_KEY_PARAM).some((key) => key !== projectId)) return null;
-    // Pins compare canonical URLs. Navigation keeps the authored path for deployment rebasing.
     if (usage === "navigation") return projectHrefWithoutSliceKey(url, href);
+    if (url.searchParams.getAll(SLICE_KEY_PARAM).some((key) => key !== projectId)) return null;
     url.searchParams.delete(SLICE_KEY_PARAM);
     return url.href;
   } catch {

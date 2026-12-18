@@ -12,6 +12,12 @@ it("keys downloads and images once and keeps navigation links clean", () => {
   expect(projectFileLinkWithoutSliceKey(keyed, "navigation")).toBe(`${content}?name=a%20b#section`);
 });
 
+it("strips another project's key for navigation but keeps the pin distinct", () => {
+  const href = `${content}?name=a%20b&${SLICE_KEY_PARAM}=other#section`;
+  expect(projectFileLinkWithoutSliceKey(href, "pin")).toBeNull();
+  expect(projectFileLinkWithoutSliceKey(href, "navigation")).toBe(`${content}?name=a%20b#section`);
+});
+
 const key = `${SLICE_KEY_PARAM}=project`;
 it.each([
   [`?${key}&comment=a%20b`, "?comment=a%20b"],
