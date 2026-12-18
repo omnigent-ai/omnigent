@@ -4,6 +4,7 @@ import { useMemo } from "react";
 import { z } from "zod";
 
 import { createDeviceRecentList } from "@/lib/deviceRecentList";
+import { withProjectSliceKey } from "@/lib/projectUrl";
 
 export interface PinnedSessionLink {
   kind: "url";
@@ -28,7 +29,9 @@ const pinSchema = z.object({
   label: z.string().min(1).max(MAX_LABEL_CHARS),
 });
 
-const samePin = (left: PinnedSessionLink, right: PinnedSessionLink) => left.target === right.target;
+const samePin = (left: PinnedSessionLink, right: PinnedSessionLink) =>
+  left.target === right.target ||
+  withProjectSliceKey(left.target) === withProjectSliceKey(right.target);
 
 const list = createDeviceRecentList<PinnedSessionLink>({
   storagePrefix: "omnigent:pinned-session-links",

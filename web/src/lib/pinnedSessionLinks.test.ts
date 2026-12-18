@@ -18,6 +18,7 @@ vi.mock("@/lib/host", async (importOriginal) => ({
 }));
 
 import {
+  isPinned,
   MAX_PINNED_SESSION_LINKS,
   parsePinnableUrl,
   pinSessionLink,
@@ -26,6 +27,7 @@ import {
   usePinnedSessionLinks,
   type PinnedSessionLink,
 } from "./pinnedSessionLinks";
+import { SLICE_KEY_PARAM } from "@/lib/routingKey";
 
 const url = (target: string, label = target): PinnedSessionLink => ({ kind: "url", target, label });
 
@@ -36,6 +38,16 @@ afterEach(() => {
 });
 
 describe("pinned session links", () => {
+  it("matches legacy project file pins only with their own routing key", () => {
+    const file = `${window.location.origin}/v1/projects/project/files/file/content`;
+    const other = `${window.location.origin}/guide`;
+    const keyed = url(`${file}?${SLICE_KEY_PARAM}=project`);
+    expect(isPinned([url(file)], keyed)).toBe(true);
+    expect(isPinned([keyed], url(file))).toBe(true);
+    expect(isPinned([url(file)], url(`${file}?${SLICE_KEY_PARAM}=other`))).toBe(false);
+    expect(isPinned([url(other)], url(`${other}?${SLICE_KEY_PARAM}=project`))).toBe(false);
+  });
+
   it("keeps pins per session in pin order and drops an unpinned one", () => {
     const { result } = renderHook(() => usePinnedSessionLinks("session-a"));
     act(() => {

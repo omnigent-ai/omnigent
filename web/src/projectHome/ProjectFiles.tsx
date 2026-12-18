@@ -39,6 +39,7 @@ import {
 import { Link, useSearchParams } from "@/lib/routing";
 import { ApiError } from "@/lib/sessionsApi";
 import { projectLinkName, safeProjectLinkUrl } from "@/lib/projectLinkUrl";
+import { withProjectSliceKey } from "@/lib/projectUrl";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -443,7 +444,7 @@ export function ProjectFileRow({
                 {name}
               </button>
               <a
-                href={destination}
+                href={withProjectSliceKey(destination)}
                 target="_blank"
                 rel="noopener noreferrer"
                 title={destination}

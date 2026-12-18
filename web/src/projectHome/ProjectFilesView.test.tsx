@@ -8,6 +8,7 @@ import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import userEvent from "@testing-library/user-event";
 import { readProjectFileDraft, saveProjectFileDraft } from "./projectFileDrafts";
+import { SLICE_KEY_PARAM } from "@/lib/routingKey";
 import { factoryKeys } from "@/lib/factoryApi";
 import { FileViewer, PROJECT_COMMENT_LINK_MAX_PAGES } from "@/shell/FileViewer";
 import { ProjectFilesView } from "./ProjectFilesView";
@@ -968,8 +969,10 @@ describe("Factory files", () => {
     );
   });
 
+  const savedFileUrl = `${window.location.origin}/v1/projects/project/files/other/content`;
   it.each([
     ["https://example.com/doc", 1],
+    [savedFileUrl, 1],
     ["javascript:alert(1)", 1],
     ["javascript:alert(1)", 2],
   ] as const)(
@@ -996,13 +999,19 @@ describe("Factory files", () => {
         />,
       );
       if (level === 1) {
+        const expected =
+          destination === savedFileUrl ? `${destination}?${SLICE_KEY_PARAM}=project` : destination;
+        if (destination === savedFileUrl) {
+          const rowLink = await screen.findByRole("link", { name: "Open link: Design notes" });
+          expect(rowLink).toHaveAttribute("href", expected);
+        }
         fireEvent.click(await screen.findByRole("button", { name: /Design notes/ }));
         await screen.findByText("Keep description");
         expect(screen.queryByRole("button", { name: "Edit link" })).toBeNull();
         expect(screen.queryByRole("button", { name: /Actions for/ })).toBeNull();
-        expect(!!screen.queryByRole("link", { name: /Open link/ })).toBe(
-          destination.startsWith("https:"),
-        );
+        const openLink = screen.queryByRole("link", { name: /Open link/ });
+        if (destination.startsWith("javascript:")) expect(openLink).toBeNull();
+        else expect(openLink).toHaveAttribute("href", expected);
         expect(state.requests.some((r) => /\/(content|comments)$/.test(r.url.pathname))).toBe(
           false,
         );
@@ -1332,7 +1341,7 @@ describe("Factory files", () => {
       const canonical = !prefix && !deploymentBase && !bounded && target === "canonical";
       // Separate opens land in the viewer, not the raw content download.
       const viewerLink = (id: string, query = "") =>
-        `${window.location.origin}${deploymentBase}${prefix}/projects/project?projectId=project&artifact=${id}${query}`;
+        `${window.location.origin}${deploymentBase}${prefix}/projects/project?projectId=project&${SLICE_KEY_PARAM}=project&artifact=${id}${query}`;
 
       async function openViewer({ initialComment = "linked", paginate = false } = {}) {
         const state = await serve();
@@ -1453,7 +1462,7 @@ describe("Factory files", () => {
         for (const name of ["Session conversation", "Other project", "Protocol-relative guide"]) {
           expect.soft(preview().queryByRole("link", { name })).not.toBeNull();
         }
-        const contentPath = `${deploymentBase}/v1/projects/project/files/other/content`;
+        const contentPath = `${deploymentBase}/v1/projects/project/files/other/content?${SLICE_KEY_PARAM}=project`;
         expect
           .soft(related)
           .toHaveAttribute(
@@ -1498,11 +1507,13 @@ describe("Factory files", () => {
         const copied = new URL(await navigator.clipboard.readText());
         expect.soft(copied.pathname).toBe(`${deploymentBase}${prefix}/projects/project`);
         expect(copied.searchParams.get("artifact")).toBe("file");
+        expect(copied.searchParams.get(SLICE_KEY_PARAM)).toBe("project");
         fireEvent.click(within(toolbar()).getByRole("button", { name: "Open in new tab" }));
         const openedViewer = new URL(opened.pop()!);
         expect.soft(openedViewer.pathname).toBe(`${deploymentBase}${prefix}/projects/project`);
         expect(openedViewer.searchParams.get("artifact")).toBe("file");
         expect(openedViewer.searchParams.get("full")).toBe("1");
+        expect(openedViewer.searchParams.get(SLICE_KEY_PARAM)).toBe("project");
         fireEvent.click(await preview().findByText("Relative notes"));
         expect(paths).toEqual([]);
         expect(screen.getByTestId("url")).toHaveTextContent("comment=linked");
@@ -1996,7 +2007,7 @@ describe("project comment draft lifetimes", () => {
         fireEvent.click(await screen.findByRole("link", { name: "Related notes" }));
         await waitFor(() =>
           expect(opened).toHaveBeenCalledWith(
-            `${window.location.origin}/projects/project?projectId=project&artifact=other`,
+            `${window.location.origin}/projects/project?projectId=project&${SLICE_KEY_PARAM}=project&artifact=other`,
             "_blank",
             expect.any(String),
           ),
