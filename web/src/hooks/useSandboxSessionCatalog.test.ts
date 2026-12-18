@@ -54,16 +54,19 @@ describe("launchSelectionResets", () => {
     });
   });
 
-  it.each(["system.ai.gpt-6-2-sol", "gpt-6.2-sol"])(
-    "keeps the launch pick %s when the sandbox lists its catalog namesake",
-    (model) => {
-      const models = [{ id: "main.default.gpt-6-2-sol", model: "main.default.gpt-6-2-sol" }];
-      expect(launchSelectionResets("codex-native", models, model, null)).toEqual({
-        model: false,
-        effort: false,
-      });
-    },
-  );
+  it.each([
+    ["system.ai.gpt-6-2-sol", ["main.default.gpt-6-2-sol"], false],
+    ["gpt-6.2-sol", ["main.default.gpt-6-2-sol"], true],
+    ["other.default.gpt-6-2-sol", ["main.default.gpt-6-2-sol"], true],
+    ["system.ai.gpt-6-2-sol", ["main.default.gpt-6-2-sol", "other.default.gpt-6-2-sol"], true],
+    ["system.ai.gpt-6-2-astra", ["main.default.gpt-6-2-sol"], true],
+  ])("checks catalog namesakes for %s", (model, ids, reset) => {
+    const models = ids.map((id) => ({ id, model: id }));
+    expect(launchSelectionResets("codex-native", models, model, null)).toEqual({
+      model: reset,
+      effort: false,
+    });
+  });
 
   it("matches a provider-facing model id and leaves an empty catalog alone", () => {
     const models = [{ id: "opus", model: "system.ai.claude-opus-5" }];

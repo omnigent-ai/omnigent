@@ -9,11 +9,10 @@ const CATALOG_PREFIXES = ["databricks-", "system.ai."] as const;
  * Comparison only, never a value to send anywhere: Codex spells versions with
  * dots (``gpt-5.6-luna``) where the catalog spells them with dashes
  * (``databricks-gpt-5-6-luna``), and Codex's bundled rows carry its own
- * spelling in both ``id`` and ``model``. The default fold mirrors the server's
- * ``comparable_model_id``; the optional leaf fold also removes a three-part
- * catalog qualification for picker matching.
+ * spelling in both ``id`` and ``model``. Mirrors the server's
+ * ``comparable_model_id``.
  */
-function comparableModelId(model: string | null | undefined, catalogLeaf = false): string {
+function comparableModelId(model: string | null | undefined): string {
   // Null-safe: a picker row may carry a null ``model`` (cursor rows have
   // only ``id`` + ``displayName``), and folding it must not throw. An empty
   // fold never equals a real (non-empty) target, so it simply never matches.
@@ -27,15 +26,15 @@ function comparableModelId(model: string | null | undefined, catalogLeaf = false
       break;
     }
   }
-  if (catalogLeaf) bare = bare.replace(/^[a-z0-9_]+\.[a-z0-9_]+\.(?=.)/, "");
   return bare.replaceAll(".", "-");
 }
 
 /**
  * Find a native picker option by its UI alias or provider-facing model id.
  *
- * Exact matches win, followed by prefix/dot aliases, then catalog leaf aliases.
- * Within a tier the first row in catalog order wins.
+ * Exact matches win, followed by prefix/dot aliases. Finally, a unique
+ * three-part namesake across the system.ai boundary matches, mirroring the
+ * runner's ``qualified_codex_namesake``; ambiguous namesakes do not match.
  *
  * @param options - Native model options from the session snapshot.
  * @param model - Candidate model id, e.g. ``"gpt-5.5"``.
@@ -49,17 +48,37 @@ export function findNativeModelOption(
   if (!raw) return null;
   const exact = options.find((option) => option.id === raw || option.model === raw);
   if (exact !== undefined) return exact;
-  for (const catalogLeaf of [false, true]) {
-    const target = comparableModelId(raw, catalogLeaf);
-    if (!target) continue;
-    const match = options.find(
-      (option) =>
-        (option.id != null && comparableModelId(option.id, catalogLeaf) === target) ||
-        (option.model != null && comparableModelId(option.model, catalogLeaf) === target),
-    );
-    if (match !== undefined) return match;
+  const target = comparableModelId(raw);
+  const folded = target
+    ? options.find(
+        (option) =>
+          (option.id != null && comparableModelId(option.id) === target) ||
+          (option.model != null && comparableModelId(option.model) === target),
+      )
+    : undefined;
+  if (folded !== undefined) return folded;
+
+  const pickParts = raw.split(".");
+  if (pickParts.length !== 3 || pickParts.some((part) => !part.trim())) return null;
+  const pickIsSystem = raw.startsWith("system.ai.");
+  let namesake: NativeModelOption | null = null;
+  for (const option of options) {
+    const matches = [option.id, option.model].some((value) => {
+      if (typeof value !== "string") return false;
+      const parts = value.split(".");
+      return (
+        parts.length === 3 &&
+        parts.every((part) => part.trim()) &&
+        parts[2] === pickParts[2] &&
+        value.startsWith("system.ai.") !== pickIsSystem
+      );
+    });
+    if (matches) {
+      if (namesake !== null) return null;
+      namesake = option;
+    }
   }
-  return null;
+  return namesake;
 }
 
 /**
