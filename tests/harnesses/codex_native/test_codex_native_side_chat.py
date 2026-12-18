@@ -88,6 +88,69 @@ def _write_parent_settings(bridge_dir: Path, model: str | None, effort: str | No
     (codex_home / "config.toml").write_text("".join(lines), encoding="utf-8")
 
 
+class _SavedSideChatHistory:
+    """Write a side-chat rollout with reference context and recorded usage."""
+
+    @staticmethod
+    def message(text: str) -> _JsonObject:
+        return {
+            "id": text,
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": text}],
+            "created_at": 20,
+        }
+
+    def __init__(
+        self,
+        bridge_dir: Path,
+        thread_id: str,
+        *,
+        parent_text: str,
+        side_texts: list[str],
+        model_provider: str,
+        usage: tuple[int, int, int],
+        baseline: tuple[int, int, int],
+    ) -> None:
+        def rollout(items: list[_JsonObject], session_id: str) -> list[_JsonObject]:
+            return codex_native._codex_rollout_records_from_session_items(
+                items,
+                session_id=session_id,
+                external_session_id=thread_id,
+                cwd=bridge_dir,
+                model_provider=model_provider,
+                cli_version="0.0.0",
+            )
+
+        self.records = rollout([self.message(parent_text)], "conv_parent")
+        self.records.append(
+            {
+                "timestamp": self.records[0]["timestamp"],
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "developer",
+                    "content": [
+                        {"type": "input_text", "text": side_chat.SIDE_REFERENCE_ONLY_INSTRUCTIONS}
+                    ],
+                },
+            }
+        )
+        self.records.extend(rollout([self.message(text) for text in side_texts], "conv_side")[1:])
+        self.usage = codex_native._codex_token_usage(
+            input_tokens=usage[0], cached_input_tokens=usage[1], output_tokens=usage[2]
+        )
+        self.records.append(
+            codex_native._codex_token_count_record(self.records, total_token_usage=self.usage)
+        )
+        self.path = codex_native._codex_resume_rollout_path(
+            codex_home_for_bridge_dir(bridge_dir), thread_id
+        )
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text("".join(json.dumps(record) + "\n" for record in self.records))
+        record_child_usage_baseline(bridge_dir, thread_id, baseline)
+
+
 def _text_items(text: str) -> list[_JsonObject]:
     return [{"type": "text", "text": text}]
 
@@ -1261,49 +1324,16 @@ async def test_provider_refusal_preserves_existing_side_chat_rollout(
             side_chat.PARENT_REFERENCE_ITEM_LABEL: "parent-reference",
         },
     }
-    path = codex_native._codex_resume_rollout_path(codex_home_for_bridge_dir(tmp_path), thread_id)
-    path.parent.mkdir(parents=True, exist_ok=True)
-
-    def message(text: str) -> _JsonObject:
-        return {
-            "id": text,
-            "type": "message",
-            "role": "user",
-            "content": [{"type": "input_text", "text": text}],
-            "created_at": 20,
-        }
-
-    def rollout(items: list[_JsonObject], session_id: str) -> list[_JsonObject]:
-        return codex_native._codex_rollout_records_from_session_items(
-            items,
-            session_id=session_id,
-            external_session_id=thread_id,
-            cwd=tmp_path,
-            model_provider="old_provider",
-            cli_version="0.0.0",
-        )
-
-    records = rollout([message("saved parent reference")], "conv_parent")
-    records.append(
-        {
-            "timestamp": records[0]["timestamp"],
-            "type": "response_item",
-            "payload": {
-                "type": "message",
-                "role": "developer",
-                "content": [
-                    {"type": "input_text", "text": side_chat.SIDE_REFERENCE_ONLY_INSTRUCTIONS}
-                ],
-            },
-        }
+    history = _SavedSideChatHistory(
+        tmp_path,
+        thread_id,
+        parent_text="saved parent reference",
+        side_texts=["saved side question"],
+        model_provider="old_provider",
+        usage=(137, 30, 20),
+        baseline=(4, 2, 1),
     )
-    records.extend(rollout([message("saved side question")], "conv_side")[1:])
-    usage = codex_native._codex_token_usage(
-        input_tokens=137, cached_input_tokens=30, output_tokens=20
-    )
-    records.append(codex_native._codex_token_count_record(records, total_token_usage=usage))
-    path.write_text("".join(json.dumps(record) + "\n" for record in records))
-    record_child_usage_baseline(tmp_path, thread_id, (4, 2, 1))
+    path, records, usage = history.path, history.records, history.usage
     child_reads = 0
     history_requests: list[str] = []
 
@@ -1316,10 +1346,10 @@ async def test_provider_refusal_preserves_existing_side_chat_rollout(
             return httpx.Response(200, json={"workspace": str(tmp_path)})
         history_requests.append(request.url.path)
         if request.url.path == "/v1/sessions/conv_parent/items":
-            items = [message("parent-reference")]
+            items = [history.message("parent-reference")]
         else:
             assert request.url.path == "/v1/sessions/conv_side/items"
-            items = [message("saved side question")]
+            items = [history.message("saved side question")]
         return httpx.Response(200, json={"data": items, "has_more": False})
 
     error_data = (
@@ -1480,50 +1510,16 @@ async def test_provider_retry_refusal_preserves_history_and_allows_reopen(
         },
     }
 
-    def message(text: str) -> _JsonObject:
-        return {
-            "id": text,
-            "type": "message",
-            "role": "user",
-            "content": [{"type": "input_text", "text": text}],
-            "created_at": 20,
-        }
-
-    def rollout(items: list[_JsonObject], session_id: str) -> list[_JsonObject]:
-        return codex_native._codex_rollout_records_from_session_items(
-            items,
-            session_id=session_id,
-            external_session_id=thread_id,
-            cwd=tmp_path,
-            model_provider="old_provider",
-            cli_version="0.0.0",
-        )
-
-    usage = codex_native._codex_token_usage(
-        input_tokens=137, cached_input_tokens=30, output_tokens=20
+    history = _SavedSideChatHistory(
+        tmp_path,
+        thread_id,
+        parent_text="parent-reference",
+        side_texts=["side-first", "side-second"],
+        model_provider="old_provider",
+        usage=(137, 30, 20),
+        baseline=(400, 200, 100),
     )
-    saved_records = rollout([message("parent-reference")], "conv_parent")
-    saved_records.append(
-        {
-            "timestamp": saved_records[0]["timestamp"],
-            "type": "response_item",
-            "payload": {
-                "type": "message",
-                "role": "developer",
-                "content": [
-                    {"type": "input_text", "text": side_chat.SIDE_REFERENCE_ONLY_INSTRUCTIONS}
-                ],
-            },
-        }
-    )
-    saved_records.extend(rollout([message("side-first"), message("side-second")], "conv_side")[1:])
-    saved_records.append(
-        codex_native._codex_token_count_record(saved_records, total_token_usage=usage)
-    )
-    path = codex_native._codex_resume_rollout_path(codex_home_for_bridge_dir(tmp_path), thread_id)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("".join(json.dumps(record) + "\n" for record in saved_records))
-    record_child_usage_baseline(tmp_path, thread_id, (400, 200, 100))
+    path, saved_records, usage = history.path, history.records, history.usage
     state = fwd._CodexForwarderState(
         parent_session_id="conv_parent", child_usage_baseline_dir=tmp_path
     )
@@ -1539,10 +1535,10 @@ async def test_provider_retry_refusal_preserves_history_and_allows_reopen(
             return httpx.Response(200, json={"workspace": str(tmp_path)})
         history_reads.append(request.url.path)
         if request.url.path == "/v1/sessions/conv_parent/items":
-            items = [message("parent-reference"), message("parent-after")]
+            items = [history.message("parent-reference"), history.message("parent-after")]
         else:
             assert request.url.path == "/v1/sessions/conv_side/items"
-            items = [message("side-first"), message("side-second")]
+            items = [history.message("side-first"), history.message("side-second")]
         return httpx.Response(200, json={"data": items, "has_more": False})
 
     refusal = CodexAppServerResponseError(
