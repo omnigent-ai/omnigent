@@ -42,7 +42,25 @@ function fakeChrome() {
       const reply = refused
         ? { id: message.id, error: { code: -32602, message: "No target with given id found" } }
         : { id: message.id, result };
-      const deliver = () => onMessage(JSON.stringify(reply));
+      // As Chrome does, an attach is announced before its reply; the connection registers it then.
+      const announce =
+        message.method === "Target.attachToTarget" && !refused
+          ? () =>
+              onMessage(
+                JSON.stringify({
+                  method: "Target.attachedToTarget",
+                  params: {
+                    sessionId: result.sessionId,
+                    targetInfo: { targetId: message.params.targetId, type: "page" },
+                    waitingForDebugger: false,
+                  },
+                }),
+              )
+          : () => {};
+      const deliver = () => {
+        announce();
+        onMessage(JSON.stringify(reply));
+      };
       if (held.has(message.method)) held.get(message.method).push(deliver);
       else queueMicrotask(deliver);
     },
