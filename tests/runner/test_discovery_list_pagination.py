@@ -865,9 +865,7 @@ async def test_sys_session_list_created_by_this_session_finds_workers_in_one_cal
 async def test_sys_session_list_created_by_this_session_stops_at_the_scan_limit() -> None:
     """A huge account gets a cursor after the scan limit, and continuing finds the rest.
 
-    A capability probe failing mid-scan can't switch the call to wider older-server
-    reads past the limit; the next call continues under the older-server scope.
-    """
+    A capability probe failing mid-scan changes neither that call's scope nor its read size."""
     scan_limit = tool_dispatch._CREATED_SESSIONS_SCAN_LIMIT
     read_limit = tool_dispatch._CREATED_SESSIONS_READ_LIMIT
     rows = _worker_rows(scan_limit + 10, {scan_limit + 5})
