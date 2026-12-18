@@ -50,6 +50,7 @@ def _run(
     failures: list | None = None,
     latency_ms: int = 0,
     host_setup: dict | None = None,
+    hold_hello: bool = False,
 ) -> dict:
     node = shutil.which("node")
     if node is None:
@@ -67,6 +68,7 @@ def _run(
         "failures": failures or [],
         "latencyMs": latency_ms,
         "hostSetup": host_setup or {},
+        "holdHello": hold_hello,
     }
     match = re.search(r"<script>(.*)</script>", page_text or PAGE.read_text(), re.DOTALL)
     assert match is not None
@@ -102,6 +104,47 @@ def test_a_populated_board_shows_counts_sections_and_review_tickets(tmp_path: Pa
     assert seen["timers"] == 1  # the next refresh is armed
 
 
+def test_sections_hold_their_own_tickets_and_show_more_and_fewer_work(tmp_path: Path) -> None:
+    items = [
+        _ticket("in_progress", f"Work {n}", updatedAgoSeconds=100 * (n + 1)) for n in range(8)
+    ]
+    items[0]["needsInput"] = True  # also matches "In progress", which skips what is already shown
+    items += [
+        _ticket("open", "Open question", needsInput=True, updatedAgoSeconds=50),
+        _ticket("open", "Open plain", updatedAgoSeconds=60),
+        _ticket("done", "Recent done", updatedAgoSeconds=3600),
+        _ticket("done", "Old done", updatedAgoSeconds=86400 * 30),
+    ]
+    seen = _run(tmp_path, _seed(items), [{"click": "Show 1 more"}, {"click": "Show fewer"}])
+    needs, progress, opened, shipped = seen["first"]["sectionTexts"]
+    assert "Work 0" in needs and "Open question" in needs
+    assert "Work 0" not in progress and "Work 1" in progress  # shown above, so skipped here
+    assert "Show 1 more" in progress  # seven match; six are shown
+    assert "Open question" not in opened and "Open plain" in opened
+    assert "Recent done" in shipped and "Old done" not in shipped
+    more, fewer = seen["click#0"], seen["click#1"]
+    assert more["rows"] == seen["first"]["rows"] + 1 and "Show fewer" in more["text"]
+    assert "Show 1 more" in fewer["text"] and fewer["rows"] == seen["first"]["rows"]
+
+
+def test_the_page_says_so_while_connecting_and_recovers_when_the_host_answers(
+    tmp_path: Path,
+) -> None:
+    result = _run(
+        tmp_path,
+        _seed([_ticket("in_progress", "Sample task")]),
+        [{"wait": 600}, "handshake", {"click": "Try again"}, {"wait": 600}],
+        hold_hello=True,
+    )
+    assert "Connecting" in result["first"]["text"] and result["first"]["reads"] == 0
+    failed = result["wait#0"]
+    assert "Couldn't connect to Omnigent" in failed["text"] and "Try again" in failed["text"]
+    assert (
+        "Sample task" in result["wait#3"]["text"]
+        and "Couldn't connect" not in result["wait#3"]["text"]
+    )
+
+
 def test_empty_unsupported_empty_project_and_declined_states_render_their_own_page(
     tmp_path: Path,
 ) -> None:
@@ -116,10 +159,23 @@ def test_empty_unsupported_empty_project_and_declined_states_render_their_own_pa
     declined = _run(tmp_path, _seed([_ticket("open", "Sample")], ticketConsent="denied"))["first"]
     assert "needs your OK" in declined["text"] and "Ask again" in declined["text"]
     assert declined["timers"] == 0
+    back = _run(
+        tmp_path,
+        _seed([_ticket("open", "Sample")], ticketConsent="denied"),
+        ["hostHide", "hostShow", "hide", "show"],
+    )
+    assert back["show#3"]["reads"] == back["first"]["reads"], (
+        "returning to the tab doesn't ask again"
+    )
+    assert "needs your OK" in back["show#3"]["text"]
     refused = {"method": "tickets.v1.summary", "code": "INVALID_ARGUMENT", "count": 9}
     terminal = _run(tmp_path, _seed([_ticket("open", "Sample")]), failures=[refused])["first"]
     assert "won't keep trying" in terminal["text"] and "Couldn't reach" not in terminal["text"]
     assert terminal["timers"] == 0  # a failure that would repeat is not retried
+    again = _run(
+        tmp_path, _seed([_ticket("open", "Sample")]), ["hostHide", "hostShow"], failures=[refused]
+    )
+    assert again["hostShow#1"]["reads"] == again["first"]["reads"]
 
 
 def test_a_board_with_nine_queried_stages_loads_within_the_request_budget(tmp_path: Path) -> None:
@@ -340,7 +396,7 @@ def test_hiding_during_an_older_page_read_is_no_failure_and_a_real_failure_clear
     assert "Couldn't load, try again" not in refused["text"]
     assert "Check older tickets" in refused["text"]
     assert "Sample old question" in hidden["wait#7"]["text"]
-    broken = {"method": "tickets.v1.list", "code": "INTERNAL", "count": 1}
+    broken = {"method": "tickets.v1.list", "code": "UNAVAILABLE", "count": 1}
     failed = _run(
         tmp_path,
         _seed(items),
@@ -348,6 +404,16 @@ def test_hiding_during_an_older_page_read_is_no_failure_and_a_real_failure_clear
     )
     assert "Couldn't load, try again" in failed["click#1"]["text"]
     assert "Couldn't load, try again" not in failed["fire#2"]["text"]
+    refused = {"method": "tickets.v1.list", "code": "INVALID_ARGUMENT", "count": 1}
+    terminal = _run(
+        tmp_path,
+        _seed(items),
+        [{"host": {"failures": [refused]}}, {"click": "Check older tickets"}],
+    )["click#1"]
+    assert (
+        "won't keep trying" in terminal["text"]
+        and "Couldn't load, try again" not in terminal["text"]
+    )
 
 
 def test_a_page_hidden_from_the_start_waits_without_an_error_and_reads_when_shown(

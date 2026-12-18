@@ -192,7 +192,42 @@ const READ_POOL = 3;           // stage reads in flight at once; the SDK allows 
 ------------------------------------------------------------------------------------------ */
 (async () => {
   const root = document.getElementById("root");
-  const client = await window.omnigent.connect();
+  // Shown before the page has a client: while connecting, and if the host doesn't answer. connect()
+  // can be called again after it fails, so the button asks again; a failure that repeats offers a reload.
+  function early(title, text, label, onclick) {
+    const box = document.createElement("div");
+    box.className = "ov-note";
+    box.setAttribute("role", "status");
+    const heading = document.createElement("h2");
+    heading.append(title);
+    const line = document.createElement("p");
+    line.append(text);
+    box.append(heading, line);
+    if (label) {
+      const button = document.createElement("button");
+      button.setAttribute("type", "button");
+      button.className = "omni-button omni-button--primary";
+      button.append(label);
+      button.addEventListener("click", onclick);
+      box.append(button);
+    }
+    root.replaceChildren(box);
+  }
+  async function connectClient() {
+    for (;;) {
+      early("Connecting…", "Waiting for Omnigent to open this page.");
+      try {
+        return await window.omnigent.connect();
+      } catch (error) {
+        const again = window.omnigent.isOmnigentError(error) && error.retryable === true;
+        await new Promise((resolve) => {
+          early("Couldn't connect to Omnigent", "This page didn't hear back from Omnigent. " + (again ? "Try again." : "Reload the page."),
+            again ? "Try again" : "Reload page", again ? resolve : () => window.location.reload());
+        });
+      }
+    }
+  }
+  const client = await connectClient();
 
   let board = null;          // last good read: { stages, tickets: {stageId: [ticket]}, more: {stageId: bool}, at }
   let failure = null;        // { kind, message } of the latest failed read, once it is worth showing
@@ -382,6 +417,8 @@ const READ_POOL = 3;           // stage reads in flight at once; the SDK allows 
 
   function shown() {
     if (isHidden()) return;
+    // A refusal the viewer decided, or an error that would repeat, waits for an explicit retry button.
+    if (failure && ["denied", "terminal", "unsupported", "changed"].includes(failure.kind)) return;
     failures = 0;
     load(); // the SDK shares identical reads made within a few seconds
   }
@@ -470,7 +507,12 @@ const READ_POOL = 3;           // stage reads in flight at once; the SDK allows 
         expanded.add(index);
       } catch (error) {
         // A read refused because the page was hidden is no failure; the cursor stays for another try.
-        if (!(hostVisibility && isHidden())) olderFailed.add(index);
+        if (!(hostVisibility && isHidden())) {
+          const info = describe(error);
+          // Retryable failures offer "try again" beside the button; the rest end the page's reads.
+          if (info.kind === "retry") olderFailed.add(index);
+          else failure = info;
+        }
       } finally {
         paging = false;
         render();

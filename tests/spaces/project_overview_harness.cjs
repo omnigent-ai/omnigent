@@ -39,8 +39,16 @@ const host = globalThis.window.OmnigentPreviewHost;
 
 // The frame side: the SDK runtime in its own context with real timers.
 const frameListeners = [];
+let heldHello = null; // with `holdHello`, the host hears the frame's hello only on "handshake"
+const deliverToHost = (data) => hostListeners.forEach((fn) => fn({ data, source: contentWindow }));
 const frameParent = {
-  postMessage(data) { hostListeners.forEach((fn) => fn({ data, source: contentWindow })); },
+  postMessage(data) {
+    if (scenario.holdHello && data.type === scenario.contract.bootstrapConfig.helloType && !heldHello) {
+      heldHello = data;
+      return;
+    }
+    deliverToHost(data);
+  },
 };
 frameParent.parent = frameParent;
 const contentWindow = {
@@ -75,7 +83,9 @@ const doc = {
 const root = new El("main");
 const frameContext = vm.createContext({
   window: frameWindow, document: doc,
-  crypto: globalThis.crypto, TextEncoder, AbortController, setTimeout, clearTimeout,
+  crypto: globalThis.crypto, TextEncoder, AbortController, clearTimeout,
+  // The SDK waits 10 s for the host; the test shortens only that wait.
+  setTimeout: (fn, ms) => setTimeout(fn, ms === 10000 ? 300 : ms),
 });
 vm.runInContext(`(${scenario.runtime})(${JSON.stringify(config)});`, frameContext);
 
@@ -105,6 +115,7 @@ const snap = (label) => ({
   tiles: root.has("ov-tile").map((t) => t.allText.replace(/\s+/g, " ").trim()),
   sections: root.has("ov-section").length,
   rows: root.has("ov-row").length,
+  sectionTexts: root.has("ov-section").map((e) => e.allText.replace(/\s+/g, " ").trim()),
   skeleton: root.has("ov-skel").length > 0,
   timers: timers.filter(Boolean).length,
   delays: delays.slice(),
@@ -135,6 +146,7 @@ function click(text) {
     else if (name === "host") host.configure(action.host);
     else if (name === "click") click(action.click);
     else if (name === "wait") await sleep(action.wait);
+    else if (name === "handshake") deliverToHost(heldHello);
     await flush();
     out.push(snap(name + "#" + index));
     index += 1;
