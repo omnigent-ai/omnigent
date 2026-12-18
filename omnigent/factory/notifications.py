@@ -1279,33 +1279,30 @@ class FactoryNotifications:
                 self._enabled
             ):
                 return True
-            async with _delivery_claim(singleton or batch) as claimed:
-                if not claimed:
-                    return True
-                self._board_deliveries += 1
-                # Leave the next ownership poll's budget for untried reminders.
-                self._defer_batch(retry_key, minimum_delay=2 * LEASE_POLL_SECONDS)
-                reminder = TurnDeliveryRequest(
-                    workspace_id=batch.workspace_id,
-                    project_id=batch.project_id,
-                    stable_id=input_id,
-                    text=batch.text,
-                    user_id=batch.user_id,
-                    automatic="ticket_update",
-                )
-                try:
-                    outcome = await board_delivery.deliver(project, (batch.session_id,), reminder)
-                except Exception:  # noqa: BLE001 - Leave the reservation pending without hook data.
-                    _record_outcome("failed")
-                    return True
-                if outcome not in ("delivered", "refused"):
-                    return True
-                if outcome == "delivered":
-                    _record_outcome("delivered")
-                state = NOTIFICATION_QUEUED if outcome == "delivered" else NOTIFICATION_SKIPPED
-                await self._settle_digest(batch, state, singleton)
-                self._forget_batch(retry_key)
-                return False
+            self._board_deliveries += 1
+            # Leave the next ownership poll's budget for untried reminders.
+            self._defer_batch(retry_key, minimum_delay=2 * LEASE_POLL_SECONDS)
+            reminder = TurnDeliveryRequest(
+                workspace_id=batch.workspace_id,
+                project_id=batch.project_id,
+                stable_id=input_id,
+                text=batch.text,
+                user_id=batch.user_id,
+                automatic="ticket_update",
+            )
+            try:
+                outcome = await board_delivery.deliver(project, (batch.session_id,), reminder)
+            except Exception:  # noqa: BLE001 - Leave the reservation pending without hook data.
+                _record_outcome("failed")
+                return True
+            if outcome not in ("delivered", "refused"):
+                return True
+            state = NOTIFICATION_QUEUED if outcome == "delivered" else NOTIFICATION_SKIPPED
+            settled = await self._settle_digest(batch, state, singleton)
+            self._forget_batch(retry_key)
+            if settled and outcome == "delivered":
+                _record_outcome("delivered")
+            return False
         session = await asyncio.to_thread(self._runtime.project_session, project, batch.session_id)
         if session is None and singleton is not None:
             await self._settle_digest(batch, NOTIFICATION_SKIPPED, singleton)
