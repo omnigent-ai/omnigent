@@ -55,6 +55,7 @@ from omnigent.factory.identity_store import (
 from omnigent.factory.project_settings import factory_settings, validate_reviewers
 from omnigent.factory.role_agents import (
     PreparedAgent,
+    inherited_agent_id,
     minted_role_agent_id,
     native_role_copy_source,
     prepare_role_agent,
@@ -113,7 +114,11 @@ class _RoleAgents:
         store = self.factory.agent_store
         if not identities or store is None:
             return
-        requested = {identity.agent_id for identity in identities if identity.agent_id}
+        inherited = {
+            identity.id: inherited_agent_id(self.project, identity.id, identity.agent_id)
+            for identity in identities
+        }
+        requested = {agent_id for agent_id in inherited.values() if agent_id}
         project_agent = self.project.config.get("agent_id")
         if isinstance(project_agent, str):
             requested.add(project_agent)
@@ -130,7 +135,7 @@ class _RoleAgents:
         if not project_agent and self.host_store is not None:
             host_ids: set[str] = set()
             for identity in identities:
-                if identity.agent_id:
+                if inherited[identity.id]:
                     continue
                 host_id = self._launch_settings(identity.session_overrides).get("host_id")
                 if isinstance(host_id, str) and (parsed := parse_id(host_id)):
@@ -239,6 +244,10 @@ class _RoleAgents:
         current: ProjectIdentity | None = None,
     ) -> None:
         """Check changed launch choices while allowing an unreadable role to be reset."""
+        stored = current.agent_id if agent_id is UNCHANGED_AGENT and current else agent_id
+        inherited_current = (
+            inherited_agent_id(self.project, current.id, current.agent_id) if current else None
+        )
         if isinstance(agent_id, str) and (current is None or agent_id != current.agent_id):
             agent = self.get(agent_id)
             if agent is None or not usable_by_identities(agent, self.project):
@@ -259,10 +268,16 @@ class _RoleAgents:
             not isinstance(mode, str) or mode in APPROVAL_SKIPPING_PERMISSION_MODES
         ):
             return
-        selected = current.agent_id if current and agent_id is UNCHANGED_AGENT else agent_id
+        selected = (
+            inherited_agent_id(self.project, current.id, stored)
+            if current and isinstance(stored, str)
+            else None
+            if current
+            else agent_id
+        )
         if (
             current
-            and selected == current.agent_id
+            and selected == inherited_current
             and previous.get("harness") == proposed.get("harness")
             and previous.get("host_id") == proposed.get("host_id")
             and (mode is None or mode == previous.get("permission_mode"))
@@ -337,7 +352,10 @@ class _RoleAgents:
         try:
             settings = with_project_defaults(identity.session_overrides, self.project.config)
             harness, spec = self.launch(
-                identity.agent_id, identity.session_overrides, identity.name, memory_only=True
+                inherited_agent_id(self.project, identity.id, identity.agent_id),
+                identity.session_overrides,
+                identity.name,
+                memory_only=True,
             )
             # A pending route or unverified executor has no permission vocabulary yet.
             if (spec is None and settings.get("harness") is not None) or (

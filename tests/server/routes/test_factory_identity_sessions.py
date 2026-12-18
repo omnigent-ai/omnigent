@@ -7735,3 +7735,117 @@ async def test_an_automatic_copy_cannot_be_chosen_explicitly(
     again = await _start(client, project_id, pm)
     assert again.status_code == 200, again.text
     assert store.get_conversation(again.json()["session_id"]).agent_id == claude_copy
+
+
+def _codex_only_host(app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> str:
+    """An online host of Alice's that has only Codex: Claude's binary is missing."""
+    from omnigent.host.frames import HostHelloFrame
+
+    host_id = uuid.uuid4().hex
+    app.state.host_store.upsert_on_connect(
+        host_id,
+        "Codex host",
+        ALICE,
+        configured_harnesses={"claude-native": "binary-missing", "codex-native": True},
+    )
+    app.state.host_registry.register(
+        host_id,
+        type("FakeWS", (), {"send_text": lambda self, d: None, "receive_text": lambda self: ""})(),
+        HostHelloFrame(version="0.1.0", frame_protocol_version=1, name=host_id),
+        owner=ALICE,
+    )
+    return host_id
+
+
+async def test_a_copy_moved_by_patch_is_judged_on_its_new_host(
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A role on its automatic Claude copy, moved by PATCH to a Codex-only host with a
+    Codex mode, is accepted; its views report Codex, the PATCH mints nothing, and the next
+    start runs its Codex copy. An explicit selection and a named default's copy still
+    validate against their own harness."""
+    codex_agent_id = uuid.uuid4().hex
+    monkeypatch.setitem(
+        AGENT_SPECS, codex_agent_id, (CODEX_NATIVE_AGENT_NAME, "harness: codex-native")
+    )
+    client = client_for("factory")
+    app = client._transport.app
+    store = app.state.factory.conversation_store
+    project_id, pm = await _project_without_agents(client, db_uri)
+    claude_host = _online_host(app, monkeypatch)
+    codex_host = _codex_only_host(app, monkeypatch)
+    identities = SqlAlchemyProjectIdentityStore(db_uri)
+    identities.update_identity(
+        project_id,
+        pm,
+        actor_user_id=ALICE,
+        session_overrides={"workspace": "/work/reviewer", "host_id": claude_host},
+    )
+    started = await _start(client, project_id, pm)
+    assert started.status_code == 200, started.text
+    claude_copy = _native_copy_id(project_id, pm, CLAUDE_NATIVE_AGENT_NAME)
+    assert store.get_conversation(started.json()["session_id"]).agent_id == claude_copy
+    assert await store.delete_conversation(started.json()["session_id"])
+    rows_before = {
+        item.id for item in app.state.agent_store.list_project_agents(ALICE, project_id).data
+    }
+
+    moved = await client.patch(
+        f"/v1/projects/{project_id}/identities/{pm}",
+        json={
+            "session_overrides": {
+                "workspace": "/work/reviewer",
+                "host_id": codex_host,
+                "permission_mode": "read-only",
+            }
+        },
+        headers=HEADERS,
+    )
+    assert moved.status_code == 200, moved.text
+    assert moved.json()["effective_harness"] == "codex-native", moved.text
+    assert moved.json()["agent_id"] == claude_copy
+    listed = await client.get(f"/v1/projects/{project_id}/identities", headers=HEADERS)
+    [role] = [item for item in listed.json()["data"] if item["id"] == pm]
+    assert role["effective_harness"] == "codex-native"
+    placement = await client.get(
+        f"/v1/projects/{project_id}/factory/identities/{pm}/placement", headers=HEADERS
+    )
+    assert placement.status_code == 200, placement.text
+    assert placement.json()["agent_name"] == f"{CODEX_NATIVE_AGENT_NAME} (server default)"
+    assert {
+        item.id for item in app.state.agent_store.list_project_agents(ALICE, project_id).data
+    } == rows_before
+
+    restarted = await _start(client, project_id, pm)
+    assert restarted.status_code == 200, restarted.text
+    session = store.get_conversation(restarted.json()["session_id"])
+    codex_copy = _native_copy_id(project_id, pm, CODEX_NATIVE_AGENT_NAME)
+    assert (session.host_id, session.agent_id) == (codex_host, codex_copy)
+    assert app.state.agent_store.get_for_factory(claude_copy) is not None
+
+
+async def test_an_explicit_or_named_copy_still_validates_against_its_own_harness(
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Codex mode moved to a Codex-only host is refused while the role runs an explicit
+    Claude agent, or a copy of a named Claude default: neither inherits the host."""
+    client = client_for("factory")
+    app = client._transport.app
+    project_id, pm = await _project_without_agents(client, db_uri)
+    _online_host(app, monkeypatch)
+    codex_host = _codex_only_host(app, monkeypatch)
+    identities = SqlAlchemyProjectIdentityStore(db_uri)
+    identities.update_identity(project_id, pm, actor_user_id=ALICE, agent_id=IDENTITY_AGENT_ID)
+    refused = await client.patch(
+        f"/v1/projects/{project_id}/identities/{pm}",
+        json={
+            "session_overrides": {
+                "workspace": "/work/reviewer",
+                "host_id": codex_host,
+                "permission_mode": "read-only",
+            }
+        },
+        headers=HEADERS,
+    )
+    assert refused.status_code == 400, refused.text
+    assert identities.get_identity(project_id, pm).agent_id == IDENTITY_AGENT_ID

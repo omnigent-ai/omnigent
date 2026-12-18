@@ -27,6 +27,7 @@ from omnigent.factory.identity_store import (
 )
 from omnigent.factory.module import gate
 from omnigent.factory.project_settings import factory_settings
+from omnigent.factory.role_agents import inherited_agent_id
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.session_defaults import _validate_model
 from omnigent.factory.session_overlay import (
@@ -141,11 +142,12 @@ class PlacementChoices:
                         **self._placement(source.session_overrides),
                     }
                 )
-            if source.agent_id:
+            source_agent_id = inherited_agent_id(project, source.id, source.agent_id)
+            if source_agent_id:
                 self._add_agent(
                     {"from": "identity", "identity_id": source_id},
                     f"The {source.name}'s agent",
-                    source.agent_id,
+                    source_agent_id,
                 )
         if list_server_agents and factory.agent_store is not None:
             page = factory.agent_store.list(limit=100, after=agent_after)
@@ -220,9 +222,10 @@ class PlacementChoices:
                 unavailable["host"] = (
                     "The owner's host is offline. Connect a host before starting."
                 )
-        agent_id = self.identity.agent_id or self.project.config.get("agent_id")
+        role_agent_id = inherited_agent_id(self.project, self.identity.id, self.identity.agent_id)
+        agent_id = role_agent_id or self.project.config.get("agent_id")
         agent = self._agent(agent_id) if agent_id else self.project_agent
-        label = "The role's agent" if self.identity.agent_id else "The project's agent"
+        label = "The role's agent" if role_agent_id else "The project's agent"
         if agent is None or not usable_by_identities(agent, self.project):
             unavailable["agent"] = "The owner's agent is unavailable. Ask the owner to change it."
         elif agent.operator_authored or agent.created_by == self.caller.user_id:
@@ -328,9 +331,10 @@ class PlacementChoices:
                     overrides[key] = changes[key]
         effective = self.effective(overrides)
         self.validate_runtime(effective)
-        agent_id = changes.get("agent_id", self.identity.agent_id) or self.project.config.get(
-            "agent_id"
-        )
+        stored_agent_id = changes.get("agent_id", self.identity.agent_id)
+        agent_id = inherited_agent_id(
+            self.project, self.identity.id, stored_agent_id
+        ) or self.project.config.get("agent_id")
         agent = self._agent(agent_id) if agent_id else self.project_agent
         if agent_id and (agent is None or not usable_by_identities(agent, self.project)):
             raise _unlisted()
