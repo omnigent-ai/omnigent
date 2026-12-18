@@ -3157,6 +3157,13 @@ async def test_the_lead_starts_without_a_bypass_mode_or_launch_args_and_override
     assert session.labels[AUTO_COMPACT_WINDOW_LABEL_KEY] == "250000"
     assert session.terminal_launch_args == ["--permission-mode", "auto"]
     assert not [key for key in session.labels if "permission_mode" in key]
+    # Team reports the mode the fresh start launched in, with nothing saved.
+    view = await client.get(lead_url, headers=HEADERS)
+    assert view.status_code == 200, view.text
+    assert (view.json()["saved_permission_mode"], view.json()["effective_permission_mode"]) == (
+        None,
+        "auto",
+    )
 
     # A mode that keeps approval applies, as its harness's own args.
     conversations.update_conversation(session.id, archived=True)

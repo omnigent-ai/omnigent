@@ -62,6 +62,7 @@ from omnigent.factory.role_agents import (
 from omnigent.factory.role_launch import (
     MissingRolePermissionDefault,
     UnsupportedRolePermissionMode,
+    factory_default_launch_args,
     role_create_permission_args,
     role_permission_args,
 )
@@ -380,6 +381,10 @@ class _RoleAgents:
                 args = None
                 if mode is None and _spec_harness(spec) == harness:
                     args = _derive_terminal_launch_args_from_spec(spec, headless_defaults=False)
+                if args is None and mode is None:
+                    # These routes serve only active Factory projects, where a fresh
+                    # unconfigured start takes the Factory default.
+                    args = factory_default_launch_args(harness)
                 try:
                     args = args or role_permission_args(harness, mode)
                 except (MissingRolePermissionDefault, UnsupportedRolePermissionMode):
