@@ -41,8 +41,7 @@ _ITEMS_PER_OTHER_SESSION = 5_000
 _CHILDREN = 10
 _MESSAGES_PER_CHILD = 150
 _LISTINGS = 3
-# A listing of ten children reads at most 100 message rows. Main took tens of
-# seconds here.
+# A listing of ten children reads at most 100 message rows.
 _MAX_LISTING_S = 1.0
 _INTERNAL = {"Origin": OMNIGENT_INTERNAL_WS_ORIGIN}
 
@@ -93,7 +92,7 @@ def _child_message(child: int, index: int) -> dict[str, object]:
     }
 
 
-@pytest.mark.min_server_version("0.26.0")
+@pytest.mark.min_server_version("0.27.0")
 def test_child_previews_stay_fast_beside_a_large_workspace(tmp_path: Path) -> None:
     bundle = _bundle()
     with (
