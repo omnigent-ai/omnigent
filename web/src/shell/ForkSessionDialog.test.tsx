@@ -3592,7 +3592,11 @@ describe("ForkSessionDialog", () => {
       it("keeps a source's saved inference settings instead of offering the provider's models", async () => {
         // The server checks a fork's model against the source's saved policy.
         useSessionMock.mockReturnValue({
-          session: { inferenceConfigured: true, modelOverride: "saved-model" },
+          session: {
+            hostId: "sandbox_src",
+            inferenceConfigured: true,
+            modelOverride: "saved-model",
+          },
           isLoading: false,
           error: null,
         } as unknown as ReturnType<typeof useSession>);

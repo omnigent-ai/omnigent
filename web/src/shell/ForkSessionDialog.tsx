@@ -523,9 +523,11 @@ export function useForkRunConfig({
   }, [modelCatalogKey]);
   // Shown as Default, but a same-agent fork would otherwise copy the source's model: the
   // pick from the last destination, or the source's own model, isn't offered by this host.
+  // Only a host's catalog decides; a sandbox's list says nothing about what the fork copies.
   const catalogLacks = (id: string | null | undefined) =>
-    catalogSettled && !!id && !modelOptions.some((m) => m.id === id);
+    modelCatalog === undefined && catalogSettled && !!id && !modelOptions.some((m) => m.id === id);
   const carriesSourceModelAcrossHosts =
+    modelCatalog === undefined &&
     !remembered &&
     sameFamilyAsSource &&
     (sourceSession?.hostId ?? null) !== selectedHostId &&
