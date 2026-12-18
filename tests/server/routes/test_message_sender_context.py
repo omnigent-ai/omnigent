@@ -487,16 +487,17 @@ async def test_server_only_change_keeps_legacy_native_sender_delivery(
     assert saved.data.content == typed
 
 
-# Claude Code may queue a prompt and run its hook after a later message rewrote the
-# context file; that prompt must get no context rather than another person's sender.
-def test_queued_prompt_never_takes_another_prompts_context(
+# Legacy context files preserve guidance but never claim a trusted sender. A queued
+# prompt must also get no context rather than another prompt's guidance.
+def test_legacy_queued_prompt_never_claims_another_prompts_sender(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     from omnigent.harnesses.claude_native import hook
 
     (tmp_path / "pending_framework_context.prompt").write_text("from bob", encoding="utf-8")
     (tmp_path / "pending_framework_context.txt").write_text(sender_notice(BOB), encoding="utf-8")
-    for prompt, expected in [("from alice", None), ("  from   bob ", sender_notice(BOB))]:
+    guidance = sender_notice(BOB).partition("\n")[2]
+    for prompt, expected in [("from alice", None), ("  from   bob ", guidance)]:
         monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"prompt": prompt})))
         assert hook.main(["framework-context", "--bridge-dir", str(tmp_path)]) == 0
         out = capsys.readouterr().out
@@ -507,9 +508,9 @@ def test_queued_prompt_never_takes_another_prompts_context(
     assert not (tmp_path / "pending_framework_context.prompt").exists()
 
 
-# A live message mid-turn is queued by Claude and hooked later, so it must carry no
-# sender; an idle turn submits at once and gets its own sender beside the typed text.
-async def test_claude_native_names_the_sender_only_on_idle_turns(
+# A wrapper without the signed protocol keeps sender attribution disabled on both
+# live and idle turns; the trusted-protocol controls live at the bridge boundary.
+async def test_claude_native_legacy_path_never_names_the_sender(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from omnigent.inner import claude_native_executor
@@ -538,8 +539,8 @@ async def test_claude_native_names_the_sender_only_on_idle_turns(
     async for _ in executor.run_turn([{"role": "user", "content": turn}], [], ""):
         pass
     assert typed_text == ["ship it", "ship it"]
-    assert contexts == [None, sender_notice(BOB)]
-    assert (tmp_path / "pending_framework_context.prompt").read_text() == "ship it"
+    assert contexts == [None, None]
+    assert not (tmp_path / "pending_framework_context.prompt").exists()
 
 
 # Runner provenance: stamped only with sender context on, reserved there, and a retry

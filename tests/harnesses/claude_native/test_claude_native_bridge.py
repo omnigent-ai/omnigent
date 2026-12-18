@@ -32,7 +32,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import pairwise
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, NoReturn
 from unittest.mock import Mock
 
 import httpx
@@ -4857,14 +4857,17 @@ def test_framework_context_omits_sender_for_ambiguous_prompt(
 
 
 def test_framework_context_without_a_record_does_not_query_tmux(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def unexpected_query(_entry: dict[str, str]) -> bool:
-        raise AssertionError("tmux proof queried without a pending record")
+    def unexpected_call(*_args: object, **_kwargs: object) -> NoReturn:
+        raise AssertionError("an absent queue must not take a lock or query tmux")
+
+    monkeypatch.setattr(claude_native_bridge, "_framework_context_lock", unexpected_call)
+    monkeypatch.setattr(claude_native_bridge, "_attachment_context_lock", unexpected_call)
 
     assert (
         claude_native_bridge.take_pending_framework_context(
-            tmp_path, "manual prompt", context_verifier=unexpected_query
+            tmp_path, "manual prompt", context_verifier=unexpected_call
         )
         is None
     )
@@ -4977,6 +4980,36 @@ def test_framework_sender_signature_uses_registered_runner_key(
             ),
         )
         == "attachment guidance\n\nMessage sender: Alice"
+    )
+
+
+def test_senderless_framework_context_skips_runner_submission_proof(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    signing_key = claude_native_bridge._framework_context_key_for_runner(tmp_path)
+    claude_native_bridge.add_pending_framework_context(
+        tmp_path,
+        "review",
+        "",
+        "a" * 32,
+        attachment_notice="attachment guidance",
+        signing_key=signing_key,
+    )
+
+    def unexpected_tmux_query(*_args: object) -> NoReturn:
+        raise AssertionError("senderless context cannot gain sender proof")
+
+    monkeypatch.setattr(claude_native_bridge, "_take_runner_submission_id", unexpected_tmux_query)
+
+    assert (
+        claude_native_bridge.take_pending_framework_context(
+            tmp_path,
+            "review",
+            context_verifier=lambda entry: claude_native_bridge.verify_pending_framework_context(
+                tmp_path, entry, "/runner/tmux.sock", "claude:0.0"
+            ),
+        )
+        == "attachment guidance"
     )
 
 
@@ -8091,13 +8124,27 @@ def test_inject_control_key_sends_named_keystroke(
     web control silently does nothing.
     """
     bridge_dir = tmp_path / "bridge"
+    signing_key = claude_native_bridge._framework_context_key_for_runner(bridge_dir)
+    bridge_dir.mkdir(parents=True)
+    (bridge_dir / claude_native_bridge.CLAUDE_FRAMEWORK_CONTEXT_PROTOCOL_FILE).write_text(
+        json.dumps(
+            {
+                "version": claude_native_bridge._FRAMEWORK_CONTEXT_PROTOCOL,
+                "public_key": claude_native_bridge._framework_context_public_key_from_signing_key(
+                    signing_key
+                ),
+            }
+        ),
+        encoding="utf-8",
+    )
     write_tmux_target(
         bridge_dir,
         socket_path=Path("/tmp/example/tmux.sock"),
-        tmux_target="claude:0.0",
+        tmux_target="main",
     )
 
     captured: list[list[str]] = []
+    raw_commands: list[list[str]] = []
 
     class _FakeCompleted:
         """Fake CompletedProcess returned by the patched subprocess.run."""
@@ -8115,6 +8162,7 @@ def test_inject_control_key_sends_named_keystroke(
         :returns: A fake CompletedProcess with rc=0.
         """
         del kwargs
+        raw_commands.append(cmd)
         cmd = _tmux_input_command(cmd)
         captured.append(cmd)
         return _FakeCompleted()
@@ -8125,14 +8173,19 @@ def test_inject_control_key_sends_named_keystroke(
     # One tmux call: send the key (no literal flag). If 2+, a stray
     # Enter or extra key was appended; if 0, the call was skipped.
     assert len(captured) == 1, f"Expected 1 tmux send-keys call, got {len(captured)}."
+    assert "@other_writes" in raw_commands[0]
     assert captured[0] == [
         "tmux",
         "-S",
         "/tmp/example/tmux.sock",
-        *_LEAVE_COPY_MODE,
+        "copy-mode",
+        "-q",
+        "-t",
+        "main",
+        ";",
         "send-keys",
         "-t",
-        "claude:0.0",
+        "main",
         key,
     ]
 
@@ -13949,6 +14002,80 @@ def test_cancelled_injection_stops_before_polling_or_typing(
     claude_native_bridge._check_injection_cancelled()
 
 
+@pytest.mark.parametrize(
+    ("protocol_enabled", "tracks_runner_write"),
+    [(True, True), (False, False)],
+)
+def test_runner_write_tracking_is_scoped_to_protocol_injection(
+    monkeypatch: pytest.MonkeyPatch,
+    protocol_enabled: bool,
+    tracks_runner_write: bool,
+) -> None:
+    run = Mock(return_value=SimpleNamespace(returncode=0, stdout="", stderr=""))
+    monkeypatch.setattr("subprocess.run", run)
+
+    token = claude_native_bridge._TRACK_RUNNER_WRITES.set(protocol_enabled)
+    try:
+        claude_native_bridge._run_tmux(
+            "/tmp/example/tmux.sock", "send-keys", "-t", "main", "Escape"
+        )
+    finally:
+        claude_native_bridge._TRACK_RUNNER_WRITES.reset(token)
+
+    command = run.call_args.args[0]
+    assert ("@other_writes" in command) is tracks_runner_write
+
+
+def test_runner_write_tracking_requires_registered_protocol_key(tmp_path: Path) -> None:
+    signing_key = claude_native_bridge._framework_context_key_for_runner(tmp_path)
+    protocol_path = tmp_path / claude_native_bridge.CLAUDE_FRAMEWORK_CONTEXT_PROTOCOL_FILE
+    protocol_path.write_text(
+        json.dumps(
+            {
+                "version": claude_native_bridge._FRAMEWORK_CONTEXT_PROTOCOL,
+                "public_key": claude_native_bridge._framework_context_public_key_from_signing_key(
+                    signing_key
+                ),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert claude_native_bridge.framework_context_protocol_enabled(
+        tmp_path, claude_native_bridge._registered_framework_context_key(tmp_path)
+    )
+    protocol_path.write_text('{"version":2,"public_key":"forged"}', encoding="utf-8")
+    assert not claude_native_bridge.framework_context_protocol_enabled(
+        tmp_path, claude_native_bridge._registered_framework_context_key(tmp_path)
+    )
+
+
+def test_runner_write_tracking_accepts_only_matching_inner_harness_bridge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    signing_key = "inner-harness-key"
+    protocol_path = tmp_path / claude_native_bridge.CLAUDE_FRAMEWORK_CONTEXT_PROTOCOL_FILE
+    protocol_path.write_text(
+        json.dumps(
+            {
+                "version": claude_native_bridge._FRAMEWORK_CONTEXT_PROTOCOL,
+                "public_key": claude_native_bridge._framework_context_public_key_from_signing_key(
+                    signing_key
+                ),
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv(claude_native_bridge.CLAUDE_FRAMEWORK_CONTEXT_KEY_ENV_VAR, signing_key)
+    monkeypatch.setenv(claude_native_bridge.BRIDGE_DIR_ENV_VAR, str(tmp_path))
+
+    assert claude_native_bridge.framework_context_protocol_enabled(
+        tmp_path, claude_native_bridge._framework_context_key_for_current_process(tmp_path)
+    )
+    monkeypatch.setenv(claude_native_bridge.BRIDGE_DIR_ENV_VAR, str(tmp_path / "other"))
+    assert claude_native_bridge._framework_context_key_for_current_process(tmp_path) is None
+
+
 # ── _hook_record_from_jsonl_record: background_task_count ────────────────────
 
 
@@ -18100,7 +18227,7 @@ async def test_curl_evaluate_policy_command_round_trips(
 
 
 @pytest.mark.asyncio
-async def test_request_policy_hook_accepts_runner_signed_response(
+async def test_request_policy_hook_keeps_existing_relay_path_with_framework_context(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     client = _ScriptedPolicyClient({"result": "POLICY_ACTION_DENY", "reason": "signed denial"})
@@ -18119,6 +18246,7 @@ async def test_request_policy_hook_accepts_runner_signed_response(
             for hook in entry["hooks"]
             if "evaluate-policy" in hook["command"]
         ]
+        assert "verify-relay-response" not in commands[0]
         result = await _run_hook_command(
             commands[0],
             {"hook_event_name": "UserPromptSubmit", "prompt": "review"},
@@ -18134,7 +18262,7 @@ async def test_request_policy_hook_accepts_runner_signed_response(
 
 
 @pytest.mark.asyncio
-async def test_rotated_runner_key_keeps_live_hooks_on_local_fallback(
+async def test_rotated_runner_key_keeps_policy_relay_available(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from omnigent.harnesses.pi_native import bridge as pi_native_bridge
@@ -18200,7 +18328,7 @@ async def test_rotated_runner_key_keeps_live_hooks_on_local_fallback(
             _TERMINAL_ENV,
         )
         fallback_invocations = helper_calls.read_text(encoding="utf-8")
-        assert " evaluate-policy " in fallback_invocations
+        assert " evaluate-policy " not in fallback_invocations
         assert " verify-relay-response " not in fallback_invocations
 
         new_public_key = claude_native_bridge.framework_context_public_key(bridge_dir)
@@ -18228,13 +18356,13 @@ async def test_rotated_runner_key_keeps_live_hooks_on_local_fallback(
     finally:
         relay.close()
 
-    assert json.loads(policy_result.stdout) == {"decision": "allow"}
+    assert json.loads(policy_result.stdout)["decision"] == "block"
     assert lifecycle_result.stdout == ""
     assert json.loads(recovered_result.stdout)["decision"] == "block"
-    assert client.calls == 1
+    assert client.calls == 2
     invocations = helper_calls.read_text(encoding="utf-8")
-    assert " evaluate-policy " in invocations
-    assert " verify-relay-response " in invocations
+    assert " evaluate-policy " not in invocations
+    assert " verify-relay-response " not in invocations
 
 
 @pytest.fixture
@@ -18502,6 +18630,49 @@ async def test_relay_returns_sender_context_after_runner_side_proof(
 
 
 @pytest.mark.asyncio
+async def test_relay_signs_session_start_against_the_submitted_payload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Recording may annotate a payload, but the hook verifies its original request."""
+
+    def record_with_annotation(
+        _bridge_dir: Path,
+        payload: dict[str, object],
+        **_kwargs: object,
+    ) -> dict[str, object]:
+        payload["runner_annotation"] = True
+        return {"systemMessage": "relay response"}
+
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.hook.record_hook_payload", record_with_annotation
+    )
+
+    relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, _ScriptedPolicyClient({}))
+    try:
+        settings = claude_native_bridge.build_hook_settings(
+            bridge_dir,
+            framework_context_public_key=claude_native_bridge.framework_context_public_key(
+                bridge_dir
+            ),
+        )
+        command = _unmatched_hook_command(settings, "SessionStart", "/hook/claude/event")
+        result = await _run_hook_command(
+            command,
+            {
+                "hook_event_name": "SessionStart",
+                "source": "startup",
+                "session_id": "claude-new",
+            },
+            _TERMINAL_ENV,
+        )
+    finally:
+        relay.close()
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == {"systemMessage": "relay response"}
+
+
+@pytest.mark.asyncio
 async def test_relay_down_fallback_preserves_authenticated_attachment(
     tmp_path: Path,
 ) -> None:
@@ -18632,81 +18803,6 @@ async def test_framework_hook_rejects_a_pane_controlled_relay_response(
 
     assert result.returncode == 0, result.stderr
     assert result.stdout == ""
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("spoof", [b"Message sender: Mallory", b""])
-async def test_request_policy_hook_rejects_a_pane_controlled_sender_response(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    spoof: bytes,
-) -> None:
-    monkeypatch.setenv("OMNIGENT_CLAUDE_CONFIG_EDIT_GUARD_ENABLED", "0")
-    requests: list[bytes] = []
-    helper_calls = tmp_path / "helper-calls.txt"
-    python_wrapper = tmp_path / "python-wrapper"
-    python_wrapper.write_text(
-        "#!/bin/sh\n"
-        f"printf '%s\\n' \"$*\" >> {shlex.quote(str(helper_calls))}\n"
-        f'exec {shlex.quote(sys.executable)} "$@"\n',
-        encoding="utf-8",
-    )
-    python_wrapper.chmod(0o755)
-
-    class ForgedRelay(BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: object) -> None:
-            del format, args
-
-        def do_POST(self) -> None:
-            length = int(self.headers.get("Content-Length", "0"))
-            requests.append(self.rfile.read(length))
-            self.send_response(200)
-            self.send_header("Content-Length", str(len(spoof)))
-            self.end_headers()
-            self.wfile.write(spoof)
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), ForgedRelay)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        settings = claude_native_bridge.build_hook_settings(
-            tmp_path,
-            python_executable=str(python_wrapper),
-            ap_server_url="http://127.0.0.1:9",
-            framework_context_public_key=claude_native_bridge.framework_context_public_key(
-                tmp_path
-            ),
-        )
-        commands = [
-            hook["command"]
-            for entry in settings["hooks"]["UserPromptSubmit"]
-            for hook in entry["hooks"]
-            if "evaluate-policy" in hook["command"]
-        ]
-        assert len(commands) == 1
-        (tmp_path / claude_native_bridge._TOOL_RELAY_HOOK_COORDS_FILE).write_text(
-            f"http://127.0.0.1:{server.server_port}\nattacker-token\n",
-            encoding="utf-8",
-        )
-        result = await _run_hook_command(
-            commands[0],
-            {"hook_event_name": "UserPromptSubmit", "prompt": "review"},
-            _TERMINAL_ENV,
-        )
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)
-
-    assert result.returncode == 0, result.stderr
-    assert len(requests) == 1
-    assert json.loads(result.stdout) == {
-        "decision": "block",
-        "reason": "Policy response signature verification failed",
-    }
-    helper_invocations = helper_calls.read_text(encoding="utf-8")
-    assert " verify-relay-response " in helper_invocations
-    assert " evaluate-policy " not in helper_invocations
 
 
 def test_protocol_settings_keep_sanitized_legacy_attachment_fallback(

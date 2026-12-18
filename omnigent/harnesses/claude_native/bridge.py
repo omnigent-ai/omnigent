@@ -607,7 +607,8 @@ def verify_pending_framework_context(
     ):
         return FrameworkContextVerification(False, False)
     sender_verified = (
-        socket_path is not None
+        bool(entry.get("sender"))
+        and socket_path is not None
         and tmux_target is not None
         and _take_runner_submission_id(str(socket_path), tmux_target, entry.get("id", ""))
     )
@@ -644,24 +645,25 @@ def take_pending_framework_context(
     digest = _submitted_prompt_digest(prompt)
     entry: dict[str, str] | None = None
     duplicate = False
-    try:
-        with _framework_context_lock(bridge_dir).acquire(
-            timeout=_FRAMEWORK_CONTEXT_LOCK_TIMEOUT_S
-        ):
-            entries = _read_framework_context_queue(bridge_dir)
-            matches = [
-                candidate
-                for candidate in entries
-                if digest in (candidate["prompt"], candidate.get("retry_prompt"))
-            ]
-            if matches:
-                entry = matches[0]
-                duplicate = len(matches) != 1
-                entries.remove(entry)
-                _write_framework_context_queue(bridge_dir, entries)
-    except (FileLockTimeout, OSError, FrameworkContextUnavailable):
-        entry = None
-    if entry is None:
+    if (bridge_dir / CLAUDE_FRAMEWORK_CONTEXT_QUEUE_FILE).exists():
+        try:
+            with _framework_context_lock(bridge_dir).acquire(
+                timeout=_FRAMEWORK_CONTEXT_LOCK_TIMEOUT_S
+            ):
+                entries = _read_framework_context_queue(bridge_dir)
+                matches = [
+                    candidate
+                    for candidate in entries
+                    if digest in (candidate["prompt"], candidate.get("retry_prompt"))
+                ]
+                if matches:
+                    entry = matches[0]
+                    duplicate = len(matches) != 1
+                    entries.remove(entry)
+                    _write_framework_context_queue(bridge_dir, entries)
+        except (FileLockTimeout, OSError, FrameworkContextUnavailable):
+            entry = None
+    if entry is None and (bridge_dir / CLAUDE_ATTACHMENT_CONTEXT_QUEUE_FILE).exists():
         try:
             with _attachment_context_lock(bridge_dir).acquire(
                 timeout=_FRAMEWORK_CONTEXT_LOCK_TIMEOUT_S
@@ -696,6 +698,9 @@ _logger = logging.getLogger(__name__)
 _INJECTION_CANCEL_EVENT: ContextVar[threading.Event | None] = ContextVar(
     "claude_native_injection_cancel_event", default=None
 )
+_TRACK_RUNNER_WRITES: ContextVar[bool] = ContextVar(
+    "claude_native_track_runner_writes", default=False
+)
 _INJECTION_LOCKS_GUARD = threading.Lock()
 _INJECTION_LOCKS: dict[str, threading.Lock] = {}
 _INJECTION_LOCK_POLL_INTERVAL_S = 0.1
@@ -718,6 +723,37 @@ def _bridge_injection_file_lock(bridge_dir: Path) -> FileLock:
     lock_dir = bridge_dir.parent / ".locks"
     lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     return FileLock(str(lock_dir / f"{bridge_dir.name}.injection.lock"), mode=0o600)
+
+
+def _framework_context_key_for_current_process(bridge_dir: Path) -> str | None:
+    """Use only a runner key registered or explicitly bound to this bridge."""
+    registered = _registered_framework_context_key(bridge_dir)
+    if registered is not None:
+        return registered
+    env_bridge = os.environ.get(BRIDGE_DIR_ENV_VAR)
+    env_key = os.environ.get(CLAUDE_FRAMEWORK_CONTEXT_KEY_ENV_VAR)
+    if env_bridge is None or env_key is None:
+        return None
+    expected = os.path.normcase(os.path.abspath(os.fspath(bridge_dir)))
+    bound = os.path.normcase(os.path.abspath(env_bridge))
+    return env_key if bound == expected else None
+
+
+def _track_runner_writes_for_protocol(function: _InjectionFunction) -> _InjectionFunction:
+    """Balance tmux input hooks only for terminals using sender proof."""
+
+    @functools.wraps(function)
+    def tracked(bridge_dir: Path, *args: object, **kwargs: object) -> object:
+        enabled = framework_context_protocol_enabled(
+            bridge_dir, _framework_context_key_for_current_process(bridge_dir)
+        )
+        token = _TRACK_RUNNER_WRITES.set(enabled)
+        try:
+            return function(bridge_dir, *args, **kwargs)
+        finally:
+            _TRACK_RUNNER_WRITES.reset(token)
+
+    return cast(_InjectionFunction, tracked)
 
 
 @contextlib.contextmanager
@@ -3682,53 +3718,6 @@ def build_hook_settings(
             + ") && { printf '%s' \"$out\"; exit 0; }; fi; "
             f'printf \'%s\' "$p" | {evaluate_policy_python} --hook-started-at "$hook_started"'
         )
-        request_evaluate_policy_command = evaluate_policy_command
-        if framework_context_public_key is not None:
-            relay_coords = shlex.quote(str(bridge_dir / _TOOL_RELAY_HOOK_COORDS_FILE))
-            verifier = _python_hook_command(
-                [
-                    python,
-                    "-I",
-                    "-m",
-                    "omnigent.harnesses.claude_native.hook",
-                    "verify-relay-response",
-                    "--public-key",
-                    framework_context_public_key,
-                ]
-            )
-            signed_policy_curl = relay_curl(
-                "/hook/claude/evaluate-policy",
-                max_time=policy_wait_s,
-                options=(
-                    '-sf -H "X-Omnigent-Policy-Started-At: $hook_started" '
-                    '-H "X-Omnigent-Hook-Challenge: $challenge"'
-                ),
-            )
-            request_evaluate_policy_command = (
-                "hook_started=$(date +%s); p=$(cat); "
-                f"if [ -r {relay_coords} ] && "
-                "challenge=$(od -An -N16 -tx1 /dev/urandom 2>/dev/null | "
-                "tr -d ' \\n') && "
-                '[ -n "$challenge" ] '
-                "&& command -v curl >/dev/null 2>&1; then "
-                f"{{ IFS= read -r OMNIGENT_RELAY_URL && "
-                f"IFS= read -r OMNIGENT_RELAY_TOKEN; }} < {relay_coords}; "
-                "case $OMNIGENT_RELAY_URL in http://*) ;; *) OMNIGENT_RELAY_URL= ;; esac; "
-                "case $OMNIGENT_RELAY_URL in *[!A-Za-z0-9.:/_-]*) "
-                "OMNIGENT_RELAY_URL= ;; esac; "
-                "case $OMNIGENT_RELAY_TOKEN in ''|*[!A-Za-z0-9_-]*) "
-                "OMNIGENT_RELAY_TOKEN= ;; esac; "
-                'if [ -n "$OMNIGENT_RELAY_URL" ] && '
-                '[ -n "$OMNIGENT_RELAY_TOKEN" ]; then '
-                f"if out=$(printf '%s' \"$p\" | {signed_policy_curl}); then "
-                f'verified=$(printf \'%s\\0%s\\0%s\' "$challenge" "$p" "$out" | '
-                f"{verifier}) && {{ printf '%s' \"$verified\"; exit 0; }}; "
-                'printf \'%s\' \'{"decision":"block","reason":'
-                '"Policy response signature verification failed"}\'; exit 0; '
-                "fi; fi; fi; "
-                f"printf '%s' \"$p\" | {evaluate_policy_python} "
-                '--hook-started-at "$hook_started"'
-            )
         evaluate_policy_hook: _JsonObject = {
             "type": "command",
             "command": policy_allow_cache.guarded_hook_command(
@@ -3738,7 +3727,7 @@ def build_hook_settings(
         request_evaluate_policy_hook: _JsonObject = {
             "type": "command",
             "command": policy_allow_cache.guarded_hook_command(
-                bridge_dir, request_evaluate_policy_command
+                bridge_dir, evaluate_policy_command
             ),
         }
 
@@ -6277,6 +6266,7 @@ def write_tmux_target(
     session_id_reader=read_active_session_id, cancelled_error=ClaudeInjectionCancelled
 )
 @_serialize_bridge_injection
+@_track_runner_writes_for_protocol
 def inject_user_message(
     bridge_dir: Path,
     *,
@@ -6858,6 +6848,7 @@ def _unknown_command_rejection_appeared(
     return False
 
 
+@_track_runner_writes_for_protocol
 def inject_interrupt(
     bridge_dir: Path,
     *,
@@ -6887,6 +6878,7 @@ def inject_interrupt(
     _run_tmux(info["socket_path"], "send-keys", "-t", info["tmux_target"], "Escape")
 
 
+@_track_runner_writes_for_protocol
 def inject_run_in_background(
     bridge_dir: Path,
     *,
@@ -6999,6 +6991,7 @@ def pane_killed_by_omnigent(private_dir: Path) -> bool:
 
 
 @_serialize_bridge_injection
+@_track_runner_writes_for_protocol
 def wait_for_input_ready(
     bridge_dir: Path,
     *,
@@ -7039,6 +7032,7 @@ def wait_for_input_ready(
 
 
 @_serialize_bridge_injection
+@_track_runner_writes_for_protocol
 def inject_slash_command(
     bridge_dir: Path,
     *,
@@ -7566,6 +7560,7 @@ def _read_settled_permission_mode(
 
 
 @_serialize_bridge_injection
+@_track_runner_writes_for_protocol
 def set_permission_mode(
     bridge_dir: Path,
     *,
@@ -7633,6 +7628,7 @@ def set_permission_mode(
     )
 
 
+@_track_runner_writes_for_protocol
 def confirm_dialog_if_open(bridge_dir: Path, *, hint: str) -> bool:
     """
     Accept the *hint* dialog iff it is on screen RIGHT NOW; never blind-Enter.
@@ -7918,11 +7914,11 @@ def _run_tmux(socket_path: str, *args: str, allow_missing_target: bool = False) 
                 ";",
                 *args,
             )
-    if operation in ("send-keys", "paste-buffer"):
+    target = args[args.index("-t") + 1] if "-t" in args else ""
+    if operation in ("send-keys", "paste-buffer") and _TRACK_RUNNER_WRITES.get():
         # Terminal hooks count every pane writer; cancel only this runner command.
         args = (*args, ";", "set-option", "-gF", "@other_writes", "#{e|-:#{@other_writes},1}")
     if operation == "send-keys" and "-t" in args:
-        target = args[args.index("-t") + 1]
         args = ("copy-mode", "-q", "-t", target, ";", *args)
     cmd = ["tmux", "-S", socket_path, *args]
     try:
@@ -8510,6 +8506,7 @@ def bridge_dir_from_launch_args(args: Sequence[str]) -> Path | None:
     return found
 
 
+@_track_runner_writes_for_protocol
 def acknowledge_auto_mode_billing_notice(
     bridge_dir: Path,
     *,
@@ -10511,6 +10508,7 @@ def _tool_relay_handler_factory(
             ):
                 self.send_error(HTTPStatus.CONFLICT)
                 return
+            signed_request = dict(payload)
             env = {name: self.headers.get(header, "") for name, header in _TERMINAL_ENV_HEADERS}
             # Failures go where the Python hook's stderr goes, which the
             # forwarder reports with the session id.
@@ -10525,7 +10523,7 @@ def _tool_relay_handler_factory(
             self._respond_hook_output(
                 output,
                 challenge=self.headers.get("X-Omnigent-Hook-Challenge"),
-                request_payload=payload,
+                request_payload=signed_request,
             )
 
         def _respond_hook_output(
@@ -10534,7 +10532,6 @@ def _tool_relay_handler_factory(
             *,
             challenge: str | None = None,
             request_payload: Mapping[str, object] | None = None,
-            sign_empty: bool = False,
         ) -> None:
             """Answer a hook-evaluate request with final hook output JSON.
 
@@ -10543,7 +10540,7 @@ def _tool_relay_handler_factory(
             """
             raw = b"" if output is None else json.dumps(output).encode("utf-8")
             if (
-                (raw or sign_empty)
+                raw
                 and bridge_dir is not None
                 and request_payload is not None
                 and challenge is not None
@@ -10588,7 +10585,6 @@ def _tool_relay_handler_factory(
                     output,
                     challenge=self.headers.get("X-Omnigent-Hook-Challenge"),
                     request_payload=payload,
-                    sign_empty=True,
                 )
 
             active_session_id = (
@@ -11767,7 +11763,15 @@ def dismiss_btw_overlay(bridge_dir: Path) -> bool:
         return False
     if not _btw_overlay_present(_capture_pane(socket_path, tmux_target)):
         return False
-    _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Escape")
+    token = _TRACK_RUNNER_WRITES.set(
+        framework_context_protocol_enabled(
+            bridge_dir, _framework_context_key_for_current_process(bridge_dir)
+        )
+    )
+    try:
+        _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Escape")
+    finally:
+        _TRACK_RUNNER_WRITES.reset(token)
     return True
 
 

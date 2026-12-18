@@ -28295,6 +28295,47 @@
         ]
       }
     },
+    "/v1/sessions/{session_id}/resources/claude-framework-context-key": {
+      "get": {
+        "description": "Forward the runner-owned public verifier used by native Claude hooks.",
+        "operationId": "get_claude_framework_context_key_v1_sessions__session_id__resources_claude_framework_context_key_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Claude Framework Context Key",
+        "tags": [
+          "session_resources"
+        ]
+      }
+    },
     "/v1/sessions/{session_id}/resources/environments": {
       "get": {
         "description": "Return only environment resources for a session.\n\n**Returns:** `PaginatedList` of environment resources.",

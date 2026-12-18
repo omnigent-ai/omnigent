@@ -238,6 +238,8 @@ async def test_cli_launch_failure_drains_diagnostics_and_preserves_original_erro
     posted: list[dict[str, object]] = []
 
     def launch_failure(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(404)
         posted.append(json.loads(request.content))
         if failure_mode == "cancelled":
             raise asyncio.CancelledError("launch cancelled")
@@ -294,7 +296,9 @@ async def test_cli_logs_launch_error_before_cancellation_during_diagnostic_drain
     )
     original_error = httpx.ConnectError("simulated launch transport failure")
 
-    def launch_failure(_request: httpx.Request) -> httpx.Response:
+    def launch_failure(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(404)
         raise original_error
 
     async with httpx.AsyncClient(
