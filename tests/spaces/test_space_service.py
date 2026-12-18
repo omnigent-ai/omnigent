@@ -5,9 +5,11 @@ from __future__ import annotations
 import contextlib
 import json
 import re
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -4195,6 +4197,105 @@ def test_each_viewer_keeps_their_own_space_session(spaces: Fixture) -> None:
     assert owner.get_space_session(app["id"])["session_id"] == "s_owner"
     with pytest.raises(InvalidInput):
         owner.set_space_session(app["id"], {"session_id": "../s"})
+
+
+def _home_service(
+    spaces: Fixture,
+    router: Callable[[str, str, str], str | None],
+    *,
+    user: int = 1,
+    sessions: object | None = None,
+) -> SpaceService:
+    return SpaceService(
+        spaces.store,
+        spaces.access,
+        SpaceViewer(person(user)),
+        sessions,
+        home_router=router,
+    )
+
+
+def test_a_home_lookup_names_the_router_session_without_registering_it(spaces: Fixture) -> None:
+    owner = spaces.service()
+    app = publish_actions_board(owner)
+    owner.set_space_session(app["id"], {"session_id": "s_older"})
+    asked: list[tuple[str, str, str]] = []
+
+    def router(space_id: str, project_id: str, viewer_id: str) -> str | None:
+        asked.append((space_id, project_id, viewer_id))
+        return "s_router"
+
+    service = _home_service(spaces, router)
+    before = spaces.snapshot()
+    answer = service.get_space_session(app["id"], "synthetic-project")
+    assert answer["session_id"] == "s_older"
+    assert answer["home_session_id"] == "s_router"
+    assert asked == [(app["id"], "synthetic-project", owner.viewer.user_id)]
+    # The lookup is a read: nothing is registered until the caller registers the router session.
+    assert spaces.snapshot() == before
+    assert owner.get_space_session(app["id"])["session_id"] == "s_older"
+
+
+def test_registering_the_router_session_replaces_the_viewer_s_space_session(
+    spaces: Fixture,
+) -> None:
+    owner = spaces.service()
+    app = publish_actions_board(owner)
+    owner.set_space_session(app["id"], {"session_id": "s_older"})
+    service = _home_service(spaces, lambda *_: "s_router")
+    routed = service.get_space_session(app["id"], "synthetic-project")["home_session_id"]
+    assert service.set_space_session(app["id"], {"session_id": routed})["session_id"] == "s_router"
+    assert spaces.service().get_space_session(app["id"])["session_id"] == "s_router"
+
+
+def test_a_space_lookup_without_a_project_is_unchanged(spaces: Fixture) -> None:
+    owner = spaces.service()
+    app = publish_actions_board(owner)
+    owner.set_space_session(app["id"], {"session_id": "s_owner"})
+    calls: list[object] = []
+    service = _home_service(spaces, lambda *args: calls.append(args) or "s_router")
+    answer = service.get_space_session(app["id"])
+    assert "home_session_id" not in answer
+    assert answer["session_id"] == "s_owner"
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    ("router", "sessions_refuse"),
+    [
+        pytest.param(lambda *_: None, False, id="no router session"),
+        pytest.param(lambda *_: 1234, False, id="not a session id"),
+        pytest.param(
+            lambda *_: "s_router", True, id="session the viewer may not take actions from"
+        ),
+        pytest.param(lambda *_: 1 / 0, False, id="router check fails"),
+    ],
+)
+def test_a_failed_home_check_falls_back_to_the_viewer_s_own_session(
+    spaces: Fixture, router: Callable[..., Any], sessions_refuse: bool
+) -> None:
+    owner = spaces.service()
+    app = publish_actions_board(owner)
+    owner.set_space_session(app["id"], {"session_id": "s_owner"})
+
+    class _Sessions:
+        def takes_actions(self, session_id: str) -> bool:
+            # Only the router's session is refused; the viewer's own registration is kept.
+            return not (sessions_refuse and session_id == "s_router")
+
+    service = _home_service(spaces, router, sessions=_Sessions())
+    answer = service.get_space_session(app["id"], "synthetic-project")
+    assert answer["home_session_id"] is None
+    assert answer["session_id"] == "s_owner"
+
+
+def test_a_viewer_who_cannot_publish_gets_no_home_session(spaces: Fixture) -> None:
+    owner = spaces.service()
+    app = publish_actions_board(owner)
+    spaces.access.share(app, 2, READ)
+    service = _home_service(spaces, lambda *_: "s_router", user=2)
+    answer = service.get_space_session(app["id"], "synthetic-project")
+    assert answer["home_session_id"] is None
 
 
 @pytest.mark.parametrize(

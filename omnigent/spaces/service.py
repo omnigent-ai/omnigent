@@ -891,6 +891,7 @@ class SpaceService:
         on_access_lost: Callable[[str], None] | None = None,
         cached_space: str | None = None,
         on_created: Callable[[str], None] | None = None,
+        home_router: Callable[[str, str, str], str | None] | None = None,
     ) -> None:
         """
         :param store: Where spaces are kept.
@@ -911,6 +912,10 @@ class SpaceService:
         :param on_created: Called with a space ID once this request has finished making it, or
             removed it after a failure: a request that read the space while it was made may
             have cached it half made, and that is dropped.
+        :param home_router: Names the session a project's Home space routes actions to, as
+            ``home_router(space_id, project_id, viewer_id)``, or ``None`` when the project does
+            not route this space to it. Consulted only for a space-session lookup that names a
+            project; any exception counts as no route.
         """
         self.store = store
         self.access = access
@@ -935,6 +940,7 @@ class SpaceService:
         # Called with a space ID whose grants this request removed while the space stayed (a
         # delete that did not finish), so the viewers watching it are checked again.
         self._on_access_lost = on_access_lost
+        self._home_router = home_router
         self._salts: dict[str, str] = {}
 
     # -- resolving spaces and permissions ------------------------------------
@@ -2857,9 +2863,21 @@ class SpaceService:
             self._files(space), "data/_actions", limits=_STATE_STORE_LIMITS
         )
 
-    def get_space_session(self, app_id: str) -> dict:
-        """The viewer's own space session for this space, if they registered one."""
-        space, _ = self._resolve(app_id)
+    def get_space_session(self, app_id: str, project_id: str | None = None) -> dict:
+        """The viewer's own space session for this space, if they registered one.
+
+        With *project_id* (the Home tab names the project it shows the space in), the answer
+        also has ``home_session_id``: the project's router session when the project routes this
+        space's actions there, else ``None``. This read registers nothing; the caller registers
+        that session with :meth:`set_space_session`, which is the fenced write.
+        """
+        space, permissions = self._resolve(app_id)
+        result = self._registered_space_session(space)
+        if project_id is not None:
+            result["home_session_id"] = self._home_session(space, permissions, project_id)
+        return result
+
+    def _registered_space_session(self, space: Space) -> dict:
         record = self._viewer_record(space)
         if record is None:
             return {"session_id": None, "version": None}
@@ -2869,6 +2887,23 @@ class SpaceService:
             # takes the space's work; the next one started from the space replaces it.
             return {"session_id": None, "version": record.version}
         return {"session_id": session_id, "version": record.version}
+
+    def _home_session(
+        self, space: Space, permissions: SpacePermissions, project_id: str
+    ) -> str | None:
+        """The router session *project_id* routes this space's actions to for the viewer, or
+        ``None``: no router, not a publisher, or any failure. Every check that decides it is in
+        the router's resolver; this keeps a failure from ever routing an action."""
+        if self._home_router is None or not permissions.publish:
+            return None
+        try:
+            session_id = self._home_router(space.id, project_id, self.viewer.user_id)
+        except Exception:  # noqa: BLE001 - logged; the action keeps today's routing
+            _log.warning("could not resolve a Home space's router session", exc_info=True)
+            return None
+        if not isinstance(session_id, str) or not self._takes_actions(session_id):
+            return None
+        return session_id
 
     def _takes_actions(self, session_id: str) -> bool:
         return self.sessions is None or self.sessions.takes_actions(session_id)

@@ -1059,6 +1059,7 @@ def create_spaces_router(
     user_invalidations: list[Callable[[str], None]] | None = None,
     owner_cache_max_age_seconds: float | None = None,
     owner_cache_single_process: bool = False,
+    home_router: Callable[[str, str, str], str | None] | None = None,
 ) -> APIRouter:
     """Build the spaces router, mounted under ``/v1``.
 
@@ -1075,6 +1076,9 @@ def create_spaces_router(
         the cache is filled or served.
     :param owner_cache_max_age_seconds: The longest a cached entry is served after it was filled;
         an older entry is refilled from the store. Defaults to the module's value.
+    :param home_router: Names the router session a project's Home space sends its actions to,
+        as ``home_router(space_id, project_id, viewer_id)``; ``None`` when there is none. See
+        :meth:`omnigent.spaces.service.SpaceService.get_space_session`.
     :param owner_cache_single_process: Attests that this is the only process with access to the
         space storage, so the default provider's owner cache may serve reads. Ignored when
         *space_ownership* is given: that provider attests for itself.
@@ -1801,6 +1805,7 @@ def create_spaces_router(
                 on_access_lost=lambda space_id: _access_lost_elsewhere(request, space_id),
                 cached_space=app_id,
                 on_created=owner_cache.drop_space,
+                home_router=home_router,
             )
             if not getattr(request.state, "write_fenced", False):
                 # Admitted with the feature off: no deadline or fence.
@@ -2172,10 +2177,18 @@ def create_spaces_router(
             await run(request, lambda service: service.delete_comment(app_id, comment_id))
         )
 
-    @router.get("/spaces/{app_id}/session")
+    @router.get(
+        "/spaces/{app_id}/session",
+        openapi_extra={"parameters": [{"name": "project_id", "in": "query", "schema": _STRING}]},
+    )
     async def get_space_session(app_id: str, request: Request) -> Response:
-        """The caller's space session: ``{"session_id", "version"}``."""
-        return _json(await run(request, lambda service: service.get_space_session(app_id)))
+        """The caller's space session: ``{"session_id", "version"}``. With ``project_id`` (the
+        Home tab), also ``home_session_id``, the project's router session when it routes this
+        space's actions there. This read changes nothing."""
+        project_id = request.query_params.get("project_id")
+        return _json(
+            await run(request, lambda service: service.get_space_session(app_id, project_id))
+        )
 
     @router.put(
         "/spaces/{app_id}/session",

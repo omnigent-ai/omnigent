@@ -878,6 +878,24 @@ export async function getSpaceSession(appId: string, signal?: AbortSignal): Prom
   return typeof body.session_id === "string" ? body.session_id : null;
 }
 
+/**
+ * The router session of the Factory project whose Home tab shows the space, when the project
+ * routes the space's actions there; null otherwise. Reads only: the caller registers it with
+ * {@link setSpaceSession} before it sends an action.
+ */
+export async function getHomeSpaceSession(
+  appId: string,
+  projectId: string,
+  signal?: AbortSignal,
+): Promise<string | null> {
+  const query = new URLSearchParams({ project_id: projectId });
+  const body = await spaceRequest(`${appPath(appId, "/session")}?${query}`, { signal });
+  if (!isRecord(body)) {
+    throw malformed("space session");
+  }
+  return typeof body.home_session_id === "string" ? body.home_session_id : null;
+}
+
 export async function setSpaceSession(appId: string, sessionId: string): Promise<void> {
   await spaceRequest(appPath(appId, "/session"), {
     method: "PUT",

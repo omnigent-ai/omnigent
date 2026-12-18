@@ -939,6 +939,60 @@ async def test_a_space_is_shown_only_beside_a_session_its_viewer_can_read(
     assert current.json()["session_id"] is None
 
 
+async def test_a_home_lookup_names_the_router_session_and_registers_nothing(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The Factory runtime is what the Home router check reads; a stand-in stands for it here.
+    app = _app(stores, tmp_path)
+    app.state.factory = SimpleNamespace()
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        await _home_lookup_checks(client, stores, monkeypatch)
+
+
+async def _home_lookup_checks(
+    client: httpx.AsyncClient, stores: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    space = await _published(client)
+    base = f"/v1/spaces/{space['id']}"
+    router = _own_session(stores)
+    project = "3f2a0000-0000-4000-8000-000000000001"
+    asked: list[tuple[str, str, str]] = []
+
+    def home_router(
+        _factory: object, project_id: str, space_id: str, viewer_id: str
+    ) -> str | None:
+        asked.append((project_id, space_id, viewer_id))
+        return (
+            router if (project_id, space_id, viewer_id) == (project, space["id"], ALICE) else None
+        )
+
+    monkeypatch.setattr("omnigent.server.app.home_space_router_session", home_router)
+    files_before = sorted(p for p in stores.root.rglob("*") if p.is_file())
+    routed = await client.get(f"{base}/session?project_id={project}", headers=_as(ALICE))
+    assert routed.status_code == 200, routed.text
+    assert routed.json()["home_session_id"] == router
+    assert routed.json()["session_id"] is None
+    assert asked == [(project, space["id"], ALICE)]
+    # A read: the lookup wrote nothing, so the viewer has no space session yet.
+    assert sorted(p for p in stores.root.rglob("*") if p.is_file()) == files_before
+    assert (await client.get(f"{base}/session", headers=_as(ALICE))).json()["session_id"] is None
+
+    other = await client.get(
+        f"{base}/session?project_id=9b8a0000-0000-4000-8000-000000000002", headers=_as(ALICE)
+    )
+    assert other.json()["home_session_id"] is None
+    plain = await client.get(f"{base}/session", headers=_as(ALICE))
+    assert "home_session_id" not in plain.json()
+
+    registered = await client.put(
+        f"{base}/session", json={"session_id": router}, headers=_as(ALICE)
+    )
+    assert registered.status_code == 200, registered.text
+    assert (await client.get(f"{base}/session", headers=_as(ALICE))).json()["session_id"] == router
+
+
 async def test_viewers_read_only_the_published_revision(client: httpx.AsyncClient) -> None:
     space = await _published(client)
     base = f"/v1/spaces/{space['id']}"

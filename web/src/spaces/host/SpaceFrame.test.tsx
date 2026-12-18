@@ -674,6 +674,83 @@ describe("SpaceFrame", () => {
       expect(await requestAction("r1")).toContain("only right after a click in the space");
     });
 
+    it("looks up a Home space's router session only when the Home tab names its project", async () => {
+      const json = (body: unknown) =>
+        new Response(JSON.stringify(body), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      const fetchMock = vi.fn((url: RequestInfo | URL, init?: RequestInit) => {
+        const path = String(url);
+        if (path.endsWith("/actions") && init?.method === "POST") {
+          return Promise.resolve(
+            json({ id: "a1", version: "v1", value: { action: "run_card", params: {} } }),
+          );
+        }
+        if (path.includes("/session")) {
+          return Promise.resolve(json({ session_id: "s_1", version: "v", home_session_id: null }));
+        }
+        return Promise.resolve(json({}));
+      });
+      vi.stubGlobal("fetch", fetchMock);
+      const editor = { ...APP, permissions: { ...APP.permissions, publish: true } };
+      const sendAction = async (ticketsProject?: { id: string; name: string }) => {
+        const view = render(
+          <MemoryRouter>
+            <SpaceFrame
+              app={editor}
+              content={CONTENT}
+              onRevisionChanged={() => {}}
+              ticketsProject={ticketsProject}
+            />
+          </MemoryRouter>,
+        );
+        const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
+        const frameWindow = frame.contentWindow as Window;
+        vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
+        greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...mountOf(frame) });
+        const port = FakeMessageChannel.created.at(-1)?.port1 as FakeMessageChannel["port1"];
+        const onMessage = port.addEventListener.mock.calls[0][1] as (event: MessageEvent) => void;
+        act(() => frame.focus());
+        act(() => {
+          onMessage(
+            new MessageEvent("message", {
+              data: {
+                v: 1,
+                kind: "request",
+                id: "r1",
+                method: "agent.v1.request",
+                params: { action: "run_card", params: {} },
+                deadlineMs: 5_000,
+              },
+            }),
+          );
+        });
+        await waitFor(() =>
+          expect(
+            fetchMock.mock.calls.some(([url]) =>
+              String(url).startsWith("/v1/spaces/app-1/session"),
+            ),
+          ).toBe(true),
+        );
+        view.unmount();
+        return fetchMock.mock.calls
+          .map(([url]) => String(url))
+          .filter((u) => u.startsWith("/v1/spaces/app-1/session"));
+      };
+      try {
+        // The Home tab names its project, so its actions look up the project's router session.
+        const home = await sendAction({ id: "project-1", name: "Payments" });
+        expect(home).toContain("/v1/spaces/app-1/session?project_id=project-1");
+        fetchMock.mockClear();
+        // Anywhere else, the lookup is the viewer's own space session, as before.
+        const elsewhere = await sendAction();
+        expect(elsewhere).toEqual(["/v1/spaces/app-1/session"]);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
+
     it("takes one action per click inside the space", async () => {
       const { requestAction, frame } = connectFrame();
 

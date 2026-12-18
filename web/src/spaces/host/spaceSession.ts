@@ -21,11 +21,13 @@ import { SPACE_SKILL_INSTRUCTION, spacePromptLabel } from "./spaceBuild";
 import { composeSpaceContextPrompt, spaceBoardNewSessionUrl, spaceSessionUrl } from "./spacePages";
 import type { Space } from "../api/spaceApi";
 import {
+  getHomeSpaceSession,
   getSpaceSession,
   linkSpaceToSession,
   onSpaceActionsMoving,
   recordSpaceActionDelivery,
   requestSpaceAction as queueSpaceAction,
+  setSpaceSession,
 } from "../api/spaceApi";
 
 // A New session the viewer has not started within this long is not adopted as the space session.
@@ -574,6 +576,7 @@ export async function openSpaceSession(
     actionId,
     reveal = true,
     railSessionId,
+    homeProjectId,
     onDelivered,
     signal,
   }: {
@@ -581,6 +584,12 @@ export async function openSpaceSession(
     actionId?: string;
     reveal?: boolean;
     railSessionId?: string;
+    /**
+     * The Factory project whose Home tab shows the space, when the action comes from there. The
+     * project's router session takes the action when the server routes it there, which also
+     * makes it the viewer's space session; otherwise the viewer's space session takes it.
+     */
+    homeProjectId?: string;
     /**
      * Cancels a call whose message hasn't left: checked after each lookup, before anything is
      * sent, queued as pending or navigated to.
@@ -601,6 +610,14 @@ export async function openSpaceSession(
   let target = railSessionId;
   let show = reveal;
   let registered: string | null | undefined;
+  if (
+    railSessionId === undefined &&
+    homeProjectId !== undefined &&
+    deliver &&
+    actionId !== undefined
+  ) {
+    registered = await homeRouterSession(app.id, homeProjectId, signal);
+  }
   if (target !== undefined && deliver && actionId !== undefined) {
     try {
       registered = await getSpaceSession(app.id);
@@ -658,6 +675,33 @@ export async function openSpaceSession(
   return "starting";
 }
 
+/**
+ * The Home space's router session, registered as the viewer's space session so the action can be
+ * delivered to it; `undefined` when the project doesn't route the space there, or the lookup or
+ * registration fails. Undefined leaves the action to the viewer's own space session, as before.
+ */
+async function homeRouterSession(
+  appId: string,
+  projectId: string,
+  signal?: AbortSignal,
+): Promise<string | undefined> {
+  let routed: string | null;
+  try {
+    routed = await getHomeSpaceSession(appId, projectId, signal);
+  } catch {
+    return undefined;
+  }
+  if (routed === null) {
+    return undefined;
+  }
+  try {
+    await setSpaceSession(appId, routed);
+  } catch {
+    return undefined;
+  }
+  return routed;
+}
+
 /** Queues an action requested by the space and hands it to the viewer's space session. */
 export async function requestSpaceAction(
   app: SpaceInfo,
@@ -665,6 +709,7 @@ export async function requestSpaceAction(
   navigate: SpaceNavigate,
   railSessionId?: string,
   signal?: AbortSignal,
+  homeProjectId?: string,
 ): Promise<Record<string, unknown>> {
   if (!app.permissions.publish) {
     throw new BridgeError(
@@ -706,6 +751,7 @@ export async function requestSpaceAction(
     actionId: entry.id,
     reveal: false,
     railSessionId,
+    homeProjectId,
     signal,
   });
   return { actionId: entry.id, delivery };
