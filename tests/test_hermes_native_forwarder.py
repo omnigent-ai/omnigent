@@ -247,9 +247,11 @@ def test_isolated_discovery_waits_for_transcript(tmp_path: Path) -> None:
     assert f._discover_session_id(db, str(tmp_path), 999.0, require_messages=True) is None
 
 
-@pytest.mark.parametrize("prior_binding", [None, "startup"])
-def test_isolated_forwarder_mirrors_chat_after_empty_startup(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prior_binding: str | None
+@pytest.mark.parametrize(
+    ("prior_binding", "shared_store"), [(None, False), ("startup", False), (None, True)]
+)
+def test_forwarder_follows_chat_after_empty_startup_in_private_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prior_binding: str | None, shared_store: bool
 ) -> None:
     from contextlib import asynccontextmanager
     from unittest.mock import AsyncMock, Mock
@@ -261,6 +263,8 @@ def test_isolated_forwarder_mirrors_chat_after_empty_startup(
     _seed_db_v11(db, started_at=1000.0, session_id="startup")
     with sqlite3.connect(db) as con:
         con.execute("DELETE FROM messages")
+    if shared_store:
+        monkeypatch.setenv("HERMES_STATE_DB", str(db))
     if prior_binding is not None:
         assert f._write_state(
             bridge_dir, f._ForwardState(hermes_session_id=prior_binding, launch_epoch_s=999.0)
@@ -305,12 +309,15 @@ def test_isolated_forwarder_mirrors_chat_after_empty_startup(
                 agent_name="hermes-native-ui",
                 workspace=str(tmp_path),
                 launch_epoch_s=999.0,
-                db_path=db,
+                db_path=None if shared_store else db,
                 poll_interval_s=0,
             )
         )
         try:
-            await asyncio.wait_for(reply_posted.wait(), timeout=2.0)
+            if shared_store:
+                await asyncio.sleep(0.5)
+            else:
+                await asyncio.wait_for(reply_posted.wait(), timeout=2.0)
         finally:
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
@@ -318,7 +325,9 @@ def test_isolated_forwarder_mirrors_chat_after_empty_startup(
         session_ids = [
             call.kwargs["json"]["external_session_id"] for call in client.patch.await_args_list
         ]
-        assert session_ids == ["startup", "chat"]
+        # In the shared store the populated row may be a sibling terminal's chat.
+        assert session_ids == (["startup"] if shared_store else ["startup", "chat"])
+        assert reply_posted.is_set() is not shared_store
 
     asyncio.run(verify())
 

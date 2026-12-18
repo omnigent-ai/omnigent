@@ -1134,6 +1134,9 @@ async def forward_hermes_store_to_session(
     :returns: Never normally returns; cancel the task to stop it.
     """
     db = db_path or default_state_db()
+    # Sibling terminals can share Hermes' default store, where a populated row
+    # may be another session's chat; only a private store may follow the chat.
+    private_store = db.resolve() != default_state_db().resolve()
     persisted = _read_state(bridge_dir)
     hermes_session_id: str | None = persisted.hermes_session_id
     last_id = persisted.last_id if hermes_session_id is not None else 0
@@ -1160,7 +1163,8 @@ async def forward_hermes_store_to_session(
         while True:
             try:
                 if (
-                    last_id == 0
+                    private_store
+                    and last_id == 0
                     and partial_row_id == 0
                     and (
                         hermes_session_id is None
