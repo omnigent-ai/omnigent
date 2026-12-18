@@ -30,6 +30,11 @@ vi.mock("@/hooks/useConversations", async () => {
 });
 
 vi.mock("@/components/PermissionsModal", () => ({ PermissionsModal: () => null }));
+// Keep Fork actionable: the restriction hook would otherwise wait on a session
+// snapshot this test never serves.
+vi.mock("@/hooks/useSessionActionRestrictions", () => ({
+  useSessionActionRestrictions: () => ({}),
+}));
 vi.mock("./ForkSessionDialog", () => ({
   ForkSessionDialog: ({ open }: { open: boolean }) => (
     <Dialog open={open}>
@@ -102,7 +107,9 @@ describe("session drag preview portal", () => {
       } else {
         vi.useFakeTimers();
         const touch = { identifier: 0, clientX: 10, clientY: 10 };
-        fireEvent.touchStart(label, { touches: [touch], changedTouches: [touch] });
+        expect(fireEvent.touchStart(label, { touches: [touch], changedTouches: [touch] })).toBe(
+          true,
+        );
         await act(() => vi.advanceTimersByTimeAsync(300));
       }
 

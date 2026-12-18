@@ -70,6 +70,9 @@ _GPT_ID_RE = re.compile(r"^(gpt|codex)-(\d+)(?:-(\d+))?(?:-([a-z0-9]+))?$")
 #: under, which is also the id the gateway serves the model as.
 _GLM_ARM = "glm-5-2"
 EXTENDED_CATALOG_MODELS: dict[str, str] = {_GLM_ARM: f"{_MODEL_ROUTE_PREFIX}{_GLM_ARM}"}
+# MLflow reports this arm as text-only. Codex otherwise clones the GPT image
+# capability into its extended catalog and lets view_image poison the next turn.
+EXTENDED_MODEL_INPUT_MODALITIES: dict[str, tuple[str, ...]] = {_GLM_ARM: ("text",)}
 
 #: Efforts each extended model's catalog entry declares. Codex refuses any
 #: other value for that model, so this is both the entry's ladder and the
@@ -153,6 +156,41 @@ def clamp_spawn_effort(effort: str | None, model: str | None) -> str | None:
     if supported is None or effort in supported:
         return effort
     return EXTENDED_MODEL_DEFAULT_EFFORT.get(bare, effort)
+
+
+def qualified_codex_namesake(model: str, options: Iterable[Mapping[str, object]]) -> str | None:
+    """Return the launch slug of the unique listed namesake in the other namespace.
+
+    Only ``system.ai`` maps to another catalog's namespace and back. Two custom
+    namespaces never map: a workspace can register its own service under a
+    reused name, and that service may behave differently.
+    """
+    pick_parts = model.split(".")
+    if len(pick_parts) != 3 or not all(part.strip() for part in pick_parts):
+        return None
+    pick_is_system = model.startswith(_MODEL_ROUTE_PREFIX)
+    match: Mapping[str, object] | None = None
+    for option in options:
+        if not isinstance(option, Mapping):
+            continue
+        values = (option.get("id"), option.get("model"))
+        if model in values:
+            return None
+        for value in values:
+            if isinstance(value, str):
+                parts = value.split(".")
+                if (
+                    len(parts) == 3
+                    and all(part.strip() for part in parts)
+                    and parts[2] == pick_parts[2]
+                    and value.startswith(_MODEL_ROUTE_PREFIX) != pick_is_system
+                ):
+                    if match is not None:
+                        return None
+                    match = option
+                    break
+    slug = match.get("id") if match is not None else None
+    return slug.strip() if isinstance(slug, str) and slug.strip() else None
 
 
 def codex_reachable_model_slug(

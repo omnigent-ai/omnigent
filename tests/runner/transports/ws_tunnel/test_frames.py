@@ -25,9 +25,12 @@ from omnigent.runner.transports.ws_tunnel.frames import (
     ResponseBodyFrame,
     ResponseEndFrame,
     ResponseHeadFrame,
+    body_chunk_slices,
     decode_body,
+    decode_body_chunk,
     decode_frame,
     encode_body,
+    encode_body_chunks,
     encode_frame,
     is_text_content_type,
 )
@@ -92,6 +95,24 @@ def test_hello_round_trip() -> None:
     assert decoded.direct_attach_port is None
     assert decoded.direct_attach_token is None
     assert decoded.capabilities == []
+    # A reconnect, like an older runner, sends no process age.
+    assert decoded.process_age_ms is None
+    assert "process_age_ms" not in json.loads(encode_frame(f))
+
+
+def test_hello_process_age_tolerates_older_and_newer_peers() -> None:
+    """The first-hello process age round-trips and never refuses a hello."""
+    hello = HelloFrame(runner_version="0.1.2", frame_protocol_version=1, process_age_ms=850)
+    encoded = json.loads(encode_frame(hello))
+    assert encoded["process_age_ms"] == 850
+    assert decode_frame(json.dumps(encoded)) == hello
+    # An older server reads a newer hello this way: keys it does not know are ignored.
+    assert decode_frame(json.dumps({**encoded, "not_a_known_field": 1})) == hello
+    # Diagnostic only, so a malformed age is dropped rather than refusing the runner.
+    for malformed in ("850", 8.5, True):
+        tolerated = decode_frame(json.dumps({**encoded, "process_age_ms": malformed}))
+        assert isinstance(tolerated, HelloFrame)
+        assert tolerated.process_age_ms is None
 
 
 def test_hello_attachment_capability_round_trip() -> None:
@@ -170,6 +191,49 @@ def test_request_round_trip_with_body_and_query_string() -> None:
     assert decoded.body == '{"agent_id": "agent_x"}'
     assert decoded.encoding == "utf-8"
     assert decoded.stream is True
+
+
+def test_request_body_length_round_trips_and_is_omitted_when_unset() -> None:
+    chunked = RequestFrame(id="r", method="PUT", path="/p", encoding="chunks", body_length=5)
+    decoded = decode_frame(encode_frame(chunked))
+    assert isinstance(decoded, RequestFrame)
+    assert (decoded.encoding, decoded.body, decoded.body_length) == ("chunks", None, 5)
+    # Older runners see the same keys as before for every other request.
+    assert "body_length" not in json.loads(
+        encode_frame(RequestFrame(id="r", method="GET", path="/p"))
+    )
+
+
+@pytest.mark.parametrize("value", [-1, "5", True, 1.5])
+def test_request_body_length_must_be_a_non_negative_integer(value: object) -> None:
+    raw = json.dumps(
+        {"kind": "request", "id": "r", "method": "PUT", "path": "/p", "body_length": value}
+    )
+    with pytest.raises(ValueError, match="body_length"):
+        decode_frame(raw)
+
+
+def test_body_chunks_split_a_body_and_join_back_exactly() -> None:
+    request_id = "0123456789abcdef0123456789abcdef"
+    body = bytes(range(256)) * 2500  # 640,000 bytes: three chunks
+    messages = encode_body_chunks(request_id, body)
+    chunks = [decode_body_chunk(message) for message in messages]
+    assert [chunk.last for chunk in chunks if chunk] == [False, False, True]
+    assert all(chunk and chunk.request_id == request_id for chunk in chunks)
+    assert b"".join(bytes(chunk.data) for chunk in chunks if chunk) == body
+    # Queueing a body copies none of it: each pending chunk is a view of the body.
+    assert all(pending.data.obj is body for pending in body_chunk_slices(request_id, body))
+
+
+@pytest.mark.parametrize("message", [b"", b"OGRB", b'{"kind": "ping"}', b"XXXX" + b"a" * 40])
+def test_a_binary_message_that_is_not_a_body_chunk_decodes_as_none(message: bytes) -> None:
+    assert decode_body_chunk(message) is None
+
+
+@pytest.mark.parametrize(("request_id", "body"), [("short", b"x"), ("a" * 32, b"")])
+def test_body_chunks_need_a_full_request_id_and_a_body(request_id: str, body: bytes) -> None:
+    with pytest.raises(ValueError):
+        encode_body_chunks(request_id, body)
 
 
 def test_request_round_trip_with_null_body() -> None:
@@ -253,6 +317,24 @@ def test_ping_pong_round_trip() -> None:
     decoded_o = decode_frame(encode_frame(o))
     assert isinstance(decoded_o, PongFrame)
     assert decoded_o.ts == 1709654400000
+
+
+@pytest.mark.parametrize("keep_warm", [True, False])
+def test_pong_keep_warm_round_trips(keep_warm: bool) -> None:
+    frame = PongFrame(ts=7, keep_warm=keep_warm)
+    assert decode_frame(encode_frame(frame)) == frame
+
+
+def test_unreported_pong_keep_warm_stays_off_the_wire() -> None:
+    # Older servers and peers that do not report see the pong unchanged.
+    assert json.loads(encode_frame(PongFrame(ts=7))) == {"kind": "pong", "ts": 7}
+    assert decode_frame('{"kind": "pong", "ts": 7}') == PongFrame(ts=7, keep_warm=None)
+
+
+def test_non_boolean_pong_keep_warm_is_treated_as_unreported() -> None:
+    for raw in ('"yes"', "1", "null"):
+        decoded = decode_frame('{"kind": "pong", "ts": 7, "keep_warm": ' + raw + "}")
+        assert decoded == PongFrame(ts=7, keep_warm=None)
 
 
 # ── Decode failure modes ─────────────────────────────────
@@ -364,6 +446,14 @@ def test_encode_body_picks_base64_for_binary() -> None:
     assert encoding == "base64"
     # decode_body round-trips back to the same bytes.
     assert decode_body(body, encoding) == b"\x89PNG"
+
+
+@pytest.mark.parametrize("payload", [b"\xc3", b"\xa9", b"\xff", b"prefix\xc3"])
+@pytest.mark.parametrize("content_type", ["text/plain", "application/json"])
+def test_encode_body_preserves_non_utf8_text_bytes(payload: bytes, content_type: str) -> None:
+    body, encoding = encode_body(payload, content_type)
+    assert encoding == "base64"
+    assert decode_body(body, encoding) == payload
 
 
 def test_decode_body_round_trips_both_encodings() -> None:

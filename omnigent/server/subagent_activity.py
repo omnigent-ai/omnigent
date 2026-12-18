@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import logging
 import re
+from collections.abc import Iterator
 from typing import Literal
 
 from omnigent.entities import (
@@ -15,14 +16,17 @@ from omnigent.entities import (
     MessageData,
     NewConversationItem,
     ResourceEventData,
+    SlashCommandData,
 )
+from omnigent.harness_aliases import is_native_harness
 from omnigent.harnesses.codex_native.side_chat import is_side_chat_child
 from omnigent.runtime import session_stream
 from omnigent.server.schemas import OutputItemDoneEvent
 from omnigent.stores import ConversationStore
 
 _logger = logging.getLogger(__name__)
-_TASK_NOTIFICATION_RE = re.compile(r"<task-notification>(.*?)</task-notification>", re.DOTALL)
+_TASK_NOTIFICATION_OPEN = "<task-notification>"
+_TASK_NOTIFICATION_CLOSE = "</task-notification>"
 _TERMINAL_TASK_STATUS_RE = re.compile(
     r"<status>\s*(completed|failed|cancelled|killed)\s*</status>"
 )
@@ -39,14 +43,14 @@ def native_subagent_terminal_status(
     turn_outcome: object = None,
     turn_completed: object = None,
 ) -> str | None:
-    """Respect confirmed outcomes; a bare Claude idle is only an observation."""
+    """A Claude or unresolved-harness idle needs an explicit completion signal."""
     if status not in {"idle", "failed"}:
         return None
     if isinstance(turn_outcome, str) and turn_outcome in {"completed", "failed", "cancelled"}:
         return turn_outcome
     if status == "failed":
         return "failed"
-    if harness in {None, "claude-native"} and turn_completed is not True:
+    if harness in {None, "auto", "any", "claude-native"} and turn_completed is not True:
         return None
     return "completed"
 
@@ -134,6 +138,28 @@ async def _recorded_completion_status(
     return None
 
 
+def _native_request_id(child_id: str, turn_id: str, store: ConversationStore) -> str | None:
+    """Find the request preceding this response, skipping native context turns."""
+    after: str | None = None
+    found_response = False
+    while True:
+        page = store.list_items(child_id, order="desc", limit=100, after=after)
+        for row in page.data:
+            found_response = found_response or row.response_id == turn_id
+            if found_response and (
+                isinstance(row.data, SlashCommandData)
+                or (
+                    isinstance(row.data, MessageData)
+                    and row.data.role == "user"
+                    and not row.data.is_meta
+                )
+            ):
+                return row.id
+        if not page.has_more or page.last_id is None:
+            return None
+        after = page.last_id
+
+
 async def record_subagent_activity(
     child_id: str,
     phase: Literal["delegated", "returned"],
@@ -142,6 +168,7 @@ async def record_subagent_activity(
     parent_id: str | None = None,
     turn_id: str | None = None,
     status: str | None = None,
+    from_runner: bool = False,
 ) -> None:
     """Persist and publish a child lifecycle edge once, including across retries."""
     try:
@@ -156,6 +183,16 @@ async def record_subagent_activity(
         if parent_id is not None and child.parent_conversation_id != parent_id:
             return
         parent_id = child.parent_conversation_id
+        native_completion = False
+        if phase == "returned" and status == "completed":
+            from omnigent.server.routes._sessions.orchestration import _native_pane_harness
+
+            # Native runner completion acknowledges prompt delivery; the
+            # forwarder confirms when the child actually finishes.
+            harness = await asyncio.to_thread(_native_pane_harness, child)
+            native_completion = is_native_harness(harness)
+            if native_completion and from_runner:
+                return
         if (
             phase == "delegated"
             and child.labels.get("omnigent.wrapper") == "codex-native-ui-subagent"
@@ -184,6 +221,11 @@ async def record_subagent_activity(
                     return
                 # A runner can die before producing any transcript for its first turn.
                 turn_id = child.id
+        if native_completion and turn_id is not None:
+            # Native notifications can finish new responses for the same request.
+            request_id = await asyncio.to_thread(_native_request_id, child.id, turn_id, store)
+            if request_id is not None:
+                turn_id = request_id
         key = f"{child.id}:{phase}:{turn_id or ''}"
         stable_id = hashlib.sha256(key.encode()).hexdigest()[:32]
         item = NewConversationItem(
@@ -221,7 +263,7 @@ async def record_subagent_activity(
                     turn_id=child.labels.get("omnigent.claude_native.tool_use_id") or child.id,
                     status=completion_status,
                 )
-    except Exception:  # noqa: BLE001 — display metadata must not interrupt child delivery
+    except Exception:  # display metadata must not interrupt child delivery
         _logger.warning("Could not record subagent activity for %s", child_id, exc_info=True)
 
 
@@ -233,8 +275,20 @@ async def record_claude_subagent_return(
     """Match an actual Claude result to its child; launch handles are not results."""
     try:
         await _record_claude_subagent_return(parent_id, item, store)
-    except Exception:  # noqa: BLE001 — optional correlation must not interrupt transcript delivery
+    except Exception:  # optional correlation must not interrupt transcript delivery
         _logger.warning("Could not match Claude subagent result in %s", parent_id, exc_info=True)
+
+
+def _task_notification_bodies(text: str) -> Iterator[str]:
+    """Scan non-overlapping envelopes without retrying every unclosed opening tag."""
+    position = 0
+    while (start := text.find(_TASK_NOTIFICATION_OPEN, position)) >= 0:
+        start += len(_TASK_NOTIFICATION_OPEN)
+        end = text.find(_TASK_NOTIFICATION_CLOSE, start)
+        if end < 0:
+            return
+        yield text[start:end]
+        position = end + len(_TASK_NOTIFICATION_CLOSE)
 
 
 def _claude_completion_ids(
@@ -252,8 +306,7 @@ def _claude_completion_ids(
             text = block.get("text")
             if not isinstance(text, str):
                 continue
-            for notification in _TASK_NOTIFICATION_RE.finditer(text):
-                body = notification.group(1)
+            for body in _task_notification_bodies(text):
                 status_match = _TERMINAL_TASK_STATUS_RE.search(body)
                 if status_match is None:
                     continue
@@ -288,10 +341,12 @@ async def _record_claude_subagent_return(
     after: str | None = None
     while True:
         page = await asyncio.to_thread(
-            store.list_conversations,
-            kind="sub_agent",
-            parent_conversation_id=parent_id,
-            limit=100,
+            store.find_sub_agent_children_by_label_page,
+            parent_id,
+            {
+                "omnigent.claude_native.subagent_id": list(task_ids),
+                "omnigent.claude_native.tool_use_id": list(call_ids),
+            },
             after=after,
         )
         for child in page.data:

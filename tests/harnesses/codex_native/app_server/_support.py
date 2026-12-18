@@ -6,6 +6,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -16,7 +17,58 @@ from omnigent.harnesses.codex_native.app_server import (
 
 # Spell out expected approvals; deriving them from the production constant
 # would hide an unintended expansion of the approved tool surface.
-_PLAIN_TOOL_APPROVALS = {"sys_session_rename": {"approval_mode": "approve"}}
+_PLAIN_TOOL_APPROVALS = {
+    name: {"approval_mode": "approve"}
+    for name in (
+        "sys_session_compact",
+        "sys_scheduled_task_create",
+        "sys_scheduled_task_update",
+        "sys_journal_read",
+        "sys_journal_write_plan",
+        "sys_journal_write_status",
+        "sys_journal_write_note",
+        "sys_timer_set",
+        "sys_timer_cancel",
+        "sys_reminder_set",
+        "sys_workflow_list",
+        "sys_workflow_load",
+        "sys_workflow_save",
+        "sys_workflow_request_input",
+        "sys_read_inbox",
+        "sys_session_list",
+        "sys_session_get_info",
+        "sys_session_get_history",
+        "sys_scheduled_task_list",
+        "sys_list_models",
+        "sys_advise_models",
+        "sys_agent_list",
+        "sys_agent_get",
+        "sys_policy_registry",
+        "sys_terminal_list",
+        "sys_terminal_read",
+        "sys_files_list",
+        "sys_files_download",
+        "sys_user_inbox_list",
+        "load_skill",
+        "read_skill_file",
+        "list_comments",
+        "sys_space_list",
+        "sys_space_get",
+        "sys_space_describe",
+        "sys_space_action_list",
+        "sys_space_comment_list",
+        "sys_space_revision_get",
+        "sys_session_rename",
+        "sys_session_link_pr",
+        "sys_project_update",
+        "sys_trigger_subscription_update",
+        "sys_cancel_task",
+        "sys_cancel_async",
+        "sys_user_inbox_post",
+        "update_comment",
+        "ui_open_file",
+    )
+}
 
 
 _CWD = "/home/user/repo"
@@ -154,6 +206,10 @@ def _disable_codex_startup_rpc(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     monkeypatch.setattr(CodexNativeAppServer, "_wait_until_ready", _fake_wait_until_ready)
     monkeypatch.setattr(CodexNativeAppServer, "_trust_policy_hooks", _fake_trust_policy_hooks)
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.app_server._start_codex_model_discovery_process",
+        AsyncMock(side_effect=OSError("no installed CLI in app-server unit tests")),
+    )
 
 
 def _test_app_server(

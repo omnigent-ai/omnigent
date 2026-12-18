@@ -15,22 +15,27 @@ from typing import TYPE_CHECKING
 
 import httpx
 
-from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.harness_aliases import canonicalize_harness
 from omnigent.runner.transports.ws_tunnel.transport import WSTunnelTransport
 from omnigent.runtime import telemetry
 from omnigent.runtime.harnesses import _HARNESS_MODULES
+from omnigent.scheduled_context import add_scheduled_run_header
 from omnigent.spec import AgentSpec
+from omnigent.stores.conversation_store import SIDE_CHAT_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY
 
 if TYPE_CHECKING:
     from omnigent.entities import Conversation
     from omnigent.runner.transports.ws_tunnel.registry import RunnerSession, TunnelRegistry
+    from omnigent.runtime.agent_cache import AgentCache
     from omnigent.server.host_registry import HostRegistry
-    from omnigent.stores import ConversationStore
+    from omnigent.stores import AgentStore, ConversationStore
     from omnigent.stores.host_store import HostStore
 
 
 _EXECUTOR_TYPE_TO_HARNESS: dict[str, str] = {"claude_sdk": "claude-sdk"}
+#: The only labels :func:`routing_host_session` reads while following a chain.
+ROUTING_LABEL_KEYS = (SIDE_CHAT_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY)
 
 
 def runner_dispatch_harness(spec: AgentSpec) -> str | None:
@@ -72,47 +77,100 @@ def routing_host_id(
     conv: Conversation,
     conversation_store: ConversationStore,
     *,
-    max_ancestor_reads: int | None = None,
+    max_ancestor_reads: int = 16,
+    label_keys: tuple[str, ...] | None = None,
 ) -> str | None:
     """
     Return the host whose replica serves *conv*'s runner tunnel.
 
-    A host-bound session is served by its own ``host_id``. A sub-agent child
-    copies its parent's ``runner_id`` at creation but carries no host binding
-    of its own. The nearest host-bound ancestor identifies the shared tunnel's
+    A host-bound session is served by its own ``host_id``. Sub-agents and
+    side chats can share another session's runner without owning its host
+    binding. Follow their parent or fork source to identify the shared tunnel's
     replica, so a routing miss is distinguished from a dead runner.
 
     :param conv: Conversation whose runner is being routed.
     :param conversation_store: Store used to read the ancestor rows.
-    :param max_ancestor_reads: Optional read budget, including the root fallback.
+    :param max_ancestor_reads: Read budget, including the root fallback.
     :returns: The routing host id, or ``None`` when no host is bound anywhere
         in the chain or the read budget is exhausted.
     """
-    if conv.host_id is not None or conv.kind != "sub_agent":
-        return conv.host_id
+    owner = routing_host_session(
+        conv, conversation_store, max_ancestor_reads=max_ancestor_reads, label_keys=label_keys
+    )
+    return owner.host_id if owner is not None else None
+
+
+def _read_conversation(
+    conversation_store: ConversationStore,
+    conversation_id: str,
+    label_keys: tuple[str, ...] | None,
+) -> Conversation | None:
+    """Read a conversation, passing a label projection only when one is requested."""
+    if label_keys is None:
+        return conversation_store.get_conversation(conversation_id)
+    return conversation_store.get_conversation(conversation_id, label_keys=label_keys)
+
+
+def routing_host_session(
+    conv: Conversation,
+    conversation_store: ConversationStore,
+    *,
+    max_ancestor_reads: int = 16,
+    label_keys: tuple[str, ...] | None = None,
+) -> Conversation | None:
+    """Return the session owning the routing host and its workspace together.
+
+    :param label_keys: Labels to load for each ancestor read; ``None`` loads all.
+        Pass :data:`ROUTING_LABEL_KEYS` when only the host and workspace are needed.
+    """
+    if conv.host_id is not None:
+        return conv
     reads = 0
     visited = {conv.id}
-    ancestor_id = conv.parent_conversation_id
-    while ancestor_id is not None and ancestor_id not in visited:
-        if max_ancestor_reads is not None and reads >= max_ancestor_reads:
+    current = conv
+    root_id = None
+    while True:
+        is_side_chat = current.kind == "default" and current.labels.get(SIDE_CHAT_LABEL_KEY) == "1"
+        if current.kind == "sub_agent":
+            ancestor_id = current.parent_conversation_id
+            root_id = current.root_conversation_id
+        elif is_side_chat:
+            ancestor_id = current.labels.get(SIDE_CHAT_SOURCE_LABEL_KEY)
+        else:
+            break
+        if ancestor_id is None or ancestor_id in visited:
+            break
+        if reads >= max_ancestor_reads:
             return None
+        # Reserve the final read for a known root in deep sub-agent chains.
+        if (
+            reads + 1 == max_ancestor_reads
+            and root_id not in (None, ancestor_id)
+            and root_id not in visited
+        ):
+            break
         reads += 1
         visited.add(ancestor_id)
-        ancestor = conversation_store.get_conversation(ancestor_id)
+        ancestor = _read_conversation(conversation_store, ancestor_id, label_keys)
         if ancestor is None:
             break
+        if (
+            is_side_chat
+            and current.runner_id is not None
+            and current.runner_id != ancestor.runner_id
+        ):
+            return None
         if ancestor.host_id is not None:
-            return ancestor.host_id
-        ancestor_id = ancestor.parent_conversation_id
+            return ancestor
+        current = ancestor
 
     # Retain the root fallback when an intermediate parent is missing or cyclic.
-    root_id = conv.root_conversation_id
     if root_id is not None and root_id not in visited:
-        if max_ancestor_reads is not None and reads >= max_ancestor_reads:
+        if reads >= max_ancestor_reads:
             return None
-        root = conversation_store.get_conversation(root_id)
+        root = _read_conversation(conversation_store, root_id, label_keys)
         if root is not None:
-            return root.host_id
+            return root if root.host_id is not None else None
     return None
 
 
@@ -145,11 +203,15 @@ class RunnerRouter:
         conversation_store: ConversationStore,
         host_registry: HostRegistry | None = None,
         host_store: HostStore | None = None,
+        agent_store: AgentStore | None = None,
+        agent_cache: AgentCache | None = None,
     ) -> None:
         self._registry = registry
         self._conversation_store = conversation_store
         self._host_registry = host_registry
         self._host_store = host_store
+        self._agent_store = agent_store
+        self._agent_cache = agent_cache
         self._clients: dict[str, httpx.AsyncClient] = {}
         self._lock = threading.RLock()
 
@@ -175,6 +237,7 @@ class RunnerRouter:
         if conv is None:
             raise OmnigentError("conversation not found", code=ErrorCode.NOT_FOUND)
         if conv.runner_id:
+            self.require_runtime_support(conv)
             return self._routed_pinned_runner(conv, conv.runner_id, harness=harness)
         raise OmnigentError(
             f"conversation {conversation_id!r} is not bound to a runner; "
@@ -204,22 +267,50 @@ class RunnerRouter:
         :raises OmnigentError: If the conversation is missing, the
             pinned runner is offline, or no online runner is available.
         """
+        return self._client_for_session(
+            conversation_id, conversation=conversation, check_runtime=True
+        )
+
+    def client_for_session_control(
+        self,
+        conversation_id: str,
+        *,
+        conversation: Conversation | None = None,
+        label_keys: tuple[str, ...] | None = None,
+    ) -> RoutedRunner:
+        """Route control and observation without admitting execution."""
+        return self._client_for_session(
+            conversation_id, conversation=conversation, check_runtime=False, label_keys=label_keys
+        )
+
+    def _client_for_session(
+        self,
+        conversation_id: str,
+        *,
+        conversation: Conversation | None,
+        check_runtime: bool,
+        label_keys: tuple[str, ...] | None = None,
+    ) -> RoutedRunner:
         conv = conversation
         if conv is not None and conv.id != conversation_id:
             raise ValueError(
                 f"conversation id mismatch: expected {conversation_id!r}, got {conv.id!r}"
             )
         if conv is None:
-            conv = self._conversation_store.get_conversation(conversation_id)
+            conv = _read_conversation(self._conversation_store, conversation_id, label_keys)
         if conv is None:
             raise OmnigentError("conversation not found", code=ErrorCode.NOT_FOUND)
         if conv.runner_id:
             session = self._registry.get(conv.runner_id)
             if session is None:
-                raise OmnigentError(
+                raise self._runner_absent_error(
+                    conv,
+                    conv.runner_id,
                     f"runner {conv.runner_id!r} is offline for conversation {conversation_id!r}",
-                    code=self._runner_absent_code(routing_host_id(conv, self._conversation_store)),
+                    label_keys=label_keys,
                 )
+            if check_runtime:
+                self.require_runtime_support(conv)
             return RoutedRunner(
                 runner_id=conv.runner_id,
                 client=self._client_for_runner(conv.runner_id),
@@ -231,31 +322,40 @@ class RunnerRouter:
             code=ErrorCode.CONFLICT,
         )
 
-    def client_for_existing_conversation(self, conversation_id: str) -> RoutedRunner | None:
+    def client_for_existing_conversation(
+        self, conversation_id: str, *, conversation: Conversation | None = None
+    ) -> RoutedRunner | None:
         """
         Return the pinned runner client for an already-started conversation.
 
-        Used by server surfaces like terminal listing and interrupt
-        forwarding that know the conversation but do not know the
+        Used by terminal attachment and background requests that
+        know the conversation but do not know the
         harness kind. Unpinned or missing conversations return
         ``None`` so callers can fall back to local test/in-process
         behavior.
 
         :param conversation_id: Conversation id, e.g.
             ``"conv_0123456789abcdef"``.
+        :param conversation: An already-authorized conversation, when available.
         :returns: A routed runner when the conversation is pinned;
             ``None`` when it is not pinned or not found.
         :raises OmnigentError: If the pinned runner is offline.
         """
-        conv = self._conversation_store.get_conversation(conversation_id)
+        if conversation is not None and conversation.id != conversation_id:
+            raise ValueError(
+                f"conversation id mismatch: expected {conversation_id!r}, got {conversation.id!r}"
+            )
+        conv = conversation or self._conversation_store.get_conversation(conversation_id)
         if conv is None or not conv.runner_id:
             return None
         session = self._registry.get(conv.runner_id)
         if session is None:
-            raise OmnigentError(
+            raise self._runner_absent_error(
+                conv,
+                conv.runner_id,
                 f"runner {conv.runner_id!r} is offline for conversation {conversation_id!r}",
-                code=self._runner_absent_code(routing_host_id(conv, self._conversation_store)),
             )
+        self.require_runtime_support(conv)
         return RoutedRunner(
             runner_id=conv.runner_id,
             client=self._client_for_runner(conv.runner_id),
@@ -270,6 +370,32 @@ class RunnerRouter:
         :returns: ``True`` when the registry has a live session.
         """
         return self._registry.get(runner_id) is not None
+
+    def runner_has_capability(self, runner_id: str, capability: str) -> bool:
+        """
+        Return whether connected runner *runner_id* advertised *capability*.
+
+        :param runner_id: Runner UUID, e.g. ``"runner_0123456789abcdef"``.
+        :param capability: Hello capability token, e.g. ``"mcp_registry"``.
+        :returns: ``False`` when the runner is offline or lacks the token.
+        """
+        connection = self._registry.get(runner_id)
+        return connection is not None and capability in connection.hello.capabilities
+
+    def require_runtime_support(self, conversation: Conversation) -> None:
+        """Validate the connected runner before sending it a restricted agent."""
+        connection = self._registry.get(conversation.runner_id) if conversation.runner_id else None
+        if connection is None or self._agent_store is None or self._agent_cache is None:
+            return
+        from omnigent.server.runtime_compatibility import require_session_runtime_support
+
+        require_session_runtime_support(
+            conversation,
+            connection.hello.capabilities,
+            component="runner",
+            agent_store=self._agent_store,
+            agent_cache=self._agent_cache,
+        )
 
     async def wait_for_runner(self, runner_id: str, *, timeout_s: float) -> bool:
         """
@@ -326,9 +452,10 @@ class RunnerRouter:
         """
         session = self._registry.get(runner_id)
         if session is None:
-            raise OmnigentError(
+            raise self._runner_absent_error(
+                conv,
+                runner_id,
                 f"runner {runner_id!r} is offline; resume the session to bind a registered runner",
-                code=self._runner_absent_code(routing_host_id(conv, self._conversation_store)),
             )
         if not _runner_supports_harness(session, harness):
             raise OmnigentError(
@@ -336,6 +463,32 @@ class RunnerRouter:
                 code=ErrorCode.RUNNER_CAPABILITY_MISMATCH,
             )
         return RoutedRunner(runner_id=runner_id, client=self._client_for_runner(runner_id))
+
+    def _runner_absent_error(
+        self,
+        conv: Conversation,
+        runner_id: str,
+        offline_message: str,
+        *,
+        label_keys: tuple[str, ...] | None = None,
+    ) -> OmnigentError:
+        """
+        Return the error for a bound runner whose tunnel is not on this replica.
+
+        :param conv: The conversation bound to *runner_id*; its routing host
+            classifies the miss (see :meth:`_runner_absent_code`).
+        :param runner_id: The bound runner, e.g. ``"runner_0123456789abcdef"``.
+        :param offline_message: The message when the runner is genuinely offline.
+        :returns: A :class:`WrongReplicaError` naming the routing host, or a
+            ``RUNNER_UNAVAILABLE`` error with *offline_message*.
+        """
+        host_id = routing_host_id(conv, self._conversation_store, label_keys=label_keys)
+        code = self._runner_absent_code(host_id)
+        if host_id and code == ErrorCode.WRONG_REPLICA:
+            return WrongReplicaError(
+                f"runner {runner_id!r} is on another replica", host_id=host_id
+            )
+        return OmnigentError(offline_message, code=code)
 
     def _runner_absent_code(self, host_id: str | None) -> str:
         """
@@ -347,8 +500,8 @@ class RunnerRouter:
 
         - host set, absent from this replica's ``HostRegistry``, and still
           live elsewhere (``host_store.is_online``) → wrong replica. Return
-          :data:`~ErrorCode.WRONG_REPLICA` so the client re-addresses without
-          the key and reaches the host via the default route.
+          :data:`~ErrorCode.WRONG_REPLICA` so the client re-addresses with the
+          slice key the response names.
         - otherwise (no host, no registry/store wired, host is on this
           replica, or host not live anywhere) → genuinely offline. Return
           :data:`~ErrorCode.RUNNER_UNAVAILABLE`.
@@ -362,7 +515,7 @@ class RunnerRouter:
         registry-only check — single-replica setups never misroute.
 
         :param host_id: The session's routing host id (its own ``host_id``, or
-            a sub-agent's host-bound ancestor — see :func:`routing_host_id`),
+            a shared runner's source host — see :func:`routing_host_id`),
             or ``None`` for a hostless local runner, which is always genuinely
             offline when its tunnel drops.
         :returns: The error code string to raise.
@@ -400,6 +553,7 @@ class RunnerRouter:
             client = self._clients.get(runner_id)
             if client is None:
                 client = httpx.AsyncClient(
+                    event_hooks={"request": [add_scheduled_run_header]},
                     transport=WSTunnelTransport(self._registry, runner_id),
                     base_url="http://runner",
                     timeout=httpx.Timeout(5.0, read=None),

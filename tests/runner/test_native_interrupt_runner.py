@@ -5,19 +5,31 @@ HTTP-path tests in ``test_app_sessions_native_events_lifecycle.py`` /
 ``test_app_sessions_native_supervision.py`` (which POST to ``/events`` and patch
 the bridge-module control functions). The focus here is the registry dispatch
 and the descriptor-collapsed uniform handlers: which harnesses route where, the
-no-handler fall-through contract (antigravity/opencode), and the 503 mapping.
+opencode interrupt (native ``/interrupt``) dispatch, the antigravity no-handler
+fall-through contract, and the 503 mapping.
 """
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from fastapi.responses import Response
 
+from omnigent.harnesses.opencode_native import app_server as opencode_app_server
+from omnigent.harnesses.opencode_native import bridge as opencode_bridge
+from omnigent.harnesses.opencode_native.client import OpenCodeClientError
+from omnigent.runner.native import interrupt as interrupt_mod
+from omnigent.runner.native import orchestration
 from omnigent.runner.native.interrupt import NativeInterruptRunner
 
 
@@ -67,6 +79,7 @@ def _make_runner(**overrides: Any) -> tuple[NativeInterruptRunner, dict[str, Any
         status: str,
         output: str | None,
         only_if_work_id: str | None = None,
+        confirmed_cancellation: bool = False,
     ) -> _FakeAck:
         if only_if_work_id is not None and only_if_work_id != captured["current_work_id"]:
             # A newer dispatch replaced the entry: drop the delayed op untouched.
@@ -79,12 +92,15 @@ def _make_runner(**overrides: Any) -> tuple[NativeInterruptRunner, dict[str, Any
                 "status": status,
                 "output": output,
                 "only_if_work_id": only_if_work_id,
+                "confirmed_cancellation": confirmed_cancellation,
             }
         )
         return _FakeAck()
 
-    async def _codex_bridge_state(conv_id: str, *, action: str, **_kw: Any) -> Any | None:
-        return None
+    async def _codex_bridge_state(
+        conv_id: str, *, action: str, **_kw: Any
+    ) -> tuple[Any | None, Path]:
+        return None, Path("unused-bridge-dir")
 
     def _client_safe(exc: BaseException, *, context: str) -> str:
         return f"safe:{context}"
@@ -105,6 +121,29 @@ def _make_runner(**overrides: Any) -> tuple[NativeInterruptRunner, dict[str, Any
     }
     kwargs.update(overrides)
     return NativeInterruptRunner(**kwargs), captured
+
+
+@pytest.fixture
+async def register_parked_forwarder() -> AsyncIterator[Callable[[str], asyncio.Task[None]]]:
+    """Register a never-finishing forwarder task for a session; cancel any survivor on teardown."""
+    registered: list[tuple[str, asyncio.Task[None]]] = []
+
+    def _register(session_id: str) -> asyncio.Task[None]:
+        async def _parked() -> None:
+            await asyncio.Event().wait()
+
+        task = asyncio.create_task(_parked(), name=f"forwarder-{session_id}")
+        orchestration._register_auto_forwarder_task(session_id, task)
+        registered.append((session_id, task))
+        return task
+
+    yield _register
+    for session_id, task in registered:
+        if orchestration._AUTO_FORWARDER_TASKS.get(session_id) is task:
+            del orchestration._AUTO_FORWARDER_TASKS[session_id]
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
 
 def test_native_cancel_capability_follows_stop_registry() -> None:
@@ -129,12 +168,113 @@ def test_native_cancel_capability_follows_stop_registry() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("harness", ["antigravity-native", "opencode-native", "claude-sdk", None])
+@pytest.mark.parametrize("harness", ["antigravity-native", "claude-sdk", None])
 async def test_no_handler_harnesses_return_none(harness: str | None) -> None:
     """Harnesses without an interrupt/stop handler return None (caller falls through)."""
     runner, _ = _make_runner()
     assert await runner.interrupt(harness, "conv_x") is None
     assert await runner.stop(harness, "conv_x") is None
+
+
+_OPENCODE_STATE = SimpleNamespace(
+    server_base_url="http://127.0.0.1:9999/",
+    opencode_session_id="ses_oc",
+    auth_secret="secret",
+    workspace="/ws",
+)
+
+
+class _FakeOpenCodeClient:
+    """Records the native interrupt, raising *error* when one is given."""
+
+    def __init__(self, error: Exception | None = None) -> None:
+        self.error = error
+        self.interrupt_calls: list[str] = []
+        self.closed = False
+
+    async def interrupt(self, session_id: str) -> bool:
+        self.interrupt_calls.append(session_id)
+        if self.error is not None:
+            raise self.error
+        return True
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+def _patch_opencode_bridge(
+    monkeypatch: pytest.MonkeyPatch, *, state: Any, client: _FakeOpenCodeClient
+) -> dict[str, Any]:
+    """Serve *state* as the bridge state and *client* as its client; return the routing kwargs."""
+    routed: dict[str, Any] = {}
+
+    def _client_for_state(**kwargs: Any) -> _FakeOpenCodeClient:
+        routed.update(kwargs)
+        return client
+
+    monkeypatch.setattr(opencode_bridge, "read_bridge_state", lambda bridge_dir: state)
+    monkeypatch.setattr(opencode_app_server, "client_for_state", _client_for_state)
+    return routed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["interrupt", "stop"])
+async def test_opencode_interrupt_stops_native_turn(
+    monkeypatch: pytest.MonkeyPatch, method: str
+) -> None:
+    """Interrupt and stop end the turn on OpenCode's own server and record it for the dispatch.
+
+    The pending record lets a bare idle or the grace timer settle the dispatch as
+    cancelled; the handler itself wakes nothing.
+    """
+    client = _FakeOpenCodeClient()
+    routed = _patch_opencode_bridge(monkeypatch, state=_OPENCODE_STATE, client=client)
+    runner, captured = _make_runner()
+    captured["current_work_id"] = "work_oc"
+
+    resp = await getattr(runner, method)("opencode-native", "conv_oc")
+
+    assert isinstance(resp, Response) and resp.status_code == 204
+    assert client.interrupt_calls == ["ses_oc"] and client.closed
+    assert routed == {
+        "base_url": "http://127.0.0.1:9999/",
+        "auth_secret": "secret",
+        "directory": "/ws",
+    }
+    assert captured["wakes"] == []
+    assert runner.take_pending_interrupt("conv_oc") == (True, "work_oc")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("state", "error", "expected_status"),
+    [
+        pytest.param(None, None, None, id="no-bridge-state"),
+        pytest.param(_OPENCODE_STATE, OpenCodeClientError("boom"), 503, id="client-error"),
+        pytest.param(_OPENCODE_STATE, httpx.ReadTimeout("slow"), 503, id="transport-error"),
+    ],
+)
+async def test_opencode_interrupt_fallbacks(
+    monkeypatch: pytest.MonkeyPatch,
+    state: Any,
+    error: Exception | None,
+    expected_status: int | None,
+) -> None:
+    """Missing bridge state falls through; a failed interrupt is a 503."""
+    client = _FakeOpenCodeClient(error)
+    _patch_opencode_bridge(monkeypatch, state=state, client=client)
+    runner, captured = _make_runner()
+
+    resp = await runner.interrupt("opencode-native", "conv_oc")
+
+    if expected_status is None:
+        assert resp is None
+    else:
+        assert resp is not None and resp.status_code == expected_status
+        assert json.loads(bytes(resp.body))["error"] == "opencode_native_interrupt_failed"
+    assert client.closed is (state is not None)
+    assert captured["wakes"] == []
+    assert runner.take_pending_interrupt("conv_oc")[0] is False
 
 
 @pytest.mark.asyncio
@@ -417,13 +557,15 @@ async def test_uniform_stop_kills_tears_down_and_goes_idle(
     idle = [e for _, e in captured["published"] if e.get("status") == "idle"]
     assert idle == [{"type": "session.status", "status": "idle"}]
     assert captured["wakes"] == [("conv_c", "cancelled", None)]
+    assert captured["wake_calls"][-1]["confirmed_cancellation"] is True
 
 
 @pytest.mark.asyncio
 async def test_uniform_stop_kill_failure_returns_503_without_idle(
     monkeypatch: pytest.MonkeyPatch,
+    register_parked_forwarder: Callable[[str], asyncio.Task[None]],
 ) -> None:
-    """A failed kill returns 503 and does NOT publish idle (no lie to the UI)."""
+    """A failed kill returns 503 without idle (no lie to the UI) and keeps the forwarder."""
     import json
 
     import omnigent.harnesses.hermes_native.bridge as hermes_bridge
@@ -435,11 +577,15 @@ async def test_uniform_stop_kill_failure_returns_503_without_idle(
     monkeypatch.setattr(hermes_bridge, "kill_session", _boom)
 
     runner, captured = _make_runner()
+    forwarder = register_parked_forwarder("conv_h")
     resp = await runner.stop("hermes-native", "conv_h")
 
     assert resp is not None and resp.status_code == 503
     assert json.loads(bytes(resp.body))["error"] == "hermes_native_stop_failed"
     assert [e for _, e in captured["published"] if e.get("status") == "idle"] == []
+    # The pane may still be running, so its forwarder must keep mirroring.
+    assert not forwarder.done()
+    assert orchestration._AUTO_FORWARDER_TASKS["conv_h"] is forwarder
 
 
 @pytest.mark.asyncio
@@ -464,18 +610,82 @@ async def test_codex_and_pi_stop_route_to_interrupt(
 
 
 @pytest.mark.asyncio
-async def test_codex_interrupt_noop_when_no_bridge_state() -> None:
-    """codex interrupt returns 204 when there is no live bridge state."""
+async def test_codex_interrupt_defers_to_the_runner_turn_before_codex_has_a_thread() -> None:
+    """
+    Before Codex has a thread, interrupt hands Stop back to the runner's turn.
+
+    A message held while Codex starts lives in the runner's in-process turn, so
+    ``None`` lets the caller cancel that turn instead of answering 204 for nothing.
+    """
     runner, _ = _make_runner()  # default codex_bridge_state returns None
-    resp = await runner.interrupt("codex-native", "conv_cx")
-    assert isinstance(resp, Response) and resp.status_code == 204
+    assert await runner.interrupt("codex-native", "conv_cx") is None
+
+
+@pytest.mark.parametrize("mcp_starting", [False, True], ids=["idle-thread", "mcp-unreachable"])
+@pytest.mark.asyncio
+async def test_codex_interrupt_defers_to_the_runner_turn_while_codex_runs_no_turn(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    mcp_starting: bool,
+) -> None:
+    """
+    With a thread but no Codex turn, interrupt hands Stop back to the runner's turn.
+
+    A message not yet submitted is the runner's to cancel. A pending MCP startup
+    is still cancelled locally first, and an app-server that cannot be reached yet
+    does not turn the Stop into a failure. No parent wake is deferred: no Codex turn
+    was interrupted for one to wait on.
+    """
+    from omnigent.harnesses.codex_native import app_server as codex_native_app_server
+    from omnigent.harnesses.codex_native import bridge as codex_native_bridge
+
+    state = codex_native_bridge.CodexNativeBridgeState(
+        session_id="conv_cx",
+        socket_path="ws://127.0.0.1:43215",
+        thread_id="thread_cx",
+        codex_home=str(tmp_path / "codex-home"),
+        active_turn_id=None,
+    )
+    codex_native_bridge.write_bridge_state(tmp_path, state)
+    if mcp_starting:
+        codex_native_bridge.update_mcp_server_startup(tmp_path, "storage-console", "starting")
+    connects: list[str] = []
+
+    class _UnreachableAppServer:
+        async def connect(self) -> None:
+            connects.append("connect")
+            raise ConnectionRefusedError(111, "Connect call failed")
+
+        async def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(
+        codex_native_app_server, "client_for_transport", lambda *_a, **_kw: _UnreachableAppServer()
+    )
+
+    async def _bridge_state(conv_id: str, *, action: str, **_kw: Any) -> tuple[Any, Path]:
+        return state, tmp_path
+
+    runner, _ = _make_runner(
+        codex_bridge_state_for_session=_bridge_state,
+        server_client=SimpleNamespace(post=AsyncMock()),
+    )
+
+    assert await runner.interrupt("codex-native", "conv_cx") is None
+    assert runner._pending_interrupts == {}
+    assert connects == (["connect"] if mcp_starting else [])
+    if mcp_starting:
+        assert codex_native_bridge.read_mcp_startup(tmp_path) == {
+            "storage-console": {"status": "cancelled", "error": None}
+        }
 
 
 @pytest.mark.asyncio
 async def test_claude_stop_is_idempotent_without_advertised_tmux(
     monkeypatch: pytest.MonkeyPatch,
+    register_parked_forwarder: Callable[[str], asyncio.Task[None]],
 ) -> None:
-    """An already-absent Claude pane still completes stop teardown."""
+    """An already-absent Claude pane still completes stop teardown, forwarder included."""
     import omnigent.harnesses.claude_native.bridge as claude_bridge
     from omnigent.runner.native import interrupt as interrupt_mod
 
@@ -492,17 +702,23 @@ async def test_claude_stop_is_idempotent_without_advertised_tmux(
     monkeypatch.setattr(claude_bridge, "kill_session", _absent)
 
     runner, captured = _make_runner()
+    forwarder = register_parked_forwarder("conv_cn")
     resp = await runner.stop("claude-native", "conv_cn")
 
     assert isinstance(resp, Response) and resp.status_code == 204
     assert captured["wakes"] == [("conv_cn", "cancelled", None)]
+    assert captured["wake_calls"][-1]["confirmed_cancellation"] is True
+    assert forwarder.cancelled()
+    assert "conv_cn" not in orchestration._AUTO_FORWARDER_TASKS
 
 
 @pytest.mark.asyncio
 async def test_claude_stop_kill_failure_returns_503_without_idle(
     monkeypatch: pytest.MonkeyPatch,
+    register_parked_forwarder: Callable[[str], asyncio.Task[None]],
 ) -> None:
-    """A Claude kill ``RuntimeError`` is 503; only ``TmuxSessionNotAdvertised`` is 204."""
+    """A Claude kill ``RuntimeError`` is 503 and keeps the forwarder; only
+    ``TmuxSessionNotAdvertised`` is 204."""
     import json
 
     import omnigent.harnesses.claude_native.bridge as claude_bridge
@@ -521,12 +737,16 @@ async def test_claude_stop_kill_failure_returns_503_without_idle(
     monkeypatch.setattr(claude_bridge, "kill_session", _boom)
 
     runner, captured = _make_runner()
+    forwarder = register_parked_forwarder("conv_cn")
     resp = await runner.stop("claude-native", "conv_cn")
 
     assert resp is not None and resp.status_code == 503
     assert json.loads(bytes(resp.body))["error"] == "claude_native_stop_failed"
     assert captured["wakes"] == []
     assert [e for _, e in captured["published"] if e.get("status") == "idle"] == []
+    # The pane may still be running, so its forwarder must keep mirroring.
+    assert not forwarder.done()
+    assert orchestration._AUTO_FORWARDER_TASKS["conv_cn"] is forwarder
 
 
 @pytest.mark.asyncio
@@ -557,3 +777,41 @@ async def test_claude_interrupt_resolves_bridge_id_and_injects(
     # No optimistic 'cancelled': the outcome is unknown until an edge lands.
     assert captured["wakes"] == []
     assert runner.take_pending_interrupt("conv_cl")[0] is True
+
+
+@pytest.mark.parametrize("agent_key", ["claude", *interrupt_mod._UNIFORM_STOP])
+@pytest.mark.asyncio
+async def test_stop_cancels_registered_transcript_forwarder(
+    monkeypatch: pytest.MonkeyPatch,
+    agent_key: str,
+    register_parked_forwarder: Callable[[str], asyncio.Task[None]],
+) -> None:
+    """Every stop handler releases the session's forwarder task, not just the uniform ones."""
+    import importlib
+
+    session_id = f"conv_stop_{agent_key}"
+    if agent_key == "claude":
+        import omnigent.harnesses.claude_native.bridge as claude_bridge
+
+        async def _fake_bridge_id(*, server_client: Any, session_id: str) -> str:
+            del server_client
+            return session_id
+
+        monkeypatch.setattr(interrupt_mod, "_claude_native_bridge_id_for_session", _fake_bridge_id)
+        monkeypatch.setattr(claude_bridge, "bridge_dir_for_bridge_id", lambda bridge_id: bridge_id)
+        monkeypatch.setattr(claude_bridge, "kill_session", lambda bridge_dir, *, timeout_s: None)
+    else:
+        module = importlib.import_module(interrupt_mod._UNIFORM_STOP[agent_key].module)
+        monkeypatch.setattr(module, "bridge_dir_for_session_id", lambda conv: conv)
+        monkeypatch.setattr(module, "kill_session", lambda bridge_dir, *, timeout_s: None)
+
+    task = register_parked_forwarder(session_id)
+    runner, _ = _make_runner()
+    resp = await runner.stop(f"{agent_key}-native", session_id)
+
+    assert isinstance(resp, Response) and resp.status_code == 204
+    assert task.cancelled(), (
+        f"{agent_key}-native stop returned 204 but left forwarder task "
+        f"{task.get_name()} running; it would keep polling until the runner exits"
+    )
+    assert session_id not in orchestration._AUTO_FORWARDER_TASKS

@@ -19,6 +19,9 @@ mentions three paths in backticks:
   - ``/nonexistent-omnigent-e2e/absent.txt`` — absolute, outside, and
     ABSENT → stays inert code (nothing openable must ever linkify).
 
+It also links ``./README.md`` from a markdown link, which must open the same
+root file rather than report an unopenable path.
+
 ``~`` expansion can only land inside the workspace when the root is itself
 under the runner's home. The default e2e workspace lives under ``$TMPDIR``
 (not home), so this test pins the agent's ``os_env.cwd`` to a fresh directory
@@ -45,11 +48,13 @@ import httpx
 import pytest
 from playwright.sync_api import Browser, Page, expect
 
-from tests._helpers.session import bind_session_runner, post_session_bundle
+from tests._helpers.operator_agents import post_operator_session
+from tests._helpers.session import bind_session_runner
 
 _ROOT_FILE = "README.md"
 _README_CONTENT = "# Readme\n\nWorkspace-root file for the e2e link test.\n"
 _AGENT_NAME = "filepath_links_demo"
+_DOT_SLASH_LINK_TEXT = "the readme"
 
 
 def _agent_bundle(cwd: str) -> bytes:
@@ -112,7 +117,7 @@ def linkify_session(
     ws = Path(tempfile.mkdtemp(prefix="omnigent-e2e-ui-links-", dir=Path.home()))
     (ws / _ROOT_FILE).write_text(_README_CONTENT)
 
-    create_resp = post_session_bundle(
+    create_resp = post_operator_session(
         httpx.post, f"{live_server}/v1/sessions", _agent_bundle(str(ws)), timeout=30.0
     )
     create_resp.raise_for_status()
@@ -148,6 +153,7 @@ def linkify_session(
         message_text = (
             f"Files I referenced:\n\n- `{tilde_path}`\n- `{abs_path}`\n- `/etc/hosts`\n"
             "- `/nonexistent-omnigent-e2e/absent.txt`\n"
+            f"- [{_DOT_SLASH_LINK_TEXT}](./{_ROOT_FILE})\n"
         )
         event_resp = httpx.post(
             f"{live_server}/v1/sessions/{session_id}/events",
@@ -223,6 +229,106 @@ def test_chat_linkifies_workspace_paths_including_home_relative(
     hosts_link.click()
     page.wait_for_url(re.compile(r"[?&]file=%2Fetc%2Fhosts(?:&|$)"), timeout=15_000)
     expect(page.get_by_test_id("file-viewer").last).to_contain_text("localhost", timeout=15_000)
+
+    page.get_by_role("button", name=_DOT_SLASH_LINK_TEXT, exact=True).click()
+    page.wait_for_url(re.compile(r"[?&]file=README\.md(?:&|$)"), timeout=15_000)
+    expect(page.get_by_test_id("file-viewer").last).to_contain_text(
+        "Workspace-root file for the e2e link test.", timeout=15_000
+    )
+    expect(page.get_by_text("doesn't resolve to an openable file path")).to_have_count(0)
+
+
+def test_chat_link_opens_file_beyond_first_large_directory_page(
+    page: Page,
+    live_server: str,
+    runner_id: str,
+    tmp_path: Path,
+) -> None:
+    large = tmp_path / "large"
+    large.mkdir()
+    for i in range(500):
+        (large / (f"{i:04d}-" + "x" * 180 + ".txt")).touch()
+    target = large / "zzzz-target.md"
+    target.write_text("# File beyond the first page\n")
+
+    create_resp = post_operator_session(
+        httpx.post, f"{live_server}/v1/sessions", _agent_bundle(str(tmp_path)), timeout=30.0
+    )
+    create_resp.raise_for_status()
+    session_id = create_resp.json()["session_id"]
+    try:
+        bind_session_runner(httpx.patch, live_server, session_id, runner_id, timeout=10.0)
+        event_resp = httpx.post(
+            f"{live_server}/v1/sessions/{session_id}/events",
+            json={
+                "type": "external_assistant_message",
+                "data": {"agent": _AGENT_NAME, "text": "See `large/zzzz-target.md`."},
+            },
+            timeout=10.0,
+        )
+        event_resp.raise_for_status()
+
+        page.goto(f"{live_server}/c/{session_id}")
+        link = page.get_by_role("button", name="large/zzzz-target.md")
+        expect(link).to_be_visible(timeout=30_000)
+        link.click()
+        page.wait_for_url(re.compile(r"[?&]file=large%2Fzzzz-target\.md(?:&|$)"))
+        expect(page.get_by_test_id("file-viewer").last).to_contain_text(
+            "File beyond the first page"
+        )
+    finally:
+        httpx.delete(f"{live_server}/v1/sessions/{session_id}", timeout=10.0)
+
+
+def test_chat_link_to_folder_browses_it_in_files_tree(
+    request: pytest.FixtureRequest,
+    live_server: str,
+    runner_id: str,
+    tmp_path: Path,
+) -> None:
+    """A chat link to an existing folder opens it in the Files tree, not a "wasn't found" toast."""
+    folder = tmp_path / "experimental" / "data" / "mobile-touch-targets"
+    folder.mkdir(parents=True)
+    (folder / "touch-targets.md").write_text("# Touch targets\n")
+
+    create_resp = post_operator_session(
+        httpx.post, f"{live_server}/v1/sessions", _agent_bundle(str(tmp_path)), timeout=30.0
+    )
+    create_resp.raise_for_status()
+    session_id = create_resp.json()["session_id"]
+    try:
+        bind_session_runner(httpx.patch, live_server, session_id, runner_id, timeout=10.0)
+        env_resp = httpx.get(
+            f"{live_server}/v1/sessions/{session_id}/resources/environments/default",
+            timeout=10.0,
+        )
+        env_resp.raise_for_status()
+        root = env_resp.json()["metadata"]["root"]
+        link_target = f"{root}/experimental/data/mobile-touch-targets"
+        event_resp = httpx.post(
+            f"{live_server}/v1/sessions/{session_id}/events",
+            json={
+                "type": "external_assistant_message",
+                "data": {
+                    "agent": _AGENT_NAME,
+                    "text": f"Results are in [mobile-touch-targets]({link_target}).",
+                },
+            },
+            timeout=10.0,
+        )
+        event_resp.raise_for_status()
+
+        page: Page = request.getfixturevalue("page")
+        page.goto(f"{live_server}/c/{session_id}")
+        link = page.get_by_role("button", name="mobile-touch-targets", exact=True)
+        expect(link).to_be_visible(timeout=30_000)
+        link.click()
+
+        rail = page.get_by_role("complementary", name="Workspace")
+        expect(rail.get_by_text("touch-targets.md")).to_be_visible(timeout=30_000)
+        expect(page.get_by_text("wasn't found")).to_have_count(0)
+    finally:
+        httpx.delete(f"{live_server}/v1/sessions/{session_id}", timeout=10.0)
 
 
 # A phone-sized touch context: no hover affordance exists there, so a file

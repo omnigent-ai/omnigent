@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   COMPOSER_SEND_SHORTCUT_STORAGE_KEY,
   DEFAULT_SUBMIT_WITH_MOD_ENTER,
+  isComposerAltNewlineKey,
+  isComposerInterruptSendKey,
   isComposerSendKey,
   isComposerSteerAllKey,
   parseSubmitWithModEnter,
@@ -69,6 +71,22 @@ describe("isComposerSendKey", () => {
   });
 });
 
+describe("isComposerAltNewlineKey", () => {
+  it("is Alt/Option+Enter, with or without Shift", () => {
+    expect(isComposerAltNewlineKey({ key: "Enter", altKey: true })).toBe(true);
+    expect(isComposerAltNewlineKey({ key: "Enter", altKey: true, shiftKey: true })).toBe(true);
+    expect(isComposerAltNewlineKey({ key: "Enter" })).toBe(false);
+    expect(isComposerAltNewlineKey({ key: "Enter", shiftKey: true })).toBe(false);
+    expect(isComposerAltNewlineKey({ key: "a", altKey: true })).toBe(false);
+  });
+
+  it("leaves Ctrl/Cmd chords (including AltGr) and composition alone", () => {
+    expect(isComposerAltNewlineKey({ key: "Enter", altKey: true, ctrlKey: true })).toBe(false);
+    expect(isComposerAltNewlineKey({ key: "Enter", altKey: true, metaKey: true })).toBe(false);
+    expect(isComposerAltNewlineKey({ key: "Enter", altKey: true, isComposing: true })).toBe(false);
+  });
+});
+
 describe("isComposerSteerAllKey", () => {
   it("is Command/Ctrl+Enter in default mode", () => {
     expect(isComposerSteerAllKey({ key: "Enter" }, false, false)).toBe(false);
@@ -94,5 +112,41 @@ describe("isComposerSteerAllKey", () => {
       false,
     );
     expect(isComposerSteerAllKey({ key: "Enter", metaKey: true }, false, true)).toBe(false);
+  });
+});
+
+describe("isComposerInterruptSendKey", () => {
+  it("is Command/Ctrl+Alt+Enter in either send mode", () => {
+    expect(isComposerInterruptSendKey({ key: "Enter", metaKey: true, altKey: true }, false)).toBe(
+      true,
+    );
+    expect(isComposerInterruptSendKey({ key: "Enter", ctrlKey: true, altKey: true }, false)).toBe(
+      true,
+    );
+  });
+
+  it("leaves the send, steer-all and newline chords alone", () => {
+    expect(isComposerInterruptSendKey({ key: "Enter" }, false)).toBe(false);
+    expect(isComposerInterruptSendKey({ key: "Enter", metaKey: true }, false)).toBe(false);
+    expect(isComposerInterruptSendKey({ key: "Enter", altKey: true }, false)).toBe(false);
+    expect(
+      isComposerInterruptSendKey(
+        { key: "Enter", metaKey: true, altKey: true, shiftKey: true },
+        false,
+      ),
+    ).toBe(false);
+    expect(isComposerAltNewlineKey({ key: "Enter", metaKey: true, altKey: true })).toBe(false);
+  });
+
+  it("never fires from composition or on mobile", () => {
+    expect(
+      isComposerInterruptSendKey(
+        { key: "Enter", metaKey: true, altKey: true, isComposing: true },
+        false,
+      ),
+    ).toBe(false);
+    expect(isComposerInterruptSendKey({ key: "Enter", metaKey: true, altKey: true }, true)).toBe(
+      false,
+    );
   });
 });

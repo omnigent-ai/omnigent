@@ -7,7 +7,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type { QueuedMessage } from "@/store/chatStore";
-import { QueuedMessagesStrip, queuedMessageCollisionDetection } from "./QueuedMessagesStrip";
+import {
+  QueuedMessagesStrip,
+  queuedMessageCollisionDetection,
+  restrictToQueuedList,
+} from "./QueuedMessagesStrip";
 
 const msg = (queueId: string, text: string): QueuedMessage => ({
   queueId,
@@ -15,7 +19,10 @@ const msg = (queueId: string, text: string): QueuedMessage => ({
   conversationId: "conv_abc",
 });
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
 
 describe("QueuedMessagesStrip", () => {
   it.each([
@@ -49,7 +56,7 @@ describe("QueuedMessagesStrip", () => {
 
     const chip = screen.getByTestId("queued-message-attachments");
     expect(chip).toHaveAttribute("title", expectedNames.join("\n"));
-    expect(screen.getByText(expectedNames[0]!)).toHaveClass("truncate");
+    expect(screen.getByText(expectedNames[0]!)).toHaveClass("min-w-6", "truncate");
     expect(screen.getByText("+2")).toBeInTheDocument();
     if (text) {
       const preview = screen.getByText(text);
@@ -261,6 +268,165 @@ describe("QueuedMessagesStrip", () => {
     expect(onSteer).toHaveBeenCalledWith("q_2");
   });
 
+  it("offers Interrupt and send only while a turn runs, for the row it's on", () => {
+    const onInterruptAndSend = vi.fn();
+    const messages = [
+      msg("q_1", "first"),
+      msg("q_2", "second"),
+      { ...msg("q_3", "failed"), requiresRetry: true },
+    ];
+    const { rerender } = render(
+      <TooltipProvider>
+        <QueuedMessagesStrip messages={messages} onDelete={vi.fn()} onEdit={vi.fn()} />
+      </TooltipProvider>,
+    );
+    expect(screen.queryByRole("button", { name: "Interrupt and send queued message" })).toBeNull();
+
+    rerender(
+      <TooltipProvider>
+        <QueuedMessagesStrip
+          messages={messages}
+          onDelete={vi.fn()}
+          onEdit={vi.fn()}
+          onInterruptAndSend={onInterruptAndSend}
+        />
+      </TooltipProvider>,
+    );
+    const buttons = screen.getAllByRole("button", { name: "Interrupt and send queued message" });
+    expect(buttons).toHaveLength(3);
+    // A send that failed goes again by its Retry.
+    expect(buttons[2]).toBeDisabled();
+    fireEvent.click(buttons[1]!);
+    expect(onInterruptAndSend).toHaveBeenCalledExactlyOnceWith("q_2");
+
+    // An interrupt already on its way can't stop anything more.
+    rerender(
+      <TooltipProvider>
+        <QueuedMessagesStrip
+          messages={messages}
+          onDelete={vi.fn()}
+          onEdit={vi.fn()}
+          onInterruptAndSend={onInterruptAndSend}
+          interruptPending
+        />
+      </TooltipProvider>,
+    );
+    for (const button of screen.getAllByRole("button", {
+      name: "Interrupt and send queued message",
+    })) {
+      expect(button).toBeDisabled();
+    }
+  });
+
+  it("disables send-now on every row while a message waits for its host", () => {
+    const onSteer = vi.fn();
+    render(
+      <TooltipProvider>
+        <QueuedMessagesStrip
+          messages={[
+            msg("q_1", "before"),
+            { ...msg("q_2", "held"), waitingForHost: true },
+            {
+              ...msg("q_sandbox", "sandbox"),
+              waitingForHost: true,
+              sandboxStartDeadline: Date.now() + 60_000,
+            },
+            msg("q_3", "after"),
+          ]}
+          onDelete={vi.fn()}
+          onEdit={vi.fn()}
+          onSteer={onSteer}
+          onInterruptAndSend={vi.fn()}
+        />
+      </TooltipProvider>,
+    );
+    const buttons = screen.getAllByRole("button", { name: "Send queued message now" });
+    expect(buttons).toHaveLength(4);
+    for (const button of buttons) {
+      expect(button).toBeDisabled();
+      fireEvent.click(button);
+    }
+    expect(onSteer).not.toHaveBeenCalled();
+    for (const button of screen.getAllByRole("button", {
+      name: "Interrupt and send queued message",
+    })) {
+      expect(button).toBeDisabled();
+    }
+    expect(screen.getAllByText(/^Waiting for (host|sandbox)$/).map((el) => el.textContent)).toEqual(
+      ["Waiting for host", "Waiting for sandbox"],
+    );
+  });
+
+  it("leaves a rate-limited send to the transcript and holds the queue behind it", () => {
+    render(
+      <TooltipProvider>
+        <QueuedMessagesStrip
+          messages={[
+            {
+              ...msg("q_1", "held"),
+              rateLimit: { retries: 1, since: 1_000_000, resendAt: Date.now() + 5_000, order: 1 },
+            },
+            msg("q_2", "after"),
+          ]}
+          onDelete={vi.fn()}
+          onEdit={vi.fn()}
+          onSteer={vi.fn()}
+        />
+      </TooltipProvider>,
+    );
+    expect(screen.queryByText("held")).toBeNull();
+    expect(screen.getByText("after")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Send queued message now" })).toBeDisabled();
+  });
+
+  it.each([
+    ["after it", [0, 1]],
+    ["dragged above it", [1, 0]],
+  ])(
+    "keeps Send now blocked on a row %s a send waiting for its Retry",
+    (_where, [first, second]) => {
+      const rows = [
+        {
+          ...msg("q_a", "A"),
+          requiresRetry: true,
+          rateLimit: { retries: 4, since: 1, resendAt: null, order: 1 },
+        },
+        msg("q_b", "B"),
+      ];
+      render(
+        <TooltipProvider>
+          <QueuedMessagesStrip
+            messages={[rows[first!]!, rows[second!]!]}
+            onDelete={vi.fn()}
+            onEdit={vi.fn()}
+            onSteer={vi.fn()}
+          />
+        </TooltipProvider>,
+      );
+      expect(screen.queryByText("A")).toBeNull();
+      expect(screen.getByRole("button", { name: "Send queued message now" })).toBeDisabled();
+    },
+  );
+
+  it("shows nothing when only rate-limited sends are queued", () => {
+    render(
+      <TooltipProvider>
+        <QueuedMessagesStrip
+          messages={[
+            {
+              ...msg("q_1", "held"),
+              rateLimit: { retries: 1, since: 1, resendAt: null, order: 1 },
+            },
+          ]}
+          onDelete={vi.fn()}
+          onEdit={vi.fn()}
+          onSteer={vi.fn()}
+        />
+      </TooltipProvider>,
+    );
+    expect(screen.queryByTestId("composer-queued-strip")).toBeNull();
+  });
+
   it("marks failed messages and offers an explicit retry", () => {
     const onSteer = vi.fn();
     render(
@@ -351,6 +517,21 @@ describe("QueuedMessagesStrip", () => {
     expect(queuedMessageCollisionDetection(args)).toEqual([]);
   });
 
+  it("keeps the dragged row vertical and inside the queued list", () => {
+    const box = (top: number, bottom: number) =>
+      ({ top, bottom, left: 0, right: 300, width: 300, height: bottom - top }) as const;
+    const restrict = (y: number) =>
+      restrictToQueuedList({
+        transform: { x: 30, y, scaleX: 1, scaleY: 1 },
+        draggingNodeRect: box(48, 92),
+        scrollableAncestorRects: [box(0, 128)],
+      } as unknown as Parameters<typeof restrictToQueuedList>[0]);
+
+    expect(restrict(-20)).toMatchObject({ x: 0, y: -20 });
+    expect(restrict(-80)).toMatchObject({ x: 0, y: -48 });
+    expect(restrict(80)).toMatchObject({ x: 0, y: 36 });
+  });
+
   it("calls onReorder after moving a queued message with the keyboard", async () => {
     const onReorder = vi.fn();
     render(
@@ -382,6 +563,11 @@ describe("QueuedMessagesStrip", () => {
     handles.forEach((handle, index) =>
       vi.spyOn(handle, "getBoundingClientRect").mockReturnValue(rect(index * 32, 24)),
     );
+    vi.spyOn(screen.getByRole("list"), "getBoundingClientRect").mockReturnValue({
+      ...rect(0, 300),
+      bottom: 96,
+      height: 96,
+    });
 
     const handle = handles[0]!;
     handle.focus();
@@ -391,6 +577,61 @@ describe("QueuedMessagesStrip", () => {
     fireEvent.keyDown(handle, { key: " ", code: "Space" });
 
     await waitFor(() => expect(onReorder).toHaveBeenCalledWith("q_1", "q_3"));
+  });
+
+  it("reorders on a touch long-press drag and keeps WebKit's long-press UI off the rows", async () => {
+    const onReorder = vi.fn();
+    render(
+      <QueuedMessagesStrip
+        messages={[msg("q_1", "first"), msg("q_2", "second")]}
+        onDelete={vi.fn()}
+        onEdit={vi.fn()}
+        onReorder={onReorder}
+      />,
+    );
+    const rows = screen.getAllByRole("listitem");
+    const handles = screen.getAllByRole("button", { name: "Reorder queued message" });
+    for (const row of rows) {
+      expect(row).toHaveClass("select-none", "[-webkit-touch-callout:none]");
+    }
+    const rect = (top: number) =>
+      ({
+        x: 0,
+        y: top,
+        top,
+        right: 300,
+        bottom: top + 44,
+        left: 0,
+        width: 300,
+        height: 44,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    rows.forEach((row, index) =>
+      vi.spyOn(row, "getBoundingClientRect").mockReturnValue(rect(index * 48)),
+    );
+    const list = screen.getByRole("list");
+    // jsdom doesn't load Tailwind, so give the list its scroll overflow inline.
+    list.style.overflowY = "auto";
+    vi.spyOn(list, "getBoundingClientRect").mockReturnValue({
+      ...rect(0),
+      bottom: 100,
+      height: 100,
+    });
+
+    const touch = (y: number) => ({ clientX: 20, clientY: y });
+    fireEvent.touchStart(handles[1]!, { touches: [touch(70)] });
+    // Hold past the TouchSensor's 250ms delay before moving.
+    await waitFor(() => expect(handles[1]).toHaveAttribute("aria-pressed", "true"), {
+      timeout: 1000,
+    });
+    fireEvent.touchMove(handles[1]!, { touches: [touch(40)] });
+    fireEvent.touchMove(handles[1]!, { touches: [touch(20)] });
+    // The row follows the finger up but stops at the list's top edge (-48px).
+    await waitFor(() => expect(rows[1]!.style.transform).toBe("translate3d(0, -48px, 0)"));
+    fireEvent.touchEnd(handles[1]!, { changedTouches: [touch(20)] });
+
+    await waitFor(() => expect(onReorder).toHaveBeenCalledWith("q_2", "q_1"));
+    expect(rows[1]!.style.transform).toBe("");
   });
 
   it("caps and scrolls a long backlog instead of growing the composer stack", () => {
@@ -407,4 +648,45 @@ describe("QueuedMessagesStrip", () => {
       "overscroll-contain",
     );
   });
+
+  it("shows the ↑ chord on the edit tooltip of the row an empty composer recalls", async () => {
+    const queue = [msg("q_1", "first"), msg("q_2", "second")];
+    const { unmount } = render(
+      <QueuedMessagesStrip
+        messages={queue}
+        onDelete={vi.fn()}
+        onEdit={vi.fn()}
+        arrowUpRecallQueueId="q_2"
+      />,
+    );
+    fireEvent.pointerMove(screen.getAllByRole("button", { name: "Edit queued message" })[1]!, {
+      pointerType: "mouse",
+    });
+    const recallTooltip = await screen.findByRole("tooltip");
+    expect(recallTooltip).toHaveTextContent("Edit queued message");
+    expect(tooltipKeys(recallTooltip)).toEqual(["↑"]);
+    unmount();
+
+    render(
+      <QueuedMessagesStrip
+        messages={queue}
+        onDelete={vi.fn()}
+        onEdit={vi.fn()}
+        arrowUpRecallQueueId="q_2"
+      />,
+    );
+    fireEvent.pointerMove(screen.getAllByRole("button", { name: "Edit queued message" })[0]!, {
+      pointerType: "mouse",
+    });
+    const plainTooltip = await screen.findByRole("tooltip");
+    expect(plainTooltip).toHaveTextContent("Edit queued message");
+    expect(tooltipKeys(plainTooltip)).toEqual([]);
+  });
 });
+
+/** The chord chips inside a tooltip, in display order. */
+function tooltipKeys(tooltip: HTMLElement): string[] {
+  return Array.from(tooltip.querySelectorAll('[data-slot="kbd"]')).map(
+    (key) => key.textContent ?? "",
+  );
+}

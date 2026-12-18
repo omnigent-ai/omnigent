@@ -71,18 +71,24 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from typing import Final
+import time
+from collections.abc import Callable
+from typing import Any, Final
 
 from fastapi import APIRouter, Query, WebSocket, WebSocketDisconnect, WebSocketException
 from starlette import status
 
-from omnigent.debug_logging import debug_event
+from omnigent.debug_logging import debug_event, set_current_user_id
 from omnigent.errors import OmnigentError
 from omnigent.runtime import (
     get_runner_ws_factory,
     get_terminal_registry,
 )
-from omnigent.server._runner_ws_tunnel import WrongReplicaWSError
+from omnigent.server._runner_ws_tunnel import (
+    RunnerRuntimeSupportWSError,
+    RunnerUnavailableWSError,
+    WrongReplicaWSError,
+)
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, AuthProvider
 from omnigent.server.routes._auth_helpers import require_access
 from omnigent.stores import ConversationStore
@@ -99,6 +105,11 @@ _logger = logging.getLogger(__name__)
 _WS_CLOSE_TERMINAL_NOT_FOUND: Final[int] = WS_CLOSE_TERMINAL_NOT_FOUND
 _WS_CLOSE_INTERNAL_ERROR: Final[int] = WS_CLOSE_INTERNAL_ERROR
 _WS_CLOSE_WRONG_REPLICA: Final[int] = WS_CLOSE_WRONG_REPLICA
+_WS_CLOSE_TRY_AGAIN_LATER: Final[int] = 1013
+# A runner tunnel that dropped; browsers and the CLI both reconnect on it.
+_WS_CLOSE_RUNNER_DROPPED: Final[int] = 1011
+# Poll interval while an await_launch attach waits for a waking runner's tunnel.
+_RUNNER_WS_RETRY_S: Final[float] = 0.1
 
 
 def create_terminal_attach_router(
@@ -134,6 +145,7 @@ def create_terminal_attach_router(
         session_id: str,
         terminal_id: str,
         read_only: bool = Query(default=False),
+        await_launch: bool = Query(default=False),
     ) -> None:
         """
         Attach to a terminal by resource id via WebSocket.
@@ -147,12 +159,15 @@ def create_terminal_attach_router(
         :param terminal_id: Opaque terminal resource id,
             e.g. ``"terminal_bash_s1"``.
         :param read_only: Prevent terminal input when ``True``.
+        :param await_launch: Wait briefly for a terminal whose create request
+            is still in flight instead of closing as not found.
         """
         from omnigent.entities.session_resources import (
             resolve_terminal_entry_by_resource_id,
+            wait_for_terminal_entry_by_resource_id,
         )
 
-        await _authorize_terminal_attach(
+        user_id = await _authorize_terminal_attach(
             websocket,
             session_id=session_id,
             read_only=read_only,
@@ -160,6 +175,10 @@ def create_terminal_attach_router(
             permission_store=permission_store,
             conversation_store=conversation_store,
         )
+        # WebSockets bypass the HTTP middleware that attributes debug-log rows
+        # to the request's user; this handler task is per-connection.
+        set_current_user_id(user_id)
+        attach_started_at = time.monotonic()
         await websocket.accept()
         _logger.info(
             "terminal attach connected for session %s terminal %s",
@@ -178,12 +197,19 @@ def create_terminal_attach_router(
         if ws_factory is not None:
             from urllib.parse import urlencode
 
-            qs = urlencode({"read_only": "true" if read_only else "false"})
+            query = {"read_only": "true" if read_only else "false"}
+            if await_launch:
+                query["await_launch"] = "true"
+            qs = urlencode(query)
             runner_path = (
                 f"/v1/sessions/{session_id}/resources/terminals/{terminal_id}/attach?{qs}"
             )
             try:
-                runner_cm = ws_factory(runner_path)
+                runner_cm = (
+                    await _wait_for_runner_ws(ws_factory, runner_path)
+                    if await_launch
+                    else await asyncio.to_thread(ws_factory, runner_path)
+                )
             except WrongReplicaWSError:
                 # Wrong-replica routing miss: the runner tunnel is bound but not
                 # on this replica (the key routed here, but the host homed its
@@ -195,12 +221,30 @@ def create_terminal_attach_router(
                     reason="host on another replica; retry without slice key",
                 )
                 return
+            except RunnerUnavailableWSError:
+                # The bound runner's tunnel is not connected yet; a transient
+                # session state, so ask the client to re-dial with backoff.
+                await websocket.close(
+                    code=_WS_CLOSE_TRY_AGAIN_LATER,
+                    reason="session runner is not connected",
+                )
+                return
+            except RunnerRuntimeSupportWSError as exc:
+                await websocket.close(
+                    code=_WS_CLOSE_INTERNAL_ERROR,
+                    reason=f"{exc.code}: upgrade host/runner or restore the session agent bundle",
+                )
+                return
             except Exception:  # noqa: BLE001
                 await websocket.close(
                     code=_WS_CLOSE_INTERNAL_ERROR,
                     reason="runner attach factory failed",
                 )
                 return
+            relay_side = "server"
+            close_code = _WS_CLOSE_RUNNER_DROPPED
+            close_reason = "terminal attach relay ended"
+            log_level = logging.WARNING
             try:
                 from omnigent.runtime import telemetry
 
@@ -214,24 +258,36 @@ def create_terminal_attach_router(
                     },
                 ):
                     async with runner_cm as runner_ws:
-                        await _shuttle_ws_frames(websocket, runner_ws)
+                        relay_side = await _shuttle_ws_frames(
+                            websocket,
+                            runner_ws,
+                            on_first_output=lambda: _log_attach_first_output(
+                                session_id, terminal_id, attach_started_at
+                            ),
+                        )
+                        log_level = logging.INFO
             except _RunnerWSClosed as closed:
-                code = (
-                    closed.code
-                    if closed.code and closed.code >= 1000
-                    else _WS_CLOSE_INTERNAL_ERROR
-                )
-                with contextlib.suppress(RuntimeError):
-                    await websocket.close(
-                        code=code,
-                        reason=closed.reason or "",
-                    )
+                relay_side = closed.side
+                close_code = _browser_close_code(closed.code)
+                close_reason = closed.reason or ""
+                log_level = logging.INFO if closed.code is not None else logging.WARNING
             except Exception:  # noqa: BLE001
-                with contextlib.suppress(RuntimeError):
+                close_reason = "runner attach proxy failed"
+            finally:
+                with contextlib.suppress(RuntimeError, WebSocketDisconnect):
                     await websocket.close(
-                        code=_WS_CLOSE_INTERNAL_ERROR,
-                        reason="runner attach proxy failed",
+                        code=close_code,
+                        reason=close_reason,
                     )
+                _logger.log(
+                    log_level,
+                    "terminal attach relay ended for session %s "
+                    "(side=%s, close_code=%s, reason=%r)",
+                    session_id,
+                    relay_side,
+                    close_code,
+                    close_reason,
+                )
             return
 
         try:
@@ -248,6 +304,12 @@ def create_terminal_attach_router(
             terminal_id,
             terminal_registry,
         )
+        if entry is None and await_launch:
+            entry = await wait_for_terminal_entry_by_resource_id(
+                session_id,
+                terminal_id,
+                terminal_registry,
+            )
         if entry is None or not entry.instance.running or not await entry.instance.is_alive():
             await websocket.close(
                 code=_WS_CLOSE_TERMINAL_NOT_FOUND,
@@ -284,7 +346,7 @@ async def _authorize_terminal_attach(
     auth_provider: AuthProvider | None,
     permission_store: PermissionStore | None,
     conversation_store: ConversationStore | None,
-) -> None:
+) -> str | None:
     """
     Authorize a terminal-attach WebSocket before accepting it.
 
@@ -313,12 +375,14 @@ async def _authorize_terminal_attach(
         all checks (single-user/dev mode).
     :param conversation_store: Conversation store consulted by the
         access check. Required when *permission_store* is set.
+    :returns: The caller's user id, or ``None`` when it cannot be resolved
+        (only possible with permissions disabled).
     :raises WebSocketException: With ``WS_1008_POLICY_VIOLATION`` when
         auth is misconfigured, the caller is unauthenticated, or the
         caller lacks the required level for the requested mode.
     """
     if permission_store is None:
-        return
+        return auth_provider.get_user_id(websocket) if auth_provider is not None else None
     if auth_provider is None or conversation_store is None:
         raise WebSocketException(
             code=status.WS_1008_POLICY_VIOLATION,
@@ -355,18 +419,69 @@ async def _authorize_terminal_attach(
             code=status.WS_1008_POLICY_VIOLATION,
             reason="not authorized",
         ) from exc
+    return user_id
+
+
+def _log_attach_first_output(session_id: str, terminal_id: str, started_at: float) -> None:
+    """Log how long an attach took to deliver its first terminal output."""
+    _logger.info(
+        "terminal attach delivered first output",
+        extra=debug_event(
+            "terminal_attach_first_output",
+            session_id=session_id,
+            terminal_id=terminal_id,
+            first_output_ms=round((time.monotonic() - started_at) * 1000),
+        ),
+    )
+
+
+async def _wait_for_runner_ws(ws_factory: Callable[[str], Any], runner_path: str) -> Any:
+    """Open the runner WS once its tunnel connects, for a shell create in flight.
+
+    The create may be waking the session's runner, so an unavailable tunnel
+    is retried until :data:`TERMINAL_LAUNCH_ATTACH_WAIT_S` instead of closing.
+    """
+    from omnigent.entities import session_resources
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + session_resources.TERMINAL_LAUNCH_ATTACH_WAIT_S
+    while True:
+        try:
+            return await asyncio.to_thread(ws_factory, runner_path)
+        except RunnerUnavailableWSError:
+            if loop.time() >= deadline:
+                raise
+            await asyncio.sleep(_RUNNER_WS_RETRY_S)
+
+
+def _browser_close_code(code: int | None) -> int:
+    """The runner's close code when a close frame may carry it, else 1011 so clients reconnect.
+
+    A runner tunnel that aborts reports 1006, which no close frame may send. Sending it
+    fails and leaves the attach open, so a browser or CLI waits on a dead attach.
+    """
+    from websockets.frames import EXTERNAL_CLOSE_CODES
+
+    if code is not None and (code in EXTERNAL_CLOSE_CODES or 3000 <= code < 5000):
+        return code
+    return _WS_CLOSE_RUNNER_DROPPED
 
 
 class _RunnerWSClosed(Exception):
-    """Carries a runner-side close so the browser side mirrors it."""
+    """Carry the relay direction and runner close code to client teardown."""
 
-    def __init__(self, code: int | None, reason: str | None) -> None:
+    def __init__(self, code: int | None, reason: str | None, *, side: str) -> None:
         super().__init__(f"runner WS closed: code={code} reason={reason!r}")
         self.code = code
         self.reason = reason
+        self.side = side
 
 
-async def _shuttle_ws_frames(browser_ws: WebSocket, runner_ws: object) -> None:
+async def _shuttle_ws_frames(
+    browser_ws: WebSocket,
+    runner_ws: object,
+    on_first_output: Callable[[], None] | None = None,
+) -> str:
     """
     Forward frames between *browser_ws* (FastAPI) and *runner_ws*
     (websockets client connection) until either side closes.
@@ -379,12 +494,14 @@ async def _shuttle_ws_frames(browser_ws: WebSocket, runner_ws: object) -> None:
     - :mod:`websockets`: ``await ws.recv()`` returns ``str`` or
       ``bytes``; ``await ws.send(data)`` accepts either.
 
-    We translate at the boundary. When either side raises, we
-    cancel the other task and let the outer ``finally`` close the
-    browser-side WS.
+    When either direction ends, stop both tasks and let the route close
+    the client, preserving any explicit runner close code.
 
     :param browser_ws: The browser-facing FastAPI WebSocket.
     :param runner_ws: The runner-facing websockets client.
+    :param on_first_output: Called once, after the first terminal output
+        reaches the browser.
+    :returns: The direction that completed normally.
     """
     from websockets.exceptions import ConnectionClosed
 
@@ -403,47 +520,44 @@ async def _shuttle_ws_frames(browser_ws: WebSocket, runner_ws: object) -> None:
                     await runner_ws.send(data)  # type: ignore[attr-defined]
         except WebSocketDisconnect:
             return
-        except ConnectionClosed:
-            return
 
     async def _runner_to_browser() -> None:
-        try:
-            while True:
-                msg = await runner_ws.recv()  # type: ignore[attr-defined]
-                if isinstance(msg, bytes | bytearray | memoryview):
-                    await browser_ws.send_bytes(bytes(msg))
-                else:
-                    await browser_ws.send_text(msg)
-        except ConnectionClosed as cc:
-            # Surface the runner-side close code so the browser
-            # mirrors it (4404 for missing terminal, etc.). Use
-            # ``rcvd`` rather than the deprecated ``code`` / ``reason``
-            # attributes so we read what the peer actually sent
-            # (``sent`` would be the close we transmitted).
-            rcvd = cc.rcvd
-            code = rcvd.code if rcvd is not None else None
-            reason = rcvd.reason if rcvd is not None else None
-            raise _RunnerWSClosed(code, reason) from cc
+        first_output_callback = on_first_output
+        while True:
+            msg = await runner_ws.recv()  # type: ignore[attr-defined]
+            if isinstance(msg, bytes | bytearray | memoryview):
+                data = bytes(msg)
+                await browser_ws.send_bytes(data)
+                # Binary frames carry pane output; text frames carry control JSON.
+                if data and first_output_callback is not None:
+                    first_output_callback()
+                    first_output_callback = None
+            else:
+                await browser_ws.send_text(msg)
 
-    b2r = asyncio.create_task(_browser_to_runner())
-    r2b = asyncio.create_task(_runner_to_browser())
-
-    runner_closed: _RunnerWSClosed | None = None
+    tasks = {
+        asyncio.create_task(_browser_to_runner()): "client-to-runner",
+        asyncio.create_task(_runner_to_browser()): "runner-to-client",
+    }
     try:
-        done, pending = await asyncio.wait(
-            {b2r, r2b},
-            return_when=asyncio.FIRST_COMPLETED,
-        )
-        for task in pending:
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await task
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         for task in done:
             exc = task.exception()
-            if isinstance(exc, _RunnerWSClosed):
-                runner_closed = exc
-            elif exc is not None:
-                _logger.warning("terminal-attach proxy: task crashed: %r", exc)
+            if isinstance(exc, ConnectionClosed):
+                received = exc.rcvd
+                raise _RunnerWSClosed(
+                    received.code if received is not None else None,
+                    received.reason if received is not None else None,
+                    side=tasks[task],
+                ) from exc
+        for task in done:
+            if (exc := task.exception()) is not None:
+                raise _RunnerWSClosed(
+                    None, "runner attach proxy failed", side=tasks[task]
+                ) from exc
+        return ",".join(sorted(tasks[task] for task in done))
     finally:
-        if runner_closed is not None:
-            raise runner_closed
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)

@@ -5,12 +5,16 @@ from __future__ import annotations
 import base64
 import json
 from typing import Any
+from unittest.mock import Mock
 
+import pytest
 import sqlalchemy as sa
 
 from omnigent.db.db_models import workspace_scope
 from omnigent.db.utils import get_or_create_engine
+from omnigent.stores.credential_store.secret_cipher import SecretTooLargeError
 from omnigent.stores.credential_store.sqlalchemy_store import CredentialStore
+from tests._helpers.statements import recorded_statements
 
 
 class _FakeCipher:
@@ -53,10 +57,14 @@ def test_upsert_get_roundtrip(db_uri: str) -> None:
         metadata={"github_login": "alice"},
     )
     # Metadata-only view hides the secret.
-    meta_only = store.get("alice@example.com", "github")
+    with recorded_statements(db_uri) as statements:
+        meta_only = store.get("alice@example.com", "github")
+    statements = [statement for statement in statements if "FROM connections" in statement]
     assert meta_only is not None
     assert meta_only.secret is None
     assert meta_only.metadata["github_login"] == "alice"
+    assert len(statements) == 1
+    assert "secret_enc" not in statements[0]
     # With-secret view decrypts.
     full = store.get("alice@example.com", "github", with_secret=True)
     assert full is not None and full.secret == {"access_token": "ghu_1", "refresh_token": "ghr_1"}
@@ -71,7 +79,13 @@ def test_provider_isolation(db_uri: str) -> None:
     assert gh is not None and gh.secret == {"k": "gh"}
     assert dd is not None and dd.secret == {"k": "dd"}
     assert store.get("alice", "slack") is None
-    assert {c.provider for c in store.list_for_user("alice")} == {"github", "datadog"}
+    with recorded_statements(db_uri) as statements:
+        connections = store.list_for_user("alice")
+    statements = [statement for statement in statements if "FROM connections" in statement]
+    assert {c.provider for c in connections} == {"github", "datadog"}
+    assert all(c.secret is None for c in connections)
+    assert len(statements) == 1
+    assert "secret_enc" not in statements[0]
 
 
 def test_update_secret_and_delete(db_uri: str) -> None:
@@ -90,6 +104,32 @@ def test_update_secret_missing_row_returns_false(db_uri: str) -> None:
     # the freshly-minted (and now-spent) token.
     store = _store(db_uri)
     assert store.update_secret("ghost", "github", secret={"access_token": "x"}) is False
+
+
+@pytest.mark.parametrize("operation", ["insert", "upsert", "update_secret"])
+@pytest.mark.parametrize("unit", ["x", "é"], ids=["ascii", "utf8"])
+def test_encrypted_size_limit_preserves_existing_connection(db_uri, monkeypatch, operation, unit):
+    cipher = _FakeCipher()
+    store = CredentialStore(db_uri, cipher)
+    if operation != "insert":
+        store.upsert("alice", "github", secret={"access_token": "old"}, metadata={"scope": "old"})
+    before = store.get("alice", "github", with_secret=True)
+    monkeypatch.setattr(store._engine.dialect, "name", "mysql")
+    ciphertext = unit * (65_536 // len(unit.encode("utf-8")))
+    encrypt = Mock(return_value=ciphertext)
+    monkeypatch.setattr(cipher, "encrypt", encrypt)
+    write = store.update_secret if operation == "update_secret" else store.upsert
+    with pytest.raises(SecretTooLargeError, match=r"65535 bytes.*smaller credential"):
+        write("alice", "github", secret={"access_token": "new"}, metadata={"scope": "new"})
+    assert store.get("alice", "github", with_secret=True) == before
+
+    # Exactly 65,535 stored bytes fit, including non-ASCII cipher envelopes.
+    encrypt.return_value = ciphertext[:-1] + ("x" if unit == "é" else "")
+    write("alice", "github", secret={"access_token": "new"}, metadata={"scope": "new"})
+    with get_or_create_engine(db_uri).connect() as connection:
+        stored = connection.execute(sa.text("SELECT secret_enc FROM connections")).scalar_one()
+    assert stored == encrypt.return_value
+    assert len(stored.encode("utf-8")) == 65_535
 
 
 def test_secret_never_stored_in_plaintext(db_uri: str) -> None:
@@ -118,8 +158,16 @@ def test_list_all_filters_by_provider(db_uri: str) -> None:
     store.upsert("a", "github", secret={"k": "1"}, metadata={})
     store.upsert("b", "github", secret={"k": "2"}, metadata={})
     store.upsert("a", "datadog", secret={"k": "3"}, metadata={})
-    assert len(store.list_all(provider="github")) == 2
-    assert len(store.list_all()) == 3
+    with recorded_statements(db_uri) as statements:
+        github = store.list_all(provider="github")
+        all_connections = store.list_all()
+    statements = [statement for statement in statements if "FROM connections" in statement]
+    assert len(github) == 2
+    assert {c.user_id for c in github} == {"a", "b"}
+    assert len(all_connections) == 3
+    assert all(c.secret is None for c in [*github, *all_connections])
+    assert len(statements) == 2
+    assert all("secret_enc" not in statement for statement in statements)
 
 
 def test_workspace_isolation(db_uri: str) -> None:
@@ -153,3 +201,10 @@ def test_non_empty_account_id(db_uri: str) -> None:
     # The default-account view ("") is a distinct, absent row.
     assert store.get("alice", "github") is None
     assert len(store.list_for_user("alice")) == 2
+
+
+@pytest.mark.parametrize("dialect", ["sqlite", "postgresql"])
+def test_other_databases_keep_their_existing_credential_capacity(dialect):
+    from omnigent.stores.credential_store.sqlalchemy_store import _check_encrypted_size
+
+    _check_encrypted_size("x" * 65_536, dialect)

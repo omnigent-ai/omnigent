@@ -6,6 +6,7 @@ import { ChevronRightIcon, SparklesIcon } from "lucide-react";
 import type { ComponentProps, ReactNode } from "react";
 import { createContext, memo, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import { Streamdown } from "streamdown";
+import { MERMAID_STREAMDOWN_PROPS } from "@/components/ai-elements/MermaidBlock";
 import { useResolvedThemeMode } from "@/components/theme/useResolvedThemeMode";
 
 import { normalizeExplicitMathDelimiters } from "./mathMarkdown";
@@ -182,7 +183,7 @@ export type ReasoningContentProps = ComponentProps<typeof CollapsibleContent> & 
 };
 
 export const ReasoningContent = memo(({ className, children, ...props }: ReasoningContentProps) => {
-  const { expandable } = useReasoning();
+  const { expandable, isStreaming } = useReasoning();
   const themeMode = useResolvedThemeMode();
   const normalizedChildren = useMemo(() => normalizeExplicitMathDelimiters(children), [children]);
   const mermaidOptions = useMemo(() => mermaidOptionsForTheme(themeMode), [themeMode]);
@@ -204,6 +205,7 @@ export const ReasoningContent = memo(({ className, children, ...props }: Reasoni
         {/* Streamdown is memoized and its comparator ignores the mermaid prop,
             so remount on theme change to recolor already-rendered diagrams. */}
         <Streamdown
+          {...MERMAID_STREAMDOWN_PROPS}
           key={themeMode}
           plugins={STREAMDOWN_PLUGINS}
           mermaid={mermaidOptions}
@@ -212,6 +214,11 @@ export const ReasoningContent = memo(({ className, children, ...props }: Reasoni
           linkSafety={CHAT_LINK_SAFETY}
           // Block remote image fetches that can exfiltrate data through URLs.
           rehypePlugins={SECURE_STREAMDOWN_REHYPE_PLUGINS}
+          // Close unfinished emphasis only while text grows; a lone "__" in finished text stays as written.
+          parseIncompleteMarkdown={isStreaming}
+          // Streamdown's memo ignores parseIncompleteMarkdown, so a settle with unchanged
+          // text re-renders only through a prop it compares, such as className.
+          className={isStreaming ? "reasoning-markdown-streaming" : undefined}
         >
           {normalizedChildren}
         </Streamdown>

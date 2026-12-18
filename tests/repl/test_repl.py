@@ -14,12 +14,15 @@ import json
 import logging
 
 import pytest
+from omnigent_client import PaginatedList
 from prompt_toolkit.document import Document
+from rich.errors import MarkupError
 
 from omnigent.repl._repl import (
     _SLASH_COMMAND_ALIASES,
     COMMANDS,
     WELCOME_HINTS,
+    _attach_failure_notice,
     _build_call_id_to_name_lookup,
     _build_call_id_to_tool_metadata_lookup,
     _build_model_readout_lines,
@@ -383,6 +386,53 @@ def test_render_history_item_function_call_includes_args_summary() -> None:
         f"If absent, args were dropped — resumed conversations show every "
         f"Read as anonymous ``⏵ Read`` with no file context."
     )
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param("echo '[/dim]'", id="unmatched-closing-tag"),
+        pytest.param("echo ok # \\", id="trailing-backslash"),
+    ],
+)
+def test_render_history_item_function_call_renders_args_literally(command: str) -> None:
+    """Replayed tool-call args render verbatim on the ``⏵`` line: markup-like text is
+    neither parsed as a tag nor shown with escape backslashes, and a trailing
+    backslash appears exactly once."""
+    host = _CapturingHost()
+    item = {
+        "type": "function_call",
+        "call_id": "c1",
+        "name": "Bash",
+        "arguments": json.dumps({"command": command}),
+    }
+    _render_history_item(item, host)
+    plain = host.render_plain()
+    assert plain.strip() == f"⏵ Bash({command})", plain
+    (line,) = host.outputs
+    spans = [(s.start, s.end, str(s.style)) for s in line.spans]
+    assert spans[0][:2] == (3, len("   ⏵ Bash")) and spans[1] == (
+        len("   ⏵ Bash"),
+        len(line.plain),
+        "dim",
+    ), spans
+
+
+def test_attach_failure_notice_renders_markup_in_error_text_literally() -> None:
+    """An exception whose message quotes Rich markup renders in the notice rather
+    than raising a second ``MarkupError`` from the handler that keeps the REPL alive."""
+    exc = MarkupError("closing tag '[/dim]' at position 48 doesn't match any open tag")
+    notice = _attach_failure_notice("Failed to resume", "6ad83003d41543f795fd2b3c52cb38d2", exc)
+    assert notice.plain == (
+        "  Failed to resume 6ad83003d41543f7…: "
+        "closing tag '[/dim]' at position 48 doesn't match any open tag"
+    )
+    notice = _attach_failure_notice("Failed [bold]to open", "[/dim]0123456789abcdef", exc)
+    assert notice.plain == (
+        "  Failed [bold]to open [/dim]0123456789…: "
+        "closing tag '[/dim]' at position 48 doesn't match any open tag"
+    )
+    assert notice.style == "bold red"
 
 
 def test_render_history_item_function_call_output_renders_panel_with_tool_name() -> None:
@@ -1560,7 +1610,7 @@ def test_startup_header_shows_databricks_workspace_url_not_api_mount() -> None:
         credential="Subscription",
         creds_line=None,
     )
-    api_mount = "https://e2-dogfood.staging.cloud.databricks.com/api/2.0/omnigent"
+    api_mount = "https://example.staging.cloud.databricks.com/api/2.0/omnigent"
     plain = re.sub(
         r"\x1b\[[0-9;]*m",
         "",
@@ -1571,7 +1621,7 @@ def test_startup_header_shows_databricks_workspace_url_not_api_mount() -> None:
         ),
     )
     # The clean workspace URL is shown, the internal API path is NOT.
-    assert "https://e2-dogfood.staging.cloud.databricks.com/omnigent" in plain
+    assert "https://example.staging.cloud.databricks.com/omnigent" in plain
     assert "/api/2.0/omnigent" not in plain
     # No version row for a Databricks workspace server.
     assert "server " not in plain
@@ -1971,7 +2021,7 @@ async def test_list_all_conversation_items_paginates_past_100(
             limit: int = 100,
             after: str | None = None,
             order: str = "asc",
-        ) -> list[dict[str, object]]:
+        ) -> PaginatedList:
             del conversation_id, order
             fetch_calls.append((limit, after))
             if after is None:
@@ -1982,7 +2032,8 @@ async def test_list_all_conversation_items_paginates_past_100(
                 # semantics ("strictly after").
                 idx = next(i for i, it in enumerate(fixture) if it["id"] == after)
                 start = idx + 1
-            return fixture[start : start + limit]
+            page = fixture[start : start + limit]
+            return PaginatedList(data=page, has_more=len(page) == limit)
 
     class _FakeClient:
         sessions = _FakeConversations()
@@ -2038,10 +2089,10 @@ async def test_list_all_conversation_items_handles_empty_conversation() -> None:
     fetch_count = 0
 
     class _EmptyConversations:
-        async def list_items(self, *args: object, **kwargs: object) -> list[dict[str, object]]:
+        async def list_items(self, *args: object, **kwargs: object) -> PaginatedList:
             nonlocal fetch_count
             fetch_count += 1
-            return []
+            return PaginatedList(data=[], has_more=False)
 
     class _FakeClient:
         sessions = _EmptyConversations()
@@ -2079,14 +2130,15 @@ async def test_list_all_conversation_items_falls_back_on_error() -> None:
             limit: int = 100,
             after: str | None = None,
             order: str = "asc",
-        ) -> list[dict[str, object]]:
+        ) -> PaginatedList:
             del conversation_id, order
             nonlocal fetch_count
             fetch_count += 1
             if fetch_count == 1:
                 # First page returns 100 items so paging
                 # continues.
-                return [{"id": f"item_{i:04d}", "type": "message"} for i in range(limit)]
+                data = [{"id": f"item_{i:04d}", "type": "message"} for i in range(limit)]
+                return PaginatedList(data=data, has_more=True)
             # Second page errors — simulates a transient HTTP
             # failure mid-pagination.
             raise RuntimeError("simulated mid-pagination failure")
@@ -2228,6 +2280,31 @@ def test_completer_substring_filters_real_registry() -> None:
     # list. Catches both "filter bypassed" (== all) and "filter too
     # greedy" (empty) regressions against the real registry.
     assert 0 < len(names) < len(all_names)
+
+
+def test_completer_matches_skill_display_name_after_name_hits() -> None:
+    """A skill is reachable by its display name, ranked after command-name hits."""
+    from omnigent.repl import _repl as repl_mod
+
+    registered = repl_mod.register_skill_commands(
+        [
+            SkillSpec(
+                name="asd-ste100",
+                description="STE",
+                content="c",
+                display_name="Simplified Technical English (ASD-STE100)",
+            ),
+            SkillSpec(name="english-tutor", description="Tutor", content="c"),
+        ]
+    )
+    try:
+        # Completing inserts the command, not the label.
+        assert "/asd-ste100" in [name for name, _, _ in _completions_for("/simplified")]
+        names = [name for name, _, _ in _completions_for("/english")]
+        assert names.index("/english-tutor") < names.index("/asd-ste100")
+    finally:
+        repl_mod.unregister_skill_commands(registered)
+    assert "/asd-ste100" not in repl_mod._SKILL_DISPLAY_NAMES
 
 
 def test_completer_ranks_prefix_before_substring(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2510,6 +2587,26 @@ def test_register_skill_commands_skips_invalid_command_names() -> None:
         assert "/etc/hosts" not in registered
         assert "/bad name" not in repl_mod.COMMANDS
         assert "/etc/hosts" not in repl_mod.COMMANDS
+    finally:
+        repl_mod.unregister_skill_commands(registered)
+
+
+def test_register_skill_commands_labels_command_with_display_name() -> None:
+    """A spaced display name labels the ``/<dir>`` command instead of blocking it."""
+    from omnigent.repl import _repl as repl_mod
+
+    skill = SkillSpec(
+        name="asd-ste100",
+        description="Write in STE",
+        content="c",
+        display_name="Simplified Technical English (ASD-STE100)",
+    )
+    registered = repl_mod.register_skill_commands([skill])
+    try:
+        assert registered == ["/asd-ste100"]
+        assert repl_mod.COMMANDS["/asd-ste100"][0] == (
+            "Simplified Technical English (ASD-STE100) — Write in STE"
+        )
     finally:
         repl_mod.unregister_skill_commands(registered)
 
