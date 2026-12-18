@@ -284,9 +284,10 @@ async def _run_check_command(
     """
     Run one check command in its own process group with scrubbed runner env.
 
-    Terminates and reaps the entire process tree on normal completion (so
-    detached descendants cannot leak), timeout, stream overflow, or task
-    cancellation.
+    Terminates and reaps the owned process group and observed descendants on
+    normal completion, timeout, stream overflow, or task cancellation (children
+    that detach into a new session via ``start_new_session=True`` are outside
+    process-group supervision).
     """
     empty = _StreamCapture(preview="", digest=_digest(""), total_chars=0)
     child_env = strip_runner_auth_secrets(os.environ)

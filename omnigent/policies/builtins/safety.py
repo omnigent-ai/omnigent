@@ -31,7 +31,9 @@ from omnigent.policies.schema import (
 
 _ALLOW: PolicyResponse = {"result": "ALLOW"}
 
-_SYS_OS_TOOLS = frozenset({"sys_os_read", "sys_os_write", "sys_os_edit", "sys_os_shell"})
+_SYS_OS_TOOLS = frozenset(
+    {"sys_os_read", "sys_os_write", "sys_os_edit", "sys_os_shell", "sys_watch_set"}
+)
 
 # Omnigent terminal tools that run, read, or stop a terminal process.
 # ``sys_terminal_launch`` starts a configured command and ``sys_terminal_send``
@@ -437,6 +439,7 @@ def ask_on_os_tools(event: PolicyEvent) -> PolicyResponse:
         # Build a short preview of what the tool is doing.
         if tool in (
             "sys_os_shell",
+            "sys_watch_set",
             "Bash",
             "bash",
             "Shell",
@@ -796,8 +799,10 @@ def _watch_review(args: dict[str, object], *, ask: bool) -> PolicyResponse:
             f"(mode={validated.mode}, interval={validated.interval_seconds:g}s, "
             f"ttl={validated.ttl_seconds:g}s, repeat={validated.repeat}).\n"
             f"{note_line}"
-            "The runner will execute this command periodically with no model calls "
-            "and wake this session only when it triggers (each line quoted with '> '):\n"
+            "The runner will execute this command on the unsandboxed host (including an "
+            "immediate baseline run when mode='on_change' and no baseline is given) "
+            "with no model calls and wake this session only when it triggers "
+            "(each line quoted with '> '):\n"
             f"{quoted_cmd}\n"
             "Approve?"
         ),
