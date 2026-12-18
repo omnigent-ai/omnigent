@@ -43,6 +43,7 @@ async def make(
         async def build(
             *args: Any,
             _base: Any = base,
+            executor: dict[str, Any] | None = None,
             **kwargs: Any,
         ) -> Any:
             app, client, project, session = await _base(*args, **kwargs)
@@ -54,7 +55,7 @@ async def make(
                 monkeypatch,
                 owner=app.state.factory.project(project).user_id or "local",
             )
-            seeded = await create_test_session(client)
+            seeded = await create_test_session(client, executor=executor)
             conversation = app.state.factory.conversation_store.get_conversation(seeded["id"])
             agent = app.state.agent_store.get(conversation.agent_id)
             app.state.agent_store.create(uuid.uuid4().hex, "slack-default", agent.bundle_location)
@@ -246,6 +247,17 @@ async def _manager(make: Any, **kwargs: Any) -> tuple[Any, Any, str, dict[str, A
         binding,
         app.state.scheduled_task_store.get(binding["manager_task_id"]),
     )
+
+
+@pytest.mark.asyncio
+async def test_link_prepares_an_unfiled_manager_with_automatic_review(make: Any) -> None:
+    from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
+
+    app, _, _, _, task = await _manager(make, executor={"config": {"harness": "claude-native"}})
+    assert task.project_id is None and task.host_id is not None
+    session = app.state.factory.conversation_store.get_conversation(task.session_id)
+    assert session.project_id is None
+    assert session.terminal_launch_args == PERMISSION_LAUNCH_ARGS["claude-native"]["auto"]
 
 
 @pytest.mark.asyncio

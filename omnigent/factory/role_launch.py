@@ -5,11 +5,15 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.native.permission_modes import (
     APPROVAL_SKIPPING_PERMISSION_MODES,
+    AUTOMATIC_REVIEW_PERMISSION_MODES,
     PERMISSION_LAUNCH_ARGS,
+    automatic_review_launch_args,
     created_session_launch_args,
+    manual_review_launch_args,
 )
 from omnigent.stores.conversation_store import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
@@ -21,6 +25,7 @@ ROLE_CONTINUATION_SOURCE_LABEL_KEY = "omnigent.role_continuation_source"
 
 # User pass-through flags need an explicit policy before roles can accept them.
 ROLE_LAUNCH_FLAGS: frozenset[str] = frozenset()
+# Explicit defaults and re-launches without stored flags keep their original policy.
 _DEFAULT_MODES = {"claude-native": "default", "codex-native": "approve-for-me"}
 
 
@@ -30,6 +35,29 @@ class MissingRolePermissionDefault(OmnigentError):
 
 class UnsupportedRolePermissionMode(OmnigentError):
     """The harness cannot express this role mode with explicit permission flags."""
+
+
+def factory_default_launch_args(
+    harness: str | None, *, source: Conversation | None = None, headless: bool = False
+) -> list[str] | None:
+    """Default for a fresh, unconfigured session in an active Factory project."""
+    if harness not in _DEFAULT_MODES:
+        return None
+    if source is None:
+        return automatic_review_launch_args(harness)
+
+    from omnigent.server.scheduled.harness_settings import source_permission_mode
+
+    # A known mode can intentionally produce no inherited flags (plan, default).
+    mode = source_permission_mode(source)
+    if mode is None or mode in AUTOMATIC_REVIEW_PERMISSION_MODES.values():
+        return automatic_review_launch_args(harness)
+    if harness == "codex-native":
+        # Without flags Codex roles select auto and uploaded workers select bypass.
+        role = role_requires_approval(source.labels)
+        if role or headless:
+            return manual_review_launch_args(harness)
+    return None
 
 
 def role_requires_approval(labels: Mapping[str, Any]) -> bool:
