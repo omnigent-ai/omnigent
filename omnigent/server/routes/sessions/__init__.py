@@ -314,6 +314,7 @@ from omnigent.server.routes._sessions.common import (
     _RelayHandle as _RelayHandle,
     _browser_action_claim_events as _browser_action_claim_events,
     _browser_action_claims as _browser_action_claims,
+    _browser_action_mac_chrome_devices as _browser_action_mac_chrome_devices,
     _browser_action_owners as _browser_action_owners,
     _browser_action_registry as _browser_action_registry,
     _deferred_elicitation_clear_tasks as _deferred_elicitation_clear_tasks,

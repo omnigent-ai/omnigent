@@ -12522,6 +12522,16 @@ def _reject_server_reserved_label_seed(
             )
         # Clients copy a snapshot's labels on /clear; the server sets the window itself.
         del labels[AUTO_COMPACT_WINDOW_LABEL_KEY]
+    from omnigent.stores.conversation_store import CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY
+
+    if CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY in labels:
+        if not at_creation:
+            raise OmnigentError(
+                "The Chrome browser's desktop binding is set through its own route",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        # A /clear copies the source's labels; the new session is bound on its own.
+        del labels[CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY]
     for key in list(labels):
         if key.startswith(LOOP_TIMER_LABEL_PREFIX):
             if not at_creation:
