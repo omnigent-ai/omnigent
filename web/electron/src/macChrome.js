@@ -876,5 +876,7 @@ module.exports = {
   launchPipeChrome,
   macChromePaths,
   profilePathPart,
+  readJson,
   signedInProfileDirectory,
+  writeJson,
 };
