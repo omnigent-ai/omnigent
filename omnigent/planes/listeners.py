@@ -66,7 +66,14 @@ async def serve(
     plane: str,
     listener: socket.socket | None,
     transport: ChildTransport,
+    *,
+    default_executor_workers: int | None = None,
 ) -> None:
+    if default_executor_workers is not None:
+        # Both listeners share this loop, so size its default executor once.
+        from omnigent.server.default_executor import install_server_default_executor
+
+        install_server_default_executor(default_executor_workers)
     install_forwarding(app, plane, transport)
     delivery = None
     servers: list[tuple[_Server, list[socket.socket] | None]] = []

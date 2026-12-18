@@ -82,6 +82,12 @@ _LAKEBASE_INSTANCE_ENV = "OMNIGENT_LAKEBASE_INSTANCE"
 # ``do_connect`` hook — comfortably before the ~1h token lifetime lapses, even
 # for connections that sit idle in the pool across a rotation.
 _SERVER_POOL_RECYCLE_SECONDS = 1800
+# SQLite's pool, deliberately smaller than the server pool (see _create_engine).
+_SQLITE_POOL_SIZE = 15
+_SQLITE_MAX_OVERFLOW = 25
+# Server pool defaults for every other backend, overridable by the env settings below.
+_SERVER_POOL_SIZE_DEFAULT = 200
+_SERVER_MAX_OVERFLOW_DEFAULT = 20
 _LAKEBASE_POOL_RECYCLE_SECONDS = 600
 
 # Process-wide override, primarily for tests and for callers that want to plug
@@ -256,6 +262,35 @@ def _env_float(name: str, default: float, *, minimum: float) -> float:
     return value
 
 
+def _server_pool_size() -> int:
+    return _env_int("OMNIGENT_DB_POOL_SIZE", _SERVER_POOL_SIZE_DEFAULT, minimum=0)
+
+
+def _server_max_overflow() -> int:
+    return _env_int("OMNIGENT_DB_MAX_OVERFLOW", _SERVER_MAX_OVERFLOW_DEFAULT, minimum=-1)
+
+
+def connection_budget(db_uri: str) -> int | None:
+    """Return how many connections the server's engine for *db_uri* may hold at once.
+
+    This is ``pool_size + max_overflow`` as :func:`_create_engine` configures it:
+    40 for SQLite, and 220 by default for every other backend (see
+    ``OMNIGENT_DB_POOL_SIZE`` and ``OMNIGENT_DB_MAX_OVERFLOW``).
+
+    :param db_uri: SQLAlchemy database URL, e.g. ``"sqlite:///omnigent.db"``.
+    :returns: The connection cap, or ``None`` when the settings leave the pool
+        unbounded (``OMNIGENT_DB_POOL_SIZE=0`` or ``OMNIGENT_DB_MAX_OVERFLOW=-1``).
+    :raises RuntimeError: If a pool setting in the environment is invalid.
+    """
+    if normalize_database_url(db_uri).startswith("sqlite"):
+        return _SQLITE_POOL_SIZE + _SQLITE_MAX_OVERFLOW
+    pool_size = _server_pool_size()
+    max_overflow = _server_max_overflow()
+    if pool_size == 0 or max_overflow < 0:
+        return None
+    return pool_size + max_overflow
+
+
 # ── Engine caching ─────────────────────────────────────
 
 _engine_cache: dict[str, Engine] = {}
@@ -311,7 +346,12 @@ def _create_engine(db_uri: str, *, pool: dict[str, Any] | None = None) -> Engine
             # worker threads thrash SQLite's page-cache mutex and burn CPU
             # instead of queuing cheaply on the pool. ~40 total clears the
             # exhaustion without inviting lock contention.
-            **{"pool_size": 15, "max_overflow": 25, "pool_timeout": 10, **(pool or {})},
+            **{
+                "pool_size": _SQLITE_POOL_SIZE,
+                "max_overflow": _SQLITE_MAX_OVERFLOW,
+                "pool_timeout": 10,
+                **(pool or {}),
+            },
         )
 
         # Apply WAL + busy_timeout on every fresh DBAPI connection
@@ -356,8 +396,8 @@ def _create_engine(db_uri: str, *, pool: dict[str, Any] | None = None) -> Engine
         # thread limiter. The environment overrides are global for every
         # non-SQLite backend. SQLAlchemy permits a zero-sized base pool and
         # max_overflow=-1 for unlimited overflow.
-        "pool_size": _env_int("OMNIGENT_DB_POOL_SIZE", 200, minimum=0),
-        "max_overflow": _env_int("OMNIGENT_DB_MAX_OVERFLOW", 20, minimum=-1),
+        "pool_size": _server_pool_size(),
+        "max_overflow": _server_max_overflow(),
         # Bound the wait when the pool is exhausted instead of
         # blocking indefinitely; surfaces real saturation as an
         # error rather than a hang.

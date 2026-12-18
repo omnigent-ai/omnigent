@@ -5507,10 +5507,15 @@ def server(
         # sig mismatch.
         register_local_server(port)
 
+    from omnigent.server.default_executor import server_threadpool_max_workers
     from omnigent.server.graceful_shutdown import (
         SERVER_GRACEFUL_SHUTDOWN_TIMEOUT_S,
         ShutdownSignalingServer,
     )
+
+    # Store calls queue for the default executor; size it to the DB pool so a
+    # slow database can't cap every request at Python's 32-thread default.
+    default_executor_workers = server_threadpool_max_workers(db_uri)
 
     _config = uvicorn.Config(
         app,
@@ -5545,9 +5550,20 @@ def server(
             from omnigent.planes.listeners import serve
 
             assert child_transport is not None
-            asyncio.run(serve(app, _config, plane, listener, child_transport))
+            asyncio.run(
+                serve(
+                    app,
+                    _config,
+                    plane,
+                    listener,
+                    child_transport,
+                    default_executor_workers=default_executor_workers,
+                )
+            )
             return
-        server_instance = ShutdownSignalingServer(_config)
+        server_instance = ShutdownSignalingServer(
+            _config, default_executor_workers=default_executor_workers
+        )
         if listener is not None:
             server_instance.run(sockets=[listener])
         else:

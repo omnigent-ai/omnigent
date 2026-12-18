@@ -203,10 +203,12 @@ def test_every_deploy_entrypoint_serves_through_the_shared_graceful_launcher() -
             f"{relative} does not bound uvicorn's graceful shutdown, so a held SSE "
             "stream blocks SIGTERM until the orchestrator SIGKILLs the process"
         )
-        assert "serve(config)" in code, (
-            f"{relative} does not serve through graceful_shutdown.serve(), so open SSE "
-            "session streams are force-cancelled instead of drained on shutdown and a "
-            "failed startup exits 0"
+        sized = "server_threadpool_max_workers(" in code
+        assert sized and "serve(config, default_executor_workers=workers)" in code, (
+            f"{relative} does not serve through graceful_shutdown.serve() with the sized "
+            "default executor, so open SSE session streams are force-cancelled instead of "
+            "drained on shutdown, a failed startup exits 0, or a slow database caps every "
+            "request at Python's 32 executor threads"
         )
         assert "uvicorn.run(" not in code, (
             f"{relative} still calls bare uvicorn.run(), which cannot install the "
