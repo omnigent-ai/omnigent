@@ -77,7 +77,11 @@ import {
   SPACE_PENDING_INPUT_ARM_DELAY_MS,
   SpacePendingInputPopover,
 } from "./SpacePendingInputPopover";
-import { SpaceComposerPopover } from "./SpaceComposerPopover";
+import {
+  type HostedSpaceComposer,
+  HostedSpaceComposerPopover,
+  SpaceComposerPopover,
+} from "./SpaceComposerPopover";
 import {
   CreateSpaceAutomationDialog,
   type SpaceAutomationDraft,
@@ -359,6 +363,11 @@ export interface SpaceFrameProps {
   /** Whether the space is on screen (its project's Home tab, or its panel); ticket reads and prompts wait for it. */
   ticketsActive?: boolean;
   /**
+   * For a page that shows the space outside any session (a project's Home): Reply keeps the page
+   * and opens the space session's composer, this component, over the space.
+   */
+  hostedComposer?: HostedSpaceComposer;
+  /**
    * Kept running off screen by the frame cache, to show again later. Its polls wait, and
    * nothing of it shows over the page the viewer is on.
    */
@@ -528,6 +537,7 @@ export function SpaceFrame({
   ticketsProject,
   ticketsViewerId = null,
   ticketsActive,
+  hostedComposer,
   parked = false,
   onStopped,
   onStarted,
@@ -582,6 +592,7 @@ export function SpaceFrame({
     ticketsProject,
     ticketsViewerId,
     ticketsActive,
+    hostedComposer,
   });
   latestRef.current = {
     app,
@@ -592,6 +603,7 @@ export function SpaceFrame({
     ticketsProject,
     ticketsViewerId,
     ticketsActive,
+    hostedComposer,
   };
   const onStoppedRef = useRef(onStopped);
   onStoppedRef.current = onStopped;
@@ -787,6 +799,7 @@ export function SpaceFrame({
         goTo,
         latestRef.current.sessionId,
         selection.rect,
+        { replyInPlace: latestRef.current.hostedComposer !== undefined },
       ).catch(() => undefined);
     },
     [goTo, selection],
@@ -1626,6 +1639,13 @@ export function SpaceFrame({
     >
       {sessionId !== undefined && !preview && !parked && (
         <SpaceComposerPopover spaceId={app.id} sessionId={sessionId} areaRef={frameHostRef} />
+      )}
+      {sessionId === undefined && hostedComposer !== undefined && !preview && !parked && (
+        <HostedSpaceComposerPopover
+          spaceId={app.id}
+          areaRef={frameHostRef}
+          Composer={hostedComposer}
+        />
       )}
       {/* A parked frame fetches nothing: its sessions' prompts load again once it shows. */}
       {pendingInputActive && !preview && !parked && sidebar && (

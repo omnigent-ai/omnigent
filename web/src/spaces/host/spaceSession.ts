@@ -746,6 +746,15 @@ export async function quoteInSpaceSession(
   railSessionId?: string,
   /** Where the selection was, so the session's composer can open next to it. */
   anchor: SpaceSelectionRect | null = null,
+  {
+    replyInPlace = false,
+  }: {
+    /**
+     * The page shows the space outside a session (a project's Home): a Reply keeps the page and
+     * opens the space session's composer over the space.
+     */
+    replyInPlace?: boolean;
+  } = {},
 ): Promise<void> {
   if (railSessionId !== undefined) {
     queueSpaceComposerQuote(railSessionId, kind, quote);
@@ -761,6 +770,13 @@ export async function quoteInSpaceSession(
   const sessionId = app.permissions.publish ? await getSpaceSession(app.id) : null;
   if (sessionId !== null) {
     queueSpaceComposerQuote(sessionId, kind, quote);
+    if (kind === "reply" && replyInPlace) {
+      // The session shows the space too, as a Reply from its own page leaves it; the composer
+      // opens here whether or not that link worked, since sending doesn't need it.
+      await showSpaceInSession(app.id, sessionId).catch(() => undefined);
+      openSpaceComposerDock(sessionId, app.id, anchor);
+      return;
+    }
     if (kind === "reply") {
       // From the space's own page: it opens full screen beside its space session, with that
       // session's composer next to where the selection was.

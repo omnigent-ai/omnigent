@@ -336,6 +336,8 @@ export function SideChatPane({
   evenComposerPadding = false,
   transcriptTopInset,
   gridComposer,
+  composerOnly = false,
+  onSent,
 }: {
   childId: string;
   selectionParentId?: string;
@@ -355,6 +357,10 @@ export function SideChatPane({
    * the session's shared draft (tags, review comments) as the full-screen composer does.
    */
   gridComposer?: GridComposerSlots;
+  /** Only the composer, for a popover that replies to the session without its transcript. */
+  composerOnly?: boolean;
+  /** Called after the composer sends or queues a message. */
+  onSent?: () => void;
 }) {
   const pending = isPendingSideChat(childId);
   // A grid cell edits its own composer entry, apart from a sub-agent tab of the same id.
@@ -599,7 +605,8 @@ export function SideChatPane({
   const followSentMessage = useCallback(() => {
     followTail.current = true;
     bottomRef.current?.scrollIntoView({ block: "end" });
-  }, []);
+    onSent?.();
+  }, [onSent]);
 
   const loadFailed = !pending && conversationLoadError !== null && bubbles.length === 0;
   const isEmpty =
@@ -641,6 +648,45 @@ export function SideChatPane({
       }));
     }
   };
+
+  const composerBlock = (!fullSession || !readOnly) && (
+    <div className={cn("shrink-0 px-3 pt-3", evenComposerPadding ? "pb-3" : "pb-5")}>
+      {readOnly ? (
+        <p className="rounded-md border border-border bg-muted/40 px-3 py-2 text-center text-sm text-muted-foreground">
+          This side chat has ended and can’t be continued.
+        </p>
+      ) : (
+        <SideChatComposer
+          paneRef={paneRef}
+          fullSession={fullSession}
+          childId={childId}
+          harness={sessionHarness}
+          pendingHarness={pendingHarness}
+          session={session}
+          settingsSession={pending ? draftSource : session}
+          agentId={boundAgentId}
+          responseId={activeResponse?.responseId}
+          interruptReady={interruptReady}
+          busy={showsWorking}
+          pending={pending}
+          starting={starting}
+          onStart={onStart ? startSideChat : undefined}
+          onSend={followSentMessage}
+          gridComposer={gridComposer}
+        />
+      )}
+    </div>
+  );
+
+  if (composerOnly) {
+    return (
+      <SideChatScopes childId={childId}>
+        <div ref={paneRef} className="flex min-h-0 flex-col" data-side-chat-pane="">
+          {composerBlock}
+        </div>
+      </SideChatScopes>
+    );
+  }
 
   return (
     <SideChatScopes childId={childId}>
@@ -787,34 +833,7 @@ export function SideChatPane({
               }}
             />
           )}
-        {(!fullSession || !readOnly) && (
-          <div className={cn("shrink-0 px-3 pt-3", evenComposerPadding ? "pb-3" : "pb-5")}>
-            {readOnly ? (
-              <p className="rounded-md border border-border bg-muted/40 px-3 py-2 text-center text-sm text-muted-foreground">
-                This side chat has ended and can’t be continued.
-              </p>
-            ) : (
-              <SideChatComposer
-                paneRef={paneRef}
-                fullSession={fullSession}
-                childId={childId}
-                harness={sessionHarness}
-                pendingHarness={pendingHarness}
-                session={session}
-                settingsSession={pending ? draftSource : session}
-                agentId={boundAgentId}
-                responseId={activeResponse?.responseId}
-                interruptReady={interruptReady}
-                busy={showsWorking}
-                pending={pending}
-                starting={starting}
-                onStart={onStart ? startSideChat : undefined}
-                onSend={followSentMessage}
-                gridComposer={gridComposer}
-              />
-            )}
-          </div>
-        )}
+        {composerBlock}
       </div>
     </SideChatScopes>
   );

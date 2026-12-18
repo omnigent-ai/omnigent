@@ -12,12 +12,18 @@ export function FullSessionChat({
   sessionId,
   evenComposerPadding = false,
   transcriptTopInset,
+  composerOnly = false,
+  onSent,
 }: {
   sessionId: string;
   /** Space below the composer matches its sides, for a pane that frames it on all edges. */
   evenComposerPadding?: boolean;
   /** Extra room above the transcript, as a CSS length, for a header laid over it. */
   transcriptTopInset?: string;
+  /** Only the session's composer, without its transcript. */
+  composerOnly?: boolean;
+  /** Called after the composer sends or queues a message. */
+  onSent?: () => void;
 }) {
   const { session } = useSession(sessionId);
   const factoryEnabled = isFeatureEnabled(useServerInfo(), "factory");
@@ -29,12 +35,14 @@ export function FullSessionChat({
   const readOnlyReason = readOnlyReasonForSessionLabels(session, null);
   return (
     <SessionSharedContext.Provider value={factoryEnabled && isSessionShared}>
-      <div className="min-h-0 flex-1">
+      <div className={composerOnly ? undefined : "min-h-0 flex-1"}>
         <SideChatPane
           childId={sessionId}
           fullSession
           evenComposerPadding={evenComposerPadding}
           transcriptTopInset={transcriptTopInset}
+          composerOnly={composerOnly}
+          onSent={onSent}
           readOnly={!canEdit || session === null || readOnlyReason !== null}
         />
       </div>

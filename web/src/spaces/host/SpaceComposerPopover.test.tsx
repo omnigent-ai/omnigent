@@ -13,7 +13,11 @@ import {
   MobileHeaderControlsProvider,
   useSessionControlSlotOffered,
 } from "@/shell/MobileHeaderControlsSlot";
-import { SpaceComposerPopover, SpaceDraftBadge } from "./SpaceComposerPopover";
+import {
+  HostedSpaceComposerPopover,
+  SpaceComposerPopover,
+  SpaceDraftBadge,
+} from "./SpaceComposerPopover";
 
 const entry = vi.hoisted(() => ({ failedUploads: [] as unknown[] }));
 const device = vi.hoisted(() => ({ mobile: false }));
@@ -385,5 +389,64 @@ describe("the draft badge on the Open session button", () => {
       open: true,
       anchor,
     });
+  });
+});
+
+describe("a session's composer over a space shown outside any session", () => {
+  const sent = vi.fn();
+  function HeldComposer({ sessionId: held, onSent }: { sessionId: string; onSent: () => void }) {
+    return (
+      <button
+        type="button"
+        onClick={() => {
+          sent(held);
+          onSent();
+        }}
+      >
+        Send to {held}
+      </button>
+    );
+  }
+  function renderHosted() {
+    const area = createRef<HTMLDivElement>();
+    return render(
+      <div ref={area}>
+        <HostedSpaceComposerPopover spaceId="g1" areaRef={area} Composer={HeldComposer} />
+      </div>,
+    );
+  }
+
+  it("opens by Reply with the space session's composer in it, not the session page's", () => {
+    renderHosted();
+    expect(screen.queryByTestId("space-composer-popover")).toBeNull();
+    // Another space's dock shows nothing here.
+    act(() => openSpaceComposerDock(sessionId, "g2", anchor));
+    expect(screen.queryByTestId("space-composer-popover")).toBeNull();
+
+    act(() => openSpaceComposerDock(sessionId, "g1", anchor));
+    expect(screen.getByRole("dialog", { name: "Reply" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: `Send to ${sessionId}` })).toBeInTheDocument();
+    // The session page's composer isn't asked to render here, and there's no full screen to leave.
+    expect(useSpaceComposerDock.getState().element).toBeNull();
+    expect(screen.queryByRole("button", { name: /Exit full screen/ })).toBeNull();
+  });
+
+  it("closes once its composer sends, and from its close button", () => {
+    renderHosted();
+    act(() => openSpaceComposerDock(sessionId, "g1", anchor));
+    fireEvent.click(screen.getByRole("button", { name: `Send to ${sessionId}` }));
+    expect(sent).toHaveBeenCalledWith(sessionId);
+    expect(screen.queryByTestId("space-composer-popover")).toBeNull();
+
+    act(() => openSpaceComposerDock(sessionId, "g1", anchor));
+    fireEvent.click(screen.getByRole("button", { name: "Close, keeping the draft" }));
+    expect(screen.queryByTestId("space-composer-popover")).toBeNull();
+  });
+
+  it("closes when the page showing the space goes", async () => {
+    const view = renderHosted();
+    act(() => openSpaceComposerDock(sessionId, "g1", anchor));
+    view.unmount();
+    await waitFor(() => expect(useSpaceComposerDock.getState().open).toBe(false));
   });
 });

@@ -900,6 +900,64 @@ describe("space session", () => {
     });
   });
 
+  describe("a Reply on a page that shows the space outside a session", () => {
+    const rect = { x: 10, y: 20, width: 30, height: 12 };
+    const serveSession = (sessionId: string | null, linkStatus = 200) =>
+      server.use(
+        rest.get(`${API}/app-1/session`, (_req, res, ctx) =>
+          res(ctx.json({ session_id: sessionId, version: "v" })),
+        ),
+        rest.put(`${API}/app-1/sessions/:sessionId`, (_req, res, ctx) =>
+          linkStatus === 200 ? res(ctx.json({ items: [] })) : res(ctx.status(linkStatus)),
+        ),
+      );
+
+    it.each([
+      ["it links the space there", 200],
+      ["the link fails", 403],
+    ])(
+      "stays on the page with the session's composer by the selection when %s",
+      async (_, status) => {
+        serveSession("s_1", status);
+        await quoteInSpaceSession(EDITOR, "reply", "Card A", navigate, undefined, rect, {
+          replyInPlace: true,
+        });
+
+        expect(queueSpaceComposerQuote).toHaveBeenCalledWith("s_1", "reply", "Card A");
+        // The session shows the space too, as a Reply from the space's page leaves it.
+        expect(fakeServer.requests("put", `${API}/app-1/sessions/s_1`)).toHaveLength(1);
+        expect(navigate).not.toHaveBeenCalled();
+        expect(requestSpaceRailTab).not.toHaveBeenCalled();
+        expect(useSpaceComposerDock.getState()).toMatchObject({
+          sessionId: "s_1",
+          spaceId: "app-1",
+          open: true,
+          anchor: rect,
+        });
+      },
+    );
+
+    it("still opens the session for Ask in side chat", async () => {
+      serveSession("s_1");
+      await quoteInSpaceSession(EDITOR, "side_chat", "Card A", navigate, undefined, rect, {
+        replyInPlace: true,
+      });
+      expect(parse(navigate.mock.calls[0][0]).pathname).toBe("/c/s_1");
+      expect(useSpaceComposerDock.getState().open).toBe(false);
+    });
+
+    it("still opens New session for a space with no session", async () => {
+      serveSession(null);
+      await quoteInSpaceSession(EDITOR, "reply", "Card A", navigate, undefined, rect, {
+        replyInPlace: true,
+      });
+      const opened = parse(navigate.mock.calls[0][0]);
+      expect(opened.searchParams.get("space_start")).toBe("app-1");
+      expect(opened.searchParams.get("prompt")).toContain("> Card A");
+      expect(useSpaceComposerDock.getState().open).toBe(false);
+    });
+  });
+
   it("queues the action and posts it to the viewer's space session, without opening the pane", async () => {
     server.use(
       rest.post(`${API}/app-1/actions`, (_req, res, ctx) => res(ctx.status(201), ctx.json(ENTRY))),

@@ -4,10 +4,12 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  type ComponentType,
   type CSSProperties,
+  type ReactNode,
   type RefObject,
 } from "react";
-import { Minimize2Icon } from "lucide-react";
+import { Minimize2Icon, XIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useConversationEntryState } from "@/hooks/useConversationEntryState";
 import { useIOSNativeKeyboardInset } from "@/hooks/useIOSNativeKeyboardInset";
@@ -87,6 +89,63 @@ export function SpaceComposerPopover({
   return <PopoverFrame sessionId={sessionId} areaRef={areaRef} />;
 }
 
+/** A session's composer, rendered by a page that shows a space outside any session. */
+export type HostedSpaceComposer = ComponentType<{
+  sessionId: string;
+  /** Called once a message is sent or queued: the popover closes. */
+  onSent: () => void;
+}>;
+
+/**
+ * The same popover over a space a page shows outside any session (a project's Home): Reply opens
+ * it next to the selection, holding `Composer` for the space's session. Escape, a click
+ * elsewhere, sending, or leaving the page closes it.
+ */
+export function HostedSpaceComposerPopover({
+  spaceId,
+  areaRef,
+  Composer,
+}: {
+  spaceId: string;
+  areaRef: RefObject<HTMLElement | null>;
+  Composer: HostedSpaceComposer;
+}) {
+  const sessionId = useSpaceComposerDock((state) =>
+    state.open && state.spaceId === spaceId ? state.sessionId : null,
+  );
+  // Leaving the page while it's open closes it, after a tick, as the session popover does.
+  useEffect(
+    () => () => {
+      window.setTimeout(() => {
+        if (useSpaceComposerDock.getState().spaceId === spaceId) closeSpaceComposerDock();
+      }, 0);
+    },
+    [spaceId],
+  );
+  if (sessionId === null) return null;
+  return (
+    <PopoverFrame
+      sessionId={sessionId}
+      areaRef={areaRef}
+      headerAction={
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-xs"
+          aria-label="Close, keeping the draft"
+          title="Close, keeping the draft"
+          componentId="spaces.composer_popover.close_hosted"
+          onClick={closeSpaceComposerDock}
+        >
+          <XIcon className="size-3.5" />
+        </Button>
+      }
+    >
+      <Composer sessionId={sessionId} onSent={closeSpaceComposerDock} />
+    </PopoverFrame>
+  );
+}
+
 /** The session composer's own controls, in the phone sheet's header. */
 function SheetControls({ sessionId }: { sessionId: string }) {
   const host = useSessionControlSlotRef(sessionId, "host");
@@ -107,15 +166,23 @@ function SheetControls({ sessionId }: { sessionId: string }) {
 function PopoverFrame({
   sessionId,
   areaRef,
+  headerAction,
+  children,
 }: {
   sessionId: string;
   areaRef: RefObject<HTMLElement | null>;
+  /** Replaces the Exit full screen button, for a space shown outside a session. */
+  headerAction?: ReactNode;
+  /** The composer to hold; without it, the session page renders its own into the body. */
+  children?: ReactNode;
 }) {
   const anchor = useSpaceComposerDock((state) => state.anchor);
   const isMobile = useIsMobileViewport();
   // On iOS the docked keyboard covers the bottom of the layout; the sheet sits above it.
   const keyboardInset = useIOSNativeKeyboardInset(isMobile);
-  const parked = useConversationEntryState(sessionId).failedUploads.length > 0;
+  // A held composer shows its own send failures.
+  const parked =
+    useConversationEntryState(sessionId).failedUploads.length > 0 && children === undefined;
   const frameRef = useRef<HTMLDivElement>(null);
   const [area, setArea] = useState({ width: 0, height: 0 });
   const [size, setSize] = useState({ width: WIDTH, height: 0 });
@@ -125,9 +192,13 @@ function PopoverFrame({
   );
 
   // The composer renders into the body through a portal from the session page.
-  const bodyRef = useCallback((element: HTMLDivElement | null) => {
-    setSpaceComposerDockElement(element);
-  }, []);
+  const hosted = children !== undefined;
+  const bodyRef = useCallback(
+    (element: HTMLDivElement | null) => {
+      if (!hosted) setSpaceComposerDockElement(element);
+    },
+    [hosted],
+  );
 
   useLayoutEffect(() => {
     const areaElement = areaRef.current;
@@ -243,7 +314,7 @@ function PopoverFrame({
     >
       {/* A phone has no Open session menu over the space: the composer's host, permission and
       harness controls show in the sheet instead. */}
-      {isMobile && <SheetControls sessionId={sessionId} />}
+      {isMobile && !hosted && <SheetControls sessionId={sessionId} />}
       <div className="flex items-center gap-2 px-3 pt-2 text-sm text-muted-foreground">
         <span className="min-w-0 flex-1 truncate">
           {parked ? (
@@ -262,19 +333,23 @@ function PopoverFrame({
             </span>
           ) : null}
         </span>
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon-xs"
-          aria-label="Exit full screen, keeping the draft"
-          title="Exit full screen, keeping the draft"
-          componentId="spaces.composer_popover.exit_full_screen"
-          onClick={() => exitSpaceRailFullScreen(sessionId)}
-        >
-          <Minimize2Icon className="size-3.5" />
-        </Button>
+        {headerAction ?? (
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-xs"
+            aria-label="Exit full screen, keeping the draft"
+            title="Exit full screen, keeping the draft"
+            componentId="spaces.composer_popover.exit_full_screen"
+            onClick={() => exitSpaceRailFullScreen(sessionId)}
+          >
+            <Minimize2Icon className="size-3.5" />
+          </Button>
+        )}
       </div>
-      <div ref={bodyRef} data-testid="space-composer-popover-body" />
+      <div ref={bodyRef} data-testid="space-composer-popover-body">
+        {children}
+      </div>
     </div>
   );
 }

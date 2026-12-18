@@ -832,6 +832,23 @@ describe("typing after a click in a side chat", () => {
     expect(input).not.toHaveFocus();
   });
 
+  it("shows only a full session's composer, which reports each send", () => {
+    conversationRegistry.acquire(childId).setState({
+      boundAgentId: "agent_side",
+      sessionStatus: "idle",
+    });
+    seedSentMessage();
+    const onSent = vi.fn();
+    renderPane(<SideChatPane childId={childId} fullSession composerOnly onSent={onSent} />);
+    expect(screen.queryByText("Why did this build fail?")).toBeNull();
+    fireEvent.change(screen.getByTestId("side-chat-input"), { target: { value: "Follow up" } });
+    fireEvent.click(screen.getByTestId("side-chat-send"));
+    expect(send).toHaveBeenCalledWith("Follow up", "agent_side", undefined, {
+      pinnedConversationId: childId,
+    });
+    expect(onSent).toHaveBeenCalledTimes(1);
+  });
+
   it("doesn't move typing to an input that can't take text yet", () => {
     conversationRegistry.acquire(childId).setState({ boundAgentId: null, sessionStatus: "idle" });
     renderPane(<SideChatPane childId={childId} />);
