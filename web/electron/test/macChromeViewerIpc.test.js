@@ -11,6 +11,7 @@ const { EventEmitter } = require("node:events");
 
 const { MacChrome } = require("../src/macChrome");
 const { MacChromeTabs } = require("../src/macChromeTabs");
+const { createMacChromeHost } = require("../src/macChromeHost");
 const { VIEWER_CLOSE } = require("../src/macChromeViewer");
 const {
   MAC_CHROME_VIEWER_CHANNELS: CHANNELS,
@@ -185,6 +186,52 @@ describe("macChromeViewerIpc", () => {
     assert.equal(owner.holds, 2);
   });
 
+  it("refuses every channel to a window that isn't a server's own top frame", async () => {
+    const userDataPath = fs.mkdtempSync(path.join(os.tmpdir(), "mac-chrome-viewer-sender-"));
+    const trusted = new Set();
+    const host = createMacChromeHost({
+      userDataPath,
+      showConsentDialog: async () => false,
+      isServerSender: (event) => trusted.has(event.sender),
+      platform: "darwin",
+    });
+    const handlers = new Map();
+    registerMacChromeViewerIpc(host, {
+      ipcMain: { handle: (channel, handler) => handlers.set(channel, handler) },
+      // Never constructed: every channel refuses before it opens a port.
+      MessageChannelMain: null,
+      confirmCopy: async () => true,
+    });
+    const mainFrame = { url: "https://omnigent.example.com/" };
+    const untrusted = {
+      sender: { mainFrame, getURL: () => mainFrame.url },
+      senderFrame: mainFrame,
+    };
+    const server = { sender: { mainFrame, getURL: () => mainFrame.url } };
+    trusted.add(server.sender);
+    // A server window's subframe, say an embedded page, isn't its own page.
+    const subframe = { ...server, senderFrame: { url: "https://omnigent.example.com/frame" } };
+    const args = {
+      sessionId: "conv_1",
+      domains: ["example.com"],
+      startUrl: "https://sso.example/",
+    };
+    try {
+      assert.equal(handlers.size, Object.keys(CHANNELS).length);
+      for (const [channel, handler] of handlers) {
+        for (const event of [untrusted, subframe]) {
+          // oxlint-disable-next-line no-await-in-loop -- one refusal at a time
+          const reply = await handler(event, args);
+          assert.equal(reply.status, "error", channel);
+          assert.match(reply.error, /server window/, channel);
+        }
+      }
+    } finally {
+      await host.quitAll();
+      fs.rmSync(userDataPath, { recursive: true, force: true });
+    }
+  });
+
   it("refuses a malformed session id", async () => {
     const harness = ipcHarness(fakeChromeOwner());
     const reply = await harness.invoke(CHANNELS.attach, { sessionId: "../x" });
@@ -301,7 +348,7 @@ describe("macChromeViewerIpc", () => {
 
   it("runs a copy and a reset of one Chrome one at a time", async () => {
     const owner = fakeChromeOwner();
-    const harness = ipcHarness(owner);
+    const harness = ipcHarness(owner, { confirmCopy: async () => true });
     const order = [];
     let finishReset;
     owner.reset = () =>

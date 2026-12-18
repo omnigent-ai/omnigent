@@ -207,12 +207,13 @@ server or the host. The Mac needs the desktop app and Google Chrome in
 `/Applications`.
 
 - **The host's Chrome wins.** The tab first attaches to the host. Only when the
-  host says it has no Chrome does the desktop show its own. When the host's
-  runner is offline, a session already shown on this Mac stays here, and the tab
-  switches back to the host's Chrome once the runner returns with one. The one
+  host says it has no Chrome does the desktop show its own; while the host's
+  runner is offline, the tab says so, as it does without a Mac. The one
   exception is a session whose agent acts in this Mac's Chrome (a host can own a
   Chrome its agent doesn't drive): the tab shows the Mac's Chrome, the one the
-  agent uses, from its first action until you stop the agent using it.
+  agent uses, from its first action until you stop the agent using it. (Each
+  desktop window learns this from the agent's actions it runs, so another window
+  or a reload shows the host's Chrome until the agent's next action.)
 - **Where it runs.** Chrome runs headless on the Mac, at 2x, driven over a
   DevTools pipe: it has no debugging port, so no other program on the Mac can
   reach it. Frames go straight from Electron to the tab and never reach the
@@ -233,6 +234,8 @@ server or the host. The Mac needs the desktop app and Google Chrome in
 - **Whose Chrome.** Only the session's owner sees it: anyone else, or a desktop
   that couldn't read the session's binding, gets the usual message instead.
   Each account signed in to a server has its own profile on the Mac.
+- **Without Google Chrome**, the tab says to install it, and nothing is bound to
+  that Mac.
 
 Sign-ins run on the Mac, from the tab's **⋯** menu:
 
@@ -244,8 +247,14 @@ Sign-ins run on the Mac, from the tab's **⋯** menu:
   `copy_sign_in_domains` (read from `GET /v1/chrome_browser/profile_setup`), and
   you can add or remove sites for this copy. As on a host, a site includes its
   subdomains and its parent domains' cookies, and whole top-level domains or
-  shared suffixes such as `co.uk` or `github.io` are refused. macOS asks once whether Omnigent may
-  use "Chrome Safe Storage"; the key and the cookies stay in the desktop app.
+  shared suffixes such as `co.uk` or `github.io` are refused. The desktop app
+  asks you to confirm, naming the sites and how many cookies it found, before it
+  touches the Keychain; macOS then asks whether Omnigent may use "Chrome Safe
+  Storage". The key and the cookies stay in the desktop app.
+- The server's `needs_setup_patterns` and `first_setup_patterns` apply here as on
+  a host: on a page they match, the tab offers the sign-in window. A
+  `first_setup_patterns` page stops counting once a sign-in window has finished
+  since the desktop app started.
 - **Reset browser…** deletes the shared profile, signing it out everywhere.
 
 ## Make it the default browser

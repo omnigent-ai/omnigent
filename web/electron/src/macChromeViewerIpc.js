@@ -7,7 +7,7 @@
 // keeps its per-session tabs.
 
 const { randomUUID } = require("node:crypto");
-const { userIdOf } = require("./macChromeAgentIpc");
+const { sessionIdOf, userIdOf } = require("./macChromeAgentIpc");
 const { VIEWER_CLOSE, attachMacChromeViewer } = require("./macChromeViewer");
 const {
   MacChromeSignInWindow,
@@ -28,14 +28,30 @@ const MAC_CHROME_VIEWER_CHANNELS = Object.freeze({
 });
 // Panes per Chrome; each holds a page session and a screencast.
 const MAX_VIEWERS_PER_CHROME = 16;
-const SESSION_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
-
-function sessionIdOf(args) {
-  const sessionId = args?.sessionId;
-  if (typeof sessionId !== "string" || !SESSION_ID_RE.test(sessionId)) {
-    throw new Error("A valid sessionId is required");
-  }
-  return sessionId;
+/**
+ * Ask the user, from main, before Chrome's key is touched, as the desktop's own cookie import
+ * does (browserIpc.js): the pane's dialog isn't proof a human asked.
+ */
+async function askToCopySignIns(dialog, parentWindow, { domains, profileName, cookieCount }) {
+  if (!dialog || typeof dialog.showMessageBox !== "function") return false;
+  const sites = domains.length > 8 ? `${domains.slice(0, 8).join(", ")}, …` : domains.join(", ");
+  const options = {
+    type: "warning",
+    buttons: ["Cancel", "Copy"],
+    defaultId: 0,
+    cancelId: 0,
+    noLink: true,
+    message: `Copy ${cookieCount} sign-in cookies from your Chrome to Omnigent's Chrome?`,
+    detail:
+      `From the Google Chrome profile "${profileName}", for ${sites}. ` +
+      "Sessions you let use this Mac's Chrome can then use these sites as you. " +
+      "macOS may ask whether Omnigent may use Chrome's key in your Keychain.",
+  };
+  const parent = parentWindow && !parentWindow.isDestroyed?.() ? parentWindow : null;
+  const { response } = parent
+    ? await dialog.showMessageBox(parent, options)
+    : await dialog.showMessageBox(options);
+  return response === 1;
 }
 
 function errorResult(error) {
@@ -44,7 +60,16 @@ function errorResult(error) {
 
 function registerMacChromeViewerIpc(
   host,
-  { ipcMain, MessageChannelMain, log = () => {}, maxViewersPerChrome = MAX_VIEWERS_PER_CHROME },
+  {
+    ipcMain,
+    MessageChannelMain,
+    dialog,
+    BrowserWindow,
+    log = () => {},
+    maxViewersPerChrome = MAX_VIEWERS_PER_CHROME,
+    confirmCopy = (event, request) =>
+      askToCopySignIns(dialog, BrowserWindow?.fromWebContents?.(event.sender), request),
+  },
 ) {
   // Attaches under way, by Chrome: each holds its slot under the cap while it reaches Chrome.
   const attachingByOwner = new WeakMap();
@@ -233,7 +258,12 @@ function registerMacChromeViewerIpc(
       const owner = ownerFor(event, args);
       owner.touch();
       return await profileWork(owner, () =>
-        copySignInsToMacChrome({ domains: args?.domains, connect: () => owner.ensure(), log }),
+        copySignInsToMacChrome({
+          domains: args?.domains,
+          connect: () => owner.ensure(),
+          confirm: (request) => confirmCopy(event, request),
+          log,
+        }),
       );
     } catch (error) {
       return errorResult(error);

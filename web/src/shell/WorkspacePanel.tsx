@@ -87,7 +87,6 @@ import {
   effectiveDefaultBrowser,
   queueChromeBrowserLink,
   registerChromeBrowserLinkHandler,
-  registerChromeBrowserRevealer,
 } from "@/lib/chromeBrowserLinks";
 import { browserViewId, useBrowserTabs } from "@/hooks/useBrowserTabs";
 import { useInertRef } from "@/hooks/useInertRef";
@@ -1675,19 +1674,11 @@ function WorkspacePanelImpl({
   const takesChromeBrowserLinks = chromeBrowserAllowed && !pending && !contained;
   useEffect(() => {
     if (!takesChromeBrowserLinks) return;
-    const unregisterLinks = registerChromeBrowserLinkHandler(conversationId, (url) => {
-      queueChromeBrowserLink(conversationId, url);
+    return registerChromeBrowserLinkHandler(conversationId, (url) => {
+      if (url !== null) queueChromeBrowserLink(conversationId, url);
       openChromeBrowserRef.current();
       return true;
     });
-    const unregisterReveal = registerChromeBrowserRevealer(conversationId, () => {
-      openChromeBrowserRef.current();
-      return true;
-    });
-    return () => {
-      unregisterLinks();
-      unregisterReveal();
-    };
   }, [conversationId, takesChromeBrowserLinks]);
   const terminalShown = activeView.terminalKey !== null;
   // In full screen a space shows alone: the strip holds its controls and Open session.

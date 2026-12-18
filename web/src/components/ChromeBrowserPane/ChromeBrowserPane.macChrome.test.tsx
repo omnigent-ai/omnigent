@@ -11,7 +11,7 @@ import { resetChromeBrowser } from "./chromeBrowserSetupApi";
 import { chooseMacChrome, type MacChromeChoice, takeOverOnThisMac } from "./macChromeChoice";
 import type * as SetupApiModule from "./chromeBrowserSetupApi";
 import type * as LocalSocketModule from "./macChromeLocalSocket";
-import type { MacChromeViewerBridge } from "./macChromeLocalSocket";
+import type { MacChromeViewerBridge } from "@/lib/macChrome";
 import { notifyMacChromeAction } from "@/lib/macChrome";
 import { forgetAgentUsesThisMacChrome } from "./macChromeAgentSessions";
 
@@ -107,7 +107,7 @@ function frame(seq: number): ArrayBuffer {
 }
 
 let bridge: MacChromeViewerBridge;
-let consent: ReturnType<typeof vi.fn>;
+let consent: ReturnType<typeof vi.fn<MacChromeViewerBridge["consent"]>>;
 let network = settingsRouteTable([]);
 
 function chooses(choice: MacChromeChoice) {
@@ -148,8 +148,12 @@ beforeEach(() => {
   ]);
   vi.stubGlobal("fetch", network.fetch);
   const reply = (body: Record<string, unknown>) => vi.fn(async () => body);
+  consent = vi.fn(async (): Promise<boolean | null> => true);
   bridge = {
     version: 1,
+    deviceId: async () => "mac-this",
+    consent,
+    agent: vi.fn(),
     attachViewer: vi.fn(),
     signInStatus: reply({ status: "idle" }),
     signIn: reply({ status: "started", close_when_done: true }),
@@ -162,12 +166,8 @@ beforeEach(() => {
     copySignIns: reply({ status: "ok" }),
     resetBrowser: reply({ status: "ok" }),
   };
-  consent = vi.fn(async (): Promise<boolean | null> => true);
-  // The agent part of the bridge (`@/lib/macChrome`) beside the viewer part.
-  vi.stubGlobal("omnigentDesktop", {
-    kind: "electron",
-    macChrome: { ...bridge, deviceId: async () => "mac-this", consent, agent: vi.fn() },
-  });
+  // The agent part of the bridge beside the viewer part, as the preload exposes them.
+  vi.stubGlobal("omnigentDesktop", { kind: "electron", macChrome: bridge });
   vi.mocked(chooseMacChrome).mockReset();
   vi.mocked(takeOverOnThisMac).mockReset();
   chooses({ kind: "none" });
@@ -188,10 +188,10 @@ afterEach(() => {
 
 describe("ChromeBrowserPane on the desktop's Mac Chrome", () => {
   it("shows this Mac's Chrome once the host says it has none", async () => {
-    chooses({ kind: "mac" });
+    chooses({ kind: "mac", bind: false });
     await hostHasNoChrome();
     expect(chooseMacChrome).toHaveBeenCalledWith(
-      expect.objectContaining({ sessionId: "conv_1", hostReason: "not-configured" }),
+      expect.objectContaining({ sessionId: "conv_1", readOnly: false }),
     );
     expect(FakeSocket.mac).toHaveLength(1);
     await goLive(FakeSocket.mac[0]);
@@ -260,7 +260,7 @@ describe("ChromeBrowserPane on the desktop's Mac Chrome", () => {
     expect(screen.getByRole("status")).toHaveTextContent(
       "This session's Chrome runs in the Omnigent desktop app on your Mac.",
     );
-    chooses({ kind: "mac" });
+    chooses({ kind: "mac", bind: false });
     await userEvent.click(screen.getByRole("button", { name: "Use this Mac's Chrome instead" }));
     await settle();
     expect(takeOverOnThisMac).toHaveBeenCalledWith("conv_1");
@@ -277,7 +277,7 @@ describe("ChromeBrowserPane on the desktop's Mac Chrome", () => {
     await hostHasNoChrome();
     expect(FakeSocket.mac).toHaveLength(0);
     expect(screen.getByRole("status")).toHaveTextContent("Reconnecting to the Chrome browser…");
-    chooses({ kind: "mac" });
+    chooses({ kind: "mac", bind: false });
     await act(async () => {
       vi.advanceTimersByTime(30_000);
     });
@@ -300,7 +300,7 @@ describe("ChromeBrowserPane on the desktop's Mac Chrome", () => {
   });
 
   it("resets the Mac's Chrome from the ⋯ menu, not the host's", async () => {
-    chooses({ kind: "mac" });
+    chooses({ kind: "mac", bind: false });
     await hostHasNoChrome();
     await goLive(FakeSocket.mac[0]);
     const user = userEvent.setup();
@@ -315,7 +315,7 @@ describe("ChromeBrowserPane on the desktop's Mac Chrome", () => {
   });
 
   it("stops this session's agent using the Mac's Chrome, so it asks again", async () => {
-    chooses({ kind: "mac" });
+    chooses({ kind: "mac", bind: false });
     await hostHasNoChrome();
     await goLive(FakeSocket.mac[0]);
     const user = userEvent.setup();
@@ -332,7 +332,7 @@ describe("ChromeBrowserPane on the desktop's Mac Chrome", () => {
   it("asks again for a session whose agent was turned down", async () => {
     // Turned down before: "get" says no; asking again gets a yes.
     consent.mockImplementation(async (_session: string, op: string) => op !== "get");
-    chooses({ kind: "mac" });
+    chooses({ kind: "mac", bind: false });
     await hostHasNoChrome();
     await goLive(FakeSocket.mac[0]);
     const user = userEvent.setup();
@@ -348,7 +348,7 @@ describe("ChromeBrowserPane on the desktop's Mac Chrome", () => {
 
   it("says so when asking again is turned down, as within a moment of a Don't Allow", async () => {
     consent.mockImplementation(async () => false);
-    chooses({ kind: "mac" });
+    chooses({ kind: "mac", bind: false });
     await hostHasNoChrome();
     await goLive(FakeSocket.mac[0]);
     const user = userEvent.setup();
@@ -364,7 +364,7 @@ describe("ChromeBrowserPane on the desktop's Mac Chrome", () => {
   });
 
   it("offers the server's sites to copy from the user's Chrome", async () => {
-    chooses({ kind: "mac" });
+    chooses({ kind: "mac", bind: false });
     await hostHasNoChrome();
     await goLive(FakeSocket.mac[0]);
     const user = userEvent.setup();
@@ -380,7 +380,7 @@ describe("ChromeBrowserPane on the desktop's Mac Chrome", () => {
   });
 
   it("waits while the sign-in window is open, then attaches again", async () => {
-    chooses({ kind: "mac" });
+    chooses({ kind: "mac", bind: false });
     await hostHasNoChrome();
     vi.useFakeTimers();
     await act(async () => FakeSocket.mac[0].drop(4409, "Signing in"));
@@ -393,7 +393,7 @@ describe("ChromeBrowserPane on the desktop's Mac Chrome", () => {
   });
 
   it("offers Retry when the Mac's Chrome sends no picture", async () => {
-    chooses({ kind: "mac" });
+    chooses({ kind: "mac", bind: false });
     await hostHasNoChrome();
     vi.useFakeTimers();
     await goLive(FakeSocket.mac[0]);
@@ -403,22 +403,46 @@ describe("ChromeBrowserPane on the desktop's Mac Chrome", () => {
     expect(screen.getByText("Waiting for your Mac's Chrome to show the page…")).toBeVisible();
   });
 
-  it("switches back to the host's Chrome once an offline runner returns with one", async () => {
-    chooses({ kind: "mac" });
+  it("leaves an offline runner's session on the host's message, without asking", async () => {
+    chooses({ kind: "mac", bind: false });
     await hostHasNoChrome(4503);
-    expect(chooseMacChrome).toHaveBeenCalledWith(
-      expect.objectContaining({ hostReason: "offline" }),
-    );
+    expect(chooseMacChrome).not.toHaveBeenCalled();
+    expect(FakeSocket.mac).toHaveLength(0);
+    expect(screen.getByRole("status")).toHaveTextContent("This session isn't running right now.");
+  });
+
+  it("says Chrome isn't installed, and stops dialing, on a Mac without it", async () => {
     vi.useFakeTimers();
-    await goLive(FakeSocket.mac[0]);
+    chooses({ kind: "unavailable", reason: "chrome_not_installed" });
+    await hostHasNoChrome();
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Google Chrome isn't installed on this Mac.",
+    );
     await act(async () => {
-      vi.advanceTimersByTime(30_000);
+      vi.advanceTimersByTime(120_000);
     });
-    const probe = FakeSocket.server[1];
-    expect(probe).toBeDefined();
-    await act(async () => probe.json({ type: "ready", read_only: false }));
-    expect(FakeSocket.mac[0].readyState).toBe(3);
-    // The pane dials the host again, as on any first attach.
-    expect(FakeSocket.server).toHaveLength(3);
+    expect(FakeSocket.mac).toHaveLength(0);
+    expect(FakeSocket.server).toHaveLength(1);
+  });
+
+  it("offers a sign-in on a page the server's setting says needs one", async () => {
+    network.set({
+      url: "/v1/chrome_browser/profile_setup",
+      body: {
+        deployment: {
+          setup_start_url: "https://sso.example.com/start",
+          needs_setup_patterns: ["https://example\\.com/.*"],
+        },
+      },
+    });
+    chooses({ kind: "mac", bind: false });
+    await hostHasNoChrome();
+    await goLive(FakeSocket.mac[0]);
+    expect(await screen.findByRole("button", { name: "Set up browser" })).toBeVisible();
+    // The next page doesn't match, so the card goes.
+    await act(async () =>
+      FakeSocket.mac[0].json({ ...STATE, url: "https://other.example.org/", tab_id: "t1" }),
+    );
+    expect(screen.queryByRole("button", { name: "Set up browser" })).not.toBeInTheDocument();
   });
 });

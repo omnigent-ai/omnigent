@@ -14,16 +14,17 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
-import { CopyFromChromeChoice, PINNED_FOOTER_CLASS } from "./ChromeBrowserCopyFromChrome";
+import {
+  CopyFromChromeChoice,
+  PINNED_FOOTER_CLASS,
+  type SignInsPlace,
+} from "./ChromeBrowserCopyFromChrome";
 import { navigableStartUrl } from "./chromeBrowserProtocol";
 import type { CopySignInsResult } from "./chromeBrowserSetupApi";
 
 const INVALID_START_PAGE = "Enter an http:// or https:// address.";
 // The choices and their fields scroll when the dialog is taller than the viewport.
 const DIALOG_BODY_CLASS = "-mx-1 flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-1";
-
-/** Where the sign-ins go: the session host's Chrome, or the desktop's Mac Chrome. */
-export type SignInsPlace = "host" | "mac";
 
 const WINDOW_TEXT: Record<SignInsPlace, { description: string; explain: string; warning: string }> =
   {
@@ -89,8 +90,8 @@ export interface ChromeBrowserAddSignInsDialogProps {
   onOpenWindow: (startUrl: string) => void;
   /** Copy the cookies of *domains* from the owner's everyday Chrome. */
   onCopy: (domains: string[]) => void;
-  /** The sign-ins go to the desktop's Mac Chrome rather than the host's. */
-  onMac?: boolean;
+  /** Where the sign-ins go: the host's Chrome, unless the tab shows the desktop's Mac Chrome. */
+  place?: SignInsPlace;
 }
 
 export function ChromeBrowserAddSignInsDialog({
@@ -105,7 +106,7 @@ export function ChromeBrowserAddSignInsDialog({
   copyPreview,
   onOpenWindow,
   onCopy,
-  onMac = false,
+  place = "host",
 }: ChromeBrowserAddSignInsDialogProps) {
   const choices = SIGN_IN_CHOICES.filter((choice) =>
     choice.method === "copy" ? copyAvailable : windowAvailable,
@@ -125,7 +126,7 @@ export function ChromeBrowserAddSignInsDialog({
             busy={busy}
             error={error}
             copyPreview={copyPreview}
-            place={onMac ? "mac" : "host"}
+            place={place}
             onCancel={() => onOpenChange(false)}
             onOpenWindow={onOpenWindow}
             onCopy={onCopy}
