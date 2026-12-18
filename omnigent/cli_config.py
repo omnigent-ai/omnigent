@@ -2996,7 +2996,7 @@ def _manage_kimi_harness() -> None:
 def _prompt_install_copilot() -> str | None:
     """Offer to install the missing ``copilot`` extra; return a status line.
 
-    Shown atop the Copilot drill-in when the optional-extra ``github-copilot-sdk``
+    Shown atop the Copilot drill-in when the optional-extra ``microsoft-copilot-sdk``
     is absent. Three-choice ``select`` like :func:`_prompt_install_cursor` /
     :func:`_prompt_install_antigravity` (install now / set token anyway / show
     command), and like them does NOT gate token management on the SDK: the
@@ -3010,7 +3010,11 @@ def _prompt_install_copilot() -> str | None:
     """
     from rich.markup import escape as _rich_escape
 
-    from omnigent.onboarding.copilot_auth import COPILOT_EXTRA, install_copilot_sdk
+    from omnigent.onboarding.copilot_auth import (
+        COPILOT_EXTRA,
+        copilot_sdk_install_issue,
+        install_copilot_sdk,
+    )
     from omnigent.onboarding.extra_install import extra_install_display
     from omnigent.onboarding.interactive import console, select
 
@@ -3018,15 +3022,21 @@ def _prompt_install_copilot() -> str | None:
     # ``select`` renders text through Rich markup; escape the literal
     # ``[copilot]`` so it renders verbatim.
     cmd_markup = _rich_escape(cmd)
+    install_issue = copilot_sdk_install_issue()
+    if install_issue:
+        console.print(f"  [yellow]{_rich_escape(install_issue)}[/yellow]")
+        prompt = "Reinstall Copilot's SDK (microsoft-copilot-sdk) now?"
+    else:
+        prompt = "Copilot's SDK (microsoft-copilot-sdk) isn't installed. Install it now?"
     choice = select(
-        "Copilot's SDK (github-copilot-sdk) isn't installed. Install it now?",
+        prompt,
         [
             f"Install it now ({cmd_markup})",
             "Set the GitHub token anyway",
             "I'll run it myself (show the command)",
         ],
         descriptions=[
-            f"Runs `{cmd_markup}`, then continues.",
+            f"Runs `{cmd_markup}` and downloads the Copilot runtime, then continues.",
             "Skip the install — store the token now; the SDK can be added later.",
             "Print the command so you can install it yourself, then continue.",
         ],
@@ -3036,8 +3046,8 @@ def _prompt_install_copilot() -> str | None:
     if choice == 0:
         console.print(f"  [dim]Installing the copilot extra — running `{cmd_markup}`…[/dim]")
         if install_copilot_sdk():
-            console.print("  [green]✓ github-copilot-sdk installed[/green]")
-            return "✓ github-copilot-sdk installed"
+            console.print("  [green]✓ microsoft-copilot-sdk installed[/green]")
+            return "✓ microsoft-copilot-sdk installed"
         console.print(f"  [red]Install failed.[/red] Run it manually: [bold]{cmd_markup}[/bold]")
         return "✗ Install failed — set the token anyway, or install by hand"
     if choice < 0:
@@ -3050,16 +3060,13 @@ def _prompt_install_copilot() -> str | None:
 
 
 def _manage_copilot_harness() -> None:
-    """Run the level-2 loop for Copilot: manage its GitHub token.
+    """Run the level-2 loop for Copilot: manage its GitHub token and Databricks backend.
 
-    Copilot runs via the ``github-copilot-sdk`` package and authenticates against
-    GitHub's Copilot backend with a GitHub token — the SDK requires one and it
-    has no provider/gateway family. So this manages exactly that credential:
-    set / replace / remove a token stored in the omnigent secret store, mirroring
-    how cursor / antigravity persist theirs (the secret in the store, a
-    ``keychain:``/``env:`` reference in ``~/.omnigent/config.yaml``).
+    Copilot runs via the ``microsoft-copilot-sdk`` package and authenticates
+    against GitHub's Copilot backend with a GitHub token by default, or routes
+    through a Databricks Unity Gateway provider when selected.
 
-    When the optional ``github-copilot-sdk`` is missing, the drill-in first
+    When the optional ``microsoft-copilot-sdk`` is missing, the drill-in first
     offers to install it (:func:`_prompt_install_copilot`). Unlike the CLI-backed
     harnesses (which gate on the CLI), declining still drops into the token
     menu — the ``copilot:`` token is independently storable. Mirrors cursor /
@@ -4496,7 +4503,7 @@ def _run_configure_harnesses_interactive() -> None:
                     )
                 )
 
-        # Copilot — GitHub token or Databricks (github-copilot-sdk extra is soft).
+        # Copilot — GitHub token or Databricks (microsoft-copilot-sdk extra is soft).
         try:
             _copilot_dbx = copilot_databricks_provider_for_default_model(config)
         except OmnigentError:

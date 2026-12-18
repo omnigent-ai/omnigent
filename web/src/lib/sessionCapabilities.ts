@@ -55,6 +55,70 @@ export function effortLevelsForFamily(family: string | null | undefined): readon
   return (family && EFFORT_FAMILY_LEVELS[family]) || [];
 }
 
+/** Boolean capability keys published by `/v1/harnesses`. */
+export type HarnessCapabilityKey =
+  | "streaming"
+  | "interrupt"
+  | "images"
+  | "steering"
+  | "live_queue"
+  | "compaction"
+  | "subagents"
+  | "workspace_file_mentions";
+
+/** Human-readable labels for declared harness capabilities. */
+export const HARNESS_CAPABILITY_LABELS: Readonly<Record<HarnessCapabilityKey, string>> = {
+  streaming: "Streaming",
+  interrupt: "Interrupt",
+  images: "Images",
+  steering: "Steering",
+  live_queue: "Live queue",
+  compaction: "Compaction",
+  subagents: "Sub-agents",
+  workspace_file_mentions: "File mentions",
+};
+
+const CAPABILITY_LABEL_ORDER: readonly HarnessCapabilityKey[] = [
+  "streaming",
+  "interrupt",
+  "images",
+  "steering",
+  "live_queue",
+  "compaction",
+  "subagents",
+  "workspace_file_mentions",
+];
+
+/** Declared capability profile for the Copilot SDK harness. */
+export const COPILOT_CAPABILITIES: Readonly<{
+  effort: "copilot";
+  effortLevels: readonly string[];
+  flags: Readonly<Record<HarnessCapabilityKey, boolean>>;
+}> = {
+  effort: "copilot",
+  effortLevels: EFFORT_FAMILY_LEVELS.copilot,
+  flags: {
+    streaming: true,
+    interrupt: true,
+    images: true,
+    steering: true,
+    live_queue: true,
+    compaction: true,
+    subagents: true,
+    workspace_file_mentions: true,
+  },
+};
+
+/** Ordered labels for every capability flag enabled in `capabilities`. */
+export function capabilityLabelsForHarness(
+  capabilities: Partial<Record<HarnessCapabilityKey, boolean | null>> | null | undefined,
+): string[] {
+  if (!capabilities) return [];
+  return CAPABILITY_LABEL_ORDER.filter((key) => capabilities[key] === true).map(
+    (key) => HARNESS_CAPABILITY_LABELS[key],
+  );
+}
+
 /**
  * Fail-closed gate for Web UI reasoning-effort controls.
  *

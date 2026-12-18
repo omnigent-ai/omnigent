@@ -11,17 +11,28 @@ import { type SettingsEntry, settingsEntry, settingsEntryFamily } from "./types"
 /** A harness the app knows, by its native id, such as `claude-native`. */
 export type NativeHarnessId = (typeof NATIVE_CODING_AGENTS)[number]["harness"];
 
+/** Every harness shown on the Settings → Harnesses page, native wrappers plus Copilot. */
+export type SettingsHarnessId = NativeHarnessId | "copilot";
+
 /** The registry's harnesses, in its own order. */
 export const NATIVE_HARNESS_IDS: readonly NativeHarnessId[] = NATIVE_CODING_AGENTS.map(
   (spec) => spec.harness,
 );
 
-/** A harness's name as the registry gives it, such as "Claude Code". */
-export const harnessName = (harness: NativeHarnessId): string =>
-  NATIVE_CODING_AGENTS.find((spec) => spec.harness === harness)!.displayName;
+/** All harnesses listed in Settings → Harnesses. */
+export const SETTINGS_HARNESS_IDS: readonly SettingsHarnessId[] = [
+  ...NATIVE_HARNESS_IDS,
+  "copilot",
+];
 
-// One line per harness, keyed by native id. The server's harness list carries no descriptions.
-export const HARNESS_DESCRIPTIONS: Readonly<Record<NativeHarnessId, string>> = {
+/** A harness's display name, such as "Claude Code" or "Copilot". */
+export const harnessName = (harness: SettingsHarnessId): string => {
+  if (harness === "copilot") return "Copilot";
+  return NATIVE_CODING_AGENTS.find((spec) => spec.harness === harness)!.displayName;
+};
+
+// One line per harness, keyed by harness id. The server's harness list carries no descriptions.
+export const HARNESS_DESCRIPTIONS: Readonly<Record<SettingsHarnessId, string>> = {
   "claude-native": "Anthropic’s agent for coding and development workflows.",
   "codex-native": "OpenAI’s coding agent for building features and fixing bugs.",
   "opencode-native": "An open-source coding agent for terminal, IDE, and desktop.",
@@ -34,6 +45,7 @@ export const HARNESS_DESCRIPTIONS: Readonly<Record<NativeHarnessId, string>> = {
   "goose-native": "An open-source local agent for coding and automation.",
   "kimi-native": "A terminal coding agent for editing code and running commands.",
   "hermes-native": "An agent that learns reusable skills from experience.",
+  copilot: "GitHub’s AI coding agent powered by the Copilot SDK.",
 };
 
 /**
@@ -119,7 +131,7 @@ function fixDialogPresence<const Opener extends FixOpener>(opener: Opener) {
  */
 export const HARNESS_CARD_ENTRIES = settingsEntryFamily({
   key: "harness-cards",
-  members: NATIVE_HARNESS_IDS,
+  members: SETTINGS_HARNESS_IDS,
   build: (harness) => {
     const name = harnessName(harness);
     return settingsEntry({
@@ -187,7 +199,7 @@ export type HarnessCredentialEntry = SettingsEntry & {
   };
 };
 
-function inventoryFamilyOf(harness: NativeHarnessId): InventoryHarness | undefined {
+function inventoryFamilyOf(harness: SettingsHarnessId): InventoryHarness | undefined {
   return INVENTORY_HARNESSES.find((family) => INVENTORY_HARNESS_IDS[family] === harness);
 }
 
@@ -212,7 +224,7 @@ export interface InventoryPageEntries {
  * The inventory a harness's page lists, with its entries. A harness without an inventory has
  * none of these pages.
  */
-export function harnessInventoryPage(harness: NativeHarnessId): InventoryPageEntries | undefined {
+export function harnessInventoryPage(harness: SettingsHarnessId): InventoryPageEntries | undefined {
   const family = inventoryFamilyOf(harness);
   if (family === undefined || !isInventoryPageHarness(harness)) return undefined;
   return {
@@ -292,7 +304,7 @@ export function isInventoryPageHarness(harness: string): harness is InventoryPag
  */
 export const HARNESS_DETAIL_ENTRIES = settingsEntryFamily({
   key: "harness-details",
-  members: NATIVE_HARNESS_IDS,
+  members: SETTINGS_HARNESS_IDS,
   build: (harness): HarnessDetailEntry => {
     const name = harnessName(harness);
     const hasInventory = inventoryFamilyOf(harness) !== undefined;
@@ -347,7 +359,7 @@ export const HARNESS_DETAIL_ENTRIES = settingsEntryFamily({
  */
 export const HARNESS_CREDENTIAL_ENTRIES = settingsEntryFamily({
   key: "harness-credentials",
-  members: NATIVE_HARNESS_IDS,
+  members: SETTINGS_HARNESS_IDS,
   build: (harness): HarnessCredentialEntry =>
     settingsEntry({
       id: `harness-${harness}-credential`,

@@ -1110,3 +1110,107 @@ def test_antigravity_native_profile_probes_agy() -> None:
     """
     profile = resolve_profile("antigravity-native")
     assert profile.cli_binary == "agy"
+
+
+def test_copilot_registered_as_official_profile() -> None:
+    """Copilot is an official SDK-family profile resolvable by name and alias."""
+    from tests.harness_bench.transport import resolve_transport_name
+
+    assert "copilot" in OFFICIAL_PROFILES
+    profile = resolve_profile("copilot")
+    assert resolve_profile("github-copilot") is profile
+    assert profile.harness == "copilot"
+    assert not profile.model.startswith("databricks-")
+    assert profile.env_prefix == "HARNESS_COPILOT_"
+    assert profile.marker == "COPILOT_E2E_OK"
+    assert profile.cli_binary is None
+    assert profile.required_module == "copilot"
+    assert profile.transport == "sdk-inproc"
+    assert profile.implementation == "SDK in-process"
+    assert profile.auth == "Own auth (vendor login / API key)"
+    assert resolve_transport_name(profile, override=None, fast=False) == "full-server"
+    assert resolve_transport_name(profile, override=None, fast=True) == "sdk-inproc"
+
+
+def test_copilot_capability_to_probe_mapping() -> None:
+    """Copilot's declared verdicts match its registry capabilities and probe set."""
+    from omnigent.harness_plugins import harness_capabilities
+
+    profile = resolve_profile("copilot")
+    caps = harness_capabilities()["copilot"]
+
+    assert profile.declared_for("basic_turn") is Verdict.SUPPORTED
+    assert profile.declared_for("tool_calling") is Verdict.SUPPORTED
+    assert profile.declared_for("policy_deny") is Verdict.SUPPORTED
+    assert profile.declared_for("streaming") is (
+        Verdict.SUPPORTED if caps.streaming else Verdict.UNSUPPORTED
+    )
+    assert profile.declared_for("interrupt") is (
+        Verdict.SUPPORTED if caps.interrupt else Verdict.UNSUPPORTED
+    )
+    assert profile.declared_for("model_override") is Verdict.SUPPORTED
+    assert profile.declared_for("resume") is Verdict.SUPPORTED
+
+    for unclaimed in (
+        "fork_replay",
+        "reasoning",
+        "omnigent_mcp",
+        "policy_allow",
+        "policy_ask",
+        "cost_tracking",
+    ):
+        assert profile.declared_for(unclaimed) is Verdict.UNKNOWN
+
+
+def test_required_module_unavailable_gate(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SDK drivers skip cleanly when a profile's optional Python SDK is absent."""
+    import importlib.util
+
+    from tests.harness_bench.full_server_driver import FullServerDriver
+
+    monkeypatch.setenv("OPENAI_API_KEY", "local-fake-key")
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:1/v1")
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: None)
+
+    profile = resolve_profile("copilot")
+    sdk_reason = SdkInprocDriver.unavailable(profile, databricks_profile=None)
+    fs_reason = FullServerDriver.unavailable(profile, databricks_profile=None)
+
+    assert sdk_reason is not None and "copilot" in sdk_reason
+    assert fs_reason is not None and "copilot" in fs_reason
+
+
+def test_copilot_legacy_sdk_unavailable_gate(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Legacy or mixed Copilot SDK installs are reported unavailable even when importable."""
+    import importlib.metadata
+    import importlib.util
+
+    from tests.harness_bench.full_server_driver import FullServerDriver
+
+    monkeypatch.setenv("OPENAI_API_KEY", "local-fake-key")
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:1/v1")
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: object())
+
+    def fake_legacy_version(name: str) -> str:
+        if name == "github-copilot-sdk":
+            return "1.0.0"
+        raise importlib.metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(importlib.metadata, "version", fake_legacy_version)
+
+    profile = resolve_profile("copilot")
+    sdk_reason = SdkInprocDriver.unavailable(profile, databricks_profile=None)
+    fs_reason = FullServerDriver.unavailable(profile, databricks_profile=None)
+
+    assert sdk_reason is not None and "github-copilot-sdk" in sdk_reason
+    assert fs_reason is not None and "github-copilot-sdk" in fs_reason
+
+    def fake_sdk2_version(name: str) -> str:
+        if name == "microsoft-copilot-sdk":
+            return "2.0.0"
+        raise importlib.metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(importlib.metadata, "version", fake_sdk2_version)
+
+    assert SdkInprocDriver.unavailable(profile, databricks_profile=None) is None
+    assert FullServerDriver.unavailable(profile, databricks_profile=None) is None

@@ -18,6 +18,7 @@ from tests.harness_bench.driver import (
     ForkResult,
     TurnResult,
     fill_snapshot_cost,
+    required_module_unavailable_reason,
 )
 from tests.harness_bench.full_server import (
     _DENY_REASON,
@@ -95,7 +96,7 @@ class FullServerDriver:
             return creds_skip
         if profile.cli_binary is not None:
             return cli_unavailable_reason(profile.cli_binary)
-        return None
+        return required_module_unavailable_reason(profile.required_module)
 
     def __enter__(self) -> FullServerDriver:
         if self._shared is None:

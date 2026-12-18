@@ -68,6 +68,7 @@ export const AGENT_DISPLAY_ORDER = [
   "Pi",
   "Kiro",
   "Antigravity",
+  "Copilot",
   "Qwen Code",
   "Kimi",
   "Polly",

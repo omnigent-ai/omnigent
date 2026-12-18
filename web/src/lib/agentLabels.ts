@@ -48,6 +48,13 @@ interface HarnessCatalogRow {
     integration_mode?: string | null;
     effort?: string | null;
     workspace_file_mentions?: boolean | null;
+    images?: boolean | null;
+    steering?: boolean | null;
+    live_queue?: boolean | null;
+    streaming?: boolean | null;
+    interrupt?: boolean | null;
+    compaction?: boolean | null;
+    subagents?: boolean | null;
   } | null;
 }
 

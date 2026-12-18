@@ -185,6 +185,9 @@ _CURSOR_HARNESSES: frozenset[str] = frozenset({"cursor", "cursor-native", "nativ
 # provider-config lookup.
 _DEVIN_HARNESSES: frozenset[str] = frozenset({"devin-native", "native-devin"})
 
+# Copilot SDK discovers its live account catalog via ``CopilotClient.list_models()``.
+_COPILOT_HARNESSES: frozenset[str] = frozenset({"copilot", "github-copilot"})
+
 # SDK harnesses whose CLI-login launch shares a native model-probe catalog.
 _SDK_PROBE_CLI: dict[str, str] = {"claude-sdk": "claude", "claude_sdk": "claude", "codex": "codex"}
 
@@ -636,6 +639,20 @@ def _resolve_model_provider_unsafe(spec: object, harness: str | None) -> Resolve
         )
     if (harness or "") in _DEVIN_HARNESSES:
         return ResolvedModelProvider(kind=SUBSCRIPTION_KIND, cli="devin", detail="devin CLI login")
+    if (canonical_harness or "") in _COPILOT_HARNESSES:
+        if hasattr(spec, "executor"):
+            from omnigent.errors import HarnessConfigurationError
+            from omnigent.runtime.workflow import _copilot_databricks_provider
+
+            try:
+                databricks_entry = _copilot_databricks_provider(cast("AgentSpec", spec))
+            except HarnessConfigurationError as exc:
+                return ResolvedModelProvider(kind=NONE_KIND, detail=str(exc))
+            if databricks_entry is not None:
+                return _provider_from_entry(databricks_entry, "claude-sdk")
+        return ResolvedModelProvider(
+            kind=SUBSCRIPTION_KIND, cli="copilot", detail="GitHub Copilot SDK login"
+        )
 
     harness_type = _PROVIDER_RESOLUTION_HARNESS.get(canonical_harness or "")
     if harness_type is None:
@@ -1351,7 +1368,11 @@ def _listing_for_provider(
                 "this worker cannot run here"
             ),
         )
-    if provider.kind == SUBSCRIPTION_KIND and provider.cli not in ("cursor-agent", "devin"):
+    if provider.kind == SUBSCRIPTION_KIND and provider.cli not in (
+        "cursor-agent",
+        "devin",
+        "copilot",
+    ):
         return _static_subscription_listing(provider)
     if provider.kind == CLI_CONFIG_KIND:
         return _static_cli_config_listing(provider)
@@ -1363,11 +1384,12 @@ def _listing_for_provider(
         return cached
     try:
         if provider.kind == SUBSCRIPTION_KIND:
-            listing = (
-                _fetch_devin_cli_listing(provider)
-                if provider.cli == "devin"
-                else _fetch_cursor_cli_listing(provider)
-            )
+            if provider.cli == "devin":
+                listing = _fetch_devin_cli_listing(provider)
+            elif provider.cli == "copilot":
+                listing = _fetch_copilot_sdk_listing(provider)
+            else:
+                listing = _fetch_cursor_cli_listing(provider)
         elif provider.kind == DATABRICKS_KIND:
             listing = _fetch_databricks_listing(provider, transport=transport)
         elif provider.kind == KEY_KIND and provider.family == ANTHROPIC_FAMILY:
@@ -1449,6 +1471,56 @@ def _fetch_devin_cli_listing(provider: ResolvedModelProvider) -> ModelListing:
             for option in options
         ),
         note=f"live models advertised by the {provider.cli or 'devin'} CLI",
+    )
+
+
+def _resolve_copilot_discovery_credentials() -> tuple[str | None, str | None]:
+    """Resolve GitHub token (env -> stored config -> ``gh`` CLI) and host for Copilot discovery."""
+    from omnigent.inner.copilot_executor import GITHUB_TOKEN_ENV_VARS, _configured_github_host
+    from omnigent.onboarding.copilot_auth import (
+        gh_cli_github_token,
+        resolve_copilot_github_token,
+    )
+
+    host = _configured_github_host()
+    for var in GITHUB_TOKEN_ENV_VARS:
+        value = os.environ.get(var)
+        if value:
+            return value, host
+    stored = resolve_copilot_github_token()
+    if stored:
+        return stored, host
+    return gh_cli_github_token(host), host
+
+
+def _fetch_copilot_sdk_listing(provider: ResolvedModelProvider) -> ModelListing:
+    """Build a live listing from the Copilot SDK ``list_models()`` catalog."""
+    from omnigent.models.copilot_model_discovery import discover_copilot_models_sync
+
+    token, host = _resolve_copilot_discovery_credentials()
+    models = discover_copilot_models_sync(github_token=token, github_host=host)
+    if not models:
+        return ModelListing(
+            source="static",
+            verified=False,
+            models=(),
+            note=(
+                f"no live models returned by {provider.detail or 'GitHub Copilot SDK'}; "
+                "Copilot can still run with its default model selection"
+            ),
+        )
+    return ModelListing(
+        source="cli",
+        verified=True,
+        models=tuple(
+            ModelEntry(
+                id=m.id,
+                family=model_family_token(m.id),
+                metadata=m.to_model_metadata(),
+            )
+            for m in models
+        ),
+        note="live models advertised by the GitHub Copilot SDK",
     )
 
 

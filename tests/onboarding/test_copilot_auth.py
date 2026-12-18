@@ -27,6 +27,7 @@ from omnigent.onboarding.copilot_auth import (
     copilot_github_token_ref,
     copilot_github_token_settings,
     copilot_install_command,
+    copilot_sdk_install_issue,
     copilot_sdk_installed,
     install_copilot_sdk,
     looks_like_github_copilot_token,
@@ -248,14 +249,77 @@ def test_copilot_extra_install_command_targets_extra() -> None:
     assert "install" in cmd
 
 
-def test_copilot_sdk_installed_true_when_spec_found(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Detection returns True when ``find_spec`` resolves ``copilot``."""
+def _set_sdk_version(
+    monkeypatch: pytest.MonkeyPatch, sdk_version: str | None, legacy_version: str | None = None
+) -> None:
+    """Stub installed SDK 2 and legacy SDK versions (``None`` = absent)."""
+    versions = {"microsoft-copilot-sdk": sdk_version, "github-copilot-sdk": legacy_version}
+
+    def _version(name: str) -> str:
+        if versions[name] is None:
+            raise copilot_auth.importlib.metadata.PackageNotFoundError(name)
+        return versions[name]
+
+    monkeypatch.setattr(copilot_auth.importlib.metadata, "version", _version)
+
+
+@pytest.mark.parametrize(
+    ("sdk_version", "legacy_version", "expected"),
+    [
+        ("2.0.0", None, True),
+        ("2.3.1", None, True),
+        ("2.0.0", "1.0.0", False),
+        (None, "1.0.0", False),
+        ("1.0.0", None, False),
+        ("3.0.0", None, False),
+        (None, None, False),
+    ],
+)
+def test_copilot_sdk_installed_requires_sdk2_distribution(
+    monkeypatch: pytest.MonkeyPatch,
+    sdk_version: str | None,
+    legacy_version: str | None,
+    expected: bool,
+) -> None:
+    """Only a clean ``microsoft-copilot-sdk`` 2.x install counts, even when ``copilot`` imports."""
+    _set_sdk_version(monkeypatch, sdk_version, legacy_version)
     monkeypatch.setattr(copilot_auth.importlib.util, "find_spec", lambda name: object())
-    assert copilot_sdk_installed() is True
+    assert copilot_sdk_installed() is expected
+
+
+@pytest.mark.parametrize(
+    ("sdk_version", "legacy_version", "expected_fragment"),
+    [
+        ("2.0.15", None, None),
+        (None, None, None),
+        (
+            "2.0.15",
+            "1.0.0",
+            "Both legacy 'github-copilot-sdk' (1.0.0) and 'microsoft-copilot-sdk'",
+        ),
+        (None, "1.0.0", "Legacy 'github-copilot-sdk' (1.0.0) is installed"),
+        ("1.0.0", None, "Installed 'microsoft-copilot-sdk' (1.0.0) is unsupported"),
+        ("3.0.0", None, "Installed 'microsoft-copilot-sdk' (3.0.0) is unsupported"),
+    ],
+)
+def test_copilot_sdk_install_issue_reports_mixed_and_legacy_installs(
+    monkeypatch: pytest.MonkeyPatch,
+    sdk_version: str | None,
+    legacy_version: str | None,
+    expected_fragment: str | None,
+) -> None:
+    """Mixed and legacy installs return an actionable diagnostic message."""
+    _set_sdk_version(monkeypatch, sdk_version, legacy_version)
+    issue = copilot_sdk_install_issue()
+    if expected_fragment is None:
+        assert issue is None
+    else:
+        assert issue is not None and expected_fragment in issue
 
 
 def test_copilot_sdk_installed_false_when_spec_missing(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Detection returns False when ``find_spec`` returns ``None`` (extra absent)."""
+    """Detection returns False when SDK 2 metadata exists but ``copilot`` is unimportable."""
+    _set_sdk_version(monkeypatch, "2.0.0")
     monkeypatch.setattr(copilot_auth.importlib.util, "find_spec", lambda name: None)
     assert copilot_sdk_installed() is False
 
@@ -272,6 +336,7 @@ def test_copilot_sdk_installed_false_when_module_not_found(
     def _raise(name: str) -> object:
         raise ModuleNotFoundError("No module named 'copilot'")
 
+    _set_sdk_version(monkeypatch, "2.0.0")
     monkeypatch.setattr(copilot_auth.importlib.util, "find_spec", _raise)
     assert copilot_sdk_installed() is False
 
@@ -328,11 +393,7 @@ def test_copilot_install_command_uv_tool(monkeypatch: pytest.MonkeyPatch) -> Non
 def test_install_copilot_sdk_runs_command_then_rechecks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Shells the install argv, then reports the post-install detection verdict.
-
-    Mocks the subprocess (never really installs): the SDK "appears" only after
-    the install runs, so the function must re-check and return True.
-    """
+    """Shells the install argv, re-checks SDK 2, and pre-downloads the runtime."""
     import subprocess
 
     calls: list[list[str]] = []
@@ -340,9 +401,11 @@ def test_install_copilot_sdk_runs_command_then_rechecks(
 
     def _run(argv: list[str], *, check: bool = False, timeout: float | None = None):
         calls.append(argv)
-        state["installed"] = True
+        if "install" in argv:
+            state["installed"] = True
         return subprocess.CompletedProcess(args=argv, returncode=0)
 
+    _set_sdk_version(monkeypatch, None, None)
     monkeypatch.setattr(extra_install, "_is_uv_tool_install", lambda: False)
     monkeypatch.setattr(extra_install.shutil, "which", lambda name: None)
     monkeypatch.setattr(copilot_auth.subprocess, "run", _run)
@@ -350,8 +413,125 @@ def test_install_copilot_sdk_runs_command_then_rechecks(
 
     assert install_copilot_sdk() is True
     assert calls == [
-        [extra_install.sys.executable, "-P", "-m", "pip", "install", "omnigent[copilot]"]
+        [extra_install.sys.executable, "-P", "-m", "pip", "install", "omnigent[copilot]"],
+        [copilot_auth.sys.executable, "-m", "copilot", "download-runtime"],
     ]
+
+
+def test_install_copilot_sdk_uninstalls_legacy_first_and_downloads_runtime(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Legacy ``github-copilot-sdk`` is uninstalled before installing SDK 2 and runtime."""
+    import subprocess
+
+    calls: list[list[str]] = []
+    state = {"installed": False}
+
+    def _run(argv: list[str], *, check: bool = False, timeout: float | None = None):
+        calls.append(argv)
+        if "install" in argv:
+            state["installed"] = True
+        return subprocess.CompletedProcess(args=argv, returncode=0)
+
+    _set_sdk_version(monkeypatch, "2.0.15", "1.0.0")
+    monkeypatch.setattr(copilot_auth, "_is_uv_tool_install", lambda: False)
+    monkeypatch.setattr(extra_install, "_is_uv_tool_install", lambda: False)
+    monkeypatch.setattr(copilot_auth.shutil, "which", lambda name: None)
+    monkeypatch.setattr(extra_install.shutil, "which", lambda name: None)
+    monkeypatch.setattr(copilot_auth.subprocess, "run", _run)
+    monkeypatch.setattr(copilot_auth, "copilot_sdk_installed", lambda: state["installed"])
+
+    assert install_copilot_sdk() is True
+    assert calls == [
+        [
+            copilot_auth.sys.executable,
+            "-P",
+            "-m",
+            "pip",
+            "uninstall",
+            "-y",
+            "github-copilot-sdk",
+        ],
+        [
+            extra_install.sys.executable,
+            "-P",
+            "-m",
+            "pip",
+            "install",
+            "--force-reinstall",
+            "omnigent[copilot]",
+        ],
+        [copilot_auth.sys.executable, "-m", "copilot", "download-runtime"],
+    ]
+
+
+def test_install_copilot_sdk_uv_reinstalls_package_after_legacy_uninstall(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When uv uninstalls legacy ``github-copilot-sdk``, reinstall ``microsoft-copilot-sdk``."""
+    import subprocess
+
+    calls: list[list[str]] = []
+    state = {"installed": False}
+
+    def _run(argv: list[str], *, check: bool = False, timeout: float | None = None):
+        calls.append(argv)
+        if "install" in argv:
+            state["installed"] = True
+        return subprocess.CompletedProcess(args=argv, returncode=0)
+
+    _set_sdk_version(monkeypatch, "2.0.15", "1.0.0")
+    monkeypatch.setattr(copilot_auth, "_is_uv_tool_install", lambda: False)
+    monkeypatch.setattr(extra_install, "_is_uv_tool_install", lambda: False)
+    monkeypatch.setattr(copilot_auth.shutil, "which", lambda name: "/usr/local/bin/uv")
+    monkeypatch.setattr(extra_install.shutil, "which", lambda name: "/usr/local/bin/uv")
+    monkeypatch.setattr(copilot_auth.subprocess, "run", _run)
+    monkeypatch.setattr(copilot_auth, "copilot_sdk_installed", lambda: state["installed"])
+
+    assert install_copilot_sdk() is True
+    assert calls == [
+        [
+            "uv",
+            "pip",
+            "uninstall",
+            "--python",
+            copilot_auth.sys.executable,
+            "github-copilot-sdk",
+        ],
+        [
+            "uv",
+            "pip",
+            "install",
+            "--reinstall-package",
+            "microsoft-copilot-sdk",
+            "--python",
+            extra_install.sys.executable,
+            "omnigent[copilot]",
+        ],
+        [copilot_auth.sys.executable, "-m", "copilot", "download-runtime"],
+    ]
+
+
+def test_install_copilot_sdk_reports_runtime_download_failure(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A failed runtime download surfaces an error and returns False."""
+    import subprocess
+
+    def _run(argv: list[str], *, check: bool = False, timeout: float | None = None):
+        rc = 1 if "download-runtime" in argv else 0
+        return subprocess.CompletedProcess(args=argv, returncode=rc)
+
+    _set_sdk_version(monkeypatch, None, None)
+    monkeypatch.setattr(extra_install, "_is_uv_tool_install", lambda: False)
+    monkeypatch.setattr(extra_install.shutil, "which", lambda name: None)
+    monkeypatch.setattr(copilot_auth.subprocess, "run", _run)
+    monkeypatch.setattr(copilot_auth, "copilot_sdk_installed", lambda: True)
+
+    assert install_copilot_sdk() is False
+    err = capsys.readouterr().err
+    assert "download-runtime" in err
+    assert "COPILOT_CLI_PATH" in err
 
 
 def test_install_copilot_sdk_false_on_spawn_failure(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -360,6 +540,7 @@ def test_install_copilot_sdk_false_on_spawn_failure(monkeypatch: pytest.MonkeyPa
     def _boom(*args: object, **kwargs: object) -> object:
         raise OSError("no pip")
 
+    _set_sdk_version(monkeypatch, None, None)
     monkeypatch.setattr(extra_install, "_is_uv_tool_install", lambda: False)
     monkeypatch.setattr(extra_install.shutil, "which", lambda name: None)
     monkeypatch.setattr(copilot_auth.subprocess, "run", _boom)

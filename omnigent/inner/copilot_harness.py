@@ -7,7 +7,7 @@ resolves ``"copilot"`` to this module via
 :data:`omnigent.runtime.harnesses._HARNESS_MODULES`.
 
 Wraps a :class:`omnigent.inner.copilot_executor.CopilotExecutor`, which drives
-a persistent GitHub Copilot SDK (``github-copilot-sdk``) session. Mirrors the
+a persistent Microsoft Copilot SDK (``microsoft-copilot-sdk``) session. Mirrors the
 cursor / antigravity wraps' env-var config flow.
 
 By default the session talks to GitHub's Copilot backend, authenticated by a
@@ -24,7 +24,7 @@ Env vars read at startup:
 - ``HARNESS_COPILOT_CWD``: working directory the session operates in.
   ``None`` falls back to ``os_env.cwd`` then the process cwd.
 - ``HARNESS_COPILOT_GITHUB_TOKEN``: GitHub token carrying Copilot access, used
-  as the SDK ``github_token``. ``None`` falls back to an inherited
+  as the SDK ``github.token``. ``None`` falls back to an inherited
   ``COPILOT_GITHUB_TOKEN`` / ``GH_TOKEN`` / ``GITHUB_TOKEN``, then the ``gh``
   CLI's stored login.
 - ``HARNESS_COPILOT_GITHUB_HOST``: GitHub Enterprise hostname (e.g.
@@ -54,7 +54,12 @@ from pathlib import Path
 
 from fastapi import FastAPI
 
-from omnigent.inner.copilot_executor import CopilotExecutor, CopilotGatewayConfig
+from omnigent.inner.copilot_executor import (
+    CopilotByokProviderConfig,
+    CopilotEntraConfig,
+    CopilotExecutor,
+    CopilotGatewayConfig,
+)
 from omnigent.inner.datamodel import OSEnvSpec
 from omnigent.inner.executor import Executor
 from omnigent.inner.os_env_serialization import resolve_harness_os_env
@@ -72,6 +77,15 @@ _ENV_BUNDLE_DIR = "HARNESS_COPILOT_BUNDLE_DIR"
 _ENV_AGENT_NAME = "HARNESS_COPILOT_AGENT_NAME"
 _ENV_GATEWAY = "HARNESS_COPILOT_GATEWAY"
 _ENV_GATEWAY_PROFILE = "HARNESS_COPILOT_DATABRICKS_PROFILE"
+_ENV_MCP_SERVERS = "HARNESS_COPILOT_MCP_SERVERS"
+_ENV_SKILL_DIRECTORIES = "HARNESS_COPILOT_SKILL_DIRECTORIES"
+_ENV_CUSTOM_AGENTS = "HARNESS_COPILOT_CUSTOM_AGENTS"
+_ENV_SELECTED_AGENT = "HARNESS_COPILOT_SELECTED_AGENT"
+_ENV_RESUME_SESSION_ID = "HARNESS_COPILOT_RESUME_SESSION_ID"
+_ENV_BYOK_PROVIDER = "HARNESS_COPILOT_BYOK_PROVIDER"
+_ENV_ENTRA_CLIENT_ID = "HARNESS_COPILOT_ENTRA_CLIENT_ID"
+_ENV_ENTRA_MATS_APP_NAME = "HARNESS_COPILOT_ENTRA_MATS_APP_NAME"
+_ENV_ENTRA_ONE_AUTH_APP_ID = "HARNESS_COPILOT_ENTRA_ONE_AUTH_APP_ID"
 
 
 def _resolve_os_env() -> OSEnvSpec:
@@ -145,17 +159,99 @@ def _resolve_gateway_config() -> CopilotGatewayConfig | None:
     )
 
 
+def _resolve_json_env(name: str, expected_type: type) -> object | None:
+    """Decode an optional JSON env var, warning and returning ``None`` if invalid."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    try:
+        decoded = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        _logger.warning("%s is not valid JSON (%s); ignoring", name, exc)
+        return None
+    if not isinstance(decoded, expected_type):
+        _logger.warning("%s must decode to %s; ignoring", name, expected_type.__name__)
+        return None
+    return decoded
+
+
+def _resolve_byok_provider_config() -> CopilotByokProviderConfig | None:
+    """Decode optional generic BYOK provider config from env."""
+    decoded = _resolve_json_env(_ENV_BYOK_PROVIDER, dict)
+    if not isinstance(decoded, dict):
+        return None
+    name = decoded.get("name")
+    ptype = decoded.get("type")
+    base_url = decoded.get("base_url")
+    if (
+        not isinstance(name, str)
+        or not name
+        or ptype not in ("openai", "anthropic", "azure", "google")
+        or not isinstance(base_url, str)
+        or not base_url
+    ):
+        _logger.warning("%s missing required name/type/base_url; ignoring", _ENV_BYOK_PROVIDER)
+        return None
+    wire_api = decoded.get("wire_api")
+    if wire_api not in (None, "completions", "responses"):
+        wire_api = None
+    azure = decoded.get("azure") if isinstance(decoded.get("azure"), dict) else None
+    headers = (
+        {str(k): str(v) for k, v in decoded["headers"].items()}
+        if isinstance(decoded.get("headers"), dict)
+        else None
+    )
+    return CopilotByokProviderConfig(
+        name=name,
+        type=ptype,
+        base_url=base_url,
+        api_key=decoded.get("api_key") if isinstance(decoded.get("api_key"), str) else None,
+        bearer_token=(
+            decoded.get("bearer_token") if isinstance(decoded.get("bearer_token"), str) else None
+        ),
+        wire_api=wire_api,
+        azure=azure,
+        headers=headers,
+    )
+
+
+def _resolve_entra_config() -> CopilotEntraConfig | None:
+    """Decode optional Entra ID / Foundry auth config from env."""
+    client_id = _env_value(_ENV_ENTRA_CLIENT_ID)
+    if not client_id:
+        return None
+    return CopilotEntraConfig(
+        client_id=client_id,
+        mats_app_name=_env_value(_ENV_ENTRA_MATS_APP_NAME),
+        one_auth_application_id=_env_value(_ENV_ENTRA_ONE_AUTH_APP_ID),
+    )
+
+
 def _build_copilot_executor() -> Executor:
     """Construct a :class:`CopilotExecutor` from env-var config.
 
     Called lazily by the :class:`ExecutorAdapter` on the first turn, so a
-    missing ``github-copilot-sdk`` install surfaces as a request-time error
+    missing ``microsoft-copilot-sdk`` install surfaces as a request-time error
     rather than an app-boot crash.
 
-    :raises ImportError: If the ``github-copilot-sdk`` package isn't installed.
+    :raises ImportError: If the ``microsoft-copilot-sdk`` package isn't installed.
     """
     bundle_dir_raw = os.environ.get(_ENV_BUNDLE_DIR, "").strip()
     bundle_dir = Path(bundle_dir_raw) if bundle_dir_raw else None
+    mcp_servers_raw = _resolve_json_env(_ENV_MCP_SERVERS, dict)
+    mcp_servers = mcp_servers_raw if isinstance(mcp_servers_raw, dict) else None
+    skill_dirs_raw = _resolve_json_env(_ENV_SKILL_DIRECTORIES, list)
+    skill_dirs = (
+        [s for s in skill_dirs_raw if isinstance(s, str) and s.strip()]
+        if isinstance(skill_dirs_raw, list)
+        else None
+    )
+    custom_agents_raw = _resolve_json_env(_ENV_CUSTOM_AGENTS, list)
+    custom_agents = (
+        [a for a in custom_agents_raw if isinstance(a, dict)]
+        if isinstance(custom_agents_raw, list)
+        else None
+    )
     return CopilotExecutor(
         cwd=os.environ.get(_ENV_CWD) or None,
         os_env=_resolve_os_env(),
@@ -166,6 +262,13 @@ def _build_copilot_executor() -> Executor:
         agent_name=os.environ.get(_ENV_AGENT_NAME, "").strip() or None,
         skills_filter=_resolve_skills_filter(),
         gateway=_resolve_gateway_config(),
+        byok_provider=_resolve_byok_provider_config(),
+        entra=_resolve_entra_config(),
+        mcp_servers=mcp_servers,
+        skill_directories=skill_dirs,
+        custom_agents=custom_agents,
+        selected_agent=_env_value(_ENV_SELECTED_AGENT),
+        resume_session_id=_env_value(_ENV_RESUME_SESSION_ID),
     )
 
 

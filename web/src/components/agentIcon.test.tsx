@@ -16,6 +16,7 @@ function stub(name: string) {
 
 vi.mock("@/components/icons/ClaudeIcon", () => ({ ClaudeIcon: stub("claude") }));
 vi.mock("@/components/icons/CodexIcon", () => ({ CodexIcon: stub("codex") }));
+vi.mock("@/components/icons/CopilotIcon", () => ({ CopilotIcon: stub("copilot") }));
 vi.mock("@/components/icons/CursorIcon", () => ({ CursorIcon: stub("cursor") }));
 vi.mock("@/components/icons/GenieIcon", () => ({ GenieIcon: stub("genie") }));
 vi.mock("@/components/icons/GooseIcon", () => ({ GooseIcon: stub("goose") }));
@@ -71,6 +72,8 @@ describe("iconForAgent", () => {
     { name: "antigravity-native-ui", harness: "antigravity-native", expected: "antigravity" },
     // The in-process Antigravity SDK harness shares the same glyph.
     { name: "x", harness: "antigravity", expected: "antigravity" },
+    { name: "x", harness: "copilot", expected: "copilot" },
+    { name: "x", harness: "github-copilot", expected: "copilot" },
     { name: "x", harness: "claude-sdk", expected: "claude" },
     // Genie has its own lamp mark, not Codex's.
     { name: "genie", harness: "genie", expected: "genie" },
