@@ -300,6 +300,9 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
         )
         if project is None:
             raise not_found()
+        # Open panels recheck access once: turning Factory off removes their tickets. Off
+        # the loop, since the hint takes the runtime's thread lock.
+        await asyncio.to_thread(factory.ticket_activity_hinted, project.id)
         if body.enabled and not had_lead:
             # The Lead is a role like the rest, so a fresh one gets its own agent.
             await asyncio.to_thread(mint_lead_agent, factory, project, caller.user_id)

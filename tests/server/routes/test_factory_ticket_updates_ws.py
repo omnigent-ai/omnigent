@@ -13,6 +13,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import omnigent.factory.ticket_updates as ticket_updates
+from omnigent.db.db_models import current_workspace_id
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketStore, TicketChange
 from omnigent.planes.routes import iter_effective_routes
@@ -459,3 +460,74 @@ def test_writes_no_ticket_listener_sees_still_reach_open_panels(
                 "project_id": project,
                 "ticket_id": ticket,
             }
+
+
+def _watching(client: Any, project: str, ticket: str) -> tuple[Any, dict[str, Any]]:
+    socket = client.websocket_connect("/v1/factory/updates", headers=AS_BOB).__enter__()
+    socket.send_json(
+        {
+            "type": "watch",
+            "session_ids": [],
+            "tickets": [{"project_id": project, "ticket_id": ticket}],
+        }
+    )
+    _recv_until(socket, {"snapshot"}, deadline=time.monotonic() + 15)
+    return socket, _next_ticket(socket)
+
+
+@pytest.mark.usefixtures("factory_fast_rescan")
+def test_a_received_hint_delivers_another_servers_write_without_a_rescan(
+    board: Any, db_uri: str
+) -> None:
+    # The deployment that forwards hints turns the rescan off; only the hint delivers.
+    app, client, project, ticket = board
+    _shares(db_uri, project, LEVEL_READ)
+    app.state.factory_updates_rescan_seconds = lambda: -1
+    seen: list[Any] = []
+    stop = app.state.factory.on_ticket_activity(seen.append)
+    socket, initial = _watching(client, project, ticket)
+    try:
+        _remote_comment(db_uri, project, ticket)
+        frame = _recv_until(
+            socket,
+            {"heartbeat", "ticket_activity"},
+            max_frames=30,
+            deadline=time.monotonic() + 5,
+        )
+        assert frame["type"] == "heartbeat"
+        app.state.factory.ticket_activity_received(current_workspace_id(), project, [ticket])
+        changed = _next_ticket(socket, deadline=time.monotonic() + 5)
+        assert changed == {**initial, "position": initial["position"] + 1}
+    finally:
+        socket.__exit__(None, None, None)
+        stop()
+    assert [hint.remote for hint in seen] == [True]
+
+
+@pytest.mark.usefixtures("factory_fast_rescan")
+@pytest.mark.parametrize("change", ["revoke_share", "factory_off"])
+def test_access_changes_remove_open_tickets_without_a_rescan(
+    board: Any, db_uri: str, change: str
+) -> None:
+    # Revocation used to reach an idle panel only through the rescan's access check.
+    app, client, project, ticket = board
+    _shares(db_uri, project, LEVEL_READ)
+    app.state.factory_updates_rescan_seconds = lambda: -1
+    socket, _initial = _watching(client, project, ticket)
+    try:
+        if change == "revoke_share":
+            response = client.delete(
+                f"/v1/projects/{project}/factory/shares/{BOB}", headers=AS_ALICE
+            )
+        else:
+            response = client.put(
+                f"/v1/projects/{project}/factory", json={"enabled": False}, headers=AS_ALICE
+            )
+        assert response.status_code < 300, response.text
+        assert _next_ticket(socket, deadline=time.monotonic() + 5) == {
+            "type": "ticket_removed",
+            "project_id": project,
+            "ticket_id": ticket,
+        }
+    finally:
+        socket.__exit__(None, None, None)
