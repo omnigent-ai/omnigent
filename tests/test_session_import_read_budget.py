@@ -112,6 +112,25 @@ class ReadBudgetTest(HomeTestCase):
                     "left out."
                 )
 
+    def test_a_budget_under_the_compaction_threshold_still_starts_at_the_summary(self) -> None:
+        # The compaction threshold stays at its production size, far above this transcript
+        # and its budget: the budgeted read still starts at the last summary.
+        turns = [
+            record
+            for n in range(40)
+            for record in (_claude_prompt(f"turn {n}"), _claude_answer(f"answer {n}"))
+        ]
+        summary = {
+            "type": "user",
+            "isCompactSummary": True,
+            "message": {"role": "user", "content": "final summary"},
+        }
+        path = self.claude([*turns, summary, _claude_prompt("after the summary")])
+        assert path.stat().st_size < local_module._IMPORT_COMPACT_TRIM_BYTES
+        session = self.load("claude", _CLAUDE_ID, 1024)
+        assert _texts(session) == ["final summary", "after the summary"]
+        assert session.trimmed is True
+
 
 class UnreadableTest(HomeTestCase):
     def test_a_budget_used_up_before_any_history_is_a_read_error_not_empty(self) -> None:

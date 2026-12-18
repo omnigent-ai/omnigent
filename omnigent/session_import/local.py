@@ -1292,10 +1292,11 @@ def load_claude_session(
 
     budgeted = not full_history and _over_read_budget(transcript_path)
     # Past the budget, a compacted transcript is read from its last summary, which the
-    # agent resumes from; the turns that compaction kept before the summary aren't read.
+    # agent resumes from, however small the budget; the turns that compaction kept before
+    # the summary aren't read.
     byte_offset = (
         _last_start_offset(transcript_path, _CLAUDE_SUMMARY_MARKER, _claude_summary_at)
-        if budgeted and _exceeds_compaction_trim_size(transcript_path)
+        if budgeted
         else 0
     )
     parsed = _read_claude_transcript(
