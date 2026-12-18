@@ -315,6 +315,8 @@ export interface ServerInfo {
   project_mute?: boolean;
   /** Project create accepts Factory intent and validates its runtime target. */
   factory_project_runtime_validation?: boolean;
+  /** Project permission modes inherit only on the project's resolved harness. */
+  factory_project_permission_modes?: boolean;
   /**
    * True when scheduled tasks accept ``session_mode`` and ``session_id``.
    * Older servers reject the fields, so the automation dialog hides its
@@ -674,6 +676,7 @@ export const FALLBACK_SERVER_INFO: ServerInfo = {
   session_mute: false,
   project_mute: false,
   factory_project_runtime_validation: false,
+  factory_project_permission_modes: false,
   scheduled_task_session_modes: false,
   session_create_permission_modes: false,
   session_create_workflow_id: false,
@@ -953,6 +956,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         session_mute: data.session_mute === true,
         project_mute: data.project_mute === true,
         factory_project_runtime_validation: data.factory_project_runtime_validation === true,
+        factory_project_permission_modes: data.factory_project_permission_modes === true,
         scheduled_task_session_modes: data.scheduled_task_session_modes === true,
         session_create_permission_modes: data.session_create_permission_modes === true,
         session_create_workflow_id: data.session_create_workflow_id === true,

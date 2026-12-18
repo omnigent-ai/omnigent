@@ -4349,12 +4349,13 @@ async def test_invalid_project_harness_refuses_lead_start(client_for: Any, db_ur
             "default",
             None,
         ),
-        (
+        pytest.param(
             {"harness": "codex-native", "permission_mode": "default"},
             {},
             "codex-native",
             None,
             None,
+            id="inherited-default-refused-before-dispatch",
         ),
         (
             {"harness": "claude-native", "permission_mode": "default"},
@@ -4394,6 +4395,14 @@ async def test_invalid_project_harness_refuses_lead_start(client_for: Any, db_ur
             "deferred-project-agent",
             id="deferred-project-agent",
         ),
+        pytest.param(
+            {"agent_id": PROJECT_AGENT_ID, "permission_mode": "plan"},
+            {},
+            "claude-native",
+            "plan",
+            "cold-project-agent",
+            id="cold-project-agent",
+        ),
     ],
 )
 async def test_role_launch_matches_displayed_permission_mode(
@@ -4409,6 +4418,10 @@ async def test_role_launch_matches_displayed_permission_mode(
     from unittest.mock import patch
 
     agent_id = NATIVE_AGENT_ID
+    if comparison == "cold-project-agent":
+        monkeypatch.setitem(
+            AGENT_SPECS, PROJECT_AGENT_ID, ("custom-project-agent", "harness: claude-native")
+        )
     if comparison in {"host-default", "deferred-project-agent"}:
         agent_id = IDENTITY_AGENT_ID
         monkeypatch.setitem(AGENT_SPECS, agent_id, ("role-agent", f"harness: {harness}"))
@@ -4446,9 +4459,18 @@ async def test_role_launch_matches_displayed_permission_mode(
         agent_id=agent_id,
         session_overrides=overrides,
     )
-    app.state.factory.agent_cache.load_spec(agent_id, f"{agent_id}/bundle")
+    cache = app.state.factory.agent_cache
+    cache.load_spec(agent_id, f"{agent_id}/bundle")
+    if comparison == "cold-project-agent":
+        assert cache.peek_spec(PROJECT_AGENT_ID, f"{PROJECT_AGENT_ID}/bundle") is None
     role = f"/v1/projects/{project_id}/identities/{identity_id}"
-    view = (await client.get(role, headers=HEADERS)).json()
+    with patch.object(cache, "load_spec", wraps=cache.load_spec) as load_spec:
+        view = (await client.get(role, headers=HEADERS)).json()
+    if comparison == "cold-project-agent":
+        assert view["effective_permission_mode"] == expected
+        assert sum(call.args[0] == PROJECT_AGENT_ID for call in load_spec.call_args_list) == 1
+    if "permission_mode" not in project:
+        assert load_spec.call_count == 0
     if not comparison:
         assert view["saved_permission_mode"] == overrides.get("permission_mode")
         assert view["effective_harness"] == harness
@@ -4481,17 +4503,10 @@ async def test_role_launch_matches_displayed_permission_mode(
         started = await _start(client, project_id, identity_id)
     if expected is not None:
         assert started.status_code == 200, started.text
-    request = create.call_args.args[0]
-    if (
-        not comparison
-        and harness != project.get("harness", "claude-native")
-        and "permission_mode" not in overrides
-    ):
-        assert "permission_mode" not in request.fields
-        assert not request.inherits_project_mode
     if expected is None:
         assert started.status_code == 400, started.text
         assert started.json()["error"]["code"] == "invalid_input"
+        assert create.call_count == 0
         # A direct request can switch away from that project harness.
         switched = await client.post(
             "/v1/sessions",
@@ -4507,6 +4522,14 @@ async def test_role_launch_matches_displayed_permission_mode(
         assert session is not None
         assert session.terminal_launch_args == PERMISSION_LAUNCH_ARGS["claude-native"]["auto"]
         return
+    request = create.call_args.args[0]
+    if (
+        not comparison
+        and harness != project.get("harness", "claude-native")
+        and "permission_mode" not in overrides
+    ):
+        assert "permission_mode" not in request.fields
+        assert not request.inherits_project_mode
     assert started.status_code == 200, started.text
     if comparison:
         assert checked_starts[-1].inherits_project_mode == (
@@ -4514,9 +4537,14 @@ async def test_role_launch_matches_displayed_permission_mode(
         )
         assert view["saved_permission_mode"] is None
         assert view["effective_harness"] == harness
-        assert view["effective_permission_mode"] == expected
-        if comparison == "host-default":
+        if comparison == "unreadable-project-default":
+            assert view["effective_permission_mode"] is None
+            assert view["project_permission_mode_unknown"] is True
+        else:
+            assert view["effective_permission_mode"] == expected
+        if comparison in {"host-default", "cold-project-agent"}:
             listing = await client.get(f"/v1/projects/{project_id}/identities", headers=HEADERS)
+            assert listing.json()["project_harness"] == harness
             [listed] = [item for item in listing.json()["data"] if item["id"] == identity_id]
             assert listed["effective_harness"] == harness
             assert listed["effective_permission_mode"] == expected
@@ -4549,7 +4577,20 @@ async def test_role_launch_matches_displayed_permission_mode(
             ]
             assert len(project_agent_reads) == 1, project_agent_reads
         else:
-            assert checked_starts[-1].inherits_project_mode == (comparison == "host-default")
+            assert checked_starts[-1].inherits_project_mode == (
+                comparison in {"host-default", "cold-project-agent"}
+            )
+        if comparison == "host-default":
+            identities = SqlAlchemyProjectIdentityStore(db_uri)
+            for item in identities.list_identities(project_id).items:
+                identities.update_identity(
+                    project_id,
+                    item.id,
+                    actor_user_id=ALICE,
+                    session_overrides={**item.session_overrides, "permission_mode": "read-only"},
+                )
+            listing = await client.get(f"/v1/projects/{project_id}/identities", headers=HEADERS)
+            assert listing.json()["project_harness"] == harness
 
 
 async def _project_without_agents(

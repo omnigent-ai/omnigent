@@ -26,6 +26,7 @@ const { factoryEnabledMock, serverInfoMock } = vi.hoisted(() => ({
       managed_sandboxes_enabled: false,
       sandbox_provider: null,
       features: { factory: true },
+      factory_project_permission_modes: true as boolean | undefined,
     },
   },
 }));
@@ -142,6 +143,7 @@ beforeEach(() => {
     managed_sandboxes_enabled: false,
     sandbox_provider: null,
     features: { factory: true },
+    factory_project_permission_modes: true,
   };
   getProjectMock.mockReset();
   updateMock.mockReset();
@@ -469,6 +471,7 @@ describe("ProjectSettingsDialog", () => {
       managed_sandboxes_enabled: false,
       sandbox_provider: null,
       features: { factory: false },
+      factory_project_permission_modes: true,
     };
     getProjectMock.mockResolvedValue({
       id: "p_1",
@@ -792,12 +795,19 @@ describe("ProjectSettingsDialog", () => {
     );
   });
 
-  it("preserves opaque mode settings when Factory is off", async () => {
+  it.each([
+    ["Factory is off", false, true],
+    ["server support is absent", true, undefined],
+  ])("preserves opaque mode settings when %s", async (_, factory, capability) => {
+    factoryEnabledMock.value = factory;
+    serverInfoMock.value.factory_project_permission_modes = capability;
     availableAgentsMock.mockReturnValue({ data: [claudeAgent()] });
     const config = { agent_id: "ag_claude", permission_mode: "plan" };
     getProjectMock.mockResolvedValue({ id: "p_1", name: "Work", config });
     renderDialog();
-    fireEvent.click(await screen.findByRole("button", { name: "Clear" }));
+    const clear = await screen.findByRole("button", { name: "Clear" });
+    expect(screen.queryByTestId("project-settings-permission-mode")).toBeNull();
+    fireEvent.click(clear);
     expect(screen.queryByTestId("project-settings-permission-mode")).toBeNull();
     fireEvent.click(screen.getByTestId("project-settings-save"));
     await waitFor(() =>

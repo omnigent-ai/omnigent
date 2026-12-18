@@ -373,12 +373,14 @@ export function ProjectSettingsDialog({
   const selectedAgent = agentList.find((a) => a.id === agentId) ?? null;
   const defaultHarness =
     stored?.harness || nativeCodingAgentForAvailableAgent(selectedAgent)?.harness;
-  const permissionModes = factoryEnabled ? identityPermissionModes(defaultHarness) : [];
+  const supportsProjectModes =
+    factoryEnabled && info !== "loading" && info.factory_project_permission_modes === true;
+  const permissionModes = supportsProjectModes ? identityPermissionModes(defaultHarness) : [];
   // A last-start agent can make the saved mode unavailable without editing it.
   const modeUnavailable =
     permissionMode !== NONE && !permissionModes.some(({ value }) => value === permissionMode);
   const savedMode = stored?.permission_mode ?? NONE;
-  const modeEdited = factoryEnabled && permissionMode !== savedMode;
+  const modeEdited = supportsProjectModes && permissionMode !== savedMode;
   const agentLabel = selectedAgent ? selectedAgent.display_name : "No default";
   // Like the composer, fall back to the stored agent when the last start's agent
   // no longer exists, while the field still holds it.

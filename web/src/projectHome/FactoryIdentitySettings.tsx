@@ -132,6 +132,7 @@ type IdentityPermissionView = Pick<
   | "saved_permission_mode"
   | "effective_harness"
   | "effective_permission_mode"
+  | "project_permission_mode_unknown"
   | "available_permission_modes"
 >;
 
@@ -146,6 +147,7 @@ export function IdentitySessionSettings({
   agentSelectionSupported,
   ownerSet,
   permission: savedPermission,
+  projectHarness,
   owner,
   canEdit,
   className,
@@ -159,6 +161,7 @@ export function IdentitySessionSettings({
   agentSelectionSupported: boolean;
   ownerSet?: string[];
   permission?: IdentityPermissionView;
+  projectHarness?: string | null;
   owner: boolean;
   canEdit: boolean;
   className?: string;
@@ -196,7 +199,12 @@ export function IdentitySessionSettings({
       {permission?.effective_harness !== undefined && (
         <div className="text-muted-foreground">
           <p>Harness: {permission.effective_harness ?? "Unavailable"}</p>
-          <p>Effective permission mode: {permission.effective_permission_mode ?? "Unavailable"}</p>
+          <p>
+            Effective permission mode:{" "}
+            {permission.project_permission_mode_unknown
+              ? "Unknown"
+              : (permission.effective_permission_mode ?? "Unavailable")}
+          </p>
           {!owner && (
             <p>Available modes: {permission.available_permission_modes?.join(", ") || "None"}</p>
           )}
@@ -243,6 +251,7 @@ export function IdentitySessionSettings({
       {owner && (
         <OwnerSettings
           permission={permission}
+          projectHarness={projectHarness}
           projectId={projectId}
           overrides={overrides}
           agentId={agentId}
@@ -362,6 +371,7 @@ function PermissionReadOnly({ saved }: { saved: string | null }) {
 /** The owner's own keys: the agent and its permission mode, and any others set. */
 function OwnerSettings({
   permission,
+  projectHarness,
   projectId,
   overrides,
   onChange,
@@ -371,6 +381,7 @@ function OwnerSettings({
   canEdit,
 }: {
   permission?: IdentityPermissionView;
+  projectHarness?: string | null;
   projectId: string;
   overrides: SessionOverrides;
   onChange: (next: SessionOverrides) => void;
@@ -396,6 +407,7 @@ function OwnerSettings({
     canonicalNativeHarness(
       (typeof overrides.harness === "string" ? overrides.harness : projectConfig?.harness) ||
         harnessOf(id) ||
+        (!id ? projectHarness : "") ||
         "",
     );
   const harness = permission?.effective_harness ?? effectiveHarness(agentId);
@@ -403,11 +415,10 @@ function OwnerSettings({
     ({ value }) => permission?.available_permission_modes?.includes(value) ?? true,
   );
   const mode = typeof overrides.permission_mode === "string" ? overrides.permission_mode : "";
-  const projectHarness = canonicalNativeHarness(
-    projectConfig?.harness || harnessOf(projectConfig?.agent_id || "") || "",
-  );
   const projectModeFor = (target: string) =>
-    target && target === projectHarness ? projectConfig?.permission_mode : undefined;
+    target && target === canonicalNativeHarness(projectHarness ?? "")
+      ? projectConfig?.permission_mode
+      : undefined;
   const needsExplicitMode = (target: string) =>
     !projectModeFor(target) && (target === "cursor-native" || target === "devin-native");
   const inherited = modes.find((option) => option.value === projectModeFor(harness));
@@ -419,8 +430,10 @@ function OwnerSettings({
           value: INHERIT,
           label: inherited
             ? `Project default · ${inherited.label}`
-            : projectConfig?.permission_mode && harness !== projectHarness
-              ? "Agent / harness default"
+            : projectConfig?.permission_mode
+              ? projectHarness == null
+                ? "Project default · Unknown"
+                : "Agent / harness default"
               : "Project / agent default",
         },
         ...modes,

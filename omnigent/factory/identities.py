@@ -21,6 +21,7 @@ from __future__ import annotations
 import logging
 import uuid
 from collections.abc import Mapping, Sequence
+from functools import cached_property
 from typing import Any
 
 from fastapi import HTTPException, Request
@@ -149,7 +150,6 @@ class RoleAgents:
             if (
                 self.project.config.get("permission_mode") is not None
                 and self.project.config.get("harness") is None
-                and any("permission_mode" not in item.session_overrides for item in identities)
             ):
                 host_id = self._launch_settings({}).get("host_id")
                 if isinstance(host_id, str) and (parsed := parse_id(host_id)):
@@ -418,9 +418,22 @@ class RoleAgents:
         """Apply and validate the project mode only on a concrete matching harness."""
         if harness is None or harness != self.project_harness(memory_only=False):
             return {}
+        role_create_permission_args(
+            harness, self.project.config["permission_mode"], inherited=True
+        )
         return identity_create_fields(
             {"permission_mode": self.project.config["permission_mode"]}, explicit=()
         )
+
+    @cached_property
+    def view_project_harness(self) -> str | None:
+        """Resolve at most one project spec per view, only when a mode needs it."""
+        if self.project.config.get("permission_mode") is None:
+            return None
+        try:
+            return self.project_harness(memory_only=False)
+        except OmnigentError:
+            return None
 
     def permission_view(self, identity: ProjectIdentity, *, owner: bool) -> dict[str, Any]:
         """Keep the saved choice visible even when the next start cannot be resolved."""
@@ -433,8 +446,16 @@ class RoleAgents:
         }
         unknown = view.copy()
         try:
-            settings = self._launch_settings(identity.session_overrides)
             self.prefetch_for_mode(identity)
+            project_harness = self.view_project_harness
+            if (
+                saved is None
+                and self.project.config.get("permission_mode") is not None
+                and project_harness is None
+            ):
+                view["project_permission_mode_unknown"] = True
+                unknown = view.copy()
+            settings = self._launch_settings(identity.session_overrides)
             explicit, automatic = split_agent_reference(
                 self.project, identity.id, identity.agent_id
             )
@@ -470,12 +491,11 @@ class RoleAgents:
             if spec is None:
                 return view
             mode = settings.get("permission_mode")
-            if (
-                saved is None
-                and mode is not None
-                and harness != self.project_harness(memory_only=True)
-            ):
-                mode = None
+            if saved is None and mode is not None:
+                if project_harness is None:
+                    return view
+                if harness != project_harness:
+                    mode = None
             if mode is not None:
                 if not isinstance(mode, str):
                     return view
@@ -668,8 +688,10 @@ def list_identities(
     )
     router_id = router_identity(factory, project, all_identities)
     settings = factory_settings(project.config)
+    project_harness = agents.view_project_harness
     return {
         "object": "list",
+        "project_harness": project_harness,
         "data": [
             {
                 **identity_view(
