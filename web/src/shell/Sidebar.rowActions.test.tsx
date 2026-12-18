@@ -566,22 +566,22 @@ describe("quick pin/unpin hover button", () => {
     );
   });
 
-  it("keeps the hover-faded row controls inert on desktop", () => {
+  it("keeps the hover-faded row controls inert only where a finger can land", () => {
     // Opacity alone leaves a faded control tappable (a touchscreen laptop's
-    // finger lands on the invisible kebab ahead of the row), so the control
-    // cluster is pointer-events-none under the same `md` gate that fades it,
-    // and comes back with the same hover / focus / open-menu reveals.
+    // finger lands on the invisible kebab ahead of the row), so with a coarse
+    // pointer the cluster is pointer-events-none under the `md` gate that fades
+    // it, and comes back with the same hover / focus / open-menu reveals.
     renderSidebar();
 
     const cluster = screen.getByTestId("conversation-row-controls");
     expect(cluster).toHaveClass(
-      "md:pointer-events-none",
-      "md:group-hover:pointer-events-auto",
-      "md:group-has-[:focus-visible]:pointer-events-auto",
-      "md:group-has-[[data-testid=conversation-actions][aria-expanded=true]]:pointer-events-auto",
+      "md:any-pointer-coarse:pointer-events-none",
+      "md:any-pointer-coarse:group-hover:pointer-events-auto",
+      "md:any-pointer-coarse:group-has-[:focus-visible]:pointer-events-auto",
+      "md:any-pointer-coarse:group-has-[[data-testid=conversation-actions][aria-expanded=true]]:pointer-events-auto",
     );
-    // Below md the controls are hidden outright, so nothing there is inert.
-    expect(cluster).not.toHaveClass("pointer-events-none");
+    // A mouse-only desktop keeps the faded controls hit-testable.
+    expect(cluster).not.toHaveClass("md:pointer-events-none");
   });
 
   it("hides the Projects list-actions kebab when there are no projects", () => {
