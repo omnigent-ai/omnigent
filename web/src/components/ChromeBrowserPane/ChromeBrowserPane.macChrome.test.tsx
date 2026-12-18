@@ -346,6 +346,23 @@ describe("ChromeBrowserPane on the desktop's Mac Chrome", () => {
     expect(consent).toHaveBeenCalledWith("conv_1", "ask", { again: true });
   });
 
+  it("says so when asking again is turned down, as within a moment of a Don't Allow", async () => {
+    consent.mockImplementation(async () => false);
+    chooses({ kind: "mac" });
+    await hostHasNoChrome();
+    await goLive(FakeSocket.mac[0]);
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Browser menu" }));
+    await user.click(
+      await screen.findByRole("menuitem", { name: "Let this session's agent use this Chrome…" }),
+    );
+    expect(
+      await screen.findByText(
+        "This session's agent still can't use your Mac's Chrome. Try again in a moment.",
+      ),
+    ).toBeVisible();
+  });
+
   it("offers the server's sites to copy from the user's Chrome", async () => {
     chooses({ kind: "mac" });
     await hostHasNoChrome();
