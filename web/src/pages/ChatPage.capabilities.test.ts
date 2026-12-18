@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from "vitest";
 import {
   effortAfterModelChange,
@@ -157,6 +158,13 @@ describe("shouldShowModelPicker", () => {
     const catalog = [{ id: "gpt-5.4" }, { id: "claude-fable-5" }];
     expect(shouldShowModelPicker({ labels: {}, harness: "acp" }, catalog)).toBe(true);
     expect(modelPickerKindForConv({ labels: {}, harness: "acp" }, catalog)).toBe("acp");
+  });
+
+  it("shows the picker for builtin ACP rows the harness catalog marks as ACP", () => {
+    const catalog = [{ id: "model-a" }, { id: "model-b" }];
+    const conv = { labels: {}, harness: "jcode" };
+    expect(modelPickerKindForConv(conv, catalog, new Set(["jcode"]))).toBe("acp");
+    expect(modelPickerKindForConv(conv, catalog)).toBeNull();
   });
 
   it("hides the ACP picker until there are models to choose between", () => {

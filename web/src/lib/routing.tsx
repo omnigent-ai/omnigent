@@ -31,6 +31,8 @@ import {
   forwardRef,
   useCallback,
   useContext,
+  useLayoutEffect,
+  useMemo,
   useRef,
 } from "react";
 import {
@@ -40,6 +42,7 @@ import {
   type To,
   useLocation as useRRLocation,
   useNavigate as useRRNavigate,
+  useNavigationType as useRRNavigationType,
   useParams as useRRParams,
   useSearchParams as useRRSearchParams,
 } from "react-router-dom";
@@ -63,6 +66,7 @@ export interface RoutingApi {
   useParams: typeof useRRParams;
   useSearchParams: typeof useRRSearchParams;
   useLocation: typeof useRRLocation;
+  useNavigationType: typeof useRRNavigationType;
   Link: ComponentType<OmnigentLinkProps & RefAttributes<HTMLAnchorElement>>;
   Outlet: typeof RROutlet;
   /**
@@ -98,6 +102,7 @@ export const reactRouterRouting: RoutingApi = {
   useParams: useRRParams,
   useSearchParams: useRRSearchParams,
   useLocation: useRRLocation,
+  useNavigationType: useRRNavigationType,
   Link: StandaloneLink,
   Outlet: RROutlet,
   rebasePath: (path) => path,
@@ -190,6 +195,25 @@ function useRouting(): RoutingApi {
   return useContext(RoutingContext) ?? reactRouterRouting;
 }
 
+/** Share event navigation among consumers in the same route scope. */
+export function ScopedStableNavigation({ children }: { children: ReactNode }) {
+  const routing = useRouting();
+  const navigate = routing.useNavigate();
+  const committedNavigate = useRef(navigate);
+  useLayoutEffect(() => {
+    committedNavigate.current = navigate;
+  }, [navigate]);
+  const stableNavigate = useCallback((to: To | number, options?: NavigateOptions) => {
+    if (typeof to === "number") return committedNavigate.current(to);
+    return committedNavigate.current(to, options);
+  }, []);
+  const value = useMemo(
+    () => ({ ...routing, useNavigate: () => stableNavigate }),
+    [routing, stableNavigate],
+  );
+  return <RoutingProvider value={value}>{children}</RoutingProvider>;
+}
+
 export const useNavigate: typeof useRRNavigate = () => useRouting().useNavigate();
 
 export function useParams<
@@ -202,6 +226,18 @@ export const useSearchParams: typeof useRRSearchParams = (defaultInit) =>
   useRouting().useSearchParams(defaultInit);
 
 export const useLocation: typeof useRRLocation = () => useRouting().useLocation();
+export const useNavigationType: typeof useRRNavigationType = () => useRouting().useNavigationType();
+
+/** Replace this page's query without host navigation, which may reload the app. */
+export function useReplaceSearchParams() {
+  const navigate = useRRNavigate();
+  const { hash, state } = useRRLocation();
+  return useCallback(
+    (params: URLSearchParams) =>
+      navigate({ search: params.toString(), hash }, { replace: true, state }),
+    [navigate, hash, state],
+  );
+}
 
 /**
  * The active `rebasePath` primitive. Identity standalone; prepends `basename`

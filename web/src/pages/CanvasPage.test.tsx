@@ -5,6 +5,7 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type * as xyflow from "@xyflow/react";
+import type { CreatedProject } from "@/shell/NewProjectButton";
 import { MemoryRouter, Route, Routes, useLocation, useMatch, useNavigate } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ReactNode } from "react";
@@ -86,10 +87,27 @@ vi.mock("@/hooks/useConversations", async (importActual) => ({
 vi.mock("@/canvas/canvasSessions", () => ({ useCanvasSessions: vi.fn() }));
 vi.mock("@/hooks/useViewerId", () => ({ useViewerId: () => viewerIdRef.current }));
 vi.mock("@/shell/NewProjectButton", () => ({
-  NewProjectButton: ({ onCreated }: { onCreated: (name: string) => void }) => (
-    <button type="button" onClick={() => onCreated("Release")}>
-      New project
-    </button>
+  NewProjectButton: ({
+    onCreated,
+  }: {
+    onCreated: (name: string, created: CreatedProject) => void;
+  }) => (
+    <>
+      <button
+        type="button"
+        onClick={() => onCreated("Release", { id: "proj_release", factory: false })}
+      >
+        New project
+      </button>
+      <button
+        type="button"
+        onClick={() =>
+          onCreated("Release", { id: "proj_release", factory: true, leadSessionId: "conv_lead" })
+        }
+      >
+        New Factory project
+      </button>
+    </>
   ),
 }));
 
@@ -773,6 +791,12 @@ describe("CanvasPage", () => {
     );
     renderPage();
     expect(readCanvasLayout(null).positions).toEqual({ conv_1: { x: 7, y: 7 } });
+  });
+
+  it("opens the Lead chat for a Factory project created from the tab strip", () => {
+    renderPage();
+    fireEvent.click(screen.getByRole("button", { name: "New Factory project" }));
+    expect(screen.getByTestId("location")).toHaveTextContent("/c/conv_lead");
   });
 
   it("selects a project created from the tab strip once the list includes it", () => {
