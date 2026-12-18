@@ -342,7 +342,6 @@ import { ComposerGitStatusSource } from "@/components/composer/ComposerGitStatus
 import type { ComposerGitStatus } from "@/hooks/useComposerGitStatus";
 import { composerContextFromLabels } from "@/lib/composerContextAdapters";
 import { formatStatusModelLabel, formatModelEffortStatusLabel } from "@/lib/composerModelLabel";
-import { useFactoryUpdatesProject } from "@/projectHome/useTicketActivityPush";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { RewindPicker } from "@/components/RewindPicker";
 import { isFeatureEnabled, type ServerInfo } from "@/lib/capabilities";
@@ -1278,7 +1277,6 @@ export function ChatPage() {
 
   const newSessionProjectId =
     activeConv?.project_id !== undefined ? activeConv.project_id : activeSession?.projectId;
-  useFactoryUpdatesProject(newSessionProjectId);
   const newSessionProjectLabel = (activeConv?.labels ?? activeSession?.labels)?.[PROJECT_LABEL_KEY];
   const openNewSession = useCallback(async () => {
     try {

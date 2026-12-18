@@ -80,6 +80,7 @@ export const HEARTBEAT_WATCHDOG_MS = 70_000;
 // The server closes a rate-limited socket with 1013, try again later.
 const RATE_LIMITED_CLOSE_CODE = 1013;
 const PROJECT_MOVED_CLOSE_CODE = 4411;
+const MAX_REFUSED_PROJECT_OPENS = 3;
 const FACTORY_UPDATES_PATH = "/v1/factory/updates";
 let factoryProjectId: string | null = null;
 
@@ -142,6 +143,7 @@ export class SessionUpdatesSocket implements UpdatesTransport {
   private connected = false;
   private failedAttempts = 0;
   private retriedMove = false;
+  private refusedProjectOpens = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   // When the pending reconnect was scheduled, and when it is due.
   private reconnectScheduledAt = 0;
@@ -175,12 +177,8 @@ export class SessionUpdatesSocket implements UpdatesTransport {
   /** Open the connection (idempotent). */
   start(): void {
     if (this.started) return;
-    if (this.path === FACTORY_UPDATES_PATH) {
-      const info = getCachedServerInfo();
-      if (info?.factory_project_updates) {
-        if (factoryProjectId === null) return;
-      } else if (info?.ticket_activity_push !== true) return;
-    }
+    if (this.path === FACTORY_UPDATES_PATH && getCachedServerInfo()?.ticket_activity_push !== true)
+      return;
     this.started = true;
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", this.onVisibilityChange);
@@ -194,6 +192,7 @@ export class SessionUpdatesSocket implements UpdatesTransport {
   stop(): void {
     this.started = false;
     this.retriedMove = false;
+    this.refusedProjectOpens = 0;
     // A later start() ramps from the base again instead of inheriting a
     // saturated delay from an outage that may be long over.
     this.failedAttempts = 0;
@@ -313,16 +312,19 @@ export class SessionUpdatesSocket implements UpdatesTransport {
    * Reconnect right away when the routing key changed since this connection
    * opened (the modal host resolves after the socket may already be up), so the
    * stream lands on the replica that receives the user's discovery events.
-   * A no-op when stopped, between connections, or when the key is unchanged.
+   * A pending retry picks up the new route. A refused project has no retry pending.
    */
   refreshRouting(): void {
-    const ws = this.ws;
-    if (!this.started || ws === null || this.connectedUrl === buildUpdatesUrl(this.path)) return;
+    if (!this.started || this.connectedUrl === buildUpdatesUrl(this.path)) return;
+    this.refusedProjectOpens = 0;
+    this.retriedMove = false;
+    if (this.reconnectTimer !== null) return;
     this.stop();
     this.start();
   }
 
   private connect(): void {
+    this.openedAt = null;
     let ws: WebSocket;
     try {
       this.connectedUrl = buildUpdatesUrl(this.path);
@@ -335,12 +337,12 @@ export class SessionUpdatesSocket implements UpdatesTransport {
       return;
     }
     this.ws = ws;
-    this.openedAt = null;
     // A new connection starts with the server watching nothing.
     this.unansweredWatches = [];
     this.serverWatched = new Set();
     ws.onopen = () => {
       this.openedAt = Date.now();
+      this.refusedProjectOpens = 0;
       this.setConnected(true);
       // Start the silence watchdog: from here we expect at least a
       // heartbeat within the window or we treat the link as dead.
@@ -485,6 +487,11 @@ export class SessionUpdatesSocket implements UpdatesTransport {
    */
   private scheduleReconnect(afterHealthyConnection = false): void {
     if (!this.started || this.reconnectTimer !== null) return;
+    if (this.path === FACTORY_UPDATES_PATH && factoryProjectId !== null && this.openedAt === null) {
+      // A rejected upgrade has no HTTP status in the browser. Leave polling in charge.
+      this.refusedProjectOpens += 1;
+      if (this.refusedProjectOpens >= MAX_REFUSED_PROJECT_OPENS) return;
+    }
     this.failedAttempts += 1;
     const hidden = !afterHealthyConnection && isPageHidden();
     this.hiddenRetryPending = hidden;
@@ -610,14 +617,10 @@ export const factoryUpdatesSocket = new SharedSessionUpdates(
 
 /** Move both the transport and its tab-sharing group to the displayed project. */
 export function setFactoryUpdatesProject(projectId: string | null): void {
-  if (factoryProjectId === projectId) return;
-  factoryProjectId = projectId;
-  if (projectId === null) {
-    factoryUpdatesSocket.stop();
-    return;
-  }
+  const route = getCachedServerInfo()?.factory_project_updates ? projectId : null;
+  if (factoryProjectId === route) return;
+  factoryProjectId = route;
   factoryUpdatesSocket.refreshRouting();
-  factoryUpdatesSocket.start();
 }
 
 /**
