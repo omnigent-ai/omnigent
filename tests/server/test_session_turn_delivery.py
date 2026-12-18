@@ -30,6 +30,7 @@ from omnigent.server.accounts_store import SqlAlchemyAccountStore
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.host_registry import HostRegistry
+from omnigent.server.managed_hosts import REQUESTED_HOST_ID_LABEL_KEY
 from omnigent.server.permissions import project_session_levels
 from omnigent.server.schemas import SessionEventInput
 from omnigent.server.startup_inputs import (
@@ -693,6 +694,9 @@ async def test_a_turn_to_an_asleep_role_wakes_it_once_and_is_delivered_after_it_
         host_id="e" * 32,
         workspace="/workspace",
     )
+    conversations.set_labels(session.id, {REQUESTED_HOST_ID_LABEL_KEY: "e" * 32})
+    # A projection without labels, as stuck-tool notices deliver it.
+    projected = conversations.get_conversation(session.id, label_keys=())
     inputs = ManagedStartupInputs(conversations, HostRegistry())
     sent: list[str] = []
 
@@ -710,10 +714,12 @@ async def test_a_turn_to_an_asleep_role_wakes_it_once_and_is_delivered_after_it_
     )
     connected = asyncio.Event()
     wakes: list[str] = []
+    wake_labels: list[dict[str, str]] = []
 
     async def wake(**kwargs: Any) -> tuple[object, Any]:
         # The sandbox provider's resume stands in for the runner start; it finishes once connected.
         wakes.append(kwargs["session_id"])
+        wake_labels.append(kwargs["conv"].labels)
         await connected.wait()
         return object(), kwargs["conv"]
 
@@ -721,10 +727,12 @@ async def test_a_turn_to_an_asleep_role_wakes_it_once_and_is_delivered_after_it_
     turn = "a" * 32
     try:
         assert (
-            await deliver_turn(asleep, inputs, session, "Asleep", user_id=None, stable_id=turn)
+            await deliver_turn(asleep, inputs, projected, "Asleep", user_id=None, stable_id=turn)
             is None
         )
         await poll_until_async(lambda: wakes == [session.id], timeout_s=DELIVERY_TIMEOUT_S)
+        # The wake reads the stored row, so the requested-host label reaches recovery.
+        assert wake_labels[0].get(REQUESTED_HOST_ID_LABEL_KEY) == "e" * 32
         # A retry while the wake runs holds the turn again without a second wake or a second save.
         assert (
             await deliver_turn(asleep, inputs, session, "Asleep", user_id=None, stable_id=turn)

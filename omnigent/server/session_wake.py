@@ -62,21 +62,31 @@ def start_session_wake(
 
         started = False
         try:
+            # A delivery's conversation may be a projection without routing labels.
+            current = await asyncio.to_thread(conversation_store.get_conversation, conv.id)
+            if current is None or current.archived:
+                return  # Nothing to wake, and not a failed start.
             host_registry = getattr(app_state, "host_registry", None)
             host_conn = (
-                host_registry.get(conv.host_id)
-                if host_registry is not None and conv.host_id is not None
+                host_registry.get(current.host_id)
+                if host_registry is not None and current.host_id is not None
                 else None
             )
-            if host_registry is not None and host_conn is not None and conv.runner_id is not None:
+            if (
+                host_registry is not None
+                and host_conn is not None
+                and current.runner_id is not None
+            ):
                 # Relaunch only a runner its host says is gone. One that's alive, signing in,
                 # or not reported on may still be coming, and is never replaced.
-                status = await _query_host_runner_status(host_conn, host_registry, conv.runner_id)
+                status = await _query_host_runner_status(
+                    host_conn, host_registry, current.runner_id
+                )
                 if status not in ("dead", "unknown"):
                     return
             runner_client, _ = await ensure_runner_connected(
                 session_id=conv.id,
-                conv=conv,
+                conv=current,
                 app_state=app_state,
                 conversation_store=conversation_store,
                 runner_router=runner_router,
