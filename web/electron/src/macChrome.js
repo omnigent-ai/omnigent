@@ -9,7 +9,7 @@
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { createHash } = require("node:crypto");
+const { createHash, randomBytes } = require("node:crypto");
 const { spawn } = require("node:child_process");
 const { CdpConnection, createPipeTransport } = require("./macChromeCdp");
 
@@ -31,6 +31,8 @@ const PROFILE_DIRECTORY_RE = /^(Default|Profile [1-9][0-9]{0,3})$/;
 // agent's request holds never see, don't run. Best-effort: it's a preference, which a
 // policy or the user can turn back on; the agent's watch stays the boundary.
 const NETWORK_PREDICTION_NEVER = 2;
+// Chrome's per-site Local Network Access grants, as Preferences content settings.
+const LOCAL_NETWORK_GRANTS = ["local_network", "loopback_network", "local_network_access"];
 const DEFAULT_PROFILE_DIRECTORY = "Default";
 // Only what Chrome needs: a shell's foreign HOME keeps it from its login keychain, and
 // navigation then hangs.
@@ -162,10 +164,22 @@ function readJson(file) {
   }
 }
 
+// Atomic, and never through a link: the temp file is new (O_EXCL refuses an existing name or
+// a planted symlink) and unguessable, so nothing else is written and `file` stays a file.
 function writeJson(file, value) {
-  const temporary = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(temporary, JSON.stringify(value, null, 2), { mode: 0o600 });
-  fs.renameSync(temporary, file);
+  const temporary = `${file}.${randomBytes(8).toString("hex")}.tmp`;
+  const fd = fs.openSync(temporary, "wx", 0o600);
+  try {
+    try {
+      fs.writeFileSync(fd, JSON.stringify(value, null, 2));
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(temporary, file);
+  } catch (error) {
+    fs.rmSync(temporary, { force: true });
+    throw error;
+  }
 }
 
 function isRealDirectory(file) {
@@ -217,10 +231,29 @@ function disableNetworkPrediction(profileDir, profileDirectory) {
     }
   }
   const net = preferences.net && typeof preferences.net === "object" ? preferences.net : {};
-  if (net.network_prediction_options === NETWORK_PREDICTION_NEVER) return;
+  // A site's local-network "Allow" from the sign-in window would outlive it into agent runs,
+  // which rely on Chrome's Local Network Access checks: each launch starts without them.
+  const contentSettings = preferences.profile?.content_settings;
+  const exceptions = contentSettings?.exceptions;
+  const granted =
+    exceptions && typeof exceptions === "object"
+      ? LOCAL_NETWORK_GRANTS.filter((name) => name in exceptions)
+      : [];
+  if (net.network_prediction_options === NETWORK_PREDICTION_NEVER && granted.length === 0) return;
+  const keptExceptions = Object.fromEntries(
+    Object.entries(exceptions ?? {}).filter(([name]) => !granted.includes(name)),
+  );
   writeJson(file, {
     ...preferences,
     net: { ...net, network_prediction_options: NETWORK_PREDICTION_NEVER },
+    ...(granted.length > 0
+      ? {
+          profile: {
+            ...preferences.profile,
+            content_settings: { ...contentSettings, exceptions: keptExceptions },
+          },
+        }
+      : {}),
   });
 }
 

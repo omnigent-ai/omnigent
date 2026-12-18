@@ -331,6 +331,53 @@ describe("macChrome — Local Network Access", () => {
   });
 });
 
+describe("macChrome — file writes", () => {
+  it("never writes through a planted temp-file link, and leaves no temp files", async () => {
+    const owner = makeOwner(fakeChrome());
+    const victim = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "mac-chrome-victim-")), "v");
+    fs.writeFileSync(victim, "untouched");
+    const directory = path.join(owner.paths.profile, "Default");
+    fs.mkdirSync(directory, { recursive: true });
+    // The old temp name was predictable: Electron main's pid.
+    fs.symlinkSync(victim, path.join(directory, `Preferences.${process.pid}.tmp`));
+    await owner.ensure();
+    assert.equal(fs.readFileSync(victim, "utf8"), "untouched");
+    const prefs = path.join(directory, "Preferences");
+    assert.equal(fs.lstatSync(prefs).isSymbolicLink(), false);
+    assert.equal(JSON.parse(fs.readFileSync(prefs, "utf8")).net.network_prediction_options, 2);
+    const strays = fs.readdirSync(directory).filter((name) => name.endsWith(".tmp"));
+    assert.deepEqual(strays, [`Preferences.${process.pid}.tmp`], "only the planted one");
+  });
+
+  it("drops a site's local-network grant before each launch, keeping other site settings", async () => {
+    const owner = makeOwner(fakeChrome());
+    const directory = path.join(owner.paths.profile, "Default");
+    fs.mkdirSync(directory, { recursive: true });
+    const site = { "https://site.example,*": { setting: 1 } };
+    fs.writeFileSync(
+      path.join(directory, "Preferences"),
+      JSON.stringify({
+        net: { network_prediction_options: 2 },
+        profile: {
+          name: "kept",
+          content_settings: {
+            exceptions: {
+              local_network: site,
+              loopback_network: site,
+              local_network_access: site,
+              geolocation: site,
+            },
+          },
+        },
+      }),
+    );
+    await owner.ensure();
+    const written = JSON.parse(fs.readFileSync(path.join(directory, "Preferences"), "utf8"));
+    assert.deepEqual(written.profile.content_settings.exceptions, { geolocation: site });
+    assert.equal(written.profile.name, "kept");
+  });
+});
+
 describe("macChrome — the pipe launcher", () => {
   it("keeps listening for the child's errors, so a second one can't crash main", async () => {
     const { EventEmitter } = require("node:events");
