@@ -27,7 +27,7 @@ from omnigent.factory.identity_store import (
 )
 from omnigent.factory.module import gate
 from omnigent.factory.project_settings import factory_settings
-from omnigent.factory.role_agents import split_agent_reference
+from omnigent.factory.role_agents import effective_native_copy, split_agent_reference
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.session_defaults import _validate_model
 from omnigent.factory.session_overlay import (
@@ -179,16 +179,19 @@ class PlacementChoices:
     ) -> tuple[str | None, Agent | None, bool]:
         """A role's agent id, agent, and whether it is the role's own, as Start runs it.
 
-        An automatic native copy yields the host's default when one resolves; otherwise
-        the copy is kept when usable, as Start keeps it. Nothing is minted here.
+        An automatic native copy is judged by the same rule Start uses, against the host's
+        default this view resolved. Nothing is minted here.
         """
         explicit, automatic = split_agent_reference(self.project, identity_id, stored)
+        if automatic is not None and not self.project.config.get("agent_id"):
+            agent = effective_native_copy(
+                self.project, identity_id, automatic, self.project_agent, self._agent(automatic)
+            )
+            if agent is not None and agent.id == automatic:
+                return automatic, agent, True
+            return None, agent, False
         agent_id = explicit or self.project.config.get("agent_id")
         agent = self._agent(agent_id) if agent_id else self.project_agent
-        if agent is None and automatic is not None:
-            retained = self._agent(automatic)
-            if retained is not None and usable_by_identities(retained, self.project):
-                return automatic, retained, True
         return agent_id, agent, explicit is not None
 
     def _agent(self, agent_id: str | None) -> Agent | None:

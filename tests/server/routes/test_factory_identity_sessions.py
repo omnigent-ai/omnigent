@@ -7914,3 +7914,70 @@ async def test_a_retained_copy_is_judged_while_no_native_default_resolves(
     session = store.get_conversation(restarted.json()["session_id"])
     assert (session.host_id, session.agent_id) == (host, claude_copy)
     assert identities.get_identity(project_id, pm).agent_id == claude_copy
+
+
+async def test_an_edited_copy_is_what_the_views_judge_and_start_runs(
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The owner edits a role's automatic Claude copy to Codex through the agent route, while
+    the host still prefers Claude with both harnesses available. Start reuses that copy, so
+    the views and the permission edit must judge the Codex copy, and Start must run it with
+    the mode they accepted."""
+    codex_agent_id = uuid.uuid4().hex
+    monkeypatch.setitem(
+        AGENT_SPECS, codex_agent_id, (CODEX_NATIVE_AGENT_NAME, "harness: codex-native")
+    )
+    client = client_for("factory")
+    app = client._transport.app
+    store = app.state.factory.conversation_store
+    project_id, pm = await _project_without_agents(client, db_uri)
+    host = _online_host(app, monkeypatch)
+    SqlAlchemyProjectIdentityStore(db_uri).update_identity(
+        project_id,
+        pm,
+        actor_user_id=ALICE,
+        session_overrides={"workspace": "/work/reviewer", "host_id": host},
+    )
+    started = await _start(client, project_id, pm)
+    assert started.status_code == 200, started.text
+    copy_id = _native_copy_id(project_id, pm, CLAUDE_NATIVE_AGENT_NAME)
+    assert store.get_conversation(started.json()["session_id"]).agent_id == copy_id
+    assert await store.delete_conversation(started.json()["session_id"])
+
+    edited = await client.patch(
+        f"/v1/agents/{copy_id}", json={"harness": "codex-native"}, headers=HEADERS
+    )
+    assert edited.status_code == 200, edited.text
+
+    # Outcome 1: the views judge the edited copy's Codex harness.
+    listed = await client.get(f"/v1/projects/{project_id}/identities", headers=HEADERS)
+    [role] = [item for item in listed.json()["data"] if item["id"] == pm]
+    assert role["effective_harness"] == "codex-native", role
+    assert "read-only" in role["available_permission_modes"]
+    assert "plan" not in role["available_permission_modes"]
+    # Outcome 2: the placement names the edited copy as the role's own agent.
+    placement = await client.get(
+        f"/v1/projects/{project_id}/factory/identities/{pm}/placement", headers=HEADERS
+    )
+    assert placement.status_code == 200, placement.text
+    assert placement.json()["agent_name"] == CLAUDE_NATIVE_AGENT_NAME
+    assert "(server default)" not in placement.json()["agent_name"]
+    # Outcome 3: the Codex mode is accepted by the permission edit.
+    saved = await client.patch(
+        f"/v1/projects/{project_id}/identities/{pm}",
+        json={
+            "session_overrides": {
+                "workspace": "/work/reviewer",
+                "host_id": host,
+                "permission_mode": "read-only",
+            }
+        },
+        headers=HEADERS,
+    )
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["effective_harness"] == "codex-native"
+    # Outcome 4: Start runs the edited copy, with the mode accepted above.
+    restarted = await _start(client, project_id, pm)
+    assert restarted.status_code == 200, restarted.text
+    session = store.get_conversation(restarted.json()["session_id"])
+    assert (session.host_id, session.agent_id) == (host, copy_id)

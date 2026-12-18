@@ -55,6 +55,7 @@ from omnigent.factory.identity_store import (
 from omnigent.factory.project_settings import factory_settings, validate_reviewers
 from omnigent.factory.role_agents import (
     PreparedAgent,
+    effective_native_copy,
     minted_role_agent_id,
     native_role_copy_source,
     prepare_role_agent,
@@ -161,12 +162,12 @@ class _RoleAgents:
         self,
         agent_id: str | None,
         settings: Mapping[str, Any],
-        automatic_copy: str | None = None,
+        role_copy: tuple[str, str] | None = None,
     ) -> Agent | None:
         """The agent a session with these settings runs, as Start resolves it.
 
-        An automatic native copy is replaced by the host's native default when one
-        resolves. Otherwise it is kept if usable, as Start keeps it, and nothing is minted.
+        *role_copy* is the role's identity id and its stored automatic copy, which
+        :func:`effective_native_copy` judges against the host's native default.
         """
         if agent_id:
             agent = self.get(agent_id)
@@ -182,10 +183,12 @@ class _RoleAgents:
             # A deleted assignment requires an explicit replacement.
             return None
         host_default = self._host_default(settings)
-        if host_default is None and automatic_copy is not None:
-            retained = self.get(automatic_copy)
-            return retained if retained and usable_by_identities(retained, self.project) else None
-        return host_default
+        if role_copy is None:
+            return host_default
+        identity_id, copy_id = role_copy
+        return effective_native_copy(
+            self.project, identity_id, copy_id, host_default, self.get(copy_id)
+        )
 
     def _host_default(self, settings: Mapping[str, Any]) -> Agent | None:
         """The native default the settings' host resolves, or ``None``."""
@@ -308,7 +311,8 @@ class _RoleAgents:
             after = self._launch_settings(proposed)
             if all(before.get(key) == after.get(key) for key in ("model", "cost_control")):
                 return
-        harness, _ = self.launch(selected[0], proposed, name, automatic_copy=selected[1])
+        role_copy = (current.id, selected[1]) if current and selected[1] else None
+        harness, _ = self.launch(selected[0], proposed, name, role_copy=role_copy)
         if mode is not None and harness is not None:
             role_create_permission_args(harness, mode)
 
@@ -319,10 +323,10 @@ class _RoleAgents:
         name: str,
         *,
         memory_only: bool = False,
-        automatic_copy: str | None = None,
+        role_copy: tuple[str, str] | None = None,
     ) -> tuple[str | None, AgentSpec | None]:
         settings = self._launch_settings(overrides)
-        agent = self.resolve(agent_id, settings, automatic_copy)
+        agent = self.resolve(agent_id, settings, role_copy)
         if agent is None:
             raise OmnigentError(
                 "Choose an agent for this role before setting its permission mode, "
@@ -378,8 +382,10 @@ class _RoleAgents:
                 explicit,
                 identity.session_overrides,
                 identity.name,
-                memory_only=True,
-                automatic_copy=automatic,
+                # An automatic copy's harness is its bundle's, which a name cannot tell after an
+                # edit, so its spec is loaded when it is not in memory.
+                memory_only=automatic is None,
+                role_copy=(identity.id, automatic) if automatic else None,
             )
             # A pending route or unverified executor has no permission vocabulary yet.
             if (spec is None and settings.get("harness") is not None) or (

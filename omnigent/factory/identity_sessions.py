@@ -42,6 +42,7 @@ from omnigent.factory.module import gate
 from omnigent.factory.notifications import TurnActor, turn_level
 from omnigent.factory.role_agents import (
     default_role_agent,
+    effective_native_copy,
     mint_role_copy,
     native_copy_id,
     native_role_copy_source,
@@ -818,18 +819,20 @@ async def _start_identity_session(
                     claim = _CopyClaim(default, named_copy_id)
         elif identity.agent_id is None or follows_native_copy:
             host_native = host_native_agent(identity, keep_on_miss=identity.agent_id is not None)
-            # A usable copy of the host's default is reused as it is; a missing one is minted
-            # again under the same id.
-            if host_native is not None and not (
-                agent is not None
-                and agent.id == identity.agent_id
-                and identity.agent_id == native_copy_id(project.id, identity.id, host_native.name)
-            ):
-                # Run it by reference until the start claims the role's copy of it.
-                fields["agent_id"] = host_native.id
-                agent = host_native
+            loaded_copy = agent if agent is not None and agent.id == identity.agent_id else None
+            effective = (
+                host_native
+                if identity.agent_id is None
+                else effective_native_copy(
+                    project, identity.id, identity.agent_id, host_native, loaded_copy
+                )
+            )
+            if effective is not None and effective is not loaded_copy:
+                # Run the host's default by reference until the start claims the role's copy.
+                fields["agent_id"] = effective.id
+                agent = effective
                 claim = _CopyClaim(
-                    host_native, native_copy_id(project.id, identity.id, host_native.name)
+                    effective, native_copy_id(project.id, identity.id, effective.name)
                 )
         if not (fields.get("agent_id") or project.config.get("agent_id")):
             # A chosen agent that is gone or unusable, with no project default to fall back on.

@@ -298,6 +298,36 @@ def split_agent_reference(
     return agent_id, None
 
 
+def effective_native_copy(
+    project: Project,
+    identity_id: str,
+    stored_copy_id: str,
+    host_native: Agent | None,
+    loaded_copy: Agent | None,
+) -> Agent | None:
+    """The agent an automatic copy runs: decided here for Start, the views, the edits and
+    placement alike, so they cannot disagree.
+
+    The host's native default is the source the copy follows. Start reuses the role's
+    stored copy of that same default when it is loaded and usable, so that copy is what
+    runs, edits to it included. With no usable native default, the stored copy runs if it
+    is usable. Otherwise the native default runs by reference, and Start copies it. Nothing
+    is minted here.
+    """
+    copy_usable = loaded_copy is not None and usable_by_identities(loaded_copy, project)
+    if host_native is None or not usable_by_identities(host_native, project):
+        return loaded_copy if copy_usable else None
+    if (
+        loaded_copy is not None
+        and copy_usable
+        and loaded_copy.id
+        == stored_copy_id
+        == native_copy_id(project.id, identity_id, host_native.name)
+    ):
+        return loaded_copy
+    return host_native
+
+
 def mint_role_agent(factory: RoleAgentSource, project: Project, identity_id: str) -> Agent | None:
     """Store a fresh agent for a role that already exists: its copy of the
     default the project names NOW.
