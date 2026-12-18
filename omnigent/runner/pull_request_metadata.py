@@ -30,6 +30,9 @@ from typing import Any, Literal
 CAPABILITY = "pull_request_metadata.v1"
 # This host answers a list-stats call's ``revalidate`` mode; one that only stamps ignores it.
 REVALIDATE_CAPABILITY = "pull_request_metadata.revalidate.v1"
+# This host answers a marked list read as the cold fill, with ``fields`` and a login per row;
+# one that only stamps answers it once for the whole batch and ignores ``fields``.
+COLD_FILL_CAPABILITY = "pull_request_metadata.cold_fill.v1"
 STAMP_KEY = "pull_request_metadata"
 
 # The methods that change a pull request: their answer says what GitHub holds once the change
@@ -102,7 +105,7 @@ def marked(name: str, request: Any) -> bool:
 
 
 def capability_features() -> tuple[str, ...]:
-    """The stamps and revalidate capabilities, where this host can name the login it read as.
+    """This host's metadata capabilities, where it can name the login each answer was read as.
 
     Not in a sandbox, whose single broker identity isn't a gh login, nor before the host
     knows its id, nor until a check has found that ``gh auth token --user`` works. Listing
@@ -115,7 +118,7 @@ def capability_features() -> tuple[str, ...]:
     if _token_user_flag is None:
         start_capability_check()
         return ()
-    return (CAPABILITY, REVALIDATE_CAPABILITY) if _token_user_flag else ()
+    return (CAPABILITY, REVALIDATE_CAPABILITY, COLD_FILL_CAPABILITY) if _token_user_flag else ()
 
 
 def start_capability_check() -> threading.Thread | None:
