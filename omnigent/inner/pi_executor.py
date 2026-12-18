@@ -233,6 +233,16 @@ async def _fetch_shell_command_token(command: str, *, timeout_s: float | None = 
             kill_tree(process)
             with contextlib.suppress(TimeoutError, OSError):
                 await asyncio.wait_for(process.communicate(), timeout=1.0)
+            killpg = None if IS_WINDOWS else getattr(os, "killpg", None)
+            if killpg is not None and process.pid is not None:
+                # Wait briefly for PID 1 to reap supervised children after SIGKILL.
+                deadline = time.monotonic() + 1.0
+                while time.monotonic() < deadline:
+                    try:
+                        killpg(process.pid, 0)
+                    except OSError:
+                        break
+                    await asyncio.sleep(0.01)
             raise
         if process.returncode != 0:
             raise _GatewayAuthError("Pi gateway auth command failed")
