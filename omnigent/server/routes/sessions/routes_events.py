@@ -133,7 +133,12 @@ from omnigent.server.failed_status_diagnostics import (
 )
 from omnigent.server.feature_flags import Feature
 from omnigent.server.host_registry import HostConnection, HostRegistry, RunnerExitReports
-from omnigent.server.message_sender import session_sender_context
+from omnigent.server.message_sender import (
+    parent_sender,
+    person_sender,
+    session_sender,
+    session_sender_context,
+)
 from omnigent.server.routes._auth_helpers import (
     attribution_user as _attribution_user,
 )
@@ -1989,11 +1994,10 @@ def register_events_routes(
         forwarding_source_id: str | None = None
         factory_source_session_id: str | None = None
         forwarding_cap: int | None = None
-        # A person writing to the session, not an agent, workflow or runner.
-        human_input = (
+        # A person writing to the session, including from a workflow page.
+        authenticated_person_input = (
             isinstance(request, Request)
             and not peer_message
-            and body.workflow_run_id is None
             and not request.headers.get(ORCHESTRATION_SOURCE_HEADER)
             and not request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER)
             and (
@@ -2001,6 +2005,20 @@ def register_events_routes(
                 or body.type == _SLASH_COMMAND_TYPE
             )
         )
+        human_input = authenticated_person_input and body.workflow_run_id is None
+        notice_sender = request.notice_sender if isinstance(request, StartupInputContext) else None
+        if authenticated_person_input:
+            notice_sender = person_sender(user_id)
+        elif (
+            body.type == "message"
+            and body.from_session_id is not None
+            and body.from_session_id == conv.parent_conversation_id
+            and _has_runner_created_by_authority(request, conv)
+        ):
+            parent = await asyncio.to_thread(
+                conversation_store.get_conversation, body.from_session_id
+            )
+            notice_sender = parent_sender(parent, _reporting_runner_id(request))
         interactive_run_id = (
             conv.labels.get(SCHEDULED_TASK_RUN_LABEL_KEY)
             if human_input and not conv.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY)
@@ -2038,6 +2056,7 @@ def register_events_routes(
             context = await asyncio.to_thread(
                 peer_message_context, request.app.state, source, session_id
             )
+            notice_sender = session_sender(source.id, source.labels, slack=context is not None)
             if context is not None:
                 forwarding_source_id = source.id
             from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL, TURN_LEVEL_CAP_LABEL
@@ -2483,6 +2502,7 @@ def register_events_routes(
                 first=False,
                 factory_level_cap=forwarding_cap,
                 factory_source_session_id=factory_source_session_id,
+                notice_sender=notice_sender,
             )
             await startup.deliver_pending(request.app, session_id, current)
             return {
@@ -3768,7 +3788,7 @@ def register_events_routes(
                         cost_usd=None,
                     )
                 )
-            forward_body = body.model_dump(exclude={"workflow_run_id"})
+            forward_body = body.model_dump(exclude={"workflow_run_id", "from_session_id"})
             forward_body["data"] = data
             runner_result = await _forward_session_change_to_runner(
                 session_id,
@@ -5007,6 +5027,7 @@ def register_events_routes(
                 first=False,
                 factory_level_cap=forwarding_cap,
                 factory_source_session_id=factory_source_session_id,
+                notice_sender=notice_sender,
             )
             await startup.deliver_pending(request.app, session_id, conv)
             return {
@@ -5040,7 +5061,8 @@ def register_events_routes(
             startup_input=request if isinstance(request, StartupInputContext) else None,
             native_terminal=native_terminal,
             factory=getattr(request.app.state, "factory", None),
-            # Runner posts (sub-agent wake notices) are runtime status, not a person's message.
+            notice_sender=notice_sender,
+            # Native sender handling remains separately gated by project state.
             sender_context=not _has_runner_created_by_authority(request, conv)
             and await session_sender_context(request.app, conv),
         )

@@ -11158,6 +11158,20 @@
             "title": "Data",
             "type": "object"
           },
+          "from_session_id": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Runner-posted parent that messages this child session. The server names it only after verifying the parent and runner binding.",
+            "title": "From Session Id"
+          },
           "model_override": {
             "anyOf": [
               {
@@ -15208,6 +15222,19 @@
             "additionalProperties": true,
             "title": "Data",
             "type": "object"
+          },
+          "from_session_id": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "From Session Id"
           },
           "model_override": {
             "anyOf": [

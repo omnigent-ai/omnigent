@@ -3810,6 +3810,7 @@ async def _send_prompt(
             file_store=deps.file_store,
             artifact_store=deps.artifact_store,
             created_by=task.user_id or RESERVED_USER_LOCAL,
+            notice_sender="system",
             runner_router=deps.runner_router,
             agent_revision=agent_revision,
         )
@@ -3853,6 +3854,7 @@ def _make_managed_sandbox_dispatch(deps: FireDeps) -> LaunchDispatch:
                 _prompt_event(run_prompt_text(task)),
                 user_id=task.user_id or RESERVED_USER_LOCAL,
                 headers=Headers({BACKGROUND_SESSION_TITLES_HEADER: "on"}),
+                notice_sender="system",
             )
         except BaseException:
             if progress is not None:

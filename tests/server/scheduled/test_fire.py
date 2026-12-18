@@ -350,10 +350,17 @@ class FakeStartupInputs:
         headers: Headers,
         first: bool = True,
         factory_level_cap: int | None = None,
+        notice_sender: str | None = None,
     ) -> None:
         self.calls.append("enqueue")
         self.enqueued.append(
-            {"session_id": session_id, "event": event, "user_id": user_id, "headers": headers}
+            {
+                "session_id": session_id,
+                "event": event,
+                "user_id": user_id,
+                "headers": headers,
+                "notice_sender": notice_sender,
+            }
         )
 
     async def record_launch_failure(self, session_id: str, reason: Any) -> str:
@@ -2038,6 +2045,7 @@ async def test_sent_prompt_tells_the_agent_no_one_is_watching(
     async def _dispatch_session_event_to_runner(
         session_id: str, conv: Any, event: SessionEventInput, *args: Any, **kwargs: Any
     ) -> sessions_routes._SessionEventDispatchResult:
+        assert kwargs["notice_sender"] == "system"
         sent.append(event)
         return sessions_routes._SessionEventDispatchResult(item_id="item", pending_id=None)
 
@@ -2820,6 +2828,7 @@ async def test_managed_fire_saves_prompt_then_launches_fresh_sandbox(
     assert [label[REQUESTED_HOST_ID_LABEL_KEY] for label in labels] == launched_host_ids
     for saved in startup.enqueued:
         assert saved["user_id"] == RESERVED_USER_LOCAL
+        assert saved["notice_sender"] == "system"
         [content] = saved["event"].data["content"]
         assert content["type"] == "input_text"
         run_time = re.search(r"\(Unix time (\d+)\)", content["text"])
