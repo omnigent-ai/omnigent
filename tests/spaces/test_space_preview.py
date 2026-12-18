@@ -102,6 +102,7 @@ def test_load_skill_lists_every_hand_written_driver_file() -> None:
     expected = {f"scripts/{name}" for name in HAND_WRITTEN}
     assert expected <= listed, expected - listed
     assert "scripts/preview.py" in listed
+    assert "references/project-overview-page.html" in listed
 
 
 def test_the_palette_covers_exactly_the_theme_tokens_the_host_sends() -> None:

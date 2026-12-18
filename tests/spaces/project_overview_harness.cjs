@@ -55,6 +55,7 @@ host.mount({
 });
 mountedFrame.contentWindow = contentWindow;
 if (scenario.failures) host.configure({ failures: scenario.failures });
+if (scenario.latencyMs) host.configure({ latencyMs: scenario.latencyMs });
 const frameWindow = {
   parent: frameParent,
   addEventListener(type, fn) { if (type === "message") frameListeners.push(fn); },
@@ -128,6 +129,7 @@ function click(text) {
     else if (name === "show") { doc.visibilityState = "visible"; doc.listeners.visibilitychange(); }
     else if (name === "host") host.configure(action.host);
     else if (name === "click") click(action.click);
+    else if (name === "wait") await sleep(action.wait);
     await flush();
     out.push(snap(name + "#" + index));
     index += 1;

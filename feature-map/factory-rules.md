@@ -107,6 +107,8 @@ it, and asks the owner to link it through **⋯ → Home space**. Once `home_spa
 the Lead keeps that Space current and doesn't replace it unless the owner asks. A shared
 project gets no Home space guidance from the Lead.
 
+The Lead starts that Space from the `space` skill's starter page (`references/project-overview-page.html`) and adapts its sections to the project. The page shows stage counts and ticket sections, and reads only the newest 50 tickets per stage. A section that finds no match there says so and offers **Check older tickets**, which reads one older page per click. A refresh reads that many pages again, up to five pages per stage. Tests: `tests/spaces/test_project_overview_page.py` runs the page against the real SDK runtime and the preview host, and `tests/factory/test_role_guidance.py` covers the pointer.
+
 ## Driving it with the repro environment
 
 Preconditions: A Factory-enabled server, beta availability and a project shared

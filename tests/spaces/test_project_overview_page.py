@@ -14,8 +14,6 @@ from pathlib import Path
 
 import pytest
 
-from omnigent.spec.skill_sources import framework_skills
-from omnigent.spec.types import AgentSpec, ToolGroupsConfig
 from tests.spaces.test_space_preview import _context, _render
 
 SKILL_DIR = Path(__file__).resolve().parents[2] / "omnigent" / "resources" / "skills" / "space"
@@ -53,6 +51,7 @@ def _run(
     legacy: bool = False,
     page_text: str | None = None,
     failures: list | None = None,
+    latency_ms: int = 0,
 ) -> dict:
     node = shutil.which("node")
     if node is None:
@@ -68,6 +67,7 @@ def _run(
         "actions": actions or [],
         "legacyHost": legacy,
         "failures": failures or [],
+        "latencyMs": latency_ms,
     }
     match = re.search(r"<script>(.*)</script>", page_text or PAGE.read_text(), re.DOTALL)
     assert match is not None
@@ -157,6 +157,26 @@ def test_a_refresh_reads_as_deep_as_the_viewer_asked(tmp_path: Path) -> None:
     assert refreshed["timers"] == 1
 
 
+def test_a_refresh_that_overlaps_an_older_page_read_keeps_both_results(tmp_path: Path) -> None:
+    items = [_ticket("open", f"Sample ticket {n}") for n in range(50)]
+    items.append(_ticket("open", "Sample old question", needsInput=True))
+    seen = _run(
+        tmp_path,
+        _seed(items),
+        [
+            {"host": {"latencyMs": 600}},
+            {"click": "Check older tickets"},
+            {"host": {"latencyMs": 0}},  # the refresh would now be answered before the older page
+            "fire",
+            {"wait": 1500},
+        ],
+    )
+    final = seen["wait#4"]
+    assert "Sample old question" in final["text"]
+    assert "No match in the newest" not in final["text"]
+    assert final["timers"] == 1
+
+
 def test_a_recently_updated_old_ticket_beyond_the_first_page_can_be_found(tmp_path: Path) -> None:
     items = [
         _ticket("done", f"Sample finished {n}", updatedAgoSeconds=86400 * 30) for n in range(50)
@@ -233,6 +253,23 @@ def test_with_the_visibility_api_a_hidden_page_reads_nothing_and_a_shown_one_rea
     assert "Sample task" in shown["text"] and shown["timers"] == 1
 
 
+def test_hiding_the_page_during_the_first_read_is_quiet_and_recovers_when_shown(
+    tmp_path: Path,
+) -> None:
+    result = _run(
+        tmp_path,
+        _seed([_ticket("in_progress", "Sample task")]),
+        ["hostHide", {"wait": 800}, "hostShow", {"wait": 1500}],
+        latency_ms=300,
+    )
+    assert result["first"]["skeleton"]  # the first read is still pending
+    refused = result["wait#1"]  # answered while hidden: refused, no error, nothing scheduled
+    assert refused["skeleton"] and "Couldn't" not in refused["text"] and refused["timers"] == 0
+    shown = result["wait#3"]
+    assert "Sample task" in shown["text"] and "Couldn't" not in shown["text"]
+    assert shown["timers"] == 1
+
+
 def test_a_page_hidden_from_the_start_waits_without_an_error_and_reads_when_shown(
     tmp_path: Path,
 ) -> None:
@@ -267,11 +304,3 @@ def test_the_starter_page_uses_only_design_kit_classes_beyond_its_own() -> None:
     used |= set(re.findall(r"\bomni-(?:button|badge)(?:--[a-z]+)?", page))
     assert '<body class="omni-page">' in page
     assert {name.rstrip("-") for name in used} <= kit
-
-
-def test_the_starter_page_is_listed_by_load_skill() -> None:
-    from omnigent.tools.builtins.load_skill import list_skill_resources
-
-    spec = AgentSpec(spec_version=1, tool_groups=ToolGroupsConfig(journal=False, memory=False))
-    [skill] = [item for item in framework_skills(spec) if item.name == "space"]
-    assert "references/project-overview-page.html" in set(list_skill_resources(skill))

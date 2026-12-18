@@ -315,10 +315,19 @@ const READ_POOL = 3;           // stage reads in flight at once; the SDK allows 
     }
   }
 
+  // One read or older-page request runs at a time, so a refresh and "Check older tickets" can't
+  // replace each other's result; the one that arrives second waits and sees the first's depth.
+  let gate = Promise.resolve();
+  function exclusive(task) {
+    const run = gate.then(task, task);
+    gate = run.then(() => {}, () => {});
+    return run;
+  }
+
   function load() {
     if (inflight) return inflight;
     if (isHidden()) { render(); return Promise.resolve(); } // read when shown
-    inflight = (async () => {
+    inflight = exclusive(async () => {
       try {
         // Opened on its own or without tickets.read: there is no project to read.
         if (client.tickets.canRead === false) {
@@ -342,7 +351,7 @@ const READ_POOL = 3;           // stage reads in flight at once; the SDK allows 
         render();
         schedule(); // armed here, after every read, so a failed first read still retries
       }
-    })();
+    });
     return inflight;
   }
 
@@ -430,28 +439,30 @@ const READ_POOL = 3;           // stage reads in flight at once; the SDK allows 
   }
 
   // One more page for each of the section's stages that has one, only when the viewer asks.
-  async function loadOlder(index) {
+  function loadOlder(index) {
     if (paging || !board) return;
-    const current = board;
     paging = true;
     olderFailed.delete(index);
     render();
-    try {
-      for (const stage of stagesFor(SECTIONS[index], current.stages)) {
-        const cursor = current.cursors[stage.id];
-        if (!cursor) continue;
-        const page = await client.tickets.list({ stageId: stage.id, limit: LIST_LIMIT, cursor });
-        current.tickets[stage.id] = (current.tickets[stage.id] || []).concat(page.items);
-        current.cursors[stage.id] = page.nextCursor || null;
-        depth[stage.id] = (depth[stage.id] || 0) + 1;
+    return exclusive(async () => {
+      const current = board;
+      try {
+        for (const stage of stagesFor(SECTIONS[index], current.stages)) {
+          const cursor = current.cursors[stage.id];
+          if (!cursor) continue;
+          const page = await client.tickets.list({ stageId: stage.id, limit: LIST_LIMIT, cursor });
+          current.tickets[stage.id] = (current.tickets[stage.id] || []).concat(page.items);
+          current.cursors[stage.id] = page.nextCursor || null;
+          depth[stage.id] = (depth[stage.id] || 0) + 1;
+        }
+        expanded.add(index);
+      } catch (error) {
+        olderFailed.add(index);
+      } finally {
+        paging = false;
+        render();
       }
-      expanded.add(index);
-    } catch (error) {
-      olderFailed.add(index);
-    } finally {
-      paging = false;
-      render();
-    }
+    });
   }
 
   function olderButton(index) {
@@ -528,7 +539,8 @@ const READ_POOL = 3;           // stage reads in flight at once; the SDK allows 
     root.setAttribute("aria-busy", loaded ? "false" : "true");
     const parts = [];
     const fatal = failure && !["retry", "waiting", "other"].includes(failure.kind);
-    if (!board && (!loaded || (failure && failure.kind === "waiting"))) {
+    // No board and no failure to show is the pending or paused state, whether or not a read has ended.
+    if (!board && (!loaded || !failure || failure.kind === "waiting")) {
       parts.push(skeleton());
     } else if (!board) {
       parts.push(h("div", { class: "ov-bar" }, live("waiting", "Can't read the board")), errorView());
