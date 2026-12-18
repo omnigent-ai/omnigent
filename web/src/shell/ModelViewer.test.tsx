@@ -1064,7 +1064,7 @@ describe("ModelViewer loading state", () => {
     [
       "a viewer that fails to start",
       () => {
-        behavior.orbitThrows = true;
+        behavior.trackballThrows = true;
         return makeData();
       },
       "part.stl",
