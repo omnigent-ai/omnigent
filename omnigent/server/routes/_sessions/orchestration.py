@@ -12609,6 +12609,11 @@ async def _relay_runner_stream_once(
                                         _usage_tree,
                                         session_id,
                                     )
+                                del _usage_payload
+                            # Idle relays can stay open across many heartbeats. Each would
+                            # otherwise retain its own copy of the entire spawn tree's usage.
+                            del _usage_tree, _subtree_usage, _usage_by_model
+                        del terminal_snapshot
 
                     failed_response = event.get("response")
                     if (

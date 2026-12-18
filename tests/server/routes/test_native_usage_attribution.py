@@ -13,7 +13,8 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
-from collections.abc import Iterator
+import weakref
+from collections.abc import AsyncIterator, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from typing import Any
@@ -1045,6 +1046,7 @@ async def test_relay_turn_completion_publishes_every_ancestor_from_one_tree_load
     db_uri: str,
     usage_events: list[dict],
     usage_read: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
     A relayed ``response.completed`` rolls usage up its ancestors from one tree read.
@@ -1053,7 +1055,19 @@ async def test_relay_turn_completion_publishes_every_ancestor_from_one_tree_load
     """
     import httpx
 
-    from omnigent.server.routes._sessions.orchestration import _relay_runner_stream_once
+    from omnigent.server.routes._sessions import orchestration
+    from tests._helpers.polling import poll_until_async
+    from tests.budgets import budget
+
+    rows: list[weakref.ReferenceType[SpawnTreeUsage]] = []
+    load_usage = orchestration.load_session_usage_and_tree_usage
+
+    def track_rows(*args: Any, **kwargs: Any) -> tuple[dict[str, Any], list[SpawnTreeUsage]]:
+        usage, members = load_usage(*args, **kwargs)
+        rows.extend(weakref.ref(member) for member in members)
+        return usage, members
+
+    monkeypatch.setattr(orchestration, "load_session_usage_and_tree_usage", track_rows)
 
     store = _UsagePageStore(db_uri) if usage_read else SqlAlchemyConversationStore(db_uri)
     tree = _seed_usage_tree(store)
@@ -1067,15 +1081,28 @@ async def test_relay_turn_completion_publishes_every_ancestor_from_one_tree_load
             },
         },
     ]
-    body = "".join(f"data: {json.dumps(event)}\n\n" for event in events) + "data: [DONE]\n\n"
-    # Only the runner is faked; event handling and the store stay real.
-    transport = httpx.MockTransport(lambda request: httpx.Response(200, text=body))
+
+    class RunnerStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            for event in events:
+                yield f"data: {json.dumps(event)}\n\n".encode()
+            yield b'data: {"type": "session.heartbeat"}\n\n'
+            # A relay may stay idle indefinitely. Allow its worker to drop the last argument.
+            assert rows
+            with suppress(AssertionError):
+                await poll_until_async(
+                    lambda: all(ref() is None for ref in rows), timeout_s=budget(5)
+                )
+            assert sum(ref() is not None for ref in rows) == 0
+            yield b"data: [DONE]\n\n"
+
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, stream=RunnerStream()))
 
     with _captured_sql(db_uri) as statements:
         async with httpx.AsyncClient(
             base_url="http://runner.example", transport=transport
         ) as runner:
-            await _relay_runner_stream_once(tree.leaf, runner, store)
+            await orchestration._relay_runner_stream_once(tree.leaf, runner, store)
 
     # Reporting a new model reads the session and locks it for the update.
     # Rolling up usage must not read it a third time to resolve the root.
