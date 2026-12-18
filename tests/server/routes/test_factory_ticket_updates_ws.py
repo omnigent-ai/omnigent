@@ -463,8 +463,10 @@ def test_writes_no_ticket_listener_sees_still_reach_open_panels(
             }
 
 
-def _watching(client: Any, project: str, ticket: str) -> tuple[Any, dict[str, Any]]:
-    socket = client.websocket_connect("/v1/factory/updates", headers=AS_BOB).__enter__()
+def _watching(
+    client: Any, project: str, ticket: str, headers: dict[str, str] = AS_BOB
+) -> tuple[Any, dict[str, Any]]:
+    socket = client.websocket_connect("/v1/factory/updates", headers=headers).__enter__()
     socket.send_json(
         {
             "type": "watch",
@@ -582,3 +584,136 @@ def test_a_cancelled_factory_off_still_removes_open_tickets(
     # The cancelled request's disable committed: the project now reads as Factory off.
     view = client.get(f"/v1/projects/{project}/factory", headers=AS_ALICE)
     assert view.status_code == 404, view.text
+
+
+def _until(condition: Any, seconds: float = 5) -> None:
+    deadline = time.monotonic() + seconds
+    while not condition():
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.02)
+
+
+@pytest.fixture
+def swept(board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """Board with Bob's share, the rescan off and a mutable, fast sweep interval."""
+    app, client, project, ticket = board
+    _shares(db_uri, project, LEVEL_READ)
+    monkeypatch.setattr(ticket_updates, "SWEEP_INTERVAL_S", 0.05)
+    sweep_seconds = [0.05]
+    app.state.factory_updates_rescan_seconds = lambda: -1
+    app.state.factory_updates_sweep_seconds = lambda: sweep_seconds[0]
+    return app, client, project, ticket, sweep_seconds
+
+
+@pytest.mark.usefixtures("factory_fast_rescan")
+def test_the_sweep_reads_each_project_once_for_every_open_socket(
+    swept: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Two users watch one ticket: a pass checks access per user and reads positions once.
+    app, client, project, ticket, sweep_seconds = swept
+    sweep_seconds[0] = -1
+    store = type(app.state.factory.tickets)
+    reads: list[str] = []
+    checks: list[str | None] = []
+    newest_positions = store.newest_positions
+    project_access = ticket_updates.project_access
+
+    def read(self: Any, project_id: str, ticket_ids: Any) -> Any:
+        reads.append(project_id)
+        return newest_positions(self, project_id, ticket_ids)
+
+    def check(runtime: Any, project_id: str, user_id: str | None) -> Any:
+        checks.append(user_id)
+        return project_access(runtime, project_id, user_id)
+
+    monkeypatch.setattr(store, "newest_positions", read)
+    monkeypatch.setattr(ticket_updates, "project_access", check)
+    bob, initial = _watching(client, project, ticket)
+    alice, _ = _watching(client, project, ticket, AS_ALICE)
+    try:
+        reads.clear()
+        checks.clear()
+        _remote_comment(db_uri, project, ticket)
+        sweep_seconds[0] = 0.05
+        expected = {**initial, "position": initial["position"] + 1}
+        assert _next_ticket(bob, deadline=time.monotonic() + 5) == expected
+        assert _next_ticket(alice, deadline=time.monotonic() + 5) == expected
+        sweep_seconds[0] = -1
+        time.sleep(0.3)
+    finally:
+        alice.__exit__(None, None, None)
+        bob.__exit__(None, None, None)
+    assert reads, "the sweep read nothing"
+    assert len(checks) == 2 * len(reads)
+    assert set(checks) == {ALICE, BOB}
+
+
+@pytest.mark.usefixtures("factory_fast_rescan")
+def test_the_sweep_removes_tickets_after_a_revocation_no_hint_announced(
+    swept: Any, db_uri: str
+) -> None:
+    _app, client, project, ticket, _sweep_seconds = swept
+    socket, _initial = _watching(client, project, ticket)
+    try:
+        # The share store directly, so no activity hint goes out.
+        _shares(db_uri, project, None)
+        assert _next_ticket(socket, deadline=time.monotonic() + 5) == {
+            "type": "ticket_removed",
+            "project_id": project,
+            "ticket_id": ticket,
+        }
+    finally:
+        socket.__exit__(None, None, None)
+
+
+@pytest.mark.usefixtures("factory_fast_rescan")
+def test_a_negative_sweep_interval_reads_nothing(
+    swept: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, client, project, ticket, sweep_seconds = swept
+    sweep_seconds[0] = -1
+    store = type(app.state.factory.tickets)
+    reads: list[str] = []
+    newest_positions = store.newest_positions
+
+    def read(self: Any, project_id: str, ticket_ids: Any) -> Any:
+        reads.append(project_id)
+        return newest_positions(self, project_id, ticket_ids)
+
+    monkeypatch.setattr(store, "newest_positions", read)
+    socket, _initial = _watching(client, project, ticket)
+    try:
+        assert app.state.factory_updates_sweep.running
+        reads.clear()
+        _remote_comment(db_uri, project, ticket)
+        for _ in range(3):
+            frame = _recv_until(
+                socket,
+                {"heartbeat", "ticket_activity"},
+                max_frames=30,
+                deadline=time.monotonic() + 5,
+            )
+            assert frame["type"] == "heartbeat"
+    finally:
+        socket.__exit__(None, None, None)
+    assert reads == []
+
+
+@pytest.mark.usefixtures("factory_fast_rescan")
+def test_the_sweep_runs_only_while_a_socket_has_its_rescan_off(board: Any, db_uri: str) -> None:
+    app, client, project, ticket = board
+    _shares(db_uri, project, LEVEL_READ)
+    rescan = [0.05]
+    app.state.factory_updates_rescan_seconds = lambda: rescan[0]
+    socket, _initial = _watching(client, project, ticket)
+    try:
+        assert not app.state.factory_updates_sweep.running
+    finally:
+        socket.__exit__(None, None, None)
+    rescan[0] = -1
+    socket, _initial = _watching(client, project, ticket)
+    try:
+        _until(lambda: app.state.factory_updates_sweep.running)
+    finally:
+        socket.__exit__(None, None, None)
+    _until(lambda: not app.state.factory_updates_sweep.running)
