@@ -34,8 +34,12 @@ the helper without any external traffic.
 
 from __future__ import annotations
 
+import json
 import os
+import shlex
+import shutil
 import socket
+import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -49,8 +53,11 @@ from omnigent.inner.datamodel import (
     CredentialSourceSpec,
     OSEnvSandboxSpec,
     OSEnvSpec,
+    TerminalEnvSpec,
 )
 from omnigent.inner.os_env import create_os_environment
+from omnigent.inner.terminal import create_terminal_instance
+from tests._helpers.polling import poll_until
 from tests.inner.sandbox.conftest import run_async
 
 _PUBLIC_HOST_FOR_EGRESS = "example.com"
@@ -1015,6 +1022,164 @@ def _proxied_http_probe_no_auth(target_url: str) -> str:
             "conn.close()",
         ]
     )
+
+
+@pytest.mark.parametrize("scheme", ["basic", "bearer"])
+@pytest.mark.parametrize("inherited", [False, True], ids=["explicit", "inherited"])
+@pytest.mark.parametrize(
+    "active_sandbox_type",
+    [
+        pytest.param(
+            "linux_bwrap",
+            marks=pytest.mark.skipif(
+                not (sys.platform.startswith("linux") and shutil.which("bwrap")),
+                reason="linux_bwrap requires Linux + bwrap on PATH",
+            ),
+        ),
+    ],
+    indirect=True,
+)
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="tmux is unavailable")
+def test_terminal_credential_proxy_authenticates_only_after_containment(
+    tmp_path: Path,
+    active_sandbox_spec_factory: Callable[..., OSEnvSandboxSpec],
+    sandbox_pythonpath_env: None,
+    monkeypatch: pytest.MonkeyPatch,
+    scheme: str,
+    inherited: bool,
+) -> None:
+    """Guard the real tmux/bwrap boundary: only the contained target receives proxy authority."""
+    import base64
+
+    secret = "fixture-parent-only-credential"
+    monkeypatch.setenv("OA_TEST_GIT_SECRET", secret)
+    upstream = _CapturingUpstream()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    complete = workspace / "complete"
+    output = workspace / "output"
+    entry = CredentialProxyEntry(
+        host="127.0.0.1",
+        scheme=scheme,
+        username="x-access-token" if scheme == "basic" else None,
+        source=CredentialSourceSpec(kind="env", env="OA_TEST_GIT_SECRET"),
+        inject_env=["GH_TOKEN"] if scheme == "bearer" else [],
+    )
+    environment = OSEnvSpec(
+        cwd=str(workspace),
+        sandbox=active_sandbox_spec_factory(
+            write_paths=["."],
+            egress_rules=["GET 127.0.0.1/probe"],
+            egress_allow_private_destinations=True,
+            credential_proxy=CredentialProxySpec(entries=[entry]),
+        ),
+    )
+    spec = TerminalEnvSpec(
+        command="/bin/sh",
+        keep_alive_after_exit=True,
+        env={"OA_TEST_GIT_SECRET": secret},
+        os_env=None if inherited else environment,
+    )
+    instance = None
+    target_environment_path = None
+    try:
+        instance = create_terminal_instance(
+            "credential-fixture",
+            "main",
+            spec,
+            parent_os_env_spec=environment if inherited else None,
+        ).instance
+        probe = (
+            _proxied_http_probe_no_auth(f"http://127.0.0.1:{upstream.port}/probe")
+            if scheme == "basic"
+            else _proxied_http_probe(
+                f"http://127.0.0.1:{upstream.port}/probe",
+                auth_expr="'Bearer ' + os.environ['GH_TOKEN']",
+            )
+        )
+        probe += (
+            "\nassert 'OA_TEST_GIT_SECRET' not in os.environ\n"
+            "import socket\n"
+            "control = socket.socket(socket.AF_UNIX)\n"
+            "try:\n"
+            f"    control.connect({str(instance.socket_path)!r})\n"
+            "except OSError:\n"
+            "    pass\n"
+            "else:\n"
+            "    raise AssertionError('parent tmux control socket is reachable')\n"
+            "finally:\n"
+            "    control.close()\n"
+            "import ctypes, errno\n"
+            "libc = ctypes.CDLL(None, use_errno=True)\n"
+            f"assert libc.umount2({os.fsencode(instance.socket_path.parent)!r}, 2) == -1\n"
+            "assert ctypes.get_errno() in (errno.EPERM, errno.EACCES)\n"
+            "try:\n"
+            f"    os.unlink({str(instance.socket_path)!r})\n"
+            "except OSError as error:\n"
+            "    assert error.errno in (errno.EBUSY, errno.EPERM, errno.EACCES, errno.EROFS)\n"
+            "else:\n"
+            "    raise AssertionError('control socket mask can be removed')\n"
+        )
+        instance.args = [
+            "-c",
+            f"{_python_probe_argv(probe)} > {shlex.quote(str(output))} 2>&1; "
+            f"printf '%s' $? > {shlex.quote(str(complete))}",
+        ]
+        run_async(instance.launch(cwd=workspace))
+        try:
+            poll_until(complete.exists, timeout_s=30, interval_s=0.1)
+        except AssertionError:
+            pane = subprocess.run(
+                ["tmux", "-S", str(instance.socket_path), "capture-pane", "-p"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            pytest.fail(f"Terminal did not complete: {pane.stdout}\n{pane.stderr}")
+        assert complete.read_text() == "0", output.read_text()
+        assert "STATUS 200" in output.read_text()
+        expected = (
+            "Basic " + base64.b64encode(f"x-access-token:{secret}".encode()).decode()
+            if scheme == "basic"
+            else "Bearer " + secret
+        )
+        assert upstream.captured == [expected]
+        handle = instance._egress_handle
+        assert handle is not None and handle.auth_token
+        target_environment_path = instance._target_environment_path
+        assert target_environment_path is not None
+        assert target_environment_path.stat().st_mode & 0o777 == 0o600
+        assert secret not in target_environment_path.read_text()
+        assert (
+            handle.auth_token
+            in json.loads(target_environment_path.read_text())["overrides"]["HTTP_PROXY"]
+        )
+        launcher = instance._exec_launcher_path
+        assert launcher is not None and handle.auth_token not in launcher.read_text()
+        tmux_environment = subprocess.run(
+            ["tmux", "-S", str(instance.socket_path), "show-environment", "-g"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        assert secret not in tmux_environment
+        assert handle.auth_token not in tmux_environment
+        with socket.socket(socket.AF_UNIX) as unauthenticated:
+            unauthenticated.settimeout(5)
+            unauthenticated.connect(str(handle.socket_path))
+            unauthenticated.sendall(
+                f"GET http://127.0.0.1:{upstream.port}/probe HTTP/1.1\r\n"
+                "Host: 127.0.0.1\r\nConnection: close\r\n\r\n".encode()
+            )
+            assert b"407" in unauthenticated.recv(4096).split(b"\r\n", 1)[0]
+        assert upstream.captured == [expected]
+    finally:
+        try:
+            if instance is not None:
+                run_async(instance.close())
+        finally:
+            upstream.close()
+    assert target_environment_path is not None and not target_environment_path.exists()
 
 
 @pytest.mark.parametrize(
