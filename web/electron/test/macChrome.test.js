@@ -670,11 +670,13 @@ describe("macChrome — sign-in window and reset", () => {
     const fake = fakeChrome();
     const owner = makeOwner(fake, { signInGraceMs: 50 });
     await owner.ensure();
-    const connection = await owner.signInHeaded("https://accounts.google.com/");
+    const startUrl = "https://accounts.google.com/";
+    const connection = await owner.signInHeaded(startUrl);
     const headed = fake.launches()[1].argv;
     assert.ok(!headed.includes("--headless=new"));
     assert.ok(!headed.some((arg) => arg.startsWith("--force-device-scale-factor")));
-    assert.ok(headed.includes("https://accounts.google.com/"));
+    // Chrome's start page is the argument just before the profile flags.
+    assert.equal(headed.at(-3), startUrl);
     assert.ok(!headed.includes("about:blank"));
     assert.equal(owner.status().headed, true);
 
