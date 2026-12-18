@@ -122,6 +122,7 @@ async def resume_side_chat(bridge_dir: Path, child_session_id: str) -> None:
     )
     from omnigent.harnesses.codex_native.bridge import (
         codex_home_for_bridge_dir,
+        read_bridge_state,
         record_child_usage_baseline,
     )
 
@@ -164,12 +165,6 @@ async def resume_side_chat(bridge_dir: Path, child_session_id: str) -> None:
                 provider_refusal = (
                     required_provider is not None or unconfigured_provider is not None
                 )
-                if not (
-                    provider_refusal
-                    or is_missing_rollout_error(exc)
-                    or is_unreadable_thread_error(exc)
-                ):
-                    raise
                 if provider_refusal:
                     from omnigent.harnesses.codex_native.main import (
                         _find_codex_rollout,
@@ -179,95 +174,70 @@ async def resume_side_chat(bridge_dir: Path, child_session_id: str) -> None:
                     local_path = _find_codex_rollout(
                         codex_home_for_bridge_dir(bridge_dir), thread_id
                     )
-                    if local_path is not None and _is_resumable_codex_rollout(
+                    if local_path is None or not _is_resumable_codex_rollout(
                         local_path, external_session_id=thread_id
                     ):
-                        model_provider = required_provider
-                        if unconfigured_provider is not None:
-                            parent_path = (
-                                f"/v1/sessions/{url_component(child['parent_session_id'])}"
+                        raise
+                    model_provider = required_provider
+                    if unconfigured_provider is not None:
+                        parent_path = f"/v1/sessions/{url_component(child['parent_session_id'])}"
+                        parent_response = await wait_out_rate_limits(
+                            lambda: active.ap_client.get(
+                                parent_path, params={"include_usage": "false"}
                             )
-                            parent_response = await wait_out_rate_limits(
-                                lambda: active.ap_client.get(
-                                    parent_path, params={"include_usage": "false"}
-                                )
-                            )
-                            parent_response.raise_for_status()
-                            workspace = _side_chat_workspace(bridge_dir, parent_response.json())
-                            model_provider = await _codex_effective_model_provider(
-                                active.codex_client, workspace
-                            )
-                        if model_provider is None or model_provider == unconfigured_provider:
-                            raise
-                        await to_thread_joined(
-                            _restamp_codex_rollout_model_provider, local_path, model_provider
                         )
-                        await active.codex_client.request(
-                            "thread/resume", {**params, "modelProvider": model_provider}
+                        parent_response.raise_for_status()
+                        parent = parent_response.json()
+                        bridge_state = read_bridge_state(bridge_dir)
+                        workspace = Path(
+                            parent.get("workspace")
+                            or (bridge_state.cwd if bridge_state is not None else None)
+                            or os.environ.get("OMNIGENT_RUNNER_WORKSPACE")
+                            or Path.cwd()
+                        ).resolve()
+                        model_provider = await _codex_effective_model_provider(
+                            active.codex_client, workspace
                         )
-                        active.state.note_child_thread_subscribed(thread_id)
-                        return
-                path, model_provider = await _rebuild_side_chat_rollout(
-                    bridge_dir,
-                    active,
-                    child,
-                    thread_id,
-                    model_provider=required_provider,
-                    unconfigured_error=exc if unconfigured_provider else None,
-                )
-                retry_params = {
-                    **params,
-                    "path": str(path),
-                    "developerInstructions": SIDE_REFERENCE_ONLY_INSTRUCTIONS,
-                }
-                if provider_refusal:
-                    # The rebuild may fall back to a local rollout with the old provider.
+                    if model_provider is None or model_provider == unconfigured_provider:
+                        raise
                     await to_thread_joined(
-                        _restamp_codex_rollout_model_provider, path, model_provider
+                        _restamp_codex_rollout_model_provider, local_path, model_provider
                     )
-                    retry_params["modelProvider"] = model_provider
+                    await active.codex_client.request(
+                        "thread/resume", {**params, "modelProvider": model_provider}
+                    )
+                    active.state.note_child_thread_subscribed(thread_id)
+                    return
+                if not (is_missing_rollout_error(exc) or is_unreadable_thread_error(exc)):
+                    raise
+                path = await _rebuild_side_chat_rollout(bridge_dir, active, child, thread_id)
                 active.state.child_usage_baselines[thread_id] = (0, 0, 0)
-                await to_thread_joined(
+                await asyncio.to_thread(
                     record_child_usage_baseline, bridge_dir, thread_id, (0, 0, 0)
                 )
-                await active.codex_client.request("thread/resume", retry_params)
+                await active.codex_client.request(
+                    "thread/resume",
+                    {
+                        **params,
+                        "path": str(path),
+                        "developerInstructions": SIDE_REFERENCE_ONLY_INSTRUCTIONS,
+                    },
+                )
             active.state.note_child_thread_subscribed(thread_id)
         except BaseException:
             active.state.subagents_by_thread.pop(thread_id, None)
             raise
 
 
-def _side_chat_workspace(bridge_dir: Path, parent: _JsonObject) -> Path:
-    """Resolve the parent's workspace for Codex's configuration layers."""
-    from omnigent.harnesses.codex_native.bridge import read_bridge_state
-
-    bridge_state = read_bridge_state(bridge_dir)
-    return Path(
-        parent.get("workspace")
-        or (bridge_state.cwd if bridge_state is not None else None)
-        or os.environ.get("OMNIGENT_RUNNER_WORKSPACE")
-        or Path.cwd()
-    ).resolve()
-
-
 async def _rebuild_side_chat_rollout(
-    bridge_dir: Path,
-    active: _SideChatForwarder,
-    child: _JsonObject,
-    thread_id: str,
-    *,
-    model_provider: str | None = None,
-    unconfigured_error: RuntimeError | None = None,
-) -> tuple[Path, str]:
+    bridge_dir: Path, active: _SideChatForwarder, child: _JsonObject, thread_id: str
+) -> Path:
     """Carry the parent's original reference context and the child's saved turns."""
     import click
 
     from omnigent.harnesses.claude_native.bridge import url_component
-    from omnigent.harnesses.codex_native.app_server import (
-        _codex_effective_model_provider,
-        codex_resume_unconfigured_model_provider,
-    )
-    from omnigent.harnesses.codex_native.bridge import codex_home_for_bridge_dir
+    from omnigent.harnesses.codex_native.app_server import _codex_effective_model_provider
+    from omnigent.harnesses.codex_native.bridge import codex_home_for_bridge_dir, read_bridge_state
     from omnigent.harnesses.codex_native.main import (
         _codex_items_with_attachment_references,
         _codex_rollout_records_from_session_items,
@@ -285,31 +255,20 @@ async def _rebuild_side_chat_rollout(
     )
     parent_response.raise_for_status()
     parent = parent_response.json()
-    workspace = _side_chat_workspace(bridge_dir, parent)
+    bridge_state = read_bridge_state(bridge_dir)
+    workspace = Path(
+        parent.get("workspace")
+        or (bridge_state.cwd if bridge_state is not None else None)
+        or os.environ.get("OMNIGENT_RUNNER_WORKSPACE")
+        or Path.cwd()
+    ).resolve()
     codex_home = codex_home_for_bridge_dir(bridge_dir)
-    if model_provider is None:
-        model_provider = await _codex_effective_model_provider(active.codex_client, workspace)
-    if unconfigured_error is not None and (
-        model_provider is None
-        or model_provider == codex_resume_unconfigured_model_provider(unconfigured_error)
-    ):
-        raise unconfigured_error
+    model_provider = await _codex_effective_model_provider(active.codex_client, workspace)
     if model_provider is None:
         raise RuntimeError("The parent Codex provider is not available. Try again.")
-    parent_item_id = child["labels"].get(PARENT_REFERENCE_ITEM_LABEL)
-    reference_instructions = SIDE_REFERENCE_ONLY_INSTRUCTIONS
-    if parent_item_id is None:
-        reference_instructions += (
-            " The original parent reference context was not saved for this side conversation "
-            "and is unavailable. Do not assume you know the parent's history."
-        )
-    boundary_payload = {
-        "type": "message",
-        "role": "developer",
-        "content": [{"type": "input_text", "text": reference_instructions}],
-    }
     try:
         parent_items: list[_JsonObject] = []
+        parent_item_id = child["labels"].get(PARENT_REFERENCE_ITEM_LABEL)
         if parent_item_id:
             saved_items = await _fetch_all_session_items_for_codex_resume(
                 active.ap_client, parent_id
@@ -346,13 +305,23 @@ async def _rebuild_side_chat_rollout(
         terminal_launch_args=parent.get("terminal_launch_args"),
     )
     records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    reference_instructions = SIDE_REFERENCE_ONLY_INSTRUCTIONS
+    if parent_item_id is None:
+        reference_instructions += (
+            " The original parent reference context was not saved for this side conversation "
+            "and is unavailable. Do not assume you know the parent's history."
+        )
     boundary = {
         "timestamp": records[0]["timestamp"],
         "type": "response_item",
-        "payload": boundary_payload,
+        "payload": {
+            "type": "message",
+            "role": "developer",
+            "content": [{"type": "input_text", "text": reference_instructions}],
+        },
     }
     if any(record.get("payload") == boundary["payload"] for record in records):
-        return path, model_provider
+        return path
     restored = [
         records[0],
         *parent_records[1:],
@@ -379,7 +348,7 @@ async def _rebuild_side_chat_rollout(
         "".join(json.dumps(record) + "\n" for record in restored), encoding="utf-8"
     )
     temporary.replace(path)
-    return path, model_provider
+    return path
 
 
 def side_chat_question_from_text(text: str) -> str | None:
