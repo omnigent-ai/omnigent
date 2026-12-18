@@ -4755,6 +4755,47 @@ def test_item_key_deletes_fit_each_bind_ceiling(
     assert _stored_positions(store, source.id) == []
 
 
+def test_subtree_delete_tolerates_a_marker_another_delete_just_committed(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """A concurrent delete inserting the marker first does not fail this one."""
+    from omnigent.db.db_models import SqlConversationLabel
+
+    if not conversation_store._supports_for_update:
+        pytest.skip("SQLite serializes the two marker transactions")
+    root = conversation_store.create_conversation()
+    engine = conversation_store._conv_engine
+    raced: list[bool] = []
+
+    def commit_marker_first(conn, cursor, statement, parameters, context, executemany):
+        if (
+            not raced
+            and "INSERT INTO conversation_labels" in statement
+            and "omnigent.deleting" in str(parameters)
+        ):
+            raced.append(True)
+            # Another delete's marker transaction commits between this one's start and insert.
+            with engine.begin() as other:
+                other.execute(
+                    SqlConversationLabel.__table__.insert().values(
+                        workspace_id=0,
+                        conversation_id=root.id,
+                        key="omnigent.deleting",
+                        value="1",
+                        updated_at=1,
+                    )
+                )
+
+    event.listen(engine, "before_cursor_execute", commit_marker_first)
+    try:
+        assert asyncio.run(conversation_store.delete_conversation(root.id)) is True
+    finally:
+        event.remove(engine, "before_cursor_execute", commit_marker_first)
+
+    assert raced
+    assert conversation_store.get_conversation(root.id) is None
+
+
 def test_fork_does_not_publish_while_its_source_is_being_deleted(
     conversation_store: SqlAlchemyConversationStore,
     monkeypatch: pytest.MonkeyPatch,
@@ -4801,12 +4842,16 @@ def test_fork_does_not_publish_while_its_source_is_being_deleted(
     assert asyncio.run(conversation_store.delete_conversation(source.id)) is True
 
 
-def test_subtree_search_cleanup_filters_in_sqlite_once(
+def test_subtree_search_cleanup_pages_the_index_inside_sqlite(
     conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Search rows go in one in-engine statement, and other conversations keep theirs."""
+    """Search rows go one bounded rowid page per statement, filtered in SQLite."""
+    import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
+
     if conversation_store._conv_engine.dialect.name != "sqlite":
         pytest.skip("SQLite full-text index only")
+    monkeypatch.setattr(store_mod, "_SEARCH_ROWID_PAGE_SIZE", 4)
     tree_ids = _conversation_tree(conversation_store)
     other = conversation_store.create_conversation()
     conversation_store.append(other.id, [_user_message(f"other {index}") for index in range(3)])
@@ -4815,8 +4860,12 @@ def test_subtree_search_cleanup_filters_in_sqlite_once(
         assert asyncio.run(conversation_store.delete_conversation(tree_ids[0])) is True
 
     search_sql = [" ".join(s.split()) for s in statements if "conversation_items_fts" in s]
-    assert len(search_sql) == 1
-    assert search_sql[0].startswith("DELETE FROM conversation_items_fts WHERE conversation_id IN")
+    pages = [s for s in search_sql if s.startswith("SELECT max(rowid)")]
+    deletes = [s for s in search_sql if s.startswith("DELETE")]
+    # Fifteen search rows at four per page take four pages and a final empty read.
+    assert len(pages) == 5 and len(deletes) == 4
+    assert all("LIMIT" in page for page in pages)
+    assert all("rowid > ? AND rowid <= ?" in statement for statement in deletes)
     assert _search_rows(conversation_store, tree_ids) == 0
     assert _search_rows(conversation_store, [other.id]) == 3
 
@@ -4850,6 +4899,37 @@ def test_fork_copies_position_ties_at_the_tail_across_a_chunk(
 
     assert len(conversation_store.list_items(fork.id).data) == 3
     assert _stored_positions(conversation_store, fork.id) == [0, 1, 2]
+
+
+def test_fork_fails_when_too_many_items_share_a_position(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A tie group past the cap fails the fork instead of an unbounded read."""
+    import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
+    from omnigent.db.db_models import SqlConversationItem
+
+    monkeypatch.setattr(store_mod, "_FORK_COPY_CHUNK_SIZE", 2)
+    monkeypatch.setattr(store_mod, "_FORK_POSITION_TIE_LIMIT", 2)
+    source = conversation_store.create_conversation()
+    items = conversation_store.append(source.id, [_user_message(f"item {i}") for i in range(3)])
+    with conversation_store._conv_session_immediate("tie_positions") as session:
+        for item in items:
+            row = session.scalar(
+                select(SqlConversationItem).where(
+                    SqlConversationItem.conversation_id == source.id,
+                    SqlConversationItem.id == item.id,
+                )
+            )
+            assert row is not None
+            row.position = 0
+    fork_id = "aa" * 16
+
+    with pytest.raises(ValueError, match="share position 0"):
+        conversation_store.fork_conversation(source.id, conversation_id=fork_id)
+
+    assert conversation_store.get_conversation(fork_id) is None
+    assert _stored_positions(conversation_store, fork_id) == []
 
 
 @pytest.mark.parametrize("table", ["comments", "policies", "permissions"])
@@ -7738,10 +7818,12 @@ def test_fork_copies_history_in_bounded_chunks(
         s
         for s in statements
         if s.lstrip().startswith("SELECT conversation_items.")
-        and "ORDER BY conversation_items.position, conversation_items.id" in s
+        and ("ORDER BY conversation_items.position" in s or "position = " in s)
+        and "conversation_items.response_id !=" in s
     ]
-    # Three full chunks, then the empty read that ends the walk.
-    assert len(chunk_reads) == 4
+    # Three full pages each with the read of their last position, then the empty
+    # page that ends the walk; every read is LIMIT-capped.
+    assert len(chunk_reads) == 7
     assert all("LIMIT" in s for s in chunk_reads)
     fork_items = conversation_store.list_items(fork.id).data
     assert [item.type for item in fork_items] == [item.type for item in source_items]
@@ -7795,10 +7877,13 @@ def test_fork_and_subtree_delete_chunk_reads_seek_their_indexes(
                 if fragment in " ".join(statement.split())
             ]
 
-    copy_plans = plans_for("ORDER BY conversation_items.position, conversation_items.id")
-    assert len(copy_plans) == 3
-    for plan in copy_plans:
+    copy_plans = plans_for("ORDER BY conversation_items.position LIMIT")
+    tie_plans = plans_for("AND conversation_items.position = ?")
+    assert len(copy_plans) == 3 and tie_plans
+    for plan in [*copy_plans, *tie_plans]:
         assert "ix_conversation_items_conversation_id_position" in plan, plan
+        # The index serves the whole ordering; no sort runs before the LIMIT.
+        assert "TEMP B-TREE" not in plan, plan
     assert "position>? AND position<?" in copy_plans[-1], copy_plans[-1]
     key_plans = plans_for("SELECT conversation_items.id, conversation_items.created_at")
     child_plans = plans_for(

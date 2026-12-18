@@ -82,7 +82,7 @@ from omnigent.db.utils import (
     SchemaPolicy,
     _supports_fts5,
     build_search_snippet,
-    delete_fts_by_conversation_ids,
+    delete_fts_page,
     delete_fts_rowid_range,
     ensure_fts_table,
     extract_search_text,
@@ -235,6 +235,9 @@ _MAX_EXTERNAL_ID_PROBES = 200
 _SUBTREE_PARENT_BATCH_SIZE = 500
 _SUBTREE_CHILD_PAGE_SIZE = 500
 _DELETE_DEPENDENT_PAGE_SIZE = 100
+_SEARCH_ROWID_PAGE_SIZE = 1000
+# Most items one fork reads at a single position; positions are unique in practice.
+_FORK_POSITION_TIE_LIMIT = 500
 _DELETE_CONVERSATION_BATCH_SIZE = 100
 _FORK_COPY_CHUNK_SIZE = 500
 # Marks a conversation whose delete has started; a fork of it does not publish.
@@ -9781,42 +9784,68 @@ class SqlAlchemyConversationStore(ConversationStore):
             _bulk_insert_conversation_items(session, item_rows)
             return insert_fts_bulk(session, chunk_fts_rows)
 
+        def source_items_query(read_sess: Session) -> Select[tuple[SqlConversationItem]]:
+            query = select(SqlConversationItem).where(
+                SqlConversationItem.workspace_id == current_workspace_id(),
+                SqlConversationItem.conversation_id == source_conversation_id,
+                SqlConversationItem.response_id != PENDING_INPUT_RESPONSE_ID,
+                SqlConversationItem.position <= cast(int, copy_through),
+            )
+            if read_sess.get_bind().dialect.driver == "mysqldb":
+                # mysqlclient's buffered cursor holds the whole native result while it
+                # builds the rows; streamed, a read peaks at its own size.
+                query = query.execution_options(stream_results=True)
+            return query
+
+        def read_source_chunk(
+            read_sess: Session, start: int
+        ) -> tuple[list[SqlConversationItem], int | None]:
+            """Read whole positions from *start*; return them and the next start, if any."""
+            # ix_conversation_items_conversation_id_position serves position order; it
+            # has no id, so a chunk never splits a position and ties sort in memory.
+            page = (
+                read_sess.execute(
+                    source_items_query(read_sess)
+                    .where(SqlConversationItem.position >= start)
+                    .order_by(SqlConversationItem.position)
+                    .limit(_FORK_COPY_CHUNK_SIZE)
+                )
+                .scalars()
+                .all()
+            )
+            if len(page) < _FORK_COPY_CHUNK_SIZE:
+                return sorted(page, key=lambda item: (item.position, item.id)), None
+            last_position = page[-1].position
+            items = [item for item in page if item.position < last_position]
+            tied = (
+                read_sess.execute(
+                    source_items_query(read_sess)
+                    .where(SqlConversationItem.position == last_position)
+                    .limit(_FORK_POSITION_TIE_LIMIT + 1)
+                )
+                .scalars()
+                .all()
+            )
+            if len(tied) > _FORK_POSITION_TIE_LIMIT:
+                raise ValueError(
+                    f"more than {_FORK_POSITION_TIE_LIMIT} items of conversation "
+                    f"{source_conversation_id!r} share position {last_position}"
+                )
+            items.extend(tied)
+            return sorted(items, key=lambda item: (item.position, item.id)), last_position + 1
+
         def copy_items_in_chunks() -> int:
             """Stage the copied items in bounded transactions and return how many."""
             copied_count = 0
-            after: tuple[int, str] | None = None
-            while copy_through is not None:
-                chunk_query = select(SqlConversationItem).where(
-                    SqlConversationItem.workspace_id == current_workspace_id(),
-                    SqlConversationItem.conversation_id == source_conversation_id,
-                    SqlConversationItem.response_id != PENDING_INPUT_RESPONSE_ID,
-                    SqlConversationItem.position <= copy_through,
-                )
+            start: int | None = 0
+            while copy_through is not None and start is not None:
                 with self._conv_session("read_fork_source_items") as read_sess:
-                    if after is not None:
-                        # The id tie-break matters: positions are not unique in the database.
-                        chunk_query = chunk_query.where(
-                            keyset_after(
-                                read_sess.get_bind().dialect.name,
-                                (SqlConversationItem.position, SqlConversationItem.id),
-                                after,
-                            )
-                        )
-                    # Keyset order over (position, id) keeps the chronological order.
-                    chunk_query = chunk_query.order_by(
-                        SqlConversationItem.position, SqlConversationItem.id
-                    ).limit(_FORK_COPY_CHUNK_SIZE)
-                    if read_sess.get_bind().dialect.driver == "mysqldb":
-                        # mysqlclient's buffered cursor holds the whole native result
-                        # while it builds the rows; streamed, a chunk peaks at its own size.
-                        chunk_query = chunk_query.execution_options(stream_results=True)
-                    source_items = read_sess.execute(chunk_query).scalars().all()
+                    source_items, start = read_source_chunk(read_sess, start)
                     if not source_items:
                         break
                     item_rows, chunk_fts_rows = prepare_chunk(
                         read_sess, source_items, copied_count
                     )
-                    after = (source_items[-1].position, source_items[-1].id)
                 search_ranges = run_write_transaction(
                     self._conv_session_immediate,
                     "insert_fork_item_chunk",
@@ -9827,8 +9856,6 @@ class SqlAlchemyConversationStore(ConversationStore):
                 staged_item_keys.extend((row["id"], row["created_at"]) for row in item_rows)
                 staged_search_ranges.extend(search_ranges)
                 copied_count += len(source_items)
-                if len(source_items) < _FORK_COPY_CHUNK_SIZE:
-                    break
             return copied_count
 
         # Items and journal rows are staged in bounded transactions and stay invisible
@@ -10251,36 +10278,56 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
 
         def delete_search_rows(conversation_ids: Iterable[str]) -> None:
-            # The SQLite search index has no conversation lookup, so this filters it in
-            # SQLite as before: one scan for any tree that fits one statement's binds.
-            for search_ids in batched(conversation_ids, _max_bound_parameters(dialect_name)):
-                run_write_transaction(
-                    self._conv_session_immediate,
-                    "delete_conversation_search_rows",
-                    lambda ap_sess, batch=search_ids: delete_fts_by_conversation_ids(
-                        ap_sess, list(batch)
-                    ),
-                )
+            # The SQLite search index has no conversation lookup, so this walks it by
+            # rowid: each statement examines one bounded page, filtering it in SQLite.
+            if not _supports_fts5(dialect_name):
+                return
+            for search_ids in batched(conversation_ids, _max_bound_parameters(dialect_name) - 2):
+                after = 0
+                while True:
+                    last = run_write_transaction(
+                        self._conv_session_immediate,
+                        "delete_conversation_search_page",
+                        lambda ap_sess, batch=search_ids, start=after: delete_fts_page(
+                            ap_sess, list(batch), start, _SEARCH_ROWID_PAGE_SIZE
+                        ),
+                    )
+                    if last is None:
+                        break
+                    after = last
 
         def mark_deleting(ap_sess: Session, batch_ids: Sequence[str]) -> None:
-            # A plain insert, so a failing label-write path cannot block the delete.
+            # Insert-if-absent, so concurrent deletes of one tree both succeed. A direct
+            # insert, not the label upsert path, so a failing label writer cannot block it.
+            from sqlalchemy.dialects.mysql import insert as mysql_insert
+            from sqlalchemy.dialects.postgresql import insert as pg_insert
+            from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+
             for batch_id in batch_ids:
-                if (
-                    ap_sess.get(
-                        SqlConversationLabel,
-                        (current_workspace_id(), batch_id, _DELETING_LABEL_KEY),
+                values = {
+                    "workspace_id": current_workspace_id(),
+                    "conversation_id": batch_id,
+                    "key": _DELETING_LABEL_KEY,
+                    "value": "1",
+                    "updated_at": now_epoch(),
+                }
+                if dialect_name == "mysql":
+                    statement = (
+                        mysql_insert(SqlConversationLabel)
+                        .values(**values)
+                        .on_duplicate_key_update(value="1")
                     )
-                    is None
-                ):
-                    ap_sess.add(
-                        SqlConversationLabel(
-                            workspace_id=current_workspace_id(),
-                            conversation_id=batch_id,
-                            key=_DELETING_LABEL_KEY,
-                            value="1",
-                            updated_at=now_epoch(),
-                        )
+                elif _supports_fts5(dialect_name):
+                    statement = (
+                        sqlite_insert(SqlConversationLabel)
+                        .values(**values)
+                        .on_conflict_do_nothing()
                     )
+                else:
+                    statement = (
+                        pg_insert(SqlConversationLabel).values(**values).on_conflict_do_nothing()
+                    )
+                ap_sess.execute(statement)
 
         def delete_items(batch_ids: Sequence[str]) -> int:
             return sum(

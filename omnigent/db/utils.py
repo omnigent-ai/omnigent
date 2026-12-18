@@ -1704,6 +1704,40 @@ def delete_fts_rowid_range(
         )
 
 
+def delete_fts_page(
+    session: Session, conv_ids: list[str], after_rowid: int, page_size: int
+) -> int | None:
+    """
+    Remove the listed conversations' FTS rows within one rowid page.
+
+    The page is the next *page_size* rows after *after_rowid* in rowid order, a seek
+    on the rowid; ownership is filtered inside SQLite, so a call examines one page.
+
+    :param session: An active SQLAlchemy session.
+    :param conv_ids: Conversation IDs whose FTS rows should be removed.
+    :param after_rowid: The last rowid of the previous page, or ``0`` to start.
+    :param page_size: Rows per page.
+    :returns: The page's last rowid, or ``None`` once no rows remain or without FTS5.
+    """
+    if not conv_ids or not (session.bind and _supports_fts5(session.bind.dialect.name)):
+        return None
+    page = f"SELECT rowid FROM {_FTS_TABLE} WHERE rowid > :after ORDER BY rowid LIMIT :limit"
+    last = session.execute(
+        text(f"SELECT max(rowid) FROM ({page})"), {"after": after_rowid, "limit": page_size}
+    ).scalar()
+    if last is None:
+        return None
+    placeholders = ", ".join(f":cid{i}" for i in range(len(conv_ids)))
+    session.execute(
+        text(
+            f"DELETE FROM {_FTS_TABLE} WHERE rowid > :after AND rowid <= :last "
+            f"AND conversation_id IN ({placeholders})"
+        ),
+        {"after": after_rowid, "last": last, **{f"cid{i}": cid for i, cid in enumerate(conv_ids)}},
+    )
+    return last
+
+
 def delete_fts_by_conversation(session: Session, conversation_id: str) -> None:
     """
     Remove all FTS rows for a conversation (SQLite-family dialects only).
