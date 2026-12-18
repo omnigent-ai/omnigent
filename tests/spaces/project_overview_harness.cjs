@@ -55,6 +55,7 @@ host.mount({
 });
 mountedFrame.contentWindow = contentWindow;
 if (scenario.failures) host.configure({ failures: scenario.failures });
+if (scenario.hostSetup) host.configure(scenario.hostSetup);
 if (scenario.latencyMs) host.configure({ latencyMs: scenario.latencyMs });
 const frameWindow = {
   parent: frameParent,
@@ -108,6 +109,7 @@ const snap = (label) => ({
   timers: timers.filter(Boolean).length,
   delays: delays.slice(),
   reads: ticketReads(),
+  listPeak: host.peakPending("tickets.v1.list"),
 });
 function click(text) {
   const button = root.all().find((e) => e.tagName === "button" && e.allText.includes(text));

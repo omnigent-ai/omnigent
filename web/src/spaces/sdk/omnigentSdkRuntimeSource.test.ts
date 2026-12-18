@@ -1913,6 +1913,12 @@ describe("omnigent SDK runtime", () => {
         });
         await vi.advanceTimersByTimeAsync(0);
         expect(partialSnapshots.at(-1)?.items.map((item) => item.id)).toEqual(["card-7"]);
+
+        // A disposed client tells its listeners nothing more.
+        partial.client.dispose();
+        document.visibilityState = "hidden";
+        document.listeners.forEach((listener) => listener());
+        expect(visibility).toEqual([false, true]);
       });
 
       it("reads a change that arrived while hidden as soon as the page shows, without another check", async () => {

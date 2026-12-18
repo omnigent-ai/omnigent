@@ -42,6 +42,9 @@
     documentCounter: 0,
     hidden: false,
     ticketConsent: 'granted',
+    holdNext: null,
+    pendingByMethod: table(),
+    peakByMethod: table(),
   };
 
   function now() {
@@ -475,6 +478,7 @@
       code: outcome.failed ? outcome.error.code : null,
     });
     if (state.cancelled[message.id]) return;
+    state.pendingByMethod[message.method] -= 1;
     reply(message.id, outcome);
   }
 
@@ -488,6 +492,14 @@
     }
     if (message.kind !== 'request') return;
     state.received.push({ at: now(), method: message.method });
+    state.pendingByMethod[message.method] = (state.pendingByMethod[message.method] || 0) + 1;
+    state.peakByMethod[message.method] = Math.max(
+      state.peakByMethod[message.method] || 0, state.pendingByMethod[message.method]);
+    if (state.holdNext && state.holdNext.method === message.method && state.holdNext.count > 0) {
+      state.holdNext.count -= 1;
+      state.held.push(message);
+      return;
+    }
     if (state.hold) {
       state.held.push(message);
       return;
@@ -571,6 +583,10 @@
       if (settings.ticketConsent === 'granted' || settings.ticketConsent === 'denied') {
         state.ticketConsent = settings.ticketConsent;
       }
+      if (settings.holdNext) {
+        // Holds the next `count` requests of `method` until release(); others are answered at once.
+        state.holdNext = { method: settings.holdNext.method, count: settings.holdNext.count };
+      }
       if (typeof settings.hold === 'boolean') {
         state.hold = settings.hold;
         if (!state.hold) window.OmnigentPreviewHost.release();
@@ -602,6 +618,8 @@
     reports: function () { return clone(state.reports); },
     navigations: function () { return clone(state.navigations); },
     received: function () { return clone(state.received); },
+    // The most requests of `method` that were unanswered at once.
+    peakPending: function (method) { return state.peakByMethod[method] || 0; },
     state: function () {
       var out = {};
       Object.keys(state.collections).forEach(function (name) {

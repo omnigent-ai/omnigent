@@ -49,6 +49,7 @@ def _run(
     page_text: str | None = None,
     failures: list | None = None,
     latency_ms: int = 0,
+    host_setup: dict | None = None,
 ) -> dict:
     node = shutil.which("node")
     if node is None:
@@ -65,6 +66,7 @@ def _run(
         "legacyHost": legacy,
         "failures": failures or [],
         "latencyMs": latency_ms,
+        "hostSetup": host_setup or {},
     }
     match = re.search(r"<script>(.*)</script>", page_text or PAGE.read_text(), re.DOTALL)
     assert match is not None
@@ -114,6 +116,10 @@ def test_empty_unsupported_empty_project_and_declined_states_render_their_own_pa
     declined = _run(tmp_path, _seed([_ticket("open", "Sample")], ticketConsent="denied"))["first"]
     assert "needs your OK" in declined["text"] and "Ask again" in declined["text"]
     assert declined["timers"] == 0
+    refused = {"method": "tickets.v1.summary", "code": "INVALID_ARGUMENT", "count": 9}
+    terminal = _run(tmp_path, _seed([_ticket("open", "Sample")]), failures=[refused])["first"]
+    assert "won't keep trying" in terminal["text"] and "Couldn't reach" not in terminal["text"]
+    assert terminal["timers"] == 0  # a failure that would repeat is not retried
 
 
 def test_a_board_with_nine_queried_stages_loads_within_the_request_budget(tmp_path: Path) -> None:
@@ -172,6 +178,36 @@ def test_a_refresh_stops_at_five_pages_a_stage_and_offers_the_search_again(tmp_p
     assert "Check older tickets" in refreshed["text"]
 
 
+def test_a_failed_stage_read_waits_for_the_others_before_a_retry_can_start(tmp_path: Path) -> None:
+    # Two stage reads are held and the third fails: the load must not end, or arm a retry, until
+    # the held reads settle, so retries never stack past the pool of three.
+    host_setup = {
+        "holdNext": {"method": "tickets.v1.list", "count": 2},
+        "failures": [{"method": "tickets.v1.list", "code": "UNAVAILABLE", "count": 1}],
+    }
+    result = _run(
+        tmp_path,
+        _seed([_ticket("in_progress", "Sample task")]),
+        [
+            {"wait": 300},
+            "fire",
+            {"wait": 300},
+            {"host": {"hold": False}},
+            {"wait": 600},
+            "fire",
+            {"wait": 600},
+        ],
+        host_setup=host_setup,
+    )
+    waiting = result["wait#0"]
+    assert waiting["skeleton"] and waiting["timers"] == 0, "no retry while reads are in flight"
+    assert result["wait#2"]["listPeak"] <= 3
+    assert result["wait#4"]["timers"] == 1  # settled: now the retry is armed
+    final = result["wait#6"]
+    assert final["listPeak"] <= 3
+    assert "Sample task" in final["text"] and "Couldn't" not in final["text"]
+
+
 def test_a_refresh_that_overlaps_an_older_page_read_keeps_both_results(tmp_path: Path) -> None:
     items = [_ticket("open", f"Sample ticket {n}") for n in range(50)]
     items.append(_ticket("open", "Sample old question", needsInput=True))
@@ -211,9 +247,10 @@ def test_a_read_refused_while_hidden_waits_quietly_then_loads(tmp_path: Path) ->
         legacy=True,
         failures=[unavailable],
     )
-    assert result["first"]["skeleton"] or "Sample task" in result["first"]["text"]
-    assert "Couldn't" not in result["first"]["text"] and "Couldn't" not in result["fire#0"]["text"]
-    assert "Sample task" in result["fire#1"]["text"]
+    for label in ("first", "fire#0"):  # still waiting: the skeleton, no error, no content yet
+        assert result[label]["skeleton"] and "Sample task" not in result[label]["text"]
+        assert "Couldn't" not in result[label]["text"]
+    assert not result["fire#1"]["skeleton"] and "Sample task" in result["fire#1"]["text"]
     assert result["first"]["timers"] == 1  # a failed or finished first read arms the next one
 
 

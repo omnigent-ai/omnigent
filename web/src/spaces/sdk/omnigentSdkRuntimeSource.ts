@@ -451,6 +451,9 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   var pageWasHidden = pageHidden();
   var visibilityListeners = [];
   function publishVisibility(visible) {
+    if (disposed) {
+      return;
+    }
     visibilityListeners.slice().forEach(function (listener) {
       try { listener(visible); } catch (error) { /* A failing listener can't stop the others. */ }
     });
@@ -1943,6 +1946,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     });
     stopPendingInputChipObserverIfEmpty();
     pendingInputListeners = [];
+    visibilityListeners = [];
     Array.from(watches).forEach(function (watch) {
       watch.dispose();
     });
