@@ -26,7 +26,6 @@ import hashlib
 import json
 import logging
 import os
-import signal
 import time
 import uuid
 from collections.abc import Mapping
@@ -35,8 +34,9 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import psutil  # type: ignore[import-untyped]
 
-from omnigent.inner._proc import remember_process_group
+from omnigent.inner._proc import refresh_process_tree, remember_process_group
 from omnigent.inner._subprocess_lifecycle import (
     close_subprocess_transport,
     terminate_subprocess,
@@ -106,12 +106,51 @@ def _format_preview(capture: _StreamCapture, limit: int = MAX_WATCH_OUTPUT_CHARS
     return text
 
 
+def _sweep_owned_group_descendants(
+    owned_pgid: int,
+    *,
+    leader_create_time: float | None,
+    window_start: float,
+    window_end: float,
+) -> None:
+    """Kill surviving members of ``owned_pgid`` only when identity checks rule out PID reuse."""
+    if os.name != "posix" or owned_pgid <= 1 or owned_pgid == os.getpgrp():
+        return
+    # If another process now holds the leader PID with a different start time,
+    # the PID/PGID has been recycled — never touch the replacement group.
+    if leader_create_time is not None:
+        with contextlib.suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+            leader = psutil.Process(owned_pgid)
+            if abs(leader.create_time() - leader_create_time) > 0.05:
+                return
+    for candidate in psutil.process_iter(["pid", "create_time"]):
+        pid = candidate.info.get("pid")
+        ctime = candidate.info.get("create_time")
+        if pid is None or ctime is None or pid == os.getpid():
+            continue
+        if not (window_start - 1.0 <= ctime <= window_end + 1.0):
+            continue
+        try:
+            if os.getpgid(pid) == owned_pgid:
+                candidate.kill()
+        except (
+            ProcessLookupError,
+            PermissionError,
+            OSError,
+            psutil.NoSuchProcess,
+            psutil.AccessDenied,
+        ):
+            continue
+
+
 async def _terminate_and_reap(
     proc: asyncio.subprocess.Process,
     *,
     owned_pgid: int | None = None,
+    leader_create_time: float | None = None,
+    window_start: float | None = None,
 ) -> None:
-    """Terminate the owned process tree (even if leader exited) and close transport."""
+    """Terminate the identity-verified process tree and close transport."""
     try:
         await terminate_subprocess(
             proc,
@@ -119,11 +158,13 @@ async def _terminate_and_reap(
             kill_timeout=_REAP_WAIT_TIMEOUT_S,
             label="watch-check",
         )
-        # Sweep any surviving members of the positively-observed process group
-        # (``kill_tree`` skips group SIGKILL once ``proc.returncode`` is set).
-        if owned_pgid is not None and owned_pgid > 1 and owned_pgid != os.getpgrp():
-            with contextlib.suppress(ProcessLookupError, PermissionError):
-                os.killpg(owned_pgid, signal.SIGKILL)
+        if owned_pgid is not None and window_start is not None:
+            _sweep_owned_group_descendants(
+                owned_pgid,
+                leader_create_time=leader_create_time,
+                window_start=window_start,
+                window_end=time.time(),
+            )
     finally:
         close_subprocess_transport(proc)
 
@@ -250,6 +291,7 @@ async def _run_check_command(
     empty = _StreamCapture(preview="", digest=_digest(""), total_chars=0)
     child_env = strip_runner_auth_secrets(os.environ)
 
+    window_start = time.time()
     try:
         proc = await asyncio.create_subprocess_shell(
             command,
@@ -268,11 +310,15 @@ async def _run_check_command(
         )
     remember_process_group(proc)
     owned_pgid: int | None = None
+    leader_create_time: float | None = None
     if os.name == "posix" and proc.pid > 1:
-        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+        with contextlib.suppress(
+            ProcessLookupError, PermissionError, OSError, psutil.NoSuchProcess, psutil.AccessDenied
+        ):
             pgid = os.getpgid(proc.pid)
             if pgid == proc.pid and pgid != os.getpgrp():
                 owned_pgid = pgid
+                leader_create_time = psutil.Process(proc.pid).create_time()
 
     async def _collect() -> tuple[_StreamCapture, _StreamCapture, int | None]:
         out_task = asyncio.create_task(
@@ -294,12 +340,16 @@ async def _run_check_command(
                 {out_task, err_task},
                 return_when=asyncio.FIRST_COMPLETED,
             )
-            # If the first stream to finish overflowed, stop the process and
-            # sibling reader immediately instead of waiting on the other pipe.
             if any(t.result().overflowed for t in done):
                 for p in pending:
                     p.cancel()
-                await _terminate_and_reap(proc, owned_pgid=owned_pgid)
+                refresh_process_tree(proc)
+                await _terminate_and_reap(
+                    proc,
+                    owned_pgid=owned_pgid,
+                    leader_create_time=leader_create_time,
+                    window_start=window_start,
+                )
                 for p in pending:
                     with contextlib.suppress(asyncio.CancelledError, Exception):
                         await p
@@ -312,12 +362,24 @@ async def _run_check_command(
             out_cap = out_task.result()
             err_cap = err_task.result()
             if out_cap.overflowed or err_cap.overflowed:
-                await _terminate_and_reap(proc, owned_pgid=owned_pgid)
+                refresh_process_tree(proc)
+                await _terminate_and_reap(
+                    proc,
+                    owned_pgid=owned_pgid,
+                    leader_create_time=leader_create_time,
+                    window_start=window_start,
+                )
                 return out_cap, err_cap, None
+            # Snapshot live descendant identities BEFORE proc.wait() reaps the leader so
+            # identity-guarded kill_tree can safely sweep surviving descendants on exit.
+            refresh_process_tree(proc)
             rc = await proc.wait()
-            # Sweep the owned process group even on normal exit so detached
-            # descendants that redirected stdio cannot accumulate across ticks.
-            await _terminate_and_reap(proc, owned_pgid=owned_pgid)
+            await _terminate_and_reap(
+                proc,
+                owned_pgid=owned_pgid,
+                leader_create_time=leader_create_time,
+                window_start=window_start,
+            )
             return out_cap, err_cap, rc
         except asyncio.CancelledError:
             for t in (out_task, err_task):
@@ -331,7 +393,13 @@ async def _run_check_command(
     try:
         out_cap, err_cap, rc = await asyncio.wait_for(_collect(), timeout=timeout_seconds)
     except TimeoutError:
-        await _terminate_and_reap(proc, owned_pgid=owned_pgid)
+        refresh_process_tree(proc)
+        await _terminate_and_reap(
+            proc,
+            owned_pgid=owned_pgid,
+            leader_create_time=leader_create_time,
+            window_start=window_start,
+        )
         return _CheckResult(
             returncode=None,
             stdout=empty,
@@ -339,7 +407,13 @@ async def _run_check_command(
             error=f"check timed out after {timeout_seconds:g}s",
         )
     except asyncio.CancelledError:
-        await _terminate_and_reap(proc, owned_pgid=owned_pgid)
+        refresh_process_tree(proc)
+        await _terminate_and_reap(
+            proc,
+            owned_pgid=owned_pgid,
+            leader_create_time=leader_create_time,
+            window_start=window_start,
+        )
         raise
 
     if out_cap.overflowed or err_cap.overflowed:
@@ -388,7 +462,7 @@ def _deliver_untrusted_output_to_inbox(
             "tool_name": "sys_watch_set",
             "status": event,
             "untrusted_command_output": True,
-            "output": json.dumps(payload),
+            "output": json.dumps(payload, ensure_ascii=False),
         },
         cap=INBOX_CAP,
         what="watch inbox",
@@ -708,9 +782,27 @@ async def _await_owned_step(
             raise
         return None, cancel_error
 
+    except Exception:
+        _unregister_if_owned(conversation_id, watch_id, step_task)
+        raise
+
     if not _reservation_owned(conversation_id, watch_id, step_task):
         return None, "session closed or watcher cancelled during registration"
     return result, None
+
+
+def _resolve_watch_cwd(
+    runner_workspace: str | Path | None,
+    agent_spec: object,
+) -> str | Path | None:
+    """Resolve effective working directory, falling back to ``agent_spec.os_env.cwd``."""
+    if runner_workspace is not None:
+        return runner_workspace
+    os_env = getattr(agent_spec, "os_env", None)
+    configured = getattr(os_env, "cwd", None) if os_env is not None else None
+    if isinstance(configured, (str, Path)) and str(configured).strip():
+        return configured
+    return None
 
 
 async def execute_watch_set(
@@ -782,6 +874,7 @@ async def execute_watch_set(
             }
         )
 
+    effective_cwd = _resolve_watch_cwd(runner_workspace, agent_spec)
     deadline = _monotonic() + validated.ttl_seconds
     watch_id = f"{_WATCH_ID_PREFIX}{uuid.uuid4().hex}"
 
@@ -800,7 +893,7 @@ async def execute_watch_set(
                 baseline_result[0] = await _run_check_command(
                     validated.command,
                     timeout_seconds=baseline_timeout,
-                    cwd=runner_workspace,
+                    cwd=effective_cwd,
                 )
 
             baseline_task: asyncio.Task[None] = asyncio.create_task(
@@ -844,7 +937,7 @@ async def execute_watch_set(
             baseline_digest=baseline_digest,
             deadline=deadline,
             server_client=server_client,
-            cwd=runner_workspace,
+            cwd=effective_cwd,
             session_inbox=session_inbox,
         ),
         name=f"watch-{watch_id}",

@@ -15,10 +15,12 @@ import httpx
 import pytest
 
 from omnigent.inner._proc import process_alive
+from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
 from omnigent.runner import app as runner_app
 from omnigent.runner import watch as runner_watch
 from omnigent.runner.identity import RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR
 from omnigent.runner.tool_dispatch import execute_tool
+from omnigent.spec.types import AgentSpec
 from omnigent.tools.builtins.watch import (
     MAX_WATCH_BASELINE_CHARS,
     MAX_WATCH_NOTE_CHARS,
@@ -539,6 +541,75 @@ async def test_watch_cleans_up_descendants_on_normal_exit_and_cancel(
             agent_spec=_unsandboxed_spec(),
         )
         assert json.loads(cancel_again)["status"] == "not_found"
+
+    # 3. Identity boundary: a reused leader PID with a mismatched create_time is never killed.
+    if os.name == "posix":
+        import time as _time
+
+        other = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            "import time; time.sleep(60)",
+            start_new_session=True,
+        )
+        try:
+            now = _time.time()
+            runner_watch._sweep_owned_group_descendants(
+                other.pid,
+                leader_create_time=now - 100.0,
+                window_start=now - 5.0,
+                window_end=now + 5.0,
+            )
+            assert process_alive(other.pid)
+        finally:
+            other.kill()
+            await other.wait()
+
+
+@pytest.mark.asyncio
+async def test_watch_uses_configured_os_env_cwd_when_runner_workspace_is_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Relative-path checks run in ``agent_spec.os_env.cwd`` when ``runner_workspace`` is None."""
+    _FastClock(monkeypatch, real_sleep_s=0.03)
+    subdir = tmp_path / "repo_subdir"
+    subdir.mkdir()
+    rel_file = subdir / "status.txt"
+    rel_file.write_text("initial\n", encoding="utf-8")
+
+    spec = AgentSpec(
+        spec_version=1,
+        os_env=OSEnvSpec(
+            type="caller_process",
+            cwd=str(subdir),
+            sandbox=OSEnvSandboxSpec(type="none"),
+        ),
+    )
+    cmd = f"{sys.executable} -c \"from pathlib import Path; print(Path('status.txt').read_text().strip())\""
+    inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    recorder = _WatchPostRecorder()
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(recorder), base_url="http://server"
+    ) as client:
+        raw = await execute_tool(
+            tool_name="sys_watch_set",
+            arguments=json.dumps(
+                {"command": cmd, "mode": "on_change", "interval_seconds": 5, "ttl_seconds": 600}
+            ),
+            conversation_id="conv_watch_cwd",
+            server_client=client,
+            runner_workspace=None,
+            agent_spec=spec,
+            session_inbox=inbox,
+            watch_approval_checked=True,
+        )
+        assert json.loads(raw)["status"] == "watching"
+
+        rel_file.write_text("updated\n", encoding="utf-8")
+        await asyncio.wait_for(recorder.post_seen.wait(), timeout=3.0)
+
+    payload = json.loads(inbox.get_nowait()["output"])
+    assert payload["untrusted_stdout"] == "updated"
 
 
 @pytest.mark.asyncio
