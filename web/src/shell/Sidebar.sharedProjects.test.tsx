@@ -233,6 +233,44 @@ it("keeps shared rows and their owners after reloading a saved filter", async ()
   expect(within(shared).getByLabelText("Shared project")).toBeInTheDocument();
 });
 
+it.each(["all", "mine"] as const)(
+  "copies only the shared project's link from %s",
+  async (filter) => {
+    const { other, namesake } = renderSharedProjects(filter, true);
+    if (filter === "mine") {
+      fireEvent.click(screen.getByRole("link", { name: "Open shared project" }));
+    }
+    const shared = await screen.findByTitle(`Shared project: ${other.name}`);
+    const before = screen.getByTestId("opened-location").textContent;
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal(
+      "navigator",
+      Object.assign(Object.create(navigator), { clipboard: { writeText } }),
+    );
+    const actions = within(shared.parentElement!).getByRole("button", {
+      name: `Project actions for ${other.name}`,
+    });
+    expect(actions.closest("a")).toBeNull();
+    fireEvent.pointerDown(actions, { button: 0, ctrlKey: false });
+    const items = await screen.findAllByRole("menuitem");
+    expect(items.map((item) => item.textContent)).toEqual(["Copy link"]);
+    fireEvent.click(items[0]);
+    await waitFor(() =>
+      expect(writeText).toHaveBeenCalledWith(
+        `http://app.example.test/projects/Shared%20launch%20plan?projectId=${other.id}`,
+      ),
+    );
+    expect(writeText.mock.calls[0][0]).not.toContain(namesake.id);
+    expect(screen.getByTestId("opened-location").textContent).toBe(before);
+    expect(shared).toHaveAttribute(
+      "href",
+      `/projects/Shared%20launch%20plan?projectId=${other.id}`,
+    );
+    if (filter === "all")
+      expect(within(shared).getByLabelText("Shared project")).toBeInTheDocument();
+  },
+);
+
 it("keeps shared projects listed after New session from all", async () => {
   const { other } = renderSharedProjects("all", true);
   await screen.findByTitle(`Shared project: ${other.name}`);

@@ -258,6 +258,10 @@ MCP independent creation.
   with the sub-agent's new result.
 - In a session with creation tools enabled, ask for a worker with
   `sys_session_create` and `placement="same_host"` or `placement="managed"`.
+  From a session an automation set policies on (`automation_policies`), the
+  worker's **Policies** list shows the automation's policies before its first
+  turn; if they cannot be set, or the feature is off, the tool reports that the
+  session was not started.
   Pass `sandbox_provider`, `sandbox_profile_id`, and `sandbox_profile_revision`
   to choose an authorized profile/revision from the
   [provider catalog](../docs/extending/provider_profiles.md).

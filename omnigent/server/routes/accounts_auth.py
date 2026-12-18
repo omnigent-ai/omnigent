@@ -61,6 +61,16 @@ if TYPE_CHECKING:
 
 _logger = logging.getLogger(__name__)
 
+
+def _close_space_sockets(request: Request, user_id: str) -> None:
+    """Close the user's space push sockets on this process, with revocation semantics.
+
+    Set by the spaces router; absent when the server has no space store.
+    """
+    for invalidate in getattr(request.app.state, "space_socket_invalidations", ()):
+        invalidate(user_id)
+
+
 # Minimum password length enforced at the route layer. Matches
 # NIST SP 800-63B §5.1.1.2 ("memorized secrets shall be at least
 # 8 characters"). We don't enforce composition rules (mix of
@@ -849,6 +859,7 @@ def create_accounts_auth_router(
             for task_id in owned_task_ids:
                 scheduler.remove(task_id)
         auth_provider.revoke_user_sessions(user_id)
+        _close_space_sockets(request, user_id)
         return Response(status_code=204)
 
     @router.post("/users/{user_id}/reset")
@@ -868,6 +879,7 @@ def create_accounts_auth_router(
             if isinstance(outcome, Response):
                 return outcome
             auth_provider.revoke_user_sessions(user_id)
+            _close_space_sockets(request, user_id)
         generation, new_password = outcome
         _logger.info(
             "auth/users/reset: %s reset by %s",
@@ -915,6 +927,7 @@ def create_accounts_auth_router(
             if isinstance(outcome, Response):
                 return outcome
             auth_provider.revoke_user_sessions(user_id)
+            _close_space_sockets(request, user_id)
         _logger.info("auth/users/me/password: changed for %s", _redact_for_log(user_id))
         resp = Response(status_code=204)
         if outcome.generation is not None:

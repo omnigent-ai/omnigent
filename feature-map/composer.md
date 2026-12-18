@@ -323,7 +323,14 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   account needs no sign-in offers **Reconnect**, which shows reconnecting,
   then the refreshed state or the reconnect error. Before the first turn the
   panel says live status appears once the agent is running. Read-only viewers
-  see the state without Reconnect. **Go to Settings** keeps the session's host
+  see the state without Reconnect. A claude-native session with a live Claude
+  Code pane shows each server as enabled or disabled in this session (not
+  loaded when Omnigent's Settings turned it off); **Disable**/**Enable** and
+  **Reconnect** type Claude Code's own `/mcp disable|enable|reconnect <name>`
+  into the pane and show the result. Enable and Disable are saved for the
+  session's project folder, as in Claude Code. They refuse, typing nothing,
+  while a turn runs or a prompt waits, and never start a stopped pane.
+  **Go to Settings** keeps the session's host
   selected even when it is a sandbox host the host picker otherwise hides.
   While the host has an enterprise `managed-mcp.json`, Claude rows are only the
   servers that file pins (no user or plugin rows), and Claude sessions reach
@@ -460,6 +467,15 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   agent will read it after its current step. The note wraps on narrow chats
   without shifting the bubble on hover. On touch, these details stay visible
   until read. Reading the message restores full opacity and removes the note.
+- `interrupt-and-send`: while a turn runs, Mod+Alt+Enter (or the zap button on
+  a queued message) stops the turn and sends that message first; the rest of
+  the queue follows in order. This is the way to redirect harnesses, such as
+  Claude Code (SDK), whose steered messages only reach the agent after the turn
+  ends. A refused stop leaves the message at the head of the queue. While the
+  queue is held (waiting for a host or sandbox, a rate limit or the first message's
+  startup) or a stop is already pending, the message only queues and the turn
+  keeps running; a failed send goes again by its Retry. With no turn running,
+  Mod+Alt+Enter sends normally. Side chats do not offer it.
 - `saved-send-waiting`: a message the server accepted and saved but the agent
   hasn't taken yet stays in place after the agent's turn ends, marked "Will be
   delivered when the agent is ready". It shows the same way after a reload or on
@@ -663,6 +679,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   that session. From the file viewer, **Attach to agent** adds a file token to
   the end of the draft.
 - Send while the agent is working to queue a message, then steer it.
+- While the agent is working, type a message and press ⌘⌥↵ (Ctrl+Alt+↵): the
+  turn stops and the message is answered next. Or click the zap button on a
+  queued message to do the same with it.
 - Hover one of your sent messages and click Edit and resend (pencil) to copy
   its text into the message box, revise, and send it as a new message.
   Attachments stay on the original message.
@@ -727,9 +746,10 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
 **New-session composer** (landing page, or New session):
 
 - Open the full-page New session with no project: the brand logo sits above a
-  time-of-day greeting. With Factory available, choose an idea card under
-  **Build your Agent Factory**: it replaces the draft and focuses the composer
-  without sending (`web/src/shell/NewChatDialog.linkedPrompt.test.tsx`).
+  time-of-day greeting. With Factory available and `factory_home_ideas` on
+  (off by default), choose an idea card under **Build your Agent Factory**: it
+  replaces the draft and focuses the composer without sending
+  (`web/src/shell/NewChatDialog.linkedPrompt.test.tsx`).
 - **Add nested agent** opens this composer scoped to the source session, with
   that session's sandbox preselected. See [sibling entry points](sessions.md#how-to-get-to-it-user-pov).
   If creation is rejected, the same composer restores the prompt and attachments.
@@ -1381,6 +1401,11 @@ node --test e2e/desktop_dictation_availability.e2e.js`): no mic against a
   preview to close without moving focus or changing the draft. Repeat before
   launch; reload the session to check persistence. The fork dialog has no composer cycle shortcuts; mobile
   without a physical keyboard continues to use the pickers.
+- **`interrupt-and-send`:**
+  `tests/e2e_ui/chat/test_interrupt_and_send.py` drives a claude-sdk session
+  with the real `claude` CLI and the mock model; the store and strip rules have
+  component coverage in `web/src/store/chatStore.test.ts` and
+  `web/src/pages/QueuedMessagesStrip.test.tsx`.
 - **`queue-and-steer`:**
   `tests/e2e_ui/chat/test_queue_steer.py::test_steer_sends_queued_message_while_busy`,
   `tests/e2e_ui/chat/test_composer_bulk_steer.py::test_bulk_steer_retries_the_whole_queue`.

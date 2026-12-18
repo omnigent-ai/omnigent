@@ -827,6 +827,8 @@ async def test_cleanup_keeps_committed_batches(
         await board.request("POST", "/" + ticket + "/comments", text="History")
     store = board.factory.tickets
     batches = 0
+    hints: list[Any] = []
+    stop = board.factory.on_ticket_activity(hints.append)
 
     def interrupted(_conn: Any, _cursor: Any, sql: str, *_args: Any) -> None:
         nonlocal batches
@@ -847,7 +849,10 @@ async def test_cleanup_keeps_committed_batches(
                 await board.request("POST", ":delete-all")
         finally:
             sa.event.remove(store._engine, "before_cursor_execute", interrupted)
+            stop()
     assert len(store.list_events(board.project, ticket).items) == 2
+    # The committed batch still reaches open panels: one whole-project hint.
+    assert [(hint.project_id, hint.ticket_ids) for hint in hints] == [(board.project, None)]
     assert (await board.request("POST", ":delete-all")) == {
         "deleted": 1,
         "removed_rows": 3,
@@ -1197,7 +1202,7 @@ async def test_ticket_watch_gates(server: Any, db_uri: str, header: str | None) 
         actor=ticket_store.EventActor(user_id=ALICE),
     )
     headers = {**AS_ALICE, **({header: "present"} if header else {})}
-    listeners, allowed = len(runtime._ticket_listeners), header is None
+    listeners, allowed = len(runtime._activity_listeners), header is None
     watch = {
         "type": "watch",
         "session_ids": [],
@@ -1213,14 +1218,14 @@ async def test_ticket_watch_gates(server: Any, db_uri: str, header: str | None) 
                 snapshots, deadline = 0, time.monotonic() + 5
                 while snapshots < 2:
                     snapshots += receive_json_before(socket, deadline)["type"] == "snapshot"
-                assert len(runtime._ticket_listeners) == listeners + 1
+                assert len(runtime._activity_listeners) == listeners + 1
         else:
             with pytest.raises(WebSocketDisconnect) as rejected:
                 with TestClient(app).websocket_connect("/v1/factory/updates", headers=headers):
                     pytest.fail("Agent requests must be rejected before accepting the socket")
             assert rejected.value.code == 1008
         assert any("FROM project_tickets" in sql for sql in statements) is allowed
-    assert len(runtime._ticket_listeners) == listeners
+    assert len(runtime._activity_listeners) == listeners
     # Old ticket watch fields must not disrupt ordinary session snapshots or read Factory data.
     with TestClient(app).websocket_connect("/v1/sessions/updates", headers=headers) as socket:
         with recorded_statements(db_uri) as statements:
@@ -1229,7 +1234,7 @@ async def test_ticket_watch_gates(server: Any, db_uri: str, header: str | None) 
                 "type": "snapshot",
                 "items": [],
             }
-            assert len(runtime._ticket_listeners) == listeners
+            assert len(runtime._activity_listeners) == listeners
         assert not any("FROM project_tickets" in sql for sql in statements)
 
 
@@ -1600,8 +1605,8 @@ async def test_list_card_stall_reads_stay_flat_as_the_page_grows(board: Any, db_
     file_stalled_cards(99)
     hundred_cards = await selects()
     assert len(hundred_cards) == len(one_card), hundred_cards
-    # The page's own role reads; the stall check reuses them instead of adding a fourth.
-    assert sum("project_identities" in sql for sql in one_card) == 3, one_card
+    # One Lead check and one role lookup. The stall check reuses the roles.
+    assert sum("project_identities" in sql for sql in one_card) == 2, one_card
     # The stall clock's whole cost is its one batched activity read, as the PR promises.
     from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 
@@ -1678,7 +1683,7 @@ async def test_list_card_query_budget_is_constant(
 
     extra = len(selects(observed)) - len(selects(baseline))
     assert extra == {"direct": 11, "project": 15, "restricted": 17}[access_mode], selects(observed)
-    assert len(selects(observed)) == {"direct": 15, "project": 21, "restricted": 23}[access_mode]
+    assert len(selects(observed)) == {"direct": 14, "project": 19, "restricted": 21}[access_mode]
     assert len(listed["data"]) == count
     assert all(row["card_status"]["agents_total"] == 4 for row in listed["data"])
     assert all(len(row["card_status"]["agents"]) == 3 for row in listed["data"])

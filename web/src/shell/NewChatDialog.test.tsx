@@ -1569,6 +1569,12 @@ it.each([false, undefined])("explains unavailable nested-agent links (%s)", (cap
   expect(screen.queryByTestId("new-chat-landing-submit")).toBeNull();
 });
 
+// Factory is available and the homepage starter cards are switched on.
+const FACTORY_IDEAS_INFO: Partial<ServerInfo> = {
+  factory_available: true,
+  features: { codex_plan_at_launch: true, factory_home_ideas: true },
+};
+
 function landingInfo(infoOverrides: Partial<ServerInfo>): ServerInfo {
   return {
     accounts_enabled: false,
@@ -4041,7 +4047,7 @@ describe("NewChatLandingScreen", () => {
     factoryChunk.attempts = 0;
     vi.useFakeTimers();
     try {
-      view.rerenderWith({ factory_available: true });
+      view.rerenderWith(FACTORY_IDEAS_INFO);
       await act(() => vi.advanceTimersByTimeAsync(20));
       expect(factoryChunk.attempts).toBeGreaterThan(0);
       expect(screen.getByTestId("new-chat-landing-input")).toBe(input);
@@ -11493,7 +11499,7 @@ describe("NewChatLandingScreen agent picker (mobile drill-in)", () => {
   }
 
   it("keeps the phone composer docked with glass and safe-area padding", async () => {
-    renderLanding({ factory_available: true });
+    renderLanding(FACTORY_IDEAS_INFO);
     const landing = screen.getByTestId("new-chat-landing");
     const composer = screen.getByTestId("new-chat-landing-composer");
     const surface = screen.getByTestId("new-chat-landing-composer-surface");

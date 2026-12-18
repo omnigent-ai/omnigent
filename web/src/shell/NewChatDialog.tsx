@@ -7932,8 +7932,12 @@ function NewChatLandingContent({
   let composerAppearance: "panel" | "glass" | "default" = "default";
   const isPlainNewSession = !floating && !onProjectHome && !siblingSourceId && !selectedProject;
   const showNewSessionHome = isPlainNewSession && !isMobileViewport;
+  // The starter cards only prefill a chat, so they stay off until they lead into Factory setup.
   const showFactoryIdeas =
-    showNewSessionHome && info !== "loading" && info.factory_available === true;
+    showNewSessionHome &&
+    info !== "loading" &&
+    info.factory_available === true &&
+    isFeatureEnabled(info, "factory_home_ideas");
   if (floating) composerAppearance = "panel";
   else if (showNewSessionHome) composerAppearance = "default";
   else if (isMobileViewport) composerAppearance = "glass";

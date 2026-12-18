@@ -338,18 +338,26 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
                     "removed_rows": 0,
                     "remaining": factory.tickets.count_project_tickets(project_id),
                 }
-            if caller.is_owner:
-                factory.settings.disable_for_cleanup(project_id, actor_user_id=caller.user_id)
-            started = time.monotonic()
-            progress = {"deleted": 0, "removed_rows": 0, "remaining": 0}
-            for _ in range(DELETE_BATCHES_PER_REQUEST):
-                batch = factory.tickets.delete_project_ticket_batch(project_id)
-                progress["deleted"] += batch["deleted"]
-                progress["removed_rows"] += batch["removed_rows"]
-                progress["remaining"] = batch["remaining"]
-                if batch["remaining"] == 0 or time.monotonic() - started >= DELETE_REQUEST_SECONDS:
-                    break
-            return progress
+            # Turning Factory off and each batch commit on their own and survive a later
+            # failure, so open panels on the project reread once however this ends.
+            try:
+                if caller.is_owner:
+                    factory.settings.disable_for_cleanup(project_id, actor_user_id=caller.user_id)
+                started = time.monotonic()
+                progress = {"deleted": 0, "removed_rows": 0, "remaining": 0}
+                for _ in range(DELETE_BATCHES_PER_REQUEST):
+                    batch = factory.tickets.delete_project_ticket_batch(project_id)
+                    progress["deleted"] += batch["deleted"]
+                    progress["removed_rows"] += batch["removed_rows"]
+                    progress["remaining"] = batch["remaining"]
+                    if (
+                        batch["remaining"] == 0
+                        or time.monotonic() - started >= DELETE_REQUEST_SECONDS
+                    ):
+                        break
+                return progress
+            finally:
+                factory.ticket_activity_hinted(caller.project.id)
 
         return await asyncio.to_thread(clear)
 

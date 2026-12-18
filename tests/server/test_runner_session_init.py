@@ -980,6 +980,64 @@ async def test_handshake_for_a_removed_agent_forwards_or_says_so() -> None:
     assert client.calls == []
 
 
+_UNRESOLVED_DETAIL = (
+    "Sub-agent 'worker' is not declared in its parent agent 'polly': it was renamed, "
+    "removed or never declared. Restore its definition or dispatch a declared sub-agent."
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("detail", "sub_agent_name", "shown"),
+    [
+        (_UNRESOLVED_DETAIL, "worker", "runner"),
+        ("x" * 501, "worker", "session"),
+        ("Sub-agent 'worker'\x1b[2J is not declared", "worker", "session"),
+        (None, "worker", "session"),
+        (None, None, "fixed"),
+    ],
+    ids=["runner-detail", "too-long", "control-chars", "missing", "missing-no-name"],
+)
+async def test_strict_init_reports_which_sub_agent_is_unresolved(
+    detail: str | None, sub_agent_name: str | None, shown: str
+) -> None:
+    """A caller that needs the runner ready learns which sub-agent failed.
+
+    Retry and other strict paths stop at session init, so the refusal is all
+    the caller gets. The runner's detail names the child and the parent it
+    searched; untrustworthy text falls back to the session row's name.
+    """
+    from omnigent.errors import SUB_AGENT_UNRESOLVED_MESSAGE
+    from omnigent.server.routes._sessions.orchestration import (
+        _ensure_runner_session_initialized,
+    )
+
+    conversation = replace(_conversation(), sub_agent_name=sub_agent_name)
+    initializer = RunnerSessionInitializer(_Registry(), server_version="test")  # type: ignore[arg-type]
+    client = _Client()
+    client.release.set()
+    client.status_code = 410
+    client.response_json = {"error": "sub_agent_unresolved", "detail": detail}
+
+    with pytest.raises(OmnigentError) as raised:
+        await _ensure_runner_session_initialized(
+            conversation.id,
+            conversation,
+            client,
+            Mock(),
+            initializer,
+            require_success=True,  # type: ignore[arg-type]
+        )
+    assert raised.value.code == ErrorCode.SUB_AGENT_UNRESOLVED
+    if shown == "runner":
+        assert raised.value.message == _UNRESOLVED_DETAIL
+    elif shown == "session":
+        assert "'worker'" in raised.value.message
+        assert "\x1b" not in raised.value.message
+    else:
+        assert raised.value.message == SUB_AGENT_UNRESOLVED_MESSAGE
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("status", "level"),
