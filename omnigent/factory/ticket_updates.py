@@ -50,6 +50,13 @@ SWEEP_PROJECTS_PER_PASS = 100
 SWEEP_SOCKETS_PER_PASS = 1000
 SWEEP_USERS_PER_PASS = 500
 _logger = logging.getLogger(__name__)
+
+
+class _Unknown:
+    """No owner observed yet for a project, as opposed to an observed ``None`` owner."""
+
+
+UNKNOWN_OWNER = _Unknown()
 _T = TypeVar("_T")
 
 
@@ -77,7 +84,9 @@ class SocketTickets:
         self._generation = 0
         # Each watched project's owner, from this socket's last read that saw it; the
         # sweep checks the background gate as that owner before reading anything.
-        self._owners: dict[str, str] = {}
+        # ``None`` is a valid owner (an unauthenticated single-user server); a project
+        # missing here has no owner observed yet.
+        self._owners: dict[str, str | None] = {}
         self._sweep: TicketSweep | None = None
         self._unsubscribe = runtime.on_ticket_activity(self._hinted)
 
@@ -237,11 +246,12 @@ class SocketTickets:
         return True
 
     def saw_owner(self, project_id: str, owner_id: str | None) -> None:
-        if owner_id is not None and any(project == project_id for project, _ in self._watched):
+        if any(project == project_id for project, _ in self._watched):
             self._owners[project_id] = owner_id
 
-    def owner_of(self, project_id: str) -> str | None:
-        return self._owners.get(project_id)
+    def owner_of(self, project_id: str) -> str | _Unknown | None:
+        """The project's observed owner (possibly ``None``), or ``UNKNOWN_OWNER``."""
+        return self._owners.get(project_id, UNKNOWN_OWNER)
 
     async def wait(self) -> None:
         await self._wake.wait()
@@ -293,7 +303,7 @@ async def _sweep_seconds(state: Any) -> float | None:
 _SweepEntry = tuple[SocketTickets, int, list[str]]
 
 
-def _owner_background_enabled(runtime: FactoryRuntime, owner_id: str) -> bool:
+def _owner_background_enabled(runtime: FactoryRuntime, owner_id: str | None) -> bool:
     """The deployment's Factory background gate, as *owner_id* and no viewer.
 
     A per-user rollout answers the gate per user, so a viewer's identity would decide it
@@ -492,11 +502,16 @@ class TicketSweep:
             return
         for (_workspace, project_id), entries in self._take():
             owner = next(
-                (o for member, _g, _ids in entries if (o := member.owner_of(project_id))), None
+                (
+                    seen
+                    for member, _g, _ids in entries
+                    if (seen := member.owner_of(project_id)) is not UNKNOWN_OWNER
+                ),
+                UNKNOWN_OWNER,
             )
-            # Fail closed: with no owner seen yet, the owner's gate is unknown, so the
+            # Fail closed: with no owner observed yet, the owner's gate is unknown, so the
             # project waits for its sockets' own read rather than costing a project read.
-            if owner is None or not await asyncio.to_thread(
+            if isinstance(owner, _Unknown) or not await asyncio.to_thread(
                 _owner_background_enabled, runtime, owner
             ):
                 continue

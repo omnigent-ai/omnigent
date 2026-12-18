@@ -605,12 +605,13 @@ def swept(board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch) -> Any:
     return app, client, project, ticket, sweep_seconds
 
 
-def _watch(watcher: Any, project: str, tickets: list[str], *, owner: str | None = ALICE) -> None:
+def _watch(watcher: Any, project: str, tickets: list[str], *, owner: Any = ALICE) -> None:
     watcher.watch(
         {"tickets": [{"project_id": project, "ticket_id": ticket} for ticket in tickets]}
     )
     # A socket's own first read records the project's owner; these tests skip that read.
-    watcher.saw_owner(project, owner)
+    if owner is not ticket_updates.UNKNOWN_OWNER:
+        watcher.saw_owner(project, owner)
 
 
 async def _sent(watcher: Any) -> list[dict[str, Any]]:
@@ -758,7 +759,7 @@ async def test_a_denied_watch_leaves_the_sweep_reading_nothing(
     watcher = ticket_updates.SocketTickets(app.state.factory, BOB)
     try:
         sweep.join(watcher)
-        _watch(watcher, project, [ticket], owner=None)
+        _watch(watcher, project, [ticket], owner=ticket_updates.UNKNOWN_OWNER)
         assert [f["type"] async for f in watcher.frames(snapshot=True)] == ["ticket_removed"]
         with recorded_statements(db_uri) as statements:
             for _ in range(3):
@@ -769,6 +770,47 @@ async def test_a_denied_watch_leaves_the_sweep_reading_nothing(
         watcher.close()
     assert statements == []
     assert sent == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("observed", ["none_owner", "unknown"])
+async def test_the_sweep_tells_an_ownerless_project_from_an_unknown_owner(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, observed: str
+) -> None:
+    # ``None`` is a valid owner (an unauthenticated single-user server): its gate is
+    # checked and the project is swept. Only a project with no owner observed is skipped.
+    app, _client, project, ticket = board
+    _shares(db_uri, project, LEVEL_READ)
+    gated: list[str | None] = []
+    owner_gate = ticket_updates._owner_background_enabled
+
+    def recorded_gate(runtime: Any, owner: str | None) -> bool:
+        gated.append(owner)
+        return owner_gate(runtime, owner)
+
+    monkeypatch.setattr(ticket_updates, "_owner_background_enabled", recorded_gate)
+    sweep = ticket_updates.TicketSweep(app.state)
+    watcher = ticket_updates.SocketTickets(app.state.factory, BOB)
+    try:
+        _watch(
+            watcher,
+            project,
+            [ticket],
+            owner=None if observed == "none_owner" else ticket_updates.UNKNOWN_OWNER,
+        )
+        sweep.join(watcher)
+        await sweep.sweep()
+        sent = await _sent(watcher)
+    finally:
+        sweep.leave(watcher)
+        watcher.close()
+    if observed == "none_owner":
+        # Gated first as the observed ``None`` owner, then as the owner the read found.
+        assert gated[0] is None and len(gated) == 2
+        assert [frame["type"] for frame in sent] == ["ticket_activity"]
+    else:
+        assert gated == []
+        assert sent == []
 
 
 @pytest.mark.asyncio
