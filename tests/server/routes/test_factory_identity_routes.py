@@ -132,6 +132,69 @@ async def _create(client: httpx.AsyncClient, project_id: str, name: str, **body:
     return created.json()["id"]
 
 
+async def test_roster_sessions_are_opt_in_readable_and_batched(board: Any, db_uri: str) -> None:
+    # Project readers see prompt waits without per-session grants or roster-sized queries.
+    client, app, project_id = board
+    url = _url(project_id)
+    assert (await client.get(url, headers=AS_ALICE)).status_code == 200
+    assert (
+        await client.get(url, params={"include_sessions": True}, headers=AS_BOB)
+    ).status_code == 404
+    _share(db_uri, project_id, LEVEL_READ)
+    identities = app.state.factory.identities
+    conversations = SqlAlchemyConversationStore(db_uri)
+
+    def bind(identity_id: str, home: str = project_id) -> str:
+        session_id = _from_agent(db_uri, ALICE)[ORCHESTRATION_SOURCE_HEADER]
+        conversations.set_conversation_project(session_id, home)
+        conversations.set_labels(session_id, {PROJECT_IDENTITY_LABEL_KEY: identity_id})
+        assert identities.set_active_session(project_id, identity_id, session_id)
+        return session_id
+
+    lead_session = bind(LEAD_IDENTITY_UUID)
+    role = identities.create_identity(project_id, actor_user_id=ALICE, name="Builder")
+    role_session = bind(role.id)
+    conversations.set_pending_elicitation_count(role_session, 2)
+    conversations.set_blocked_on(role_session, "permission prompt")
+    conversations.set_session_live_status(role_session, "waiting")
+    foreign = identities.create_identity(project_id, actor_user_id=ALICE, name="Other")
+    bind(foreign.id, await _project(client, db_uri))
+
+    extra_counts = []
+    for roster_size in (0, 4):
+        for index in range(roster_size):
+            extra = identities.create_identity(
+                project_id, actor_user_id=ALICE, name=f"Helper {index}"
+            )
+            bind(extra.id)
+        for headers in (AS_ALICE, AS_BOB):
+            with recorded_statements(engines=[sa.engine.Engine], own_work_only=True) as plain_sql:
+                plain = await client.get(url, headers=headers)
+            assert plain.status_code == 200, plain.text
+            assert all("active_session" not in row for row in plain.json()["data"])
+            with recorded_statements(engines=[sa.engine.Engine], own_work_only=True) as rich_sql:
+                rich = await client.get(url, params={"include_sessions": True}, headers=headers)
+            assert rich.status_code == 200, rich.text
+            rows = {row["id"]: row for row in rich.json()["data"]}
+            session = conversations.get_conversation(role_session)
+            assert session is not None
+            assert rows[role.id]["active_session"] == {
+                "id": role_session,
+                "title": session.title,
+                "state": "waiting for approval",
+                "pending_elicitations_count": 2,
+                "blocked_on": "permission prompt",
+                "updated_at": session.updated_at,
+            }
+            assert rows[LEAD]["active_session"]["id"] == lead_session
+            assert rows[LEAD]["active_session"]["pending_elicitations_count"] == 0
+            assert rows[foreign.id]["active_session"] is None
+            extra_counts.append(len(rich_sql) - len(plain_sql))
+    assert extra_counts[0] > 0
+    assert extra_counts[0] == extra_counts[2]
+    assert extra_counts[1] == extra_counts[3]
+
+
 @pytest.mark.parametrize("level", [None, LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE])
 async def test_each_identity_action_takes_its_level_and_owner_rules_take_the_owner(
     board: Any, db_uri: str, level: int | None
