@@ -984,25 +984,31 @@ describe("a role's session settings", () => {
 
   it.each([
     {
-      ...REVIEWER,
-      agent_id: "ag_missing",
-      session_overrides: { permission_mode: "plan" },
-      saved_permission_mode: "plan",
-      effective_harness: null,
-      effective_permission_mode: null,
-      available_permission_modes: [],
+      name: "Reviewer",
+      role: {
+        ...REVIEWER,
+        agent_id: "ag_missing",
+        session_overrides: { permission_mode: "plan" },
+        saved_permission_mode: "plan",
+        effective_harness: null,
+        effective_permission_mode: null,
+        available_permission_modes: [],
+      },
     },
-    identity({
-      id: "writer",
+    {
       name: "Writer",
-      agent_id: "ag_custom",
-      session_overrides: { permission_mode: "plan" },
-      saved_permission_mode: "plan",
-      effective_harness: null,
-      effective_permission_mode: null,
-      available_permission_modes: ["plan", "read-only"],
-    }),
-  ])("clears an unresolvable permission mode for $name", async (role) => {
+      role: identity({
+        id: "writer",
+        name: "Writer",
+        agent_id: "ag_custom",
+        session_overrides: { permission_mode: "plan" },
+        saved_permission_mode: "plan",
+        effective_harness: null,
+        effective_permission_mode: null,
+        available_permission_modes: ["plan", "read-only"],
+      }),
+    },
+  ])("clears an unresolvable permission mode for $name", async ({ name, role }) => {
     const recorded = serve({
       owned: true,
       identities: [LEAD, role],
@@ -1032,7 +1038,7 @@ describe("a role's session settings", () => {
     });
     renderHome();
     const dialog = await openTeam();
-    pick(dialog, role.name);
+    pick(dialog, name);
     await enabledSelect(dialog, "Agent");
     expect(within(dialog).getByRole("combobox", { name: "Permission mode" })).toBeDisabled();
     fireEvent.click(await within(dialog).findByRole("button", { name: "Remove permission_mode" }));
