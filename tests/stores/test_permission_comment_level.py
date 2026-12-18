@@ -47,6 +47,28 @@ def test_commenter_is_never_reported_as_owner(db_uri: str) -> None:
     assert conversations.get_session_owner(conv_id, owner_only=True) == "owner@example.com"
 
 
+def test_bounded_owner_lookup_skips_commenters(db_uri: str) -> None:
+    # Grants are scanned in user-id order, so the commenter is seen first.
+    conversations, conv_id = _session_with(
+        db_uri, {"a-commenter@example.com": LEVEL_COMMENT, "owner@example.com": LEVEL_OWNER}
+    )
+    assert conversations.get_session_owner_bounded(conv_id).user_id == "owner@example.com"
+
+
+@pytest.mark.parametrize("level", [LEVEL_READ, LEVEL_COMMENT, LEVEL_EDIT, LEVEL_OWNER])
+def test_session_lists_split_shared_and_owned_by_rank(db_uri: str, level: int) -> None:
+    conversations, conv_id = _session_with(
+        db_uri, {"owner@example.com": LEVEL_OWNER, "grantee@example.com": level}
+    )
+
+    grantee = "grantee@example.com"
+    shared = conversations.list_conversations(accessible_by=grantee, shared_only=True)
+    owned = conversations.list_conversations(accessible_by=grantee, owned_by=grantee)
+
+    assert (conv_id in {c.id for c in shared.data}) is (level != LEVEL_OWNER)
+    assert (conv_id in {c.id for c in owned.data}) is (level == LEVEL_OWNER)
+
+
 @pytest.mark.parametrize(
     "grants, expected_owner",
     [

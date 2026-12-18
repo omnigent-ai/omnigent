@@ -4103,7 +4103,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 (
                     row.user_id
                     for row in rows
-                    if row.level >= LEVEL_OWNER
+                    if row.level == LEVEL_OWNER
                     and row.user_id != RESERVED_USER_PUBLIC
                     and row.deleted_at is None
                 ),
@@ -6161,11 +6161,11 @@ class SqlAlchemyConversationStore(ConversationStore):
                     if owned_by is None or owned_by == accessible_by:
                         if shared_only:
                             access_query = access_query.where(
-                                SqlSessionPermission.level < LEVEL_OWNER
+                                SqlSessionPermission.level != LEVEL_OWNER
                             )
                         elif owned_by is not None:
                             access_query = access_query.where(
-                                SqlSessionPermission.level >= LEVEL_OWNER
+                                SqlSessionPermission.level == LEVEL_OWNER
                             )
                     stmt = stmt.where(access_query.exists())
                 if shared_only:

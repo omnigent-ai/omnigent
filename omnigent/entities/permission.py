@@ -14,7 +14,8 @@ class SessionPermission:
     :param conversation_id: The session this grant applies to,
         e.g. ``"conv_abc123"``.
     :param level: Numeric permission level: ``1`` = read,
-        ``2`` = edit, ``3`` = manage. Comparison is ``>=``.
+        ``2`` = edit, ``3`` = manage, ``4`` = owner, ``5`` = comment.
+        Compare levels with ``omnigent.server.auth.level_rank``, never ``>=``.
     """
 
     user_id: str
