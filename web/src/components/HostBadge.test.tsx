@@ -1,4 +1,14 @@
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render as testingRender,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import type { ReactNode } from "react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -81,7 +91,9 @@ const useSessionMock = vi.fn();
 const useHostsMock = vi.fn();
 const useSessionHostOnlineMock = vi.fn();
 
-vi.mock("@/hooks/useSession", () => ({
+vi.mock("@/hooks/useSession", async (importOriginal) => ({
+  sessionQueryOptions: (await importOriginal<{ sessionQueryOptions: unknown }>())
+    .sessionQueryOptions,
   useSession: (id: string | null | undefined) => useSessionMock(id),
 }));
 vi.mock("@/hooks/useHosts", () => ({
@@ -102,7 +114,21 @@ vi.mock("@/shell/SwitchHostDialog", () => ({
   ),
 }));
 
+let queryClient: QueryClient;
+function render(ui: ReactNode) {
+  return testingRender(ui, {
+    wrapper: ({ children }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    ),
+  });
+}
+
 beforeEach(() => {
+  queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  vi.stubGlobal(
+    "fetch",
+    async () => new Response(JSON.stringify({ status: "online", disk_status: null })),
+  );
   useSessionMock.mockReset();
   useHostsMock.mockReset();
   useSessionHostOnlineMock.mockReset();
@@ -126,7 +152,11 @@ beforeEach(() => {
   useSessionHostOnlineMock.mockReturnValue(true);
 });
 
-afterEach(() => cleanup());
+afterEach(() => {
+  cleanup();
+  queryClient.clear();
+  vi.unstubAllGlobals();
+});
 
 describe("HostBadge", () => {
   it.each([

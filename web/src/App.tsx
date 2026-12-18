@@ -6,7 +6,7 @@ import { useOmnigentPageView } from "@/lib/analytics";
 import { PageLoading, PaneLoading } from "@/components/PageLoading";
 import { ChunkLoadErrorBoundary } from "@/components/ChunkLoadErrorBoundary";
 import { RenderErrorBoundary } from "@/components/RenderErrorBoundary";
-import { Outlet, useLocation, useNavigate, useParams } from "@/lib/routing";
+import { Outlet, useLocation, useNavigate, useParams, useSearchParams } from "@/lib/routing";
 import { isFeatureEnabled, type FeatureKey } from "@/lib/capabilities";
 import { useProjectKanbanBoardPreference } from "@/lib/projectKanbanPreferences";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -14,6 +14,7 @@ import { AppShell } from "@/shell/AppShell";
 import { FLOATING_COMPOSER_PATH } from "@/lib/floatingComposer/floatingComposerRoute";
 import { isElectronShell } from "@/lib/nativeBridge";
 import { CANVAS_SESSION_ROUTE, CHAT_SESSION_ROUTE } from "@/lib/sessionRoutes";
+import { PROJECT_ID_PARAM } from "@/projectHome/projectHomeNavigation";
 import { ExtensionPageRoute } from "@/extensions/ExtensionPageRoute";
 
 // Bind a page component to its analytics page-view id. Declaring the id here,
@@ -85,6 +86,12 @@ const ProjectHomePage = withPageView(
   "project_home",
   withPaneLoading(
     lazy(() => import("@/pages/ProjectHomePage").then((m) => ({ default: m.ProjectHomePage }))),
+  ),
+);
+const TicketLinkPage = withPageView(
+  "ticket_link",
+  withPaneLoading(
+    lazy(() => import("@/pages/TicketLinkPage").then((m) => ({ default: m.TicketLinkPage }))),
   ),
 );
 const TasksPage = withPaneLoading(
@@ -164,12 +171,20 @@ function FeatureGatedPage({
 // With the board turned off in Settings, a project link opens that project's composer.
 function ProjectHomeRoute() {
   const boardEnabled = useProjectKanbanBoardPreference();
+  const info = useServerInfo();
+  const [searchParams] = useSearchParams();
+  const explicitProject = searchParams.has(PROJECT_ID_PARAM);
+  const sessionBoards = isFeatureEnabled(info, "project_kanban");
   const { projectName = "" } = useParams<{ projectName: string }>();
   const navigate = useNavigate();
   useEffect(() => {
-    if (!boardEnabled) navigate(`/?project=${encodeURIComponent(projectName)}`, { replace: true });
-  }, [boardEnabled, navigate, projectName]);
-  return boardEnabled ? <ProjectHomePage /> : null;
+    if (sessionBoards && !boardEnabled && !explicitProject)
+      navigate(`/?project=${encodeURIComponent(projectName)}`, { replace: true });
+  }, [sessionBoards, boardEnabled, explicitProject, navigate, projectName]);
+  if (info === "loading") return <PaneLoading />;
+  if (!sessionBoards && !(explicitProject && info.factory_available === true))
+    return <NotFoundPage />;
+  return boardEnabled || explicitProject ? <ProjectHomePage /> : null;
 }
 
 function AppRedirect({ to }: { to: string }) {
@@ -296,12 +311,17 @@ function AppRoutes({ basename }: AppProps) {
             }
           />
           <Route path={`${prefix}/inbox`} element={<InboxPage />} />
+          <Route path={`${prefix}/projects/:projectName`} element={<ProjectHomeRoute />} />
           <Route
-            path={`${prefix}/projects/:projectName`}
+            path={`${prefix}/projects/:projectId/:ticketRef`}
             element={
-              <FeatureGatedPage feature="project_kanban">
-                <ProjectHomeRoute />
-              </FeatureGatedPage>
+              info === "loading" ? (
+                <PaneLoading />
+              ) : info.factory_available !== true ? (
+                <NotFoundPage />
+              ) : (
+                <TicketLinkPage />
+              )
             }
           />
           <Route
@@ -339,8 +359,10 @@ function AppRoutes({ basename }: AppProps) {
             <Route
               path={`${prefix}/tasks/:taskId`}
               element={
-                <FeatureGatedPage feature="automations_v2">
-                  <TaskDetailPage />
+                <FeatureGatedPage
+                  feature={isFeatureEnabled(info, "automations_v2") ? "automations_v2" : "factory"}
+                >
+                  <TaskDetailPage watcherOnly={!isFeatureEnabled(info, "automations_v2")} />
                 </FeatureGatedPage>
               }
             />

@@ -750,6 +750,13 @@ to share one policy across `sys_os_*` and terminals, and how to set up network
 egress rules, see the `sandbox:` examples below and the sandbox source under
 `omnigent/inner/`.
 
+`sandbox.docker_build` is an experimental boolean request for Linux bwrap
+build support, and defaults to `false`. This release has no build engine:
+setting it to `true` logs read-only prerequisite diagnostics and leaves the
+existing sandbox restrictions intact. Unverified storage, launcher permissions
+and shared resource accounting are reported as unavailable. It never connects
+to a host Docker daemon. With the option absent or `false`, no build checks run.
+
 Runner-local `sys_os_read`, `sys_os_write` and `sys_os_edit` calls reuse a helper
 within a session when the environment spec, sandbox mounts and inherited
 environment values remain unchanged.
@@ -1416,10 +1423,17 @@ entries and rename such policy selectors to the `sys_` names.
 `sys_agent_list` / `sys_agent_get`.
 
 The session read tools (`sys_session_list` / `sys_session_get_history` /
-`sys_session_get_info`), `sys_session_rename`, `ui_open_file`, and `sys_cancel_task`
+`sys_session_get_info`), `sys_session_rename`, `sys_session_compact`, `ui_open_file`, and `sys_cancel_task`
 have no key: any agent in a multi-agent session needs the reads, and async work
 handles point at the cancel tool. [`ui_open_file`](agent-ui-api.md) asks current
 session viewers to open a workspace-relative file without switching sessions.
+`sys_session_compact()` queues compaction of the calling session after its turn
+ends. Save essential working state first, call it directly, then finish the turn.
+Pending requests coalesce; a queued result confirms acceptance, not completion.
+A pending request has no time limit; stopping, clearing or deleting the
+session, or restarting the runner, drops it.
+It uses the existing compaction support in Claude SDK and native Claude, Codex,
+OpenCode, Cursor, Pi, Hermes, Qwen and Devin. Other harnesses return an error.
 
 ## Complete example
 

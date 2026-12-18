@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import re
+import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic.json_schema import SkipJsonSchema
 
 from omnigent.entities.scheduled_task import ScheduledRunLogContext
 from omnigent.inner.native_attachments import (
@@ -355,10 +358,28 @@ class StartupInputOptions(BaseModel):
     scheduled_run: ScheduledRunLogContext | None = None
     #: What sent the input without anyone typing it, e.g. ``"ticket_update"``.
     automatic: str | None = None
+    #: Server-only cap retained with a forwarded input, never copied from client options.
+    factory_level_cap: SkipJsonSchema[int | None] = None
+    factory_source_session_id: SkipJsonSchema[str | None] = None
 
 
 # Longest message phase or origin label kept, e.g. Codex ``"partial_answer"``.
 _MAX_MESSAGE_LABEL_LENGTH = 64
+
+# Origin the server stamps on user messages a runner posts (e.g. sub-agent wake
+# notices). Only runner posts may carry it; the events route refuses it otherwise.
+RUNTIME_MESSAGE_ORIGIN = "runtime"
+
+
+def without_runtime_origin(data: Any) -> Any:
+    """Drop the server-only runtime origin from client-supplied item data.
+
+    Paths that replay transcripts (imports, seeded items, transcript mirrors)
+    strip it rather than refusing it, so exported sessions still import.
+    """
+    if isinstance(data, Mapping) and data.get("origin") == RUNTIME_MESSAGE_ORIGIN:
+        return {key: value for key, value in data.items() if key != "origin"}
+    return data
 
 
 def message_label(label: object) -> str | None:
@@ -450,6 +471,17 @@ class MessageData(BaseModel):
         if self.role == "user" and self.phase is not None:
             raise ValueError("user messages cannot carry 'phase'")
         return self
+
+
+def external_item_id(session_id: str, source_id: str) -> str:
+    """
+    Stable item id for an external item a harness forwarded with ``source_id``.
+
+    :param session_id: The session, e.g. ``"conv_abc123"``.
+    :param source_id: The harness's own record id, e.g. a transcript uuid.
+    :returns: A hex uuid5, so a re-forwarded item maps to the same id.
+    """
+    return uuid.uuid5(uuid.NAMESPACE_URL, f"omnigent-external-item:{session_id}:{source_id}").hex
 
 
 def synthesize_conversation_title(
@@ -601,6 +633,10 @@ class ReasoningData(BaseModel):
     encrypted_content: str | None = None
 
 
+# Tail of the marker a compaction snapshot writes over a dropped binary payload.
+_OMITTED_PAYLOAD_SUFFIX = " content omitted from the compaction snapshot]"
+
+
 def _binary_payload_omitted(media_type: str, _payload_length: int) -> str:
     """
     Build the marker written over a dropped compaction-snapshot payload.
@@ -613,7 +649,28 @@ def _binary_payload_omitted(media_type: str, _payload_length: int) -> str:
     :param _payload_length: Unused.
     :returns: The replacement text.
     """
-    return f"[{media_type or 'binary'} content omitted from the compaction snapshot]"
+    return f"[{media_type or 'binary'}{_OMITTED_PAYLOAD_SUFFIX}"
+
+
+def is_omitted_binary_payload(value: object) -> bool:
+    """
+    Whether *value* is the marker a compaction snapshot stores over a binary payload.
+
+    :param value: A block's payload field, e.g. ``source.data`` or ``image_url``.
+    :returns: ``True`` for a marker written by the snapshot strip.
+    """
+    return (
+        isinstance(value, str)
+        and value.startswith("[")
+        and value.endswith(_OMITTED_PAYLOAD_SUFFIX)
+    )
+
+
+# User turn the runner replays before a summary-only compaction's summary.
+COMPACTION_SUMMARY_REPLAY_PROMPT = (
+    "[Automatically generated summary of prior conversation context.]\n\n"
+    "Please provide a summary of our conversation so far."
+)
 
 
 class CompactionData(BaseModel):
@@ -690,6 +747,13 @@ class NativeToolData(BaseModel):
     """
 
     item: dict[str, Any]
+
+    @field_validator("item")
+    @classmethod
+    def reject_framework_blocks(cls, item: dict[str, Any]) -> dict[str, Any]:
+        """Replayed as-is, so it can't carry the notice blocks only the server writes."""
+        reject_authored_framework_notices(item)
+        return item
 
 
 class ResourceEventData(BaseModel):

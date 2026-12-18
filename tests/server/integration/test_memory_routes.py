@@ -10,16 +10,23 @@ import pytest
 from fastapi import FastAPI
 
 from omnigent.memory_availability import MEMORY_HEADER, MEMORY_SEARCH_HEADER
-from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
+from omnigent.runner.native.orchestration import (
+    _claude_auto_memory_env,
+    _codex_own_memory_launch,
+    _session_memory_opted_out,
+)
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ, UnifiedAuthProvider
 from omnigent.server.feature_flags import FEATURES_ENV_VAR, resolve_feature_flags
+from omnigent.spec.types import AgentSpec
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import HostStore
+from omnigent.stores.memory_store import MemoryActor, MemoryEntry, MemoryPage
 from omnigent.stores.memory_store.hindsight_store import HindsightMemoryStore
 from omnigent.stores.memory_store.sqlalchemy_store import SqlAlchemyMemoryStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
@@ -82,6 +89,51 @@ async def _write(client: httpx.AsyncClient, headers: dict[str, str], path: str, 
     )
 
 
+@pytest.mark.parametrize("native_setting", ["0", "1", None])
+async def test_native_launch_refreshes_preference_and_preserves_inherited_native_memory(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    native_setting: str | None,
+):
+    if native_setting is None:
+        monkeypatch.delenv("CLAUDE_CODE_DISABLE_AUTO_MEMORY", raising=False)
+    else:
+        monkeypatch.setenv("CLAUDE_CODE_DISABLE_AUTO_MEMORY", native_setting)
+    session = await _create_session_as(auth_client, "", "alice")
+    session_id = session["id"]
+    runner_headers = _bind_runner(db_uri, session_id)
+    spec = AgentSpec(spec_version=1, memory_preference_available=True)
+    response = await auth_client.get(
+        "/v1/settings/managed-memory",
+        headers={
+            ORCHESTRATION_SOURCE_HEADER: session_id,
+            RUNNER_TUNNEL_TOKEN_HEADER: "unbound",
+        },
+    )
+    assert response.status_code == 403
+
+    assert (
+        await auth_client.put(
+            "/v1/settings/managed-memory", headers=ALICE, json={"enabled": False}
+        )
+    ).status_code == 200
+    auth_client.headers.update(runner_headers)
+    opted_out = await _session_memory_opted_out(spec, auth_client, session_id)
+    assert opted_out is True
+    assert await _claude_auto_memory_env(spec, auth_client, opted_out=opted_out) == {}
+    auth_client.headers.update(BOB)
+    assert await _codex_own_memory_launch(spec, auth_client, session_id=session_id) == ([], None)
+    del auth_client.headers["X-Forwarded-Email"]
+    assert (
+        await auth_client.put("/v1/settings/managed-memory", headers=ALICE, json={"enabled": True})
+    ).status_code == 200
+    opted_out = await _session_memory_opted_out(spec, auth_client, session_id)
+    assert opted_out is False
+    expected = {} if native_setting is not None else {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
+    assert await _claude_auto_memory_env(spec, auth_client, opted_out=opted_out) == expected
+
+
 async def test_owner_writes_reads_lists_and_deletes(auth_client: httpx.AsyncClient):
     written = await auth_client.put(
         "/v1/memory/entry",
@@ -137,6 +189,67 @@ async def test_users_cannot_see_each_others_memory(auth_client: httpx.AsyncClien
     assert (
         await auth_client.delete("/v1/memory/entry", params={"path": "/secret"}, headers=BOB)
     ).json() == {"deleted": False}
+
+    batch = await auth_client.post(
+        "/v1/memory/entries:batchDelete", json={"paths": ["/secret"]}, headers=BOB
+    )
+    assert batch.json() == {"results": [{"path": "/secret", "status": "missing"}]}
+    assert (
+        await auth_client.get("/v1/memory/entry", params={"path": "/secret"}, headers=ALICE)
+    ).status_code == 200
+
+
+async def test_batch_delete_reports_each_outcome_and_bounds_input(auth_client: httpx.AsyncClient):
+    await _write(auth_client, ALICE, "/present", "x")
+    result = await auth_client.post(
+        "/v1/memory/entries:batchDelete",
+        json={"paths": ["/present", "/missing", "relative"]},
+        headers=ALICE,
+    )
+    assert result.json() == {
+        "results": [
+            {"path": "/present", "status": "deleted"},
+            {"path": "/missing", "status": "missing"},
+            {"path": "relative", "status": "failed"},
+        ]
+    }
+    for paths in ([], ["/entry"] * 101):
+        response = await auth_client.post(
+            "/v1/memory/entries:batchDelete", json={"paths": paths}, headers=ALICE
+        )
+        assert response.status_code == 422
+
+
+async def test_batch_delete_by_id_uses_listed_identity_and_authenticated_actor(
+    auth_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+):
+    url = "/v1/memory/entries:batchDelete"
+    for body in (
+        {"entry_ids": []},
+        {"entry_ids": [""]},
+        {"entry_ids": ["one"] * 101},
+        {"entry_ids": ["one"], "paths": ["/a"]},
+        {"entry_ids": ["one"], "actor_id": "bob"},
+    ):
+        assert (await auth_client.post(url, json=body, headers=ALICE)).status_code == 422
+
+    # Simulate a store with stable IDs; the default SQL store only supports paths.
+    def list_entries(self, actor, *args):
+        return MemoryPage([MemoryEntry(actor, "/a", "", None, 1, 1, entry_id="one")])
+
+    def delete_by_id(self, actor, ids):
+        return [
+            (key, "deleted" if actor == MemoryActor("user", "alice") else "missing") for key in ids
+        ]
+
+    monkeypatch.setattr(SqlAlchemyMemoryStore, "list", list_entries)
+    monkeypatch.setattr(SqlAlchemyMemoryStore, "delete_many_by_id", delete_by_id)
+    listed = await auth_client.get("/v1/memory/entries", headers=ALICE)
+    entry_id = listed.json()["entries"][0]["entry_id"]
+    assert entry_id == "one"
+    for headers, status in ((BOB, "missing"), (ALICE, "deleted")):
+        result = await auth_client.post(url, json={"entry_ids": [entry_id]}, headers=headers)
+        assert result.json() == {"results": [{"entry_id": "one", "status": status}]}
 
 
 async def test_the_actor_cannot_be_supplied_by_the_request(auth_client: httpx.AsyncClient):
@@ -206,10 +319,12 @@ async def test_without_a_permission_store_tool_calls_are_refused(
     assert (await _write(auth_client, ALICE, "/a", "x")).status_code == 200
 
 
-async def test_info_advertises_memory(auth_client: httpx.AsyncClient):
+@pytest.mark.parametrize("memory_backend", ["sqlalchemy", "hindsight"])
+async def test_info_advertises_memory(auth_client: httpx.AsyncClient, memory_backend: str):
     info = await auth_client.get("/v1/info", headers=ALICE)
 
     assert info.json()["memory"] is True
+    assert info.json()["memory_search"] is (memory_backend == "hindsight")
 
 
 async def test_by_default_the_routes_and_the_capability_are_off(
@@ -219,6 +334,7 @@ async def test_by_default_the_routes_and_the_capability_are_off(
 
     assert (await auth_client.get("/v1/memory/entries", headers=ALICE)).status_code == 404
     assert (await auth_client.get("/v1/info", headers=ALICE)).json()["memory"] is False
+    assert (await auth_client.get("/v1/info", headers=ALICE)).json()["memory_search"] is False
 
 
 _JSON = {"content-type": "application/json"}
@@ -234,6 +350,9 @@ _JSON = {"content-type": "application/json"}
         ),
         pytest.param("PUT", "/v1/memory/entry", {"json": {}}, id="write-without-fields"),
         pytest.param("POST", "/v1/memory/search", {"json": {}}, id="search-without-query"),
+        pytest.param(
+            "POST", "/v1/memory/entries:batchDelete", {"json": {"paths": []}}, id="empty-batch"
+        ),
         pytest.param(
             "PUT",
             "/v1/memory/entry",
@@ -425,8 +544,15 @@ async def test_bundle_download_offers_search_for_a_backend_that_can_search(
     url = f"/v1/sessions/{session['id']}/agent/contents"
 
     enabled = await auth_client.get(url, headers=ALICE)
+    saved = await auth_client.put(
+        "/v1/settings/managed-memory", headers=ALICE, json={"enabled": False}
+    )
+    opted_out = await auth_client.get(url, headers=ALICE)
     auth_app.state.feature_flags = resolve_feature_flags({})
     disabled = await auth_client.get(url, headers=ALICE)
 
+    assert saved.status_code == 200
     assert enabled.headers[MEMORY_SEARCH_HEADER] == "1"
+    assert opted_out.headers[MEMORY_HEADER] == "0"
+    assert opted_out.headers[MEMORY_SEARCH_HEADER] == "1"
     assert disabled.headers[MEMORY_SEARCH_HEADER] == "0"

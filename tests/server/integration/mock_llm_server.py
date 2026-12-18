@@ -1230,6 +1230,7 @@ def _anthropic_betas(request: Request, body: object) -> list[str]:
 
 
 @app.post("/v1/messages", response_model=None)
+@app.post("/ai-gateway/anthropic/v1/messages", response_model=None)
 async def create_message(
     request: Request,
 ) -> StreamingResponse | JSONResponse:
