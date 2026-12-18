@@ -7350,11 +7350,13 @@ def _run_tmux(socket_path: str, *args: str, allow_missing_target: bool = False) 
 
     _check_injection_cancelled()
     operation = args[0] if args else ""
+    # A stamped Enter already ends with the set-option for this submission.
+    if operation == "send-keys" and args[-1] == "Enter" and "-l" not in args:
+        args = (*args, ";", "set-option", "-gu", "@submitted_entry")
     if operation == "send-keys" and "-t" in args:
         target = args[args.index("-t") + 1]
         args = ("copy-mode", "-q", "-t", target, ";", *args)
-    entry_id = _INJECTED_ENTRY.get()
-    if entry_id and operation in ("send-keys", "paste-buffer"):
+    if operation in ("send-keys", "paste-buffer"):
         # Cancel only our own increment from the terminal's input hooks.
         args = (*args, ";", "set-option", "-gF", "@other_writes", "#{e|-:#{@other_writes},1}")
     cmd = ["tmux", "-S", socket_path, *args]

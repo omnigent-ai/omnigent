@@ -6128,6 +6128,15 @@ def test_inject_user_message_rejects_a_message_with_nothing_to_paste(
 _LEAVE_COPY_MODE = ["copy-mode", "-q", "-t", "claude:0.0", ";"]
 
 
+def _tmux_input_command(cmd: list[str]) -> list[str]:
+    """Let the fake pane see the keystroke or paste before tmux updates its options."""
+    if cmd[-5:] == [";", "set-option", "-gF", "@other_writes", "#{e|-:#{@other_writes},1}"]:
+        cmd = cmd[:-5]
+    if cmd[-4:] == [";", "set-option", "-gu", "@submitted_entry"]:
+        cmd = cmd[:-4]
+    return cmd
+
+
 @pytest.mark.parametrize(
     "content,expected_payload",
     [
@@ -6225,6 +6234,7 @@ def test_inject_user_message_pastes_content_then_submits(
         :returns: A fake CompletedProcess with rc=0.
         """
         del kwargs
+        cmd = _tmux_input_command(cmd)
         if "capture-pane" in cmd:
             return SimpleNamespace(returncode=0, stdout=tui["pane"], stderr="")
         if "load-buffer" in cmd:
@@ -6421,6 +6431,7 @@ def test_inject_user_message_escapes_unsupported_slash_command_payload(
         :returns: Fake CompletedProcess with rc=0.
         """
         del kwargs
+        cmd = _tmux_input_command(cmd)
         if "capture-pane" in cmd:
             return SimpleNamespace(returncode=0, stdout=tui["pane"], stderr="")
         if "load-buffer" in cmd:
@@ -6506,6 +6517,7 @@ def _run_unknown_command_injection(
         :returns: Fake CompletedProcess with rc=0.
         """
         del kwargs
+        cmd = _tmux_input_command(cmd)
         if "capture-pane" in cmd:
             return SimpleNamespace(returncode=0, stdout=tui["pane"], stderr="")
         if "load-buffer" in cmd:
@@ -6628,6 +6640,7 @@ def test_stale_rejection_in_scrollback_does_not_trigger_redelivery(
         :returns: Fake CompletedProcess with rc=0.
         """
         del kwargs
+        cmd = _tmux_input_command(cmd)
         if "capture-pane" in cmd:
             return SimpleNamespace(returncode=0, stdout=tui["pane"], stderr="")
         if "load-buffer" in cmd:
@@ -6774,6 +6787,7 @@ def test_inject_user_message_waits_for_claude_prompt_before_typing(
             input-box state; send-keys returns rc=0.
         """
         del kwargs
+        cmd = _tmux_input_command(cmd)
         if "capture-pane" in cmd:
             idx = min(capture_calls["n"], len(boot_panes) - 1)
             capture_calls["n"] += 1
@@ -6953,6 +6967,7 @@ def test_inject_user_message_verifies_submit_after_transient_capture_loss(
             simulated input-box pane, other calls return rc=0.
         """
         del kwargs
+        cmd = _tmux_input_command(cmd)
         if "capture-pane" in cmd:
             if len(enters) == 1 and tui["missing_captures"] < 3:
                 tui["missing_captures"] += 1
@@ -7027,6 +7042,7 @@ def test_inject_user_message_retries_enter_for_a_draft_below_the_prompt_row(
         :returns: Fake CompletedProcess; capture-pane returns the simulated pane.
         """
         del kwargs
+        cmd = _tmux_input_command(cmd)
         if "capture-pane" in cmd:
             return SimpleNamespace(returncode=0, stdout=tui["pane"], stderr="")
         if "paste-buffer" in cmd:
@@ -7095,6 +7111,7 @@ def test_paste_into_a_resuming_tui_waits_for_the_composer_before_any_enter(
         :returns: Fake CompletedProcess; capture-pane returns the simulated pane.
         """
         del kwargs
+        cmd = _tmux_input_command(cmd)
         if "capture-pane" in cmd:
             if tui["replaying"]:
                 tui["replay_captures"] += 1
@@ -7202,6 +7219,7 @@ def test_inject_user_message_sends_no_extra_enter_after_an_accepted_submit(
         :returns: Fake CompletedProcess; capture-pane returns the simulated pane.
         """
         del kwargs
+        cmd = _tmux_input_command(cmd)
         if "capture-pane" in cmd:
             return SimpleNamespace(returncode=0, stdout=tui["pane"], stderr="")
         if "paste-buffer" in cmd:
@@ -7256,6 +7274,7 @@ def test_inject_user_message_retries_enter_for_a_draft_with_invisible_characters
         :returns: Fake CompletedProcess; capture-pane returns the simulated pane.
         """
         del kwargs
+        cmd = _tmux_input_command(cmd)
         if "capture-pane" in cmd:
             return SimpleNamespace(returncode=0, stdout=tui["pane"], stderr="")
         if "paste-buffer" in cmd:
@@ -7322,6 +7341,7 @@ def test_inject_user_message_ignores_rows_below_an_unclosed_input_box(
         :returns: Fake CompletedProcess; capture-pane returns the simulated pane.
         """
         del kwargs
+        cmd = _tmux_input_command(cmd)
         if "capture-pane" in cmd:
             return SimpleNamespace(returncode=0, stdout=tui["pane"], stderr="")
         if "paste-buffer" in cmd:
@@ -7380,6 +7400,7 @@ def test_inject_user_message_raises_when_draft_never_submits(
             simulated input-box pane, other calls return rc=0.
         """
         del kwargs
+        cmd = _tmux_input_command(cmd)
         if "capture-pane" in cmd:
             pane = "" if capture_lost and tui["enters"] else tui["pane"]
             return SimpleNamespace(returncode=0, stdout=pane, stderr="")
@@ -7445,6 +7466,7 @@ def test_inject_user_message_backs_off_enter_retries_on_stalled_tui(
             simulated input-box pane, other calls return rc=0.
         """
         del kwargs
+        cmd = _tmux_input_command(cmd)
         if "capture-pane" in cmd:
             return SimpleNamespace(returncode=0, stdout=tui["pane"], stderr="")
         if "paste-buffer" in cmd:
@@ -7506,6 +7528,7 @@ def test_inject_user_message_outlasts_slow_submit_acceptance(
             simulated input-box pane, other calls return rc=0.
         """
         del kwargs
+        cmd = _tmux_input_command(cmd)
         if "capture-pane" in cmd:
             return SimpleNamespace(returncode=0, stdout=tui["pane"], stderr="")
         if "paste-buffer" in cmd:
@@ -7568,6 +7591,7 @@ def test_inject_slash_command_outlasts_slow_submit_acceptance(
             simulated input-box pane, other calls return rc=0.
         """
         del kwargs
+        cmd = _tmux_input_command(cmd)
         if "capture-pane" in cmd:
             return SimpleNamespace(returncode=0, stdout=tui["pane"], stderr="")
         if "-l" in cmd and cmd[-1] == "/effort high":
@@ -7633,6 +7657,7 @@ def test_inject_control_key_sends_named_keystroke(
         :returns: A fake CompletedProcess with rc=0.
         """
         del kwargs
+        cmd = _tmux_input_command(cmd)
         captured.append(cmd)
         return _FakeCompleted()
 
@@ -7961,6 +7986,7 @@ def test_inject_slash_command_clears_draft_pastes_literal_then_enter(
     def _fake_run(cmd: list[str], **kwargs: object) -> _FakeCompleted:
         """Record one tmux invocation; return rc=0 and an idle composer."""
         del kwargs
+        cmd = _tmux_input_command(cmd)
         captured.append(cmd)
         result = _FakeCompleted()
         if "capture-pane" in cmd:
@@ -8204,6 +8230,7 @@ class _FakeModeCycleTmux:
     def run(self, cmd: list[str], **kwargs: object) -> object:
         """Serve capture-pane / send-keys like the real tmux binary."""
         del kwargs
+        cmd = _tmux_input_command(cmd)
         if "capture-pane" in cmd:
             # Serve the pre-keystroke mode for the first `stale_reads`
             # captures after a press, the way a mid-repaint pane does.
@@ -8467,6 +8494,7 @@ def test_set_permission_mode_raises_when_footer_never_renders(
     def _fake_run(cmd: list[str], **kwargs: object) -> object:
         """Render a mounted input box that never shows a mode footer."""
         del kwargs
+        cmd = _tmux_input_command(cmd)
         if "capture-pane" in cmd:
             pane = "╭────────╮\n❯ \n╰────────╯\n  Opus 5 │ 0/1M (0%)\n"
             return SimpleNamespace(returncode=0, stdout=pane, stderr="")
@@ -15415,6 +15443,7 @@ def test_inject_user_message_restores_an_occupied_input_box_first(
         """
         nonlocal first_capture
         del kwargs
+        cmd = _tmux_input_command(cmd)
         if "capture-pane" in cmd:
             if first_capture:
                 first_capture = False
@@ -15946,6 +15975,7 @@ def test_inject_user_message_retries_a_swallowed_occupied_input_escape(
             simulated pane, other calls return rc=0.
         """
         del kwargs
+        cmd = _tmux_input_command(cmd)
         if "capture-pane" in cmd:
             return SimpleNamespace(returncode=0, stdout=tui["pane"], stderr="")
         if cmd[-1] == "Escape":
@@ -16010,6 +16040,7 @@ def test_inject_user_message_sends_no_escape_into_launcher_output(
             simulated pane, other calls return rc=0.
         """
         del kwargs
+        cmd = _tmux_input_command(cmd)
         if "capture-pane" in cmd:
             captures["n"] += 1
             if captures["n"] > 20 and tui["pane"] == _LAUNCHER_OUTPUT_PANE:
@@ -16054,6 +16085,7 @@ def test_occupied_input_retries_stay_outside_the_double_escape_window(
             simulated pane, other calls return rc=0.
         """
         del kwargs
+        cmd = _tmux_input_command(cmd)
         if "capture-pane" in cmd:
             return SimpleNamespace(returncode=0, stdout=_MODEL_PICKER_PANE, stderr="")
         if cmd[-1] == "Escape":

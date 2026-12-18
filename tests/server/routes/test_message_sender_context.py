@@ -491,7 +491,7 @@ def test_identical_prompts_need_unambiguous_senders(tmp_path: Path, first: str) 
 
 
 @pytest.mark.skipif(shutil.which("tmux") is None, reason="requires a real tmux binary")
-@pytest.mark.parametrize("submission", ["injected", "edited", "discarded"])
+@pytest.mark.parametrize("submission", ["injected", "interrupt_and_model", "edited", "discarded"])
 async def test_claude_native_names_queued_and_idle_senders(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, submission: str
 ) -> None:
@@ -500,12 +500,15 @@ async def test_claude_native_names_queued_and_idle_senders(
     from omnigent.inner.terminal import TerminalInstance
     from omnigent.runtime.harnesses._executor_adapter import _extract_injection_content
 
-    # A line echoed once is a draft. cat repeats it when Enter reaches the pane.
+    # cat -v repeats the draft on Enter without replaying cursor movement escapes.
     capture = bridge._capture_pane
+    model_command = "/model sonnet"
 
     def composer(socket_path: str, target: str, **kwargs: Any) -> str:
         pane = capture(socket_path, target, **kwargs)
-        draft = next((text for text in ("review", "ship") if pane.count(text) % 2), "")
+        draft = next(
+            (text for text in ("review", "ship", model_command) if pane.count(text) % 2), ""
+        )
         return f"──────────────────────────────\n❯ {draft}\n──────────────────────────────\n"
 
     monkeypatch.setattr(bridge, "_capture_pane", composer)
@@ -526,6 +529,7 @@ async def test_claude_native_names_queued_and_idle_senders(
             socket_path=directory / "tmux.sock",
             private_dir=tmp_path,
             command="cat",
+            args=["-v"],
         )
         try:
             await terminal.launch(cwd=tmp_path)
@@ -538,8 +542,12 @@ async def test_claude_native_names_queued_and_idle_senders(
                 (bridge_dir / bridge.CLAUDE_FRAMEWORK_CONTEXT_FILE).read_text()
             )["entries"]
             assert "review" in pane and pending["id"] not in pane and "Message sender" not in pane
-            if submission == "injected":
+            if submission in ("injected", "interrupt_and_model"):
                 assert take_pending_framework_context(bridge_dir, "review") == sender_notice(ALICE)
+                if submission == "interrupt_and_model":
+                    bridge.inject_interrupt(bridge_dir)
+                    bridge.inject_slash_command(bridge_dir, command=model_command)
+                    assert bridge._submitted_entry(bridge_dir) is None
                 turn = runner_message_content(
                     [{"type": "input_text", "text": "ship"}], BOB, "claude-native"
                 )
