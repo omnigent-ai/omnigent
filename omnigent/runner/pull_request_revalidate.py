@@ -129,7 +129,12 @@ _sent: dict[tuple[str, str, str], deque[float]] = {}
 
 @contextmanager
 def request_slot(
-    account: tuple[str, str], kind: str, caps: dict[str, int], deadline: float
+    account: tuple[str, str],
+    kind: str,
+    caps: dict[str, int],
+    deadline: float,
+    *,
+    stopped: Callable[[], bool] = lambda: False,
 ) -> Iterator[None]:
     """Hold a slot for one GitHub request as ``account``, or raise :class:`Deferred`.
 
@@ -137,7 +142,8 @@ def request_slot(
     ``deadline``. The minute's cap of its ``kind`` (``rest`` or ``graphql``) is checked under
     the same lock before and after every wait, and the request counts toward it when it gets
     its slot, so waiters never overshoot it. Nothing is kept for an account once its minute
-    has passed.
+    has passed. ``stopped`` is checked under the lock before and after every wait too: once it
+    says so, as a rate limit does, a waiting request is deferred instead of sent.
     """
     per_minute = caps[
         "rest_requests_per_minute" if kind == "rest" else "graphql_queries_per_minute"
@@ -146,6 +152,8 @@ def request_slot(
     with _slots:
         while True:
             # Checked again after every wait: requests that got slots meanwhile were counted.
+            if stopped():
+                raise Deferred
             now = time.monotonic()
             window = _sent.setdefault(window_key, deque())
             while window and now - window[0] >= _WINDOW_SECONDS:
@@ -172,6 +180,29 @@ def request_slot(
                 if not _in_flight[key]:
                     del _in_flight[key]
             _forget_idle_windows()
+            _slots.notify_all()
+
+
+@contextmanager
+def process_slot(caps: dict[str, int], deadline: float) -> Iterator[None]:
+    """Hold one of the host's ``gh`` process permits, or raise :class:`Deferred` at ``deadline``.
+
+    For ``gh`` runs that aren't one account's GitHub request, such as looking up an account's
+    token and login: they count toward the host-wide cap but no account's budget.
+    """
+    with _slots:
+        while _in_flight.get(_ALL_ACCOUNTS, 0) >= caps["gh_processes"]:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not _slots.wait(remaining):
+                raise Deferred
+        _in_flight[_ALL_ACCOUNTS] = _in_flight.get(_ALL_ACCOUNTS, 0) + 1
+    try:
+        yield
+    finally:
+        with _slots:
+            _in_flight[_ALL_ACCOUNTS] -= 1
+            if not _in_flight[_ALL_ACCOUNTS]:
+                del _in_flight[_ALL_ACCOUNTS]
             _slots.notify_all()
 
 
@@ -230,26 +261,34 @@ def _get(
     call: _Call, account: _Account, endpoint: str, etag: str | None, jq: str
 ) -> github.HttpAnswer | None:
     """One conditional GET as ``account``; ``None`` when gh printed no HTTP answer."""
-    if account.key in call.rate_limited:
-        raise Deferred
     condition = ["-H", f"If-None-Match: {etag}"] if etag else []
     argv = ["api", "--hostname", account.host, "--include", *condition, endpoint, "--jq", jq]
-    with request_slot(account.key, "rest", call.caps, call.deadline):
+
+    def stopped() -> bool:
+        with call.lock:
+            return account.key in call.rate_limited
+
+    # The account's stop is checked again once a slot frees, and a rate limit is noted before
+    # the slot is released, so a request queued behind one is never sent.
+    with request_slot(account.key, "rest", call.caps, call.deadline, stopped=stopped):
         timeout = min(_REQUEST_SECONDS, call.deadline - time.monotonic())
         if timeout <= 0:
             raise Deferred
         result = github._gh(argv, cwd=call.root, token=account.token, timeout=timeout)
-    answer = github._http_answer(result)
-    if answer is None:
-        return None
-    call.note_rate_limit(answer.headers)
-    if answer.code == 429 or (
-        answer.code == 403
-        and (answer.headers.get("x-ratelimit-remaining") == "0" or "retry-after" in answer.headers)
-    ):
-        with call.lock:
-            call.rate_limited.add(account.key)
-        raise RateLimited
+        answer = github._http_answer(result)
+        if answer is None:
+            return None
+        call.note_rate_limit(answer.headers)
+        if answer.code == 429 or (
+            answer.code == 403
+            and (
+                answer.headers.get("x-ratelimit-remaining") == "0"
+                or "retry-after" in answer.headers
+            )
+        ):
+            with call.lock:
+                call.rate_limited.add(account.key)
+            raise RateLimited
     if answer.code == 200 and result[0] != 0:
         return None
     return answer
@@ -538,8 +577,12 @@ def _checks_group(
         source, reason = "graphql", "too_many_checks"
     elif validators is None or not validators.required_checks_known:
         source, reason = "graphql", "required_checks_unknown"
-    elif base_ref is None:
+    elif base_ref is None or not validators.base_ref:
         source, reason = "graphql", "base_unknown"
+    elif base_ref != validators.base_ref:
+        # The rule's required checks are the old base branch's: GraphQL decides until the
+        # web learns the new branch's.
+        source, reason = "graphql", "base_changed"
     else:
         rulesets = _ruleset_checks(call, account, row.reference, base_ref)
         if rulesets is None:
@@ -680,8 +723,14 @@ def _graphql_ci(call: _Call, rows: list[_Row]) -> None:
                 ci |= {"rest_state": row.rest_state, "agrees": row.rest_state == state}
 
 
-def _accounts(root: str, references: list[PullRequestRef]) -> dict[str, _Account | str]:
-    """Each URL's account, or why none can be named; looked up once per account per call."""
+def _accounts(
+    root: str, references: list[PullRequestRef], caps: dict[str, int], deadline: float
+) -> dict[str, _Account | str]:
+    """Each URL's account, or why none can be named; looked up once per account per call.
+
+    Each lookup runs ``gh`` (the token, and ``GET /user`` for the active one) under one of the
+    host's process permits. One that can't get a permit by ``deadline`` is ``deferred``.
+    """
     resolved: dict[tuple[str, str | None], _Account | str] = {}
     accounts: dict[str, _Account | str] = {}
     with metadata.resolve_deadline():
@@ -689,7 +738,11 @@ def _accounts(root: str, references: list[PullRequestRef]) -> dict[str, _Account
             saved = github._config.github_account_preference(github._repo_argument(reference))
             key = (reference.host.lower(), saved or None)
             if key not in resolved:
-                found = metadata.account_for(root, reference)
+                try:
+                    with process_slot(caps, deadline):
+                        found = metadata.account_for(root, reference)
+                except Deferred:
+                    found = _DEFERRED
                 resolved[key] = (
                     found
                     if isinstance(found, str)
@@ -697,6 +750,10 @@ def _accounts(root: str, references: list[PullRequestRef]) -> dict[str, _Account
                 )
             accounts[reference.url] = resolved[key]
     return accounts
+
+
+# An account lookup that found no free process permit in time.
+_DEFERRED = "deferred"
 
 
 def revalidate(root: str, request: Any) -> dict[str, Any]:
@@ -715,18 +772,20 @@ def revalidate(root: str, request: Any) -> dict[str, Any]:
     rows = [
         _Row(reference, None, request.validators.get(reference.url)) for reference in references
     ]
+    call = _Call(root, time.monotonic() + _CALL_SECONDS, limits())
     if github._in_sandbox():
         for row in rows:
             row.answer = {"status": "failed", "login_unresolved": "sandbox"}
     else:
-        accounts = _accounts(root, references)
+        accounts = _accounts(root, references, call.caps, call.deadline)
         for row in rows:
             account = accounts[row.reference.url]
-            if isinstance(account, str):
+            if account == _DEFERRED:
+                row.answer = {"status": "deferred"}
+            elif isinstance(account, str):
                 row.answer = {"status": "failed", "login_unresolved": account}
             else:
                 row.account = account
-    call = _Call(root, time.monotonic() + _CALL_SECONDS, limits())
     pending = [row for row in rows if row.account is not None]
     with github._gh_deadline_scope(call.deadline):
         if pending:
