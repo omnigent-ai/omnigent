@@ -492,18 +492,24 @@ def values(
     Ticket metrics validate bounded lifetime histories before filtering the window;
     a short window can still refuse with the history limit instead of a partial value.
     Identical reads that overlap share one computation; the result depends only on
-    these arguments and the day, never on who asks.
+    these arguments, the definitions revision this read loaded and the day, never on
+    who asks. A read that starts after a save loads the new revision, so it never
+    joins a computation still holding the previous one.
     """
     _, today = _days(days, now)
+    definitions = kpis.current(runtime, project, identity_id=identity_id)
     return _shared(
-        ("values", runtime, project, days, identity_id, today),
-        lambda: _values(runtime, project, days=days, identity_id=identity_id, now=now),
+        ("values", runtime, project, days, identity_id, today, definitions["revision"]),
+        lambda: _values(
+            runtime, project, definitions, days=days, identity_id=identity_id, now=now
+        ),
     )
 
 
 def _values(
     runtime: "FactoryRuntime",
     project: str,
+    definitions: dict[str, Any],
     *,
     days: int,
     identity_id: str | None,
@@ -513,7 +519,6 @@ def _values(
     _, today = _days(days, now)
     first, last = today - days, today - 1
     earliest = min(first, today - TREND_DAYS)
-    definitions = kpis.current(runtime, project, identity_id=identity_id)
     unsupported_head = definitions.get("unreadable_reason") == "unsupported_head"
     if definitions.get("readable") is False and not unsupported_head:
         skipped["role_kpi_rev" if identity_id is not None else "kpi_rev"] += 1

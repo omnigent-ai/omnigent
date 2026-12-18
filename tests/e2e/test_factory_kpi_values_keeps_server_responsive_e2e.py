@@ -12,10 +12,10 @@ the API the test seeds a 1,500-ticket board, moves a third of the tickets throug
 review to done (some sent back once first) and sets ticket KPIs. A first KPI read
 checks every ticket's history was readable. A comment then moves the board on, so
 the timed reads start cold: sixteen KPI reads go out together while an
-out-of-process probe, another person browsing the board, GETs a 50-card stage
-page every 25 ms. Every probe call that overlaps the reads must answer within the
-limit, every read must finish within its own limit, and every read must return
-the values the first read did.
+out-of-process probe, another person browsing the board, GETs the board's first
+50-card ticket page every 25 ms. Every probe call that overlaps the reads must
+answer within the limit, every read must finish within its own limit, and every
+read must return the values the first read did.
 
 Run:
     uv run --no-sync pytest \\
@@ -57,7 +57,7 @@ KPIS = [
         ("Time to merged", "time_to_merged_median_hours", "at_most", 24),
     ]
 ]
-# A 50-card stage page answers in tens of milliseconds while the reads run. Replaying the
+# A 50-card ticket page answers in tens of milliseconds while the reads run. Replaying the
 # board's history one ticket at a time holds it for over a second.
 _MAX_PROBE_LATENCY_S = 0.5
 # Sixteen overlapping Summary reads finish in a few seconds. One history read per ticket,
@@ -148,7 +148,8 @@ def test_concurrent_kpi_reads_on_a_large_board_keep_other_requests_fast(tmp_path
                 response = own.get(values, params={"days": 30})
                 return response, time.monotonic() - began
 
-        board = f"{base}/v1/projects/{project_id}/tickets?stage_id=open&limit=50"
+        # The probe sends only the path; the default ticket page holds 50 cards.
+        board = f"{base}/v1/projects/{project_id}/tickets"
         with out_of_process_probe(board, tmp_path / "board-probe.jsonl") as samples:
             started = time.monotonic()
             with ThreadPoolExecutor(READERS) as pool:

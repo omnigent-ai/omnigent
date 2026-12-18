@@ -176,6 +176,19 @@ def test_ticket_queries_pin_their_range_and_batch_indexes(db_uri: str) -> None:
                 partial(store.list_project_events, project, after=first.next_cursor, limit=1),
                 event_position,
             )
+            # One-row pages cross from one ticket's events to the next without a gap.
+            scanned, cursor = [], None
+            while True:
+                page = store.list_project_events(project, after=cursor, limit=1)
+                scanned += [(event.ticket_id, event.position) for event in page.items]
+                if (cursor := page.next_cursor) is None:
+                    break
+            assert scanned == sorted(
+                (event.ticket_id, event.position)
+                for item in tickets
+                for event in store.list_events(project, item.id).items
+            )
+            assert {ticket_id for ticket_id, _ in scanned} == {item.id for item in tickets}
         sessions_index = session_created if reverse else session_primary
         links = query(
             partial(store.ticket_sessions, project, ticket.id, limit=1, newest_first=reverse),
