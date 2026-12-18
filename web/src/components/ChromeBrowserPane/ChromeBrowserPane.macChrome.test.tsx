@@ -12,6 +12,8 @@ import { chooseMacChrome, type MacChromeChoice, takeOverOnThisMac } from "./macC
 import type * as SetupApiModule from "./chromeBrowserSetupApi";
 import type * as LocalSocketModule from "./macChromeLocalSocket";
 import type { MacChromeViewerBridge } from "./macChromeLocalSocket";
+import { notifyMacChromeAction } from "@/lib/macChrome";
+import { forgetAgentUsesThisMacChrome } from "./macChromeAgentSessions";
 
 /** A server attach or a Mac viewer port: what the pane sent, and what it hears. */
 const { FakeSocket } = vi.hoisted(() => {
@@ -134,6 +136,7 @@ async function goLive(socket: FakeSocketInstance) {
 }
 
 beforeEach(() => {
+  forgetAgentUsesThisMacChrome("conv_1");
   FakeSocket.server = [];
   FakeSocket.mac = [];
   vi.stubGlobal("WebSocket", FakeServerSocket);
@@ -210,6 +213,44 @@ describe("ChromeBrowserPane on the desktop's Mac Chrome", () => {
     expect(chooseMacChrome).not.toHaveBeenCalled();
     expect(FakeSocket.mac).toHaveLength(0);
     expect(screen.queryByText("This Mac")).not.toBeInTheDocument();
+  });
+
+  it("moves to this Mac's Chrome once the agent acts there, though the host has a Chrome", async () => {
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive(FakeSocket.server[0]);
+    // Another session's agent changes nothing here.
+    await act(async () => notifyMacChromeAction("conv_2", "navigate"));
+    expect(FakeSocket.mac).toHaveLength(0);
+    await act(async () => notifyMacChromeAction("conv_1", "click"));
+    expect(FakeSocket.server[0].readyState).toBe(3);
+    expect(FakeSocket.mac).toHaveLength(1);
+    await goLive(FakeSocket.mac[0]);
+    expect(screen.getByText("This Mac")).toBeInTheDocument();
+  });
+
+  it("shows the agent's Mac Chrome at once on the next attach", async () => {
+    await act(async () => notifyMacChromeAction("conv_1", "navigate"));
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await settle();
+    expect(FakeSocket.server).toHaveLength(0);
+    expect(FakeSocket.mac).toHaveLength(1);
+    expect(chooseMacChrome).not.toHaveBeenCalled();
+  });
+
+  it("goes back to host first once the agent's use of this Mac is stopped", async () => {
+    await act(async () => notifyMacChromeAction("conv_1", "navigate"));
+    const { unmount } = render(<ChromeBrowserPane conversationId="conv_1" />);
+    await settle();
+    await goLive(FakeSocket.mac[0]);
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Browser menu" }));
+    await user.click(
+      await screen.findByRole("menuitem", { name: "Stop this session's agent using this Chrome" }),
+    );
+    unmount();
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await settle();
+    expect(FakeSocket.server).toHaveLength(1);
   });
 
   it("says when the session runs on another Mac, and moves it here on request", async () => {

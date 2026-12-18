@@ -1,6 +1,8 @@
 import { useEffect } from "react";
 import { revealChromeBrowser } from "@/lib/chromeBrowserLinks";
 import { onMacChromeAction } from "@/lib/macChrome";
+// Loaded with the shell, so the pane knows which sessions' agents use this Mac's Chrome.
+import "@/components/ChromeBrowserPane/macChromeAgentSessions";
 
 /**
  * Show the session's Chrome browser tab when its agent's navigate runs in this Mac's Chrome.

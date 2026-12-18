@@ -209,7 +209,10 @@ server or the host. The Mac needs the desktop app and Google Chrome in
 - **The host's Chrome wins.** The tab first attaches to the host. Only when the
   host says it has no Chrome does the desktop show its own. When the host's
   runner is offline, a session already shown on this Mac stays here, and the tab
-  switches back to the host's Chrome once the runner returns with one.
+  switches back to the host's Chrome once the runner returns with one. The one
+  exception is a session whose agent acts in this Mac's Chrome (a host can own a
+  Chrome its agent doesn't drive): the tab shows the Mac's Chrome, the one the
+  agent uses, from its first action until you stop the agent using it.
 - **Where it runs.** Chrome runs headless on the Mac, at 2x, driven over a
   DevTools pipe: it has no debugging port, so no other program on the Mac can
   reach it. Frames go straight from Electron to the tab and never reach the
