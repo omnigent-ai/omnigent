@@ -3,6 +3,7 @@ import { ChatPullRequestReferenceScope } from "@/shell/pullRequestReferences/Cha
 import { SelectionPopup } from "./SelectionPopup";
 import { EditSentMessageContext, useEditSentMessage } from "./editSentMessage";
 import { SideChatSettings } from "./SideChatSettings";
+import { SideChatSendToMain } from "./SideChatSendToMain";
 import {
   useCallback,
   useEffect,
@@ -41,6 +42,7 @@ import {
   reorderCommittedRequestElicitations,
   shouldShowWorkingIndicator,
   stripGatedSubagentRoutingChips,
+  buildRateLimitedBubbles,
   withUncommittedUserBubbles,
 } from "@/components/chat/chatBubbleParts";
 import {
@@ -94,6 +96,7 @@ import { type ComposerSendOptions, shouldQueueSend } from "@/lib/messageQueue";
 import { attachmentAccept, clipboardFiles, validateAttachments } from "@/lib/attachments";
 import { insertPastedText } from "@/lib/composerText";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { isFeatureEnabled } from "@/lib/capabilities";
 import { useConversationEntryState } from "@/hooks/useConversationEntryState";
 import { useAutoGrowTextarea } from "@/hooks/useAutoGrowTextarea";
 import { useDictationInsert } from "@/hooks/useDictationInsert";
@@ -108,7 +111,7 @@ import { useSkills } from "@/hooks/useSkills";
 import { useTypeToComposer } from "@/hooks/useTypeToComposer";
 import { useSlashCompletion } from "@/hooks/useSlashCompletion";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
-import { useFileMentionHarnesses } from "@/lib/agentLabels";
+import { useSessionFileMentions } from "@/hooks/useSessionFileMentions";
 import { skillInvocationPrefix } from "@/lib/harnessSetup";
 import {
   nativeShellHarness,
@@ -120,6 +123,8 @@ import { isNativeTerminalSession } from "@/lib/nativeCodingAgents";
 import { isPermissionModeCycleKey } from "@/lib/permissionModeCycle";
 import {
   isSideChatCommand,
+  sideChatHasAnswer,
+  sideChatSendToMainPrompt,
   sideChatSettingsMutationKey,
   usesNativeSideChatFork,
 } from "@/lib/sideChat";
@@ -140,7 +145,6 @@ import {
 import {
   composerInlineMentions,
   detectMentionAt,
-  harnessSupportsFileMentions,
   mergeTaggedDrafts,
   presentTaggedMentions,
   recallFileMentions,
@@ -504,6 +508,9 @@ export function SideChatPane({
   }, [blocks, inherited, filterHistory, copiedIdPrefix, awaitingRule]);
 
   const bubbleCacheRef = useRef<BubbleCache>(createBubbleCache());
+  const allQueuedMessages = useChatStore((s) => s.queuedMessages);
+  const steerQueuedMessage = useChatStore((s) => s.steerMessage);
+  const dequeueQueuedMessage = useChatStore((s) => s.dequeueMessage);
   const bubbles = useMemo<Bubble[]>(() => {
     const committed = stripGatedSubagentRoutingChips(
       reorderCommittedRequestElicitations(
@@ -519,14 +526,23 @@ export function SideChatPane({
     );
     // A session opened in a grid shows its undelivered startup messages too.
     // Inherited items stay as invisible anchors even when their bubbles are hidden.
-    return withUncommittedUserBubbles(
-      committed,
-      pendingUserMessages,
-      failedInputs,
-      getCurrentAuthorId(),
-      failedUploads,
-      failedInputs.length > 0 ? orderedTranscriptItemIds(loadedItemIds, visibleBlocks) : [],
-    );
+    const author = getCurrentAuthorId();
+    return [
+      ...withUncommittedUserBubbles(
+        committed,
+        pendingUserMessages,
+        failedInputs,
+        author,
+        failedUploads,
+        failedInputs.length > 0 ? orderedTranscriptItemIds(loadedItemIds, visibleBlocks) : [],
+      ),
+      // Sends a rate limit refused wait to go again where they were sent, after the rest.
+      ...buildRateLimitedBubbles(
+        allQueuedMessages.filter((m) => m.conversationId === childId),
+        author,
+        { retry: steerQueuedMessage, remove: dequeueQueuedMessage },
+      ),
+    ];
   }, [
     visibleBlocks,
     loadedItemIds,
@@ -535,11 +551,21 @@ export function SideChatPane({
     pendingUserMessages,
     failedUploads,
     failedInputs,
+    allQueuedMessages,
+    childId,
+    steerQueuedMessage,
+    dequeueQueuedMessage,
     subagentRoutingOverride,
     sessionStatus,
   ]);
 
   const lastAssistantIndex = liveCandidateAssistantIndex(bubbles);
+  const sourceChatId = session?.sideChatParentId ?? parentIdFromLabels(session?.labels);
+  // The side chat's agent delivers the summary with `sys_session_message`, which the server
+  // gates on this flag. The runner and admin switches that can also block it are not visible here.
+  const serverInfo = useServerInfo();
+  const queryClient = useQueryClient();
+  const sessionOrchestrationEnabled = isFeatureEnabled(serverInfo, "session_orchestration");
   const showsWorking =
     (!readOnly || fullSession) &&
     (starting || computeIsTurnActive(sessionStatus, state.status === "streaming"));
@@ -738,6 +764,29 @@ export function SideChatPane({
             fullSession={fullSession}
           />
         )}
+        {!fullSession &&
+          !pending &&
+          !readOnly &&
+          !starting &&
+          !showsWorking &&
+          sourceChatId !== null &&
+          boundAgentId !== null &&
+          sessionOrchestrationEnabled &&
+          sideChatHasAnswer(bubbles) && (
+            <SideChatSendToMain
+              onClick={() => {
+                followSentMessage();
+                void useChatStore
+                  .getState()
+                  .send(sideChatSendToMainPrompt(sourceChatId), boundAgentId, undefined, {
+                    pinnedConversationId: childId,
+                  })
+                  .finally(
+                    () => void queryClient.invalidateQueries({ queryKey: ["session", childId] }),
+                  );
+              }}
+            />
+          )}
         {(!fullSession || !readOnly) && (
           <div className={cn("shrink-0 px-3 pt-3", evenComposerPadding ? "pb-3" : "pb-5")}>
             {readOnly ? (
@@ -1247,7 +1296,6 @@ function SideChatComposer({
   useDismissOnEscape(commandNotice !== null, () => setCommandNotice(null));
   // A grid cell's "@" picker: the full-screen composer's menu over the cell's session.
   // Side chats never open it, so their listing queries stay off.
-  const fileMentionHarnesses = useFileMentionHarnesses(gridCell);
   const [typedMention, setTypedMention] = useState<MentionState | null>(null);
   // A send or an edit can change the text under an open "@", which then closes its menu.
   const mention =
@@ -1256,8 +1304,7 @@ function SideChatComposer({
       ? typedMention
       : null;
   const { children: cellChildren } = useChildSessions(gridCell ? childId : null);
-  const fileMentionsEnabled =
-    gridCell && harnessSupportsFileMentions(harness, fileMentionHarnesses);
+  const fileMentionsEnabled = useSessionFileMentions(childId, harness, session?.hostId, gridCell);
   // A cell's root listing waits on the workspace environment, as the all-files query does.
   const environment = useWorkspaceEnvironment(gridCell ? childId : undefined, {
     enabled: fileMentionsEnabled,

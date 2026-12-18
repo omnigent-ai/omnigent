@@ -49,8 +49,10 @@ def _new(dedupe_key: str = "v1:aaa", user_id: str = "alice", **overrides: object
 
 def test_create_and_read_back(store: SqlAlchemyInboxItemStore) -> None:
     chart = {"type": "chart", "chart": {"title": "Errors", "x": ["a"], "series": []}}
-    created = store.create(_new(media=[chart]))
+    result = store.create_with_result(_new(media=[chart]))
+    created = result.item
 
+    assert result.replaced_expired is False
     assert (created.status, created.resolution, created.resolution_action) == (
         "unread",
         "none",
@@ -171,8 +173,10 @@ def test_create_refreshes_expired_collision_after_stale_preflight(
     """A post whose duplicate check missed a newer expired same-key item replaces it."""
     winner = store.create(_new(expires_at=1))
 
-    replacement = store.create(_new(source_session_id="b" * 32))
+    result = store.create_with_result(_new(source_session_id="b" * 32))
+    replacement = result.item
 
+    assert result.replaced_expired is True
     assert replacement.dedupe_key == "v1:aaa"
     retired = store.get(winner.id, "alice")
     assert retired is not None
@@ -210,12 +214,17 @@ def test_a_live_replacement_that_wins_the_retry_is_reported_as_a_duplicate(
 def test_retiring_an_expired_item_frees_its_key(store: SqlAlchemyInboxItemStore) -> None:
     expired = store.create(_new(expires_at=5))
 
-    fresh = store.create(_new(), retire_item_id=expired.id)
+    result = store.create_with_result(_new(), retire_item_id=expired.id)
+    fresh = result.item
 
+    assert result.replaced_expired is True
     retired = store.get(expired.id, "alice")
     assert retired is not None
     assert retired.dedupe_key == f"v1:aaa#{expired.id}"
     assert store.get_by_dedupe_key("alice", "v1:aaa") == fresh
+    # A stale hint is not a replacement when no matching key is retired.
+    unrelated = store.create_with_result(_new(dedupe_key="v1:other"), retire_item_id=expired.id)
+    assert unrelated.replaced_expired is False
 
 
 def test_list_pages_newest_first_and_filters(store: SqlAlchemyInboxItemStore) -> None:
@@ -249,6 +258,7 @@ def test_list_keeps_an_item_once_when_its_status_moves_between_the_reads(
     newest, moving, oldest = sorted(items, key=lambda i: (i.created_at, i.id), reverse=True)
     store.update(moving.id, "alice", status="read", now=10)
     page = store._page
+    unread_ids: set[str] = set()
 
     def reread_after_the_status_moves(session: object, user_id: str, **kwargs: object) -> list:
         rows = page(session, user_id, **kwargs)  # type: ignore[arg-type]
@@ -257,13 +267,19 @@ def test_list_keeps_an_item_once_when_its_status_moves_between_the_reads(
             SqlAlchemyInboxItemStore(
                 store._engine.url.render_as_string(hide_password=False)
             ).update(moving.id, "alice", status="unread", now=20)
+        elif kwargs["status"] == "unread":
+            # A repeatable-read transaction may still see the previous status.
+            unread_ids.update(row.id for row in rows)
         return rows
 
     monkeypatch.setattr(store, "_page", reread_after_the_status_moves)
 
-    listed, end = store.list_for_user("alice", statuses=frozenset({"unread", "read"}), limit=3)
+    listed, end, unread_count = store.list_for_user_with_unread_count(
+        "alice", statuses=frozenset({"unread", "read"}), limit=3
+    )
     assert [item.id for item in listed] == [newest.id, moving.id, oldest.id]
     assert end is None
+    assert unread_count == len(unread_ids)
     reopened = store.get(moving.id, "alice")
     assert reopened is not None and reopened.status == "unread"
 

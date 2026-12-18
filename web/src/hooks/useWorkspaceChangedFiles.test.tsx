@@ -17,7 +17,9 @@ vi.mock("@/hooks/RunnerHealthProvider", () => ({
 vi.mock("@/store/chatStore", () => ({
   useChatStore: vi.fn(),
 }));
-vi.mock("@/hooks/useSession", () => ({
+vi.mock("@/hooks/useSession", async (importOriginal) => ({
+  sessionQueryOptions: (await importOriginal<{ sessionQueryOptions: unknown }>())
+    .sessionQueryOptions,
   useSession: vi.fn(),
 }));
 
@@ -40,6 +42,7 @@ import {
   readListingPages,
   relativizeToWorkspace,
   resolveChatFilePath,
+  folderListingRetry,
   runnerOfflineRetryDelay,
   shouldRetryRunnerOffline,
   useSessionActive,
@@ -58,6 +61,7 @@ import {
   useTrailingInvalidate,
 } from "./useWorkspaceChangedFiles";
 import { goToFileSearchState, goToFileStatusMessage } from "@/shell/goToFileSearchStatus";
+import { ApiError } from "@/lib/apiError";
 
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { listDirectoryViaWorkspaceApi, searchFilesViaWorkspaceApi } from "@/lib/workspaceApi";
@@ -328,6 +332,20 @@ describe("useWorkspaceChangedFiles gating", () => {
     await waitFor(() => expect(result.current.isError).toBe(true));
     expect(result.current.error).not.toBeInstanceOf(RunnerOfflineError);
     expect(result.current.error?.message).toBe(BUNDLE_CONFLICT_ERROR.message);
+  });
+
+  it("shows the reason the server relays for a failed runner scan", async () => {
+    onlineMock.mockReturnValue(true);
+    fetchMock
+      .mockResolvedValueOnce(environmentResponse())
+      .mockResolvedValueOnce(jsonResponse({ detail: "git status timed out after 5.0s" }, 502));
+
+    const { result } = renderHook(() => useWorkspaceChangedFiles("conv_slow_git"), {
+      wrapper: Wrap,
+    });
+
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    expect(result.current.error?.message).toBe("git status timed out after 5.0s");
   });
 
   it("does not fetch when the runner is offline and the host is also down", async () => {
@@ -902,6 +920,40 @@ describe("useWorkspaceEnvironment gating", () => {
 
     await waitFor(() => expect(result.current.isError).toBe(true));
     expect(result.current.error).toBeInstanceOf(RunnerOfflineError);
+  });
+});
+
+describe("folderListingRetry", () => {
+  it("never asks again after a refusal, which answers the same way every time", () => {
+    for (const clientRetry of [undefined, true, 5, () => true]) {
+      const retry = folderListingRetry(clientRetry);
+      expect(retry(0, new ApiError("Outside reach", 403, null))).toBe(false);
+      expect(retry(0, new ApiError("Outside the workspace", 400, null))).toBe(false);
+    }
+  });
+
+  it("follows the client's own policy for failures another attempt might change", () => {
+    const appDefault = folderListingRetry(undefined); // TanStack's three tries
+    expect(appDefault(0, new ApiError("Bad Gateway", 502, null))).toBe(true);
+    expect(appDefault(0, new ApiError("Slow down", 429, null))).toBe(true);
+    expect(appDefault(0, new TypeError("Failed to fetch"))).toBe(true);
+    expect(appDefault(3, new ApiError("Bad Gateway", 502, null))).toBe(false);
+    expect(folderListingRetry(false)(0, new ApiError("Bad Gateway", 502, null))).toBe(false);
+    expect(folderListingRetry(1)(1, new ApiError("Bad Gateway", 502, null))).toBe(false);
+
+    // A client's own retry function is asked, with the failure count and the error.
+    const asked: [number, Error][] = [];
+    const retry = folderListingRetry((failureCount: number, error: Error) => {
+      asked.push([failureCount, error]);
+      return failureCount < 2;
+    });
+    const transient = new ApiError("Bad Gateway", 502, null);
+    expect(retry(1, transient)).toBe(true);
+    expect(retry(2, transient)).toBe(false);
+    expect(asked).toEqual([
+      [1, transient],
+      [2, transient],
+    ]);
   });
 });
 
@@ -1951,6 +2003,8 @@ describe("resolveChatFilePath", () => {
     // [text, root, home, expected, why]
     ["src/app.ts", ROOT, HOME, rel("src/app.ts"), "plain relative path → unchanged"],
     ["foo.md", ROOT, HOME, rel("foo.md"), "bare relative basename → unchanged"],
+    ["./foo.html", ROOT, HOME, rel("foo.html"), "leading ./ names the same relative file"],
+    ["././src/app.ts", ROOT, HOME, rel("src/app.ts"), "repeated leading ./ → relative"],
     ["~/ws/foo.md", ROOT, HOME, abs("foo.md"), "tilde under root → root-level relative"],
     ["~/ws/src/app.ts", ROOT, HOME, abs("src/app.ts"), "tilde under root → nested relative"],
     ["/home/u/ws/src/app.ts", ROOT, HOME, abs("src/app.ts"), "absolute under root → relative"],
@@ -1984,6 +2038,11 @@ describe("resolveChatFilePath", () => {
     ["/etc/ssl/", ROOT, HOME, null, "outside path with trailing slash → a directory form"],
     ["~/ws/../secret.md", ROOT, HOME, null, "tilde with interior .. → unresolvable"],
     ["a/../b.md", ROOT, HOME, null, "relative with '..' segment → unresolvable"],
+    ["./../b.md", ROOT, HOME, null, "leading ./ before '..' → unresolvable"],
+    ["./a/./b.md", ROOT, HOME, null, "leading ./ before an interior '.' → unresolvable"],
+    ["./", ROOT, HOME, null, "the working folder itself, not a file"],
+    ["./~/secret.md", ROOT, HOME, null, "leading ./ before '~' → unresolvable"],
+    [".//etc/hosts", ROOT, HOME, null, "leading ./ before an absolute path → unresolvable"],
     // URLs / query / fragment can't name a workspace file — rejected up-front
     // so a trusted absolute path doesn't strip to a non-matching candidate.
     ["/home/u/ws/foo.md#L12", ROOT, HOME, null, "absolute with #fragment → unresolvable"],

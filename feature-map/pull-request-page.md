@@ -22,10 +22,22 @@ answer, how a pending review is finished or discarded, and the commit history.
   oldest first. It runs ⌘K's **Add a comment**, which opens the box pinned below
   Overview and puts the caret in it; the page has no other comment box. It's
   disabled while that box can't open, such as during a close or reopen.
+  In the box, `:` and two or more letters of a name list GitHub's emoji, and
+  a pick writes `:name:`. Control+Space lists `@`, `#` or `:` suggestions
+  again for the word at the caret, even after Escape closed them. On macOS,
+  Control+Space may switch the input source first, when that shortcut is on.
 - `recent-labels`: The label picker lists the labels this user added recently in
   the repository first, under **Recent**, from this device. They show as soon
   as the picker opens, with **Loading the rest of the labels…** while GitHub's
   list loads, and stay usable when that list can't be read.
+- `recent-reviewers`: Before anything is typed, the reviewer picker lists under
+  **Recent** the people this user requested reviews from on this device, then
+  those asked on the same author's other PRs that the app has read. Each Recent
+  row has an X, **Remove <login> from recent**, shown on hover, on the
+  highlighted row and on focus. Tab from the filter reaches it, and Enter or
+  Space presses it. Delete removes the highlighted Recent row. Removing someone
+  neither requests nor withdraws a review, and keeps them out of Recent in the
+  organization until this user requests a review from them again.
 - `comment-recovery`: A comment box, in Overview's Activity or on a line in
   Changes, whose review was started but whose comment wasn't added, says
   **Your review was started, but this comment wasn’t added.** Its **Add to review** button sends the comment again. If the review
@@ -103,7 +115,9 @@ answer, how a pending review is finished or discarded, and the commit history.
   `OMNIGENT_FEATURES=workspace_sidebar_v2,pull_requests_v2`, in a desktop app
   or a desktop browser. Open a session whose host serves the pull request
   methods. Choose **New tab → Pull Requests** in the workspace sidebar, then
-  select a pull request. It opens in a tab of its own.
+  select a pull request. It opens in a tab of its own. A session with one pull
+  request, linked or found on its branch, opens it directly. Its header's back
+  arrow shows the list, which then stays the list, also after a reload.
 - `composer-desktop`: With the same flags, click the desktop composer's pull
   request link. The session's only pull request opens in its own tab.
 - `command-palette`: With the same flags, ⌘K → **Show all pull requests**
@@ -132,6 +146,12 @@ manual steps after them check the labels.
   host again and choose **Check again**. The pull request shows. Then stop the
   host while the pull request shows: it stays, with the **Showing what was
   loaded before** notice.
+- `recent-reviewers`: `web/src/lib/requestedReviewers.test.ts` and
+  `web/src/newPullRequestPage/shell/PullRequestReviewers.recent.test.tsx`.
+  Manually, request a review from someone, then open the picker on another PR
+  in the organization. They show under **Recent**. Press Tab to reach their X
+  and press Enter. They're gone from Recent, no review change is sent, and they
+  stay gone on the next PR.
 - `comment-recovery`: `web/src/pullRequestReviews/pendingComposer.test.ts` and
   `web/src/pullRequestReviews/usePendingReview.host.test.tsx`.
 - `finish-review`: `web/src/pullRequestReviews/usePendingFinish.hosts.test.tsx`

@@ -20,6 +20,40 @@ export const RANDOM_WORKTREE_BASE_REF = "HEAD";
 
 /** The most retries an automation can have, and how many a new one starts with, as on the server. */
 export const MAX_SCHEDULED_TASK_RETRIES = 5;
+/** The most policies an automation can give the sessions its runs start. */
+export const MAX_SCHEDULED_TASK_POLICIES = 16;
+
+/** A policy an automation gives every session its runs start. */
+export interface ScheduledTaskPolicy {
+  /** The policy's name in the session, unique within the automation. */
+  name: string;
+  /** Dotted path of a handler in the policy registry. */
+  handler: string;
+  /** Arguments for a handler that is a factory; absent for one called as it is. */
+  factoryParams?: Record<string, unknown>;
+}
+
+interface ScheduledTaskPolicyWire {
+  name: string;
+  handler: string;
+  factory_params?: Record<string, unknown> | null;
+}
+
+function policyFromWire(wire: ScheduledTaskPolicyWire): ScheduledTaskPolicy {
+  return {
+    name: wire.name,
+    handler: wire.handler,
+    ...(wire.factory_params != null ? { factoryParams: wire.factory_params } : {}),
+  };
+}
+
+function policyToWire(policy: ScheduledTaskPolicy): ScheduledTaskPolicyWire {
+  return {
+    name: policy.name,
+    handler: policy.handler,
+    ...(policy.factoryParams !== undefined ? { factory_params: policy.factoryParams } : {}),
+  };
+}
 export const DEFAULT_SCHEDULED_TASK_RETRIES = 2;
 
 /** What a due run does while the previous run is still going. */
@@ -84,6 +118,8 @@ export interface ScheduledTask {
   overlapMode?: ScheduledTaskOverlapMode;
   /** MCP services every session the automation creates starts with. */
   mcpServices: string[];
+  /** Policies every session a run starts is given; absent on servers without them. */
+  policies?: ScheduledTaskPolicy[];
   /** `"continue"` sends every run's prompt into `sessionId` instead of a new session. */
   sessionMode: ScheduledTaskSessionMode;
   /** The session a `"continue"` task sends to; `null` until its first run creates one. */
@@ -231,6 +267,8 @@ export interface CreateScheduledTaskInput {
   overlapMode?: ScheduledTaskOverlapMode;
   /** MCP services every run starts with; omit for none. */
   mcpServices?: string[];
+  /** Policies every session a run starts is given; omit for none. */
+  policies?: ScheduledTaskPolicy[];
   /** `"continue"` keeps one session across runs; omit for a new session per run. */
   sessionMode?: ScheduledTaskSessionMode;
   /** Host directory (requires hostId), or a repository URL for a sandbox. */
@@ -283,6 +321,8 @@ export interface UpdateScheduledTaskInput {
   overlapMode?: ScheduledTaskOverlapMode;
   /** Replaces the MCP services; `[]` clears them. */
   mcpServices?: string[];
+  /** Replaces the policies; `[]` clears them. */
+  policies?: ScheduledTaskPolicy[];
   sessionMode?: ScheduledTaskSessionMode;
   /** `null` makes a `"continue"` task's next run start the session later runs continue. */
   sessionId?: string | null;
@@ -326,6 +366,8 @@ interface ScheduledTaskWire {
   max_retries?: number;
   overlap_mode?: ScheduledTaskOverlapMode;
   mcp_services?: string[];
+  // Absent on servers that predate automation policies.
+  policies?: ScheduledTaskPolicyWire[];
   session_mode?: ScheduledTaskSessionMode;
   session_id?: string | null;
   workspace: string | null;
@@ -430,6 +472,7 @@ function taskFromWire(wire: ScheduledTaskWire): ScheduledTask {
     maxRetries: wire.max_retries ?? 0,
     overlapMode: wire.overlap_mode ?? "allow",
     mcpServices: wire.mcp_services ?? [],
+    policies: (wire.policies ?? []).map(policyFromWire),
     sessionMode: wire.session_mode ?? "new",
     sessionId: wire.session_id ?? null,
     workspace: wire.workspace,
@@ -494,13 +537,17 @@ export const SHARED_SCHEDULED_TASKS_PAGE_SIZE = 50;
  * group, ordered by ID. Each task's `viewerRole` is `"viewer"`.
  *
  * @param after - The previous page's `nextCursor`, or `null` for the first page.
+ * @param signal - Cancels the page when its list refresh is abandoned.
  */
 export async function listSharedScheduledTasks(
   after: string | null,
+  signal?: AbortSignal,
+  projectId?: string,
 ): Promise<SharedScheduledTasksPage> {
   const params = new URLSearchParams({ limit: String(SHARED_SCHEDULED_TASKS_PAGE_SIZE) });
   if (after !== null) params.set("after", after);
-  const res = await authenticatedFetch(`/v1/scheduled-tasks/shared?${params}`);
+  if (projectId !== undefined) params.set("project_id", projectId);
+  const res = await authenticatedFetch(`/v1/scheduled-tasks/shared?${params}`, { signal });
   const body = await readJsonOrThrow<{
     scheduled_tasks?: ScheduledTaskWire[];
     next_cursor?: string | null;
@@ -738,6 +785,8 @@ export async function createScheduledTask(input: CreateScheduledTaskInput): Prom
     body.overlap_mode = input.overlapMode;
   }
   if (input.mcpServices?.length) body.mcp_services = input.mcpServices;
+  // Only sent when there are some, so a server without the field still accepts the create.
+  if (input.policies?.length) body.policies = input.policies.map(policyToWire);
   if (input.sessionMode !== undefined) body.session_mode = input.sessionMode;
   if (input.baseBranch !== undefined) body.base_branch = input.baseBranch;
   if (input.workspace != null) body.workspace = input.workspace;
@@ -750,6 +799,7 @@ export async function createScheduledTask(input: CreateScheduledTaskInput): Prom
   try {
     const res = await authenticatedFetch("/v1/scheduled-tasks", {
       method: "POST",
+      retryRateLimited: true,
       headers: {
         "Content-Type": "application/json",
         "x-omnigent-automation-source": "ui",
@@ -831,6 +881,7 @@ export async function updateScheduledTask(
   if (input.maxRetries !== undefined) body.max_retries = input.maxRetries;
   if (input.overlapMode !== undefined) body.overlap_mode = input.overlapMode;
   if (input.mcpServices !== undefined) body.mcp_services = input.mcpServices;
+  if (input.policies !== undefined) body.policies = input.policies.map(policyToWire);
   if (input.sessionMode !== undefined) body.session_mode = input.sessionMode;
   if (input.baseBranch !== undefined) body.base_branch = input.baseBranch;
   if (input.sessionId !== undefined) body.session_id = input.sessionId;
@@ -843,6 +894,11 @@ export async function updateScheduledTask(
   if (input.projectId !== undefined) body.project_id = input.projectId;
   const res = await authenticatedFetch(`/v1/scheduled-tasks/${encodeURIComponent(id)}`, {
     method: "PATCH",
+    // Pause and resume replace one state: they retry, and a newer one supersedes a refused one
+    // still retrying. An edit sets many fields with no one key, so it fails visibly, as before.
+    ...(Object.keys(body).length === 1 && "state" in body
+      ? { retryRateLimited: true, replaces: `scheduled-task:${id}:state` }
+      : {}),
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
@@ -890,6 +946,7 @@ export function cloneFailedMessage(err: unknown): string {
 export async function deleteScheduledTask(id: string): Promise<void> {
   const res = await authenticatedFetch(`/v1/scheduled-tasks/${encodeURIComponent(id)}`, {
     method: "DELETE",
+    retryRateLimited: true,
   });
   if (!res.ok) throw await errorFromResponse(res);
 }
@@ -904,6 +961,7 @@ export async function deleteScheduledTask(id: string): Promise<void> {
 export async function runScheduledTaskNow(id: string): Promise<string | null> {
   const res = await authenticatedFetch(`/v1/scheduled-tasks/${encodeURIComponent(id)}/run`, {
     method: "POST",
+    retryRateLimited: true,
   });
   if (!res.ok) throw await errorFromResponse(res);
   const body = (await res.json()) as { run_id?: string };

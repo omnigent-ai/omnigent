@@ -634,6 +634,48 @@ class ReadBaseFileResponse(_message.Message):
     data: bytes
     def __init__(self, metadata: _Optional[_Union[FileMetadata, _Mapping]] = ..., data: _Optional[bytes] = ...) -> None: ...
 
+class ReadComparisonPatchRequest(_message.Message):
+    __slots__ = ("repository", "base", "head", "paths", "start_after", "ignore_whitespace", "maximum_bytes")
+    REPOSITORY_FIELD_NUMBER: _ClassVar[int]
+    BASE_FIELD_NUMBER: _ClassVar[int]
+    HEAD_FIELD_NUMBER: _ClassVar[int]
+    PATHS_FIELD_NUMBER: _ClassVar[int]
+    START_AFTER_FIELD_NUMBER: _ClassVar[int]
+    IGNORE_WHITESPACE_FIELD_NUMBER: _ClassVar[int]
+    MAXIMUM_BYTES_FIELD_NUMBER: _ClassVar[int]
+    repository: str
+    base: str
+    head: str
+    paths: _containers.RepeatedScalarFieldContainer[str]
+    start_after: str
+    ignore_whitespace: bool
+    maximum_bytes: int
+    def __init__(self, repository: _Optional[str] = ..., base: _Optional[str] = ..., head: _Optional[str] = ..., paths: _Optional[_Iterable[str]] = ..., start_after: _Optional[str] = ..., ignore_whitespace: _Optional[bool] = ..., maximum_bytes: _Optional[int] = ...) -> None: ...
+
+class ReadComparisonPatchResponse(_message.Message):
+    __slots__ = ("file", "page")
+    FILE_FIELD_NUMBER: _ClassVar[int]
+    PAGE_FIELD_NUMBER: _ClassVar[int]
+    file: FilePatch
+    page: PatchPage
+    def __init__(self, file: _Optional[_Union[FilePatch, _Mapping]] = ..., page: _Optional[_Union[PatchPage, _Mapping]] = ...) -> None: ...
+
+class FilePatch(_message.Message):
+    __slots__ = ("path", "patch", "too_large")
+    PATH_FIELD_NUMBER: _ClassVar[int]
+    PATCH_FIELD_NUMBER: _ClassVar[int]
+    TOO_LARGE_FIELD_NUMBER: _ClassVar[int]
+    path: str
+    patch: bytes
+    too_large: bool
+    def __init__(self, path: _Optional[str] = ..., patch: _Optional[bytes] = ..., too_large: _Optional[bool] = ...) -> None: ...
+
+class PatchPage(_message.Message):
+    __slots__ = ("next_start_after",)
+    NEXT_START_AFTER_FIELD_NUMBER: _ClassVar[int]
+    next_start_after: str
+    def __init__(self, next_start_after: _Optional[str] = ...) -> None: ...
+
 class ReadLinkTextRequest(_message.Message):
     __slots__ = ("path",)
     PATH_FIELD_NUMBER: _ClassVar[int]
