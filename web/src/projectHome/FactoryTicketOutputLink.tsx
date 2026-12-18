@@ -1,7 +1,6 @@
 import { ExternalLinkIcon, LinkIcon } from "lucide-react";
 import { parseHttpUrl } from "@/lib/openLinkInApp";
 import { safeProjectLinkUrl } from "@/lib/projectLinkUrl";
-import { withProjectSliceKey } from "@/lib/projectUrl";
 import { TicketPullRequestLink } from "./TicketPullRequestLink";
 import { FactoryTicketMedia } from "./FactoryTicketMedia";
 import { FactoryTicketFileLink } from "./FactoryTicketFileLink";
@@ -54,7 +53,7 @@ export function FactoryTicketOutputLink({
     const parsed = new URL(destination);
     return (
       <a
-        href={withProjectSliceKey(destination)}
+        href={destination}
         target="_blank"
         rel="noopener noreferrer"
         title={destination}

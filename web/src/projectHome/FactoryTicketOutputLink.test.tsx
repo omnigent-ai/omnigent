@@ -2,14 +2,7 @@
 import { render, screen } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { expect, it } from "vitest";
-import { SLICE_KEY_PARAM } from "@/lib/routingKey";
 import { FactoryTicketOutputLink } from "./FactoryTicketOutputLink";
-
-it("routes a project file output link to the file's project", () => {
-  const url = `${window.location.origin}/v1/projects/project/files/file/content`;
-  render(<FactoryTicketOutputLink payload={{ type: "link", url }} />);
-  expect(screen.getByRole("link")).toHaveAttribute("href", `${url}?${SLICE_KEY_PARAM}=project`);
-});
 
 it("renders an external link without pull-request labels", () => {
   const url = "https://tracker.example.test/issues/7?view=full#discussion";
