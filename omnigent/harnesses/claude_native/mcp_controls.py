@@ -153,25 +153,41 @@ def run_mcp_command(
     validate_mcp_server_name(name)
     transcript_path = read_transcript_path(bridge_dir)
     offset = _transcript_size(transcript_path) if transcript_path is not None else None
+    input_time: float | None = None
+
+    def prepare_input() -> None:
+        nonlocal input_time
+        if before_input is not None:
+            before_input()
+        if offset is None:
+            input_time = time.time()
+
     try:
         inject_slash_command(
             bridge_dir,
             command=f"/mcp {action} {name}",
             timeout_s=1.0,
             ready_timeout_s=ready_timeout_s,
-            before_input=before_input,
+            before_input=prepare_input,
         )
     finally:
         if on_input_finished is not None:
             on_input_finished()
-    # A late-discovered transcript may contain a recent identical command.
-    if transcript_path is None or offset is None:
+    if offset is None and input_time is None:
         raise McpCommandUnconfirmed(f"Claude Code did not report a result for /mcp {action}")
     deadline = time.monotonic() + reply_timeout_s
     while True:
-        reply = find_mcp_command_reply(transcript_path, f"{action} {name}", offset=offset)
-        if reply is not None:
-            return reply
+        if offset is None:
+            transcript_path = read_transcript_path(bridge_dir) or transcript_path
+        if transcript_path is not None:
+            reply = find_mcp_command_reply(
+                transcript_path,
+                f"{action} {name}",
+                offset=offset if offset is not None else 0,
+                not_before=input_time if offset is None else None,
+            )
+            if reply is not None:
+                return reply
         if time.monotonic() >= deadline:
             raise McpCommandUnconfirmed(f"Claude Code did not report a result for /mcp {action}")
         time.sleep(_RESULT_POLL_S)
@@ -196,8 +212,8 @@ def find_mcp_command_reply(
     :param transcript_path: Claude transcript JSONL path.
     :param arguments: The typed arguments, e.g. ``"disable docs"``.
     :param offset: Transcript size in bytes before the command was typed.
-    :param not_before: When set, ignore command records timestamped earlier,
-        as a Unix time, e.g. ``1779922393.2``.
+    :param not_before: When set, require command records strictly after this
+        Unix time, e.g. ``1779922393.2``.
     :returns: The reply, or ``None`` when it is not recorded yet.
     """
     try:
@@ -242,7 +258,7 @@ def _recorded_since(record: dict[str, Any], not_before: float | None) -> bool:
     if not_before is None:
         return True
     timestamp = _transcript_timestamp(record.get("timestamp"))
-    return timestamp is not None and timestamp >= not_before
+    return timestamp is not None and timestamp > not_before
 
 
 def _record_content(record: dict[str, Any]) -> str | None:

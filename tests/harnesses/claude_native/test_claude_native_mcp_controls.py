@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime, timedelta
+import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -268,18 +269,30 @@ def test_run_mcp_command_on_a_transcript_reported_late_skips_its_older_identical
     bridge_dir = tmp_path / "bridge"
     bridge_dir.mkdir(mode=0o700)
     transcript = tmp_path / "resumed.jsonl"
-    recent_timestamp = (
-        (datetime.now(UTC) - timedelta(seconds=1)).isoformat().replace("+00:00", "Z")
+    clock = [1779922393.0]
+    monkeypatch.setattr(
+        mcp_controls,
+        "time",
+        SimpleNamespace(time=lambda: clock[0], monotonic=time.monotonic, sleep=time.sleep),
     )
     _append(
         transcript,
-        _command_record("disable docs", timestamp=recent_timestamp),
+        _command_record("disable docs", timestamp="2026-05-27T22:53:12.500Z"),
         _stdout_record("from an earlier run"),
     )
-    fresh_timestamp = datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
-    def fake_inject(_target: Path, **_kwargs: Any) -> None:
-        # Claude's first hook reports the resumed transcript only after the command is typed.
+    def fake_inject(_target: Path, **kwargs: Any) -> None:
+        # An identical command arrives while the input box is becoming ready.
+        _append(
+            transcript,
+            _command_record("disable docs", timestamp="2026-05-27T22:53:13.400Z"),
+            _stdout_record("from before submission"),
+            _command_record("disable docs", timestamp="2026-05-27T22:53:13.500Z"),
+            _stdout_record("at the boundary"),
+        )
+        clock[0] = 1779922393.5
+        if kwargs.get("before_input") is not None:
+            kwargs["before_input"]()
         (bridge_dir / "state.json").write_text(json.dumps({"transcript_path": str(transcript)}))
 
     monkeypatch.setattr(mcp_controls, "inject_slash_command", fake_inject)
@@ -293,16 +306,72 @@ def test_run_mcp_command_on_a_transcript_reported_late_skips_its_older_identical
         fake_inject(target, **kwargs)
         _append(
             transcript,
-            _command_record("disable docs", timestamp=fresh_timestamp),
+            _command_record("disable docs", timestamp="2026-05-27T22:53:14.000Z"),
             _stdout_record('MCP server "docs" disabled'),
         )
 
+    clock[0] = 1779922393.0
     monkeypatch.setattr(mcp_controls, "inject_slash_command", fake_inject_with_reply)
-    with pytest.raises(McpCommandUnconfirmed):
-        run_mcp_command(bridge_dir, "disable", "docs", reply_timeout_s=2.0, ready_timeout_s=1.0)
+    reply = run_mcp_command(
+        bridge_dir, "disable", "docs", reply_timeout_s=2.0, ready_timeout_s=1.0
+    )
+    assert reply.text == 'MCP server "docs" disabled'
 
-    # A known path without a file has no reliable byte cursor either.
+    # A known path with a missing file also needs the timestamp boundary.
     transcript.unlink()
     (bridge_dir / "state.json").write_text(json.dumps({"transcript_path": str(transcript)}))
+    clock[0] = 1779922393.0
+    reply = run_mcp_command(
+        bridge_dir, "disable", "docs", reply_timeout_s=2.0, ready_timeout_s=1.0
+    )
+    assert reply.text == 'MCP server "docs" disabled'
+
+    transcript.unlink()
+    (bridge_dir / "state.json").unlink()
+    monkeypatch.setattr(
+        mcp_controls, "inject_slash_command", lambda _target, **kw: kw["before_input"]()
+    )
     with pytest.raises(McpCommandUnconfirmed):
-        run_mcp_command(bridge_dir, "disable", "docs", reply_timeout_s=2.0, ready_timeout_s=1.0)
+        run_mcp_command(bridge_dir, "disable", "docs", reply_timeout_s=0.05, ready_timeout_s=1.0)
+
+
+def test_run_mcp_command_polls_for_transcript_published_after_injection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir(mode=0o700)
+    transcript = tmp_path / "session.jsonl"
+    monkeypatch.setattr(
+        mcp_controls,
+        "time",
+        SimpleNamespace(time=lambda: 1779922393.0, monotonic=time.monotonic, sleep=time.sleep),
+    )
+    original_read = mcp_controls.read_transcript_path
+    reads = 0
+
+    def delayed_discovery(path: Path) -> Path | None:
+        nonlocal reads
+        reads += 1
+        if reads == 3:
+            (bridge_dir / "state.json").write_text(
+                json.dumps({"transcript_path": str(transcript)})
+            )
+        return original_read(path)
+
+    def fake_inject(_target: Path, **kwargs: Any) -> None:
+        kwargs["before_input"]()
+        _append(
+            transcript,
+            _command_record("reconnect docs"),
+            _stdout_record("Successfully reconnected to docs"),
+        )
+
+    # Simulate a hook publishing the transcript after the injector returns.
+    monkeypatch.setattr(mcp_controls, "read_transcript_path", delayed_discovery)
+    monkeypatch.setattr(mcp_controls, "inject_slash_command", fake_inject)
+    monkeypatch.setattr(mcp_controls, "_RESULT_POLL_S", 0.01)
+    reply = run_mcp_command(
+        bridge_dir, "reconnect", "docs", reply_timeout_s=1.0, ready_timeout_s=1.0
+    )
+    assert reply.reconnected
+    assert reads >= 3
