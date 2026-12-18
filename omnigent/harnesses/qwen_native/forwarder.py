@@ -62,7 +62,11 @@ from pathlib import Path
 
 import httpx
 
-from omnigent.harnesses.qwen_native.bridge import events_file_path
+from omnigent.harnesses.qwen_native.bridge import (
+    clear_turn_interrupted,
+    events_file_path,
+    turn_was_interrupted,
+)
 from omnigent.inner.native_attachments import ATTACHMENT_MARKER_STRIP_PATTERN
 
 _logger = logging.getLogger(__name__)
@@ -422,19 +426,24 @@ async def _post_conversation_item(
 
 
 async def _post_external_session_status(
-    client: httpx.AsyncClient, *, session_id: str, terminal: _TerminalStatus
+    client: httpx.AsyncClient,
+    *,
+    session_id: str,
+    terminal: _TerminalStatus,
+    interrupted: bool = False,
 ) -> None:
     """POST one authoritative qwen terminal edge.
 
     Qwen's turn-end records are confirmed completions, so an idle edge sends its
     own output (empty for a thinking-only turn) instead of letting the server
-    backfill an earlier assistant line from the store.
+    backfill an earlier assistant line from the store. A turn the user
+    interrupted is not a confirmed completion, so its edge stays unconfirmed.
     """
     data: dict[str, object] = {
         "status": terminal.status,
         "response_id": terminal.response_id,
     }
-    if terminal.status == "idle":
+    if terminal.status == "idle" and not interrupted:
         data["turn_completed"] = True
         data["output"] = terminal.output or ""
     elif terminal.output is not None:
@@ -460,7 +469,12 @@ async def _deliver_forward_actions(
         if isinstance(action, _MirrorItem):
             await _post_conversation_item(client, session_id=session_id, item=action)
         else:
-            await _post_external_session_status(client, session_id=session_id, terminal=action)
+            interrupted = turn_was_interrupted(bridge_dir)
+            await _post_external_session_status(
+                client, session_id=session_id, terminal=action, interrupted=interrupted
+            )
+            if interrupted:
+                clear_turn_interrupted(bridge_dir)
         seen[action.uuid] = None
         state.seen_uuids = list(seen)
         state.last_assistant_text = _assistant_text_after_action(state.last_assistant_text, action)

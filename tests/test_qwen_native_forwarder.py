@@ -823,6 +823,32 @@ async def test_thinking_only_turn_end_confirms_an_empty_output(tmp_path: Path) -
     assert body["data"]["output"] == ""
 
 
+async def test_an_interrupted_turn_end_is_not_reported_as_a_confirmed_completion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A confirmed completion overrides an optimistic cancel, so an interrupt must not send one.
+
+    The next turn reports a confirmed completion again.
+    """
+    write_tmux_target(tmp_path, socket_path=Path("/tmp/q.sock"), tmux_target="sess:0.0")
+    monkeypatch.setattr(qnb.subprocess, "run", lambda *_a, **_k: _FakeProc(0))
+    client = _RecordingClient()
+    state = _ForwardState(offset=0, seen_uuids=[])
+
+    def turn_end(uuid: str) -> fwd._TerminalStatus:
+        return fwd._TerminalStatus(uuid=uuid, status="idle", output="", response_id=f"qwen:{uuid}")
+
+    qnb.inject_interrupt(tmp_path, timeout_s=1.0)
+    for uuid in ("stopped", "next"):
+        await fwd._deliver_forward_actions(  # type: ignore[arg-type]
+            client, session_id="conv_1", bridge_dir=tmp_path, state=state, actions=[turn_end(uuid)]
+        )
+
+    stopped, following = (body["data"] for _, body in client.posts)
+    assert "turn_completed" not in stopped
+    assert following["turn_completed"] is True
+
+
 async def test_partial_batch_failure_retries_only_terminal_with_buffered_output(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -845,7 +871,9 @@ async def test_partial_batch_failure_retries_only_terminal_with_buffered_output(
     async def _post_item(_client: object, *, session_id: str, item: object) -> None:
         item_posts.append(item.uuid)  # type: ignore[attr-defined]
 
-    async def _post_terminal(_client: object, *, session_id: str, terminal: object) -> None:
+    async def _post_terminal(
+        _client: object, *, session_id: str, terminal: object, interrupted: bool = False
+    ) -> None:
         if not terminal_posts:
             terminal_posts.append(None)
             raise httpx.ConnectError("terminal unavailable")

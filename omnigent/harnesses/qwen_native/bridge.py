@@ -840,6 +840,21 @@ def _run_tmux(socket_path: str, *args: str) -> None:
         raise RuntimeError(f"tmux command failed (rc={proc.returncode}): {detail}")
 
 
+# Bridge dirs whose current turn was interrupted; the forwarder clears the mark at
+# that turn's end. In memory: the interrupt and the forwarder share the runner.
+_INTERRUPTED_TURNS: set[str] = set()
+
+
+def turn_was_interrupted(bridge_dir: Path) -> bool:
+    """Whether an interrupt reached this session since its last turn end."""
+    return str(bridge_dir) in _INTERRUPTED_TURNS
+
+
+def clear_turn_interrupted(bridge_dir: Path) -> None:
+    """Forget an interrupt once the turn it ended has been reported."""
+    _INTERRUPTED_TURNS.discard(str(bridge_dir))
+
+
 def inject_interrupt(bridge_dir: Path, *, timeout_s: float = _TMUX_READY_TIMEOUT_S) -> None:
     """Cancel the in-flight qwen turn by sending ``Escape`` to the pane.
 
@@ -854,6 +869,7 @@ def inject_interrupt(bridge_dir: Path, *, timeout_s: float = _TMUX_READY_TIMEOUT
     info = _wait_for_tmux_info(bridge_dir, timeout_s=timeout_s)
     # No ``-l``: tmux must interpret ``Escape`` as a key name.
     _run_tmux(info["socket_path"], "send-keys", "-t", info["tmux_target"], "Escape")
+    _INTERRUPTED_TURNS.add(str(bridge_dir))
 
 
 def kill_session(bridge_dir: Path, *, timeout_s: float = _TMUX_READY_TIMEOUT_S) -> None:
