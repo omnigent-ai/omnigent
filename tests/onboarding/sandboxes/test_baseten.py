@@ -190,6 +190,10 @@ class _FakeImages:
         self.list_error: Exception | None = None
         self.get_info_calls: list[str] = []
         self.pushes: list[tuple[str, object, timedelta]] = []
+        # When set, a push raises this and leaves ``status_after_push_error``.
+        self.push_error: Exception | None = None
+        self.status_after_push_error: str | None = None
+        self.push_delay_s = 0.0
         self.waits: list[tuple[str, timedelta]] = []
         self.list_library_calls = 0
 
@@ -209,6 +213,11 @@ class _FakeImages:
 
     def push(self, *, name: str, builder: object, timeout: timedelta) -> None:
         self.pushes.append((name, builder, timeout))
+        threading.Event().wait(self.push_delay_s)
+        if self.push_error is not None:
+            self.status = self.status_after_push_error
+            raise self.push_error
+        self.status = "BUILT"
 
     def wait_built(self, *, name: str, timeout: timedelta) -> None:
         self.waits.append((name, timeout))
@@ -359,6 +368,7 @@ def test_capabilities_match_exec_provider_contract() -> None:
         ("1h30m", 5400),
         (" 12H ", 12 * 3600),
         ("1.5h", 5400),
+        ("364d23h", 365 * 24 * 3600 - 3600),
     ],
 )
 def test_parse_ttl_seconds_reads_durations(ttl: str | None, expected: int) -> None:
@@ -366,7 +376,22 @@ def test_parse_ttl_seconds_reads_durations(ttl: str | None, expected: int) -> No
 
 
 @pytest.mark.parametrize(
-    "ttl", ["", "forever", "24", "h", "24hh", "1y", "-1h", "0h", "0m0s", "90s", "4m59s"]
+    "ttl",
+    [
+        "",
+        "forever",
+        "24",
+        "h",
+        "24hh",
+        "1y",
+        "-1h",
+        "0h",
+        "0m0s",
+        "90s",
+        "4m59s",
+        "364d23h1s",
+        "365d",
+    ],
 )
 def test_parse_ttl_seconds_rejects_unusable_durations(ttl: str) -> None:
     with pytest.raises(ValueError):
@@ -377,6 +402,7 @@ def test_managed_token_ttl_outlives_sandbox_max_age() -> None:
     for ttl in (None, "30m", "7d"):
         assert managed_token_ttl_s(ttl) == parse_ttl_seconds(ttl) + 3600
     assert managed_token_ttl_s() == 25 * 3600
+    assert managed_token_ttl_s("364d23h") == 365 * 24 * 3600, "the token limit's ceiling"
 
 
 @pytest.mark.parametrize(
@@ -525,6 +551,61 @@ def test_prepare_waits_for_default_image_build_in_progress(
 
     assert client.images.waits == [(RELEASE_IMAGE_NAME, timedelta(minutes=30))]
     assert client.images.pushes == []
+
+
+@pytest.mark.usefixtures("release_version")
+def test_concurrent_launchers_push_default_image_once(client: _FakeClient) -> None:
+    client.images.status = None
+    # Holds the first push open so a racing launcher would also see no image.
+    client.images.push_delay_s = 0.2
+    errors: list[BaseException] = []
+
+    def _prepare() -> None:
+        try:
+            BasetenSandboxLauncher().prepare()
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_prepare) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert errors == []
+    assert len(client.images.pushes) == 1
+    assert client.images.get_info_calls == [RELEASE_IMAGE_NAME] * 2
+
+
+@pytest.mark.usefixtures("release_version")
+@pytest.mark.parametrize(
+    ("status_after", "waits"),
+    [("BUILDING", 1), ("BUILT", 0)],
+    ids=["other-push-building", "other-push-built"],
+)
+def test_prepare_rides_out_push_lost_to_another_process(
+    client: _FakeClient, status_after: str, waits: int
+) -> None:
+    client.images.status = None
+    client.images.push_error = _api_error(409, "image push already in progress")
+    client.images.status_after_push_error = status_after
+
+    BasetenSandboxLauncher().prepare()
+
+    assert len(client.images.pushes) == 1
+    assert client.images.waits == [(RELEASE_IMAGE_NAME, timedelta(minutes=30))] * waits
+
+
+@pytest.mark.usefixtures("release_version")
+def test_prepare_reports_push_failure_when_no_build_follows(client: _FakeClient) -> None:
+    client.images.status = None
+    client.images.push_error = _api_error(400, f"bad image for {API_KEY}")
+
+    with pytest.raises(click.ClickException, match="Could not prepare") as exc:
+        BasetenSandboxLauncher().prepare()
+
+    assert API_KEY not in str(exc.value)
+    assert client.images.waits == []
 
 
 @pytest.mark.parametrize(
@@ -1013,27 +1094,24 @@ def test_run_retries_gateway_error_under_new_process_name(
 
 
 @pytest.mark.parametrize(
-    ("kill_error", "retried"),
-    [(None, True), (_api_error(404, "process not found"), True), (_api_error(500), False)],
+    "kill_error",
+    [None, _api_error(404, "process not found"), _api_error(500)],
     ids=["stopped", "never-started", "kill-failed"],
 )
-def test_run_retries_lost_start_only_once_it_is_stopped(
-    sandbox: _FakeSandbox, clock: _FakeClock, kill_error: Exception | None, retried: bool
+def test_run_does_not_retry_start_that_may_have_run(
+    sandbox: _FakeSandbox, kill_error: Exception | None
 ) -> None:
-    # A gateway timeout loses the response: the process may be running.
+    # A gateway timeout loses the response: the command may have run, so
+    # rerunning it could repeat its side effects.
     sandbox.process.start_errors = [_api_error(504, "gateway timeout")]
     sandbox.process.kill_error = kill_error
-    launcher = BasetenSandboxLauncher(image=IMAGE)
 
-    if retried:
-        assert launcher.run("sb", "true").returncode == 0
-    else:
-        with pytest.raises(click.ClickException, match="could not start"):
-            launcher.run("sb", "true")
+    with pytest.raises(click.ClickException, match="could not start"):
+        BasetenSandboxLauncher(image=IMAGE).run("sb", "true")
 
     first = sandbox.process.stream_calls[0]["name"]
-    assert sandbox.process.kills == [first]
-    assert len(sandbox.process.stream_calls) == (2 if retried else 1)
+    assert sandbox.process.kills == [first], "the possibly running attempt is stopped"
+    assert len(sandbox.process.stream_calls) == 1
 
 
 def test_run_gives_up_after_three_start_attempts(sandbox: _FakeSandbox) -> None:

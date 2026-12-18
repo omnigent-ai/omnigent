@@ -95,12 +95,18 @@ def main() -> None:
             streamed_process.close()
         assert "stream-out" in streamed and "stream-err" in streamed
 
-        running_process = launcher.stream_exec(sandbox_id, "sleep 6173")
-        running_process.close()
         # The bracket keeps grep from matching its own command line.
-        leftover = launcher.run(
-            sandbox_id, "ps -eo args | grep '[s]leep 6173' || true", check=False
-        )
+        find_sleep = "ps -eo args | grep '[s]leep 6173' || true"
+        running_process = launcher.stream_exec(sandbox_id, "sleep 6173")
+        try:
+            # Prove the process ran, so the absence check below means close() stopped it.
+            deadline = time.monotonic() + 30
+            while not launcher.run(sandbox_id, find_sleep, check=False).stdout.strip():
+                assert time.monotonic() < deadline, "sleep 6173 never started"
+                time.sleep(1)
+        finally:
+            running_process.close()
+        leftover = launcher.run(sandbox_id, find_sleep, check=False)
         assert not leftover.stdout.strip(), leftover.stdout
 
         fresh_launcher = BasetenSandboxLauncher(image="attach-only:latest")

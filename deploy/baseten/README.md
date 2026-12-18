@@ -113,6 +113,16 @@ The host runs as a keep-alive process, so Baseten keeps the sandbox active until
 
 `ttl` sets the sandbox's age limit from creation, not an idle timeout, so Baseten deletes the sandbox at that age even while the session is active. The default host token window is that age plus one hour; [`sandbox.token_ttl_s`](../README.md#run-hosts-in-cloud-sandboxes) overrides the token window independently. Connected hosts renew the same token halfway through its window. A managed session that must run longer than 24 hours needs a larger `ttl`, for example `7d`. Durations accept `w`, `d`, `h`, `m`, and `s`, alone or combined as `1h30m`; Baseten's shortest age is `5m`.
 
+## Network access
+
+Omnigent does not set a network policy on the sandboxes it creates, so they keep Baseten's default: unrestricted outbound internet access. The host needs it to reach `server_url`, and agents use it for model APIs, package installs, and Git. Baseten restricts egress only when a sandbox is created with a network proxy whose `allowed_domains` or `forbidden_domains` is set (see `SandboxNetworkProxy` in the `baseten.sandbox` SDK); this integration exposes no such setting. The sandbox runtime API's [Disconnect tunnel](https://docs.baseten.co/reference/sandbox-api/network/disconnect-tunnel) endpoint also documents that outbound connectivity is on until the tunnel is removed. Treat a managed sandbox as able to reach any public address, and pass it only the credentials it needs through `env`.
+
+## Upgrade from the Blaxel provider
+
+The Blaxel provider is removed. A server config with `sandbox.provider: blaxel` now fails at startup with a message that points here. Change it to `provider: baseten`, move the settings under `sandbox.baseten`, and set `BASETEN_API_KEY` on the server.
+
+Drain Blaxel first. The upgraded server has no Blaxel launcher, so it cannot delete Blaxel sandboxes that it launched before the upgrade: managed teardown and the idle reaper skip those hosts and log `No launcher available for managed sandbox provider blaxel`. Before you upgrade, delete the sessions that run on Blaxel sandboxes, so the old server deletes their sandboxes. Delete any sandbox left after the upgrade in the Blaxel console or CLI; Blaxel also deletes it once its `sandbox.blaxel.ttl` age (24 hours by default) runs out. Sessions on Blaxel hosts do not move to Baseten: start new sessions after the upgrade.
+
 ## Run the live smoke test
 
 Use a non-production team. The test creates one uniquely named sandbox with a one-hour maximum age and always deletes it. Set `OMNIGENT_BASETEN_HOST_IMAGE` only to test an image override.

@@ -90,6 +90,10 @@ _DEFAULT_TTL = "24h"
 # Baseten rejects a max-age expiration policy shorter than five minutes.
 _MIN_TTL_S = 5 * 60
 _TOKEN_TTL_SLACK_S = 3600
+# sandbox.token_ttl_s accepts at most 365 days; the derived token window
+# (max age plus the slack) must stay inside it.
+_MAX_TOKEN_TTL_S = 365 * 24 * 3600
+_MAX_TTL_S = _MAX_TOKEN_TTL_S - _TOKEN_TTL_SLACK_S
 _TTL_UNIT_SECONDS = {"w": 604800, "d": 86400, "h": 3600, "m": 60, "s": 1}
 _TTL_DURATION_RE = re.compile(r"(?:\d+(?:\.\d+)?[wdhms])+")
 _TTL_TERM_RE = re.compile(r"(\d+(?:\.\d+)?)([wdhms])")
@@ -104,6 +108,9 @@ _CREATE_ATTEMPT_LABEL = "omnigent-create-attempt"
 _ENV_ASSIGNMENT_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=")
 _CLIENTS: dict[tuple[str, str | None], SandboxClient] = {}
 _CLIENTS_LOCK = threading.Lock()
+# Serializes the default-image check-and-push across launchers in a process.
+_DEFAULT_IMAGE_LOCK = threading.Lock()
+_IMAGE_BUILDING_STATUSES = frozenset({"UPLOADING", "BUILDING"})
 
 
 def parse_ttl_seconds(ttl: str | None = None) -> int:
@@ -117,7 +124,9 @@ def parse_ttl_seconds(ttl: str | None = None) -> int:
         or combined (``30m``, ``24h``, ``7d``, ``1h30m``). ``None`` resolves
         the provider default (``24h``).
     :returns: The sandbox lifetime in seconds.
-    :raises ValueError: When the duration is malformed or non-positive.
+    :raises ValueError: When the duration is malformed, shorter than five
+        minutes, or longer than 364 days 23 hours (so the launch token, one
+        hour longer, stays within the 365-day ``sandbox.token_ttl_s`` limit).
     """
     text = _DEFAULT_TTL if ttl is None else ttl.strip().lower()
     if not _TTL_DURATION_RE.fullmatch(text):
@@ -127,6 +136,11 @@ def parse_ttl_seconds(ttl: str | None = None) -> int:
     )
     if seconds < _MIN_TTL_S:
         raise ValueError(f"expected at least 5m, the shortest age Baseten accepts; got {ttl!r}")
+    if seconds > _MAX_TTL_S:
+        raise ValueError(
+            "expected at most 364d23h, so the host token (one hour longer) stays "
+            f"within the 365-day token limit; got {ttl!r}"
+        )
     return seconds
 
 
@@ -199,6 +213,16 @@ def _client() -> SandboxClient:
         return client
 
 
+def _image_status(client: SandboxClient, name: str) -> str | None:
+    """A team image's build status, or ``None`` when the image does not exist."""
+    try:
+        return client.images.get_info(name=name).status
+    except Exception as exc:
+        if not _is_not_found(exc):
+            raise
+        return None
+
+
 def _status(exc: BaseException) -> int | None:
     """The HTTP status of an SDK API error, else ``None``."""
     status = getattr(exc, "status", None)
@@ -229,13 +253,10 @@ def _start_never_reached(exc: BaseException) -> bool:
     return isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout))
 
 
-def _stop_attempt(sandbox: Sandbox, name: str) -> bool:
-    """Kill a process start that may have run; whether it is known to be stopped."""
-    try:
+def _stop_attempt(sandbox: Sandbox, name: str) -> None:
+    """Best-effort kill of a process start that may have run."""
+    with contextlib.suppress(Exception):
         sandbox.process.kill(identifier=name)
-    except Exception as exc:
-        return _status(exc) in {404, 409}
-    return True
 
 
 def _safe_provider_error(exc: BaseException, secret_values: Sequence[str] = ()) -> str:
@@ -574,26 +595,36 @@ class BasetenSandboxLauncher(ExecModelHostLauncher):
         return resolved
 
     def _ensure_default_image(self, client: SandboxClient) -> str:
-        """Build the public host image into the team on first use; return its reference."""
-        from baseten.sandbox import ImageBuilder
+        """Build the public host image into the team on first use; return its reference.
+
+        Launchers in one process build it one at a time, so concurrent
+        sessions on a fresh team push it once. A push from another process
+        that loses the race waits for the winner's build instead of failing.
+        """
+        from baseten.sandbox import ImageBuilder, ImageBuildError
 
         source = default_source_image()
         name = default_image_name(source)
-        try:
-            status = client.images.get_info(name=name).status
-        except Exception as exc:
-            if not _is_not_found(exc):
-                raise
-            status = None
         timeout = timedelta(seconds=_IMAGE_BUILD_TIMEOUT_S)
-        if status in {"UPLOADING", "BUILDING"}:
-            click.echo(f"▸ Waiting for Baseten image '{name}' to finish building")
-            client.images.wait_built(name=name, timeout=timeout)
-        elif status != "BUILT":
-            click.echo(f"▸ Building Baseten image '{name}' from {source} (first use only)")
-            client.images.push(
-                name=name, builder=ImageBuilder.from_registry(source), timeout=timeout
-            )
+        with _DEFAULT_IMAGE_LOCK:
+            status = _image_status(client, name)
+            if status in _IMAGE_BUILDING_STATUSES:
+                click.echo(f"▸ Waiting for Baseten image '{name}' to finish building")
+                client.images.wait_built(name=name, timeout=timeout)
+            elif status != "BUILT":
+                click.echo(f"▸ Building Baseten image '{name}' from {source} (first use only)")
+                try:
+                    client.images.push(
+                        name=name, builder=ImageBuilder.from_registry(source), timeout=timeout
+                    )
+                except ImageBuildError:
+                    raise
+                except Exception:
+                    status = _image_status(client, name)
+                    if status in _IMAGE_BUILDING_STATUSES:
+                        client.images.wait_built(name=name, timeout=timeout)
+                    elif status != "BUILT":
+                        raise
         return f"{name}:latest"
 
     def _image(self) -> str:
@@ -801,7 +832,12 @@ class BasetenSandboxLauncher(ExecModelHostLauncher):
         keep_alive: bool = False,
         env: dict[str, str] | None = None,
     ) -> _ExecStream:
-        """Start a command and return its output stream, retrying a sandbox that is waking."""
+        """Start a command and return its output stream, retrying a sandbox that is waking.
+
+        Only a start known not to have reached the sandbox is retried, so a
+        command never runs twice. A start whose response was lost may have
+        run part of the command: it is stopped and reported, not retried.
+        """
         sandbox = self._resolve(sandbox_id)
         last: Exception | None = None
         for attempt in range(_START_ATTEMPTS):
@@ -816,11 +852,12 @@ class BasetenSandboxLauncher(ExecModelHostLauncher):
                 )
             except Exception as exc:
                 last = exc
-                # A lost response does not mean the start failed. Unless the
-                # request never reached the sandbox, stop this attempt, and
-                # retry only once it is known not to be running.
-                safe = _start_never_reached(exc) or _stop_attempt(sandbox, attempt_name)
-                if not (_is_retryable(exc) and safe) or attempt == _START_ATTEMPTS - 1:
+                if not _start_never_reached(exc):
+                    # A lost response does not mean the start failed: stop
+                    # whatever may be running rather than leave it behind.
+                    _stop_attempt(sandbox, attempt_name)
+                    break
+                if attempt == _START_ATTEMPTS - 1:
                     break
                 time.sleep(_READINESS_INITIAL_BACKOFF_S * (2**attempt))
                 continue
