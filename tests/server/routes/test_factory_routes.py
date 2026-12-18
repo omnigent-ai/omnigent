@@ -194,6 +194,20 @@ async def test_owner_ticket_approvals_survive_edits_without_blocking_done(
         assert (await client.post(url, json=decision, headers=headers)).status_code == 403
     assert (await client.post(url, json=decision, headers=AS_ALICE)).status_code == 200
     assert (await client.post(url, json=decision, headers=AS_ALICE)).status_code == 409
+    # An old server recognizes the registry and can edit its own fields. It
+    # rewrites only work_rules, preserving the owner's rules and decision IDs.
+    stored = _stored_config(db_uri, project)
+    mirror = stored["factory"]["work_rules"]
+    assert mirror == default_work_rules().document()
+    mirror["kinds"][0]["start"]["instructions"] = "Read the brief"
+    _write_stored_config(db_uri, project, stored)
+    assert (await save()).status_code == 409
+    opened = await _view(client, project)
+    assert opened["work_rules"]["approvals"] == rules["approvals"]
+    rules = opened["work_rules"]
+    assert rules["kinds"][0]["start"]["instructions"] == "Read the brief"
+    assert (await view())["approvals"][0]["recorded"]
+    legal = rules["approvals"][0]
     moved = await client.patch(
         ticket,
         headers=AS_ALICE,

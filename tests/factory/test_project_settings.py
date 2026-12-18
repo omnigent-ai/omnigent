@@ -995,6 +995,7 @@ def test_work_rules_settings_validation_grid(
         check_work_rules_change,
         default_work_rules,
         project_work_rules,
+        store_work_rules,
         validate_work_rules,
     )
 
@@ -1073,6 +1074,24 @@ def test_work_rules_settings_validation_grid(
     assert accepted is not None and project_work_rules(factory_settings(accepted.config)) == rules
     for bad_stored in (None, {}, {"format": 2, "kinds": []}):
         assert project_work_rules({"work_rules": bad_stored}).error
+
+    # A v1 server can fill its registry independently of existing approval rules.
+    legacy = deepcopy(document)
+    legacy["kinds"] += [{"id": f"kind_{n}", "name": "Custom"} for n in range(8)]
+    for kind in legacy["kinds"]:
+        kind["start"] = {"instructions": "x" * 512}
+    stored: dict[str, Any] = {}
+    unified = deepcopy(document)
+    unified.update(format=2, approvals=[rule.model_dump() for rule in rules.approval_rules()])
+    for kind in unified["kinds"]:
+        for profile in kind["land"].values():
+            profile["requires"] = []
+    store_work_rules(stored, unified)
+    stored["work_rules"] = validate_work_rules(legacy).document()
+    reopened = project_work_rules(stored).document()
+    assert reopened and reopened["approvals"] == unified["approvals"]
+    store_work_rules(stored, reopened)
+    assert stored["work_rules"] == validate_work_rules(legacy).document()
 
     # Each independent relaxation must fail even when every other repair safeguard holds.
     strict = deepcopy(document)

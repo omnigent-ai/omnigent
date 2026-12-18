@@ -37,6 +37,8 @@ from omnigent.factory.ticket_kinds import (
 V1_KINDS = ("feature", "bug", "chore", "design", "docs", "ops", "fix", "perf", "ux")
 _logger = logging.getLogger(__name__)
 WORK_RULES_SETTING = "work_rules"
+# Storage only. A legacy settings writer replaces work_rules but preserves its siblings.
+_APPROVALS_KEY = "work_rules_approvals"
 WORK_RULES_MAX_KINDS = 32
 WORK_RULES_MAX_STORED = 12_000
 START_INSTRUCTIONS_MAX_BYTES = 512
@@ -282,9 +284,15 @@ def validate_work_rules(document: object, *, draft: bool = False) -> WorkRules:
         ) from exc
     if not draft and any(not rule.key for rule in rules.approvals or ()):
         raise OmnigentError("Missing stored approval key", code=ErrorCode.INVALID_INPUT)
-    if len(json.dumps(rules.document(), separators=(",", ":"))) > WORK_RULES_MAX_STORED:
+    # Legacy writers can grow the registry independently of the approval list.
+    registry = rules.document()
+    approvals = registry.pop("approvals", None)
+    if any(
+        len(json.dumps(part, separators=(",", ":"))) > WORK_RULES_MAX_STORED
+        for part in (registry, approvals)
+    ):
         raise OmnigentError(
-            f"Invalid work_rules: shorten names or start instructions to fit "
+            f"Invalid work_rules: shorten the registry or approval list to fit "
             f"{WORK_RULES_MAX_STORED} stored characters; non-ASCII text takes more room",
             code=ErrorCode.INVALID_INPUT,
         )
@@ -323,15 +331,26 @@ def _log_invalid(fingerprint: str) -> None:
 def work_rules_fingerprint(settings: Mapping[str, Any]) -> str:
     """Identify the saved registry independently of JSON key order and other settings."""
     document = settings.get(WORK_RULES_SETTING)
+    if _APPROVALS_KEY in settings:
+        document = [document, settings[_APPROVALS_KEY]]
     return hashlib.sha256(json.dumps(document, sort_keys=True).encode()).hexdigest()
 
 
 def project_work_rules(settings: Mapping[str, Any]) -> WorkRules | InvalidWorkRules:
     """Read versioned policy without breaking project reads or granting fallback authority."""
-    if WORK_RULES_SETTING not in settings:
+    if WORK_RULES_SETTING not in settings and _APPROVALS_KEY not in settings:
         return default_work_rules()
-    document = settings[WORK_RULES_SETTING]
     try:
+        stored = validate_work_rules(settings.get(WORK_RULES_SETTING))
+        if _APPROVALS_KEY not in settings:
+            return stored
+        document = stored.document()
+        # The v1 requirements are for legacy readers only. An empty list is authoritative.
+        document.update(format=2, approvals=settings[_APPROVALS_KEY])
+        for kind in document["kinds"]:
+            for profile in kind["land"].values():
+                if profile:
+                    profile["requires"] = []
         return validate_work_rules(document)
     except OmnigentError as exc:
         _log_invalid(work_rules_fingerprint(settings)[:16])
@@ -458,3 +477,35 @@ def has_default_landing(settings: Mapping[str, Any]) -> bool:
         if _landing_weakened(kind.land, default) or _landing_weakened(default, kind.land):
             return False
     return True
+
+
+def store_work_rules(settings: dict[str, Any], document: object) -> None:
+    """Persist one owner edit atomically while keeping a readable legacy registry."""
+    saved = check_work_rules_change(settings, document)
+    if saved is None:
+        return
+    if saved["format"] == 2:
+        # Retain each prior profile's requirements on old servers. Newly configured
+        # profiles start with their legacy defaults. Never infer them from custom rules.
+        prior = (
+            validate_work_rules(settings[WORK_RULES_SETTING])
+            if WORK_RULES_SETTING in settings
+            else default_work_rules()
+        )
+        profiles = {kind.id: kind.land for kind in prior.kinds}
+        approvals = saved.pop("approvals")
+        saved["format"] = 1
+        for kind in saved["kinds"]:
+            defaults = _builtin_landing(kind["id"])
+            previous = profiles.get(kind["id"], defaults)
+            for requester, profile in kind["land"].items():
+                if profile is not None:
+                    old = getattr(previous, requester)
+                    profile["requires"] = (
+                        old.requires
+                        if old and old.requires
+                        else getattr(defaults, requester).requires
+                    )
+        validate_work_rules(saved)
+        settings[_APPROVALS_KEY] = approvals
+    settings[WORK_RULES_SETTING] = saved

@@ -95,7 +95,7 @@ from omnigent.factory.ticket_store import (
 )
 from omnigent.factory.work_rules import (
     WORK_RULES_SETTING,
-    check_work_rules_change,
+    store_work_rules,
     validate_work_rules,
     work_rules_fingerprint,
 )
@@ -656,7 +656,8 @@ class SqlAlchemyFactorySettingsStore:
                         raise OmnigentError(
                             "Reload work rules before saving", code=ErrorCode.CONFLICT
                         )
-                    value = check_work_rules_change(settings, value)
+                    store_work_rules(settings, value)
+                    continue
                 if value is None:
                     settings.pop(key, None)
                 else:
