@@ -61,7 +61,7 @@ function fakePort() {
 }
 
 /** ipcMain, MessageChannelMain and a sender, standing in for Electron's. */
-function ipcHarness(owner) {
+function ipcHarness(owner, options = {}) {
   const handlers = new Map();
   const handed = [];
   const channels = [];
@@ -91,6 +91,7 @@ function ipcHarness(owner) {
         channels.push(this);
       }
     },
+    ...options,
   });
   // A webContents: it posts ports, and navigates, crashes or closes.
   const sender = new EventEmitter();
@@ -171,6 +172,17 @@ describe("macChromeViewerIpc", () => {
       .filter((message) => message.type === "notice");
     assert.equal(notices.length, 1);
     assert.match(notices[0].message, /^intranet\.example\.test didn't load/);
+  });
+
+  it("holds concurrent attaches to the cap", async () => {
+    const owner = fakeChromeOwner();
+    const harness = ipcHarness(owner, { maxViewersPerChrome: 2 });
+    const replies = await Promise.all(
+      // Three panes of one session at once: the fake Chrome has a single tab.
+      [1, 2, 3].map(() => harness.invoke(CHANNELS.attach, { sessionId: "conv_1" })),
+    );
+    assert.deepEqual(replies.map((reply) => reply.status).sort(), ["error", "ok", "ok"]);
+    assert.equal(owner.holds, 2);
   });
 
   it("refuses a malformed session id", async () => {

@@ -75,6 +75,8 @@ export function macChromeViewerBridge(): MacChromeViewerBridge | null {
 // The preload re-posts each viewer port to the window, since contextBridge can't carry ports.
 const arrivedPorts = new Map<string, MessagePort>();
 const portWaiters = new Map<string, (port: MessagePort) => void>();
+// Attaches this page gave up waiting for: a port that still comes is closed, which ends its viewer.
+const abandonedAttaches = new Set<string>();
 let listening = false;
 
 function listenForPorts(): void {
@@ -85,6 +87,10 @@ function listenForPorts(): void {
     const attachId: unknown = event.data.attachId;
     const port = event.ports[0];
     if (typeof attachId !== "string" || !port) return;
+    if (abandonedAttaches.delete(attachId)) {
+      port.close();
+      return;
+    }
     const waiter = portWaiters.get(attachId);
     if (waiter) {
       portWaiters.delete(attachId);
@@ -104,6 +110,7 @@ function viewerPort(attachId: string): Promise<MessagePort> {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       portWaiters.delete(attachId);
+      abandonedAttaches.add(attachId);
       reject(new Error("The desktop app didn't hand over the Chrome view."));
     }, PORT_WAIT_MS);
     portWaiters.set(attachId, (port) => {

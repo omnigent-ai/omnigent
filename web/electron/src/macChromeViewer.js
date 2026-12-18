@@ -315,6 +315,7 @@ class MacChromeViewer extends EventEmitter {
     this.stateAgain = false;
     // Set while this viewer switches tabs, when the shown tab is about to change under it.
     this.showing = 0;
+    this.replacing = null;
     this.requests = { opened: new Map(), failed: new Set() };
 
     this.onPageMessage = (_event, method, params) => this.pageEvent(method, params);
@@ -618,7 +619,12 @@ class MacChromeViewer extends EventEmitter {
   switchTo(targetId) {
     // Counted from the moment it's queued, so an agent's pick seen meanwhile doesn't undo it.
     this.showing += 1;
-    return this.serially(`show:${targetId}`, () => this.show(targetId)).finally(() => {
+    return this.serially(`show:${targetId}`, () =>
+      // A tab that can't be shown leaves nothing to stream: the pane reattaches.
+      this.show(targetId).catch((error) => {
+        this.close(VIEWER_CLOSE.failed, `Mac Chrome tab: ${error.message}`);
+      }),
+    ).finally(() => {
       this.showing -= 1;
     });
   }
@@ -677,17 +683,28 @@ class MacChromeViewer extends EventEmitter {
       this.failTabAction("close_tab", id, `The tab couldn't close: ${error.message}`);
       return;
     }
-    if (id === this.targetId) await this.showAnother();
+    if (id === this.targetId) await this.showAnother().catch(() => {});
     else void this.sendState();
   }
 
   /** The shown tab went away: show another of the session's tabs, or a fresh blank one. */
-  async showAnother() {
-    const remaining = tabIdsOf(this.tabs.sessionTabs(this.sessionId)).filter(
-      (id) => id !== this.targetId,
-    );
-    const next = remaining[0] ?? (await this.tabs.ensureSessionTab(this.sessionId));
-    await this.switchTo(next);
+  /**
+   * Show another tab in place of one that went. A close, the tab list's change and the page's
+   * detach all ask for this; they share one switch rather than reattaching three times.
+   */
+  showAnother() {
+    if (this.replacing) return this.replacing;
+    const gone = this.targetId;
+    this.showing += 1;
+    this.replacing = (async () => {
+      const remaining = tabIdsOf(this.tabs.sessionTabs(this.sessionId)).filter((id) => id !== gone);
+      const next = remaining[0] ?? (await this.tabs.ensureSessionTab(this.sessionId));
+      await this.switchTo(next);
+    })().finally(() => {
+      this.showing -= 1;
+      this.replacing = null;
+    });
+    return this.replacing;
   }
 
   tabsChanged() {

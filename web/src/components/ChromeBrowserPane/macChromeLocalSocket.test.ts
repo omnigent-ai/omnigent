@@ -97,6 +97,29 @@ describe("MacChromeLocalSocket", () => {
     expect(socket.readyState).toBe(3);
   });
 
+  it("closes a port that arrives after it stopped waiting, which ends that viewer", async () => {
+    vi.useFakeTimers();
+    try {
+      const socket = new MacChromeLocalSocket(
+        "conv_1",
+        bridge(async () => ({ status: "ok", attachId: "late" })),
+      );
+      const closed = nextEvent<CloseEvent>(socket, "close");
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect((await closed).code).toBe(MAC_CHROME_CLOSE_FAILED);
+      vi.useRealTimers();
+      const main = handOverPort("late");
+      opened.push(main);
+      // Main's end hears the close, which is what tears the viewer down there.
+      await new Promise<void>((resolve) => {
+        main.addEventListener("close", () => resolve());
+        main.start();
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("says setting up while the sign-in window is open", async () => {
     const socket = new MacChromeLocalSocket(
       "conv_1",

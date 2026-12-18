@@ -58,6 +58,12 @@ describe("chooseMacChrome", () => {
     expect(bindSession).toHaveBeenCalledWith("conv_1", THIS_MAC);
   });
 
+  it("asks again when binding the session here fails, rather than show an unbound Chrome", async () => {
+    binding({ device_id: null });
+    vi.mocked(bindSession).mockResolvedValueOnce(false);
+    expect(await choose()).toEqual({ kind: "retry" });
+  });
+
   it("shows this Mac's Chrome for a session bound here, without binding again", async () => {
     binding({ device_id: THIS_MAC });
     expect(await choose()).toEqual({ kind: "mac" });
