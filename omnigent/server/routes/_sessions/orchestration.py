@@ -686,6 +686,10 @@ async def _publish_and_wait_for_harness_elicitation(
         )
         if tombstone is not None:
             # Verdict from the un-parked gap; None = terminal answered (fail-ask).
+            if tombstone.result is not None and getattr(params, "native_delivery", None) is None:
+                pending_elicitations.record_resolved_action(
+                    session_id, elicitation_id, tombstone.result.action
+                )
             return tombstone.result
         event = ElicitationRequestEvent(
             type="response.elicitation_request",
@@ -748,6 +752,13 @@ async def _publish_and_wait_for_harness_elicitation(
             settled = True
             verdict = future.result()
             settled_action = getattr(verdict, "action", None)
+            # The verdict this hook hands back, so a client whose resolve
+            # reply was lost can read it back as the one that won. A native
+            # delivery isn't confirmed here, so it records nothing.
+            if getattr(params, "native_delivery", None) is None:
+                pending_elicitations.record_resolved_action(
+                    session_id, elicitation_id, verdict.action
+                )
             return verdict
         settled = parked.resolved_elsewhere.is_set()
         return None
@@ -3257,11 +3268,6 @@ async def _resolve_elicitation(
                 )
             else:
                 harness_future.set_result(verdict_result)
-                # This is the verdict the awaiter takes, so a client whose
-                # reply was lost can read it back as the one that won.
-                pending_elicitations.record_resolved_action(
-                    session_id, elicitation_id, verdict_result.action
-                )
                 # The waiter may be a zombie: a proxy can sever the
                 # long-poll client-side while holding the backend
                 # connection open, so the verdict set above is written to

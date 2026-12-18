@@ -69,11 +69,8 @@ _roots: WorkspaceScopedCache[str, str] = WorkspaceScopedCache()
 _native_resolutions: WorkspaceScopedCache[tuple[str, str], Literal["unanswered", "confirmed"]] = (
     WorkspaceScopedCache(lambda: LRUCache(maxsize=4096))
 )
-# The verdict a server-parked prompt's awaiter actually took, so a client whose
-# resolve reply was lost can tell its own verdict landed from one answered
-# elsewhere. Recorded only where the server hands the verdict to the awaiter
-# (published or runner-forwarded verdicts prove nothing), first wins, and
-# cleared on a re-park. Bounded like above.
+# The verdict a server-parked prompt's waiter returned. First wins; a re-park
+# clears it. Bounded like above.
 _resolved_actions: WorkspaceScopedCache[tuple[str, str], str] = WorkspaceScopedCache(
     lambda: LRUCache(maxsize=4096)
 )
@@ -538,10 +535,11 @@ def native_resolution_for(
 
 def record_resolved_action(conversation_id: str, elicitation_id: str, action: str) -> None:
     """
-    Record the verdict a server-parked prompt's awaiter took. First wins.
+    Record the verdict a server-parked prompt's waiter returned. First wins.
 
-    Call only where the verdict is handed to the awaiter itself, never for a
-    verdict that was merely published or forwarded to a runner.
+    Call only where the waiter hands the verdict back to its caller, never
+    when a verdict was merely published, forwarded to a runner, or set on a
+    Future the waiter may no longer read.
 
     :param conversation_id: Session the prompt was published on.
     :param elicitation_id: The prompt's correlation id.
@@ -553,7 +551,7 @@ def record_resolved_action(conversation_id: str, elicitation_id: str, action: st
 
 def resolved_action_for(conversation_id: str, elicitation_id: str) -> str | None:
     """
-    Return the verdict a recently resolved server-parked prompt's awaiter took.
+    Return the verdict a recently resolved server-parked prompt's waiter returned.
 
     :param conversation_id: Session the prompt was published on.
     :param elicitation_id: The prompt's correlation id.
