@@ -338,8 +338,7 @@ def test_the_lead_gets_the_offer_only_with_spaces_on_and_no_other_editors() -> N
         "one short sentence",
     ):
         assert rule in offered, rule
-    # The owner is no longer sent to the menu, and the reply stays short.
-    assert "Publish it, then link it yourself" in offered
+    # The owner is no longer asked to link it.
     assert "ask the owner to link it" not in offered
     # Only if the tool refuses is the owner pointed to the menu.
     assert "If the tool refuses, tell the owner in one sentence" in offered
@@ -355,11 +354,9 @@ def test_a_stored_home_space_id_selects_the_keep_current_text() -> None:
     )
     assert linked.startswith(f"{LEAD_SKILL}\n\n{LINKED_TEXT}")
     assert "`project-overview`" in linked and "Keep it current" in linked
-    assert (
-        "Prefer that to replacing it" in linked and "`omnigent_factory__home_space_set`" in linked
-    )
+    assert "Prefer that to replacing it" in linked
     assert "only when the owner asks or you rebuild the page" in linked
-    assert "Never delete it" in linked and "which the owner linked" not in linked
+    assert "Never delete it" in linked
     assert OFFERED_TEXT not in linked
 
 

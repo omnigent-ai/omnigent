@@ -833,7 +833,12 @@ function FactoryProjectHome({
           canEdit={canEditBoard(level)}
           // The Lead links the Home space from its own session, so no event says so: the
           // board's clock looks again while an owner's project has none.
-          refreshSettings={owner && spacesEnabled && !settings.data.home_space_id}
+          refreshSettings={
+            owner &&
+            spacesEnabled &&
+            "home_space_id" in settings.data &&
+            !settings.data.home_space_id
+          }
         >
           <TicketCardRelationsProvider>
             <FactoryTicketBoard

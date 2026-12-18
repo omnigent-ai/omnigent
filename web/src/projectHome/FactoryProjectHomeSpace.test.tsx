@@ -347,20 +347,40 @@ describe("Factory Home Space", () => {
   });
 
   it.each([
-    ["spaces are off", { spaces: false, owned: true, linked: null }],
-    ["the viewer is not the owner", { spaces: true, owned: false, linked: null }],
-    ["a Home space is already linked", { spaces: true, owned: true, linked: "overview_1" }],
-  ])("does not re-read settings on the board's clock when %s", async (_name, scenario) => {
+    [
+      "spaces are off",
+      { spaces: false, owned: true, linked: null, omit: false },
+      ["Board", "Summary", "Rules"],
+    ],
+    [
+      "the viewer is not the owner",
+      { spaces: true, owned: false, linked: null, omit: false },
+      ["Board", "Summary", "Rules"],
+    ],
+    [
+      "the server omits the Home space field",
+      { spaces: true, owned: true, linked: null, omit: true },
+      ["Board", "Summary", "Rules"],
+    ],
+    [
+      "a Home space is already linked",
+      { spaces: true, owned: true, linked: "overview_1", omit: false },
+      ["Home", "Board", "Summary", "Rules"],
+    ],
+  ])("does not re-read settings on the board's clock when %s", async (_name, scenario, tabs) => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {
       ownership.owned = scenario.owned;
       ownership.real = true;
-      const server = stubServer({ homeSpaceId: scenario.linked });
+      const server = stubServer({
+        homeSpaceId: scenario.linked,
+        omitHomeSpaceField: scenario.omit,
+      });
       renderWithProviders(
         <FactoryProjectGate projectName="Payments" searchQuery="" sessionsBoard={<div />} />,
         { spaces: scenario.spaces },
       );
-      await screen.findByRole("navigation", { name: "Project views" });
+      const nav = await screen.findByRole("navigation", { name: "Project views" });
       const settingsReads = () =>
         server.requests.filter((r) => r.path === `${PROJECT}/factory` && r.method === "GET").length;
       const before = settingsReads();
@@ -368,6 +388,11 @@ describe("Factory Home Space", () => {
         await vi.advanceTimersByTimeAsync(65_000);
       });
       expect(settingsReads()).toBe(before);
+      expect(
+        within(nav)
+          .getAllByRole("link")
+          .map((el) => el.textContent),
+      ).toEqual(tabs);
     } finally {
       vi.useRealTimers();
     }
