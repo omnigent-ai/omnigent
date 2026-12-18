@@ -76,6 +76,7 @@ from omnigent.extensions.registry import plugin_state as load_extension_plugin_s
 from omnigent.factory import module as factory_module
 from omnigent.factory.access import FactoryAccess
 from omnigent.factory.background import OwnedProjects
+from omnigent.factory.board_scan import BoardScanDelivery
 from omnigent.factory.instructions import FactoryInstructionsProvider
 from omnigent.factory.notifications import FactoryNotifications, TurnActor
 from omnigent.factory.runtime import FactoryRuntime
@@ -2645,6 +2646,7 @@ def create_app(
     project_access_provider: ProjectAccessProvider | None = None,
     factory_sharing_allowed: Callable[[str | None], bool] | None = None,
     factory_owned_projects: OwnedProjects | None = None,
+    factory_board_scan_delivery: BoardScanDelivery | None = None,
     turn_delivery: "TurnDelivery | None" = None,
     session_events: "SessionEvents | None" = None,
     role_sessions: "RoleSessions | None" = None,
@@ -2712,10 +2714,12 @@ def create_app(
         and Slack channel links, called with the owner's id on each create. ``None`` allows
         every owner. A call that raises or doesn't return ``True`` refuses. Existing shares
         and links are not checked.
-    :param factory_owned_projects: Async batch ownership lookup for the Factory outbox
-        and deleted-project sweep. It must resolve deleted ids too. With it each replica
-        polls the outbox every minute and sweeps its projects every ten minutes. Without
-        it all projects are eligible and the usual scanner election and local wakes apply.
+    :param factory_owned_projects: Async batch ownership lookup for the Factory outbox,
+        board scan and deleted-project sweep. It must resolve deleted ids too. Each replica
+        polls its outbox and boards every minute and sweeps its projects every ten minutes.
+        Without it all projects are eligible and the usual election and local wakes apply.
+    :param factory_board_scan_delivery: Resolve live sessions and deliver reserved board
+        reminders. Without it the scanner and outbox use local sessions and digests.
     :param chrome_browser_profile_setup: Which pages mean a host's Chrome profile
         needs a managed sign-in, sent to capable hosts while the ``chrome_browser``
         feature is on. ``None`` reads ``OMNIGENT_CHROME_BROWSER_PROFILE_SETUP``
@@ -3506,6 +3510,7 @@ def create_app(
                 deliver_factory_turn,
                 owner_scope=factory_owner_scope,
                 owned_projects=factory_owned_projects,
+                board_scan_delivery=factory_board_scan_delivery,
                 elect_scanner=lambda: (
                     host_sharded
                     and deployment_gate_enabled(

@@ -473,14 +473,18 @@ def notification_batch(event: TicketEvent) -> NotificationBatch:
         raise EnvelopeDecodeError("invalid notification reservation") from exc
 
 
-def notification_singleton_recipient(event: TicketEvent) -> str | None:
+def notification_singleton_recipient(
+    event: TicketEvent, *, allow_remote: bool = False
+) -> str | None:
     """Read the compact recipient from the existing private reservation key."""
     metadata = event.payload.get(BATCH_PAYLOAD_KEY)
     if metadata is None:
         return None
     try:
         recipient = metadata["singleton"]
-        if metadata["version"] != 1 or not isinstance(recipient, str) or not recipient:
+        if metadata["version"] == 2 and not allow_remote:
+            return None
+        if metadata["version"] not in (1, 2) or not isinstance(recipient, str) or not recipient:
             raise ValueError("invalid singleton")
         return recipient
     except (KeyError, TypeError, ValueError) as exc:
@@ -1496,6 +1500,7 @@ class SqlAlchemyProjectTicketStore:
         text: str,
         waiting: str | None = None,
         recipient: str | None = None,
+        remote: bool = False,
     ) -> bool:
         """Append once under the ticket lock, only while its snapshot is current.
 
@@ -1528,7 +1533,11 @@ class SqlAlchemyProjectTicketStore:
                 row.labels = [label for label in row.labels if label["key"] != "waiting"]
                 payload["changes"] = {"labels": row.labels}
             if recipient is not None:
-                payload[BATCH_PAYLOAD_KEY] = {"version": 1, "singleton": recipient}
+                # Version 1 readers defer unknown versions until the normal retry window ends.
+                payload[BATCH_PAYLOAD_KEY] = {
+                    "version": 2 if remote else 1,
+                    "singleton": recipient,
+                }
             event = _append(
                 session,
                 row,
