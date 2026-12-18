@@ -1181,6 +1181,14 @@ class TailWindowTest(BudgetTestCase):
                 self.budget(len(quiet.read_bytes().splitlines(keepends=True)[-1]))
                 with self.assertRaises(SessionReadBudgetError):
                     load_local_session(source, session_id)  # type: ignore[arg-type]
+        # A Pi window past a message larger than the budget holds only the header, read on
+        # its own, so every history record was left out.
+        self.pi([("m0", None, "G" * 20_000)])
+        with self.subTest(source="pi"):
+            assert self.full_read("pi", "pi-tree").items
+            self.budget(4096)
+            with self.assertRaises(SessionReadBudgetError):
+                load_local_session("pi", "pi-tree")
         for nodes, start, error, message in cases:
             with self.subTest(error=error.__name__):
                 path = self.qwen(nodes)
@@ -1347,15 +1355,22 @@ class TailWindowTest(BudgetTestCase):
         path.write_text(
             "".join(json.dumps(r) + "\n" for r in [*records, compaction, *later]), encoding="utf-8"
         )
-        self.budget(self.budget_from(path, "window 0"))
-        with mock.patch.object(local_module, "IMPORT_MAX_ITEMS", 10):
-            session = load_local_session("pi", "pi-tree")
-        assert _err(session.items[0]).title == "Earlier history not imported"
-        assert [_text(item) for item in session.items[1:]] == [f"after {n}" for n in range(5, 14)]
-        assert (session.trimmed_item_count, session.earlier_history_omitted) == (0, True)
-        assert session.resend_items is not None
-        assert [i.type for i in session.resend_items] == ["compaction"] + ["message"] * 8 + [
-            "error"
-        ]
-        assert _err(session.resend_items[-1]).message.endswith("the 6 later items were left out.")
-        assert session.resend_trimmed_item_count == 6
+        # The window starts before the compaction, or at it, where it is the first item.
+        for start in ("window 0", "k0"):
+            with self.subTest(start=start):
+                self.budget(self.budget_from(path, start))
+                with mock.patch.object(local_module, "IMPORT_MAX_ITEMS", 10):
+                    session = load_local_session("pi", "pi-tree")
+                assert _err(session.items[0]).title == "Earlier history not imported"
+                assert [_text(item) for item in session.items[1:]] == [
+                    f"after {n}" for n in range(5, 14)
+                ]
+                assert (session.trimmed_item_count, session.earlier_history_omitted) == (0, True)
+                assert session.resend_items is not None
+                assert [i.type for i in session.resend_items] == ["compaction"] + [
+                    "message"
+                ] * 8 + ["error"]
+                assert _err(session.resend_items[-1]).message.endswith(
+                    "the 6 later items were left out."
+                )
+                assert session.resend_trimmed_item_count == 6

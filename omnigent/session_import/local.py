@@ -235,13 +235,18 @@ def _resend_past_cap(
     later notice the first request has, or ``(None, 0)`` when the capped items already
     hold it and the resend is exact.
     """
-    suffix = from_last_compaction(items)
-    if suffix is None:
+    # A window that left earlier history out can start at its compaction, which keeping
+    # its last items may still cut, so the first item counts here too.
+    start = next(
+        (index for index in range(len(items) - 1, -1, -1) if items[index].type == "compaction"),
+        None,
+    )
+    if start is None:
         return None, 0
     first_kept = max(len(items) - (IMPORT_MAX_ITEMS - 1), 0) if earlier_omitted else 0
-    if first_kept <= len(items) - len(suffix) < first_kept + IMPORT_MAX_ITEMS - 1:
+    if first_kept <= start < first_kept + IMPORT_MAX_ITEMS - 1:
         return None, 0
-    return _fit_under_cap(suffix, stopped_early=stopped_early)
+    return _fit_under_cap(items[start:], stopped_early=stopped_early)
 
 
 def _exceeds_compaction_trim_size(path: Path) -> bool:
@@ -2343,6 +2348,8 @@ def _pi_active_branch(
         if record.get("type") != "session" and isinstance(record.get("id"), str)
     ]
     if not entries:
+        if starts_mid_file:
+            read.earlier_history_omitted = True
         return []
     if all("parentId" not in entry for entry in entries):
         if starts_mid_file:
