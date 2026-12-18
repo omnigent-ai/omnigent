@@ -6325,6 +6325,7 @@ def inject_slash_command(
     auto_confirm: bool = False,
     confirm_hint: str | None = None,
     ready_timeout_s: float | None = None,
+    before_input: Callable[[], None] | None = None,
 ) -> None:
     """
     Type a Claude Code slash command into the tmux pane and submit it.
@@ -6358,6 +6359,7 @@ def inject_slash_command(
         outliving the request. ``None`` waits like :func:`inject_user_message`
         — *timeout_s* as the base budget, extended while a live pane is still
         booting.
+    :param before_input: Optional guard run after readiness and before typing.
     :raises ValueError: If *command* is empty, does not start with
         ``/``, contains a newline, or *auto_confirm* is set without a
         *confirm_hint*.
@@ -6397,6 +6399,8 @@ def inject_slash_command(
             "Answer the pending Claude question or permission request before changing settings.",
             nothing_typed=True,
         )
+    if before_input is not None:
+        before_input()
     # Clear any draft the user is mid-typing; otherwise the command below
     # concatenates with their text and Enter submits
     # ``<their-draft>/effort high`` as a turn. Unlike Escape it does

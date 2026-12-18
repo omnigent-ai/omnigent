@@ -76,7 +76,7 @@ from omnigent.harness_plugins import (
     model_env_keys,
     spawn_env_builders,
 )
-from omnigent.inner._subprocess_lifecycle import to_thread_joined
+from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
 from omnigent.inner.databricks_executor import DatabricksAuthError
 from omnigent.inner.executor import NativeTurnAcceptance
 from omnigent.llms.errors import detect_request_size_overflow
@@ -124,6 +124,7 @@ from omnigent.runner.bounded_queue import (
     retire_bounded_queue,
 )
 from omnigent.runner.chrome_browser import register_chrome_browser_routes
+from omnigent.runner.claude_native_mcp_controls import ClaudeNativeMcpControls
 from omnigent.runner.codex.goal import CodexGoalRunner
 from omnigent.runner.journal_tools import (
     answer_arrives_as_message,
@@ -10266,7 +10267,41 @@ def create_runner_app(
     app.state.request_session_compaction = _request_session_compaction
     app.state.withdraw_session_compactions = _withdraw_session_compactions
 
-    register_live_mcp_routes(app, process_manager=process_manager)
+    @contextlib.asynccontextmanager
+    async def _admit_live_mcp_input(session_id: str) -> AsyncIterator[bool]:
+        seq = _ingest_next_seq.get(session_id, 0)
+        if (
+            seq != _ingest_now_serving.get(session_id, 0)
+            or session_id in _active_turns
+            or _session_message_buffers.get(session_id)
+        ):
+            yield False
+            return
+        cond = _ingest_cond.setdefault(session_id, asyncio.Condition())
+        _ingest_next_seq[session_id] = seq + 1
+
+        async def release() -> None:
+            async with cond:
+                if _ingest_cond.get(session_id) is cond:
+                    _ingest_now_serving[session_id] = seq + 1
+                    cond.notify_all()
+
+        try:
+            yield True
+        finally:
+            await await_joined(release())
+
+    register_live_mcp_routes(
+        app,
+        process_manager=process_manager,
+        claude_native=ClaudeNativeMcpControls(
+            session_harness_name=_session_harness_name,
+            native_pane_status=_native_pane_status,
+            resource_registry=resource_registry,
+            server_client=server_client,
+            admit_input=_admit_live_mcp_input,
+        ),
+    )
     register_model_option_routes(
         app,
         _claude_model_options_rows=_claude_model_options_rows,
