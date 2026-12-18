@@ -12,11 +12,21 @@ export function recordedTicketWait(labels: readonly TicketLabel[]): string | nul
   return value?.trim() ? value : null;
 }
 
-function RecordedWaitText({ projectId, text }: { projectId: string; text: string }) {
+function RecordedWaitText({
+  projectId,
+  text,
+  whole,
+}: {
+  projectId: string;
+  text: string;
+  whole: string;
+}) {
   const parts: ReactNode[] = [];
   let start = 0;
-  for (const match of text.matchAll(TICKET_REFERENCE)) {
+  for (const match of whole.matchAll(TICKET_REFERENCE)) {
     const index = match.index;
+    // A clipped reference stays plain text until its complete number is visible.
+    if (index + match[0].length > text.length) break;
     if (index > start) parts.push(text.slice(start, index));
     const reference = match[0];
     parts.push(
@@ -44,9 +54,13 @@ export function FactoryTicketWaitCard({
 }) {
   const [expandedWait, setExpandedWait] = useState<string | null>(null);
   const contentId = useId();
-  const wait = recordedTicketWait(labels);
+  const wait = recordedTicketWait(labels)?.trim();
   if (!wait) return null;
-  const preview = wait.split(/\r?\n/)[0]!.replace(/^(.{120}\S*)\s[\s\S]*$/, "$1");
+  const firstLine = wait.split(/\r?\n/)[0]!;
+  const preview =
+    firstLine.length <= 120
+      ? firstLine
+      : (firstLine.match(/^.{120}\S{0,40}(?=\s|$)/)?.[0] ?? firstLine.slice(0, 120));
   const more = preview !== wait;
   const expanded = expandedWait === wait;
   return (
@@ -56,7 +70,8 @@ export function FactoryTicketWaitCard({
       className="flex min-w-0 flex-col items-start gap-1 text-sm text-muted-foreground"
     >
       <p id={contentId}>
-        Waiting: <RecordedWaitText projectId={projectId} text={expanded ? wait : preview} />
+        Waiting:{" "}
+        <RecordedWaitText projectId={projectId} text={expanded ? wait : preview} whole={wait} />
         {more && !expanded && "…"}
       </p>
       {more && (
