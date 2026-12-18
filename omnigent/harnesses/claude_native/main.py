@@ -7842,7 +7842,7 @@ async def attach_local_terminal(
         try:
             await _send_resize(ws, stdin_fd)
             stop_waiter = signal_restore.stop_event.wait()
-            tasks = {
+            tasks: set[asyncio.Task[bool | None]] = {
                 asyncio.create_task(
                     _stdin_to_websocket(ws, stdin_fd, eof_event=stdin_eof),
                     name="claude-stdin-to-ws",
@@ -7852,22 +7852,37 @@ async def attach_local_terminal(
                 ),
                 asyncio.create_task(stop_waiter, name="claude-attach-signal"),
             }
+            watcher = None
             if terminal_gone_probe is not None:
-                tasks.add(
-                    asyncio.create_task(
-                        _close_ws_when_terminal_gone(
-                            ws,
-                            terminal_gone_probe=terminal_gone_probe,
-                            poll_interval_s=terminal_gone_watch_interval_s,
-                        ),
-                        name="claude-terminal-gone-watcher",
-                    )
+                watcher = asyncio.create_task(
+                    _close_ws_when_terminal_gone(
+                        ws,
+                        terminal_gone_probe=terminal_gone_probe,
+                        poll_interval_s=terminal_gone_watch_interval_s,
+                    ),
+                    name="claude-terminal-gone-watcher",
                 )
+                tasks.add(watcher)
             done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            # The peer can close while stdout is blocked. Let the receiver drain
+            # buffered frames and surface the relay's close code.
+            if (
+                watcher is not None
+                and done == {watcher}
+                and not watcher.cancelled()
+                and watcher.exception() is None
+                and not watcher.result()
+            ):
+                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
             for task in pending:
                 task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
+            # A terminal probe can consume cancellation during TCP connect and resume polling.
+            # Bound cleanup and cancel any survivors again without delaying reconnect.
+            cleanup = asyncio.gather(*pending, return_exceptions=True)
+            await asyncio.wait({cleanup}, timeout=_CLAUDE_ATTACH_WS_CLOSE_TIMEOUT_S)
+            if not cleanup.done():
+                for task in pending:
+                    task.cancel()
             for task in done:
                 task.result()
         finally:
@@ -7883,7 +7898,7 @@ async def _close_ws_when_terminal_gone(
     *,
     terminal_gone_probe: Callable[[], Awaitable[bool]],
     poll_interval_s: float,
-) -> None:
+) -> bool:
     """
     Close the client WebSocket when the Omnigent terminal resource stops.
 
@@ -7897,12 +7912,19 @@ async def _close_ws_when_terminal_gone(
         when the terminal resource is stopped.
     :param poll_interval_s: Seconds to sleep between probes,
         e.g. ``0.25``.
-    :returns: None after closing the WebSocket, or when cancelled.
+    :returns: ``True`` for a local terminal shutdown, ``False`` if the peer
+        already closed the socket. The watcher also exits on cancellation.
     """
+    await asyncio.sleep(poll_interval_s)
     while True:
-        await asyncio.sleep(poll_interval_s)
+        if ws.close_code is not None:
+            return False
         terminal_gone = await terminal_gone_probe()
         if not terminal_gone:
+            # A probe can swallow both cancellations while the attach socket closes.
+            if ws.close_code is not None:
+                return False
+            await asyncio.sleep(poll_interval_s)
             continue
 
         try:
@@ -7912,7 +7934,7 @@ async def _close_ws_when_terminal_gone(
                 "claude-native terminal-gone watcher close failed",
                 exc_info=True,
             )
-        return
+        return True
 
 
 def _websocket_connect(

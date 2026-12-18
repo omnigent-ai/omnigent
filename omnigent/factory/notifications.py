@@ -73,7 +73,7 @@ from omnigent.factory.board_scan import (
     SYSTEM_ACTOR,
     BoardScan,
     BoardScanDelivery,
-    positive_seconds,
+    seconds_or_off,
 )
 from omnigent.factory.identity_store import (
     IDENTITY_PAGE_MAX,
@@ -388,9 +388,11 @@ class FactoryNotifications:
     :param batch_writes_enabled: Whether compatible readers permit new digest reservations.
     :param interval_scale: Multiplies the loop's waits between passes (``POLL_SECONDS``,
         ``DIGEST_POLL_SECONDS`` and ``LEASE_POLL_SECONDS`` together), read once per tick.
-        Anything but a positive finite number keeps the built-in waits.
-    :param scan_interval: Seconds between board scans, read before each scan. Anything but
-        a positive finite number keeps ``SCAN_SECONDS``.
+        A negative value turns delivery off: the loop runs no passes, writes no lease, and
+        reads the scale again every ``POLL_SECONDS``. Events stay pending until it is back
+        on. Zero or anything else that isn't a number keeps the built-in waits.
+    :param scan_interval: Seconds between board scans, read before each scan. A negative
+        value turns the scan off; zero or a non-number keeps ``SCAN_SECONDS``.
     """
 
     def __init__(
@@ -425,8 +427,8 @@ class FactoryNotifications:
         self._legacy_polling = False
         self._batch_writes_enabled = batch_writes_enabled
         self._interval_scale = interval_scale
-        # The scale read at the start of this tick; 1.0 until the first read.
-        self._scale = 1.0
+        # The scale read at the start of this tick; 1.0 until the first read, None when off.
+        self._scale: float | None = 1.0
         self._board_scan_delivery = board_scan_delivery
         self._board_deliveries = 0
         self._board_scan = BoardScan(
@@ -613,13 +615,16 @@ class FactoryNotifications:
         """Share each tick's ownership answers across the outbox and board scan."""
         assert self._owned_projects is not None
         while True:
+            await self._read_scale()
+            if self._scale is None:
+                await asyncio.sleep(POLL_SECONDS)
+                continue
             try:
                 resolve = self._runtime.project_ownership.for_tick(self._owned_projects)
                 await self.run_pass(resolve=resolve)
                 await self._board_scan.maybe_scan(leased=False, resolve=resolve)
             except Exception:
                 _logger.exception("Could not deliver Factory ticket activity")
-            await self._read_scale()
             await asyncio.sleep(LEASE_POLL_SECONDS * self._scale)
 
     async def _run(self) -> None:
@@ -627,6 +632,10 @@ class FactoryNotifications:
         due_at = self._monotonic()
         while True:
             await self._read_scale()
+            if self._scale is None:
+                await self._wait_while_off()
+                timed = True
+                continue
             interval = LEASE_POLL_SECONDS
             try:
                 # Local events bypass the polling lease on every pod.
@@ -656,12 +665,18 @@ class FactoryNotifications:
                 timed = True
             self._wake.clear()
 
+    async def _wait_while_off(self) -> None:
+        """Sleep ``POLL_SECONDS`` without a pass; a local event only ends the wait early."""
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(self._wake.wait(), POLL_SECONDS)
+        self._wake.clear()
+
     async def _read_scale(self) -> None:
         """Read this tick's interval scale off the event loop; a failed read keeps 1.0."""
         if self._interval_scale is None:
             return
         try:
-            self._scale = positive_seconds(await asyncio.to_thread(self._interval_scale), 1.0)
+            self._scale = seconds_or_off(await asyncio.to_thread(self._interval_scale), 1.0)
         except Exception:
             _logger.warning("Could not read the Factory loop interval scale", exc_info=True)
             self._scale = 1.0
@@ -694,7 +709,7 @@ class FactoryNotifications:
             return True
         self._set_legacy_polling(False)
         if saved is None:
-            self._election_at = self._monotonic() + LEASE_POLL_SECONDS * self._scale
+            self._election_at = self._monotonic() + LEASE_POLL_SECONDS * (self._scale or 1.0)
             return False
         self._election_at = 0.0
         self._lease_until = started + LEASE_SECONDS

@@ -1480,3 +1480,28 @@ def test_a_personal_listing_runs_no_recovery_for_an_owner_factory_is_off_for(
         if "project_id" in statement and "agents" in statement.lower()
     ]
     assert not [statement for statement in captured if "FROM projects" in statement]
+
+
+def test_get_by_name_reads_at_most_two_rows_and_refuses_a_duplicate(
+    agent_store: SqlAlchemyAgentStore, db_uri: str
+) -> None:
+    """The name lookup is bounded in SQL. Two server rows of one name are refused, not picked."""
+    agent_store.create(agent_id=uuid.uuid4().hex, name="shared-native", bundle_location="b/one")
+    # A legacy row can share a template name that create refuses, so copy the row in SQL.
+    engine = get_or_create_engine(db_uri)
+    with engine.begin() as connection:
+        connection.execute(
+            sa.text(
+                "INSERT INTO agents (id, created_at, name, bundle_location, version, description,"
+                " updated_at, workspace_id, kind, created_by, project_id)"
+                " SELECT :new_id, created_at, name, bundle_location, version, description,"
+                " updated_at, workspace_id, kind, created_by, project_id FROM agents"
+                " WHERE name = :name"
+            ),
+            {"new_id": uuid.uuid4().bytes, "name": "shared-native"},
+        )
+    with recorded_statements(db_uri) as statements:
+        with pytest.raises(sa.exc.MultipleResultsFound):
+            agent_store.get_by_name("shared-native")
+    lookups = [statement for statement in statements if "FROM agents" in statement]
+    assert lookups and all("LIMIT" in statement.upper() for statement in lookups), lookups

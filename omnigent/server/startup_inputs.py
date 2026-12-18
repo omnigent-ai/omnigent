@@ -52,6 +52,7 @@ from omnigent.stores.conversation_store import (
     PENDING_INPUT_RESPONSE_ID,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     STARTUP_LABEL,
+    STARTUP_SETTLED_BY_LABEL,
     STARTUP_WITHDRAWN,
     ConversationNotFoundError,
     ConversationStore,
@@ -63,11 +64,6 @@ from omnigent.stores.host_store import host_is_live
 from omnigent.util.backoff import retry_delay
 
 _logger = logging.getLogger(__name__)
-# The move claim a startup was withdrawn or failed under. A move settles while
-# it still holds the session, so a message held for it can be saved after; this
-# tells that message the startup is settled, while a later move's claim, held
-# before that move marks its own startup pending, isn't taken for it.
-STARTUP_SETTLED_BY_LABEL = "omnigent.startup.settled_by"
 _WITHDRAWN_INPUT_NOTE = (
     "The message wasn't sent: the sandbox launch it was waiting for was withdrawn. Send it again."
 )

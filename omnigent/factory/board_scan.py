@@ -122,12 +122,18 @@ def wait_origin(events: list[ScanEvent], raw: str) -> ScanEvent | None:
     return origin
 
 
-def positive_seconds(value: object, default: float) -> float:
-    """*value* as a positive finite number of seconds, or *default*."""
+def seconds_or_off(value: object, default: float) -> float | None:
+    """*value* as a positive number of seconds, ``None`` (off) when negative, else *default*.
+
+    A deployment turns a loop off with a finite negative value. Zero, NaN, infinities and
+    non-numbers keep *default*, so an unset or malformed hook never stops the loop.
+    """
     if isinstance(value, bool) or not isinstance(value, int | float):
         return default
     seconds = float(value)
-    return seconds if math.isfinite(seconds) and seconds > 0 else default
+    if not math.isfinite(seconds) or seconds == 0:
+        return default
+    return None if seconds < 0 else seconds
 
 
 class BoardScanDelivery(Protocol):
@@ -266,15 +272,27 @@ class BoardScan:
         # Each project's own rotation through its active tickets.
         self._merge_cursor: dict[tuple[int, str], str | None] = {}
 
-    async def _seconds_between_scans(self) -> float:
-        """Read the scan interval off the event loop; a failed read keeps ``SCAN_SECONDS``."""
+    async def _seconds_between_scans(self) -> float | None:
+        """The scan interval, read off the event loop: ``None`` is off, a failed read is 60 s."""
         if self._scan_interval is None:
             return SCAN_SECONDS
         try:
-            return positive_seconds(await asyncio.to_thread(self._scan_interval), SCAN_SECONDS)
+            return seconds_or_off(await asyncio.to_thread(self._scan_interval), SCAN_SECONDS)
         except Exception:
             _logger.warning("Could not read the Factory board scan interval", exc_info=True)
             return SCAN_SECONDS
+
+    async def _append_reminder(self, ticket: Ticket, **fields: Any) -> bool:
+        """Append a reminder off the event loop and, once saved, wake open panels on it."""
+
+        def append() -> bool:
+            saved = self._runtime.tickets.append_scan_reminder(ticket, **fields)
+            if saved:
+                # On the worker too: the hint takes the runtime's thread lock.
+                self._runtime.ticket_activity_hinted(ticket.project_id, (ticket.id,))
+            return saved
+
+        return await asyncio.to_thread(append)
 
     def _open(self) -> bool:
         return self._enabled() and self._runtime.background_enabled() and self._digest_writes()
@@ -289,7 +307,11 @@ class BoardScan:
         """Scan the pod's slice or use the existing election without project ownership."""
         if not await asyncio.to_thread(self._open) or self._monotonic() < self._next_at:
             return
-        self._next_at = self._monotonic() + await self._seconds_between_scans()
+        seconds = await self._seconds_between_scans()
+        # Off: check the setting again after the built-in interval.
+        self._next_at = self._monotonic() + (SCAN_SECONDS if seconds is None else seconds)
+        if seconds is None:
+            return
         deadline = self._monotonic() + 90
         try:
             if self._owned_projects is not None:
@@ -535,8 +557,7 @@ class BoardScan:
                             origin.actor.user_id if origin else "an unknown setter"
                         )
                         quoted_note = json.dumps(wait[2][:500], ensure_ascii=False)
-                        saved = await asyncio.to_thread(
-                            self._runtime.tickets.append_scan_reminder,
+                        saved = await self._append_reminder(
                             ticket,
                             event_id=reminder_id(
                                 workspace,
@@ -691,8 +712,7 @@ class BoardScan:
                         )
                     if quiet:
                         text += " " + UNTIMED_WAIT_NOTE
-                    await asyncio.to_thread(
-                        self._runtime.tickets.append_scan_reminder,
+                    await self._append_reminder(
                         ticket,
                         event_id=event_id,
                         actor=EventActor(user_id=project.user_id, agent_id=SYSTEM_ACTOR),
@@ -917,8 +937,7 @@ class BoardScan:
                 if target is None:
                     continue
                 event_id = reminder_id(workspace, project.id, ticket.id, url, kind="merged")
-                saved = await asyncio.to_thread(
-                    self._runtime.tickets.append_scan_reminder,
+                saved = await self._append_reminder(
                     ticket,
                     event_id=event_id,
                     actor=EventActor(user_id=project.user_id, agent_id=SYSTEM_ACTOR),

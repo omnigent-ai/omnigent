@@ -297,6 +297,34 @@ def _digest_event(
     )
 
 
+def test_ticket_digest_keeps_owner_context_per_ticket_and_sender() -> None:
+    actor = EventActor(user_id=OWNER, session_id="c" * 32)
+    events = [
+        _digest_event(
+            index,
+            ticket_id,
+            actor,
+            "comment",
+            {"text": "Follow-up needed", "ticket_owner_id": owner_id},
+        )
+        for index, ticket_id, owner_id in (
+            (1, "a" * 32, "first@example.test"),
+            (2, "b" * 32, "second@example.test"),
+            (3, "a" * 32, None),
+        )
+    ]
+    text = ticket_batch_turn(events)
+    first, second = text.split(f"Ticket `{'b' * 32}`", 1)
+    assert 'Ticket owner at event: "first@example.test"' in first
+    assert "Ticket owner at event: null" in first
+    assert "second@example.test" not in first
+    assert 'Ticket owner at event: "second@example.test"' in second
+    assert "first@example.test" not in second
+    assert f"From session {actor.session_id}:" in first
+    assert f"From session {actor.session_id}:" in second
+    assert all(event.actor == actor for event in events)
+
+
 def test_ticket_digest_groups_senders_and_fences_its_text_once() -> None:
     """One digest groups by ticket then sender, names each sender once, states the notice
     once, trims long comments, and keeps forged closers and sender lines inside the fence."""
@@ -2562,6 +2590,57 @@ async def test_foreign_page_advances_without_retry(board: _Board, monkeypatch: p
 
 
 @pytest.mark.asyncio
+async def test_a_negative_interval_scale_stops_the_project_poll_until_it_changes(
+    board, monkeypatch
+) -> None:
+    # The sharded loop reads the scale before its pass, so while off it reads nothing and
+    # delivers nothing; the first pass after the scale turns positive resumes delivery.
+    sleeps: list[float] = []
+    slept = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def sleep(seconds):
+        sleeps.append(seconds)
+        slept.set()
+        await resume.wait()
+        resume.clear()
+
+    monkeypatch.setattr(
+        notifications, "asyncio", SimpleNamespace(**(vars(asyncio) | {"sleep": sleep}))
+    )
+    checked = AsyncMock(return_value={"quiet"})
+    scale = [-1.0]
+    worker = FactoryNotifications(
+        board.factory,
+        board.sent,
+        owned_projects=checked,
+        elect_scanner=lambda: True,
+        interval_scale=lambda: scale[0],
+    )
+    worker._defer_batch((0, "quiet", "input"))
+    try:
+        with recorded_statements(engines=[sa.Engine]) as statements:
+            worker.start(turn_end_enabled=lambda: True)
+            await asyncio.wait_for(slept.wait(), 5)
+            slept.clear()
+            resume.set()
+            await asyncio.wait_for(slept.wait(), 5)
+        assert statements == []
+        checked.assert_not_called()
+        assert sleeps == [notifications.POLL_SECONDS, notifications.POLL_SECONDS]
+        scale[0] = 1.0
+        slept.clear()
+        with recorded_statements(engines=[sa.Engine]) as resumed:
+            resume.set()
+            await asyncio.wait_for(slept.wait(), 5)
+        checked.assert_awaited_once_with(("quiet",))
+        assert any("project_ticket_events" in sql for sql in resumed)
+        assert sleeps[-1] == notifications.LEASE_POLL_SECONDS
+    finally:
+        await worker.stop()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("digests, scans", [(False, 5), (True, 7), (True, 0)])
 async def test_project_poll_skips_outbox_election(board, monkeypatch, digests, scans):
     interval = asyncio.get_running_loop().create_future()
@@ -2885,7 +2964,6 @@ def _raise_scale() -> float:
         (2.0, 60.0),
         (0.5, 15.0),
         (0, 30.0),
-        (-1.0, 30.0),
         (float("nan"), 30.0),
         (float("inf"), 30.0),
         ("2", 30.0),
@@ -2896,7 +2974,7 @@ def _raise_scale() -> float:
 async def test_interval_scale_multiplies_the_wait_between_passes(
     board: _Board, db_uri: str, monkeypatch: pytest.MonkeyPatch, scale: object, expected: float
 ) -> None:
-    # Only a positive finite number changes the wait; anything else keeps the built-in one.
+    # Only a positive finite number changes the wait; zero and non-numbers keep the built-in one.
     runtime = FactoryRuntime(
         db_uri,
         enabled_for=lambda _: True,
@@ -2924,6 +3002,55 @@ async def test_interval_scale_multiplies_the_wait_between_passes(
         worker.start(turn_end_enabled=lambda: True)
         await asyncio.wait_for(checked.wait(), 5)
         assert intervals == pytest.approx([expected], abs=1e-6)
+    finally:
+        await worker.stop()
+        runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_a_negative_interval_scale_turns_delivery_off_until_it_changes(
+    db_uri: str, board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Off runs no pass and takes no lease, so even a local wake issues no SQL; a positive
+    # scale read on the next wake resumes delivery.
+    from tests._helpers.statements import recorded_statements
+
+    runtime = FactoryRuntime(
+        db_uri,
+        enabled_for=lambda _: True,
+        access_provider=SqlProjectShareProvider(db_uri),
+        beta_ready=lambda: False,
+    )
+    checked = asyncio.Event()
+    wait_for = asyncio.wait_for
+    intervals: list[float] = []
+
+    async def record_wait(awaitable, timeout):
+        intervals.append(timeout)
+        checked.set()
+        return await wait_for(awaitable, timeout)
+
+    monkeypatch.setattr(notifications.asyncio, "wait_for", record_wait)
+    scale = [-1.0]
+    worker = FactoryNotifications(
+        runtime, board.sent, elect_scanner=lambda: True, interval_scale=lambda: scale[0]
+    )
+    try:
+        with recorded_statements(engines=[sa.Engine]) as statements:
+            worker.start(turn_end_enabled=lambda: True)
+            await wait_for(checked.wait(), 5)
+            checked.clear()
+            worker.wake()
+            await wait_for(checked.wait(), 5)
+        assert statements == []
+        assert intervals == pytest.approx([30.0, 30.0], abs=1e-6)
+        assert worker._lease_until == 0
+        scale[0] = 1.0
+        checked.clear()
+        with recorded_statements(engines=[sa.Engine]) as resumed:
+            worker.wake()
+            await wait_for(checked.wait(), 5)
+        assert resumed != []
     finally:
         await worker.stop()
         runtime.close()
