@@ -4,7 +4,7 @@
 import type { PullRequestMetadataClient } from "./client";
 import type { ReadAnswer } from "./merge";
 import type { CatalogField, CatalogReader, GroupValidators, PullRequestMetadata } from "./types";
-import { validEntityTag, validField, validLogin } from "./validate";
+import { validEntityTag, validField, validLogin, validTeam } from "./validate";
 
 /** When and where an answer was read, from its `pull_request_metadata` stamp. */
 export interface AnswerStamp {
@@ -94,8 +94,9 @@ export function metadataFields(row: Json): {
     const users = (Array.isArray(row.requested_reviewers) ? row.requested_reviewers : [])
       .filter(validLogin)
       .map((login) => ({ login, kind: "user" as const }));
+    // Each name is checked on its own, so one bad team can't blank the whole list.
     const teams = (Array.isArray(row.requested_teams) ? row.requested_teams : [])
-      .filter((team): team is string => typeof team === "string")
+      .filter(validTeam)
       .map((login) => ({ login, kind: "team" as const }));
     keep("requestedReviewers", [...users, ...teams]);
     fields.push("reviewers");
@@ -120,7 +121,10 @@ export function metadataFields(row: Json): {
     const headSha = text(row.ci_head_sha);
     const rollup =
       row.ci === null ? null : (text(row.ci) as "passing" | "failing" | "pending" | undefined);
-    if (headSha && rollup !== undefined) keep("ci", { rollup, headSha });
+    const source =
+      row.ci_source === "rest" || row.ci_source === "graphql" ? row.ci_source : undefined;
+    if (headSha && rollup !== undefined)
+      keep("ci", { rollup, headSha, ...(source ? { source } : {}) });
     fields.push("ci");
   }
   if ("additions" in row || "deletions" in row || "changed_files" in row) {
@@ -188,8 +192,18 @@ export function recordColdFillRow(
   }
   const fields = record(row.fields);
   if (!fields) return "failed";
-  const { data, fields: covered } = metadataFields(fields);
-  client.recordRead(reader, url, { data, fields: covered, readAt, refresh });
+  // A cold fill's CI is GraphQL's rollup.
+  const { data, fields: covered } = metadataFields({ ...fields, ci_source: "graphql" });
+  // Where REST decides a head's CI, GraphQL's only fills a gap: it never replaces REST's.
+  const known = client.lookup(sessionId, githubHost, url)?.data.ci;
+  const sameHead = known !== undefined && known.headSha === data.ci?.headSha;
+  const keepCi = !(sameHead && known.source === "rest");
+  client.recordRead(reader, url, {
+    data,
+    fields: keepCi ? covered : covered.filter((field) => field !== "ci"),
+    readAt,
+    refresh,
+  });
   return "recorded";
 }
 
@@ -270,7 +284,11 @@ export function recordRevalidateRow(
   const ci = record(checks?.ci);
   let ciDisagrees = false;
   if (checks && ci && checksReadAt !== undefined && "state" in ci) {
-    const { data } = metadataFields({ ci: ci.state, ci_head_sha: ci.head_sha });
+    const { data } = metadataFields({
+      ci: ci.state,
+      ci_head_sha: ci.head_sha,
+      ci_source: ci.source,
+    });
     const validators = checksValidators(checks, checksReadAt);
     answers.push({
       data,
