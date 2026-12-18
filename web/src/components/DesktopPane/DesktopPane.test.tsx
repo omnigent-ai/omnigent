@@ -10,6 +10,7 @@ const rfb = vi.hoisted(() => {
     disconnect = vi.fn();
     clipboardPasteFrom = vi.fn();
     sendKey = vi.fn();
+    focus = vi.fn();
     readonly target: HTMLElement;
     readonly channel: unknown;
     readonly options: Record<string, unknown>;
@@ -66,7 +67,27 @@ afterEach(() => {
   cleanup();
   vi.useRealTimers();
   vi.unstubAllGlobals();
+  for (const key of ["fullscreenEnabled", "fullscreenElement", "exitFullscreen"]) {
+    Reflect.deleteProperty(document, key);
+  }
 });
+
+/** A connected pane with a canvas standing in for noVNC's keyboard target. */
+function renderConnected() {
+  render(<DesktopPane hostId={HOST} />);
+  act(() => void session().dispatchEvent(new CustomEvent("connect")));
+  const canvas = document.createElement("canvas");
+  screen.getByTestId("desktop-pane-screen").append(canvas);
+  const reachedDesktop = vi.fn();
+  canvas.addEventListener("keydown", reachedDesktop);
+  return { canvas, reachedDesktop };
+}
+
+function pressEscape(target: HTMLElement): KeyboardEvent {
+  const key = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+  target.dispatchEvent(key);
+  return key;
+}
 
 describe("DesktopPane", () => {
   it("dials the host's attach socket and hands it to noVNC with input and scaling on", () => {
@@ -151,6 +172,56 @@ describe("DesktopPane", () => {
       [0x76, "KeyV"],
       [0xffe3, "ControlLeft", false],
     ]);
+  });
+
+  it("fills the window without the Fullscreen API, where Esc exits instead of reaching the desktop", () => {
+    const { canvas, reachedDesktop } = renderConnected();
+    const pane = screen.getByTestId("desktop-pane");
+    act(() => void pressEscape(canvas));
+    expect(reachedDesktop).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "Full screen" }));
+    expect(pane.dataset.fullScreen).toBe("overlay");
+    expect(session().focus).toHaveBeenCalled();
+
+    let key!: KeyboardEvent;
+    act(() => void (key = pressEscape(canvas)));
+    expect(key.defaultPrevented).toBe(true);
+    expect(reachedDesktop).toHaveBeenCalledTimes(1);
+    expect(pane.dataset.fullScreen).toBe("off");
+
+    act(() => void pressEscape(canvas));
+    expect(reachedDesktop).toHaveBeenCalledTimes(2);
+  });
+
+  it("uses browser full screen when available and leaves it on Esc", async () => {
+    let fullscreenElement: Element | null = null;
+    const exitFullscreen = vi.fn(async () => {
+      fullscreenElement = null;
+      document.dispatchEvent(new Event("fullscreenchange"));
+    });
+    Object.defineProperties(document, {
+      fullscreenEnabled: { configurable: true, value: true },
+      fullscreenElement: { configurable: true, get: () => fullscreenElement },
+      exitFullscreen: { configurable: true, value: exitFullscreen },
+    });
+    const { canvas, reachedDesktop } = renderConnected();
+    const pane = screen.getByTestId("desktop-pane");
+    pane.requestFullscreen = vi.fn(async () => {
+      fullscreenElement = pane;
+      document.dispatchEvent(new Event("fullscreenchange"));
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Full screen" }));
+    });
+    expect(pane.dataset.fullScreen).toBe("native");
+    expect(screen.getByRole("button", { name: /exit full screen/i })).toBeTruthy();
+
+    await act(async () => void pressEscape(canvas));
+    expect(exitFullscreen).toHaveBeenCalled();
+    expect(reachedDesktop).not.toHaveBeenCalled();
+    expect(pane.dataset.fullScreen).toBe("off");
   });
 
   it("gives up after repeated setups the host never completes", () => {

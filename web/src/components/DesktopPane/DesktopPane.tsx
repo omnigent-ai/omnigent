@@ -1,10 +1,11 @@
 import RFB from "@novnc/novnc";
-import { Loader2Icon } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { Loader2Icon, Maximize2Icon, Minimize2Icon } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { isDatabricksWorkspace, resolveWebSocketUrl } from "@/lib/host";
 import { nextReconnectDelay } from "@/lib/reconnectBackoff";
+import { cn } from "@/lib/utils";
 import { isHostKeyless, markHostKeyless } from "@/lib/sessionHost";
 
 import { desktopAttachPath, desktopCloseState, type DesktopCloseKind } from "./desktopProtocol";
@@ -13,6 +14,9 @@ type PaneState =
   | { kind: "connecting" }
   | { kind: "connected" }
   | { kind: Exclude<DesktopCloseKind, "retry" | "wrong-replica">; message: string };
+
+// "native" uses the Fullscreen API; "overlay" fills the window where that API is missing.
+type FullScreenMode = "off" | "native" | "overlay";
 
 // Consecutive setups that end without a desktop before the pane stops redialing.
 const MAX_SETUP_RETRIES = 3;
@@ -46,10 +50,54 @@ function attachUrl(hostId: string, keyless: boolean): string {
  * relay's close codes. Unmounting tears the stream down.
  */
 export function DesktopPane({ hostId }: { hostId: string }) {
+  const paneRef = useRef<HTMLDivElement>(null);
   const screenRef = useRef<HTMLDivElement>(null);
   const rfbRef = useRef<RFB | null>(null);
   const [state, setState] = useState<PaneState>({ kind: "connecting" });
   const [attempt, setAttempt] = useState(0);
+  const [fullScreen, setFullScreen] = useState<FullScreenMode>("off");
+
+  const enterFullScreen = useCallback(() => {
+    const pane = paneRef.current;
+    const focusDesktop = () => rfbRef.current?.focus({ preventScroll: true });
+    if (!pane || !document.fullscreenEnabled) {
+      setFullScreen("overlay");
+      focusDesktop();
+      return;
+    }
+    pane.requestFullscreen().then(focusDesktop, () => {
+      setFullScreen("overlay");
+      focusDesktop();
+    });
+  }, []);
+
+  const exitFullScreen = useCallback(() => {
+    if (document.fullscreenElement) void document.exitFullscreen().catch(() => {});
+    setFullScreen("off");
+    rfbRef.current?.focus({ preventScroll: true });
+  }, []);
+
+  useEffect(() => {
+    const sync = () => {
+      const native = document.fullscreenElement === paneRef.current;
+      setFullScreen((mode) => (native ? "native" : mode === "native" ? "off" : mode));
+    };
+    document.addEventListener("fullscreenchange", sync);
+    return () => document.removeEventListener("fullscreenchange", sync);
+  }, []);
+
+  useEffect(() => {
+    if (fullScreen === "off") return;
+    // In full screen Esc only exits; outside it Esc reaches the desktop as usual.
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      exitFullScreen();
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [fullScreen, exitFullScreen]);
 
   useEffect(() => {
     const target = screenRef.current;
@@ -121,12 +169,34 @@ export function DesktopPane({ hostId }: { hostId: string }) {
   }, [hostId, attempt]);
 
   return (
-    <div className="relative flex min-h-0 flex-1 flex-col bg-black" data-testid="desktop-pane">
+    <div
+      ref={paneRef}
+      className={cn(
+        "relative flex min-h-0 flex-1 flex-col bg-black",
+        fullScreen === "overlay" && "fixed inset-0 z-50",
+      )}
+      data-testid="desktop-pane"
+      data-full-screen={fullScreen}
+    >
       <div
         ref={screenRef}
         className="min-h-0 flex-1 overflow-hidden"
         data-testid="desktop-pane-screen"
       />
+      {state.kind === "connected" && (
+        <Button
+          type="button"
+          variant="secondary"
+          size="icon-sm"
+          className="absolute top-2 right-2 opacity-60 shadow-sm hover:opacity-100 focus-visible:opacity-100"
+          aria-label={fullScreen === "off" ? "Full screen" : "Exit full screen (Esc)"}
+          title={fullScreen === "off" ? "Full screen" : "Exit full screen (Esc)"}
+          onClick={fullScreen === "off" ? enterFullScreen : exitFullScreen}
+          componentId="desktop.pane.full-screen"
+        >
+          {fullScreen === "off" ? <Maximize2Icon aria-hidden /> : <Minimize2Icon aria-hidden />}
+        </Button>
+      )}
       {state.kind !== "connected" && (
         <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-background/90 text-sm text-muted-foreground">
           {state.kind === "connecting" ? (
