@@ -11,14 +11,13 @@ once a minute, batched by project, as a safety net for a lost hint.
 from __future__ import annotations
 
 import asyncio
-import bisect
 import contextlib
 import contextvars
 import json
 import logging
 import math
 import time
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from collections.abc import AsyncGenerator, Callable
 from itertools import islice
 from typing import Any, TypeVar
@@ -29,10 +28,15 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 from omnigent.db.db_models import current_workspace_id
 from omnigent.debug_logging import set_current_user_id
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.access import FactoryAccess, project_access
+from omnigent.factory.access import (
+    FactoryAccess,
+    gated_project,
+    may_read_project,
+    project_access,
+)
 from omnigent.factory.board_scan import seconds_or_off
 from omnigent.factory.runtime import FactoryRuntime, TicketActivityHint
-from omnigent.factory.ticket_store import parse_id
+from omnigent.factory.ticket_store import EVENT_PAGE_MAX, parse_id
 from omnigent.server.routes.scheduled_task_permissions import request_from_agent
 
 RESCAN_INTERVAL_S = 4.0
@@ -40,8 +44,11 @@ HEARTBEAT_INTERVAL_S = 30.0
 MAX_WATCHED_TICKETS = 10
 MAX_WATCH_ENTRIES = 2 * MAX_WATCHED_TICKETS
 SWEEP_INTERVAL_S = 60.0
-# Projects one sweep pass reads; the rest wait for the next pass.
+# One sweep pass's budgets, covering its preparation, reads and handovers; the rest wait
+# for later passes, in turn.
 SWEEP_PROJECTS_PER_PASS = 100
+SWEEP_SOCKETS_PER_PASS = 1000
+SWEEP_USERS_PER_PASS = 500
 _logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
 
@@ -62,9 +69,13 @@ class SocketTickets:
         self._closed = False
         # The request's context, so the sweep reads as this socket's own rescan would.
         self._context = contextvars.copy_context()
-        # project -> (tickets the sweep read, their positions), until the socket sends them.
-        self._swept: dict[str, tuple[frozenset[str], dict[str, int]]] = {}
+        # project -> (tickets the sweep read, their positions, the watch generation it
+        # read for), until the socket sends them.
+        self._swept: dict[str, tuple[frozenset[str], dict[str, int], int]] = {}
         self._read_needed = False
+        # Bumped by every new watch and every full read, so an older sweep result is dropped.
+        self._generation = 0
+        self._sweep: TicketSweep | None = None
         self._unsubscribe = runtime.on_ticket_activity(self._hinted)
 
     def _hinted(self, hint: TicketActivityHint) -> None:
@@ -84,16 +95,28 @@ class SocketTickets:
             self._wake.set()
 
     def offer(
-        self, project_id: str, ticket_ids: frozenset[str], positions: dict[str, int]
+        self,
+        project_id: str,
+        ticket_ids: frozenset[str],
+        positions: dict[str, int],
+        generation: int,
     ) -> None:
         """Hand over a sweep's read of *ticket_ids* in *project_id*; the socket sends it.
 
         Called on the loop, so a slow client never holds up the sweep for other sockets.
+        A read taken before a newer watch or full read is dropped: that one is fresher.
         """
-        if self._closed:
+        if self._closed or generation != self._generation:
             return
-        self._swept[project_id] = (ticket_ids, positions)
+        self._swept[project_id] = (ticket_ids, positions, generation)
         self._wake.set()
+
+    @property
+    def generation(self) -> int:
+        return self._generation
+
+    def watched_ids(self, project_id: str) -> list[str]:
+        return [ticket_id for project, ticket_id in self._watched if project == project_id]
 
     @property
     def workspace_id(self) -> int:
@@ -133,6 +156,9 @@ class SocketTickets:
                 if len(watched) == MAX_WATCHED_TICKETS:
                     break
         self._watched = watched
+        self._generation += 1
+        if self._sweep is not None:
+            self._sweep.rewatched(self)
         return True
 
     def watched_projects(self) -> dict[str, list[str]]:
@@ -150,6 +176,8 @@ class SocketTickets:
         dropped as older. Without it, only what the sweep handed over is sent.
         """
         swept, self._swept = self._swept, {}
+        if read:
+            self._generation += 1
         for project_id, ticket_ids in self.watched_projects().items():
             if read:
                 try:
@@ -162,8 +190,8 @@ class SocketTickets:
                     )
                     continue
                 covered = frozenset(ticket_ids)
-            elif project_id in swept:
-                covered, positions = swept[project_id]
+            elif project_id in swept and swept[project_id][2] == self._generation:
+                covered, positions, _generation = swept[project_id]
             else:
                 continue
             for ticket_id in ticket_ids:
@@ -205,6 +233,9 @@ class SocketTickets:
         self._closed = True
         self._unsubscribe()
 
+    def attach(self, sweep: TicketSweep | None) -> None:
+        self._sweep = sweep
+
 
 async def _rescan_seconds(state: Any) -> float | None:
     """The deployment's rescan interval, read off the event loop, or ``RESCAN_INTERVAL_S``.
@@ -241,89 +272,188 @@ async def _sweep_seconds(state: Any) -> float | None:
         return SWEEP_INTERVAL_S
 
 
+_SweepEntry = tuple[SocketTickets, int, list[str]]
+
+
 def _read_project(
-    runtime: FactoryRuntime, project_id: str, members: dict[SocketTickets, list[str]]
-) -> dict[SocketTickets, tuple[frozenset[str], dict[str, int]]]:
-    """One access check per user and one position read for every socket on *project_id*."""
-    allowed: dict[str | None, bool] = {}
-    for member in members:
-        if member.user_id not in allowed:
-            allowed[member.user_id] = member.in_context(member.may_read, project_id)
+    runtime: FactoryRuntime, project_id: str, entries: list[_SweepEntry]
+) -> list[tuple[SocketTickets, int, frozenset[str], dict[str, int]]]:
+    """Read one project for its swept sockets: its gates once, each user's access once,
+    and positions for the union of their tickets in ``EVENT_PAGE_MAX`` batches.
+
+    A socket gets only what was read for it: a denied user's tickets as removals, an
+    allowed user's tickets whose batch read succeeded. A failed batch or access check
+    leaves the rest for the next pass without losing results already computed.
+    """
+    reader = entries[0][0]
+    try:
+        project, is_active = reader.in_context(gated_project, runtime, project_id)
+    except OmnigentError as error:
+        if error.code != ErrorCode.NOT_FOUND:
+            raise
+        project, is_active = None, False
+    allowed: dict[str | None, bool | None] = {}
+    for member, _generation, _ids in entries:
+        if member.user_id in allowed:
+            continue
+        if project is None:
+            allowed[member.user_id] = False
+            continue
+        try:
+            allowed[member.user_id] = member.in_context(
+                may_read_project, runtime, project, is_active, member.user_id
+            )
+        except Exception:
+            _logger.warning("Ticket activity sweep access check failed", exc_info=True)
+            allowed[member.user_id] = None
     wanted = sorted(
-        {ticket for member, ids in members.items() if allowed[member.user_id] for ticket in ids}
+        {ticket for member, _g, ids in entries if allowed[member.user_id] for ticket in ids}
     )
     positions: dict[str, int] = {}
+    read: set[str] = set()
     if wanted:
-        reader = next(member for member in members if allowed[member.user_id])
-        positions = reader.in_context(runtime.tickets.newest_positions, project_id, wanted)
-    return {
-        member: (frozenset(ids), positions if allowed[member.user_id] else {})
-        for member, ids in members.items()
-    }
+        positions_reader = next(member for member, _g, _ids in entries if allowed[member.user_id])
+        for start in range(0, len(wanted), EVENT_PAGE_MAX):
+            batch = wanted[start : start + EVENT_PAGE_MAX]
+            try:
+                positions.update(
+                    positions_reader.in_context(
+                        runtime.tickets.newest_positions, project_id, batch
+                    )
+                )
+            except Exception:
+                _logger.warning(
+                    "Ticket activity sweep read failed; retrying next pass", exc_info=True
+                )
+                continue
+            read.update(batch)
+    results = []
+    for member, generation, ids in entries:
+        verdict = allowed[member.user_id]
+        if verdict is None:
+            continue
+        if verdict:
+            results.append((member, generation, frozenset(ids) & read, positions))
+        else:
+            results.append((member, generation, frozenset(ids), {}))
+    return results
 
 
 class TicketSweep:
     """One process's safety-net reread for the updates sockets whose rescan is off.
 
-    It runs only while such a socket is open. Each pass groups their watched tickets by
-    project, checks access once per user and reads positions once per project, then
-    hands each socket its part to send. A pass reads at most ``SWEEP_PROJECTS_PER_PASS``
-    projects; the next pass continues after the last one.
+    It runs only while such a socket is open and the deployment's Factory background gate
+    is on. Members are indexed by ``(workspace, project)`` as they join, leave or change
+    their watch, so a pass never walks every member. Each pass takes projects in turn,
+    at most ``SWEEP_PROJECTS_PER_PASS`` of them, ``SWEEP_SOCKETS_PER_PASS`` sockets and
+    ``SWEEP_USERS_PER_PASS`` users; the rest wait for later passes. Per project it
+    checks the gates once and access once per user, reads positions in batches, then
+    hands each socket its part to send.
     """
 
     def __init__(self, state: Any) -> None:
         self._state = state
-        self._members: dict[SocketTickets, None] = {}
+        self._projects_of: dict[SocketTickets, set[tuple[int, str]]] = {}
+        # (workspace, project) -> its member sockets, rotated as passes take them.
+        self._index: dict[tuple[int, str], OrderedDict[SocketTickets, None]] = {}
+        # Projects in turn: each pass takes from the front and moves them to the back.
+        self._turns: OrderedDict[tuple[int, str], None] = OrderedDict()
         self._task: asyncio.Task[None] | None = None
-        self._after: tuple[int, str] | None = None
 
     @property
     def running(self) -> bool:
         return self._task is not None and not self._task.done()
 
     def join(self, tickets: SocketTickets) -> None:
-        self._members[tickets] = None
+        if tickets not in self._projects_of:
+            self._projects_of[tickets] = set()
+            tickets.attach(self)
+            self.rewatched(tickets)
         if not self.running:
             self._task = asyncio.create_task(self._run(), name="factory-updates-sweep")
 
     def leave(self, tickets: SocketTickets) -> None:
-        self._members.pop(tickets, None)
-        if not self._members and self._task is not None:
+        if tickets in self._projects_of:
+            for key in self._projects_of.pop(tickets):
+                self._unindex(key, tickets)
+            tickets.attach(None)
+        if not self._projects_of and self._task is not None:
             self._task.cancel()
             self._task = None
 
+    def rewatched(self, tickets: SocketTickets) -> None:
+        """Reindex *tickets* after its watch changed; at most its watch limit of keys."""
+        old = self._projects_of.get(tickets)
+        if old is None:
+            return
+        new = {(tickets.workspace_id, project_id) for project_id in tickets.watched_projects()}
+        for key in old - new:
+            self._unindex(key, tickets)
+        for key in new - old:
+            self._index.setdefault(key, OrderedDict())[tickets] = None
+            self._turns.setdefault(key, None)
+        self._projects_of[tickets] = new
+
+    def _unindex(self, key: tuple[int, str], tickets: SocketTickets) -> None:
+        members = self._index.get(key)
+        if members is None:
+            return
+        members.pop(tickets, None)
+        if not members:
+            del self._index[key]
+            self._turns.pop(key, None)
+
     async def _run(self) -> None:
-        while self._members:
+        while self._projects_of:
             seconds = await _sweep_seconds(self._state)
             await asyncio.sleep(SWEEP_INTERVAL_S if seconds is None else seconds)
-            if seconds is None or not self._members:
+            if seconds is None or not self._projects_of:
                 continue
             try:
                 await self.sweep()
             except Exception:
                 _logger.warning("Factory updates sweep failed; retrying next pass", exc_info=True)
 
+    def _take(self) -> list[tuple[tuple[int, str], list[_SweepEntry]]]:
+        """This pass's work, within its budgets; takes projects and sockets in turn."""
+        work = []
+        sockets_left, users_left = SWEEP_SOCKETS_PER_PASS, SWEEP_USERS_PER_PASS
+        for _ in range(min(len(self._turns), SWEEP_PROJECTS_PER_PASS)):
+            if sockets_left <= 0 or users_left <= 0:
+                break
+            key = next(iter(self._turns))
+            self._turns.move_to_end(key)
+            members = self._index[key]
+            taken: list[SocketTickets] = []
+            users: set[str | None] = set()
+            for member in islice(members, sockets_left):
+                if member.user_id not in users:
+                    if len(users) >= users_left:
+                        break
+                    users.add(member.user_id)
+                taken.append(member)
+            for member in taken:
+                members.move_to_end(member)
+            sockets_left -= len(taken)
+            users_left -= len(users)
+            if taken:
+                work.append((key, [(m, m.generation, m.watched_ids(key[1])) for m in taken]))
+        return work
+
     async def sweep(self) -> None:
-        groups: dict[tuple[int, str], dict[SocketTickets, list[str]]] = defaultdict(dict)
-        for member in list(self._members):
-            for project_id, ticket_ids in member.watched_projects().items():
-                groups[(member.workspace_id, project_id)][member] = ticket_ids
-        keys = sorted(groups)
-        start = 0 if self._after is None else bisect.bisect_right(keys, self._after)
-        batch = keys[start : start + SWEEP_PROJECTS_PER_PASS]
-        self._after = batch[-1] if batch and start + len(batch) < len(keys) else None
-        for key in batch:
-            members = groups[key]
-            runtime = next(iter(members))._runtime
+        runtime = getattr(self._state, "factory", None)
+        if runtime is None or not await asyncio.to_thread(runtime.background_enabled):
+            return
+        for (_workspace, project_id), entries in self._take():
             try:
-                results = await asyncio.to_thread(_read_project, runtime, key[1], members)
+                results = await asyncio.to_thread(_read_project, runtime, project_id, entries)
             except Exception:
                 _logger.warning(
                     "Ticket activity sweep read failed; retrying next pass", exc_info=True
                 )
                 continue
-            for member, (ticket_ids, positions) in results.items():
-                member.offer(key[1], ticket_ids, positions)
+            for member, generation, ticket_ids, positions in results:
+                member.offer(project_id, ticket_ids, positions, generation)
 
 
 def _sweep_for(state: Any) -> TicketSweep:

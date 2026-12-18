@@ -605,47 +605,178 @@ def swept(board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch) -> Any:
     return app, client, project, ticket, sweep_seconds
 
 
-@pytest.mark.usefixtures("factory_fast_rescan")
-def test_the_sweep_reads_each_project_once_for_every_open_socket(
-    swept: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+def _watch(watcher: Any, project: str, tickets: list[str]) -> None:
+    watcher.watch(
+        {"tickets": [{"project_id": project, "ticket_id": ticket} for ticket in tickets]}
+    )
+
+
+async def _sent(watcher: Any) -> list[dict[str, Any]]:
+    """What the socket would send from the sweep's handover alone."""
+    return [frame async for frame in watcher.frames(read=False)]
+
+
+@pytest.mark.asyncio
+async def test_the_sweep_reads_each_project_once_for_every_open_socket(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Two users watch one ticket: a pass checks access per user and reads positions once.
-    app, client, project, ticket, sweep_seconds = swept
-    sweep_seconds[0] = -1
-    store = type(app.state.factory.tickets)
-    reads: list[str] = []
+    # Two users watch one ticket: one pass reads the project and its gates once, checks
+    # access once per user and reads positions once.
+    app, _client, project, ticket = board
+    _shares(db_uri, project, LEVEL_READ)
     checks: list[str | None] = []
-    newest_positions = store.newest_positions
-    project_access = ticket_updates.project_access
+    may_read = ticket_updates.may_read_project
 
-    def read(self: Any, project_id: str, ticket_ids: Any) -> Any:
-        reads.append(project_id)
-        return newest_positions(self, project_id, ticket_ids)
-
-    def check(runtime: Any, project_id: str, user_id: str | None) -> Any:
+    def check(runtime: Any, read_project: Any, active: bool, user_id: str | None) -> bool:
         checks.append(user_id)
-        return project_access(runtime, project_id, user_id)
+        return may_read(runtime, read_project, active, user_id)
 
-    monkeypatch.setattr(store, "newest_positions", read)
-    monkeypatch.setattr(ticket_updates, "project_access", check)
-    bob, initial = _watching(client, project, ticket)
-    alice, _ = _watching(client, project, ticket, AS_ALICE)
+    monkeypatch.setattr(ticket_updates, "may_read_project", check)
+    sweep = ticket_updates.TicketSweep(app.state)
+    watchers = [ticket_updates.SocketTickets(app.state.factory, user) for user in (BOB, ALICE)]
     try:
-        reads.clear()
-        checks.clear()
-        _remote_comment(db_uri, project, ticket)
-        sweep_seconds[0] = 0.05
-        expected = {**initial, "position": initial["position"] + 1}
-        assert _next_ticket(bob, deadline=time.monotonic() + 5) == expected
-        assert _next_ticket(alice, deadline=time.monotonic() + 5) == expected
-        sweep_seconds[0] = -1
-        time.sleep(0.3)
+        for watcher in watchers:
+            _watch(watcher, project, [ticket])
+            sweep.join(watcher)
+        with recorded_statements(db_uri) as statements:
+            await sweep.sweep()
+        sent = [await _sent(watcher) for watcher in watchers]
     finally:
-        alice.__exit__(None, None, None)
-        bob.__exit__(None, None, None)
-    assert reads, "the sweep read nothing"
-    assert len(checks) == 2 * len(reads)
-    assert set(checks) == {ALICE, BOB}
+        for watcher in watchers:
+            sweep.leave(watcher)
+            watcher.close()
+    assert [[frame["type"] for frame in frames] for frames in sent] == [["ticket_activity"]] * 2
+    assert sorted(checks, key=str) == sorted([ALICE, BOB], key=str)
+    assert sum("FROM projects" in sql for sql in statements) == 1, statements
+    assert sum("FROM project_identities" in sql for sql in statements) == 1, statements
+
+
+@pytest.mark.asyncio
+async def test_the_sweep_reads_over_a_page_of_tickets_in_batches(board: Any, db_uri: str) -> None:
+    # Eleven sockets watch 110 distinct tickets, over one positions page, and a third user
+    # with no access watches one more: everyone still gets their result.
+    app, _client, project, ticket = board
+    _shares(db_uri, project, LEVEL_READ)
+    store = app.state.factory.tickets
+    created = [
+        store.create_ticket(
+            project,
+            title=f"T{index}",
+            description="",
+            stage_id="open",
+            actor=EventActor(user_id=ALICE),
+        ).id
+        for index in range(110)
+    ]
+    sweep = ticket_updates.TicketSweep(app.state)
+    readers = [ticket_updates.SocketTickets(app.state.factory, BOB) for _ in range(11)]
+    outsider = ticket_updates.SocketTickets(app.state.factory, "carol@example.com")
+    watchers = [*readers, outsider]
+    try:
+        for index, watcher in enumerate(readers):
+            _watch(watcher, project, created[index * 10 : index * 10 + 10])
+            sweep.join(watcher)
+        _watch(outsider, project, [ticket])
+        sweep.join(outsider)
+        await sweep.sweep()
+        sent = [await _sent(watcher) for watcher in watchers]
+    finally:
+        for watcher in watchers:
+            sweep.leave(watcher)
+            watcher.close()
+    for frames in sent[:-1]:
+        assert [frame["type"] for frame in frames] == ["ticket_activity"] * 10
+    assert sent[-1] == [{"type": "ticket_removed", "project_id": project, "ticket_id": ticket}]
+
+
+@pytest.mark.asyncio
+async def test_a_sweep_pass_stays_within_its_socket_budget_and_takes_turns(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, _client, project, ticket = board
+    _shares(db_uri, project, LEVEL_READ)
+    monkeypatch.setattr(ticket_updates, "SWEEP_SOCKETS_PER_PASS", 2)
+    sweep = ticket_updates.TicketSweep(app.state)
+    watchers = [ticket_updates.SocketTickets(app.state.factory, BOB) for _ in range(3)]
+    try:
+        for watcher in watchers:
+            _watch(watcher, project, [ticket])
+            sweep.join(watcher)
+        await sweep.sweep()
+        first = [bool(await _sent(watcher)) for watcher in watchers]
+        await sweep.sweep()
+        second = [bool(await _sent(watcher)) for watcher in watchers]
+    finally:
+        for watcher in watchers:
+            sweep.leave(watcher)
+            watcher.close()
+    # The first pass reaches two sockets; the next takes up the one left over.
+    assert first == [True, True, False]
+    assert second[2] is True
+
+
+@pytest.mark.asyncio
+async def test_the_sweep_reads_nothing_while_the_background_gate_is_off(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, _client, project, ticket = board
+    _shares(db_uri, project, LEVEL_READ)
+    monkeypatch.setattr(app.state.factory, "_background_enabled", lambda: False)
+    sweep = ticket_updates.TicketSweep(app.state)
+    watcher = ticket_updates.SocketTickets(app.state.factory, BOB)
+    try:
+        _watch(watcher, project, [ticket])
+        sweep.join(watcher)
+        with recorded_statements(db_uri) as statements:
+            await sweep.sweep()
+        sent = await _sent(watcher)
+    finally:
+        sweep.leave(watcher)
+        watcher.close()
+    assert statements == []
+    assert sent == []
+
+
+@pytest.mark.asyncio
+async def test_a_stale_sweep_denial_does_not_remove_a_fresh_watch(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The sweep reads a denial; before it hands it over, Bob regains access and his fresh
+    # watch reads the ticket. The older denial must not remove that watch.
+    import asyncio
+
+    app, _client, project, ticket = board
+    _shares(db_uri, project, None)
+    read_project = ticket_updates._read_project
+    computed, release = threading.Event(), threading.Event()
+
+    def held(*args: Any) -> Any:
+        results = read_project(*args)
+        computed.set()
+        assert release.wait(10)
+        return results
+
+    monkeypatch.setattr(ticket_updates, "_read_project", held)
+    sweep = ticket_updates.TicketSweep(app.state)
+    watcher = ticket_updates.SocketTickets(app.state.factory, BOB)
+    try:
+        _watch(watcher, project, [ticket])
+        sweep.join(watcher)
+        pass_ = asyncio.create_task(sweep.sweep())
+        assert await asyncio.to_thread(computed.wait, 10)
+        _shares(db_uri, project, LEVEL_READ)
+        _watch(watcher, project, [ticket])
+        fresh = [frame["type"] async for frame in watcher.frames(snapshot=True)]
+        release.set()
+        await pass_
+        sent = await _sent(watcher)
+    finally:
+        release.set()
+        sweep.leave(watcher)
+        watcher.close()
+    assert fresh == ["ticket_activity"]
+    assert sent == []
+    assert watcher.watched_ids(project) == [ticket]
 
 
 @pytest.mark.usefixtures("factory_fast_rescan")
