@@ -67,7 +67,7 @@ def pull_body(head: str = HEAD, *, url: str = PR, number: int = 7) -> dict[str, 
         "user": {"login": "author-user"},
         "head": {"sha": head},
         "base": {"sha": BASE, "ref": "main"},
-        "labels": [{"name": "bug"}],
+        "labels": [{"name": "bug", "color": "d73a4a"}],
         "requested_reviewers": [{"login": "reviewer-user"}],
         "requested_teams": [{"slug": "core"}],
     }
@@ -318,9 +318,11 @@ def test_a_200_carries_the_groups_fields_and_its_new_etag(tmp_path: Path, gh: Fa
         "head_sha": HEAD,
         "base_sha": BASE,
         "base_ref": "main",
-        "labels": ["bug"],
+        "labels": [{"name": "bug", "color": "d73a4a"}],
+        "labels_truncated": False,
         "requested_reviewers": ["reviewer-user"],
-        "requested_teams": ["core"],
+        "requested_teams": ["example-org/core"],
+        "reviewers_truncated": False,
     }
     # A changed pull confirms its reviews in the same pass.
     assert item["reviews"]["etag"] == gh.etags[reviews_endpoint()]
@@ -454,7 +456,11 @@ def test_a_saved_account_reads_only_its_own_repository(
     assert sum(1 for argv, _ in gh.calls if argv[:2] == ["auth", "token"]) == 2
 
 
-@pytest.mark.parametrize("case", CI_CASES, ids=lambda case: case.name)
+@pytest.mark.parametrize(
+    "case",
+    CI_CASES,
+    ids=lambda case: f"{case.name} (estimated)" if case.graphql_estimated else case.name,
+)
 def test_the_rest_rollup_agrees_with_graphql_on_the_shared_fixtures(case: CiCase) -> None:
     expected = pull_request_ci.GRAPHQL_STATES.get(case.graphql or "")
     assert pull_request_ci.rest_rollup(case.check_runs, case.statuses, case.required) == expected
@@ -741,3 +747,64 @@ def test_rulesets_are_read_once_per_call_for_a_repository_and_branch(
 
     assert [item["checks"]["ci"]["source"] for item in answer["data"]] == ["rest"] * 3
     assert [endpoint for endpoint, _ in gh.requests()].count(RULES) == 1
+
+
+def test_a_pulls_fields_are_capped_on_the_host(tmp_path: Path, gh: FakeGitHub) -> None:
+    gh.put(
+        pull_endpoint(),
+        pull_body()
+        | {
+            "title": "x" * 600,
+            "labels": [{"name": f"label-{index}", "color": "zzzzzz"} for index in range(12)],
+            "requested_reviewers": [{"login": f"user-{index}"} for index in range(25)]
+            + [{"login": "not a login"}],
+            "requested_teams": [{"slug": "core"}, {"slug": "-bad"}],
+            "user": {"login": "dependabot[bot]"},
+        },
+    )
+
+    fields = row(ask(tmp_path))["pull"]["fields"]
+
+    assert fields["title"] == "x" * 512
+    assert [label["name"] for label in fields["labels"]] == [
+        f"label-{index}" for index in range(10)
+    ]
+    # A color that isn't six hex digits is dropped, never passed on.
+    assert {label["color"] for label in fields["labels"]} == {None}
+    assert fields["labels_truncated"] is True
+    assert fields["requested_reviewers"] == [f"user-{index}" for index in range(20)]
+    assert fields["reviewers_truncated"] is True
+    assert fields["requested_teams"] == ["example-org/core"]
+    assert fields["author"] == "dependabot[bot]"
+
+
+def test_waiters_at_the_concurrency_cap_never_overshoot_the_minutes_cap() -> None:
+    """Requests waiting for a slot recheck the minute's window once they get one."""
+    caps = revalidate.DEFAULT_LIMITS | {"concurrent_requests": 1, "rest_requests_per_minute": 2}
+    account = ("github.com", "active-user")
+    deadline = time.monotonic() + 5
+    outcomes: list[str] = []
+    lock = threading.Lock()
+
+    def waiter() -> None:
+        try:
+            with revalidate.request_slot(account, "rest", caps, deadline):
+                outcome = "sent"
+        except revalidate.Deferred:
+            outcome = "deferred"
+        with lock:
+            outcomes.append(outcome)
+
+    # One request holds the only slot; the window has room for one more.
+    with revalidate.request_slot(account, "rest", caps, deadline):
+        threads = [threading.Thread(target=waiter) for _ in range(3)]
+        for thread in threads:
+            thread.start()
+        # All three are waiting on the condition before the slot frees.
+        while len(revalidate._slots._waiters) < 3:  # type: ignore[attr-defined]
+            time.sleep(0.01)
+    for thread in threads:
+        thread.join(5)
+
+    assert sorted(outcomes) == ["deferred", "deferred", "sent"]
+    assert len(revalidate._sent[(*account, "rest")]) == 2
