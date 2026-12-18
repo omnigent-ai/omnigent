@@ -116,6 +116,7 @@ def test_ticket_writes_reach_shared_viewers_and_reconnect(
         socket.send_json(watch)
         assert _next_ticket(socket) == changed
     assert app.state.factory._ticket_listeners == []
+    assert app.state.factory._activity_listeners == []
 
 
 @pytest.mark.usefixtures("factory_fast_rescan")
@@ -412,3 +413,49 @@ def test_project_socket_checks_access_on_watch(
             assert frame == {"type": "ticket_removed", "project_id": project, "ticket_id": ticket}
             for _ in range(2):
                 assert receive_json_before(socket, deadline)["type"] == "heartbeat"
+
+
+@pytest.mark.usefixtures("factory_fast_rescan")
+@pytest.mark.parametrize("write", ["stage_move", "delete_all", "delete_all_dashed"])
+def test_writes_no_ticket_listener_sees_still_reach_open_panels(
+    board: Any, db_uri: str, write: str
+) -> None:
+    # With the rescan off, only the write's activity hint can deliver these.
+    app, client, project, ticket = board
+    _shares(db_uri, project, LEVEL_READ)
+    app.state.factory_updates_rescan_seconds = lambda: -1
+    watch = {
+        "type": "watch",
+        "session_ids": [],
+        "tickets": [{"project_id": project, "ticket_id": ticket}],
+    }
+    with client.websocket_connect("/v1/factory/updates", headers=AS_BOB) as socket:
+        socket.send_json(watch)
+        _recv_until(socket, {"snapshot"}, deadline=time.monotonic() + 15)
+        initial = _next_ticket(socket)
+        if write == "stage_move":
+            stages = client.get(f"/v1/projects/{project}/factory", headers=AS_ALICE).json()
+            current = client.get(
+                f"/v1/projects/{project}/tickets/{ticket}", headers=AS_ALICE
+            ).json()["stage_id"]
+            kept = [stage for stage in stages["stages"]["stages"] if stage["id"] != current]
+            target = next(stage["id"] for stage in kept if not stage.get("is_complete"))
+            response = client.put(
+                f"/v1/projects/{project}/factory/stages",
+                json={"stages": kept, "moves": {current: target}},
+                headers=AS_ALICE,
+            )
+            assert response.status_code == 200, response.text
+            moved = _next_ticket(socket, deadline=time.monotonic() + 5)
+            assert moved["type"] == "ticket_activity"
+            assert moved["position"] > initial["position"]
+        else:
+            # Routes accept a dashed UUID; the hint must still match the canonical watch.
+            path = str(uuid.UUID(project)) if write == "delete_all_dashed" else project
+            response = client.post(f"/v1/projects/{path}/tickets:delete-all", headers=AS_ALICE)
+            assert response.status_code == 200, response.text
+            assert _next_ticket(socket, deadline=time.monotonic() + 5) == {
+                "type": "ticket_removed",
+                "project_id": project,
+                "ticket_id": ticket,
+            }

@@ -60,7 +60,7 @@ when people should be able to try it before it ramps;
 | `usage_page` | Off | Web | 0.11.0 | Exposes the web Usage route, sidebar navigation, timeline, and cost breakdown details. The existing `GET /v1/usage` CLI API remains available while off. |
 | `harness_install` | Off | Onboarding | 0.11.0 | Allows the web UI to install or configure supported harnesses on a connected host. |
 | `canvas` | Off | Web | 0.15.0 | Exposes the web Canvas route (`/canvas`) and its sidebar navigation: top-level sessions as draggable cards, one canvas per project. |
-| `space_owner_cache` | Off | Server | 0.27.0 | Owner-side space cache: the owning process serves space data from memory and requests carry a routing key. Caching also needs an ownership provider that attests to the write fence (`writers_fenced()`); the OSS default attests only with `owner_cache_single_process`. Requires one owner per space; read "Before enabling" in `omnigent/spaces/ownership.py` first. Off or unattested keeps every space request uncached. On a store that runs the write fence (the local store; not yet the Databricks volume store), every space write with the flag on, also unattested, runs under its admission deadline and the ownership fence, so a write past its deadline (20 s by default) is refused with a retryable 503 (`WRITE_DEADLINE`). Server-only; not exposed to the frontend. |
+| `space_owner_cache` | Off | Server | 0.27.0 | Owner-side space cache: the owning process serves space data from memory and requests carry a routing key. Caching also needs an ownership provider that attests to the write fence (`writers_fenced()`); the OSS default attests only with `owner_cache_single_process`. Requires one owner per space; see Spaces rollout below. Off or unattested keeps every space request uncached. On a store that runs the write fence (the local store; not yet the Databricks volume store), every space write with the flag on, also unattested, runs under its admission deadline and the ownership fence, so a write past its deadline (20 s by default) is refused with a retryable 503 (`WRITE_DEADLINE`). With it on and explicit publication coverage (`writers_publish()`), `WS /v1/spaces/{id}/updates` pushes committed changes: each socket has a 30 s heartbeat (which also re-reads the flag, so sockets close within one heartbeat of it turning off) and a lifetime of ten minutes by default plus up to one minute of jitter (`OMNIGENT_SPACES_SOCKET_LIFETIME_SECONDS`, a finite positive number of seconds), waits for readiness on events rather than polling, and each grant revoke re-checks once each distinct viewer watching that space (their account registrations read at most 500 to a statement, then one access check per viewer through the permission provider). A process keeps at most 256 space logs and, separately, 256 viewer logs (one per distinct viewer of each watched space), together at most about 430 MiB of change entries (with the owner cache's 2 GiB, about 2.4 GiB per enabled process at worst); a socket that would need one past either is refused with 4429 and its page keeps polling. So at most 256 distinct (space, viewer) pairs are watched per process: the 257th is refused even while its space has room for more sockets, and raising the per-space socket bound does not raise that ceiling. Account and OIDC credentials are checked before each snapshot or change frame. Custom providers use polling. Keep publication coverage withdrawn during mixed-version deployment. Server-only; not exposed to the frontend. |
 | `sidebar_grouping_ui` | On | Web | 0.23.0 | Adds Grouping, Ordering and Show options to the sidebar filter menu, moves that menu to the Projects header, splits Shared sessions into their own section, lets a Status or Updated grouping replace the Projects, Shared and Sessions sections, and expands the session tooltip with Repo, PR and Created by. Append `-sidebar_grouping_ui` to restore the previous sidebar until the flag is removed in 0.23.0. |
 | `grid_sessions_display_ui` | On | Web | 0.25.0 | Lets desktop users drag sidebar sessions into a conversation to build a local grid of up to four live chats at `/grid/<id>`, saved only in this browser. Append `-grid_sessions_display_ui` to hide grids until the flag is removed in 0.25.0. |
 | `workspace_content_search` | On | Web | 0.25.0 | Adds the Workspace panel's Content search tab, the mobile Content search drawer, the Cmd/Ctrl+Shift+F shortcut and the session content-search route. Append `-workspace_content_search` to hide them until the flag is removed in 0.25.0. |
@@ -177,3 +177,21 @@ Before disabling `automations_v2`, stop new dispatch and let existing startups
 finish or complete recovery, including any required resource cleanup. Disabling
 the flag stops startup recovery and deleted-task sweeps; clearing scheduling
 cursors does not resolve unfinished runs or remove their retained task rows.
+
+
+## Spaces rollout
+
+Ship clients that send the routing key first. Deploy with `space_owner_cache` off.
+Route each space to one owner. Only set `owner_cache_single_process=True` when
+one server has exclusive access to storage. For multiple processes, enable the
+flag everywhere before attesting that every writer is fenced. Require propagation
+within the five-minute warm-up and drain windows. Use a positive cache epoch.
+Wait for legacy writes to finish and confirm all commits publish to the owning
+process before enabling `writers_publish()`. Otherwise clients keep polling.
+
+Before rollback withdraw publication coverage, allow at least one 30-second
+heartbeat and verify sockets closed. Withdraw fence attestation before any
+unfenced writes can start. Disable the flag and verify the cache epoch reaches
+zero after the drain. During the drain requests use storage and owner routing
+and fencing still apply. Advance the epoch before re-attesting so a process
+that missed the withdrawal cannot serve an earlier generation.
