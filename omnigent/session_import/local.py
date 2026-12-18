@@ -2622,12 +2622,7 @@ def load_pi_session(
         )
     workspace_value = header.get("cwd")
     workspace = workspace_value.strip() if isinstance(workspace_value, str) else None
-    # A whole read calls the walk as it always has.
-    branch = (
-        _pi_active_branch(records, read, starts_mid_file=True)
-        if byte_offset
-        else _pi_active_branch(records, read)
-    )
+    branch = _pi_active_branch(records, read, starts_mid_file=bool(byte_offset))
     entry_positions: dict[str, int] = {}
     items = tuple(
         item
