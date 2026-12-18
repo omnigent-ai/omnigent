@@ -825,9 +825,15 @@ _SESSION_LIST_DEFAULT_VISIBILITY = "mine"
 _SESSION_LIST_DEFAULT_LIMIT = 50
 # Most sessions one ``created_by_this_session`` call scans before it returns a cursor.
 _CREATED_SESSIONS_SCAN_LIMIT = 5 * _AGENT_LIST_PAGE_LIMIT
+# Seconds of reads one such call spends before it returns a cursor instead.
+_CREATED_SESSIONS_SCAN_BUDGET_S = 20.0
+_created_sessions_scan_clock = time.monotonic
 _SESSION_LIST_VISIBILITIES = ("mine", "shared", "all")
 
 _DISCOVERY_LIST_MAX_LIMIT = 100
+# Rows per read of that scan. A large account's 1000-row page can outlast the read
+# timeout, while pages of the listing's own size stay fast.
+_CREATED_SESSIONS_READ_LIMIT = _DISCOVERY_LIST_MAX_LIMIT
 # Match the existing default ceiling for ``sys_os_shell`` output. Discovery
 # tools stay below the same Omnigent-owned budget instead of guessing a
 # harness-specific limit.
@@ -933,6 +939,8 @@ class _DiscoveryPage:
     # Whether a row id is a valid server cursor, so a trimmed page can resume
     # mid-page. Servers may issue opaque page tokens instead.
     row_cursors: bool = False
+    # Rows asked of the server, including any a local filter then dropped.
+    source_limit: int = 0
 
 
 def _parse_discovery_page(body: object) -> _DiscoveryPage:
@@ -7996,7 +8004,8 @@ async def _session_list_via_rest(
     annotated with status + runner connectivity, optionally filtered by
     ``agent_name`` — see :func:`_collect_global_sessions`. Both are
     best-effort: a failure in either view yields an empty list for it
-    rather than failing the whole call.
+    rather than failing the whole call. A ``created_by_this_session``
+    listing that could read no sessions reports an error instead.
 
     :param conversation_id: The caller session id, e.g. ``"conv_root1"``.
     :param server_client: HTTP client pointed at the Omnigent server.
@@ -8020,28 +8029,29 @@ async def _session_list_via_rest(
         if created_by_this_session
         else await _collect_sub_agents(conversation_id, server_client)
     )
+    created_read_failed = False
 
     async def _fetch(
         source_limit: int | None,
     ) -> tuple[dict[str, list[_JsonObject]], dict[str, _DiscoveryPage]]:
+        nonlocal created_read_failed
         page_limit = source_limit or limit or _SESSION_LIST_DEFAULT_LIMIT
         if cursor_state["sessions"][0] == _DISCOVERY_END:
             sessions_page = _DiscoveryPage([], False)
         elif created_by_this_session:
-            # Matches are filtered locally, so a trimmed page resumes from a row id.
-            sessions_page = replace(
-                await _collect_created_sessions(
-                    conversation_id,
-                    server_client,
-                    agent_name,
-                    include_archived=include_archived,
-                    visibility=visibility,
-                    project=project,
-                    after=cursor_state["sessions"][1],
-                    limit=page_limit,
-                ),
-                row_cursors=True,
+            created_page = await _collect_created_sessions(
+                conversation_id,
+                server_client,
+                agent_name,
+                include_archived=include_archived,
+                visibility=visibility,
+                project=project,
+                after=cursor_state["sessions"][1],
+                limit=page_limit,
             )
+            created_read_failed = created_page.failed
+            # Matches are filtered locally, so a trimmed page resumes from a row id.
+            sessions_page = replace(created_page, row_cursors=True)
         else:
             sessions_page = await _collect_global_sessions(
                 server_client,
@@ -8070,6 +8080,16 @@ async def _session_list_via_rest(
         page_sections=("sessions",),
         default_limit=_SESSION_LIST_DEFAULT_LIMIT,
     )
+    if created_read_failed:
+        # An empty page would repeat its cursor forever, or read as "no workers".
+        return json.dumps(
+            {
+                "error": (
+                    "sys_session_list: could not read sessions from the server; "
+                    "call again with the same arguments to retry"
+                )
+            }
+        )
     return await _fill_returned_runner_online(result, server_client)
 
 
@@ -8087,10 +8107,12 @@ async def _collect_created_sessions(
     """
     The global session view narrowed to sessions *conversation_id* started.
 
-    Pages ``GET /v1/sessions`` in large source pages here, so a trigger manager
-    makes one call instead of following a cursor through every session it owns.
-    Stops after more than ``limit`` matches, at the end of the listing, or once
-    :data:`_CREATED_SESSIONS_SCAN_LIMIT` rows were scanned.
+    Pages ``GET /v1/sessions`` here, so a trigger manager makes one call instead
+    of following a cursor through every session it owns. Stops after more than
+    ``limit`` matches, at the end of the listing, once
+    :data:`_CREATED_SESSIONS_SCAN_LIMIT` rows were scanned, or once reads took
+    :data:`_CREATED_SESSIONS_SCAN_BUDGET_S`. A failed read ends the scan after
+    the pages already read, and fails it when there were none.
 
     :param conversation_id: The caller; rows whose ``created_by_session_id`` is
         this id are kept, e.g. ``"conv_manager"``.
@@ -8105,6 +8127,7 @@ async def _collect_created_sessions(
     """
     matches: list[_JsonObject] = []
     scanned = 0
+    deadline = _created_sessions_scan_clock() + _CREATED_SESSIONS_SCAN_BUDGET_S
     while True:
         page = await _collect_global_sessions(
             server_client,
@@ -8113,20 +8136,21 @@ async def _collect_created_sessions(
             visibility=visibility,
             project=project,
             after=after,
-            limit=_AGENT_LIST_PAGE_LIMIT,
+            limit=_CREATED_SESSIONS_READ_LIMIT,
         )
         if page.failed:
             # A failed read can't prove a worker is absent, so never report "none".
-            return _DiscoveryPage(matches, True, after, failed=not matches)
+            return _DiscoveryPage(matches, True, after, failed=scanned == 0)
         matches += [
             row for row in page.rows if row.get("created_by_session_id") == conversation_id
         ]
-        scanned += _AGENT_LIST_PAGE_LIMIT
+        scanned += page.source_limit
         if (
             not page.has_more
             or page.next_after is None
             or len(matches) > limit
             or scanned >= _CREATED_SESSIONS_SCAN_LIMIT
+            or _created_sessions_scan_clock() >= deadline
         ):
             return _DiscoveryPage(matches, page.has_more, page.next_after)
         after = page.next_after
@@ -8497,6 +8521,7 @@ async def _collect_global_sessions(
         page.next_after,
         # The fallback filters rows locally; older servers page by row id.
         row_cursors=scope_locally,
+        source_limit=limit,
     )
 
 

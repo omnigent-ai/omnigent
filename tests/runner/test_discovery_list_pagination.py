@@ -825,8 +825,8 @@ def _worker_rows(total: int, worker_indexes: set[int]) -> list[dict[str, object]
 async def test_sys_session_list_created_by_this_session_finds_workers_in_one_call() -> None:
     """Workers scattered across many sessions come back from one call, archived included.
 
-    The runner pages the server in large pages and keeps the caller's own rows, so
-    the model doesn't follow a cursor through every session it owns. The named
+    The runner pages the server and keeps the caller's own rows, so the model
+    doesn't follow a cursor through every session it owns. The named
     sub-agent view isn't needed to find workers and isn't read.
     """
     workers = {3, 1_400, 2_999}
@@ -841,6 +841,7 @@ async def test_sys_session_list_created_by_this_session_finds_workers_in_one_cal
             client, {"include_archived": True, "created_by_this_session": True}
         )
         filtered_paths = [path for path, _ in requests]
+        listing_limits = [params["limit"] for path, params in requests if path == "/v1/sessions"]
         unfiltered_cursor = (await _call_session(client, {"limit": 1}))["page"]["next_cursor"]
         mismatched = await _call_session(
             client, {"created_by_this_session": True, "cursor": unfiltered_cursor}
@@ -854,8 +855,8 @@ async def test_sys_session_list_created_by_this_session_finds_workers_in_one_cal
         f"conv_{index:04d}" for index in sorted(workers)
     ]
     assert {row["archived"] for row in result["sessions"]} == {True, False}
-    listing_limits = [params["limit"] for path, params in requests if path == "/v1/sessions"]
-    assert listing_limits[:3] == ["1000", "1000", "1000"]
+    read_limit = tool_dispatch._CREATED_SESSIONS_READ_LIMIT
+    assert listing_limits == [str(read_limit)] * (len(rows) // read_limit)
     # A cursor minted without the filter can't continue a filtered listing.
     assert mismatched == {"error": "sys_session_list: cursor uses different filter arguments"}
 
@@ -878,27 +879,123 @@ async def test_sys_session_list_created_by_this_session_stops_at_the_scan_limit(
     assert first["sessions"] == []
     assert first["page"]["has_more"] == {"sessions": True}
     assert len([path for path, _ in requests if path == "/v1/sessions"]) == (
-        scan_limit // tool_dispatch._AGENT_LIST_PAGE_LIMIT + 1
+        scan_limit // tool_dispatch._CREATED_SESSIONS_READ_LIMIT + 1
     )
     assert [row["session_id"] for row in second["sessions"]] == [f"conv_{scan_limit + 5:04d}"]
 
 
 @pytest.mark.asyncio
-async def test_sys_session_list_created_by_this_session_reports_a_failed_read() -> None:
-    """A listing failure is never reported as "no workers", which would start a duplicate."""
+async def test_sys_session_list_created_by_this_session_continues_when_large_reads_time_out() -> (
+    None
+):
+    """When a large page outlasts the read timeout, each call still returns the next worker."""
+    workers = [0, 99, 100, 101, 349]
+    requests: list[tuple[str, dict[str, str]]] = []
+    server = _archive_scope_server(_worker_rows(350, set(workers)), requests, scoped_archives=True)
 
     async def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/v1/sessions":
-            return httpx.Response(503, json={"error": "unavailable"})
-        raise AssertionError(f"unexpected path {request.url.path}")
+        if request.url.path == "/v1/sessions" and int(request.url.params["limit"]) > 100:
+            raise httpx.ReadTimeout("listing page timed out", request=request)
+        return await server(request)
 
+    arguments: dict[str, object] = {
+        "include_archived": True,
+        "created_by_this_session": True,
+        "limit": 1,
+    }
+    listed: list[str] = []
+    cursors: list[str] = []
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(handler), base_url="http://server"
     ) as client:
-        result = await _call_session(client, {"created_by_this_session": True})
+        while True:
+            result = await _call_session(client, arguments)
+            assert "error" not in result
+            assert len(result["sessions"]) == 1
+            listed += [row["session_id"] for row in result["sessions"]]
+            if not result["page"]["has_more"]["sessions"]:
+                break
+            cursors.append(result["page"]["next_cursor"])
+            assert len(cursors) < len(workers)
+            arguments["cursor"] = cursors[-1]
 
-    assert result["sessions"] == []
-    assert result["page"]["has_more"] == {"sessions": True}
+    assert listed == [f"conv_{index:04d}" for index in workers]
+    assert len(set(cursors)) == len(cursors)
+
+
+@pytest.mark.asyncio
+async def test_sys_session_list_created_by_this_session_returns_a_cursor_after_its_time_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Slow reads end a call at its time budget with a cursor, and continuing finds the worker."""
+    budget = tool_dispatch._CREATED_SESSIONS_SCAN_BUDGET_S
+    now = [0.0]
+    monkeypatch.setattr(tool_dispatch, "_created_sessions_scan_clock", lambda: now[0])
+    requests: list[tuple[str, dict[str, str]]] = []
+    server = _archive_scope_server(_worker_rows(500, {450}), requests, scoped_archives=True)
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/sessions":
+            now[0] += budget / 2
+        return await server(request)
+
+    arguments: dict[str, object] = {"include_archived": True, "created_by_this_session": True}
+    reads_per_call: list[int] = []
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://server"
+    ) as client:
+        for _ in range(3):
+            requests.clear()
+            result = await _call_session(client, arguments)
+            reads_per_call.append(len([path for path, _ in requests if path == "/v1/sessions"]))
+            if result.get("page", {}).get("has_more", {}).get("sessions"):
+                arguments["cursor"] = result["page"]["next_cursor"]
+
+    assert reads_per_call == [2, 2, 1]
+    assert [row["session_id"] for row in result["sessions"]] == ["conv_0450"]
+
+
+@pytest.mark.asyncio
+async def test_sys_session_list_created_by_this_session_reports_a_failed_read() -> None:
+    """A failed read errors rather than reporting "no workers"; later ones keep earlier pages."""
+    requests: list[tuple[str, dict[str, str]]] = []
+    server = _archive_scope_server(_worker_rows(250, {220}), requests, scoped_archives=True)
+    failed_positions: set[str | None] = set()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        position = request.url.params.get("after")
+        if request.url.path == "/v1/sessions" and position not in failed_positions:
+            failed_positions.add(position)
+            return httpx.Response(503, json={"error": "unavailable"})
+        return await server(request)
+
+    arguments: dict[str, object] = {"include_archived": True, "created_by_this_session": True}
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://server"
+    ) as client:
+        assert await _call_session(client, arguments) == {
+            "error": (
+                "sys_session_list: could not read sessions from the server; "
+                "call again with the same arguments to retry"
+            )
+        }
+        retried = await _call_session(client, arguments)
+        second = await _call_session(
+            client, {**arguments, "cursor": retried["page"]["next_cursor"]}
+        )
+        third = await _call_session(client, {**arguments, "cursor": second["page"]["next_cursor"]})
+
+    for partial in (retried, second):
+        assert partial["sessions"] == []
+        assert partial["page"]["has_more"] == {"sessions": True}
+    assert retried["page"]["next_cursor"] != second["page"]["next_cursor"]
+    assert [row["session_id"] for row in third["sessions"]] == ["conv_0220"]
+    assert third["page"]["has_more"] == {"sessions": False}
+    assert [params.get("after") for path, params in requests if path == "/v1/sessions"] == [
+        None,
+        "conv_0099",
+        "conv_0199",
+    ]
 
 
 @pytest.mark.asyncio
