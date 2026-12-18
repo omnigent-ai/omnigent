@@ -638,7 +638,7 @@ describe("CodeViewer large markdown preview comment hint", () => {
   it("shows the hint to comment-only collaborators, who can comment but not edit", () => {
     vi.mocked(permissions.useCanEdit).mockReturnValue(false);
     vi.mocked(permissions.useCanComment).mockReturnValue(true);
-    renderViewer("# doc", true, "notes.md", { viewMode: "preview", onRequestEditMode: () => {} });
+    renderViewer("# doc", true, "notes.md", { ...large, onRequestEditMode: () => {} });
     expect(screen.getByRole("button", { name: /switch to edit mode/i })).toBeInTheDocument();
   });
 
