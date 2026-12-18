@@ -53,15 +53,21 @@ class MacChromeError extends Error {
 }
 
 /** Chrome's command line, with `--user-data-dir` last so `parseUserDataDir` reads it exactly. */
-function chromeLaunchArgs({ profileDir, profileDirectory = DEFAULT_PROFILE_DIRECTORY }) {
+function chromeLaunchArgs({
+  profileDir,
+  profileDirectory = DEFAULT_PROFILE_DIRECTORY,
+  headedStartUrl = null,
+}) {
   if (!PROFILE_DIRECTORY_RE.test(profileDirectory)) {
     throw new MacChromeError(
       "unsafe_path",
       `Refusing Chrome profile directory ${profileDirectory}`,
     );
   }
+  // POC: a headed run is the sign-in window, at the display's own scale, on the start page.
+  const headed = typeof headedStartUrl === "string";
   return [
-    "--headless=new",
+    ...(headed ? [] : ["--headless=new"]),
     "--remote-debugging-pipe",
     "--no-first-run",
     "--no-default-browser-check",
@@ -69,9 +75,9 @@ function chromeLaunchArgs({ profileDir, profileDirectory = DEFAULT_PROFILE_DIREC
     // Each session streams its own tab; headless Chrome stops painting covered ones.
     "--disable-backgrounding-occluded-windows",
     `--window-size=${CHROME_WINDOW_SIZE}`,
-    `--force-device-scale-factor=${CHROME_DEVICE_SCALE_FACTOR}`,
+    ...(headed ? [] : [`--force-device-scale-factor=${CHROME_DEVICE_SCALE_FACTOR}`]),
     // A managed profile's New Tab page may belong to a forced extension that refuses DevTools.
-    "about:blank",
+    headed ? headedStartUrl : "about:blank",
     // Always named: with two profiles and none named, headless Chrome opens its profile picker, not a page.
     `--profile-directory=${profileDirectory}`,
     // Last, because ps parsing ends the value at the next " -" and the path may contain spaces.
@@ -320,6 +326,7 @@ class MacChrome extends EventEmitter {
     this.holds = 0;
     this.shuttingDown = null;
     this.launching = null;
+    this.headedStartUrl = null;
   }
 
   /** Resolve with the running Chrome's connection, launching it if needed. */
@@ -409,6 +416,18 @@ class MacChrome extends EventEmitter {
     return name;
   }
 
+  /** POC: relaunch Chrome in a window on the shared profile, so the user can sign in. */
+  async signInHeaded(startUrl) {
+    await this.stop("sign_in");
+    this.headedStartUrl = startUrl;
+    try {
+      return await this.ensure();
+    } finally {
+      // Only this launch is headed; the next one, after the window closes, is headless again.
+      this.headedStartUrl = null;
+    }
+  }
+
   /** Stop Chrome; a later `ensure()` launches it again. */
   stop(reason = "stopped") {
     return this.shutDown(reason, MAC_CHROME_STATES.stopped);
@@ -470,6 +489,7 @@ class MacChrome extends EventEmitter {
         args: chromeLaunchArgs({
           profileDir: this.paths.profile,
           profileDirectory: this.profileDirectory(),
+          headedStartUrl: this.headedStartUrl,
         }),
         env: chromeEnvironment(this.userInfo()),
         logPath: this.paths.log,

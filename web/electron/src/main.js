@@ -31,6 +31,7 @@ const {
   session,
   shell,
   systemPreferences,
+  MessageChannelMain,
 } = require("electron");
 const { autoUpdater } = require("electron-updater");
 const { createDesktopUpdater } = require("./desktop_updater");
@@ -96,6 +97,8 @@ const { registerBrowserTabsIpc } = require("./browserTabs");
 const { createBrowserViewBoundsController } = require("./browserViewBounds");
 const { routeFindShortcut, pageFindScript } = require("./findShortcut");
 const { goBack, goForward, registerBrowserIpc } = require("./browserIpc");
+const { registerMacChromeIpc } = require("./macChromeHost");
+let macChromeHost = null;
 const { isBrowserViewFocused, sharedDesignTools } = require("./designTools");
 const {
   addTrustedRemoteHost,
@@ -4624,6 +4627,12 @@ function buildMenu() {
       },
       { type: "separator" },
       {
+        // POC: sign the desktop's Mac Chrome in, in a Chrome window on its shared profile.
+        id: "mac_chrome_sign_in",
+        label: "Sign In to Mac Chrome…",
+        click: () => macChromeHost?.signInFocused(activeWindow()),
+      },
+      {
         id: "export_diagnostics",
         label: "Export Diagnostics…",
         click: () => void exportDiagnostics(),
@@ -6665,6 +6674,14 @@ function registerIpc() {
       (state.serverUrl && normalizeSavedServerUrl(state.serverUrl).replace(/\/+$/, "")) ||
       state.origin,
   });
+  macChromeHost = registerMacChromeIpc({
+    ipcMain,
+    app,
+    dialog,
+    BrowserWindow,
+    MessageChannelMain,
+    log: (message) => console.log(`[omnigent] ${message}`),
+  });
   registerBrowserIpc({
     ipcMain,
     isPinnedOriginSender,
@@ -7395,6 +7412,11 @@ if (isDevBuild) {
   fs.mkdirSync(devData, { recursive: true });
   app.setPath("userData", devData);
 }
+// POC: run beside the installed and dev apps without sharing their settings or profiles.
+if (process.env.OMNIGENT_DESKTOP_USER_DATA_DIR) {
+  fs.mkdirSync(process.env.OMNIGENT_DESKTOP_USER_DATA_DIR, { recursive: true, mode: 0o700 });
+  app.setPath("userData", process.env.OMNIGENT_DESKTOP_USER_DATA_DIR);
+}
 
 // Single-instance: focus the existing window instead of opening a second.
 const gotLock = app.requestSingleInstanceLock();
@@ -7555,6 +7577,8 @@ if (!gotLock) {
   app.on("quit", clearQuitForceExitTimer);
   app.on("before-quit", (event) => {
     appQuitting = true;
+    // POC: Chrome would exit with its pipe anyway; this lets it flush its profile first.
+    void macChromeHost?.quitAll();
     quitConfirmation.quitStarted();
     // Forced exits below skip will-quit, so SSH connections are torn down here first.
     workspaceSshForwards.closeAll();

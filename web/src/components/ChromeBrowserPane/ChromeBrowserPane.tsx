@@ -1,5 +1,6 @@
 /** Live canvas and input for Chrome on the session host. */
 
+import { MacChromeLocalSocket, shouldUseMacChrome } from "./macChromeLocalSocket";
 import { ChevronLeftIcon, ChevronRightIcon, EllipsisIcon, RotateCwIcon } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
@@ -696,9 +697,13 @@ export function ChromeBrowserPane({
     let failedAttempts = 0;
     // Set once a keyed dial reached the wrong replica; the retry goes keyless, once.
     let keyless = false;
+    // POC: set once the host said it has no Chrome and this desktop runs one on the Mac.
+    let useMacChrome = false;
 
     const connect = () => {
-      const socket = new WebSocket(attachUrl(conversationId, readOnly, keyless));
+      const socket = useMacChrome
+        ? (new MacChromeLocalSocket(conversationId) as unknown as WebSocket)
+        : new WebSocket(attachUrl(conversationId, readOnly, keyless));
       socket.binaryType = "arraybuffer";
       socketRef.current = socket;
       drawnSequenceRef.current = 0;
@@ -817,6 +822,13 @@ export function ChromeBrowserPane({
           const hostId = getSessionHost(conversationId);
           if (hostId) markHostKeyless(hostId);
           setStatus("reconnecting");
+          connect();
+          return;
+        }
+        // POC: the host's Chrome wins; without one, the desktop's Mac Chrome serves the tab.
+        if (!useMacChrome && !readOnly && shouldUseMacChrome(event.code)) {
+          useMacChrome = true;
+          setStatus("connecting");
           connect();
           return;
         }

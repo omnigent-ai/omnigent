@@ -1042,6 +1042,10 @@ export interface BrowserActionRequestEvent {
   action: string;
   /** Action-specific args (url, ref, selector, text, …); shape validated per-action. */
   args: Record<string, unknown>;
+  /** The session's own runner allows the desktop's Mac Chrome to run this action. */
+  macChromeEligible?: boolean;
+  /** The desktop device the session's Chrome browser is bound to, if any. */
+  boundDevice?: string | null;
 }
 
 export interface UiOpenFileEvent {

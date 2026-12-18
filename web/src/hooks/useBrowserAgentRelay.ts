@@ -8,6 +8,10 @@
  *  nothing and actions time out cleanly (no headless fallback). An older
  *  desktop build that predates the `browser*` bridge is treated as unsupported,
  *  so the relay never claims an action it couldn't fulfill. */
+import {
+  macChromeBridge,
+  type MacChromeBridge,
+} from "@/components/ChromeBrowserPane/macChromeLocalSocket";
 import { useEffect } from "react";
 import { emitBrowserActionSettled, onBrowserActionRequest } from "@/lib/browserActionBus";
 import type { BrowserActionRequestEvent } from "@/lib/events";
@@ -227,15 +231,67 @@ async function dispatch(
   }
 }
 
+const MAC_CHROME_CORE_ACTIONS = new Set(["navigate", "screenshot", "snapshot", "click", "type"]);
+
+/** POC: run a claimed action on the session's Mac Chrome tab, with the relay's own result shaping. */
+async function runOnMacChrome(
+  mac: MacChromeBridge,
+  sessionId: string,
+  action: string,
+  args: Record<string, unknown>,
+  deadlineAt: number,
+): Promise<ActionResult> {
+  try {
+    const perform = (name: string, params?: Record<string, unknown>) =>
+      mac.agent({ sessionId, op: "perform", action: name, params: params ?? {}, deadlineAt });
+    // The few desktop primitives `dispatch` calls, pointed at the Mac's Chrome.
+    const macDesktop = {
+      browserOpenOrNavigate: (_id: string, url: string) =>
+        mac.agent({ sessionId, op: "navigate", url, deadlineAt }),
+      browserScreenshot: () => mac.agent({ sessionId, op: "screenshot", deadlineAt }),
+      browserPerformAction: (_id: string, name: string, params?: Record<string, unknown>) =>
+        perform(name, params),
+    } as unknown as BrowserDesktopBridge;
+    const { provenance: _fromModel, ...modelArgs } = args;
+    // Real input, as host Chrome gives: the Mac's Chrome takes trusted CDP input.
+    const provenance = { sourceHostId: null, realInput: action === "type" };
+    if (MAC_CHROME_CORE_ACTIONS.has(action)) {
+      const sent = action === "click" || action === "type" ? { ...modelArgs, provenance } : args;
+      return await dispatch(sessionId, action, sent, macDesktop, null, null, false);
+    }
+    if (action === "tabs") return { ok: false, error: "browser_tabs isn't supported on the Mac's Chrome yet" };
+    const r = await perform(action, { ...modelArgs, provenance });
+    if (!r?.ok) return { ok: false, error: r?.error ?? `${action} failed` };
+    try {
+      const data = r.result ? (JSON.parse(r.result) as Record<string, unknown>) : null;
+      return data && typeof data === "object" ? { ok: true, data } : { ok: true };
+    } catch {
+      return { ok: true };
+    }
+  } catch (e) {
+    return { ok: false, error: (e as Error).message };
+  }
+}
+
 /** POST the atomic claim FIRST. The server does a check-and-set: the winning
  *  renderer gets `{claimed:true, claim_token}`; losers get `{claimed:false}`
  *  and drop the action. Returns the claim token, or null when this renderer did
  *  not win (or the claim call failed — treat as "not ours"). */
-async function claimAction(conversationId: string, actionId: string): Promise<string | null> {
+async function claimAction(
+  conversationId: string,
+  actionId: string,
+  executor?: { executor: "mac_chrome"; device_id: string },
+): Promise<string | null> {
   try {
     const resp = await authenticatedFetch(
       `/v1/sessions/${encodeURIComponent(conversationId)}/browser/action_claim/${encodeURIComponent(actionId)}`,
-      { method: "POST" },
+      executor
+        ? {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(executor),
+          }
+        : { method: "POST" },
     );
     if (!resp.ok) return null;
     const body = (await resp.json()) as { claimed?: boolean; claim_token?: string };
@@ -301,6 +357,33 @@ export function useBrowserAgentRelay(conversationId: string | null | undefined):
       const actions = await loadRelayActions().catch(() => null);
       // The server's wait starts when it takes the claim, after this.
       const deadlineAt = agentActionDeadlineBeforeClaim();
+      // POC: the session's bound, consented desktop runs it on the Mac's Chrome; any
+      // refusal falls through to the embedded claim below.
+      const mac = macChromeBridge();
+      if (mac && evt.macChromeEligible && evt.boundDevice) {
+        const deviceId = await mac.deviceId().catch(() => null);
+        const consented =
+          deviceId === evt.boundDevice &&
+          (await mac.consent(sourceConversationId, { ask: false }).catch(() => false));
+        if (deviceId && consented) {
+          const macToken = await claimAction(sourceConversationId, evt.actionId, {
+            executor: "mac_chrome",
+            device_id: deviceId,
+          });
+          if (macToken) {
+            const macResult = await runOnMacChrome(
+              mac,
+              sourceConversationId,
+              evt.action,
+              evt.args,
+              deadlineAt,
+            );
+            emitBrowserActionSettled(evt, sourceConversationId, macResult);
+            await postResult(sourceConversationId, evt.actionId, macToken, macResult);
+            return;
+          }
+        }
+      }
       // Claim FIRST — only the winner proceeds, so two windows can't double-execute.
       const claimToken = await claimAction(sourceConversationId, evt.actionId);
       if (!claimToken) return;

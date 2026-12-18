@@ -5501,10 +5501,25 @@ async def _execute_browser_tool(
     # Strip the ``browser_`` prefix so the wire ``action`` matches the
     # frozen contract (navigate / snapshot / click / type / screenshot).
     action = tool_name[len("browser_") :]
+    # POC: with no host Chrome, the owner's bound desktop may run it on the Mac's
+    # Chrome. The server honours this only from the session's own runner, with
+    # ``chrome_browser`` on; agents whose network is limited stay on the embedded browser.
+    from omnigent.runner.chrome_browser_agent_routing import (
+        DESKTOP_BROWSER_ONLY_HARNESSES,
+        agent_network_restricted,
+        host_chrome_configured,
+    )
+
+    mac_chrome_eligible = (
+        not host_chrome_configured()
+        and agent_spec is not None
+        and not agent_network_restricted(agent_spec)
+        and harness not in DESKTOP_BROWSER_ONLY_HARNESSES
+    )
     try:
         resp = await server_client.post(
             f"{_session_url(conversation_id)}/browser/action_request",
-            json={"action": action, "args": args},
+            json={"action": action, "args": args, "mac_chrome_eligible": mac_chrome_eligible},
             timeout=_BROWSER_ACTION_TIMEOUT,
         )
     except httpx.ReadTimeout:
