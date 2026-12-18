@@ -290,7 +290,7 @@ export function McpRegistryPicker({
           <p role="alert" className="text-destructive">
             {error}
           </p>
-          <Button size="sm" variant="link" onClick={() => void refresh()}>
+          <Button type="button" size="sm" variant="link" onClick={() => void refresh()}>
             Retry
           </Button>
         </div>
@@ -344,6 +344,7 @@ export function McpRegistryPicker({
               </label>
               {selected && !service.connected && !tokenNeeded && (
                 <Button
+                  type="button"
                   size="sm"
                   variant="link"
                   disabled={busy || authorizing !== null}
@@ -362,6 +363,7 @@ export function McpRegistryPicker({
                     disabled={busy || authorizing !== null}
                   />
                   <Button
+                    type="button"
                     size="sm"
                     disabled={busy || authorizing !== null || !workspace.trim()}
                     onClick={() => void enable(service, workspace.trim())}
@@ -369,6 +371,7 @@ export function McpRegistryPicker({
                     Connect workspace
                   </Button>
                   <Button
+                    type="button"
                     size="sm"
                     variant="ghost"
                     disabled={authorizing !== null}

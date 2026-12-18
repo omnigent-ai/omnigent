@@ -41,6 +41,11 @@ describe("projectLaunchPreferences", () => {
     });
   });
 
+  it("round-trips the MCP services a start used", () => {
+    writeProjectLaunchDefaults("p1", { mcpRegistryServices: ["tracker"] }, {});
+    expect(readProjectLaunchDefaults("p1", {})).toEqual({ mcpRegistryServices: ["tracker"] });
+  });
+
   it("drops a start once the project's stored defaults change", () => {
     writeProjectLaunchDefaults("proj_a", START, { agent_id: "ag_claude" });
     expect(readProjectLaunchDefaults("proj_a", { agent_id: "ag_claude" })).toEqual(START);
@@ -137,6 +142,11 @@ describe("projectConfigWithLaunch", () => {
       label: "fills the host together with its working directory",
       launch: { hostId: SANDBOX_HOST_CHOICE },
       expected: { ...stored, host_id: SANDBOX_HOST_CHOICE, workspace: undefined },
+    },
+    {
+      label: "fills the MCP services the start used, including none",
+      launch: { mcpRegistryServices: [] },
+      expected: { ...stored, mcp_registry_services: [] },
     },
   ])("$label", ({ launch, expected }) => {
     expect(projectConfigWithLaunch(stored, launch)).toEqual(expected);
