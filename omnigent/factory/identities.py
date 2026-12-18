@@ -54,6 +54,7 @@ from omnigent.factory.project_settings import factory_settings, validate_reviewe
 from omnigent.factory.role_agents import (
     PreparedAgent,
     minted_role_agent_id,
+    native_role_copy_source,
     prepare_role_agent,
     role_agent_id,
 )
@@ -184,19 +185,21 @@ def router_identity(
 
 def agent_is_role_copy(project: Project, identity: ProjectIdentity) -> bool:
     """Whether the identity's agent is the one its role was given: a copy of
-    the default the project names NOW.
+    the default the project names NOW, or, when it names none, a copy of a
+    native default a session start gave the role.
 
-    The comparison is a pure derivation from the role and that current
-    default — no agent read at all — so nothing else can collide with it: a
-    chosen agent, a fork, another role's copy never carries this id. A role
-    still on its copy of a default the project has since replaced reads as a
-    choice too, which is what it runs; the view marks only the default's own
-    copy, so the board can tell the project's default, which is no choice
-    at all, from a real one.
+    The comparison is a pure derivation from the role and that default — no
+    agent read at all — so nothing else can collide with it: a chosen agent, a
+    fork, another role's copy never carries this id. A role still on its copy of
+    a default the project has since replaced reads as a choice too, which is what
+    it runs; the view marks only the default's own copy, so the board can tell
+    the project's default, which is no choice at all, from a real one.
     """
-    configured = project.config.get("agent_id")
-    if not isinstance(configured, str) or identity.agent_id is None:
+    if identity.agent_id is None:
         return False
+    configured = project.config.get("agent_id")
+    if not isinstance(configured, str):
+        return native_role_copy_source(project, identity.id, identity.agent_id) is not None
     return identity.agent_id == role_agent_id(
         current_workspace_id(), project.id, identity.id, configured
     )

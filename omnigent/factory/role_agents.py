@@ -34,19 +34,24 @@ import uuid
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 import yaml
 from sqlalchemy.exc import IntegrityError
 
 from omnigent.db.db_models import current_workspace_id
+from omnigent.db.utils import builtin_agent_id
 from omnigent.entities import Agent, Project
 from omnigent.errors import OmnigentError
 from omnigent.factory.agent_rules import agent_owner, find_agent, usable_by_identities
+from omnigent.native.native_coding_agents import NATIVE_CODING_AGENTS
 from omnigent.server.bundles import _read_bundle_for_copy, copy_agent_bundle
 from omnigent.spec import extract_safe
 from omnigent.spec import load as load_spec
 from omnigent.spec.tar_utils import ExtractionError
+
+if TYPE_CHECKING:
+    from omnigent.native.native_coding_agents import NativeCodingAgent
 
 _logger = logging.getLogger(__name__)
 
@@ -240,6 +245,39 @@ def prepare_role_agent(
         return None
 
 
+def native_copy_id(project_id: str, identity_id: str, native_default: Agent) -> str:
+    """The id of a role's copy of *native_default*, a native agent's row.
+
+    Derived from the native's name, not the row's id, so a copy names the same
+    native default on every server, whatever id its row was seeded under.
+    """
+    return role_agent_id(
+        current_workspace_id(),
+        project_id,
+        identity_id,
+        builtin_agent_id(native_default.name),
+    )
+
+
+def native_role_copy_source(
+    project: Project, identity_id: str, agent_id: str | None
+) -> NativeCodingAgent | None:
+    """The native default *agent_id* is a role's own copy of, or ``None``.
+
+    A pure derivation: the native agents' ids are deterministic
+    (:func:`builtin_agent_id`), so no agent is read. Only a project that names no
+    default has such copies; the role's copy of a named default is not one.
+    """
+    if agent_id is None:
+        return None
+    workspace_id = current_workspace_id()
+    for native in NATIVE_CODING_AGENTS:
+        source_id = builtin_agent_id(native.agent_name)
+        if agent_id == role_agent_id(workspace_id, project.id, identity_id, source_id):
+            return native
+    return None
+
+
 def mint_role_agent(factory: RoleAgentSource, project: Project, identity_id: str) -> Agent | None:
     """Store a fresh agent for a role that already exists: its copy of the
     default the project names NOW.
@@ -254,9 +292,39 @@ def mint_role_agent(factory: RoleAgentSource, project: Project, identity_id: str
     this server can copy: the role then inherits, as plain as that.
     """
     source = default_role_agent(factory, project)
-    if source is None or factory.agent_store is None:
+    if source is None:
         return None
-    agent_id = role_agent_id(current_workspace_id(), project.id, identity_id, source.id)
+    return _mint_copy_of(factory, project, identity_id, source, source.id)
+
+
+def mint_native_role_agent(
+    factory: RoleAgentSource, project: Project, identity_id: str, native_default: Agent
+) -> Agent | None:
+    """Store a role's copy of the native default its session's host resolves.
+
+    Run when a session starts, for a project that names no default. A failure
+    of any kind returns ``None``, and the session runs the native default by
+    reference, as it did before roles had copies: a copy never fails a start.
+    """
+    try:
+        return _mint_copy_of(
+            factory, project, identity_id, native_default, builtin_agent_id(native_default.name)
+        )
+    except Exception:
+        _logger.warning(
+            "Could not give the role its own copy of the native default", exc_info=True
+        )
+        return None
+
+
+def _mint_copy_of(
+    factory: RoleAgentSource, project: Project, identity_id: str, source: Agent, source_id: str
+) -> Agent | None:
+    """The role's copy of *source*, which the id derives from *source_id*: the existing
+    one when it has it, else a new one."""
+    if factory.agent_store is None:
+        return None
+    agent_id = role_agent_id(current_workspace_id(), project.id, identity_id, source_id)
     retained = factory.agent_store.get_for_factory(agent_id)
     if retained is not None:
         return retained

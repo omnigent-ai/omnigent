@@ -20,7 +20,7 @@ import logging
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import ExitStack, asynccontextmanager, nullcontext
 from dataclasses import replace
-from typing import Annotated, Any
+from typing import Annotated, Any, NamedTuple
 from weakref import WeakValueDictionary
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Request
@@ -40,6 +40,11 @@ from omnigent.factory.identity_store import (
 )
 from omnigent.factory.module import gate
 from omnigent.factory.notifications import TurnActor, turn_level
+from omnigent.factory.role_agents import (
+    mint_native_role_agent,
+    native_copy_id,
+    native_role_copy_source,
+)
 from omnigent.factory.runtime import FactoryRuntime, IdentityStart
 from omnigent.factory.session_overlay import (
     identity_start_key,
@@ -146,6 +151,20 @@ async def wait_for_local_role_starts(project_id: str, identity_id: str) -> None:
             _logger.info(
                 "Timed out waiting for role starts in project %s for %s", project_id, identity_id
             )
+
+
+class _RoleSettings(NamedTuple):
+    """A role's start settings, resolved against the host it starts on.
+
+    :param start: The create fields and the identity's active session.
+    :param agent: The agent the session runs.
+    :param claim: For a project with no default, the native default the host
+        resolves when the role must be given its own copy of it, or ``None``.
+    """
+
+    start: IdentityStart
+    agent: Agent | None
+    claim: Agent | None
 
 
 def _agent_launch_settings(agent: Agent | None) -> tuple[object, ...] | None:
@@ -661,7 +680,66 @@ async def _start_identity_session(
 
     sandbox_providers = server_sandbox_providers(request)
 
-    def settings_for(identity: ProjectIdentity) -> tuple[IdentityStart, Agent | None]:
+    def host_native_agent(identity: ProjectIdentity, *, keep_on_miss: bool) -> Agent | None:
+        """The native default the identity's host resolves, or ``None`` to keep the
+        role's agent when *keep_on_miss* (a role already on a copy of a native
+        default); otherwise the start refuses, as it always has."""
+        saved_host = identity.session_overrides.get("host_id") or project.config.get("host_id")
+        sandbox = saved_host == "__sandbox__" or uses_sandbox_placement(
+            identity.session_overrides, project.config
+        )
+        hosts = request.app.state.host_store
+        host = None
+        if saved_host and not sandbox and hosts is not None:
+            from omnigent.server.routes._host_launch import resolve_host_owner
+
+            host = resolve_host_owner(
+                user_id=caller.principal_id, host_id=saved_host, host_store=hosts
+            )
+        online = (
+            hosts.is_online(saved_host)
+            if hosts is not None and saved_host and not sandbox
+            else hosts.owner_may_have_online_host(project.user_id or RESERVED_USER_LOCAL)
+            if hosts is not None and not sandbox
+            else False
+        )
+        if not online and not sandbox:
+            if keep_on_miss:
+                return None
+            raise OmnigentError(
+                f"Connect a host to start the {identity.name}",
+                code=ErrorCode.FACTORY_ROLE_AGENT_REQUIRED,
+            )
+        agent, blocked_harnesses = default_project_agent(
+            request,
+            factory,
+            saved_host,
+            configured_harnesses=host.configured_harnesses if host else None,
+        )
+        if agent is None:
+            if keep_on_miss:
+                return None
+            if blocked_harnesses:
+                harnesses = ", ".join(blocked_harnesses)
+                raise OmnigentError(
+                    "No default agent can run on this host. Install or configure a native "
+                    f"harness ({harnesses}) on the host, or choose an available agent "
+                    f"for the {identity.name}",
+                    code=ErrorCode.FACTORY_ROLE_AGENT_REQUIRED,
+                )
+            raise OmnigentError(
+                f"Choose an agent for the {identity.name}",
+                code=ErrorCode.FACTORY_ROLE_AGENT_REQUIRED,
+            )
+        if not usable_by_identities(agent, project):
+            if keep_on_miss:
+                return None
+            raise OmnigentError(
+                "Choose an agent for this role", code=ErrorCode.FACTORY_ROLE_AGENT_REQUIRED
+            )
+        return agent
+
+    def settings_for(identity: ProjectIdentity) -> _RoleSettings:
         # A role in a sandbox project gets its own sandbox, as a person's session there does.
         managed = bool(sandbox_providers) and uses_sandbox_placement(
             identity.session_overrides, project.config
@@ -686,64 +764,35 @@ async def _start_identity_session(
             provider = project.config.get("sandbox_provider")
             if isinstance(provider, str) and provider in sandbox_providers:
                 fields["sandbox_provider"] = provider
-        configured = fields.get("agent_id") or project.config.get("agent_id")
-        if not configured:
-            if identity.agent_id is not None:
-                raise OmnigentError(
-                    f"Choose an agent for the {identity.name}",
-                    code=ErrorCode.FACTORY_ROLE_AGENT_REQUIRED,
-                )
-            saved_host = identity.session_overrides.get("host_id") or project.config.get("host_id")
-            sandbox = saved_host == "__sandbox__" or uses_sandbox_placement(
-                identity.session_overrides, project.config
+        claim: Agent | None = None
+        # A project with no default leaves its roles to the native default their host
+        # resolves. Such a role gets its own copy of it, and follows the host: a copy
+        # of a native default the host lacks is switched, never run there.
+        follows_host = not project.config.get("agent_id") and (
+            identity.agent_id is None
+            or native_role_copy_source(project, identity.id, identity.agent_id) is not None
+        )
+        if follows_host:
+            host_native = host_native_agent(identity, keep_on_miss=identity.agent_id is not None)
+            if host_native is not None:
+                if identity.agent_id is None or identity.agent_id != native_copy_id(
+                    project.id, identity.id, host_native
+                ):
+                    # Run it by reference until the start claims the role's copy of it.
+                    fields["agent_id"] = host_native.id
+                    agent = host_native
+                    claim = host_native
+        if not (fields.get("agent_id") or project.config.get("agent_id")):
+            # A chosen agent that is gone or unusable, with no project default to fall back on.
+            raise OmnigentError(
+                f"Choose an agent for the {identity.name}",
+                code=ErrorCode.FACTORY_ROLE_AGENT_REQUIRED,
             )
-            hosts = request.app.state.host_store
-            host = None
-            if saved_host and not sandbox and hosts is not None:
-                from omnigent.server.routes._host_launch import resolve_host_owner
+        return _RoleSettings(
+            IdentityStart(start.identity_id, fields, start.active_session_id), agent, claim
+        )
 
-                host = resolve_host_owner(
-                    user_id=caller.principal_id, host_id=saved_host, host_store=hosts
-                )
-            online = (
-                hosts.is_online(saved_host)
-                if hosts is not None and saved_host and not sandbox
-                else hosts.owner_may_have_online_host(project.user_id or RESERVED_USER_LOCAL)
-                if hosts is not None and not sandbox
-                else False
-            )
-            if not online and not sandbox:
-                raise OmnigentError(
-                    f"Connect a host to start the {identity.name}",
-                    code=ErrorCode.FACTORY_ROLE_AGENT_REQUIRED,
-                )
-            agent, blocked_harnesses = default_project_agent(
-                request,
-                factory,
-                saved_host,
-                configured_harnesses=host.configured_harnesses if host else None,
-            )
-            if agent is None:
-                if blocked_harnesses:
-                    harnesses = ", ".join(blocked_harnesses)
-                    raise OmnigentError(
-                        "No default agent can run on this host. Install or configure a native "
-                        f"harness ({harnesses}) on the host, or choose an available agent "
-                        f"for the {identity.name}",
-                        code=ErrorCode.FACTORY_ROLE_AGENT_REQUIRED,
-                    )
-                raise OmnigentError(
-                    f"Choose an agent for the {identity.name}",
-                    code=ErrorCode.FACTORY_ROLE_AGENT_REQUIRED,
-                )
-            if not usable_by_identities(agent, project):
-                raise OmnigentError(
-                    "Choose an agent for this role", code=ErrorCode.FACTORY_ROLE_AGENT_REQUIRED
-                )
-            fields["agent_id"] = agent.id
-        return IdentityStart(start.identity_id, fields, start.active_session_id), agent
-
-    def resolve_settings() -> tuple[IdentityStart, Agent | None] | None:
+    def resolve_settings() -> _RoleSettings | None:
         existing = (
             factory._sessions.get_conversation(snapshot.active_session_id)
             if factory._sessions is not None and snapshot.active_session_id is not None
@@ -758,13 +807,44 @@ async def _start_identity_session(
         ):
             return None
         settings = settings_for(snapshot)
-        if settings[1] is not None:
-            require_agent_keeps_approval(factory, settings[1], snapshot.name)
+        if settings.agent is not None:
+            require_agent_keeps_approval(factory, settings.agent, snapshot.name)
         return settings
+
+    def claim_native_copy(identity: ProjectIdentity, native: Agent) -> ProjectIdentity | None:
+        """Give the role its own copy of *native*, the default its host resolves.
+
+        The copy is made outside the role's row lock, and the claim writes only if
+        the role still runs what this snapshot read, so an agent the owner chose
+        meanwhile stands. Either way the start goes on from the role as now stored,
+        so the claim itself never makes the start a CONFLICT. ``None`` leaves the
+        role running *native* by reference, as it did before roles had copies.
+        """
+        try:
+            copy = mint_native_role_agent(factory, project, identity.id, native)
+            if copy is None:
+                return None
+            return factory.identities.claim_role_agent(
+                project.id,
+                identity.id,
+                expected_agent_id=identity.agent_id,
+                agent_id=copy.id,
+            )
+        except Exception:
+            _logger.warning(
+                "Could not claim the role's own copy of a native default", exc_info=True
+            )
+            return None
 
     # Artifact reads can block on remote storage. Only database revalidation belongs
     # inside the start snapshot transaction, after the selected artifact has been checked.
     validated = await asyncio.to_thread(resolve_settings)
+    if validated is not None and validated.claim is not None:
+        # Claimed before the prepare check, so its snapshot already names the copy.
+        claimed = await asyncio.to_thread(claim_native_copy, snapshot, validated.claim)
+        if claimed is not None:
+            snapshot = claimed
+            validated = await asyncio.to_thread(resolve_settings)
     client_surface = resolve_session_surface(request.headers)
     browser_labels = (
         browser_agent_tools_creation_labels(request.headers) if started_by is None else {}
@@ -798,15 +878,15 @@ async def _start_identity_session(
             current = factory._project_store.get(project.id, user_id=project.user_id)
             if current is None or current.config != project.config:
                 raise OmnigentError("The project settings changed; retry", code=ErrorCode.CONFLICT)
-        _, agent = settings_for(identity)
+        agent = settings_for(identity).agent
         if (
             validated is None
             or identity.agent_id != snapshot.agent_id
             or identity.session_overrides != snapshot.session_overrides
-            or _agent_launch_settings(agent) != _agent_launch_settings(validated[1])
+            or _agent_launch_settings(agent) != _agent_launch_settings(validated.agent)
         ):
             raise OmnigentError("The role settings changed; retry", code=ErrorCode.CONFLICT)
-        fields = dict(validated[0].fields)
+        fields = dict(validated.start.fields)
         managed = fields.get("host_type") == "managed"
         placement = () if managed else ("workspace", "git")
         for field in ("agent_id", *placement):

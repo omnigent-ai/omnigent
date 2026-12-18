@@ -12,17 +12,24 @@ from typing import Any
 import pytest
 
 from omnigent.db.db_models import current_workspace_id
+from omnigent.db.utils import builtin_agent_id
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory import identities, project_agents
+from omnigent.factory import identities, project_agents, role_agents
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.identity_store import (
     IDENTITY_MAX_COUNT,
     LEAD_IDENTITY_UUID,
     identity_key,
 )
-from omnigent.factory.role_agents import mint_lead_agent, role_agent_id
+from omnigent.factory.role_agents import (
+    mint_lead_agent,
+    mint_native_role_agent,
+    native_copy_id,
+    role_agent_id,
+)
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.share_provider import SqlProjectShareProvider
+from omnigent.native.native_coding_agents import CLAUDE_NATIVE_AGENT_NAME
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.auth import LEVEL_MANAGE
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
@@ -584,3 +591,63 @@ def test_a_skillful_operator_default_is_copied(board: Any, db_uri: str) -> None:
 
     assert carried(spec) == carried(source_spec)
     assert carried(spec.sub_agents[0]) == carried(source_spec.sub_agents[0])
+
+
+def test_a_role_claims_its_copy_of_a_native_default_once(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no project default, a role's copy of a native default is minted once,
+    claimed while the role is still unclaimed, and yields to a choice made meanwhile."""
+    factory, project_id, agents, artifacts, _default = board
+    unnamed = SqlAlchemyProjectStore(db_uri).update(
+        project_id, user_id=OWNER, config={"workspace": "/work/p"}
+    )
+    assert unnamed is not None and "agent_id" not in unnamed.config
+    owner = _caller(factory, project_id)
+    # Seeding names a native default's row by its built-in id, which the copy derives from.
+    native_id = builtin_agent_id(CLAUDE_NATIVE_AGENT_NAME)
+    artifacts.put(f"{native_id}/bundle", bundle_files({"config.yaml": _SPEC}))
+    agents.create(native_id, CLAUDE_NATIVE_AGENT_NAME, f"{native_id}/bundle")
+    native = agents.get(native_id)
+    assert native is not None and native.operator_authored
+    project = factory.project(project_id)
+    assert project is not None
+
+    pm = _role(factory, owner, "PM")
+    assert pm["agent_id"] is None
+    first = mint_native_role_agent(factory, project, pm["id"], native)
+    again = mint_native_role_agent(factory, project, pm["id"], native)
+    assert first is not None and again is not None and first.id == again.id
+    assert first.id == native_copy_id(project_id, pm["id"], native)
+    assert first.project_id == project_id and first.name == CLAUDE_NATIVE_AGENT_NAME
+    claimed = factory.identities.claim_role_agent(
+        project_id, pm["id"], expected_agent_id=None, agent_id=first.id
+    )
+    assert claimed is not None and claimed.agent_id == first.id
+    # A start that read the role before this claim finds its copy already claimed.
+    raced = factory.identities.claim_role_agent(
+        project_id, pm["id"], expected_agent_id=None, agent_id=again.id
+    )
+    assert raced is not None and raced.agent_id == first.id
+    stored = factory.identities.get_identity(project_id, pm["id"])
+    assert stored is not None and identities.agent_is_role_copy(project, stored)
+    assert first.id not in {item.id for item in agents.list_user_agents(OWNER).data}
+
+    # An owner's choice made while the role's copy is in flight stands.
+    chosen_id = uuid.uuid4().hex
+    artifacts.put(f"{chosen_id}/bundle", bundle_files({"config.yaml": _SPEC}))
+    agents.create_user_agent(chosen_id, "chosen", f"{chosen_id}/bundle", owner=OWNER)
+    qa = _role(factory, owner, "QA")
+    identities.update_identity(factory, owner, qa["id"], agent_id=chosen_id)
+    qa_copy = mint_native_role_agent(factory, project, qa["id"], native)
+    assert qa_copy is not None
+    lost = factory.identities.claim_role_agent(
+        project_id, qa["id"], expected_agent_id=None, agent_id=qa_copy.id
+    )
+    assert lost is not None and lost.agent_id == chosen_id
+
+    # An uncopyable default is not copied: the role keeps running it by reference.
+    reviewer = _role(factory, owner, "Reviewer")
+    monkeypatch.setattr(role_agents, "_loads_like_the_copy", lambda bundle: False)
+    assert mint_native_role_agent(factory, project, reviewer["id"], native) is None
+    assert agents.get_for_factory(native_copy_id(project_id, reviewer["id"], native)) is None
