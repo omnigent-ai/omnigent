@@ -1682,12 +1682,12 @@ async def test_compatible_provider_resumes_only_when_the_bearer_changes(
     _ = [e async for e in ex.run_turn([_user("first")], [], "SYS")]
     session_state = ex._session_states["conv1"]
     # Same key after the interval: no resume.
-    session_state.token_minted_at -= 901
+    session_state.token_minted_at -= provider.refresh_interval_s + 1
     _ = [e async for e in ex.run_turn([_user("second")], [], "SYS")]
     assert state["resume_calls"] == []
     # Rotated key after the interval: resume with the new bearer.
     key_file.write_text("fixture-key-2")
-    session_state.token_minted_at -= 901
+    session_state.token_minted_at -= provider.refresh_interval_s + 1
     _ = [e async for e in ex.run_turn([_user("third")], [], "SYS")]
     [(_, resume_kwargs)] = state["resume_calls"]
     assert resume_kwargs["provider"]["bearer_token"] == "fixture-key-2"

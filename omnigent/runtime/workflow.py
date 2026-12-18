@@ -2974,8 +2974,9 @@ def _configure_copilot_compatible_provider(env: dict[str, str], provider: Provid
 
     A Claude model uses the provider's ``anthropic`` family and any other model
     its ``openai`` family. A provider with only one of the two serves every
-    model through it, as an OpenAI-compatible gateway does for Claude ids. With
-    no model set, a family that has a default model is preferred.
+    model through it, as an OpenAI-compatible gateway does for Claude ids. A
+    family that defines the model as an alias, or has a default when no model is
+    set, is preferred.
 
     :param env: Mutable spawn-env dict, modified in place.
     :param provider: The provider routing this launch.
@@ -2989,9 +2990,15 @@ def _configure_copilot_compatible_provider(env: dict[str, str], provider: Provid
         (ANTHROPIC_FAMILY, OPENAI_FAMILY) if is_claude else (OPENAI_FAMILY, ANTHROPIC_FAMILY)
     )
     configured = [name for name in candidates if name in provider.families]
-    if model is None:
-        # With no model to match, a family that has a default goes first.
-        configured.sort(key=lambda name: provider.family_default_model(name) is None)
+
+    def names_no_model(family_name: str) -> bool:
+        raw_family = provider.families[family_name]
+        if model is None:
+            return raw_family.default_model is None
+        return raw_family.resolve_model_tier(model) == model
+
+    # A family with a default (no model set) or an alias for the model goes first.
+    configured.sort(key=names_no_model)
     family_name = configured[0] if configured else None
     family = provider.family(family_name) if family_name is not None else None
     if family_name is None or family is None:

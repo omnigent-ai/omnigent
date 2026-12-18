@@ -350,6 +350,8 @@ def test_provider_auth_naming_compatible_provider_routes_through_it(
     )
     monkeypatch.setenv("ROUTER_KEY", "fixture-key")
     monkeypatch.setenv("GH_TOKEN", "gho_ambient")
+    # A runner launched from another provider session inherits this.
+    monkeypatch.setenv("HARNESS_COPILOT_PROVIDER_WIRE_API", "responses")
     env = _build_copilot_spawn_env(_make_spec(model=model, auth=ProviderAuth(name="router")))
     assert env["HARNESS_COPILOT_GATEWAY"] == ""
     assert env["HARNESS_COPILOT_PROVIDER_BASE_URL"] == endpoint
@@ -419,6 +421,12 @@ def test_provider_model_alias_resolves_to_concrete_id(
     (tmp_path / "config.yaml").write_text(yaml.safe_dump({"providers": {"router": aliased}}))
     monkeypatch.setenv("ROUTER_KEY", "fixture-key")
     env = _build_copilot_spawn_env(_make_spec(model=None, auth=ProviderAuth(name="router")))
+    assert env["HARNESS_COPILOT_MODEL"] == "claude-sonnet-4-6"
+    assert env["HARNESS_COPILOT_PROVIDER_TYPE"] == "anthropic"
+    # An explicit alias picks the family that defines it, even next to an openai family.
+    both = {**aliased, "openai": _COMPATIBLE_PROVIDER["openai"]}
+    (tmp_path / "config.yaml").write_text(yaml.safe_dump({"providers": {"router": both}}))
+    env = _build_copilot_spawn_env(_make_spec(model="sonnet", auth=ProviderAuth(name="router")))
     assert env["HARNESS_COPILOT_MODEL"] == "claude-sonnet-4-6"
     assert env["HARNESS_COPILOT_PROVIDER_TYPE"] == "anthropic"
 
