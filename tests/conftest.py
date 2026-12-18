@@ -387,6 +387,16 @@ def pytest_addoption(parser):
 
 
 @pytest.fixture(autouse=True)
+def _forget_host_process_refusals() -> Generator[None, None, None]:
+    """Start and end each test without a recorded host process-limit refusal."""
+    from omnigent.inner import terminal
+
+    terminal._process_start_refused_at = None
+    yield
+    terminal._process_start_refused_at = None
+
+
+@pytest.fixture(autouse=True)
 def _forget_cached_gh_accounts() -> Generator[None, None, None]:
     """Start and end each test without the PR panel's cached ``gh`` accounts and sign-ins."""
     _forget_gh_accounts_if_loaded()

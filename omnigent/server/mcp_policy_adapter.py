@@ -339,13 +339,15 @@ class McpPolicyAdapter:
                 ):
                     actor = {**(actor or {}), "run_as": item.created_by}
 
-        async def execute(arguments: dict[str, Any]) -> dict[str, Any]:
+        async def execute(
+            arguments: dict[str, Any], execution_actor: dict[str, str] | None
+        ) -> dict[str, Any]:
             if context.service is None:
                 result = await request.app.state.factory.call_tool(
                     context.conversation,
                     params["name"],
                     arguments,
-                    actor,
+                    execution_actor,
                     request=request,
                 )
                 if context.forwarded_cap and result.get("isError"):
@@ -375,4 +377,6 @@ class McpPolicyAdapter:
             credential_user=context.credential_user,
             request=request,
             execute_tool=execute,
+            ancestry=context.ancestry,
+            authorized_caller=context.authorized_caller,
         )

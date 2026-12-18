@@ -23,6 +23,7 @@ from omnigent.server.routes.sessions import routes_events
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store import SCHEDULED_TASK_RUN_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from tests.budgets import budget
 
 
 @dataclass
@@ -136,10 +137,10 @@ async def test_status_waiting_for_labels_cannot_replace_newer_status(
     monkeypatch.setattr(driver.module, "_persist_session_status_error_labels", paused_persist)
     task = asyncio.create_task(driver.publish(older_status))
     try:
-        await asyncio.wait_for(reached.wait(), timeout=5)
+        await asyncio.wait_for(reached.wait(), timeout=budget(5))
         helpers._publish_status(driver.session_id, newer_status, turn_completed=True)
         release.set()
-        await asyncio.wait_for(task, timeout=5)
+        await asyncio.wait_for(task, timeout=budget(5))
         assert common._session_status_cache[driver.session_id] == newer_status
         assert driver.statuses() == [newer_status]
         # Failure diagnostics survive even when a newer edge supersedes the badge.
@@ -224,13 +225,13 @@ async def test_recovered_idle_supersedes_running_waiting_for_labels(
     monkeypatch.setattr(orchestration, "_persist_session_status_error_labels", paused_persist)
     task = asyncio.create_task(driver.publish("running"))
     try:
-        await asyncio.wait_for(reached.wait(), timeout=5)
+        await asyncio.wait_for(reached.wait(), timeout=budget(5))
         await orchestration._publish_runner_recovered_status_impl(
             driver.session_id, driver.store, require_disconnect_code=True
         )
         assert common._session_status_cache[driver.session_id] == "idle"
         release.set()
-        await asyncio.wait_for(task, timeout=5)
+        await asyncio.wait_for(task, timeout=budget(5))
         assert common._session_status_cache[driver.session_id] == "idle"
         assert driver.statuses() == ["idle"]
     finally:
@@ -252,7 +253,7 @@ async def _status_waiting(
 
             def paused_record(*args: Any, **kwargs: Any) -> None:
                 reached.set()
-                assert release.wait(5)
+                assert release.wait(budget(5))
                 original_record(*args, **kwargs)
 
             patch.setattr(orchestration.session_live_state, "record_recovery_turn", paused_record)
@@ -270,16 +271,16 @@ async def _status_waiting(
 
             async def paused(*args: Any, **kwargs: Any) -> Any:
                 reached.set()
-                assert await asyncio.to_thread(release.wait, 5)
+                assert await asyncio.to_thread(release.wait, budget(5))
                 return await original(*args, **kwargs)
 
             patch.setattr(driver.module, name, paused)
         task = asyncio.create_task(driver.publish(status))
         try:
-            assert await asyncio.to_thread(reached.wait, 5)
+            assert await asyncio.to_thread(reached.wait, budget(5))
             yield
             release.set()
-            await asyncio.wait_for(task, 5)
+            await asyncio.wait_for(task, budget(5))
         finally:
             release.set()
             if not task.done():
@@ -403,7 +404,7 @@ async def test_recovered_idle_preserves_newer_status(
     def paused_read(*args: Any, **kwargs: Any) -> Any:
         conversation = original(*args, **kwargs)
         reached.set()
-        assert release.wait(5)
+        assert release.wait(budget(5))
         return conversation
 
     monkeypatch.setattr(store, "get_conversation", paused_read)
@@ -415,11 +416,11 @@ async def test_recovered_idle_preserves_newer_status(
         )
     )
     try:
-        assert await asyncio.to_thread(reached.wait, 5)
+        assert await asyncio.to_thread(reached.wait, budget(5))
         helpers._publish_status(session_id, newer_status, turn_completed=True)
         applied_intake = common._session_last_applied_intake[session_id]
         release.set()
-        await asyncio.wait_for(task, 5)
+        await asyncio.wait_for(task, budget(5))
         assert common._session_last_applied_intake[session_id] == applied_intake
         assert common._session_status_cache[session_id] == newer_status
         assert [call.args[1]["status"] for call in published.call_args_list] == [newer_status]
@@ -497,7 +498,7 @@ async def test_newer_relay_status_survives_older_external_publication(
         base_url="http://runner",
     ) as runner:
         try:
-            await asyncio.wait_for(idle_reached.wait(), 5)
+            await asyncio.wait_for(idle_reached.wait(), budget(5))
             tasks.append(
                 asyncio.create_task(
                     orchestration._relay_runner_stream_once(
@@ -505,13 +506,13 @@ async def test_newer_relay_status_survives_older_external_publication(
                     )
                 )
             )
-            await asyncio.wait_for(running_reached.wait(), 5)
+            await asyncio.wait_for(running_reached.wait(), budget(5))
             release_idle.set()
-            await asyncio.wait_for(tasks[0], 5)
+            await asyncio.wait_for(tasks[0], budget(5))
             assert driver.statuses() == ["idle"]
             assert common._session_status_cache[driver.session_id] == "idle"
             release_running.set()
-            await asyncio.wait_for(tasks[1], 5)
+            await asyncio.wait_for(tasks[1], budget(5))
             assert driver.statuses() == ["idle", "running"]
             assert common._session_status_cache[driver.session_id] == "running"
         finally:

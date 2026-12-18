@@ -281,7 +281,7 @@ vi.mock("@/hooks/useHarnessInventory", async (importOriginal) => ({
   ...(await importOriginal<typeof UseHarnessInventoryModule>()),
   useHostMcpServers: hostMcpQueryMock,
 }));
-const { liveMcpQueryMock, liveMcpReconnectMock } = vi.hoisted(() => ({
+const { liveMcpQueryMock, liveMcpReconnectMock, liveMcpToggleMock } = vi.hoisted(() => ({
   liveMcpQueryMock: vi.fn(() => ({
     data: undefined as UseSessionLiveMcpServersModule.SessionLiveMcpServers | undefined,
     isError: false,
@@ -292,11 +292,18 @@ const { liveMcpQueryMock, liveMcpReconnectMock } = vi.hoisted(() => ({
     error: null as UseSessionLiveMcpServersModule.LiveMcpReconnectError | null,
     clearError: vi.fn(),
   })),
+  liveMcpToggleMock: vi.fn(() => ({
+    setEnabled: vi.fn(),
+    pending: null as { name: string; enabled: boolean } | null,
+    error: null as UseSessionLiveMcpServersModule.LiveMcpToggleError | null,
+    clearError: vi.fn(),
+  })),
 }));
 vi.mock("@/hooks/useSessionLiveMcpServers", async (importOriginal) => ({
   ...(await importOriginal<typeof UseSessionLiveMcpServersModule>()),
   useSessionLiveMcpServers: liveMcpQueryMock,
   useReconnectLiveMcpServer: liveMcpReconnectMock,
+  useSetLiveMcpServerEnabled: liveMcpToggleMock,
 }));
 const { sessionAgentQueryMock } = vi.hoisted(() => ({
   sessionAgentQueryMock: vi.fn(() => ({ data: undefined as Agent | undefined, isError: false })),
@@ -1080,6 +1087,38 @@ describe("Composer sandbox prewarm", () => {
     fireEvent.change(textarea(), { target: { value: "Hello! Pick up the" } });
     expect(retry).toHaveBeenCalledTimes(1);
     expect(textarea()).toHaveValue("Hello! Pick up the");
+  });
+
+  it("wakes for a typed command the runner handles, not one the browser answers", async () => {
+    const retry = vi.spyOn(sessionsApi, "retrySession").mockResolvedValue({ queued: false });
+    render(
+      <>
+        <PrewarmWakeListener sessionId="conv_prewarm" />
+        <Composer {...composerProps()} />
+      </>,
+    );
+    for (const value of ["/conte", "/context", "/context "]) {
+      fireEvent.change(textarea(), { target: { value } });
+    }
+    expect(retry).not.toHaveBeenCalled();
+
+    fireEvent.change(textarea(), { target: { value: "/compact the transcript" } });
+    expect(retry).toHaveBeenCalledExactlyOnceWith("conv_prewarm");
+  });
+
+  it("wakes for a browser-only command typed beside an attachment, which sends as a message", () => {
+    const retry = vi.spyOn(sessionsApi, "retrySession").mockResolvedValue({ queued: false });
+    render(
+      <>
+        <PrewarmWakeListener sessionId="conv_prewarm" />
+        <Composer {...composerProps()} />
+      </>,
+    );
+    fireEvent.change(document.querySelector('input[type="file"]') as HTMLInputElement, {
+      target: { files: [new File(["hello"], "notes.txt", { type: "text/plain" })] },
+    });
+    fireEvent.change(textarea(), { target: { value: "/context" } });
+    expect(retry).toHaveBeenCalledExactlyOnceWith("conv_prewarm");
   });
 });
 
@@ -5646,6 +5685,13 @@ describe("Composer MCP status command", () => {
       error: null,
       clearError: vi.fn(),
     });
+    liveMcpToggleMock.mockReset();
+    liveMcpToggleMock.mockReturnValue({
+      setEnabled: vi.fn(),
+      pending: null,
+      error: null,
+      clearError: vi.fn(),
+    });
   });
 
   it("shows the effective session MCPs in a read-only panel", () => {
@@ -6353,9 +6399,9 @@ describe("Composer MCP status command", () => {
     );
   });
 
-  it("does not ask a native harness for live MCP connections", () => {
+  it("does not ask a harness that can't report live MCP connections", () => {
     composerSessionSnapshot.hostId = "host_native";
-    setComposerState({ boundAgentId: "agent_native", sessionHarness: "claude-native" });
+    setComposerState({ boundAgentId: "agent_native", sessionHarness: "codex-native" });
     render(
       <MemoryRouter>
         <Composer {...composerProps({ agents: [] })} />
@@ -6363,6 +6409,110 @@ describe("Composer MCP status command", () => {
     );
     fireEvent.change(textarea(), { target: { value: "/mcp" } });
     expect(liveMcpQueryMock).toHaveBeenLastCalledWith("conv_mcp", false);
+  });
+
+  it("lets a claude-native session enable, disable, and reconnect its servers", () => {
+    composerSessionSnapshot.hostId = "host_native";
+    setComposerState({ boundAgentId: "agent_native", sessionHarness: "claude-native" });
+    hostMcpQueryMock.mockReturnValue({
+      data: [
+        { name: "docs", harness: "claude", transport: "stdio", scope: "user" },
+        { name: "search", harness: "claude", plugin: "tools", transport: "http", scope: "user" },
+        // Turned off in Omnigent's Settings, so Claude Code never loaded it.
+        { name: "mail", harness: "claude", transport: "http", scope: "user", enabled: false },
+      ] satisfies UseHarnessInventoryModule.HostMcpServer[],
+      isLoading: false,
+      isError: false,
+    });
+    // claude-native reports only the servers Claude Code has disabled.
+    liveMcpQueryMock.mockReturnValue({
+      data: {
+        live: true,
+        partial: true,
+        can_toggle: true,
+        servers: [
+          { name: "plugin:tools:search", status: "disabled" },
+          { name: "project-db", status: "disabled" },
+        ],
+      },
+      isError: false,
+    });
+    const setEnabled = vi.fn();
+    const reconnect = vi.fn();
+    liveMcpToggleMock.mockReturnValue({
+      setEnabled,
+      pending: null,
+      error: null,
+      clearError: vi.fn(),
+    });
+    liveMcpReconnectMock.mockReturnValue({
+      reconnect,
+      reconnectingName: null,
+      error: null,
+      clearError: vi.fn(),
+    });
+    const { rerender } = render(
+      <MemoryRouter>
+        <Composer {...composerProps({ agents: [] })} />
+      </MemoryRouter>,
+    );
+    fireEvent.change(textarea(), { target: { value: "/mcp" } });
+
+    expect(liveMcpQueryMock).toHaveBeenLastCalledWith("conv_mcp", true);
+    expect(screen.getByTestId("mcp-live-status-docs")).toHaveTextContent(
+      "In this session: Enabled",
+    );
+    expect(screen.getByTestId("mcp-live-status-search")).toHaveTextContent("Disabled");
+    expect(screen.getByTestId("mcp-live-status-project-db")).toHaveTextContent("Disabled");
+    expect(screen.getByTestId("mcp-live-status-mail")).toHaveTextContent("Not loaded");
+    expect(screen.queryByTestId("mcp-toggle-mail")).toBeNull();
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Enable and Disable run Claude Code’s /mcp in this session and are saved for this project folder.",
+    );
+
+    fireEvent.click(screen.getByTestId("mcp-toggle-docs"));
+    expect(setEnabled).toHaveBeenCalledWith("docs", false);
+    fireEvent.click(screen.getByTestId("mcp-toggle-search"));
+    expect(setEnabled).toHaveBeenCalledWith("plugin:tools:search", true);
+    fireEvent.click(screen.getByTestId("mcp-reconnect-docs"));
+    expect(reconnect).toHaveBeenCalledWith("docs");
+
+    // The host inventory omits project servers, so the enabled answer keeps project-db's row.
+    fireEvent.click(screen.getByTestId("mcp-toggle-project-db"));
+    expect(setEnabled).toHaveBeenCalledWith("project-db", true);
+    liveMcpQueryMock.mockReturnValue({
+      data: {
+        live: true,
+        partial: true,
+        can_toggle: true,
+        servers: [
+          { name: "plugin:tools:search", status: "disabled" },
+          { name: "project-db", status: "enabled" },
+        ],
+      },
+      isError: false,
+    });
+    rerender(
+      <MemoryRouter>
+        <Composer {...composerProps({ agents: [] })} />
+      </MemoryRouter>,
+    );
+    expect(screen.getByTestId("mcp-live-status-project-db")).toHaveTextContent("Enabled");
+    expect(screen.getByTestId("mcp-toggle-project-db")).toHaveTextContent("Disable");
+    expect(screen.getByTestId("mcp-reconnect-project-db")).toBeInTheDocument();
+
+    // Without the harness's toggle support the rows show state but offer no switch.
+    liveMcpQueryMock.mockReturnValue({
+      data: { ...liveMcpQueryMock().data!, can_toggle: false },
+      isError: false,
+    });
+    rerender(
+      <MemoryRouter>
+        <Composer {...composerProps({ agents: [] })} />
+      </MemoryRouter>,
+    );
+    expect(screen.getByTestId("mcp-live-status-docs")).toHaveTextContent("Enabled");
+    expect(screen.queryByTestId("mcp-toggle-docs")).toBeNull();
   });
 
   it("shows only the agent's servers in a claude-sdk session with no host", () => {
