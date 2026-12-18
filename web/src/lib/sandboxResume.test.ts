@@ -105,6 +105,15 @@ describe("reduceSandboxResume", () => {
     expect(state).toMatchObject({ phase: "failed" });
   });
 
+  it("ends quietly on the same user action again once the launch moved on", () => {
+    const requesting = run([
+      start(approve),
+      { type: "launch", launch: { stage: "provisioning" }, now: 1 },
+    ]);
+    expect(requesting).toMatchObject({ phase: "requesting" });
+    expect(run([{ type: "launch", launch: approve, now: 2 }], requesting)).toBeUndefined();
+  });
+
   it("lets the launch banner explain a stage that waits on the user", () => {
     const state = run([start(), { type: "launch", launch: approve, now: 1 }]);
     expect(state).toBeUndefined();

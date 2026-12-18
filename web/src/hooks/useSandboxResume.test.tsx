@@ -1,7 +1,8 @@
 import type * as UseRunnerHealthModule from "@/hooks/useRunnerHealth";
 import type * as SessionsApiModule from "@/lib/sessionsApi";
-import { act, render, renderHook, screen } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { toast } from "sonner";
 
 import { retrySession } from "@/lib/sessionsApi";
 import type { SandboxStatus } from "@/lib/types";
@@ -153,6 +154,30 @@ describe("useSandboxResume", () => {
     fixture.session = { hostResumable: false, sandboxStatus: provisioning };
     const { result } = renderHook(() => useSandboxResume("session"));
     expect(result.current.status).toBe("none");
+  });
+
+  it("keeps a failure that came after its notice left for the notice's return, with no toast", async () => {
+    let reject!: (error: Error) => void;
+    vi.mocked(retrySession).mockReturnValue(
+      new Promise((_resolve, fail) => {
+        reject = fail;
+      }),
+    );
+    const notice = render(<SandboxResumeNotice sessionId="session" purpose="browse files" />);
+    fireEvent.click(screen.getByTestId("sandbox-resume-button"));
+    // The user opens another session before the request answers.
+    notice.unmount();
+    await act(async () => {
+      reject(new Error("managed host wake timed out"));
+    });
+    expect(toast.error).not.toHaveBeenCalled();
+    expect(useSandboxResumeStore.getState().bySession.session?.phase).toBe("failed");
+
+    render(<SandboxResumeNotice sessionId="session" purpose="browse files" />);
+    const back = screen.getByTestId("sandbox-resume-notice");
+    expect(back).toHaveAttribute("data-status", "failed");
+    expect(back).toHaveTextContent("Couldn't resume the sandbox: managed host wake timed out");
+    expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
   });
 
   it("follows the session's own resume while it runs", async () => {
