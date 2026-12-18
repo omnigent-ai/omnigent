@@ -1919,7 +1919,9 @@ class SqlAlchemyProjectTicketStore:
         *check_project* runs under both locks using the write session.
         *check_current_project* runs before other reads after the ticket lock,
         reusing the locked project or making one fresh, nonlocking primary-key read.
-        Without a project lock it requires supported isolation and no *before_lock*.
+        Without a project lock, PostgreSQL selects READ COMMITTED before its first
+        statement; other backends retain their supported isolation. No *before_lock*
+        callback may precede that check.
         *before_lock* runs first, for account checks preceding resource locks.
         *edit_approval* replaces *edit* and receives the latest approval and ask
         events through up to two indexed reads under the project and ticket locks.
@@ -1951,6 +1953,8 @@ class SqlAlchemyProjectTicketStore:
         numbers_ready = self._ticket_numbers_ready()
 
         def write(session: Session) -> tuple[Ticket, list[TicketEvent]] | None:
+            if check_current_project is not None and not lock_project:
+                _prepare_fresh_project_read(session, self._engine.dialect)
             if before_lock is not None:
                 before_lock(session)
             project = _lock_project(session, key[1]) if lock_project else None
@@ -1967,7 +1971,6 @@ class SqlAlchemyProjectTicketStore:
             if check_current_project is not None:
                 current_project = project
                 if current_project is None:
-                    _require_fresh_project_read(self._engine.dialect)
                     project_row = session.get(SqlProject, (key[0], key[1]), populate_existing=True)
                     if project_row is None:
                         return None
@@ -3445,15 +3448,22 @@ def _keep_filter_columns(session: Session, row: SqlProjectTicket) -> None:
     row.kind = kind if kind and kind in project_kinds(config) else None
 
 
-def _require_fresh_project_read(dialect: Any) -> None:
-    """Use cached isolation capability without issuing another database query."""
+def _prepare_fresh_project_read(session: Session, dialect: Any) -> None:
+    """Select a fresh PostgreSQL snapshot without changing the pooled default."""
+    if dialect.name == "postgresql":
+        if session.in_transaction():
+            raise TicketProjectConflictError(
+                "Project policy freshness must be prepared before the ticket transaction"
+            )
+        session.connection(execution_options={"isolation_level": "READ COMMITTED"})
+        return
     if dialect.name == "sqlite":
         return  # The write session already acquired BEGIN IMMEDIATE.
     isolation = getattr(dialect, "default_isolation_level", None)
     supported = (
         isolation in {"READ COMMITTED", "REPEATABLE READ"}
         if dialect.name == "mysql"
-        else dialect.name in {"postgresql", "cockroachdb"} and isolation == "READ COMMITTED"
+        else dialect.name == "cockroachdb" and isolation == "READ COMMITTED"
     )
     if not supported:
         raise TicketProjectConflictError(
