@@ -6605,16 +6605,27 @@ async def test_role_start_distinguishes_an_absent_agent_from_a_deleted_selection
         "sharded-sandbox",
         "sharded-keyed-sandbox",
         "sharded-keyed-sandbox-http",
+        "before-reply",
+        "launch-failed",
+        "move-failed",
+        "lost-bind",
+        "remote",
+        "unbound",
         "connected-host",
     ],
 )
 async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
     client_for: Any, monkeypatch: pytest.MonkeyPatch, placement: str
 ) -> None:
+    from unittest.mock import Mock
+
     from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
+    from omnigent.entities import NewConversationItem
+    from omnigent.planes.api import RoleSessionReply
     from omnigent.server.managed_hosts import parse_sandbox_config
     from omnigent.server.routes import _host_launch
     from omnigent.server.routes.sessions import routes_core
+    from omnigent.stores.conversation_store import STARTUP_LABEL
 
     client = client_for("factory")
     app = client._transport.app
@@ -6626,14 +6637,31 @@ async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
         }
     )
     launches: list[dict[str, Any]] = []
+    store = app.state.factory.conversation_store
+    identities = app.state.factory.identities
+    created = asyncio.Event()
+    observed = asyncio.Event()
+    snapshots = []
+    fail_launch = placement in {"launch-failed", "move-failed"}
 
     async def record_launch(**kwargs: Any) -> None:
         launches.append(kwargs)
+        if placement == "before-reply":
+            await created.wait()
+        if (placement == "before-reply" or fail_launch) and len(launches) == 1:
+            session = store.get_conversation(kwargs["session_id"])
+            identity = identities.get_identity(pid, LEAD_IDENTITY_UUID)
+            snapshots.append((session, identity.active_session_id))
+            observed.set()
+            if fail_launch:
+                kwargs["tracker"].fail(session.id, "provisioning failed")
 
+    launch_task = Mock(wraps=routes_core._start_managed_launch_task)
+    monkeypatch.setattr(routes_core, "_start_managed_launch_task", launch_task)
     monkeypatch.setattr(routes_core, "_run_managed_launch", record_launch)
     repository = {"url": "https://git.example.com/team/app.git", "branch": "main"}
     config: dict[str, Any] = {"agent_id": PROJECT_AGENT_ID, "repository": repository}
-    if placement != "connected-host":
+    if placement not in {"connected-host", "move-failed"}:
         config.update(host_id="__sandbox__", sandbox_provider="daytona")
     else:
         config.update(host_id=_online_host(app, monkeypatch), workspace="/work/app")
@@ -6650,8 +6678,114 @@ async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
     slice_key = "a" * 32
     if placement.startswith("sharded-keyed-"):
         headers[OMNIGENT_SLICE_KEY_HEADER] = slice_key
+    create = app.state.role_sessions.create
+    bind = Mock(wraps=identities.set_active_session)
+    monkeypatch.setattr(identities, "set_active_session", bind)
+    if placement == "before-reply":
+
+        async def withhold_reply(request):
+            reply = await create(request)
+            created.set()
+            await asyncio.wait_for(observed.wait(), timeout=5)
+            return reply
+
+        monkeypatch.setattr(app.state.role_sessions, "create", withhold_reply)
+    elif fail_launch:
+        app.state.startup_inputs = app.state.session_inputs
+    elif placement == "lost-bind":
+        winner = store.create_conversation(
+            project_id=pid,
+            agent_id=PROJECT_AGENT_ID,
+            labels={PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID},
+        )
+
+        async def win_before_create(request):
+            assert identities.set_active_session(pid, LEAD_IDENTITY_UUID, winner.id, expected=None)
+            return await create(request)
+
+        monkeypatch.setattr(app.state.role_sessions, "create", win_before_create)
+    elif placement == "remote":
+
+        async def remote_create(request):
+            reply = await create(RoleSessionRequest.model_validate_json(request.model_dump_json()))
+            bind.assert_not_called()
+            return RoleSessionReply.model_validate_json(reply.model_dump_json())
+
+        app.state.role_sessions = SimpleNamespace(create=remote_create)
+    elif placement == "unbound":
+        # A local managed create that never reaches bind() must still check authority.
+        session_create = app.state.session_create
+        candidates = []
+
+        async def create_without_bind(context, *args, **kwargs):
+            del context.state.bind_role_session
+            candidates.append(await session_create(context, *args, **kwargs))
+            return candidates[-1]
+
+        async def refuse(request):
+            raise OmnigentError("Account authority is unavailable", code=ErrorCode.UNAUTHORIZED)
+
+        monkeypatch.setattr(app.state, "session_create", create_without_bind)
+        monkeypatch.setattr(app.state.role_sessions, "_validate_authority", refuse)
+        refused = await _start(client, pid, "orchestrator", headers)
+        assert refused.status_code == 401, refused.text
+        bind.assert_not_called()
+        [candidate] = candidates
+        assert store.get_conversation(candidate.id).archived
+        assert identities.get_identity(pid, LEAD_IDENTITY_UUID).active_session_id is None
+        return
+
     started = await _start(client, pid, "orchestrator", headers)
     assert started.status_code == 200, started.text
+    session_id = started.json()["session_id"]
+    if placement == "lost-bind":
+        launch_task.assert_not_called()
+        assert session_id == winner.id and not started.json()["created"]
+        assert bind.call_count == 2  # The winner and one unsuccessful claim.
+        loser = store.get_conversation(bind.call_args.args[2])
+        assert loser.archived and PROJECT_IDENTITY_PENDING_LABEL_KEY not in loser.labels
+        return
+    if placement == "before-reply":
+        [(session, active)] = snapshots
+        assert PROJECT_IDENTITY_PENDING_LABEL_KEY not in session.labels
+        assert active == session.id == session_id
+    if placement in {"remote", "before-reply"}:
+        bind.assert_called_once_with(pid, LEAD_IDENTITY_UUID, session_id, expected=None)
+        assert identities.get_identity(pid, LEAD_IDENTITY_UUID).active_session_id == session_id
+    if placement == "move-failed":
+        assert store.get_conversation(session_id).host_id == config["host_id"]
+        [message] = store.append(
+            session_id,
+            [NewConversationItem(response_id="resp_review", **_message("Review this."))],
+        )
+        path = f"/v1/sessions/{session_id}"
+        released = await client.patch(path, headers=HEADERS, json={"runner_id": ""})
+        assert released.status_code == 200, released.text
+        moved = await client.post(f"{path}/managed-host", headers=HEADERS, json={})
+        assert moved.status_code == 202, moved.text
+    if fail_launch:
+        await poll_until_async(
+            lambda: (
+                (session := store.get_conversation(session_id)).runner_id is None
+                and session.host_id is None
+                and session.labels.get(STARTUP_LABEL) == "failed"
+            ),
+            timeout_s=5,
+        )
+        assert snapshots[0][1] == session_id
+        restarted = await _start(client, pid, "orchestrator")
+        assert restarted.status_code == 200, restarted.text
+        if placement == "move-failed":
+            assert restarted.json() == {**started.json(), "created": False}
+            assert store.get_item(session_id, message.id) == message
+            assert identities.get_identity(pid, LEAD_IDENTITY_UUID).active_session_id == session_id
+            bind.assert_called_once_with(pid, LEAD_IDENTITY_UUID, session_id, expected=None)
+            return
+        replacement = restarted.json()["session_id"]
+        assert replacement != session_id and restarted.json()["created"]
+        assert identities.get_identity(pid, LEAD_IDENTITY_UUID).active_session_id == replacement
+        assert launch_task.call_count == 2
+        return
     if placement != "connected-host":
         await poll_until_async(lambda: launches, timeout_s=5)
         (launch,) = launches
@@ -7002,7 +7136,11 @@ async def test_restart_stopped_role_sandbox(
             return reply
 
         monkeypatch.setattr(lifecycle, "wait_for_starts", waiting)
-        monkeypatch.setattr(app.state.role_sessions, "create", delayed_reply)
+        if state == "adoption-timeout":
+            # Only a remote start still waits for the create reply before binding.
+            app.state.role_sessions = SimpleNamespace(create=delayed_reply)
+        else:
+            monkeypatch.setattr(app.state.role_sessions, "create", delayed_reply)
     if state == "concurrent":
         # Two independent creators. The HTTP loser stays unarchived and launches first.
         _use_role_form(client, "http")
