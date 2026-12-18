@@ -93,6 +93,8 @@ function registerMacChromeViewerIpc(
     BrowserWindow,
     log = () => {},
     maxViewersPerChrome = MAX_VIEWERS_PER_CHROME,
+    // Injected so tests never read this Mac's own Chrome profile or Keychain.
+    copySignIns = copySignInsToMacChrome,
     confirmCopy = (event, request) =>
       askToCopySignIns(dialog, BrowserWindow?.fromWebContents?.(event.sender), request),
   },
@@ -284,9 +286,10 @@ function registerMacChromeViewerIpc(
       const owner = ownerFor(event, args);
       owner.touch();
       return await profileWork(owner, () =>
-        copySignInsToMacChrome({
+        copySignIns({
           domains: args?.domains,
-          connect: () => owner.ensure(),
+          // Through the host, so its browser-level hold is on before the copy uses Chrome.
+          connect: async () => (await host.tabsFor(owner, host.serverOf(event))).connection,
           confirm: (request) => confirmCopy(event, request),
           log,
         }),
