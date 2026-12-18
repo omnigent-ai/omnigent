@@ -1,3 +1,4 @@
+// Guards project-file routing keys for downloads, images, navigation, and pin identity.
 import { expect, it } from "vitest";
 import { projectFileLinkWithoutSliceKey, withProjectSliceKey } from "./projectUrl";
 import { SLICE_KEY_PARAM } from "./routingKey";

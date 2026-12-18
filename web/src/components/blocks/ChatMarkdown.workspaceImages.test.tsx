@@ -81,6 +81,8 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  delete window.__OMNIGENT_BASE_PATH__;
+  delete window.__OMNIGENT_API_BASE_PATH__;
   URL.createObjectURL = ORIGINAL_CREATE;
   URL.revokeObjectURL = ORIGINAL_REVOKE;
   vi.unstubAllGlobals();
@@ -125,18 +127,30 @@ function renderMarkdown(
 
 describe("assistant workspace markdown images", () => {
   it("keys project images but leaves Markdown links unkeyed", async () => {
+    window.__OMNIGENT_BASE_PATH__ = "/ui";
+    window.__OMNIGENT_API_BASE_PATH__ = "/api";
     const content = "/v1/projects/project/files/file/content";
     const keyed = `${content}?${SLICE_KEY_PARAM}=project`;
     const otherKey = `${content}?name=a%20b&${SLICE_KEY_PARAM}=other#section`;
     renderMarkdown(
-      `![Screenshot](${content}) [Download](${content}) [Old link](${keyed}) [Other key](${otherKey})`,
+      [
+        `![Screenshot](/api${content})`,
+        `![Unprefixed](${content})`,
+        `![UI-prefixed](/ui${content})`,
+        `[Download](${content}) [Old link](${keyed}) [Other key](${otherKey})`,
+      ].join(" "),
     );
-    expect(await screen.findByRole("img", { name: "Screenshot" })).toHaveAttribute("src", keyed);
-    expect(screen.getByRole("link", { name: "Download" })).toHaveAttribute("href", content);
-    expect(screen.getByRole("link", { name: "Old link" })).toHaveAttribute("href", content);
+    expect(await screen.findByRole("img", { name: "Screenshot" })).toHaveAttribute(
+      "src",
+      `/api${keyed}`,
+    );
+    expect(screen.getByRole("img", { name: "Unprefixed" })).toHaveAttribute("src", `/ui${keyed}`);
+    expect(screen.getByRole("img", { name: "UI-prefixed" })).toHaveAttribute("src", `/ui${keyed}`);
+    expect(screen.getByRole("link", { name: "Download" })).toHaveAttribute("href", `/ui${content}`);
+    expect(screen.getByRole("link", { name: "Old link" })).toHaveAttribute("href", `/ui${content}`);
     expect(screen.getByRole("link", { name: "Other key" })).toHaveAttribute(
       "href",
-      `${content}?name=a%20b#section`,
+      `/ui${content}?name=a%20b#section`,
     );
   });
 
