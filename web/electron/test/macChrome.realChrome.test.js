@@ -1,0 +1,100 @@
+// Opt-in check of src/macChrome.js against the Mac's real Google Chrome, in a
+// throwaway profile: OMNIGENT_REAL_CHROME_TEST=1 node --test test/macChrome.realChrome.test.js
+// Skipped everywhere else, CI included.
+
+const { describe, it, after } = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { spawn } = require("node:child_process");
+
+const { CHROME_EXECUTABLE, MacChrome } = require("../src/macChrome");
+
+const enabled =
+  process.env.OMNIGENT_REAL_CHROME_TEST === "1" &&
+  process.platform === "darwin" &&
+  fs.existsSync(CHROME_EXECUTABLE);
+const userDataPath = fs.mkdtempSync(path.join(os.tmpdir(), "mac-chrome-real-"));
+
+const sleep = (ms) =>
+  new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+const isAlive = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+describe(
+  "macChrome — real Google Chrome",
+  { skip: !enabled && "set OMNIGENT_REAL_CHROME_TEST=1 on a Mac with Chrome" },
+  () => {
+    const owner = new MacChrome({ userDataPath, server: "https://real.example.com", user: "me" });
+    after(async () => {
+      await owner.quit();
+      fs.rmSync(userDataPath, { recursive: true, force: true });
+    });
+
+    it("launches on the pipe at 2x and answers page commands", async () => {
+      const startedAt = Date.now();
+      const connection = await owner.ensure();
+      const launchMs = Date.now() - startedAt;
+      const { targetInfos } = await connection.send("Target.getTargets");
+      const blank = targetInfos.find((target) => target.type === "page");
+      assert.equal(blank.url, "about:blank");
+      const page = await connection.attachToTarget(blank.targetId);
+      const read = async (expression) =>
+        (await page.sendCommand("Runtime.evaluate", { expression, returnByValue: true })).result
+          .value;
+      assert.equal(await read("devicePixelRatio"), 2);
+      // --window-size is the outer window; headless keeps room for browser UI above the page.
+      assert.deepEqual(await read("[outerWidth, outerHeight, innerWidth]"), [1280, 800, 1280]);
+
+      await page.sendCommand("Page.enable");
+      const loaded = new Promise((resolve) => {
+        page.on("message", (_event, method) => {
+          if (method === "Page.loadEventFired") resolve();
+        });
+      });
+      await page.sendCommand("Page.navigate", {
+        url: "data:text/html,<title>pipe</title><p>ok</p>",
+      });
+      await loaded;
+      assert.equal(await read("document.title"), "pipe");
+
+      const rounds = 50;
+      const roundTripStart = process.hrtime.bigint();
+      // oxlint-disable-next-line no-await-in-loop -- measures one round trip at a time
+      for (let round = 0; round < rounds; round += 1) await read("1");
+      const perCommandMs = Number(process.hrtime.bigint() - roundTripStart) / 1e6 / rounds;
+      console.log(
+        `launch ${launchMs} ms; Runtime.evaluate round trip ${perCommandMs.toFixed(2)} ms`,
+      );
+      assert.ok(perCommandMs < 20, `round trip ${perCommandMs} ms`);
+    });
+
+    it("exits with the app: a killed owner process leaves no Chrome behind", async () => {
+      const script = `
+      const { MacChrome } = require(${JSON.stringify(path.join(__dirname, "..", "src", "macChrome.js"))});
+      const owner = new MacChrome({ userDataPath: ${JSON.stringify(userDataPath)}, server: "https://real.example.com", user: "orphan" });
+      owner.ensure().then(() => console.log(owner.status().pid));
+      setInterval(() => {}, 60000);`;
+      const app = spawn(process.execPath, ["-e", script], { stdio: ["ignore", "pipe", "inherit"] });
+      const chromePid = await new Promise((resolve, reject) => {
+        app.stdout.once("data", (data) => resolve(Number(String(data).trim())));
+        app.once("exit", (code) => reject(new Error(`owner exited ${code}`)));
+      });
+      assert.ok(isAlive(chromePid));
+      app.kill("SIGKILL");
+      const deadline = Date.now() + 15000;
+      // oxlint-disable-next-line no-await-in-loop -- polls until Chrome exits
+      while (isAlive(chromePid) && Date.now() < deadline) await sleep(100);
+      assert.equal(isAlive(chromePid), false, "Chrome outlived the app that owned its pipe");
+    });
+  },
+);
