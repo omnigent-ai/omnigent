@@ -51,19 +51,27 @@ function deferred<T>() {
 const recovered: PostEventResponse = { queued: false, recovered: true };
 const phase = (sessionId: string) => useSandboxResumeStore.getState().bySession[sessionId]?.phase;
 /**
- * The app's real `/health` poller for s1, answering with `host.online`. Its first poll runs at
- * once and later ones on the interval.
+ * The app's real `/health` poller for each session in `hosts`, answering with its host's
+ * reading; `undefined` leaves the session out of the answer. Its first poll runs at once and
+ * later ones on the interval.
  */
-function pollHostHealth(host: { online: boolean | null }): void {
+function pollHostHealth(hosts: Record<string, boolean | null | undefined>): void {
   vi.stubGlobal(
     "fetch",
     vi.fn(async () => ({
       ok: true,
       status: 200,
-      json: async () => ({ sessions: { s1: { runner_online: false, host_online: host.online } } }),
+      json: async () => ({
+        sessions: Object.fromEntries(
+          Object.entries(hosts)
+            .filter(([, online]) => online !== undefined)
+            .map(([id, online]) => [id, { runner_online: false, host_online: online }]),
+        ),
+      }),
     })),
   );
-  renderHook(() => useRunnerHealth([{ id: "s1" }]));
+  const polled = Object.keys(hosts).map((id) => ({ id }));
+  renderHook(() => useRunnerHealth(polled));
 }
 
 /** Let the poll interval run `count` more polls. */
@@ -272,8 +280,8 @@ describe("resumeSandbox", () => {
 
   it("fails a watched resume after the scheduled polls find its host offline", async () => {
     vi.useFakeTimers();
-    const host = { online: false as boolean | null };
-    pollHostHealth(host);
+    const hosts: Record<string, boolean | null | undefined> = { s1: false, s2: false };
+    pollHostHealth(hosts);
     await act(() => vi.advanceTimersByTimeAsync(0));
     const pending = deferred<PostEventResponse>();
     vi.mocked(retrySession).mockReturnValueOnce(pending.promise);
@@ -291,8 +299,12 @@ describe("resumeSandbox", () => {
       actual.refreshRunnerHealth();
       await vi.advanceTimersByTimeAsync(0);
     });
+    // A poll that reads only another session's host offline doesn't count for this one.
+    hosts.s1 = undefined;
+    await nextPolls(SANDBOX_RESUME_OFFLINE_POLLS);
+    expect(phase("s1")).toBe("awaiting_online");
     // A host that reads unbound counts as offline too.
-    host.online = null;
+    hosts.s1 = null;
     await nextPolls(SANDBOX_RESUME_OFFLINE_POLLS - 1);
     expect(phase("s1")).toBe("awaiting_online");
     expect(toast.error).not.toHaveBeenCalled();
@@ -315,7 +327,7 @@ describe("resumeSandbox", () => {
 
   it("ends a resume no view watches quietly, without counting its polls", async () => {
     vi.useFakeTimers();
-    pollHostHealth({ online: false });
+    pollHostHealth({ s1: false });
     // The user woke it from a view, then opened another session.
     const view = watch("s1");
     await act(async () => {

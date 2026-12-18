@@ -41,7 +41,7 @@ import { gridCellComposerKey, useChatStore } from "@/store/chatStore";
 import { clearSessionDrafts, setSessionDraft } from "@/lib/sessionDrafts";
 import { registerClaudeDraftTerminal } from "@/lib/claudeTerminalDraft";
 import { requestSandboxWake } from "@/hooks/useSandboxAutoWake";
-import { resetSandboxResumes, useSandboxResumeStore } from "@/store/sandboxResume";
+import { resetSandboxResumes, resumeSandbox, useSandboxResumeStore } from "@/store/sandboxResume";
 
 const queryClient = new QueryClient();
 const LINKED_PR = "https://github.com/example/app/pull/42";
@@ -1047,6 +1047,27 @@ it("uses the terminal default and changes startup into a scoped resume action", 
   rendered.rerender(tree());
   fireEvent.click(within(first).getByRole("button", { name: "Resume session" }));
   await waitFor(() => expect(retrySession).toHaveBeenCalledWith("first"));
+
+  // Asleep, the cell's Resume joins the resume another surface already started.
+  onTestFinished(resetSandboxResumes);
+  rendered.unmount();
+  fixture.livenessKind = "host_asleep";
+  vi.mocked(retrySession)
+    .mockClear()
+    .mockReturnValueOnce(new Promise(() => {}));
+  act(() => void resumeSandbox("first"));
+  const attempt = useSandboxResumeStore.getState().bySession.first?.attempt;
+  render(tree());
+  const asleep = screen.getByRole("region", { name: "first (active)" });
+  fireEvent.click(within(asleep).getByRole("button", { name: "Resume sandbox" }));
+  await act(async () => {});
+  expect(retrySession).toHaveBeenCalledExactlyOnceWith("first");
+  expect(useSandboxResumeStore.getState().bySession.first).toMatchObject({
+    phase: "requesting",
+    attempt,
+  });
+  expect(within(asleep).getByText("Host for first (starting)")).toBeInTheDocument();
+  expect(screen.getByText("Host for second")).toBeInTheDocument();
 });
 
 it("wakes an asleep cell's sandbox for its own file links, with the full-screen view's gates", async () => {
@@ -1078,22 +1099,6 @@ it("wakes an asleep cell's sandbox for its own file links, with the full-screen 
   );
   expect(useSandboxResumeStore.getState().bySession.second).toBeUndefined();
   expect(screen.getByText("Host for second")).toBeInTheDocument();
-});
-
-it("resumes an asleep cell's sandbox from its terminal through the shared resume", async () => {
-  onTestFinished(resetSandboxResumes);
-  localStorage.setItem("omnigent:default-transcript-view", "terminal");
-  fixture.labels = { "omnigent.ui": "terminal" };
-  fixture.livenessKind = "host_asleep";
-  vi.mocked(retrySession)
-    .mockClear()
-    .mockReturnValueOnce(new Promise(() => {}));
-  render(twoCellGrid());
-  const first = screen.getByRole("region", { name: "first (active)" });
-  fireEvent.click(within(first).getByRole("button", { name: "Resume sandbox" }));
-  await waitFor(() => expect(retrySession).toHaveBeenCalledExactlyOnceWith("first"));
-  expect(useSandboxResumeStore.getState().bySession.first?.phase).toBe("requesting");
-  expect(within(first).getByText("Host for first (starting)")).toBeInTheDocument();
 });
 
 it("keeps failed automatic recovery across grid view switches", async () => {
