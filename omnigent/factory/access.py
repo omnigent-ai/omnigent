@@ -357,11 +357,12 @@ def project_access(
     """Resolve project access for HTTP and browser updates, without caching grants."""
     if not cleanup and not factory.may_be_enabled():
         raise not_found()
-    project = factory.project(project_id, refresh_gate=not cleanup)
+    project = factory.project(project_id, refresh_gate=False)
+    is_active = not cleanup and factory.refresh_project_gate(project_id, project)
     if (
         project is None
         or (not cleanup and not factory.enabled_for(project.user_id))
-        or (not cleanup and active and not factory.project_active(project))
+        or (not cleanup and active and not is_active)
     ):
         raise not_found()
     if owner_only:
@@ -370,7 +371,7 @@ def project_access(
         level = (
             factory.project_cleanup_level(project, user_id)
             if cleanup
-            else factory.project_level(project, user_id)
+            else factory.project_level(project, user_id, known_active=active and is_active)
         )
     if level is None:
         raise not_found()

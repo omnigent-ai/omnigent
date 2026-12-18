@@ -14,6 +14,7 @@ import math
 import time
 from collections import defaultdict
 from collections.abc import AsyncGenerator
+from itertools import islice
 from typing import Any
 
 from fastapi import APIRouter, WebSocketException, status
@@ -31,15 +32,19 @@ from omnigent.server.routes.scheduled_task_permissions import request_from_agent
 RESCAN_INTERVAL_S = 4.0
 HEARTBEAT_INTERVAL_S = 30.0
 MAX_WATCHED_TICKETS = 10
+MAX_WATCH_ENTRIES = 2 * MAX_WATCHED_TICKETS
 _logger = logging.getLogger(__name__)
 
 
 class SocketTickets:
     """One loop-owned, bounded ticket watch set; writer threads only set its wake."""
 
-    def __init__(self, runtime: FactoryRuntime, user_id: str | None) -> None:
+    def __init__(
+        self, runtime: FactoryRuntime, user_id: str | None, *, project_id: str | None = None
+    ) -> None:
         self._runtime = runtime
         self._user_id = user_id
+        self._project_id = project_id
         self._workspace = current_workspace_id()
         self._loop = asyncio.get_running_loop()
         self._wake = asyncio.Event()
@@ -62,7 +67,8 @@ class SocketTickets:
         tickets = message.get("tickets", [])
         watched: dict[tuple[str, str], int | None] = {}
         if isinstance(tickets, list):
-            for ticket in tickets:
+            # Drop the tail even if foreign or malformed entries leave room for more tickets.
+            for ticket in islice(tickets, MAX_WATCH_ENTRIES):
                 if not isinstance(ticket, dict):
                     continue
                 raw_project, raw_ticket = ticket.get("project_id"), ticket.get("ticket_id")
@@ -70,6 +76,8 @@ class SocketTickets:
                     continue
                 project_id = parse_id(raw_project)
                 ticket_id = parse_id(raw_ticket)
+                if self._project_id is not None and project_id != self._project_id:
+                    continue
                 if project_id is not None and ticket_id is not None:
                     watched[(project_id, ticket_id)] = None
                 if len(watched) == MAX_WATCHED_TICKETS:
@@ -147,6 +155,16 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
 
     @router.websocket("/factory/updates")
     async def factory_updates(websocket: WebSocket) -> None:
+        await serve(websocket)
+
+    @router.websocket("/projects/{project_id}/factory/updates")
+    async def project_factory_updates(websocket: WebSocket, project_id: str) -> None:
+        parsed_project_id = parse_id(project_id)
+        if parsed_project_id is None:
+            raise WebSocketException(code=status.WS_1008_POLICY_VIOLATION)
+        await serve(websocket, project_id=parsed_project_id)
+
+    async def serve(websocket: WebSocket, *, project_id: str | None = None) -> None:
         runtime = getattr(websocket.app.state, "factory", None)
         if runtime is None or not runtime.may_be_enabled() or request_from_agent(websocket):
             raise WebSocketException(code=status.WS_1008_POLICY_VIOLATION)
@@ -157,7 +175,7 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
             )
         set_current_user_id(user_id)
         await websocket.accept()
-        tickets = SocketTickets(runtime, user_id)
+        tickets = SocketTickets(runtime, user_id, project_id=project_id)
         emit_lock = asyncio.Lock()
         last_sent = time.monotonic()
 

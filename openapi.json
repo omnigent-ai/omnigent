@@ -9047,6 +9047,11 @@
             "title": "Factory Project Runtime Validation",
             "type": "boolean"
           },
+          "factory_project_updates": {
+            "default": false,
+            "title": "Factory Project Updates",
+            "type": "boolean"
+          },
           "factory_ticket_cleanup": {
             "default": true,
             "title": "Factory Ticket Cleanup",
