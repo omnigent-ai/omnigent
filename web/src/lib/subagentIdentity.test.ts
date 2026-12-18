@@ -1,5 +1,6 @@
+// Reading a spawn call's requested type and model, and comparing model ids across gateways.
 import { describe, expect, it } from "vitest";
-import { isInheritedModel, spawnRequestIdentity, subagentIdentityText } from "./subagentIdentity";
+import { isSameModel, spawnRequestIdentity, subagentIdentityText } from "./subagentIdentity";
 
 describe("spawnRequestIdentity", () => {
   it.each([
@@ -31,8 +32,24 @@ describe("spawnRequestIdentity", () => {
     [
       "Omnigent named send",
       "sys_session_send",
-      { agent: "researcher", title: "auth", args: JSON.stringify({ model: "claude-sonnet-4-5" }) },
+      {
+        agent: "researcher",
+        title: "auth",
+        args: { input: "Map auth", model: "claude-sonnet-4-5" },
+      },
       { agentType: "researcher", model: "claude-sonnet-4-5" },
+    ],
+    [
+      "Omnigent named send through its MCP server",
+      "mcp__omnigent__sys_session_send",
+      { agent: "researcher", args: { input: "Map auth", model: "claude-sonnet-4-5" } },
+      { agentType: "researcher", model: "claude-sonnet-4-5" },
+    ],
+    [
+      "an Omnigent send whose message looks like options",
+      "sys_session_send",
+      { agent: "researcher", args: JSON.stringify({ model: "claude-sonnet-4-5" }) },
+      { agentType: "researcher", model: null },
     ],
     [
       "inherit is not a model",
@@ -46,6 +63,10 @@ describe("spawnRequestIdentity", () => {
 
   it.each([
     ["a non-spawn tool", "Bash", { command: "ls", model: "x" }],
+    ["a tool named like an object method", "constructor", { model: "x" }],
+    ["a tool named like the prototype", "__proto__", { model: "x" }],
+    ["a tool named toString", "toString", { model: "x" }],
+    ["another server's send tool", "mcp__other__sys_session_send", { agent: "x" }],
     ["a send to an existing session", "sys_session_send", { session_id: "conv_1", agent: "x" }],
     ["a spawn naming neither", "Task", { description: "Find auth" }],
   ])("returns null for %s", (_case, tool, args) => {
@@ -53,7 +74,7 @@ describe("spawnRequestIdentity", () => {
   });
 });
 
-describe("isInheritedModel", () => {
+describe("isSameModel", () => {
   it.each([
     ["databricks-claude-opus-4-8", "claude-opus-4-8", true],
     ["anthropic/claude-opus-4-8", "claude-opus-4-8[1m]", true],
@@ -62,7 +83,7 @@ describe("isInheritedModel", () => {
     ["claude-haiku-4-5", null, false],
     [null, "claude-haiku-4-5", false],
   ])("%s vs parent %s → %s", (model, parent, expected) => {
-    expect(isInheritedModel(model, parent)).toBe(expected);
+    expect(isSameModel(model, parent)).toBe(expected);
   });
 });
 

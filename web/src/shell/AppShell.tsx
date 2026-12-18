@@ -3848,7 +3848,7 @@ function AppShellImpl() {
                     isChildSession={header.isChildSession}
                     subAgentName={header.activeSession?.subAgentName ?? null}
                     subAgentType={header.activeSession?.agentType ?? null}
-                    subAgentModel={header.activeSession?.llmModel ?? null}
+                    subAgentModel={header.activeSession?.subagentModel ?? null}
                     parentModel={header.parentModel}
                     conversationId={headerConversationId}
                     workspaceConversationId={columnConversationId ?? null}

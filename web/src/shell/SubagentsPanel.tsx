@@ -41,6 +41,7 @@ import {
 import { Link, useLocation } from "@/lib/routing";
 import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import { SubagentIdentityBadges } from "@/components/SubagentIdentityBadges";
+import { isSameModel } from "@/lib/subagentIdentity";
 import { Button } from "@/components/ui/button";
 import { RunningDot } from "@/components/RunningDot";
 import { shortModelName } from "@/components/CostRoutingControl";
@@ -653,8 +654,8 @@ function SubagentRow({
               </div>
               <SubagentIdentityBadges
                 agentType={child.agent_type}
-                // A routed child already shows its model in the routing chip.
-                model={child.routed_model ? null : child.model}
+                // The routing chip already shows the model when the child reports the same one.
+                model={isSameModel(child.model, child.routed_model) ? null : child.model}
                 parentModel={parentModel}
                 hideAgentType={child.agent_type?.toLowerCase() === primary.toLowerCase()}
                 className="mt-0.5 pl-[26px]"

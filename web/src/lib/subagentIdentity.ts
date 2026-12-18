@@ -3,19 +3,22 @@
 // null so their badge is hidden rather than guessed.
 
 /** Tool names that spawn a sub-agent, mapped to the argument keys naming its type. */
-const SPAWN_TOOL_TYPE_KEYS: Record<string, readonly string[]> = {
-  // Claude Code's sub-agent tool (renamed from Task to Agent).
-  Task: ["subagent_type"],
-  Agent: ["subagent_type"],
+const SPAWN_TOOL_TYPE_KEYS = new Map<string, readonly string[]>([
+  // Claude Code's sub-agent tool; older versions name it Task.
+  ["Task", ["subagent_type"]],
+  ["Agent", ["subagent_type"]],
   // OpenCode's sub-agent tool.
-  task: ["subagent_type"],
+  ["task", ["subagent_type"]],
   // Codex's collaboration tool.
-  spawn_agent: ["agent_type", "agent_role"],
+  ["spawn_agent", ["agent_type", "agent_role"]],
   // Antigravity names the type on the spec, or on the first of several.
-  invoke_subagent: ["typeName", "TypeName", "agent_type"],
+  ["invoke_subagent", ["typeName", "TypeName", "agent_type"]],
   // Omnigent's named spawn form; the by-session-id form spawns nothing.
-  sys_session_send: ["agent"],
-};
+  ["sys_session_send", ["agent"]],
+]);
+
+/** Omnigent's MCP server name for its own spawn tool, as MCP clients call it. */
+const OMNIGENT_MCP_SEND = "mcp__omnigent__sys_session_send";
 
 /** Requested model values that mean "use the parent's model". */
 const INHERIT_MODEL_VALUES = new Set(["inherit", "default"]);
@@ -41,18 +44,11 @@ function firstStringAt(record: Record<string, unknown>, keys: readonly string[])
   return null;
 }
 
-/** Omnigent's `sys_session_send` nests options in `args`, as an object or JSON text. */
-function nestedSendArgs(args: Record<string, unknown>): Record<string, unknown> {
-  let nested = args.args;
-  if (typeof nested === "string") {
-    try {
-      nested = JSON.parse(nested) as unknown;
-    } catch {
-      return {};
-    }
-  }
-  return nested && typeof nested === "object" && !Array.isArray(nested)
-    ? (nested as Record<string, unknown>)
+/** Omnigent's `sys_session_send` options; a string `args` is the message itself. */
+function sendOptions(args: Record<string, unknown>): Record<string, unknown> {
+  const options = args.args;
+  return options && typeof options === "object" && !Array.isArray(options)
+    ? (options as Record<string, unknown>)
     : {};
 }
 
@@ -63,15 +59,17 @@ function nestedSendArgs(args: Record<string, unknown>): Record<string, unknown> 
  * names no model leaves `model` null: the child inherits or uses its default,
  * which only the spawned session can report.
  *
- * @param toolName - Tool name, e.g. `"Task"` or `"spawn_agent"`.
+ * @param rawToolName - Tool name, e.g. `"Task"`, `"spawn_agent"` or
+ *   `"mcp__omnigent__sys_session_send"`.
  * @param args - The call's parsed arguments.
  * @returns The requested identity, or null when the tool is not a spawn tool.
  */
 export function spawnRequestIdentity(
-  toolName: string,
+  rawToolName: string,
   args: Record<string, unknown>,
 ): SubagentIdentity | null {
-  const typeKeys = SPAWN_TOOL_TYPE_KEYS[toolName];
+  const toolName = rawToolName === OMNIGENT_MCP_SEND ? "sys_session_send" : rawToolName;
+  const typeKeys = SPAWN_TOOL_TYPE_KEYS.get(toolName);
   if (typeKeys === undefined) return null;
   if (toolName === "sys_session_send" && nonEmptyString(args.session_id) !== null) return null;
   let agentType = firstStringAt(args, typeKeys);
@@ -82,7 +80,7 @@ export function spawnRequestIdentity(
       agentType = firstStringAt(first as Record<string, unknown>, typeKeys);
     }
   }
-  const modelSource = toolName === "sys_session_send" ? nestedSendArgs(args) : args;
+  const modelSource = toolName === "sys_session_send" ? sendOptions(args) : args;
   const requestedModel = nonEmptyString(modelSource.model);
   const model =
     requestedModel !== null && !INHERIT_MODEL_VALUES.has(requestedModel.toLowerCase())
@@ -104,18 +102,18 @@ function comparableModel(model: string): string {
 }
 
 /**
- * Whether a sub-agent runs on the same model as its parent.
+ * Whether two model ids name the same model, e.g. a sub-agent's and its parent's.
  *
- * @param model - The sub-agent's model, e.g. `"databricks-claude-opus-4-8"`.
- * @param parentModel - The parent's model, e.g. `"claude-opus-4-8"`.
+ * @param model - E.g. `"databricks-claude-opus-4-8"`.
+ * @param otherModel - E.g. `"claude-opus-4-8"`.
  * @returns True when both are known and name the same model.
  */
-export function isInheritedModel(
+export function isSameModel(
   model: string | null | undefined,
-  parentModel: string | null | undefined,
+  otherModel: string | null | undefined,
 ): boolean {
-  if (!model || !parentModel) return false;
-  return comparableModel(model) === comparableModel(parentModel);
+  if (!model || !otherModel) return false;
+  return comparableModel(model) === comparableModel(otherModel);
 }
 
 /**

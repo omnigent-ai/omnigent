@@ -197,6 +197,8 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _ANTIGRAVITY_NATIVE_SUBAGENT_WRAPPER_LABEL_VALUE,
     _APPROVAL_TYPE,
     _CHILD_PREVIEW_LIMIT,
+    _CLAUDE_NATIVE_AGENT_TYPE_LABEL_KEY,
+    _CLAUDE_NATIVE_AGENT_TYPE_UNREPORTED_LABEL_KEY,
     _CLAUDE_NATIVE_DESCRIPTION_LABEL_KEY,
     _CLAUDE_NATIVE_EDIT_TOOLS,
     _CLAUDE_NATIVE_HARNESS,
@@ -4578,6 +4580,9 @@ async def _persist_external_subagent_start(
         ``agent_type`` (e.g. ``"Explore"``), ``description``
         (free-form display label). Optional ``tool_use_id`` links a
         tool-spawned child to its call; forked skills have no tool call.
+        Optional ``agent_type_reported: false`` marks ``agent_type`` as a
+        placeholder; a later start for the same child that omits it records
+        the reported type.
     :param conversation_store: Store used to read existing children
         (for idempotency) and create the new row.
     :returns: The child conversation id, e.g. ``"conv_child456"``.
@@ -4590,6 +4595,7 @@ async def _persist_external_subagent_start(
     agent_type = body.data.get("agent_type")
     description = body.data.get("description")
     tool_use_id = body.data.get("tool_use_id")
+    agent_type_reported = body.data.get("agent_type_reported") is not False
     if not isinstance(subagent_id, str) or not subagent_id:
         raise OmnigentError(
             "external_subagent_start requires non-empty data.subagent_id",
@@ -4636,6 +4642,25 @@ async def _persist_external_subagent_start(
     if existing is not None:
         from omnigent.server.subagent_activity import record_subagent_activity
 
+        if (
+            agent_type_reported
+            and existing.labels.get(_CLAUDE_NATIVE_AGENT_TYPE_UNREPORTED_LABEL_KEY) == "true"
+            and existing.labels.get(_CLAUDE_NATIVE_AGENT_TYPE_LABEL_KEY) != agent_type
+        ):
+            # The child was registered before its harness named the agent type.
+            await asyncio.to_thread(
+                conversation_store.set_labels,
+                existing.id,
+                {_CLAUDE_NATIVE_AGENT_TYPE_LABEL_KEY: agent_type},
+            )
+            # Refreshes the rail's cached child list with the reported type.
+            await _publish_session_created(
+                parent_id,
+                existing.id,
+                parent_conv.agent_id,
+                conversation_store,
+                harness=CLAUDE_NATIVE_CODING_AGENT.harness,
+            )
         await record_subagent_activity(
             existing.id, "delegated", conversation_store, parent_id=parent_id
         )
@@ -4663,6 +4688,8 @@ async def _persist_external_subagent_start(
     }
     if tool_use_id is not None:
         labels[_CLAUDE_NATIVE_TOOL_USE_ID_LABEL_KEY] = tool_use_id
+    if not agent_type_reported:
+        labels[_CLAUDE_NATIVE_AGENT_TYPE_UNREPORTED_LABEL_KEY] = "true"
 
     try:
         child = await asyncio.to_thread(
@@ -13272,7 +13299,8 @@ def _subagent_agent_type(conv: Conversation) -> str | None:
 
     Claude Code and OpenCode children store their agent type in
     ``sub_agent_name``, as do Omnigent-spawned children (the spec's sub-agent
-    name). Codex and Antigravity record it in labels. Placeholder names written
+    name), unless the forwarder registered the child before the type was
+    known. Codex, Antigravity and such late reports record it in labels. Placeholder names written
     only to keep a title parseable are not types, and ACP and Devin children
     report no type, so those return ``None``.
 
@@ -13296,6 +13324,11 @@ def _subagent_agent_type(conv: Conversation) -> str | None:
             return labelled_type
         if conv.sub_agent_name == _ANTIGRAVITY_NATIVE_SUBAGENT_DISPLAY_FALLBACK:
             return None
+    reported_type = labels.get(_CLAUDE_NATIVE_AGENT_TYPE_LABEL_KEY)
+    if reported_type:
+        return reported_type
+    if labels.get(_CLAUDE_NATIVE_AGENT_TYPE_UNREPORTED_LABEL_KEY) == "true":
+        return None
     return (conv.sub_agent_name or "").strip() or None
 
 
@@ -14693,6 +14726,7 @@ __all__ = [
     "_stream_live_events",
     "_structured_ask_user_question",
     "_subagent_agent_type",
+    "_subagent_effective_model",
     "_targeted_elicitation_event",
     "_title_content_from_item",
     "_truncate_label",

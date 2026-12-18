@@ -538,6 +538,12 @@ export interface Session {
    */
   agentType?: string | null;
   /**
+   * For sub-agent sessions, the model the child runs on as the server knows
+   * it. Unlike `llmModel` it never falls back to the parent's configured model;
+   * `null`/absent when unknown.
+   */
+  subagentModel?: string | null;
+  /**
    * Conversation kind: ``"sub_agent"`` for child sessions spawned by a
    * parent agent (they have no host binding and recover via their parent's
    * runner), ``"default"`` for all other sessions.

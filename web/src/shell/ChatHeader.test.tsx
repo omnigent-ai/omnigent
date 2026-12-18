@@ -659,21 +659,9 @@ describe("ChatHeader — conversation breadcrumb", () => {
       subAgentModel: "gpt-5.4",
       parentModel: "openai/gpt-5.4",
     });
-    expect(screen.getByTestId("breadcrumb-subagent-identity")).toHaveTextContent(
+    expect(screen.getByTestId("breadcrumb-subagent-identity").textContent).toBe(
       "· gpt-5.4 (inherited)",
     );
-  });
-
-  it("omits the identity text when neither type nor model is reported", () => {
-    renderHeader({
-      sidebarOpen: true,
-      conversationId: "child-9",
-      isChildSession: true,
-      subAgentName: "researcher",
-      conversationTitle: "Fix the login bug",
-      titleLinkTo: "/c/parent-123",
-    });
-    expect(screen.queryByTestId("breadcrumb-subagent-identity")).toBeNull();
   });
 
   it("falls back to a 'Sub-agent' segment before the agent snapshot loads", () => {
@@ -692,6 +680,8 @@ describe("ChatHeader — conversation breadcrumb", () => {
       "/c/parent-123",
     );
     expect(screen.getByText("Sub-agent")).toBeInTheDocument();
+    // Nor is a type or model reported yet.
+    expect(screen.queryByTestId("breadcrumb-subagent-identity")).toBeNull();
   });
 
   it("renders a Back control instead of the parent title on iOS/Android native", () => {

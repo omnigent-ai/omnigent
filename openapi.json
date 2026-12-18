@@ -14601,6 +14601,18 @@
             "description": "For sub-agent sessions, the sub-agent type name within the parent's spec tree, e.g. `\"summarizer\"`. `None` for top-level sessions.",
             "title": "Sub Agent Name"
           },
+          "subagent_model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "For sub-agent sessions, the model the child runs on as far as the server knows it, e.g. `\"claude-haiku-4-5\"`. Mirrors `ChildSessionSummary.model`. Unlike `llm_model` it never falls back to the parent's configured model; `None` for top-level sessions or when unknown.",
+            "title": "Subagent Model"
+          },
           "subagent_routing_override": {
             "anyOf": [
               {

@@ -2098,6 +2098,47 @@ async def test_subagent_child_is_minted_with_its_tool_call() -> None:
     }
 
 
+async def test_subagent_progress_before_created_reports_the_type_once_known() -> None:
+    server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
+    fwd = _forwarder(server, opencode)
+    await fwd.handle_event(_step_started("msg_1"))
+    await fwd.handle_event(
+        _event(
+            "session.tool.input.started",
+            assistantMessageID="msg_1",
+            id="call_sub",
+            name="subagent",
+        )
+    )
+    await fwd.handle_event(
+        _event(
+            "session.tool.progress",
+            assistantMessageID="msg_1",
+            id="call_sub",
+            metadata={"sessionID": "ses_child", "status": "running"},
+        )
+    )
+    await fwd.handle_event(_child_created("ses_child"))
+    await fwd.handle_event(_child_created("ses_child"))
+    starts = [b["data"] for _u, b in server.posts if b["type"] == "external_subagent_start"]
+    # Minted with a flagged placeholder, then re-posted once with the reported agent.
+    assert starts == [
+        {
+            "subagent_id": "ses_child",
+            "agent_type": "subagent",
+            "description": "",
+            "tool_use_id": "call_sub",
+            "agent_type_reported": False,
+        },
+        {
+            "subagent_id": "ses_child",
+            "agent_type": "explore",
+            "description": "",
+            "tool_use_id": "call_sub",
+        },
+    ]
+
+
 async def test_subagent_child_events_post_to_the_child_conversation() -> None:
     server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
     fwd = _forwarder(server, opencode)

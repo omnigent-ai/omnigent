@@ -1,6 +1,6 @@
 import { Badge } from "@/components/ui/badge";
 import { shortModelName } from "@/components/CostRoutingControl";
-import { isInheritedModel, subagentIdentityText } from "@/lib/subagentIdentity";
+import { isSameModel, subagentIdentityText } from "@/lib/subagentIdentity";
 import { cn } from "@/lib/utils";
 
 const BADGE_CLASS =
@@ -30,7 +30,7 @@ export function SubagentIdentityBadges({
 }) {
   const showType = Boolean(agentType) && !hideAgentType;
   if (!showType && !model) return null;
-  const inherited = isInheritedModel(model, parentModel);
+  const inherited = isSameModel(model, parentModel);
   return (
     <span
       data-testid="subagent-identity-badges"
@@ -66,24 +66,29 @@ export function SubagentIdentityBadges({
  * One line of secondary text naming a sub-agent's type and model, for the
  * sub-agent header and composer, e.g. `"general-purpose · haiku (inherited)"`.
  *
- * @param options.leading - Text already shown before it, e.g. `"Claude Code"`;
- *   included first, and a type that repeats it is dropped.
+ * @param options.name - The sub-agent name shown just before; a type that repeats it is dropped.
+ * @param options.leading - Vendor text included first, e.g. `"Claude Code"`; a
+ *   type that repeats it is dropped.
  * @returns The text, or null when neither type nor model is known.
  */
 export function subagentIdentitySummary({
+  name,
   leading,
-  agentType,
+  agentType: reportedType,
   model,
   parentModel,
 }: {
+  name?: string | null;
   leading?: string | null;
   agentType: string | null | undefined;
   model: string | null | undefined;
   parentModel?: string | null;
 }): string | null {
+  const agentType =
+    reportedType && reportedType.toLowerCase() === name?.trim().toLowerCase() ? null : reportedType;
   if (!agentType && !model) return null;
   const modelText = model
-    ? `${shortModelName(model)}${isInheritedModel(model, parentModel) ? " (inherited)" : ""}`
+    ? `${shortModelName(model)}${isSameModel(model, parentModel) ? " (inherited)" : ""}`
     : null;
   return subagentIdentityText([leading, agentType, modelText]);
 }

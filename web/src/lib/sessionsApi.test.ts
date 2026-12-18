@@ -240,6 +240,7 @@ describe("createSession", () => {
       agentId: "agent_xyz",
       agentName: null,
       agentType: null,
+      subagentModel: null,
       runnerId: undefined,
       hostId: null,
       hostResumable: false,

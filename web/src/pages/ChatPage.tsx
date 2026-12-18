@@ -2584,21 +2584,21 @@ function ComposerStatusLine() {
  */
 function SubagentComposerTray({
   label,
-  sessionId,
+  session,
   wrapperLabel,
 }: {
   label: string;
-  /** The sub-agent session, whose cached snapshot names its type and model. */
-  sessionId: string | null;
+  /** The sub-agent session the composer sends to; it names the type and model. */
+  session: Session | null | undefined;
   wrapperLabel: string | null;
 }) {
-  // Both snapshots are already cached: the chat binds the child, the header its parent.
-  const { session } = useSession(sessionId);
+  // The parent snapshot is already cached: the header reads it too.
   const { session: parentSession } = useSession(session?.parentSessionId);
   const identity = subagentIdentitySummary({
+    name: label,
     leading: nativeCodingAgentForSubagentWrapper(wrapperLabel)?.displayName,
     agentType: session?.agentType,
-    model: session?.llmModel,
+    model: session?.subagentModel,
     parentModel: parentSession?.llmModel,
   });
   return (
@@ -5384,7 +5384,7 @@ function ComposerImpl(
         {subAgentLabel ? (
           <SubagentComposerTray
             label={subAgentLabel}
-            sessionId={composerSessionId}
+            session={composerSession}
             wrapperLabel={wrapperLabel}
           />
         ) : null}

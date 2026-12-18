@@ -2520,6 +2520,11 @@ class SessionResponse(BaseModel):
         harness launched it as, e.g. ``"general-purpose"``. Mirrors
         :attr:`ChildSessionSummary.agent_type`; ``None`` for top-level
         sessions or when the harness reports no type.
+    :param subagent_model: For sub-agent sessions, the model the child
+        runs on as far as the server knows it, e.g. ``"claude-haiku-4-5"``.
+        Mirrors :attr:`ChildSessionSummary.model`. Unlike ``llm_model``
+        it never falls back to the parent's configured model; ``None``
+        for top-level sessions or when unknown.
     :param parent_session_id: For sub-agent sessions, the parent
         conversation's id, e.g. ``"conv_parent987"``. ``None`` for
         top-level sessions. Lets clients identify a session as a
@@ -2755,6 +2760,7 @@ class SessionResponse(BaseModel):
     permission_level: int | None = None
     sub_agent_name: str | None = None
     agent_type: str | None = None
+    subagent_model: str | None = None
     kind: str = "default"
     parent_session_id: str | None = None
     root_conversation_id: str | None = None

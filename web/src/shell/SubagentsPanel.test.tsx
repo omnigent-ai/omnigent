@@ -1770,6 +1770,13 @@ describe("SubagentsPanel", () => {
           model: "databricks-claude-sonnet-5",
           routed_model: "databricks-claude-sonnet-5",
         }),
+        // A child reporting a different model than the router picked shows both.
+        childInfo({
+          id: "conv_rerouted",
+          tool: "Summarize",
+          model: "claude-haiku-4-5",
+          routed_model: "databricks-claude-sonnet-5",
+        }),
       ],
       conv_haiku: [
         childInfo({
@@ -1809,6 +1816,9 @@ describe("SubagentsPanel", () => {
     const routed = within(childRow(container, "conv_routed"));
     expect(routed.getByTestId("subagent-routed-model").textContent).toBe("sonnet");
     expect(routed.queryByTestId("subagent-identity-badges")).toBeNull();
+    const rerouted = within(childRow(container, "conv_rerouted"));
+    expect(rerouted.getByTestId("subagent-routed-model").textContent).toBe("sonnet");
+    expect(rerouted.getByTestId("subagent-model-badge").textContent).toBe("haiku");
   });
 
   it("highlights the active grandchild row", () => {

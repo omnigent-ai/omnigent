@@ -10,14 +10,20 @@ harness reported nothing.
 
 from __future__ import annotations
 
+from pathlib import Path
+from typing import Any
+
 import pytest
 
 from omnigent.entities import Conversation
+from omnigent.server.routes._sessions import helpers
 from omnigent.server.routes._sessions.common import (
     _ACP_SUBAGENT_ID_LABEL_KEY,
     _ANTIGRAVITY_NATIVE_SUBAGENT_DISPLAY_FALLBACK,
     _ANTIGRAVITY_NATIVE_SUBAGENT_TYPE_LABEL_KEY,
     _ANTIGRAVITY_NATIVE_SUBAGENT_WRAPPER_LABEL_VALUE,
+    _CLAUDE_NATIVE_AGENT_TYPE_LABEL_KEY,
+    _CLAUDE_NATIVE_AGENT_TYPE_UNREPORTED_LABEL_KEY,
     _CLAUDE_NATIVE_SUBAGENT_WRAPPER_LABEL_VALUE,
     _CLAUDE_NATIVE_WRAPPER_LABEL_KEY,
     _CODEX_NATIVE_SUBAGENT_DISPLAY_FALLBACK,
@@ -30,6 +36,8 @@ from omnigent.server.routes._sessions.helpers import (
     _child_session_summary_from_conversation,
     _subagent_agent_type,
 )
+from omnigent.server.schemas import SessionEventInput
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 
 
 def _child(
@@ -58,6 +66,7 @@ def _child(
 
 _CLAUDE_LABELS = {_CLAUDE_NATIVE_WRAPPER_LABEL_KEY: _CLAUDE_NATIVE_SUBAGENT_WRAPPER_LABEL_VALUE}
 _CODEX_LABELS = {_CLAUDE_NATIVE_WRAPPER_LABEL_KEY: _CODEX_NATIVE_SUBAGENT_WRAPPER_LABEL_VALUE}
+_UNTYPED_LABELS = {**_CLAUDE_LABELS, _CLAUDE_NATIVE_AGENT_TYPE_UNREPORTED_LABEL_KEY: "true"}
 _ANTIGRAVITY_LABELS = {
     _CLAUDE_NATIVE_WRAPPER_LABEL_KEY: _ANTIGRAVITY_NATIVE_SUBAGENT_WRAPPER_LABEL_VALUE
 }
@@ -87,7 +96,7 @@ _ANTIGRAVITY_LABELS = {
         ),
         pytest.param(
             _child(
-                sub_agent_name="research",
+                sub_agent_name="reviewer",
                 labels={
                     **_ANTIGRAVITY_LABELS,
                     _ANTIGRAVITY_NATIVE_SUBAGENT_TYPE_LABEL_KEY: "research",
@@ -118,6 +127,19 @@ _ANTIGRAVITY_LABELS = {
             ),
             None,
             id="devin-reports-no-type",
+        ),
+        pytest.param(
+            _child(sub_agent_name="subagent", labels=_UNTYPED_LABELS),
+            None,
+            id="opencode-placeholder-is-not-a-type",
+        ),
+        pytest.param(
+            _child(
+                sub_agent_name="subagent",
+                labels={**_UNTYPED_LABELS, _CLAUDE_NATIVE_AGENT_TYPE_LABEL_KEY: "explore"},
+            ),
+            "explore",
+            id="opencode-type-reported-later",
         ),
         pytest.param(_child(sub_agent_name="  "), None, id="blank-name"),
         pytest.param(
@@ -157,3 +179,36 @@ def test_effective_model(
     assert summary.model == expected
     # A plain override is not a routing decision.
     assert summary.routed_model is None
+
+
+async def test_late_reported_type_replaces_a_placeholder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A start flagged as a placeholder hides the type until a later start reports it."""
+    published: list[str] = []
+
+    async def record_publish(parent_id: str, child_id: str, *args: Any, **kwargs: Any) -> None:
+        published.append(child_id)
+
+    async def no_activity(*args: Any, **kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(helpers, "_publish_session_created", record_publish)
+    monkeypatch.setattr("omnigent.server.subagent_activity.record_subagent_activity", no_activity)
+    store = SqlAlchemyConversationStore(f"sqlite:///{tmp_path / 'identity.db'}")
+    parent = store.create_conversation(kind="default", agent_id="0123456789abcdef" * 2)
+
+    def start(data: dict[str, Any]) -> Any:
+        body = SessionEventInput(
+            type="external_subagent_start",
+            data={"subagent_id": "ses_child", "description": "", "tool_use_id": "call_1", **data},
+        )
+        return helpers._persist_external_subagent_start(parent.id, parent, body, store)
+
+    child_id = await start({"agent_type": "subagent", "agent_type_reported": False})
+    assert _subagent_agent_type(store.get_conversation(child_id)) is None
+    assert await start({"agent_type": "explore"}) == child_id
+    assert _subagent_agent_type(store.get_conversation(child_id)) == "explore"
+    # A redelivered start changes nothing and does not republish.
+    assert await start({"agent_type": "explore"}) == child_id
+    assert published == [child_id, child_id]

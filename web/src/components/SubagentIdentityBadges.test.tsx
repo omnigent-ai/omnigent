@@ -1,3 +1,4 @@
+// Type and model badges shared by spawn cards, Started rows and the Agents rail.
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import { SubagentIdentityBadges, subagentIdentitySummary } from "./SubagentIdentityBadges";
@@ -33,7 +34,8 @@ describe("SubagentIdentityBadges", () => {
 });
 
 describe("subagentIdentitySummary", () => {
-  it("names vendor, type and short model, marking inheritance", () => {
+  // The composer tray leads with the vendor; the header's cases cover the rest.
+  it("leads with the vendor only when a type or model is known", () => {
     expect(
       subagentIdentitySummary({
         leading: "Claude Code",
@@ -42,16 +44,15 @@ describe("subagentIdentitySummary", () => {
         parentModel: "claude-opus-4-8",
       }),
     ).toBe("Claude Code · general-purpose · haiku");
-    expect(
-      subagentIdentitySummary({
-        agentType: null,
-        model: "gpt-5.4",
-        parentModel: "gpt-5.4",
-      }),
-    ).toBe("gpt-5.4 (inherited)");
+    expect(subagentIdentitySummary({ leading: "Codex", agentType: null, model: null })).toBeNull();
   });
 
-  it("returns null without a type or model, even with a vendor", () => {
-    expect(subagentIdentitySummary({ leading: "Codex", agentType: null, model: null })).toBeNull();
+  it("drops a type that repeats the sub-agent name shown before it", () => {
+    expect(
+      subagentIdentitySummary({ name: "Explore", agentType: "explore", model: "claude-haiku-4-5" }),
+    ).toBe("haiku");
+    expect(
+      subagentIdentitySummary({ name: "explore", agentType: "explore", model: null }),
+    ).toBeNull();
   });
 });

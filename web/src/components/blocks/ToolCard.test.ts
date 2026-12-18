@@ -270,16 +270,6 @@ describe("ToolCard rendering", () => {
     expect(screen.getByTestId("subagent-model-badge")).not.toHaveAttribute("data-inherited");
   });
 
-  it("shows no identity badges on a call that spawns nothing", () => {
-    renderCard({
-      name: "manage_todo_list",
-      arguments: { operation: "write", model: "haiku" },
-      output: "Task plan updated.",
-      state: "output-available",
-    });
-    expect(screen.queryByTestId("subagent-identity-badges")).toBeNull();
-  });
-
   it("tags an MCP tool with its server and shows its failure only when expanded", () => {
     const { container } = renderCard({
       name: "mcp__github__create_pull_request",

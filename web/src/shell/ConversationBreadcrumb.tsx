@@ -114,8 +114,8 @@ export function ConversationBreadcrumb({
     : null;
   const subAgentIdentity = isChildSession
     ? subagentIdentitySummary({
-        agentType:
-          subAgentType?.toLowerCase() === subAgentSegment?.toLowerCase() ? null : subAgentType,
+        name: subAgentSegment,
+        agentType: subAgentType,
         model: subAgentModel,
         parentModel,
       })
