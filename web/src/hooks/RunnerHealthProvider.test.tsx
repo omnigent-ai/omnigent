@@ -77,10 +77,9 @@ function RegisterProbe({ sessions }: { sessions: RunnerHealthInput[] }) {
   return null;
 }
 
-// Render inside a router (the provider reads the active conv from the
-// URL via `useLocation`) and the provider itself. `initialEntries`
-// drives which conversation is "active". The provider reads files again
-// through the query client, which rerenders keep.
+// Render inside a router (the provider reads the active conv from the URL)
+// and the provider itself; `initialEntries` picks the active conversation.
+// The wrapper supplies the provider's query client and survives `rerender`.
 function renderInProvider(ui: ReactNode, initialEntries: string[] = ["/"]) {
   const client = new QueryClient();
   return render(
