@@ -87,6 +87,8 @@ export class PullRequestMetadataClient {
   private readonly entries = new Map<string, CatalogEntry>();
   private readonly views = new Map<string, CatalogEntry>();
   private readonly effective = new Map<string, EffectiveReader>();
+  /** By session: the hosts it moved away from, whose late answers are refused. */
+  private readonly replacedHosts = new Map<string, Set<string>>();
   private readonly overlays = new Map<string, Overlay[]>();
   private readonly listeners = new Map<string, Set<() => void>>();
   private readonly pendingUpserts = new Set<string>();
@@ -344,6 +346,7 @@ export class PullRequestMetadataClient {
     this.entries.clear();
     this.views.clear();
     this.effective.clear();
+    this.replacedHosts.clear();
   }
 
   /** Sign-out: delete this viewer's kept entries and tell the other tabs. */
@@ -366,6 +369,8 @@ export class PullRequestMetadataClient {
    * one from a reader that isn't effective is refused.
    */
   private noteReader(reader: CatalogReader, repository: string, readAt: number): boolean {
+    // A host the session moved away from may still answer a call sent before the move.
+    if (this.replacedHosts.get(reader.sessionId)?.has(reader.hostId)) return false;
     const key = repositoryKey(reader, repository);
     const current = this.effective.get(key);
     // Each host stamps on its own clock, so another host's read_at says nothing about order:
@@ -375,6 +380,11 @@ export class PullRequestMetadataClient {
     if (current && !same && !hostChanged && readAt <= current.readAt) return false;
     if (!current || hostChanged || readAt > current.readAt) {
       this.effective.set(key, { login: reader.login, hostId: reader.hostId, readAt });
+      if (hostChanged) {
+        const replaced = this.replacedHosts.get(reader.sessionId) ?? new Set<string>();
+        replaced.add(current.hostId);
+        this.replacedHosts.set(reader.sessionId, replaced);
+      }
       if (current && !same) this.dropOthers(reader, repository, hostChanged);
     }
     return true;

@@ -225,6 +225,30 @@ describe("readers", () => {
     expect(title(client, ACTIVE)).toBeUndefined();
   });
 
+  it("refuses a late answer from the host a session moved away from", async () => {
+    const client = await tab(null);
+    client.recordRead(ACTIVE, URL, { readAt: 10, data: { title: "Old host" }, fields: ["title"] });
+    const moved = { ...ACTIVE, hostId: "host-2" };
+    client.recordRead(moved, URL, { readAt: 5, data: { title: "New host" }, fields: ["title"] });
+
+    // A call sent to the old host before the move answers after it, with any clock.
+    client.recordRead(ACTIVE, URL, {
+      readAt: 1_000_000,
+      data: { title: "Late" },
+      fields: ["title"],
+    });
+    const other = "https://github.com/example-org/other-repo/pull/8";
+    client.recordRead(ACTIVE, other, {
+      readAt: 1_000_000,
+      data: { title: "Late" },
+      fields: ["title"],
+    });
+
+    expect(title(client, moved)).toBe("New host");
+    expect(title(client, ACTIVE)).toBeUndefined();
+    expect(client.get({ pr: other, reader: ACTIVE })).toBeUndefined();
+  });
+
   it("refuses an answer about a pull request on another GitHub host than the reader's", async () => {
     const client = await tab(null);
     const enterprise = { ...ACTIVE, githubHost: "code.example.com" };
