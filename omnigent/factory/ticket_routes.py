@@ -357,7 +357,7 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
                         break
                 return progress
             finally:
-                factory.ticket_activity_hinted(project_id)
+                factory.ticket_activity_hinted(caller.project.id)
 
         return await asyncio.to_thread(clear)
 

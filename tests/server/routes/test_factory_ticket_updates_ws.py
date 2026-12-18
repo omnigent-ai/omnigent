@@ -416,7 +416,7 @@ def test_project_socket_checks_access_on_watch(
 
 
 @pytest.mark.usefixtures("factory_fast_rescan")
-@pytest.mark.parametrize("write", ["stage_move", "delete_all"])
+@pytest.mark.parametrize("write", ["stage_move", "delete_all", "delete_all_dashed"])
 def test_writes_no_ticket_listener_sees_still_reach_open_panels(
     board: Any, db_uri: str, write: str
 ) -> None:
@@ -450,7 +450,9 @@ def test_writes_no_ticket_listener_sees_still_reach_open_panels(
             assert moved["type"] == "ticket_activity"
             assert moved["position"] > initial["position"]
         else:
-            response = client.post(f"/v1/projects/{project}/tickets:delete-all", headers=AS_ALICE)
+            # Routes accept a dashed UUID; the hint must still match the canonical watch.
+            path = str(uuid.UUID(project)) if write == "delete_all_dashed" else project
+            response = client.post(f"/v1/projects/{path}/tickets:delete-all", headers=AS_ALICE)
             assert response.status_code == 200, response.text
             assert _next_ticket(socket, deadline=time.monotonic() + 5) == {
                 "type": "ticket_removed",
