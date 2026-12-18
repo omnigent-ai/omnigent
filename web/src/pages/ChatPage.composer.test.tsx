@@ -86,6 +86,7 @@ import {
   observeSandboxHostHealth,
   resetSandboxResumes,
   resumeSandbox,
+  useSandboxResumeStore,
 } from "@/store/sandboxResume";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
@@ -1049,6 +1050,9 @@ function PrewarmWakeListener({ sessionId }: { sessionId: string }) {
   return null;
 }
 
+/** The prewarm session's shared resume, so a joined wake can't pass for a fresh one. */
+const prewarmPhase = () => useSandboxResumeStore.getState().bySession.conv_prewarm?.phase;
+
 describe("Composer sandbox prewarm", () => {
   beforeEach(() => {
     clearSessionDrafts();
@@ -1084,15 +1088,18 @@ describe("Composer sandbox prewarm", () => {
     expect(textarea()).toHaveValue("An older prompt in this session");
     fireEvent.change(textarea(), { target: { value: "Hello" } });
     expect(retry).not.toHaveBeenCalled();
+    expect(prewarmPhase()).toBeUndefined();
 
     fireEvent.change(textarea(), { target: { value: "Hello!" } });
     expect(retry).toHaveBeenCalledExactlyOnceWith("conv_prewarm");
-    // Once that wake has ended, so a new one would ask the server again, further typing in
-    // the same draft doesn't.
+    expect(prewarmPhase()).toBe("requesting");
+    // More typing in this draft doesn't wake, even once the first wake has ended.
     await act(async () => {});
     act(() => observeSandboxHostHealth(new Map([["conv_prewarm", true]])));
+    expect(prewarmPhase()).toBeUndefined();
     fireEvent.change(textarea(), { target: { value: "Hello! Pick up the" } });
     expect(retry).toHaveBeenCalledTimes(1);
+    expect(prewarmPhase()).toBeUndefined();
     expect(textarea()).toHaveValue("Hello! Pick up the");
   });
 
@@ -1108,9 +1115,11 @@ describe("Composer sandbox prewarm", () => {
       fireEvent.change(textarea(), { target: { value } });
     }
     expect(retry).not.toHaveBeenCalled();
+    expect(prewarmPhase()).toBeUndefined();
 
     fireEvent.change(textarea(), { target: { value: "/compact the transcript" } });
     expect(retry).toHaveBeenCalledExactlyOnceWith("conv_prewarm");
+    expect(prewarmPhase()).toBe("requesting");
   });
 
   it("wakes for a browser-only command typed beside an attachment, which sends as a message", () => {
@@ -1126,6 +1135,7 @@ describe("Composer sandbox prewarm", () => {
     });
     fireEvent.change(textarea(), { target: { value: "/context" } });
     expect(retry).toHaveBeenCalledExactlyOnceWith("conv_prewarm");
+    expect(prewarmPhase()).toBe("requesting");
   });
 });
 
@@ -12095,10 +12105,12 @@ describe("Composer with the CodeMirror release flag on", () => {
     let editor = await editorReady();
     act(() => insertComposerText(composerTargetOf(editor)!, "Why?"));
     expect(retry).not.toHaveBeenCalled();
+    expect(prewarmPhase()).toBeUndefined();
 
     editor = await editorReady();
     act(() => insertComposerText(composerTargetOf(editor)!, " Make it bars"));
     expect(retry).toHaveBeenCalledExactlyOnceWith("conv_prewarm");
+    expect(prewarmPhase()).toBe("requesting");
   });
 
   it("renders the main composer on CodeMirror and sends a typed message", async () => {

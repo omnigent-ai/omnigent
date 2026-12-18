@@ -1458,8 +1458,10 @@ launch progress), 2 minutes pass after the answer with no launch progress, or
 the dot keeps spinning on a stage the server still reports. If the server
 reports the launch waiting on the user, the dot stops and Reconnect host
 returns with no toast. A wake keeps running after the user opens another
-session, where its time limit ends it without a toast. Back on the session, it
-ends as soon as the host reads online.
+session. There its time limit ends it without a toast, and a failed request
+shows no toast either: the session's Resume notice shows the failure with Retry
+when the user returns. Back on the session, a running wake ends as soon as the
+host reads online.
 Reloading during the wake keeps it spinning, with the stage (for example
 "Provisioning sandbox") in the chip's tooltip and in the chat. Reconnect host
 stays in the menu then, in case that stage never finishes.

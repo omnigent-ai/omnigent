@@ -126,6 +126,7 @@ describe("resumeSandbox", () => {
   });
 
   it("reports a failed request with Retry, which resumes again", async () => {
+    watch("s1");
     vi.mocked(retrySession).mockRejectedValueOnce(new Error("managed host wake timed out"));
     await resumeSandbox("s1");
     const message = "Couldn't resume the sandbox: managed host wake timed out";
@@ -149,6 +150,7 @@ describe("resumeSandbox", () => {
   });
 
   it("rejects for a surface with its own error once the shared resume fails, with one toast", async () => {
+    watch("s1");
     vi.mocked(retrySession).mockRejectedValueOnce(new Error("managed host wake timed out"));
     // The server's own words, for the surface's "Couldn't resume sandbox: …".
     await expect(resumeSandboxOrThrow("s1")).rejects.toThrow(/^managed host wake timed out$/);

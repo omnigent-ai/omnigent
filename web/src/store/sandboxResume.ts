@@ -94,9 +94,9 @@ function dispatch(sessionId: string, event: SandboxResumeEvent): void {
         : resumedAt,
   });
   syncTicker();
-  if (next?.phase === "failed" && previous?.phase !== "failed") {
-    // The failure also shows on the surface the user resumed from; the toast
-    // covers a resume started from ⌘K or a panel that has since closed.
+  // The toast covers a resume started from ⌘K or a closed panel. A session no view shows keeps
+  // its failure for its notice: a toast couldn't say which session it means.
+  if (next?.phase === "failed" && previous?.phase !== "failed" && watchers.has(sessionId)) {
     toast.error(next.message, {
       id: `sandbox-resume:${sessionId}`,
       action: { label: "Retry", onClick: () => void resumeSandbox(sessionId) },
