@@ -14,9 +14,9 @@ from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, ROUTER_SETTING
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore, factory_settings
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.server.auth import LEVEL_READ
-from omnigent.spaces.documents import ImmutableDocumentStore, StoreLimits
 from omnigent.stores.conversation_store import SIDE_CHAT_SOURCE_LABEL_KEY
 from omnigent.stores.space_store.local import LocalSpaceStore
+from tests._helpers.space_seed import published_space
 from tests._helpers.statements import recorded_statements
 from tests.server.routes.test_factory_identity_sessions import (
     ALICE,
@@ -31,28 +31,8 @@ from tests.server.test_project_access_provider import BOB
 pytestmark = pytest.mark.asyncio
 
 
-NO_SPACE = "0" * 32
-
-
-def _state(store: LocalSpaceStore, space_id: str) -> ImmutableDocumentStore:
-    return ImmutableDocumentStore(store.space_files(space_id), "code/state", limits=StoreLimits())
-
-
-def _space(
-    store: LocalSpaceStore,
-    name: str = "overview",
-    *,
-    owner: str = ALICE,
-    published: bool = True,
-    template: bool = False,
-) -> str:
-    space = store.create(owner, name)
-    state = _state(store, space.id)
-    if template:
-        state.create("settings", "current", {"mode": "template"}, "settings", owner)
-    if published:
-        state.create("publication", "current", {"revision_id": "r1"}, "publish", owner)
-    return space.id
+def _space(store: LocalSpaceStore, name: str = "overview") -> str:
+    return published_space(store, name, owner=ALICE)
 
 
 async def _lead_with_spaces(
@@ -111,8 +91,25 @@ async def test_the_lead_links_and_replaces_the_owners_published_space_and_the_ca
     first = _space(store)
     second = _space(store, "rebuilt overview")
     with _emitted_audit_rows() as rows:
-        failed, result = await _call(client, lead, "home_space_set", space_id=first)
+        with recorded_statements(db_uri) as statements:
+            failed, result = await _call(client, lead, "home_space_set", space_id=first)
         assert not failed, result
+
+        # The gateway's read of the calling session is the only one authorizing the Lead
+        # needs: its conversation, metadata and label reads are each counted once, and the
+        # project is read by the gateway gate, the call's caller and the locked write.
+        def reads(pattern: str) -> int:
+            return sum(1 for sql in statements if re.search(pattern, sql))
+
+        row = (
+            r"FROM conversations\s+WHERE conversations.workspace_id = \? AND conversations.id = \?"
+        )
+        assert reads(row) == 4, statements
+        assert reads(r"FROM omnigent_conversation_metadata") == 6
+        assert reads(r"FROM conversation_labels") == 6
+        assert reads(r"\bFROM projects\b") == 3
+        # One read of the owner's account serves registration and validity.
+        assert reads(r"users\.created_at.*users\.deleted_at") == 1
         assert result == {
             "object": "project.home_space",
             "home_space_id": first,
@@ -135,32 +132,6 @@ async def test_the_lead_links_and_replaces_the_owners_published_space_and_the_ca
         (second, first),
     ]
     assert {a["source_session_id"] for a in audited} == {lead[ORCHESTRATION_SOURCE_HEADER]}
-
-
-async def test_the_call_reads_the_project_once_before_the_locked_write(
-    client_for: Any,  # noqa: F811
-    db_uri: str,
-    tmp_path: Path,
-) -> None:
-    """Three project reads, no more: the gateway's session gate, the call's caller and the
-    settings write under its lock. Authorizing the Lead reuses the caller's project."""
-    client, _, lead, store = await _lead_with_spaces(client_for, db_uri, tmp_path)
-    space = _space(store)
-    with recorded_statements(db_uri) as statements:
-        failed, result = await _call(client, lead, "home_space_set", space_id=space)
-    assert not failed, result
-    reads = [sql for sql in statements if re.search(r"\bFROM projects\b", sql)]
-    assert len(reads) == 3, reads
-    # One read of the owner's account serves registration and validity; the write's own
-    # validation under the lock is a different statement.
-    accounts = [
-        sql
-        for sql in statements
-        if sql.lstrip().startswith("SELECT")
-        and "users.created_at" in sql
-        and "users.deleted_at" in sql
-    ]
-    assert len(accounts) == 1, accounts
 
 
 async def test_only_the_leads_own_session_may_call(

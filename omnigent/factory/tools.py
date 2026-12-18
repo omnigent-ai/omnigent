@@ -523,6 +523,8 @@ async def _set_home_space(call: _Call, arguments: BaseModel) -> dict[str, Any]:
             lead_only=True,
             # The call's caller loaded this project and checked it active.
             project=call.caller.project,
+            # The gateway read the session with all its labels.
+            conversation=call.conversation,
         )
         state = request.app.state
         spaces_on = bool(getattr(state, "spaces_available", lambda: False)())

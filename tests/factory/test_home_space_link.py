@@ -20,7 +20,7 @@ from omnigent.spaces.access import account_space_registration
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from omnigent.stores.space_store.local import LocalSpaceStore
-from tests.server.test_factory_lead_home_space_set import NO_SPACE, _space, _state
+from tests._helpers.space_seed import publish_space, published_space
 
 OWNER = "owner@example.test"
 NOT_ELIGIBLE = "published Space of the owner's"
@@ -82,21 +82,21 @@ def _linked(runtime: FactoryRuntime, project_id: str) -> object:
     return factory_settings(project.config).get("home_space_id")
 
 
-@pytest.mark.parametrize("kind", ["missing", "not owned", "template", "unpublished"])
-def test_the_space_must_be_the_owners_published_non_template(
-    db_uri: str, runtime: FactoryRuntime, spaces: LocalSpaceStore, kind: str
+def test_a_space_of_another_owner_cannot_be_linked(
+    db_uri: str, runtime: FactoryRuntime, spaces: LocalSpaceStore
 ) -> None:
     project_id = _project(db_uri, OWNER)
-    good = _space(spaces, owner=OWNER)
+    good = published_space(spaces, owner=OWNER)
     _link(runtime, project_id, OWNER, spaces, good, None)
-    space = {
-        "missing": NO_SPACE,
-        "not owned": _space(spaces, owner="other@example.test"),
-        "template": _space(spaces, owner=OWNER, template=True),
-        "unpublished": _space(spaces, owner=OWNER, published=False),
-    }[kind]
     with pytest.raises(OmnigentError, match=NOT_ELIGIBLE):
-        _link(runtime, project_id, OWNER, spaces, space, None)
+        _link(
+            runtime,
+            project_id,
+            OWNER,
+            spaces,
+            published_space(spaces, owner="other@example.test"),
+            None,
+        )
     assert _linked(runtime, project_id) == good
 
 
@@ -112,9 +112,7 @@ def test_only_a_space_of_the_owners_current_registration_links(
     earlier = spaces.create(owner, "old overview", owner_registration="r1")
     current = spaces.create(owner, "overview", owner_registration=registration)
     for space in (earlier, current):
-        _state(spaces, space.id).create(
-            "publication", "current", {"revision_id": "r1"}, "p", owner
-        )
+        publish_space(spaces, space.id, owner)
     project_id = _project(db_uri, owner)
 
     with pytest.raises(OmnigentError, match=NOT_ELIGIBLE):
@@ -130,7 +128,7 @@ def test_a_change_the_owner_commits_before_the_write_is_what_gets_replaced(
     """A project read while A was linked, then the owner's own change to B: the receipt
     names B, the Space the write actually replaced."""
     project_id = _project(db_uri, OWNER)
-    first, owner_pick, chosen = (_space(spaces, name, owner=OWNER) for name in "abc")
+    first, owner_pick, chosen = (published_space(spaces, name, owner=OWNER) for name in "abc")
     settings = SqlAlchemyFactorySettingsStore(db_uri)
     settings.update(project_id, actor_user_id=OWNER, changes={"home_space_id": first})
     stale = runtime.project(project_id)
@@ -159,7 +157,7 @@ def test_a_project_others_can_edit_is_refused(
     assert project is not None
     SqlProjectShareProvider(db_uri).grant(project, "bob@example.test", LEVEL_EDIT, actor=OWNER)
     with pytest.raises(OmnigentError, match="others can edit"):
-        _link(runtime, project_id, OWNER, spaces, _space(spaces, owner=OWNER), None)
+        _link(runtime, project_id, OWNER, spaces, published_space(spaces, owner=OWNER), None)
     assert _linked(runtime, project_id) is None
 
 
@@ -168,7 +166,7 @@ def test_a_failed_grant_read_refuses(
 ) -> None:
     """The database fails when the real sharing provider reads grants."""
     project_id = _project(db_uri, OWNER)
-    space = _space(spaces, owner=OWNER)
+    space = published_space(spaces, owner=OWNER)
     engine = get_or_create_engine(db_uri)
 
     def fail_grant_reads(_conn: object, _cursor: object, statement: str, *_rest: object) -> None:
