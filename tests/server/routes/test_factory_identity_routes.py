@@ -435,32 +435,80 @@ def _launch_edits() -> list[dict[str, Any]]:
     return [{"session_overrides": {key: value}} for key, (value, _) in LAUNCH_OVERRIDES.items()]
 
 
+@pytest.mark.parametrize(
+    ("as_router", "replace_router", "as_child"),
+    [(False, False, False), (True, False, False), (True, True, False), (True, False, True)],
+    ids=["non-lead-agent", "lead-agent", "replaced-lead-agent", "lead-child-worker"],
+)
 async def test_managers_in_person_edit_the_lead_router_and_reviewer(
-    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+    board: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    as_router: bool,
+    replace_router: bool,
+    as_child: bool,
 ) -> None:
-    client, _, project_id = board
+    client, app, project_id = board
     assert set(MANAGER_OVERRIDES) == SESSION_OVERRIDE_KEYS - OWNER_ONLY_OVERRIDE_KEYS
     assert set(LAUNCH_OVERRIDES) <= OWNER_ONLY_OVERRIDE_KEYS
     _share(db_uri, project_id, LEVEL_MANAGE)
     agent = _from_agent(db_uri, ALICE)
-    # Agent-made, so without the protection an agent could edit them too.
-    router, reviewer, plain = [
+    router, plain = [
         (await client.post(_url(project_id), json={"name": name}, headers=agent)).json()["id"]
-        for name in ("Router", "Reviewer", "Plain")
+        for name in ("Router", "Plain")
     ]
+    reviewer = await _create(client, project_id, "Reviewer")
     chosen = await client.put(
         _router_url(project_id), json={"identity_id": router}, headers=AS_ALICE
     )
     assert chosen.status_code == 200, chosen.text
     _choose_reviewer(db_uri, project_id, reviewer, monkeypatch)
+    if as_router:
+        source_id = agent[ORCHESTRATION_SOURCE_HEADER]
+        conversations = SqlAlchemyConversationStore(db_uri)
+        conversations.set_conversation_project(source_id, project_id)
+        conversations.set_labels(source_id, {PROJECT_IDENTITY_LABEL_KEY: router})
+        assert SqlAlchemyProjectIdentityStore(db_uri).set_active_session(
+            project_id, router, source_id
+        )
+        if as_child:
+            agent = _agent_in(db_uri, project_id, parent_session_id=source_id)
+            child_id = agent[ORCHESTRATION_SOURCE_HEADER]
+            conversations.set_labels(child_id, {PROJECT_IDENTITY_LABEL_KEY: plain})
+            assert app.state.factory.identities.set_active_session(project_id, plain, child_id)
+    if replace_router:
+        store = app.state.factory.identities
+        update_identity = store.update_identity
+        replacement = _from_agent(db_uri, ALICE)[ORCHESTRATION_SOURCE_HEADER]
 
-    for identity_id in (LEAD, router, reviewer):
+        def replace_before_write(*args: Any, **kwargs: Any) -> Any:
+            # Replace the router after route authorization but before the store locks.
+            assert store.set_active_session(project_id, router, replacement)
+            try:
+                return update_identity(*args, **kwargs)
+            finally:
+                assert store.set_active_session(project_id, router, source_id)
+
+        monkeypatch.setattr(store, "update_identity", replace_before_write)
+
+    for identity_id in (reviewer, LEAD, router):
         for edit in _edits(f"Renamed {identity_id[:8]}"):
-            refused = await client.patch(
+            edited = await client.patch(
                 _url(project_id, f"/{identity_id}"), json=edit, headers=agent
             )
-            assert refused.status_code == 403, (identity_id, edit, refused.text)
-            assert "in person" in refused.text
+            expected = 403
+            if (
+                as_router
+                and not replace_router
+                and not as_child
+                and ("name" in edit or "instructions" in edit)
+            ):
+                expected = 400 if identity_id == LEAD and "name" in edit else 200
+            assert edited.status_code == expected, (identity_id, edit, edited.text)
+            if expected == 403:
+                assert "Only a Manager in person can edit" in edited.text
+            elif expected == 200:
+                assert all(edited.json()[key] == value for key, value in edit.items())
             managed = await client.patch(
                 _url(project_id, f"/{identity_id}"), json=edit, headers=AS_BOB
             )
@@ -476,6 +524,11 @@ async def test_managers_in_person_edit_the_lead_router_and_reviewer(
                 _url(project_id, f"/{identity_id}"), json=edit, headers=AS_ALICE
             )
             assert owned.status_code == 200, (identity_id, edit, owned.text)
+        for edit in ({"agent_id": None}, {"session_overrides": {"permission_mode": "plan"}}):
+            refused = await client.patch(
+                _url(project_id, f"/{identity_id}"), json=edit, headers=agent
+            )
+            assert refused.status_code == 403, refused.text
 
     # Any other identity keeps the usual levels: a Manager and an agent edit its name and
     # instructions, and owner-only overrides stay the owner's.
@@ -510,6 +563,44 @@ async def test_managers_in_person_edit_the_lead_router_and_reviewer(
     assert refused.status_code == 403, refused.text
     deleted = await client.delete(_url(project_id, f"/{plain}"), headers=AS_BOB)
     assert deleted.status_code == 200, deleted.text
+    if as_child:
+        # Removing the worker's role also removes its authority to edit other roles.
+        refused = await client.patch(
+            _url(project_id, f"/{reviewer}"), json={"instructions": "Again."}, headers=agent
+        )
+        assert refused.status_code == 403, refused.text
+        assert "source role binding is no longer current" in refused.text
+
+
+async def test_a_role_from_another_project_keeps_its_home_binding(board: Any, db_uri: str) -> None:
+    # A role filed in its own project edits another board it may edit, checked against the
+    # binding in its home project, and loses that once its home role moves on.
+    client, app, target = board
+    home = await _project(client, db_uri)
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        target, actor_user_id=ALICE, changes={"board_readers": [home]}
+    )
+    worker = await _create(client, home, "Worker")
+    plain = await _create(client, target, "Plain")
+    agent = _agent_in(db_uri, home)
+    source_id = agent[ORCHESTRATION_SOURCE_HEADER]
+    SqlAlchemyConversationStore(db_uri).set_labels(source_id, {PROJECT_IDENTITY_LABEL_KEY: worker})
+    identities = app.state.factory.identities
+    assert identities.set_active_session(home, worker, source_id)
+
+    edited = await client.patch(
+        _url(target, f"/{plain}"), json={"instructions": "From a neighbour."}, headers=agent
+    )
+    assert edited.status_code == 200, edited.text
+    assert edited.json()["instructions"] == "From a neighbour."
+
+    replacement = _agent_in(db_uri, home)[ORCHESTRATION_SOURCE_HEADER]
+    assert identities.set_active_session(home, worker, replacement)
+    refused = await client.patch(
+        _url(target, f"/{plain}"), json={"instructions": "Stale."}, headers=agent
+    )
+    assert refused.status_code == 403, refused.text
+    assert "source role binding is no longer current" in refused.text
 
 
 async def test_retired_identities_start_no_sessions_and_the_router_has_a_default(

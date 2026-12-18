@@ -1088,6 +1088,7 @@ class SqlAlchemyProjectIdentityStore:
         *,
         actor_user_id: str | None,
         by_agent: bool = False,
+        caller_session_id: str | None = None,
         name: str | None = None,
         instructions: str | None = None,
         session_overrides: Mapping[str, Any] | None = None,
@@ -1097,6 +1098,7 @@ class SqlAlchemyProjectIdentityStore:
         """Change the given fields; replace the editable session override overlay.
 
         Managers in person edit protected identities: the Lead, router and Reviewer.
+        The verified current router may also edit their names and instructions.
         An agent (*by_agent*) may edit any unprotected identity, whoever created it,
         but never its owner-only overrides. Omitted owner-only keys are preserved
         unless the owner edits in person. The Lead keeps its name.
@@ -1142,9 +1144,30 @@ class SqlAlchemyProjectIdentityStore:
                     router, "the identity that receives the project's routed events"
                 )
             if by_agent and (role := protected.get(row.id)) is not None:
-                raise OmnigentError(
-                    f"Only a Manager in person can edit {role}", code=ErrorCode.FORBIDDEN
-                )
+                router_text_edit = False
+                if (
+                    caller_session_id is not None
+                    and router is not None
+                    and agent_id is UNCHANGED_AGENT
+                    and session_overrides is None
+                ):
+                    active_session_id = session.scalar(
+                        select(SqlProjectIdentity.active_session_id)
+                        .where(
+                            SqlProjectIdentity.workspace_id == key[0],
+                            SqlProjectIdentity.project_id == key[1],
+                            SqlProjectIdentity.id == router,
+                        )
+                        .with_for_update()
+                    )
+                    router_text_edit = (
+                        active_session_id is not None
+                        and active_session_id == self._session_ids.to_stored(caller_session_id)
+                    )
+                if not router_text_edit:
+                    raise OmnigentError(
+                        f"Only a Manager in person can edit {role}", code=ErrorCode.FORBIDDEN
+                    )
             if stored_name is not None and stored_name != row.name:
                 if row.id == LEAD_IDENTITY_UUID:
                     raise _invalid("the Lead can't be renamed")

@@ -8,8 +8,9 @@ identity's agent; everyone else sees only which of them are set.
 A Manager in person edits protected identities (the Lead, and the chosen router
 and reviewers), deletes, retires and restores identities, and chooses the router
 and reviewers.
-An agent acts at its user's level, may edit only unprotected identities an agent
-created, and never sets owner-only overrides.
+An agent acts at its own principal's level and never sets owner-only overrides.
+The current router may edit protected identities' names and instructions; other
+agents may edit only unprotected identities, whoever created them.
 
 Each function takes a caller that has passed the Factory gate, and re-checks the
 level it needs, so routes and tools share one set of rules.
@@ -29,7 +30,7 @@ from omnigent.db.db_models import current_workspace_id
 from omnigent.db.utils import now_epoch
 from omnigent.entities import Agent, Project
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.access import LEVEL_NAMES, FactoryCaller, not_found
+from omnigent.factory.access import LEVEL_NAMES, FactoryCaller, agent_caller, not_found
 from omnigent.factory.agent_rules import (
     find_agent,
     require_spec_keeps_approval,
@@ -689,10 +690,20 @@ def update_identity(
     agent_id: object = UNCHANGED_AGENT,
 ) -> dict[str, Any]:
     """Rename an identity or change its instructions or overrides (Manager or more;
-    a person for protected identities, the owner for credential-bearing overrides).
+    a person or current router for protected text, the owner for credential overrides).
 
     A rename keeps the identity's id, so whatever refers to it by id follows.
     """
+    if caller.source_session_id is not None:
+        caller = agent_caller(
+            factory,
+            caller.project,
+            caller.source_session_id,
+            caller.user_id,
+            caller.level_cap,
+            require_current_role=True,
+            credential_owner=caller.principal_id,
+        )
     _require_level(caller, LEVEL_MANAGE, "Editing an identity")
     factory.require_coordination(caller.source_session_id, "Editing identities")
     current: ProjectIdentity | None = None
@@ -737,6 +748,7 @@ def update_identity(
         identity_id,
         actor_user_id=caller.principal_id,
         by_agent=caller.source_session_id is not None,
+        caller_session_id=caller.source_session_id,
         agent_id=agent_id,
         name=name,
         instructions=instructions,
