@@ -129,6 +129,41 @@ def test_discover_lone_candidate_only_when_no_cwd_recorded(tmp_path: Path) -> No
     assert f._discover_session_id(db, "/whatever", 1000.0) == "S_nocwd"
 
 
+def test_discover_examines_a_bounded_number_of_sessions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = str(tmp_path)
+    db = tmp_path / "state.db"
+    with sqlite3.connect(db) as con:
+        con.executescript(_SCHEMA)
+        con.executemany(
+            "INSERT INTO sessions(id, source, cwd, started_at) VALUES (?, 'cli', ?, ?)",
+            [
+                ("mine", workspace, 1000.0),
+                ("other_1", "/other", 1001.0),
+                ("other_2", "/other", 1002.0),
+            ],
+        )
+    monkeypatch.setattr(f, "_DISCOVERY_SCAN_LIMIT", 3)
+    assert f._discover_session_id(db, workspace, 999.0) == "mine"
+    monkeypatch.setattr(f, "_DISCOVERY_SCAN_LIMIT", 2)
+    assert f._discover_session_id(db, workspace, 999.0) is None
+
+    monkeypatch.setattr(f, "_DISCOVERY_SCAN_LIMIT", 1)
+    lone_db = tmp_path / "lone.db"
+    with sqlite3.connect(lone_db) as con:
+        con.executescript(_SCHEMA)
+        con.execute("INSERT INTO sessions(id, source, started_at) VALUES ('chat', 'cli', 1001.0)")
+        con.execute(
+            "INSERT INTO messages(session_id, role, content) VALUES ('chat', 'user', 'hi')"
+        )
+    assert f._discover_session_id(lone_db, workspace, 999.0, require_messages=True) == "chat"
+    # Past the budget a lone populated row may not be the only candidate.
+    with sqlite3.connect(lone_db) as con:
+        con.execute("INSERT INTO sessions(id, source, started_at) VALUES ('older', 'cli', 1000.0)")
+    assert f._discover_session_id(lone_db, workspace, 999.0, require_messages=True) is None
+
+
 def test_discover_skips_excluded_session(tmp_path: Path) -> None:
     workspace = str(tmp_path)
     db = tmp_path / "state.db"

@@ -91,6 +91,10 @@ _SUPERVISOR_HEALTHY_UPTIME_S = 60.0
 #: Hermes writing the ``sessions`` row once the TUI initializes.
 _DISCOVERY_SKEW_S = 10.0
 
+#: Newest ``sessions`` rows examined per discovery poll. A lone-candidate guess
+#: needs every row, so it is skipped when this budget is exhausted.
+_DISCOVERY_SCAN_LIMIT = 1000
+
 _STATE_FILE = "hermes_forwarder.json"
 
 #: Event type for a one-shot reasoning (thinking) mirror, matching the
@@ -451,30 +455,31 @@ def _discover_session_id(
     # session started after this terminal launched is this terminal's session).
     columns = _table_columns(con, "sessions")
     cwd_column = "cwd" if "cwd" in columns else "NULL"
-    root_filter = (
-        " AND parent_session_id IS NULL"
-        if require_messages and "parent_session_id" in columns
-        else ""
-    )
-    message_filter = (
-        " AND EXISTS (SELECT 1 FROM messages WHERE session_id = sessions.id)"
+    parent_column = "parent_session_id" if "parent_session_id" in columns else "NULL"
+    has_messages = (
+        "EXISTS (SELECT 1 FROM messages WHERE session_id = sessions.id)"
         if require_messages
-        else ""
+        else "1"
     )
     try:
         rows = con.execute(
-            f"SELECT id, {cwd_column} FROM sessions WHERE started_at >= ?"
-            f"{root_filter}{message_filter}"
-            " ORDER BY started_at DESC",
-            (floor_s,),
+            f"SELECT id, {cwd_column}, {parent_column}, {has_messages} FROM sessions"
+            " WHERE started_at >= ? ORDER BY started_at DESC LIMIT ?",
+            (floor_s, _DISCOVERY_SCAN_LIMIT + 1),
         ).fetchall()
     except sqlite3.Error as exc:
         _warn_sqlite_once("session discovery", exc)
         return None
     finally:
         con.close()
+    truncated = len(rows) > _DISCOVERY_SCAN_LIMIT
     candidates = [
-        (sid, cwd) for sid, cwd in rows if isinstance(sid, str) and sid and sid not in excluded
+        (sid, cwd)
+        for sid, cwd, parent, populated in rows[:_DISCOVERY_SCAN_LIMIT]
+        if isinstance(sid, str)
+        and sid
+        and sid not in excluded
+        and (not require_messages or (parent is None and populated))
     ]
     # Reliable case: a row whose cwd matches the workspace. Newest (rows are
     # already started_at DESC) wins.
@@ -485,7 +490,7 @@ def _discover_session_id(
     # builds / unusual backends): bind a lone candidate. We never bind a row whose
     # cwd is a *different* real dir — unlike cursor's md5-hashed dirs, Hermes
     # stores the plain path, so a cwd mismatch is a genuine "not my session".
-    if all(not (isinstance(cwd, str) and cwd) for _sid, cwd in candidates):
+    if not truncated and all(not (isinstance(cwd, str) and cwd) for _sid, cwd in candidates):
         if len(candidates) == 1:
             return candidates[0][0]
     return None
