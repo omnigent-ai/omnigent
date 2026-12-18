@@ -46,7 +46,12 @@ from omnigent.factory.identity_store import (
     ProjectIdentity,
     reviewer_settings,
 )
-from omnigent.factory.notifications import FactoryNotifications, TurnActor, turn_level
+from omnigent.factory.notifications import (
+    FactoryNotifications,
+    TurnActor,
+    delivery_id,
+    turn_level,
+)
 from omnigent.factory.responder import (
     ASKER,
     ASSIGNEE,
@@ -1674,17 +1679,26 @@ async def test_listed_reviewers_are_left_out_of_the_worker_relay(board: _Board) 
     assert handoffs == [(reviewing, "ticket_update"), (also_listed, "ticket_update")]
     # The third reviewer isn't running, so the move stays pending and reaches it once it starts.
     assert board.states(project, ticket, "updated")[-1] == NOTIFICATION_PENDING
-    # A held move whose ticket leaves review first settles with no late or repeated handoff.
+    # A held move whose ticket leaves review gives the late reviewer nothing, even from a
+    # fresh notifier that never saw the earlier handoffs.
     finished = board.ticket(project, worker)
     tickets.update_ticket(board.factory, board.agent(project, worker), finished, stage_id="review")
     await board.worker.run_pass()
     assert board.sent.to()[2:] == [reviewing, also_listed]
     tickets.update_ticket(board.factory, board.agent(project, worker), finished, stage_id="done")
+    board.worker = FactoryNotifications(
+        board.factory, board.sent, elect_scanner=lambda: True, batch_writes_enabled=lambda: True
+    )
     late = board.session(project, third)
     await board.worker.run_pass()
-    assert board.sent.to()[4:] == [late]
+    # Repeats carry the stable ids already delivered, which the real delivery deduplicates.
+    delivered = {(turn.session_id, turn.stable_id) for turn in board.sent.turns}
+    assert len(delivered) == 5 and [turn for turn in delivered if turn[0] == late] == [
+        (late, delivery_id(board.factory.tickets.list_events(project.id, ticket).items[-1], late))
+    ]
     assert board.states(project, ticket, "updated")[-1] == NOTIFICATION_QUEUED
     assert board.states(project, finished, "updated")[0] == NOTIFICATION_QUEUED
+    before = len(board.sent.turns)
     # A worker's comment goes to the first reviewer. The second reviewer's goes to the worker
     # as another reviewer's, never to the first reviewer.
     board.comment(project, ticket, "Ready: commit abc1234.", by=worker)
@@ -1700,11 +1714,11 @@ async def test_listed_reviewers_are_left_out_of_the_worker_relay(board: _Board) 
     # though the other reviewer commented last.
     board.comment(project, ticket, "One blocking finding.", by=reviewing)
     await board.worker.run_pass()
-    relayed, opinion, replied = board.sent.turns[5:]
+    relayed, opinion, replied = board.sent.turns[before:]
     assert relayed.session_id == reviewing and "Ready: commit abc1234." in relayed.text
     assert opinion.session_id == worker and "another reviewer, commented" in opinion.text
     assert replied.session_id == worker and "One blocking finding." in replied.text
-    assert board.sent.to().count(also_listed) == 2
+    assert opinion.session_id != also_listed and also_listed not in board.sent.to()[before:]
 
 
 _RE_REVIEW = "Re-review what it points to and post your findings."
@@ -1828,6 +1842,8 @@ async def test_review_relays_ask_for_action_only_when_there_is_some(
         ("worker", "I will review this patch myself.", "info"),
         ("worker", "The failure happens when you review this output.", "info"),
         ("worker", "The failure happens when you review it again.", "info"),
+        ("the_reviewer", "Blocking: none. LGTM.", "info"),
+        ("the_reviewer", "Blocking: none. One blocking finding: the retry loops.", "address"),
     ],
 )
 def test_relay_ask_reads_the_request_in_a_comment(author: str, text: str, ask: str) -> None:

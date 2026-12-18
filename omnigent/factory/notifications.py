@@ -1877,22 +1877,15 @@ class FactoryNotifications:
             if first is None:
                 # The move waits for the first reviewer; the others get it in the same pass.
                 return _Plan([[]], automatic="ticket_update")
-            others = self._reviewer_sessions(project, reviewer_ids[1:], load_roles)
+            # Once the ticket has left review, only the first reviewer gets the move.
+            extras = reviewer_ids[1:] if ticket.stage_id == stage.id else []
+            others = self._reviewer_sessions(project, extras, load_roles) if extras else {}
             deliveries = [
                 _Delivery(session, review_turn(ticket, stage.name))
                 for session in (first, *others.values())
                 if session.id != author
             ]
-            held = [
-                delivery
-                for delivery in deliveries
-                if delivery_id(event, delivery.session.id) in self._held_deliveries
-            ]
-            if held and ticket.stage_id != stage.id:
-                # The ticket left review while the move was held: settle with no new handoff.
-                return _Plan([held], automatic="ticket_update")
             # A listed reviewer role not running yet keeps the move pending until it starts.
-            extras = reviewer_ids[1:]
             waiting = bool(extras) and len(others) < len(
                 [identity_id for identity_id in extras if identity_id in load_roles()]
             )
@@ -1936,7 +1929,7 @@ class FactoryNotifications:
         assignee = _assigned_identity_id(ticket)
         mentions = mentioned_roles(text, names)
         if kind == "co_reviewer" and router_id in mentions:
-            # As on main, another reviewer's mention of the router goes to the router's digest.
+            # Another reviewer's mention of the router goes to the router's digest.
             return NOTIFICATION_DIGEST_PENDING
         ask = relay_ask(
             text,

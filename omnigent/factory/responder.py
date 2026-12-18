@@ -302,7 +302,10 @@ _REVIEW_ASK = re.compile(
     re.IGNORECASE,
 )
 _NOT_BLOCKING = re.compile(
-    r"\b(?:no|non|not|zero|nothing|without)[\s-]+(?:\w+\s+)?(?:blocking|blocked|blockers?)\b",
+    r"\b(?:no|non|not|zero|nothing|without)[\s-]+(?:\w+\s+)?(?:blocking|blocked|blockers?)\b"
+    # An empty blocker summary: "Blocking: none.", "Blockers - n/a".
+    r"|\b(?:blocking|blockers?)(?:\s+issues?)?\s*[:=\-\u2013\u2014]?\s*(?:none|nothing|n/a|0)"
+    r"(?![\w/])",
     re.IGNORECASE,
 )
 _CHANGE_ASK = re.compile(
@@ -323,10 +326,11 @@ _FILLER = re.compile(
 
 
 def _is_acknowledgement_only(text: str) -> bool:
-    """True when *text* holds an approval or thanks and nothing else a reader must act on."""
-    if not _ACKNOWLEDGEMENT.search(text):
+    """True when *text* holds an approval, thanks or empty blocker summary and nothing else."""
+    if not _ACKNOWLEDGEMENT.search(text) and not _NOT_BLOCKING.search(text):
         return False
-    return not re.search(r"[\w?]", _FILLER.sub(" ", _ACKNOWLEDGEMENT.sub(" ", text)))
+    cleared = _NOT_BLOCKING.sub(" ", _ACKNOWLEDGEMENT.sub(" ", text))
+    return not re.search(r"[\w?]", _FILLER.sub(" ", cleared))
 
 
 def _asks_for_review(text: str) -> bool:
