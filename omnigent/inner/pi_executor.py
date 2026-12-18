@@ -64,7 +64,12 @@ from omnigent.harnesses.pi_native.credentials import (
     _is_databricks_ai_gateway_url,
     global_pi_agent_dir,
 )
-from omnigent.inner._proc import kill_tree, spawn_kwargs
+from omnigent.inner._proc import (
+    kill_tree,
+    pipe_supervised_command,
+    remember_process_group,
+    spawn_kwargs,
+)
 from omnigent.inner.agent_env import clean_agent_env
 from omnigent.inner.native_attachments import parse_data_uri
 from omnigent.inner.pi_settings import PI_CONTEXT_FILE_NAMES
@@ -178,7 +183,12 @@ CodexEvent: TypeAlias = dict[str, Any]  # type: ignore[explicit-any]
 
 
 async def _fetch_shell_command_token(command: str, *, timeout_s: float | None = None) -> str:
-    """Resolve a token with a deadline, without exposing helper output on failure."""
+    """Resolve a token with a deadline, without exposing helper output on failure.
+
+    Runs ``command`` through ``sh -c`` on POSIX and the Windows default shell
+    (``cmd.exe`` / ``%COMSPEC%``) on Windows, so Windows commands must use
+    Windows-compatible shell syntax.
+    """
     if timeout_s is None:
         timeout_s = _GATEWAY_AUTH_TIMEOUT_S
     if IS_WINDOWS:
@@ -190,13 +200,12 @@ async def _fetch_shell_command_token(command: str, *, timeout_s: float | None = 
         )
     else:
         process = await asyncio.create_subprocess_exec(
-            "sh",
-            "-c",
-            command,
+            *pipe_supervised_command("sh", "-c", command),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
             **spawn_kwargs(),
         )
+    remember_process_group(process)
     try:
         try:
             stdout, _ = await asyncio.wait_for(process.communicate(), timeout_s)
@@ -2236,7 +2245,9 @@ class PiExecutor(Executor):
             e.g.
             ``"databricks auth token --host https://example.databricks.com ..."``
             or ``"printf %s sk-..."``. Set from
-            ``HARNESS_PI_GATEWAY_AUTH_COMMAND``.
+            ``HARNESS_PI_GATEWAY_AUTH_COMMAND``. Executed via ``sh -c`` on
+            POSIX and the Windows default shell on Windows, so Windows
+            commands must use Windows-compatible shell syntax.
         :param gateway_auth_refresh_interval_ms: Token cache lifetime in milliseconds;
             defaults to 15 minutes. Zero resolves credentials on every request.
         :param retry_policy: The spec's ``llm.retry`` budget. Threads

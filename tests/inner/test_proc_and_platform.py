@@ -8,6 +8,7 @@ file runs on both Linux CI and a Windows box.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import os
 import signal
@@ -1096,7 +1097,7 @@ def test_process_age_ms_is_none_when_the_process_is_unreadable(
 
 
 @pytest.mark.asyncio
-async def test_pi_gateway_auth_helper_runs_and_kills_tree_cross_platform() -> None:
+async def test_pi_gateway_auth_helper_runs_and_kills_tree_cross_platform(tmp_path: Path) -> None:
     """Pi's gateway auth helper runs under the platform shell and reaps its tree on timeout."""
     from omnigent.inner import pi_executor
 
@@ -1114,10 +1115,19 @@ async def test_pi_gateway_auth_helper_runs_and_kills_tree_cross_platform() -> No
     with pytest.raises(OSError, match="empty token"):
         await pi_executor._fetch_shell_command_token(f"{py} -c \"print('   ')\"")
 
+    pid_file = tmp_path / "grandchild.pid"
+    started = time.monotonic()
     with pytest.raises(OSError, match="timed out"):
         await pi_executor._fetch_shell_command_token(
-            f'{py} -c "import subprocess, sys, time; '
-            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+            f'{py} -c "import pathlib, subprocess, sys, time; '
+            "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+            f"pathlib.Path(r'{pid_file}').write_text(str(p.pid), encoding='utf-8'); "
             'time.sleep(30)"',
-            timeout_s=0.3,
+            timeout_s=1.5,
         )
+    assert time.monotonic() - started < 10.0
+    grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    deadline = time.monotonic() + 2.0
+    while _proc.process_alive(grandchild_pid) and time.monotonic() < deadline:
+        await asyncio.sleep(0.05)
+    assert not _proc.process_alive(grandchild_pid)
