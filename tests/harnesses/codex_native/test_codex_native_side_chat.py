@@ -1272,8 +1272,22 @@ async def test_resume_side_chat_cannot_recover_without_new_provider(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "has-parent-reference",
+        "legacy-no-reference",
+        "missing-local-boundary",
+        "no-local-rollout",
+        "wrong-thread",
+        "invalid-local-json",
+        "forbidden-parent-history",
+        "missing-rollout-error",
+        "unreadable-rollout-error",
+    ],
+)
 async def test_resume_side_chat_restamps_local_history_fallback(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
     thread_id = "019e96aa-0be2-7343-8d3b-6f914d60936b"
     child = {
@@ -1286,13 +1300,33 @@ async def test_resume_side_chat_restamps_local_history_fallback(
             "omnigent.codex_native.agent_nickname": "Side chat",
         },
     }
+    if case != "legacy-no-reference":
+        child["labels"][side_chat.PARENT_REFERENCE_ITEM_LABEL] = "parent-reference"
     path = codex_native._codex_resume_rollout_path(codex_home_for_bridge_dir(tmp_path), thread_id)
     path.parent.mkdir(parents=True, exist_ok=True)
+    reference_instructions = side_chat.SIDE_REFERENCE_ONLY_INSTRUCTIONS
+    if case == "legacy-no-reference":
+        reference_instructions += (
+            " The original parent reference context was not saved for this side conversation "
+            "and is unavailable. Do not assume you know the parent's history."
+        )
     records = [
         {
             "timestamp": "2026-01-01T00:00:00Z",
             "type": "session_meta",
-            "payload": {"id": thread_id, "model_provider": "old_provider"},
+            "payload": {
+                "id": "wrong-thread" if case == "wrong-thread" else thread_id,
+                "model_provider": "old_provider",
+            },
+        },
+        {
+            "timestamp": "2026-01-01T00:00:00Z",
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "saved parent reference"}],
+            },
         },
         {
             "timestamp": "2026-01-01T00:00:00Z",
@@ -1300,15 +1334,7 @@ async def test_resume_side_chat_restamps_local_history_fallback(
             "payload": {
                 "type": "message",
                 "role": "developer",
-                "content": [
-                    {
-                        "type": "input_text",
-                        "text": side_chat.SIDE_REFERENCE_ONLY_INSTRUCTIONS
-                        + " The original parent reference context was not saved for "
-                        "this side conversation and is unavailable. Do not assume "
-                        "you know the parent's history.",
-                    }
-                ],
+                "content": [{"type": "input_text", "text": reference_instructions}],
             },
         },
         {
@@ -1321,24 +1347,43 @@ async def test_resume_side_chat_restamps_local_history_fallback(
             },
         },
     ]
-    path.write_text("".join(json.dumps(record) + "\n" for record in records))
+    if case == "missing-local-boundary":
+        records.pop(2)
+    usage = codex_native._codex_token_usage(
+        input_tokens=137, cached_input_tokens=30, output_tokens=20
+    )
+    records.append(codex_native._codex_token_count_record(records, total_token_usage=usage))
+    original = "".join(json.dumps(record) + "\n" for record in records)
+    if case == "invalid-local-json":
+        original += "not-json\n"
+    if case != "no-local-rollout":
+        path.write_text(original)
     monkeypatch.setattr(codex_native, "_codex_history_retry_sleep", AsyncMock())
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/items"):
-            return httpx.Response(503)
+            return httpx.Response(403 if case == "forbidden-parent-history" else 503)
         return httpx.Response(
             200,
             json=child if request.url.path.endswith("conv_side") else {"workspace": str(tmp_path)},
         )
 
-    refusal = CodexAppServerResponseError(
-        {
-            "code": -32600,
-            "message": "provider is no longer configured",
-            "data": {"type": "modelProviderNotConfigured", "modelProvider": "old_provider"},
-        }
-    )
+    if case == "missing-rollout-error":
+        refusal = CodexAppServerResponseError(
+            {"code": -32600, "message": f"no rollout found for thread id {thread_id}"}
+        )
+    elif case == "unreadable-rollout-error":
+        refusal = CodexAppServerResponseError(
+            {"code": -32603, "message": "failed to read thread: thread-store internal error"}
+        )
+    else:
+        refusal = CodexAppServerResponseError(
+            {
+                "code": -32600,
+                "message": "provider is no longer configured",
+                "data": {"type": "modelProviderNotConfigured", "modelProvider": "old_provider"},
+            }
+        )
     request = AsyncMock(
         side_effect=[
             refusal,
@@ -1350,6 +1395,8 @@ async def test_resume_side_chat_restamps_local_history_fallback(
     state = fwd._CodexForwarderState(
         parent_session_id="conv_parent", child_usage_baseline_dir=tmp_path
     )
+    record_child_usage_baseline(tmp_path, thread_id, (4, 2, 1))
+    recovered = case in {"has-parent-reference", "legacy-no-reference"}
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(handler), base_url="http://test"
     ) as ap_client:
@@ -1357,12 +1404,28 @@ async def test_resume_side_chat_restamps_local_history_fallback(
             tmp_path, codex_client=codex_client, ap_client=ap_client, forwarder_state=state
         )
         try:
-            await side_chat.resume_side_chat(tmp_path, "conv_side")
+            if recovered:
+                await side_chat.resume_side_chat(tmp_path, "conv_side")
+            else:
+                with pytest.raises(
+                    RuntimeError, match="Could not restore this side chat's saved history"
+                ):
+                    await side_chat.resume_side_chat(tmp_path, "conv_side")
         finally:
             side_chat.unregister_side_chat_forwarder(tmp_path, codex_client)
+    if not recovered:
+        assert state.session_for_child_thread(thread_id) is None
+        assert request.await_count == 2
+        assert read_child_usage_baselines(tmp_path)[thread_id] == (4, 2, 1)
+        if case == "no-local-rollout":
+            assert not path.exists()
+        else:
+            assert path.read_text() == original
+        return
     actual = [json.loads(line) for line in path.read_text().splitlines()]
     assert actual[0]["payload"]["model_provider"] == "new_provider"
     assert actual[1:] == records[1:]
+    assert actual[-1]["payload"]["info"]["total_token_usage"] == usage
     assert request.await_args_list[-1].args[1]["modelProvider"] == "new_provider"
     assert request.await_args_list[-1].args[1]["path"] == str(path)
     assert read_child_usage_baselines(tmp_path)[thread_id] == (0, 0, 0)

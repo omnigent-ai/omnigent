@@ -171,6 +171,7 @@ async def resume_side_chat(bridge_dir: Path, child_session_id: str) -> None:
                     thread_id,
                     model_provider=required_provider,
                     unconfigured_error=exc if unconfigured_provider else None,
+                    allow_local_parent_fallback=provider_refusal,
                 )
                 retry_params = {
                     **params,
@@ -202,6 +203,7 @@ async def _rebuild_side_chat_rollout(
     *,
     model_provider: str | None = None,
     unconfigured_error: RuntimeError | None = None,
+    allow_local_parent_fallback: bool = False,
 ) -> tuple[Path, str]:
     """Carry the parent's original reference context and the child's saved turns."""
     import click
@@ -217,9 +219,12 @@ async def _rebuild_side_chat_rollout(
         _codex_rollout_records_from_session_items,
         _codex_token_count_record,
         _codex_token_usage,
+        _CodexResumeHistoryUnavailableError,
         _ensure_local_codex_resume_rollout,
         _fetch_all_session_items_for_codex_resume,
+        _find_codex_rollout,
         _is_codex_token_count_record,
+        _is_resumable_codex_rollout,
     )
     from omnigent.inner.native_attachments import resolve_session_item_file_references
 
@@ -246,13 +251,49 @@ async def _rebuild_side_chat_rollout(
         raise unconfigured_error
     if model_provider is None:
         raise RuntimeError("The parent Codex provider is not available. Try again.")
+    parent_item_id = child["labels"].get(PARENT_REFERENCE_ITEM_LABEL)
+    reference_instructions = SIDE_REFERENCE_ONLY_INSTRUCTIONS
+    if parent_item_id is None:
+        reference_instructions += (
+            " The original parent reference context was not saved for this side conversation "
+            "and is unavailable. Do not assume you know the parent's history."
+        )
+    boundary_payload = {
+        "type": "message",
+        "role": "developer",
+        "content": [{"type": "input_text", "text": reference_instructions}],
+    }
     try:
         parent_items: list[_JsonObject] = []
-        parent_item_id = child["labels"].get(PARENT_REFERENCE_ITEM_LABEL)
         if parent_item_id:
-            saved_items = await _fetch_all_session_items_for_codex_resume(
-                active.ap_client, parent_id
-            )
+            try:
+                saved_items = await _fetch_all_session_items_for_codex_resume(
+                    active.ap_client, parent_id
+                )
+            except _CodexResumeHistoryUnavailableError:
+                if allow_local_parent_fallback:
+                    path = _find_codex_rollout(codex_home, thread_id)
+                    if path is not None and _is_resumable_codex_rollout(
+                        path, external_session_id=thread_id
+                    ):
+                        try:
+                            records = [
+                                json.loads(line)
+                                for line in path.read_text(encoding="utf-8").splitlines()
+                            ]
+                        except (OSError, ValueError):
+                            records = []
+                        if all(isinstance(record, dict) for record in records) and any(
+                            record.get("type") == "response_item"
+                            and record.get("payload") == boundary_payload
+                            for record in records
+                        ):
+                            _logger.warning(
+                                "Using saved Codex side-chat rollout after parent history fetch "
+                                "failed"
+                            )
+                            return path, model_provider
+                raise
             for item in saved_items:
                 parent_items.append(item)
                 if item["id"] == parent_item_id:
@@ -285,20 +326,10 @@ async def _rebuild_side_chat_rollout(
         terminal_launch_args=parent.get("terminal_launch_args"),
     )
     records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
-    reference_instructions = SIDE_REFERENCE_ONLY_INSTRUCTIONS
-    if parent_item_id is None:
-        reference_instructions += (
-            " The original parent reference context was not saved for this side conversation "
-            "and is unavailable. Do not assume you know the parent's history."
-        )
     boundary = {
         "timestamp": records[0]["timestamp"],
         "type": "response_item",
-        "payload": {
-            "type": "message",
-            "role": "developer",
-            "content": [{"type": "input_text", "text": reference_instructions}],
-        },
+        "payload": boundary_payload,
     }
     if any(record.get("payload") == boundary["payload"] for record in records):
         return path, model_provider
