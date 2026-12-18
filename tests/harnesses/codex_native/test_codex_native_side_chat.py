@@ -20,6 +20,7 @@ import httpx
 import pytest
 
 from omnigent.harnesses.codex_native import app_server as codex_app_server
+from omnigent.harnesses.codex_native import bridge as codex_bridge
 from omnigent.harnesses.codex_native import forwarder as fwd
 from omnigent.harnesses.codex_native import main as codex_native
 from omnigent.harnesses.codex_native import side_chat
@@ -1429,3 +1430,152 @@ async def test_resume_side_chat_restamps_local_history_fallback(
     assert request.await_args_list[-1].args[1]["modelProvider"] == "new_provider"
     assert request.await_args_list[-1].args[1]["path"] == str(path)
     assert read_child_usage_baselines(tmp_path)[thread_id] == (0, 0, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stalled_write", ["restamp", "baseline"])
+async def test_cancelled_resume_joins_writes_before_next_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stalled_write: str
+) -> None:
+    thread_id = "019e96aa-0be2-7343-8d3b-6f914d60936b"
+    child = {
+        "id": "conv_side",
+        "kind": "sub_agent",
+        "parent_session_id": "conv_parent",
+        "labels": {
+            "omnigent.wrapper": "codex-native-ui-subagent",
+            "omnigent.codex_native.subagent_thread_id": thread_id,
+            "omnigent.codex_native.agent_nickname": "Side chat",
+            side_chat.PARENT_REFERENCE_ITEM_LABEL: "parent-reference",
+        },
+    }
+    loop = asyncio.get_running_loop()
+    entered, finished, second_started = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    release = threading.Event()
+    module = codex_app_server if stalled_write == "restamp" else codex_bridge
+    original_os = module.os
+    writes = 0
+    write_targets: list[Path] = []
+
+    class PausedReplace:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(original_os, name)
+
+        def replace(self, source: Any, target: Any) -> None:
+            nonlocal writes
+            writes += 1
+            if writes == 1:
+                # The prepared file already contains the first recovery's snapshot.
+                write_targets.append(Path(target))
+                loop.call_soon_threadsafe(entered.set)
+                try:
+                    if not release.wait(timeout=10):
+                        raise TimeoutError("The test did not release the filesystem write")
+                    original_os.replace(source, target)
+                finally:
+                    loop.call_soon_threadsafe(finished.set)
+            else:
+                original_os.replace(source, target)
+
+    monkeypatch.setattr(module, "os", PausedReplace())
+    child_reads = 0
+    side_history_reads = 0
+
+    def message(text: str) -> _JsonObject:
+        return {
+            "id": text,
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": text}],
+            "created_at": 20,
+        }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal child_reads, side_history_reads
+        if request.url.path == "/v1/sessions/conv_side":
+            child_reads += 1
+            return httpx.Response(200, json=child)
+        if request.url.path == "/v1/sessions/conv_parent":
+            return httpx.Response(200, json={"workspace": str(tmp_path)})
+        if request.url.path == "/v1/sessions/conv_parent/items":
+            items = [message("parent-reference")]
+        else:
+            assert request.url.path == "/v1/sessions/conv_side/items"
+            side_history_reads += 1
+            items = [message(f"side-history-{side_history_reads}")]
+        return httpx.Response(200, json={"data": items, "has_more": False})
+
+    resume_calls: list[_JsonObject] = []
+
+    async def request(method: str, params: _JsonObject) -> _JsonObject:
+        assert method == "thread/resume"
+        resume_calls.append(params)
+        if "path" not in params:
+            raise CodexAppServerResponseError(
+                {
+                    "code": -32600,
+                    "message": "provider mismatch",
+                    "data": {
+                        "type": "modelProviderMismatch",
+                        "currentModelProvider": "new_provider",
+                    },
+                }
+            )
+        return {"result": {"thread": {"id": thread_id}}}
+
+    codex_client: Any = SimpleNamespace(request=request)
+    state = fwd._CodexForwarderState(
+        parent_session_id="conv_parent", child_usage_baseline_dir=tmp_path
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://test"
+    ) as ap_client:
+        side_chat.register_side_chat_forwarder(
+            tmp_path, codex_client=codex_client, ap_client=ap_client, forwarder_state=state
+        )
+        first = asyncio.create_task(side_chat.resume_side_chat(tmp_path, "conv_side"))
+        second: asyncio.Task[None] | None = None
+
+        async def recover_again() -> None:
+            second_started.set()
+            await side_chat.resume_side_chat(tmp_path, "conv_side")
+
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=10)
+            if stalled_write == "restamp":
+                assert write_targets[0].name.endswith(f"-{thread_id}.jsonl")
+            else:
+                assert write_targets[0].name == "child_usage_baselines.json"
+            reads_before = child_reads
+            first.cancel()
+            await asyncio.sleep(0)
+            second = asyncio.create_task(recover_again())
+            await asyncio.wait_for(second_started.wait(), timeout=10)
+            assert not first.done()
+            assert not second.done()
+            assert not finished.is_set()
+            assert child_reads == reads_before
+            assert len(resume_calls) == 1
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(first, timeout=10)
+            await asyncio.wait_for(second, timeout=10)
+        finally:
+            release.set()
+            tasks = [first] + ([second] if second is not None else [])
+            try:
+                await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=10)
+                if entered.is_set():
+                    await asyncio.wait_for(finished.wait(), timeout=10)
+            finally:
+                side_chat.unregister_side_chat_forwarder(tmp_path, codex_client)
+
+    assert len(resume_calls) == 3
+    assert state.session_for_child_thread(thread_id) == "conv_side"
+    records = [
+        json.loads(line) for line in Path(resume_calls[-1]["path"]).read_text().splitlines()
+    ]
+    payloads = [record["payload"] for record in records if record["type"] == "response_item"]
+    texts = [block["text"] for payload in payloads for block in payload.get("content", [])]
+    assert "side-history-2" in texts
+    assert "side-history-1" not in texts

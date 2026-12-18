@@ -44,6 +44,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.runtime.prompt import SIDE_REFERENCE_ONLY_INSTRUCTIONS
 
 if TYPE_CHECKING:  # runtime imports are lazy to avoid a forwarder<->side_chat cycle
@@ -180,12 +181,12 @@ async def resume_side_chat(bridge_dir: Path, child_session_id: str) -> None:
                 }
                 if provider_refusal:
                     # The rebuild may fall back to a local rollout with the old provider.
-                    await asyncio.to_thread(
+                    await to_thread_joined(
                         _restamp_codex_rollout_model_provider, path, model_provider
                     )
                     retry_params["modelProvider"] = model_provider
                 active.state.child_usage_baselines[thread_id] = (0, 0, 0)
-                await asyncio.to_thread(
+                await to_thread_joined(
                     record_child_usage_baseline, bridge_dir, thread_id, (0, 0, 0)
                 )
                 await active.codex_client.request("thread/resume", retry_params)
