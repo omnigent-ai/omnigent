@@ -13,9 +13,6 @@ const MAX_PIPE_MESSAGE_BYTES = 256 * 1024 * 1024;
 // Chrome drains commands as fast as it reads them; a backlog this large means it stopped reading.
 const MAX_PIPE_WRITE_BUFFER_BYTES = 64 * 1024 * 1024;
 const PAGE_SESSION_GONE_ERROR = "The page's debugging session has ended";
-// Session ids that ended, so a late attach reply or adopt can't bring one back as a zombie.
-// Chrome never reuses one, and only a late reply needs it remembered, so the oldest can go.
-const MAX_ENDED_SESSIONS = 4096;
 
 class CdpError extends Error {
   constructor(method, error) {
@@ -150,8 +147,6 @@ function createPipeTransport({
  * `webContents.debugger`: `sendCommand(method, params, sessionId?)`,
  * `on("message", (event, method, params, sessionId))`,
  * `on("detach", (event, reason))`, `isAttached`, `attach` and `detach`.
- * `browserInput.js` and `agentBrowserActions.js` take a webContents, so they
- * also need a webContents facade (page scripts, navigation events) around it.
  */
 class CdpPageSession extends EventEmitter {
   constructor(connection, sessionId, targetId) {
@@ -196,11 +191,9 @@ class CdpPageSession extends EventEmitter {
     if (!this.attached) return;
     this.attached = false;
     this.connection.sessions.delete(this.sessionId);
-    this.connection.noteEnded(this.sessionId);
     for (const child of this.childSessions) {
       this.connection.childOwners.delete(child);
       this.connection.childParents.delete(child);
-      this.connection.noteEnded(child);
     }
     this.childSessions.clear();
     emitSafely(this, "detach", {}, reason);
@@ -223,7 +216,6 @@ class CdpConnection extends EventEmitter {
     this.childOwners = new Map();
     // Child session id → the session that attached it (the page, or another child).
     this.childParents = new Map();
-    this.ended = new Set();
     this.closed = false;
     this.closeReason = null;
     transport.onMessage((text) => this.receive(text));
@@ -259,31 +251,21 @@ class CdpConnection extends EventEmitter {
   /** Attach to a page target with a flattened session on this connection. */
   async attachToTarget(targetId) {
     const { sessionId } = await this.send("Target.attachToTarget", { targetId, flatten: true });
-    // Chrome may drop the session (the tab closed) before this reply was handled.
-    if (this.ended.has(sessionId) || this.closed) {
-      throw new Error(PAGE_SESSION_GONE_ERROR);
-    }
-    const session = new CdpPageSession(this, sessionId, targetId);
-    this.sessions.set(sessionId, session);
-    return session;
+    // Chrome announced the session before this reply; gone since if the tab closed.
+    return this.adoptSession(sessionId);
   }
 
   /**
-   * Take over a page session Chrome attached by itself (browser-level auto-attach),
-   * as if `attachToTarget` had made it: a pop-up held paused until it is guarded.
+   * The page session Chrome attached, by its id: one `attachToTarget` made, or one
+   * browser-level auto-attach made by itself (a pop-up held paused until it is guarded).
    */
-  adoptSession(sessionId, targetId) {
-    if (this.closed || this.ended.has(sessionId)) {
-      throw new Error(PAGE_SESSION_GONE_ERROR);
-    }
+  adoptSession(sessionId) {
     // A page's own frame or worker is that page's, never a page session of its own.
     if (this.childOwners.has(sessionId)) {
       throw new Error("That session is one of a page's frames or workers");
     }
-    const existing = this.sessions.get(sessionId);
-    if (existing) return existing;
-    const session = new CdpPageSession(this, sessionId, targetId);
-    this.sessions.set(sessionId, session);
+    const session = this.closed ? null : this.sessions.get(sessionId);
+    if (!session) throw new Error(PAGE_SESSION_GONE_ERROR);
     return session;
   }
 
@@ -306,6 +288,20 @@ class CdpConnection extends EventEmitter {
     }
     if (typeof message.method !== "string") return;
     const { method, params = {}, sessionId } = message;
+    // Chrome announces every page session it attaches here, before any reply naming it, and
+    // its detach below: the sessions are Chrome's own record, with nothing to remember after.
+    if (
+      method === "Target.attachedToTarget" &&
+      !sessionId &&
+      params.sessionId &&
+      params.targetInfo?.type === "page" &&
+      !this.sessions.has(params.sessionId)
+    ) {
+      this.sessions.set(
+        params.sessionId,
+        new CdpPageSession(this, params.sessionId, params.targetInfo.targetId),
+      );
+    }
     emitSafely(this, "event", method, params, sessionId);
     const owner = sessionId
       ? (this.sessions.get(sessionId) ?? this.childOwners.get(sessionId))
@@ -347,14 +343,6 @@ class CdpConnection extends EventEmitter {
       owner.childSessions.delete(sessionId);
       this.childOwners.delete(sessionId);
       this.childParents.delete(sessionId);
-    }
-    this.noteEnded(sessionId);
-  }
-
-  noteEnded(sessionId) {
-    this.ended.add(sessionId);
-    if (this.ended.size > MAX_ENDED_SESSIONS) {
-      this.ended.delete(this.ended.values().next().value);
     }
   }
 

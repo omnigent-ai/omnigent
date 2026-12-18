@@ -153,6 +153,11 @@ describe("macChromeCdp — page sessions", () => {
     const attaching = pair.connection.attachToTarget("T1");
     await tick();
     assert.deepEqual(pair.chrome.sent().at(-1).params, { targetId: "T1", flatten: true });
+    // As Chrome does, the session is announced before the reply names it.
+    pair.chrome.send({
+      method: "Target.attachedToTarget",
+      params: { sessionId: "S1", targetInfo: { targetId: "T1", type: "page" } },
+    });
     pair.chrome.send({ id: 1, result: { sessionId: "S1" } });
     return { ...pair, session: await attaching };
   }
@@ -307,6 +312,10 @@ describe("macChromeCdp — session edge cases", () => {
     const pair = pipePair();
     const attaching = pair.connection.attachToTarget("T1");
     await tick();
+    pair.chrome.send({
+      method: "Target.attachedToTarget",
+      params: { sessionId: "S1", targetInfo: { targetId: "T1", type: "page" } },
+    });
     pair.chrome.send({ id: 1, result: { sessionId: "S1" } });
     return { ...pair, session: await attaching };
   }
@@ -334,7 +343,7 @@ describe("macChromeCdp — session edge cases", () => {
     const attaching = connection.attachToTarget("T1");
     await tick();
     chrome.write(
-      `${JSON.stringify({ method: "Target.detachedFromTarget", params: { sessionId: "S9" } })}\0${JSON.stringify({ id: 1, result: { sessionId: "S9" } })}\0`,
+      `${JSON.stringify({ method: "Target.attachedToTarget", params: { sessionId: "S9", targetInfo: { targetId: "T1", type: "page" } } })}\0${JSON.stringify({ method: "Target.detachedFromTarget", params: { sessionId: "S9" } })}\0${JSON.stringify({ id: 1, result: { sessionId: "S9" } })}\0`,
     );
     await assert.rejects(attaching, new RegExp(PAGE_SESSION_GONE_ERROR));
     assert.equal(connection.sessions.size, 0);
@@ -431,8 +440,8 @@ describe("macChromeCdp — session edge cases", () => {
       },
     });
     await tick();
-    const popup = connection.adoptSession("POPUP", "P1");
-    assert.equal(connection.adoptSession("POPUP", "P1"), popup, "adopted once");
+    const popup = connection.adoptSession("POPUP");
+    assert.equal(connection.adoptSession("POPUP"), popup, "adopted once");
     const events = [];
     popup.on("message", (_event, method, _params, sessionId) => events.push([method, sessionId]));
     popup.sendCommand("Runtime.runIfWaitingForDebugger").catch(() => {});
@@ -454,32 +463,22 @@ describe("macChromeCdp — session edge cases", () => {
     assert.equal(popup.isAttached(), false);
     chrome.send({ method: "Target.detachedFromTarget", params: { sessionId: "GONE" } });
     await tick();
-    assert.throws(() => connection.adoptSession("GONE", "P2"), new RegExp(PAGE_SESSION_GONE_ERROR));
+    assert.throws(() => connection.adoptSession("GONE"), new RegExp(PAGE_SESSION_GONE_ERROR));
     connection.close();
   });
 
-  it("never brings back a session that ended, however many ended since", async () => {
+  it("never brings back a session that ended, nor one Chrome never announced", async () => {
     const { connection, chrome } = pipePair();
-    const popup = connection.adoptSession("POPUP", "P1");
+    chrome.send({
+      method: "Target.attachedToTarget",
+      params: { sessionId: "POPUP", targetInfo: { targetId: "P1", type: "page" } },
+    });
+    await tick();
+    const popup = connection.adoptSession("POPUP");
     void popup.detach();
-    assert.throws(
-      () => connection.adoptSession("POPUP", "P1"),
-      new RegExp(PAGE_SESSION_GONE_ERROR),
-    );
-    chrome.send({ method: "Target.detachedFromTarget", params: { sessionId: "EARLY" } });
-    for (let i = 0; i < 200; i++) {
-      chrome.send({ method: "Target.detachedFromTarget", params: { sessionId: `OTHER${i}` } });
-    }
-    await tick();
-    assert.throws(
-      () => connection.adoptSession("EARLY", "P2"),
-      new RegExp(PAGE_SESSION_GONE_ERROR),
-    );
-    const attached = connection.attachToTarget("P3");
-    await tick();
-    chrome.send({ method: "Target.detachedFromTarget", params: { sessionId: "LATE" } });
-    chrome.send({ id: chrome.sent().at(-1).id, result: { sessionId: "LATE" } });
-    await assert.rejects(attached, new RegExp(PAGE_SESSION_GONE_ERROR));
+    assert.throws(() => connection.adoptSession("POPUP"), new RegExp(PAGE_SESSION_GONE_ERROR));
+    assert.throws(() => connection.adoptSession("NEVER"), new RegExp(PAGE_SESSION_GONE_ERROR));
+    assert.equal(connection.sessions.size, 0, "nothing kept for the sessions that went");
     connection.close();
   });
 
@@ -491,13 +490,10 @@ describe("macChromeCdp — session edge cases", () => {
       sessionId: "S1",
     });
     await tick();
-    assert.throws(() => connection.adoptSession("FRAME", "F1"), /frames or workers/);
+    assert.throws(() => connection.adoptSession("FRAME"), /frames or workers/);
     chrome.send({ method: "Target.detachedFromTarget", params: { sessionId: "FRAME" } });
     await tick();
-    assert.throws(
-      () => connection.adoptSession("FRAME", "F1"),
-      new RegExp(PAGE_SESSION_GONE_ERROR),
-    );
+    assert.throws(() => connection.adoptSession("FRAME"), new RegExp(PAGE_SESSION_GONE_ERROR));
     connection.close();
   });
 });

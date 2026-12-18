@@ -77,7 +77,7 @@ function reply(message) {
       const session = `SESSION${nextSession++}`;
       // The attach event and the reply in one write, as Chrome often sends them.
       return output.write(
-        `${JSON.stringify({ method: "Target.attachedToTarget", params: { sessionId: session, targetInfo: { targetId: params.targetId } } })}\0${JSON.stringify({ id, result: { sessionId: session } })}\0`,
+        `${JSON.stringify({ method: "Target.attachedToTarget", params: { sessionId: session, targetInfo: { targetId: params.targetId, type: "page" } } })}\0${JSON.stringify({ id, result: { sessionId: session } })}\0`,
       );
     }
     case "Runtime.evaluate":
