@@ -296,10 +296,11 @@ _REVIEW_ASK = re.compile(
     r"(?:can|could) you (?:re-?)?review|re-?review please|"
     r"request(?:ing)? (?:a |another )?(?:re-?)?review|ptal)\b"
     # A clause that opens with an imperative review: "Fixed it and review now.", "Review, please."
-    rf"|(?:^|{_CLAUSE_BREAK_TEXT})\s*(?:re-?)?review\b"
+    # A newline is itself a break, so the gap after one skips no newlines and stays linear.
+    rf"|(?:^|{_CLAUSE_BREAK_TEXT})[^\S\n]*(?:re-?)?review\b"
     r"(?=\s+(?:this|that|these|those|it|again|now|please)\b)"
     # "Review this patch, please."
-    rf"|(?:^|{_CLAUSE_BREAK_TEXT})\s*(?:re-?)?review\b[^.;!?\n]*,\s*please\b",
+    rf"|(?:^|{_CLAUSE_BREAK_TEXT})[^\S\n]*(?:re-?)?review\b[^.;!?\n]*,\s*please\b",
     re.IGNORECASE,
 )
 _NOT_BLOCKING = re.compile(

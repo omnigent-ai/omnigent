@@ -1848,6 +1848,7 @@ async def test_review_relays_ask_for_action_only_when_there_is_some(
         ("worker", "Ready for your review.", "review"),
         ("the_reviewer", "Approved. No changes requested.", "info"),
         ("the_reviewer", "No changes requested. Please add a backoff.", "address"),
+        ("the_reviewer", "Approved, no changes requested \u2014 but fix Z", "address"),
         ("the_reviewer", "No changes requested, but please fix the typo.", "address"),
         ("worker", "Ready for a second\nreview.", "review"),
         ("the_reviewer", "Blocking: none. One blocking finding: the retry loops.", "address"),
@@ -1858,6 +1859,13 @@ async def test_review_relays_ask_for_action_only_when_there_is_some(
 )
 def test_relay_ask_reads_the_request_in_a_comment(author: str, text: str, ask: str) -> None:
     assert relay_ask(text, author=author) == ask
+
+
+def test_relay_ask_is_linear_on_newline_runs() -> None:
+    # A newline is a clause break; a quadratic rescan takes seconds on 20,000 of them.
+    started = time.perf_counter()
+    assert relay_ask("\n" * 20_000, author="worker") == "info"
+    assert time.perf_counter() - started < 0.5
 
 
 @pytest.mark.parametrize(
