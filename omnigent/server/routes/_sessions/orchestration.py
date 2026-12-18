@@ -15397,13 +15397,7 @@ async def _create_session_from_existing_agent(
 
     # Apply only to new roles and workers. A continuation keeps its source's mode.
     worker_source = _parent_for_routing or created_by
-    worker_source_spec = None
-    if worker_source is not None and worker_source.agent_id == agent.id:
-        worker_source_spec = root_spec
-        if worker_source.sub_agent_name and root_spec is not None:
-            from omnigent.runtime.workflow import _find_spec_by_name
-
-            worker_source_spec = _find_spec_by_name(root_spec, worker_source.sub_agent_name)
+    same_agent_source = worker_source is not None and worker_source.agent_id == agent.id
     if (
         continuation is None
         and (project_identity_id is not None or worker_source is not None)
@@ -15424,12 +15418,14 @@ async def _create_session_from_existing_agent(
             ),
             agent_store=agent_store,
             agent_cache=agent_cache,
-            source_agent=(
-                agent if worker_source is not None and worker_source.agent_id == agent.id else None
-            ),
+            source_agent=agent if same_agent_source else None,
+            # A named source's spec is resolved inside, only when its harness decides the default.
             source_harness=(
-                resolve_launch_harness(agent, worker_source.harness_override, worker_source_spec)
-                if worker_source is not None and worker_source_spec is not None
+                resolve_launch_harness(agent, worker_source.harness_override, root_spec)
+                if same_agent_source
+                and worker_source is not None
+                and not worker_source.sub_agent_name
+                and root_spec is not None
                 else None
             ),
         )
