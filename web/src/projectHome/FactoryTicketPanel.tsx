@@ -81,6 +81,7 @@ import { FactoryTicketDecision } from "./FactoryTicketDecisionPanel";
 import { FactoryTicketWaitCard } from "./FactoryTicketWaitCard";
 import { askCommentText } from "./factoryTicketEvents";
 import { useLoadedTicketEvents } from "./useFactoryTicketActivity";
+import { TicketApprovals } from "./FactoryTicketApprovals";
 import { FactoryTicketSignOffs } from "./FactoryTicketSignOffs";
 import { FactoryTicketFinalResult } from "./FactoryTicketFinalResult";
 import {
@@ -151,6 +152,8 @@ function FactoryTicketPanelBody({
   stages,
   stageSettingsFingerprint,
   canEdit,
+  approvalRevision,
+  projectOwner = false,
   ownerHandoffsAvailable = false,
   activityPaused = false,
   returnFocusSessionId = null,
@@ -163,6 +166,8 @@ function FactoryTicketPanelBody({
   stages: FactoryStage[];
   stageSettingsFingerprint?: string;
   canEdit: boolean;
+  approvalRevision?: number;
+  projectOwner?: boolean;
   ownerHandoffsAvailable?: boolean;
   /** While a chat covers the ticket, its activity unmounts, so nothing marks it read. */
   activityPaused?: boolean;
@@ -614,6 +619,15 @@ function FactoryTicketPanelBody({
                     count: (current?.count ?? 0) + 1,
                   }));
                 }}
+              />
+            )}
+            {approvalRevision !== undefined && !activityPaused && (
+              <TicketApprovals
+                key={JSON.stringify([projectId, ticketId, viewerId])}
+                projectId={projectId}
+                ticket={ticket}
+                owner={projectOwner}
+                revision={approvalRevision}
               />
             )}
             <FactoryTicketSignOffs

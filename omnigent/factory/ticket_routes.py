@@ -19,7 +19,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Path, Qu
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from pydantic.json_schema import SkipJsonSchema
 
-from omnigent.factory import gitlab_status, inbox, sign_off_actions, tickets
+from omnigent.factory import gitlab_status, inbox, sign_off_actions, ticket_approvals, tickets
 from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for, require_project
 from omnigent.factory.module import gate
 from omnigent.factory.runtime import TicketActivityChange, collect_ticket_writes
@@ -631,6 +631,25 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
             newest_first=newest_first,
         )
         return _listing(page)
+
+    @router.get(ticket_path + "/approvals")
+    async def get_approvals(
+        request: Request, ticket_id: TicketId, caller: reader
+    ) -> dict[str, Any]:
+        """Informational decisions, independent of landing and stage transitions."""
+        return await run(request, caller, ticket_approvals.read, ticket_id)
+
+    @router.post(ticket_path + "/approvals")
+    async def decide_approval(
+        request: Request,
+        background: BackgroundTasks,
+        ticket_id: TicketId,
+        body: ticket_approvals.Decision,
+        caller: person,
+    ) -> dict[str, Any]:
+        return await run_write(
+            background, request, caller, ticket_approvals.decide, ticket_id, body
+        )
 
     @router.get(ticket_path + "/sign-offs")
     async def get_sign_offs(

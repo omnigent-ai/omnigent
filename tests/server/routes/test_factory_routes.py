@@ -134,6 +134,84 @@ async def test_explicit_ticket_sign_off_routes(server: Any, db_uri: str) -> None
     assert (await client.post(action, json=submission, headers=AS_BOB)).status_code == 403
 
 
+@pytest.mark.asyncio
+async def test_owner_ticket_approvals_survive_edits_without_blocking_done(
+    server: Any, db_uri: str
+) -> None:
+    client, _, _ = await server("factory")
+    project = await _project(client, db_uri)
+    _share(db_uri, project, LEVEL_MANAGE)
+    root = f"/v1/projects/{project}"
+    settings = root + "/factory/settings"
+    rule = {"name": "Legal", "risk": True, "kind": "feature", "requester": "owner"}
+    policy = {"ticket_approvals": {"revision": 0, "rules": [rule, {"name": "Editorial"}]}}
+    agent = _from_agent(db_uri, ALICE)
+    for headers in (AS_BOB, agent):
+        assert (await client.patch(settings, json=policy, headers=headers)).status_code == 403
+    saved = await client.patch(settings, json=policy, headers=AS_ALICE)
+    assert saved.status_code == 200, saved.text
+    config = saved.json()["ticket_approvals"]
+    assert (await client.patch(settings, json=policy, headers=AS_ALICE)).status_code == 409
+    created = await client.post(
+        root + "/tickets",
+        headers=AS_ALICE,
+        json={
+            "title": "Launch",
+            "labels": [{"key": "kind", "value": "feature"}, {"key": "risk"}],
+        },
+    )
+    ticket = root + "/tickets/" + created.json()["id"]
+    url = ticket + "/approvals"
+
+    async def view() -> dict[str, Any]:
+        response = await client.get(url, headers=AS_BOB)
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    state = await view()
+    legal = config["rules"][0]
+    assert state["rows"][0] == {**legal, "approved": False, "applies": True}
+    decision = {
+        "revision": config["revision"],
+        "id": legal["id"],
+        "approved": True,
+        "last_position": state["last_position"],
+    }
+    for headers in (AS_BOB, agent):
+        assert (await client.post(url, json=decision, headers=headers)).status_code == 403
+    assert (await client.post(url, json=decision, headers=AS_ALICE)).status_code == 200
+    assert (await client.post(url, json=decision, headers=AS_ALICE)).status_code == 409
+    # One approval remains pending. Even changing applicability must not withdraw a grant.
+    moved = await client.patch(
+        ticket,
+        headers=AS_ALICE,
+        json={
+            "title": "New launch",
+            "remove_labels": ["risk"],
+            "stage_id": "done",
+        },
+    )
+    assert moved.status_code == 200, moved.text
+    state = await view()
+    assert state["rows"][0] == {**legal, "approved": True, "applies": False}
+    assert not state["rows"][1]["approved"]
+    legal["name"] = "Counsel"
+    renamed = await client.patch(settings, json={"ticket_approvals": config}, headers=AS_ALICE)
+    assert renamed.status_code == 200
+    decision.update(approved=False, last_position=state["last_position"])
+    assert (await client.post(url, json=decision, headers=AS_ALICE)).status_code == 409
+    state = await view()
+    assert state["rows"][0]["approved"] and state["rows"][0]["name"] == "Counsel"
+    decision.update(revision=state["revision"])
+    assert (await client.post(url, json=decision, headers=AS_BOB)).status_code == 403
+    assert (await client.post(url, json=decision, headers=AS_ALICE)).status_code == 200
+    assert [row["name"] for row in (await view())["rows"]] == ["Editorial"]
+    # The earlier grant stays withdrawn when the ticket matches again.
+    restored = await client.patch(ticket, headers=AS_ALICE, json={"add_labels": [{"key": "risk"}]})
+    assert restored.status_code == 200
+    assert (await view())["rows"][0] == {**legal, "approved": False, "applies": True}
+
+
 def _share(db_uri: str, project_id: str, level: int) -> None:
     project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
     assert project is not None

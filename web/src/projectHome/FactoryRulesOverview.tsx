@@ -20,6 +20,7 @@ import { StageIcon } from "./FactoryStageAppearance";
 import { useLocation, useRebasePath } from "@/lib/routing";
 import { getShareableAppLink } from "@/lib/shareLink";
 import { FactoryBoardReadersField } from "./FactoryBoardReadersField";
+import { ApprovalSettings } from "./FactoryTicketApprovals";
 import { FactoryWorkRulesEditor, workRuleSignOffs } from "./FactoryWorkRulesEditor";
 import { FactoryHelperLimitField } from "./FactoryHelperLimitField";
 import { FactorySessionDefaults } from "./FactorySessionDefaults";
@@ -268,6 +269,22 @@ export function FactoryRulesOverview({
       </div>
       <div hidden={selected !== "approvals"} className="space-y-4">
         <h3 className="text-lg font-medium">Who approves what</h3>
+        {settings.ticket_approvals !== undefined && (
+          <Section title="Ticket approvals">
+            {settings.ticket_approvals ? (
+              <ApprovalSettings
+                key={projectId}
+                projectId={projectId}
+                owner={owner}
+                settings={settings.ticket_approvals}
+                kinds={work?.kinds ?? []}
+              />
+            ) : (
+              <p role="alert">Ticket approval settings are unavailable.</p>
+            )}
+          </Section>
+        )}
+        <h4 className="font-medium">Landing sign-offs</h4>
         <p className="text-muted-foreground">
           Effective sign-off policy: Not available yet. The configured requirements below do not
           resolve the policy for an individual ticket.

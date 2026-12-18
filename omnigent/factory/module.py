@@ -29,7 +29,9 @@ from omnigent.factory.helper_limit import MAX_CONCURRENT_HELPERS_SETTING, max_co
 from omnigent.factory.project_settings import (
     HOME_SPACE_SETTING,
     FactorySettingsSnapshot,
+    TicketApprovals,
     factory_turned_on,
+    ticket_approvals,
 )
 from omnigent.factory.role_agents import mint_lead_agent
 from omnigent.factory.runtime import FactoryRuntime
@@ -89,6 +91,7 @@ class FactorySettingsChange(BaseModel):
     review_stage: str | None = Field(default=None, max_length=64)
     home_space_id: str | None = Field(default=None, max_length=64)
     work_rules: WorkRules | None = None
+    ticket_approvals: TicketApprovals | None = None
     # The settings store checks its range.
     max_concurrent_helpers: StrictInt | None = None
 
@@ -135,6 +138,10 @@ def settings_view(
         "ticket_action_filters": {"needs": ["you", "input"], "unknown_counts": True},
         "ticket_filter_groups": list(filter_groups()),
     }
+    try:
+        view["ticket_approvals"] = ticket_approvals(settings).model_dump()
+    except OmnigentError:
+        view["ticket_approvals"] = None
     if error := rules.error:
         view["work_rules_error"] = error
     if caller.is_owner:
@@ -320,7 +327,9 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
         request: Request, body: FactorySettingsChange, caller: person
     ) -> dict[str, Any]:
         """Change the mandate or helper limit (Manager or owner), or board readers, review stage,
-        home space or work rules (owner), in person. If-Match checks the work rules ETag."""
+        home space, work rules or ticket approvals (owner), in person.
+        If-Match checks the work rules ETag.
+        """
         changes = body.model_dump(exclude_unset=True)
         factory = factory_for(request, caller.project.user_id)
         if not changes:

@@ -96,6 +96,7 @@ EVENT_KINDS: dict[str, int] = {
     "execution": 3,
     "output": 4,
     "ask": 5,
+    "ticket_approval": 6,
 }
 _EVENT_KIND_NAMES = {code: name for name, code in EVENT_KINDS.items()}
 

@@ -13337,6 +13337,101 @@ describe("Rules contents", () => {
     const regions = () =>
       screen.getAllByRole("region", { name: "Ticket kinds and configured work rules" });
 
+    it("saves an owner ticket approval with conditions and retains a refused draft", async () => {
+      const recorded = serve({
+        owned: true,
+        level: LEVEL_MANAGE,
+        betaAvailable: true,
+        extraSettings: () => ({
+          work_rules: defaults,
+          ticket_approvals: { revision: 2, rules: [] },
+        }),
+        override(method, path) {
+          if (method === "PATCH" && path === project + "/factory/settings")
+            return [
+              409,
+              {
+                error: {
+                  message: "Ticket approvals changed. Reload before saving.",
+                  code: "CONFLICT",
+                },
+              },
+            ];
+          return serveLead(method, path);
+        },
+      });
+      renderHome(true, entry);
+      const section = within(await screen.findByRole("region", { name: "Ticket approvals" }));
+      fireEvent.click(section.getByText("Edit ticket approvals"));
+      fireEvent.click(section.getByText("Add approval"));
+      fireEvent.change(section.getByLabelText("Approval name"), { target: { value: "Counsel" } });
+      fireEvent.change(section.getByLabelText("Ticket kind"), { target: { value: "feature" } });
+      fireEvent.click(section.getByLabelText("Only with risk label"));
+      fireEvent.click(section.getByText("Save ticket approvals"));
+      expect(await section.findByRole("alert")).toHaveTextContent("Reload before saving");
+      expect(section.getByLabelText("Approval name")).toHaveValue("Counsel");
+      expect(recorded.find((r) => r.method === "PATCH")?.body).toEqual({
+        ticket_approvals: {
+          revision: 2,
+          rules: [{ name: "Counsel", id: null, kind: "feature", risk: true, requester: "any" }],
+        },
+      });
+    });
+
+    it.each([true, false])(
+      "shows ticket approvals on demand and restricts decisions to the owner (owned=%s)",
+      async (owned) => {
+        const rule = {
+          id: "a".repeat(32),
+          name: "Counsel",
+          kind: null,
+          risk: true,
+          requester: "any",
+        };
+        let approved = false;
+        const recorded = serve({
+          owned,
+          level: LEVEL_MANAGE,
+          betaAvailable: true,
+          extraSettings: () => ({ ticket_approvals: { revision: 2, rules: [rule] } }),
+          override(method, path, body) {
+            if (path.endsWith("/approvals")) {
+              if (method === "POST") approved = (body as { approved: boolean }).approved;
+              return [
+                200,
+                { revision: 2, last_position: 3, rows: [{ ...rule, applies: true, approved }] },
+              ];
+            }
+            return serveLead(method, path);
+          },
+        });
+        renderHome(true, `/projects/Payments?ticket=${TICKET_ID}`);
+        const toggle = await screen.findByRole("button", { name: "Ticket approvals" });
+        expect(recorded.some((r) => r.path.endsWith("/approvals"))).toBe(false);
+        fireEvent.click(toggle);
+        expect(await screen.findByText("Has risk label")).toBeVisible();
+        if (!owned) {
+          expect(screen.queryByRole("button", { name: "Approve Counsel" })).toBeNull();
+          return;
+        }
+        fireEvent.click(screen.getByRole("button", { name: "Approve Counsel" }));
+        fireEvent.click(await screen.findByRole("button", { name: "Withdraw Counsel" }));
+        await screen.findByRole("button", { name: "Approve Counsel" });
+        expect(
+          recorded
+            .filter((r) => r.method === "POST" && r.path.endsWith("/approvals"))
+            .map((r) => r.body),
+        ).toEqual(
+          [true, false].map((value) => ({
+            id: rule.id,
+            revision: 2,
+            last_position: 3,
+            approved: value,
+          })),
+        );
+      },
+    );
+
     function serveWorkRules() {
       const server = {
         saved: undefined as FactoryWorkRules | undefined,

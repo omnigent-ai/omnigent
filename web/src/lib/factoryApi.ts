@@ -66,6 +66,7 @@ export interface FactorySettings {
   beta_available?: boolean;
   /** Explicit deployment opt-in after all ticket writers preserve independent owners. */
   ticket_owner_handoffs?: boolean;
+  ticket_approvals?: TicketApprovalSettings | null;
   mandate: string;
   stages: { stages: FactoryStage[] };
   /** The stage whose tickets go to the project's Reviewer, the owner's choice or a default. */
@@ -1300,6 +1301,47 @@ export function listTicketSessionNames(
       `/sessions${query({ limit: TICKET_SESSION_NAMES, names: "true" })}`,
     ),
   );
+}
+
+export interface TicketApprovalRule {
+  id: string | null;
+  name: string;
+  kind: string | null;
+  risk: boolean;
+  requester: "any" | "owner" | "non_owner" | "external";
+}
+
+export interface TicketApprovalSettings {
+  revision: number;
+  rules: TicketApprovalRule[];
+}
+
+export function saveTicketApprovals(projectId: string, approvals: TicketApprovalSettings) {
+  return send<FactorySettings>(
+    projectPath(projectId, "/factory/settings"),
+    "PATCH",
+    { ticket_approvals: approvals },
+    false,
+    { retryRateLimited: false },
+  );
+}
+
+export function getTicketApprovals(projectId: string, ticketId: string, signal: AbortSignal) {
+  return request<{
+    revision: number;
+    last_position: number;
+    rows: (TicketApprovalRule & { id: string; applies: boolean; approved: boolean })[];
+  }>(ticketPath(projectId, ticketId, "/approvals"), { signal });
+}
+
+export function decideTicketApproval(
+  projectId: string,
+  ticketId: string,
+  decision: { id: string; approved: boolean; revision: number; last_position: number },
+) {
+  return send(ticketPath(projectId, ticketId, "/approvals"), "POST", decision, false, {
+    retryRateLimited: false,
+  });
 }
 
 export interface TicketSignOffs {

@@ -63,6 +63,14 @@ identity/share pages. Only project owners can edit work rules inline under
   (`rulesDialog` and `teamDialogMember`), and the header’s ⋯ menu also opens Share.
   Rules hosts the existing Stages, project settings and dedicated Mandate
   dialogs. The header also opens the Mandate dialog.
+- Under **Rules → Who approves what → Ticket approvals**, the project owner can
+  add up to 16 named approvals. A ticket must match all selected conditions
+  (kind, risk label, requester). An empty list selects none.
+- Open **Ticket approvals** on a ticket to see matching approvals. Only the
+  project owner can approve or withdraw. Editing a ticket or renaming an approval
+  keeps the decision, even if the conditions no longer match. Removing a type
+  keeps its activity history. These decisions never block Done or change landing
+  sign-offs.
 - Only owners can use **Rules → Who approves what → Edit work rules**.
   Once saved, tighter filing, landing and sign-off requirements cannot be undone.
 - `refusals`: An identities 401/403/404 hides cached Rules values and latches an unavailable
