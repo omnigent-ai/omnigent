@@ -59,9 +59,12 @@ export function FactoryProjectSummary({
       className="@container/summary mx-auto flex min-h-0 w-full max-w-6xl flex-1 flex-col overflow-hidden px-4 pt-6 pb-4"
       data-testid="factory-project-summary"
     >
-      <div className="flex min-h-0 flex-1 flex-col gap-5 @min-[48rem]/summary:flex-row @min-[48rem]/summary:gap-10">
-        <nav aria-label="Summary sections" className="shrink-0 py-2 @min-[48rem]/summary:w-48">
-          <ul className="flex gap-1.5 overflow-x-auto @min-[48rem]/summary:flex-col @min-[48rem]/summary:gap-px">
+      <div className="flex min-h-0 flex-1 flex-col @min-[48rem]/summary:grid @min-[48rem]/summary:grid-cols-[12rem_minmax(0,1fr)] @min-[48rem]/summary:gap-10">
+        <nav
+          aria-label="Summary sections"
+          className="shrink-0 pb-3 @min-[48rem]/summary:self-start"
+        >
+          <ul className="flex gap-1 overflow-x-auto @min-[48rem]/summary:flex-col @min-[48rem]/summary:overflow-visible">
             {SECTIONS.map(({ key, label, icon: Icon }) => {
               const next = new URLSearchParams(search);
               if (key === "spend") next.delete("section");
@@ -72,16 +75,13 @@ export function FactoryProjectSummary({
                     to={`${pathname}?${next}`}
                     aria-current={selected === key ? "page" : undefined}
                     className={cn(
-                      "flex items-center gap-2 rounded-full border px-3 py-1 text-xs whitespace-nowrap transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none @min-[48rem]/summary:rounded-md @min-[48rem]/summary:border-0 @min-[48rem]/summary:px-2 @min-[48rem]/summary:py-1.5 @min-[48rem]/summary:text-sm",
+                      "flex items-center gap-2 rounded-md px-2 py-1.5 text-sm whitespace-nowrap transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
                       selected === key
-                        ? "border-transparent bg-[var(--sidebar-active)] font-medium text-[var(--sidebar-active-foreground)]"
-                        : "border-border text-muted-foreground hover:bg-muted hover:text-foreground",
+                        ? "bg-brand-accent/10 font-medium text-brand-accent"
+                        : "text-muted-foreground hover:bg-muted hover:text-foreground",
                     )}
                   >
-                    <Icon
-                      aria-hidden
-                      className="hidden size-4 shrink-0 @min-[48rem]/summary:block"
-                    />
+                    <Icon aria-hidden className="size-4 shrink-0" />
                     {label}
                   </Link>
                 </li>
@@ -91,8 +91,11 @@ export function FactoryProjectSummary({
         </nav>
         <div className="min-h-0 min-w-0 flex-1 overflow-y-auto pr-1 pb-4 [scrollbar-gutter:stable]">
           {selected === "spend" && (
-            <div className="flex flex-wrap items-center gap-2">
-              <label htmlFor={`summary-days-${projectId}`} className="text-sm">
+            <div className="mb-4 flex flex-wrap items-center gap-2">
+              <label
+                htmlFor={`summary-days-${projectId}`}
+                className="text-sm text-muted-foreground"
+              >
                 Window
               </label>
               <Select
@@ -101,12 +104,12 @@ export function FactoryProjectSummary({
                 componentId="factory_summary.window"
                 valueHasNoPii
               >
-                <SelectTrigger id={`summary-days-${projectId}`} size="sm">
+                <SelectTrigger id={`summary-days-${projectId}`} size="sm" className="text-sm">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent position="popper" align="start">
                   {SUMMARY_WINDOWS.map((option) => (
-                    <SelectItem key={option.days} value={String(option.days)}>
+                    <SelectItem key={option.days} value={String(option.days)} className="text-sm">
                       {option.label}
                     </SelectItem>
                   ))}
@@ -119,14 +122,12 @@ export function FactoryProjectSummary({
               key={key}
               aria-label={label}
               hidden={selected !== key}
-              className={cn("space-y-5", selected !== key && "hidden")}
+              className={cn("space-y-4", selected !== key && "hidden")}
             >
-              <header className="flex min-h-16 flex-wrap items-start justify-between gap-3 pb-1">
-                <div>
+              <header className="flex flex-wrap items-start justify-between gap-4">
+                <div className="space-y-1">
                   <h2 className="text-lg font-medium">{label} · Beta</h2>
-                  <p className="mt-1 max-w-xl text-sm leading-relaxed text-muted-foreground">
-                    {about}
-                  </p>
+                  <p className="max-w-xl text-sm text-muted-foreground">{about}</p>
                 </div>
               </header>
               {key === "spend" && (

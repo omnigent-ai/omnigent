@@ -353,10 +353,16 @@ export function FactoryProjectSpendBreakdown({
             disabled={!active || build.isPending}
             onClick={() => build.mutate(days)}
           >
-            {status.data?.building ? "Continue" : "Build"}
+            {status.data?.building ? "Continue building" : "Build spend breakdown"}
           </Button>
         )}
       </div>
+      {canEditBoard(permissionLevel) && (
+        <p className="text-sm text-muted-foreground">
+          Works out this window's spend by role and by ticket. On a large project it can take a few
+          clicks to finish.
+        </p>
+      )}
       {status.data?.building && (
         <p role="status">
           The last build step is incomplete. Continue manually to advance one bounded step
