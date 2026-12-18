@@ -349,6 +349,10 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
                 progress["remaining"] = batch["remaining"]
                 if batch["remaining"] == 0 or time.monotonic() - started >= DELETE_REQUEST_SECONDS:
                     break
+            if progress["deleted"] or caller.is_owner:
+                # Open panels on this project reread once: deleted tickets and, after the
+                # owner turned Factory off for cleanup, every watched one, become removals.
+                factory.ticket_activity_hinted(project_id)
             return progress
 
         return await asyncio.to_thread(clear)

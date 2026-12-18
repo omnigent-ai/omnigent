@@ -25,7 +25,7 @@ from omnigent.debug_logging import set_current_user_id
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import FactoryAccess, project_access
 from omnigent.factory.board_scan import seconds_or_off
-from omnigent.factory.runtime import FactoryRuntime, TicketActivityChange
+from omnigent.factory.runtime import FactoryRuntime, TicketActivityHint
 from omnigent.factory.ticket_store import parse_id
 from omnigent.server.routes.scheduled_task_permissions import request_from_agent
 
@@ -50,15 +50,21 @@ class SocketTickets:
         self._wake = asyncio.Event()
         self._watched: dict[tuple[str, str], int | None] = {}
         self._closed = False
-        self._unsubscribe = runtime.on_ticket_events(self._written)
+        self._unsubscribe = runtime.on_ticket_activity(self._hinted)
 
-    def _written(self, change: TicketActivityChange) -> None:
-        if change.workspace_id == self._workspace:
+    def _hinted(self, hint: TicketActivityHint) -> None:
+        if hint.workspace_id == self._workspace:
             with contextlib.suppress(RuntimeError):
-                self._loop.call_soon_threadsafe(self._changed, change)
+                self._loop.call_soon_threadsafe(self._changed, hint)
 
-    def _changed(self, change: TicketActivityChange) -> None:
-        if not self._closed and (change.project_id, change.ticket_id) in self._watched:
+    def _changed(self, hint: TicketActivityHint) -> None:
+        if self._closed:
+            return
+        if any(
+            project_id == hint.project_id
+            and (hint.ticket_ids is None or ticket_id in hint.ticket_ids)
+            for project_id, ticket_id in self._watched
+        ):
             self._wake.set()
 
     def watch(self, message: dict[str, Any]) -> bool:

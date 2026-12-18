@@ -360,6 +360,10 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
             )
             for event in recorded:
                 factory.ticket_events_pushed(event, (event,))
+            # Moved tickets reach open panels through the activity hint only.
+            factory.ticket_activity_hinted(
+                caller.project.id, {event.ticket_id for event in recorded}
+            )
             return stages
 
         stages = await run_write(background, request, caller, edit)
