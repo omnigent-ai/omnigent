@@ -1351,10 +1351,7 @@ class GitFilesystemRegistry(FilesystemRegistry):
         :raises GitStatusUnavailable: When ``git status`` cannot answer, or the
             repository has no checkout to compare.
         """
-        if _lacks_checkout(self._git_root) and self._head_commit_is_readable():
-            raise GitStatusUnavailable(
-                "The repository has no checked-out files; check out a branch to list its changes"
-            )
+        self._require_checkout()
         # A whole-tree status in normal mode can use git's untracked cache (~3x faster on
         # big repos) and overrides status.showUntrackedFiles=no; ``?? dir/`` lines are
         # then expanded by :meth:`_expand_untracked_directories`.
@@ -1409,6 +1406,8 @@ class GitFilesystemRegistry(FilesystemRegistry):
         :param path: Path relative to the workspace root.
         :returns: A file-record dict or ``None`` when the file has no
             uncommitted changes.
+        :raises GitStatusUnavailable: When ``git status`` cannot answer, or the
+            repository has no checkout to compare.
         """
         norm = _normalize_path(path, self._cwd)
         if norm is None:
@@ -1421,6 +1420,7 @@ class GitFilesystemRegistry(FilesystemRegistry):
         except ValueError:
             return None
 
+        self._require_checkout()
         # Mirror list_changed_files: a read that *could not run* (timeout /
         # spawn error / non-zero exit) raises so the diff endpoint surfaces it,
         # instead of being swallowed to ``None`` — which the endpoint turns
@@ -1479,6 +1479,16 @@ class GitFilesystemRegistry(FilesystemRegistry):
         return None
 
     # ── Internals ─────────────────────────────────────────────────
+
+    def _require_checkout(self) -> None:
+        """Raise rather than report every committed file as deleted when nothing is checked out.
+
+        :raises GitStatusUnavailable: When HEAD names a readable commit but there is no index.
+        """
+        if _lacks_checkout(self._git_root) and self._head_commit_is_readable():
+            raise GitStatusUnavailable(
+                "The repository has no checked-out files; check out a branch to list its changes"
+            )
 
     def _head_commit_is_readable(self) -> bool:
         """Return whether git can read HEAD's commit; a damaged one is left to ``git status``."""
@@ -1903,7 +1913,8 @@ class MultiRepositoryFilesystemRegistry(AgentEditFilesystemRegistry):
         """Return whether *root* is a checked-out repository git can read.
 
         The verdict is kept until *root*'s ``.git`` entry changes; *revalidate*
-        checks again regardless, as discovery does for every listing.
+        checks again regardless, as discovery does for every listing. A missing checkout
+        is checked each time: a linked worktree's checkout leaves its ``.git`` link as is.
 
         :param root: A direct child of the workspace.
         :param revalidate: Ignore a kept verdict.
@@ -1916,9 +1927,12 @@ class MultiRepositoryFilesystemRegistry(AgentEditFilesystemRegistry):
         kept = self._repository_verdicts.get(root)
         if not revalidate and kept is not None and kept[0] == signature:
             return kept[1]
-        verdict = _is_readable_git_repo(root) and not _lacks_checkout(root)
-        self._repository_verdicts[root] = (signature, verdict)
-        return verdict
+        readable = _is_readable_git_repo(root)
+        if readable and _lacks_checkout(root):
+            self._repository_verdicts.pop(root, None)
+            return False
+        self._repository_verdicts[root] = (signature, readable)
+        return readable
 
     def _reader(self, root: Path) -> GitFilesystemRegistry:
         if self._run_repository_git is None:

@@ -782,11 +782,14 @@ def test_git_list_changed_files_reports_a_missing_checkout(tmp_path: Path) -> No
     reg = GitFilesystemRegistry(watch_path=clone, git_root=clone)
     with pytest.raises(GitStatusUnavailable, match="no checked-out files; check out a branch"):
         reg.list_changed_files("any-conv", limit=100)
+    with pytest.raises(GitStatusUnavailable, match="no checked-out files; check out a branch"):
+        reg.get_changed_file("any-conv", "one.txt")
 
     _git(clone, "checkout", "-q", "HEAD")
     (clone / "one.txt").write_text("edited")
     rows = {r["path"]: r["status"] for r in reg.list_changed_files("any-conv", limit=100)}
     assert rows == {"one.txt": "modified"}
+    assert reg.get_changed_file("any-conv", "one.txt")["status"] == "modified"
 
 
 def test_git_get_changed_file_raises_on_timeout(tmp_path: Path, monkeypatch) -> None:
@@ -2182,6 +2185,10 @@ def test_multi_repo_entries_without_a_readable_checkout_are_plain_folders(
         record = reader.get_changed_file("session", "repo/file.txt")
         assert record is not None and record["repository_root"] == "repo"
         assert reader.get_baseline("repo/file.txt") == "original"
+        if entry_kind.startswith("no_checkout"):
+            # Routing notices a later checkout, which leaves a worktree's `.git` link as is.
+            _git(entry, "checkout", "-q", "HEAD")
+            assert not reader.needs_snapshot("tooling/file.txt")
     finally:
         entry.chmod(0o755)
 
