@@ -35,6 +35,8 @@ MAX_CONCURRENT_INSPECTIONS = 4
 # Largest output either subprocess may print before the answer is unknown.
 _MAX_OUTPUT_BYTES = 4 * 1024 * 1024
 _READ_CHUNK_BYTES = 64 * 1024
+# Where ``ps`` lives when the host starts with a minimal ``PATH`` that leaves it out.
+_SYSTEM_BIN_PATH = os.pathsep.join(("/usr/bin", "/bin"))
 
 # Interactive shells a terminal may run. Any other program, such as an editor or a REPL,
 # answers unknown, since only a shell's lack of children says nothing else is running.
@@ -477,7 +479,7 @@ async def read_pane_shell(
     :returns: The inspection.
     """
     path = trusted_search_path()
-    ps = shutil.which("ps", path=path)
+    ps = shutil.which("ps", path=path) or shutil.which("ps", path=_SYSTEM_BIN_PATH)
     if ps is None:
         return UNKNOWN
 
