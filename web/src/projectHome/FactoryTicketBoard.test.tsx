@@ -3725,9 +3725,9 @@ describe("Factory Summary navigation", () => {
     expect(rulesScroll.scrollTop).toBe(80);
   });
 
-  it("keeps Rules focus and scroll across ticket, Files and Team navigation", async () => {
-    const recorded = serveNavigation(true, LEVEL_MANAGE);
-    const client = renderHome(true, `/projects/Payments?tab=rules&ticket=${TICKET_ID}`, {
+  it("keeps Rules focus and scroll across ticket and Files navigation", async () => {
+    serveNavigation(true, LEVEL_MANAGE);
+    renderHome(true, `/projects/Payments?tab=rules&ticket=${TICKET_ID}`, {
       factoryAvailable: true,
     });
     await screen.findByRole("navigation", { name: "Project views" });
@@ -3736,7 +3736,6 @@ describe("Factory Summary navigation", () => {
     await within(panel).findByRole("textbox", { name: "Comment" });
     const rulesScroll = screen.getByTestId("factory-rules-content");
     const rules = () => within(screen.getByTestId("factory-rules-content").parentElement!);
-    const rulesSections = () => within(rules().getByRole("navigation", { name: "Rules sections" }));
     rulesScroll.scrollTop = 80;
     fireEvent.pointerDown(rulesScroll);
     fireEvent.scroll(rulesScroll);
@@ -3751,6 +3750,16 @@ describe("Factory Summary navigation", () => {
     fireEvent.click(within(files).getByRole("button", { name: "Close files" }));
     expect(rules().getByRole("heading", { name: "Rules" })).toBeVisible();
     expect(rulesScroll.scrollTop).toBe(80);
+  });
+
+  it("keeps unsaved Advanced settings through Rules sections and hidden invalidation", async () => {
+    const recorded = serveNavigation(true, LEVEL_MANAGE);
+    const client = renderHome(true, "/projects/Payments?tab=rules", {
+      factoryAvailable: true,
+    });
+    await screen.findByRole("navigation", { name: "Project views" });
+    const rules = () => within(screen.getByTestId("factory-rules-content").parentElement!);
+    const rulesSections = () => within(rules().getByRole("navigation", { name: "Rules sections" }));
     fireEvent.click(rulesSections().getByRole("link", { name: "Advanced" }));
     const helperLimit = rules().getByRole("spinbutton", {
       name: "Helpers per role at once",
@@ -3817,20 +3826,31 @@ describe("Factory Summary navigation", () => {
     expect(defaultModel).toHaveTextContent("Agent default");
     expect(rules().getByRole("combobox", { name: "Default effort" })).toBe(defaultEffort);
     expect(defaultEffort).toHaveTextContent("High");
-    fireEvent.click(rulesSections().getByRole("link", { name: "Agent teams" }));
+  });
+
+  it("keeps the Rules roster idle while Agent teams is open", async () => {
+    const recorded = serveNavigation(true, LEVEL_MANAGE);
+    const client = renderHome(true, "/projects/Payments?tab=rules", {
+      factoryAvailable: true,
+    });
+    const navigation = await screen.findByRole("navigation", { name: "Project views" });
+    const rules = within(screen.getByTestId("factory-rules-content").parentElement!);
+    const rulesSections = within(rules.getByRole("navigation", { name: "Rules sections" }));
+    const overviewIdentitiesKey = [...factoryKeys.identities(PROJECT_ID), "rules"] as const;
+    await waitFor(() =>
+      expect(client.getQueryState(overviewIdentitiesKey)?.status).toBe("success"),
+    );
+    fireEvent.click(rulesSections.getByRole("link", { name: "Agent teams" }));
+    expect(await screen.findByRole("heading", { name: "Agent teams" })).toBeVisible();
     const identityReads = () =>
       recorded.filter(
         ({ method, path }) =>
           method === "GET" && path.startsWith(`/v1/projects/${PROJECT_ID}/identities`),
       );
-    const overviewIdentitiesKey = [...factoryKeys.identities(PROJECT_ID), "rules"] as const;
-    await waitFor(() =>
-      expect(client.getQueryState(overviewIdentitiesKey)?.status).toBe("success"),
-    );
     const readsWhileTeamOpen = identityReads().length;
     await act(() => client.invalidateQueries({ queryKey: overviewIdentitiesKey, exact: true }));
     expect(identityReads()).toHaveLength(readsWhileTeamOpen);
-    fireEvent.click(projectViews().getByRole("link", { name: "Board" }));
+    fireEvent.click(within(navigation).getByRole("link", { name: "Board" }));
     expect(screen.getByTestId("factory-team-editor")).not.toBeVisible();
   });
 
