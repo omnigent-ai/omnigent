@@ -338,6 +338,26 @@ def test_init_envelope_carries_the_sessions_own_cost(db_uri: str) -> None:
     assert _claude_launch_metadata_from_envelope(envelope).resume_cost_usd == 1.25
 
 
+def test_init_envelope_carries_the_reported_model(db_uri: str) -> None:
+    """A runner relaunching a Default session reads the model its harness last reported."""
+    agent_store = SqlAlchemyAgentStore(db_uri)
+    conversation_store = SqlAlchemyConversationStore(db_uri)
+    agent = agent_store.create(generate_agent_id(), "claude-native-ui", "bundle/loc")
+    session = conversation_store.create_conversation(agent_id=agent.id, workspace="/tmp/ws")
+    conversation_store.update_conversation(session.id, reported_model="claude-opus-5[1m]")
+    stored = conversation_store.get_conversation(session.id)
+    assert stored is not None
+
+    envelope = parse_runner_session_init_envelope(
+        build_runner_session_init_payload(stored, server_version="0.6.0.dev0")
+    )
+
+    assert envelope is not None
+    from omnigent.runner.app import _claude_launch_metadata_from_envelope
+
+    assert _claude_launch_metadata_from_envelope(envelope).reported_model == "claude-opus-5[1m]"
+
+
 @pytest.mark.parametrize(
     "session_usage",
     [{}, {"total_cost_usd": 0}, {"total_cost_usd": 10**400}],

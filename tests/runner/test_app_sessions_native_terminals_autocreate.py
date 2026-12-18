@@ -8698,52 +8698,32 @@ async def test_auto_create_claude_terminal_maps_pick_to_real_shape_namesake(
 
 _RESUMED_CLAUDE_SESSION = "6f9619ff-8b86-4d01-b42d-00cf4fc964ff"
 _REAL_SHAPE_OPUS = "my_catalog.my_schema.claude-opus-5-5"
-_ONE_M_DEFAULT_CATALOG = [
-    {"id": "opus", "model": "claude-opus-5[1m]", "isDefault": True},
-    {"id": "haiku", "model": "claude-haiku-5"},
-]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("catalog", "transcript_model", "claude_session_id", "expected_model"),
+    ("reported_model", "external_session_id", "expected_model"),
     [
         (
-            _REAL_SHAPE_CATALOG,
             "my_catalog.my_schema.claude-haiku-5-5",
             _RESUMED_CLAUDE_SESSION,
             "my_catalog.my_schema.claude-haiku-5-5",
         ),
-        (
-            _REAL_SHAPE_CATALOG,
-            "other_catalog.other_schema.claude-retired-1",
-            _RESUMED_CLAUDE_SESSION,
-            "my_catalog.my_schema.claude-opus-5-5",
-        ),
-        # Same family as a listed row, but not listed itself.
-        (_REAL_SHAPE_CATALOG, "claude-opus-4-8", _RESUMED_CLAUDE_SESSION, _REAL_SHAPE_OPUS),
-        (_REAL_SHAPE_CATALOG, None, _RESUMED_CLAUDE_SESSION, _REAL_SHAPE_OPUS),
-        # The transcript drops [1m], so the 1M default it matches stays.
-        (_ONE_M_DEFAULT_CATALOG, "claude-opus-5", _RESUMED_CLAUDE_SESSION, "claude-opus-5[1m]"),
-        # An id that cannot name a transcript launches on the default.
-        (
-            _REAL_SHAPE_CATALOG,
-            "my_catalog.my_schema.claude-haiku-5-5",
-            "bad\x00id",
-            _REAL_SHAPE_OPUS,
-        ),
+        ("other_catalog.other_schema.claude-retired-1", _RESUMED_CLAUDE_SESSION, _REAL_SHAPE_OPUS),
+        (None, _RESUMED_CLAUDE_SESSION, _REAL_SHAPE_OPUS),
+        # A new session keeps the catalog default even with a reported model.
+        ("my_catalog.my_schema.claude-haiku-5-5", None, _REAL_SHAPE_OPUS),
     ],
-    ids=["listed", "unlisted", "same-family", "no-transcript", "1m-default", "invalid-id"],
+    ids=["listed", "unlisted", "none-reported", "new-session"],
 )
-async def test_auto_create_claude_terminal_default_resume_keeps_the_last_model(
-    catalog: list[dict[str, object]],
-    transcript_model: str | None,
-    claude_session_id: str,
+async def test_auto_create_claude_terminal_default_resume_keeps_the_reported_model(
+    reported_model: str | None,
+    external_session_id: str | None,
     expected_model: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A Default resume runs on the model its transcript last ran on, not the catalog default."""
+    """A Default resume runs on the model the session last reported, not the catalog default."""
     monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "root")
     monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
@@ -8757,28 +8737,15 @@ async def test_auto_create_claude_terminal_default_resume_keeps_the_last_model(
         "omnigent.harnesses.claude_native.main._CLAUDE_CODE_MANAGED_SETTINGS_PATHS",
         (managed_settings,),
     )
-    _seed_claude_catalog(catalog, None, stale=False)
+    _seed_claude_catalog(_REAL_SHAPE_CATALOG, None, stale=False)
     _use_real_claude_catalog(monkeypatch, outcome=None)
-    project_dir = tmp_path / "claude-project"
-    project_dir.mkdir()
-    transcript = project_dir / f"{_RESUMED_CLAUDE_SESSION}.jsonl"
-    if transcript_model is not None:
-        records = [
-            {"type": "assistant", "message": {"role": "assistant", "model": "claude-opus-5-5"}},
-            {"type": "assistant", "message": {"role": "assistant", "model": transcript_model}},
-            {"type": "assistant", "message": {"role": "assistant", "model": "<synthetic>"}},
-        ]
-        transcript.write_text("".join(json.dumps(record) + "\n" for record in records))
-    monkeypatch.setattr(
-        "omnigent.harnesses.claude_native.main._claude_project_dir_for_cwd",
-        lambda _cwd: project_dir,
-    )
+    transcript = tmp_path / f"{_RESUMED_CLAUDE_SESSION}.jsonl"
+    transcript.write_text('{"type": "user", "message": {"role": "user"}}\n')
 
     async def _rebuilt_transcript(*_args: object, **_kwargs: object) -> Path:
-        # The rebuild from server history records no model; it must not erase the last one.
-        transcript.write_text('{"type": "user", "message": {"role": "user"}}\n')
         return transcript
 
+    # The transcript rebuild reads server history; this test is about the launch model.
     monkeypatch.setattr(
         "omnigent.harnesses.claude_native.main._ensure_local_claude_resume_transcript",
         _rebuilt_transcript,
@@ -8790,7 +8757,8 @@ async def test_auto_create_claude_terminal_default_resume_keeps_the_last_model(
             200,
             json={
                 "model_override": None,
-                "external_session_id": claude_session_id,
+                "reported_model": reported_model,
+                "external_session_id": external_session_id,
                 "labels": {},
             },
         )
@@ -8812,6 +8780,44 @@ async def test_auto_create_claude_terminal_default_resume_keeps_the_last_model(
     args = captured["spec"].args
     assert args[args.index("--model") + 1] == expected_model
     await fake_client.aclose()
+
+
+_OPUS_BASE_ROW = {"id": "opus", "model": "claude-opus-5"}
+_OPUS_1M_ROW = {"id": "opus[1m]", "model": "claude-opus-5[1m]"}
+_HAIKU_DEFAULT_ROW = {"id": "haiku", "model": "claude-haiku-5", "isDefault": True}
+
+
+@pytest.mark.parametrize(
+    ("rows", "reported", "expected"),
+    [
+        # An exact row wins, so a reported 1M model keeps its 1M row.
+        (
+            [_HAIKU_DEFAULT_ROW, _OPUS_BASE_ROW, _OPUS_1M_ROW],
+            "claude-opus-5[1m]",
+            "claude-opus-5[1m]",
+        ),
+        ([_HAIKU_DEFAULT_ROW, _OPUS_BASE_ROW, _OPUS_1M_ROW], "claude-opus-5", "claude-opus-5"),
+        # Without an exact row, a 1M default whose base model was reported stays.
+        (
+            [{**_OPUS_1M_ROW, "isDefault": True}, _HAIKU_DEFAULT_ROW | {"isDefault": False}],
+            "claude-opus-5",
+            "claude-opus-5[1m]",
+        ),
+        # A unique non-default row matched without [1m].
+        ([_HAIKU_DEFAULT_ROW, _OPUS_1M_ROW], "claude-opus-5", "claude-opus-5[1m]"),
+        # A same-family model no row lists is not a match.
+        ([_HAIKU_DEFAULT_ROW, _OPUS_BASE_ROW], "claude-opus-4-8", None),
+        ([_HAIKU_DEFAULT_ROW, _OPUS_BASE_ROW], "system.ai.claude-opus-5", "claude-opus-5"),
+    ],
+    ids=["exact-1m", "exact-base", "1m-default", "unique-1m", "same-family", "gateway-prefix"],
+)
+def test_claude_resumed_catalog_model(
+    rows: list[dict[str, object]], reported: str, expected: str | None
+) -> None:
+    """The reported model maps onto a row the catalog offers, or onto nothing."""
+    from omnigent.runner.native.orchestration import _claude_resumed_catalog_model
+
+    assert _claude_resumed_catalog_model(rows, reported) == expected
 
 
 @pytest.mark.asyncio

@@ -783,6 +783,8 @@ class _CodexNativeLaunchConfig:
         ``["--config", "approval_policy=on-request"]``.
     :param model_override: Persisted model override, e.g.
         ``"gpt-5.4-mini"``.
+    :param reported_model: The model the harness last reported running, e.g.
+        ``"gpt-5.6-sol"``; ``None`` when none is recorded.
     :param external_session_id: Existing Codex thread id to resume, e.g.
         ``"thread_abc123"``.
     :param fork_source_id: SOURCE conversation id stamped on a forked
@@ -854,6 +856,7 @@ class _CodexNativeLaunchConfig:
     #: The session is a child whose replies its parent receives, so one-time user
     #: offers are left to top-level sessions.
     has_parent: bool = False
+    reported_model: str | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1754,6 +1757,7 @@ async def _codex_native_launch_config(
         reasoning_effort=reasoning_effort,
         bridge_id=bridge_id,
         has_parent=bool(snapshot.get("parent_session_id")),
+        reported_model=_snapshot_reported_model(snapshot),
     )
 
 
@@ -5685,27 +5689,6 @@ async def _link_codex_framework_skills(
         )
 
 
-def _codex_resumed_thread_model(codex_home: Path, thread_id: str | None) -> str | None:
-    """
-    Return the model a resumed Codex thread last ran on, from its local rollout.
-
-    :param codex_home: The session's private ``CODEX_HOME``.
-    :param thread_id: The Codex thread being resumed, or ``None`` for a new thread.
-    :returns: The model, e.g. ``"gpt-5.6-sol"``, or ``None`` when the thread is
-        new, has no rollout on this host, or no turn in it records a model.
-    """
-    if thread_id is None:
-        return None
-    from omnigent.harnesses.codex_native.forwarder import codex_rollout_last_turn_model
-    from omnigent.harnesses.codex_native.main import _find_codex_rollout
-
-    try:
-        rollout = _find_codex_rollout(codex_home, thread_id)
-        return codex_rollout_last_turn_model(rollout) if rollout is not None else None
-    except OSError:
-        return None
-
-
 async def _auto_create_codex_terminal(
     session_id: str,
     resource_registry: SessionResourceRegistry,
@@ -6007,24 +5990,20 @@ async def _auto_create_codex_terminal(
             # A workspace listing is not Codex's model/list, so only Codex rows seed the launch.
             _codex_catalog, _codex_catalog_was_stale = _launch_models.rows, _launch_models.stale
         if _codex_launch.model is None and _codex_launch.profile is None and _codex_catalog:
-            # A resumed thread keeps the model it last ran on while the list still
-            # offers it: the catalog default can name another model (the first
-            # launch may have run before the catalog was cached).
-            _resumed_model = (
-                await asyncio.to_thread(
-                    _codex_resumed_thread_model, codex_home, launch_config.external_session_id
-                )
-                if launch_config.model_override is None and unpinned_model is None
-                else None
-            )
+            # A Default resume keeps the model the session last reported running
+            # while the list still offers it: the catalog default can name
+            # another model (the first launch may have run before it was cached).
             _resumed_slug = (
-                codex_reachable_model_slug(_resumed_model, _codex_catalog)
-                if _resumed_model
+                codex_reachable_model_slug(launch_config.reported_model, _codex_catalog)
+                if launch_config.reported_model
+                and launch_config.external_session_id is not None
+                and launch_config.model_override is None
+                and unpinned_model is None
                 else None
             )
             if _resumed_slug is not None:
                 _logger.info(
-                    "codex session=%s resumes on its thread's last model %r",
+                    "codex session=%s resumes on its reported model %r",
                     session_id,
                     _resumed_slug,
                     extra={"session_id": session_id},
@@ -9981,6 +9960,8 @@ class _ClaudeSessionLaunchMetadata:
     fork_carry_history: bool = False
     #: The session's own recorded cost, which a cold resume restores into Claude.
     resume_cost_usd: float | None = None
+    #: The model the harness last reported running; a Default resume relaunches on it.
+    reported_model: str | None = None
     #: Both routing fields come from ``routing_class_from_snapshot``, so an
     #: auto-harness session always reads as routing-enabled too. Deriving them
     #: separately was the bug: a sub-agent child of a routed parent carries the
@@ -10035,6 +10016,7 @@ def _claude_launch_metadata_from_envelope(
         ),
         fork_carry_history=snapshot.labels.get(FORK_CARRY_HISTORY_LABEL_KEY) == "1",
         resume_cost_usd=snapshot.own_cost_usd,
+        reported_model=_snapshot_reported_model(snapshot.model_dump()),
         has_parent=bool(snapshot.parent_session_id),
         side_chat=snapshot.labels.get(SIDE_CHAT_LABEL_KEY) == "1",
     )
@@ -10107,6 +10089,7 @@ async def _load_legacy_claude_launch_metadata(
         ),
         fork_carry_history=labels.get(FORK_CARRY_HISTORY_LABEL_KEY) == "1",
         resume_cost_usd=_claude_resume_cost_from_snapshot(snapshot),
+        reported_model=_snapshot_reported_model(snapshot),
         has_parent=bool(snapshot.get("parent_session_id")),
         side_chat=labels.get(SIDE_CHAT_LABEL_KEY) == "1",
     )
@@ -10207,67 +10190,68 @@ async def _clear_session_model_override(
         )
 
 
-def _claude_resumed_session_model(workspace: Path, external_session_id: str) -> str | None:
+def _snapshot_reported_model(snapshot: Mapping[str, object]) -> str | None:
     """
-    Return the model a resumed Claude session last ran on, from its local transcript.
+    Return the model a session snapshot says its harness last reported running.
 
-    :param workspace: The resolved directory the session runs in.
-    :param external_session_id: The Claude session id being resumed.
-    :returns: The model, e.g. ``"claude-opus-5"``, or ``None`` when the
-        transcript is not on this host or no assistant record names a model.
+    :param snapshot: Session snapshot, e.g. ``{"reported_model": "gpt-5.6-sol"}``.
+    :returns: The model, or ``None`` when none is recorded.
     """
-    from omnigent.harnesses.claude_native.bridge import claude_transcript_last_model
-    from omnigent.harnesses.claude_native.main import (
-        _CLAUDE_SESSION_ID_RE,
-        _claude_project_dir_for_cwd,
-    )
+    from omnigent.models.model_metadata import concrete_reported_model
 
-    if not _CLAUDE_SESSION_ID_RE.fullmatch(external_session_id):
-        return None
-    try:
-        return claude_transcript_last_model(
-            _claude_project_dir_for_cwd(workspace) / f"{external_session_id}.jsonl"
-        )
-    except OSError:
-        return None
+    return concrete_reported_model(snapshot.get("reported_model"))
 
 
-def _claude_resumed_catalog_model(rows: list[dict[str, object]], recorded: str) -> str | None:
+def _claude_resumed_catalog_model(rows: list[dict[str, object]], reported: str) -> str | None:
     """
-    Return the catalog's launch model for the model a resumed Claude session last ran on.
+    Return the catalog's launch model for the model a resumed Claude session reported.
 
-    Claude strips ``[1m]`` before calling the API, so a transcript cannot tell a 1M
-    variant from its base model; when the catalog default is either one, the default
-    wins, keeping the launch a Default pin would have made.
+    A row that names the reported model exactly wins. Otherwise rows are compared
+    without ``[1m]``, and the catalog default wins when it matches, keeping the
+    launch a Default pin would have made.
 
     :param rows: Catalog rows, e.g. ``[{"id": "opus[1m]", "model": "claude-opus-5"}]``.
-    :param recorded: The transcript's model, e.g. ``"claude-opus-5"``.
+    :param reported: The reported model, e.g. ``"claude-opus-5[1m]"``.
     :returns: The matching row's launch model, or ``None`` when no row, or several
         different rows, offer the model.
     """
     from omnigent.models.claude_model_vocabulary import prefix_folded_model_id
     from omnigent.models.model_catalog_store import default_row
 
-    def base_model(model: object) -> str | None:
+    def folded(model: object, *, drop_1m: bool) -> str | None:
         if not isinstance(model, str) or not model.strip():
             return None
-        return prefix_folded_model_id(model).removesuffix("[1m]")
+        model = prefix_folded_model_id(model)
+        return model.removesuffix("[1m]") if drop_1m else model
 
     def launch_model(row: dict[str, object]) -> str | None:
         return str(row.get("model") or row.get("id") or "") or None
 
-    target = base_model(recorded)
-    matches = [
+    def unique_launch_model(matches: list[dict[str, object]]) -> str | None:
+        launch_models = {model for row in matches if (model := launch_model(row)) is not None}
+        return launch_models.pop() if len(launch_models) == 1 else None
+
+    exact = folded(reported, drop_1m=False)
+    exact_matches = [
         row
         for row in rows
-        if target is not None
-        and target in (base_model(row.get("id")), base_model(row.get("model")))
+        if exact is not None
+        and exact
+        in (folded(row.get("id"), drop_1m=False), folded(row.get("model"), drop_1m=False))
+    ]
+    if exact_matches:
+        return unique_launch_model(exact_matches)
+    base = folded(reported, drop_1m=True)
+    base_matches = [
+        row
+        for row in rows
+        if base is not None
+        and base in (folded(row.get("id"), drop_1m=True), folded(row.get("model"), drop_1m=True))
     ]
     default = default_row(rows)
-    if default is not None and any(row is default for row in matches):
+    if default is not None and any(row is default for row in base_matches):
         return launch_model(default)
-    launch_models = {model for row in matches if (model := launch_model(row)) is not None}
-    return launch_models.pop() if len(launch_models) == 1 else None
+    return unique_launch_model(base_matches)
 
 
 async def _auto_create_claude_terminal(
@@ -10541,12 +10525,6 @@ async def _auto_create_claude_terminal(
 
     # A side chat's copied parent history is reference context only.
     reference_boundary = SIDE_REFERENCE_ONLY_INSTRUCTIONS if launch_metadata.side_chat else None
-    # Read before the transcript is rebuilt from server history, which records no model.
-    resumed_claude_model: str | None = None
-    if session_external_id is not None and not session_model_override:
-        resumed_claude_model = await asyncio.to_thread(
-            _claude_resumed_session_model, Path(workspace).resolve(), session_external_id
-        )
     if server_client is not None and session_external_id is not None:
         from omnigent.harnesses.claude_native.main import (
             _claude_resume_session_id,
@@ -10952,21 +10930,24 @@ async def _auto_create_claude_terminal(
                     )
                     launch_model = unpinned_launch_model
         if launch_model is None and launch_catalog:
-            # A resumed session keeps the model it last ran on while the catalog
-            # still serves it: the catalog default can name another model.
-            resumed_spelling = (
-                _claude_resumed_catalog_model(launch_catalog, resumed_claude_model)
-                if resumed_claude_model
+            # A Default resume keeps the model the session last reported running
+            # while the catalog still offers it: the catalog default can name
+            # another model.
+            resumed_model = (
+                _claude_resumed_catalog_model(launch_catalog, launch_metadata.reported_model)
+                if launch_metadata.reported_model
+                and session_external_id is not None
+                and not session_model_override
                 else None
             )
-            if resumed_spelling:
+            if resumed_model:
                 _logger.info(
-                    "claude session=%s resumes on its last model %r",
+                    "claude session=%s resumes on its reported model %r",
                     session_id,
-                    resumed_spelling,
+                    resumed_model,
                     extra={"session_id": session_id},
                 )
-                launch_model = resumed_spelling
+                launch_model = resumed_model
             # A stale entry's default is yesterday's answer: pinning it as
             # ``--model`` turns a provider-side retirement or entitlement
             # change into a hard launch failure. Launch bare instead — the

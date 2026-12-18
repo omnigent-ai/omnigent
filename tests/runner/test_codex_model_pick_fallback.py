@@ -921,7 +921,7 @@ _RESUMED_THREAD = "019e96aa-0be2-7343-8d3b-6f914d60936d"
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("pick", "thread_model", "expected_model"),
+    ("pick", "reported_model", "expected_model"),
     [
         (None, "gpt-6.1-sol", "gpt-6.1-sol"),
         (None, "system.ai.gpt-6-1-sol", "gpt-6.1-sol"),
@@ -930,36 +930,22 @@ _RESUMED_THREAD = "019e96aa-0be2-7343-8d3b-6f914d60936d"
         # An unavailable explicit pick keeps falling back to the catalog default.
         (_RETIRED_PICK, "gpt-6.1-sol", "gpt-6-astra"),
     ],
-    ids=["listed", "gateway-spelling", "unlisted", "no-rollout", "unavailable-pick"],
+    ids=["listed", "gateway-spelling", "unlisted", "none-reported", "unavailable-pick"],
 )
-async def test_default_resume_keeps_the_threads_last_model(
+async def test_default_resume_keeps_the_reported_model(
     pick: str | None,
-    thread_model: str | None,
+    reported_model: str | None,
     expected_model: str,
     codex_launch_harness: _LaunchHarness,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A Default resume runs on the model its thread last ran on, not the catalog default."""
+    """A Default resume runs on the model the session last reported, not the catalog default."""
     harness = codex_launch_harness
     harness.use_real_launch_building(monkeypatch)
     harness.snapshot["model_override"] = pick
+    harness.snapshot["reported_model"] = reported_model
     harness.snapshot["external_session_id"] = _RESUMED_THREAD
     harness.seed_catalog([{"id": "gpt-6-astra", "isDefault": True}, {"id": "gpt-6.1-sol"}])
-    if thread_model is not None:
-        codex_home = codex_native_bridge.codex_home_for_bridge_dir(
-            codex_native_bridge.bridge_dir_for_bridge_id(_SESSION_ID)
-        )
-        rollout_dir = codex_home / "sessions" / "2026" / "10" / "15"
-        rollout_dir.mkdir(parents=True)
-        (rollout_dir / f"rollout-2026-10-15T16-28-06-{_RESUMED_THREAD}.jsonl").write_text(
-            json.dumps({"type": "session_meta", "payload": {"id": _RESUMED_THREAD}})
-            + "\n"
-            + json.dumps({"type": "turn_context", "payload": {"model": "gpt-6-astra"}})
-            + "\n"
-            + json.dumps({"type": "turn_context", "payload": {"model": thread_model}})
-            + "\n",
-            encoding="utf-8",
-        )
     monkeypatch.setattr(
         "omnigent.harnesses.codex_native.main._ensure_local_codex_resume_rollout", AsyncMock()
     )
@@ -970,6 +956,22 @@ async def test_default_resume_keeps_the_threads_last_model(
 
     assert f"model={json.dumps(expected_model)}" in harness.servers[0].config_overrides
     assert harness.resets == ([{"expected_model_override": pick}] if pick else [])
+
+
+@pytest.mark.asyncio
+async def test_default_new_session_ignores_a_reported_model(
+    codex_launch_harness: _LaunchHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only a resume relaunches on the reported model; a new thread keeps the catalog default."""
+    harness = codex_launch_harness
+    harness.use_real_launch_building(monkeypatch)
+    harness.snapshot["model_override"] = None
+    harness.snapshot["reported_model"] = "gpt-6.1-sol"
+    harness.seed_catalog([{"id": "gpt-6-astra", "isDefault": True}, {"id": "gpt-6.1-sol"}])
+
+    await harness.launch()
+
+    assert 'model="gpt-6-astra"' in harness.servers[0].config_overrides
 
 
 _FORK_PICK = "system.ai.gpt-6-1-sol"

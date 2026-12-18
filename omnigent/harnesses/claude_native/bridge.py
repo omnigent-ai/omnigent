@@ -10748,32 +10748,6 @@ def _model_from_transcript_entry(entry: _JsonObject) -> str | None:
     return concrete_reported_model(message.get("model"))
 
 
-def claude_transcript_last_model(transcript_path: Path) -> str | None:
-    """
-    Return ``message.model`` from a transcript's last assistant record that names one.
-
-    :param transcript_path: Claude transcript JSONL.
-    :returns: The model, e.g. ``"claude-opus-5"``, or ``None`` when no
-        assistant record names one.
-    :raises OSError: When the transcript cannot be read.
-    """
-    model: str | None = None
-    # A torn or corrupt line must not hide the model recorded on the others.
-    with transcript_path.open(encoding="utf-8", errors="replace") as transcript:
-        for line in transcript:
-            # Skip the JSON parse for records that cannot be assistant messages.
-            if '"assistant"' not in line:
-                continue
-            try:
-                entry = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            recorded = _model_from_transcript_entry(entry) if isinstance(entry, dict) else None
-            if recorded is not None:
-                model = recorded
-    return model
-
-
 def _custom_title_from_transcript_entry(entry: _JsonObject) -> str | None:
     """
     Return ``customTitle`` from a ``custom-title`` transcript record.
