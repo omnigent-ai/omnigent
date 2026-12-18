@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { sentXhrs } from "@/test/fetchBackedXhr";
 
+import { ACTIVITY_AGE_HEADER, recordActivity, resetActivityForTests } from "./activity";
 import {
   getCliServerUrl,
   hostFetch,
@@ -12,6 +13,7 @@ import {
 } from "./host";
 
 afterEach(() => {
+  resetActivityForTests();
   setOmnigentHostConfig({});
   delete window.__OMNIGENT_BASE_PATH__;
   vi.restoreAllMocks();
@@ -49,7 +51,20 @@ describe("hostFetch base path", () => {
       .spyOn(globalThis, "fetch")
       .mockResolvedValue(new Response(null, { status: 200 }));
     await hostFetch("/v1/sessions");
-    expect(fetchSpy).toHaveBeenCalledWith("/proxy/6767/v1/sessions", undefined);
+    expect(fetchSpy).toHaveBeenCalledWith("/proxy/6767/v1/sessions", expect.any(Object));
+  });
+
+  it("attaches the activity age to standalone requests", async () => {
+    recordActivity();
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(new Response(null, { status: 200 }));
+    await hostFetch("/v1/sessions", { headers: { Accept: "application/json" } });
+    const init = fetchSpy.mock.calls[0][1] as RequestInit;
+    const headers = new Headers(init.headers);
+    expect(headers.get(ACTIVITY_AGE_HEADER)).toMatch(/^\d+$/);
+    expect(headers.get("Accept")).toBe("application/json");
+    resetActivityForTests();
   });
 
   it("does not rebase when embedded (a host fetcher is installed)", async () => {
@@ -220,16 +235,25 @@ describe("hostFetch upload progress", () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue(
       new Response('{"id":"file_1"}', { status: 201, headers: { "X-Reply": "yes" } }),
     );
+    recordActivity();
+    window.__OMNIGENT_BASE_PATH__ = "/proxy/6767";
     const onUploadProgress = vi.fn();
     const body = new Blob(["abc"]);
 
     const res = await hostFetch(
       "/v1/upload",
-      { method: "POST", body, headers: { "X-Custom": "kept" } },
+      {
+        method: "POST",
+        body,
+        headers: { "X-Custom": "kept", "X-Databricks-Omnigent-Slice-Key": "slice-a" },
+      },
       { onUploadProgress },
     );
 
     const xhr = sentXhrs.at(-1)!;
+    expect(xhr.url).toBe("/proxy/6767/v1/upload");
+    expect(xhr.requestHeaders.get(ACTIVITY_AGE_HEADER)).toMatch(/^\d+$/);
+    expect(xhr.requestHeaders.get("X-Databricks-Omnigent-Slice-Key")).toBe("slice-a");
     expect(xhr.method).toBe("POST");
     expect(xhr.requestHeaders.get("X-Custom")).toBe("kept");
     expect(xhr.body).toBe(body);
@@ -299,15 +323,30 @@ describe("hostFetch upload progress", () => {
   it("leaves an embedding's fetcher in charge, with no XMLHttpRequest and no progress", async () => {
     vi.resetModules();
     const fresh = await import("./host");
-    const fetcher = vi.fn().mockResolvedValue(new Response(null, { status: 200 }));
-    fresh.setOmnigentHostConfig({ fetcher });
-    const sentBefore = sentXhrs.length;
-    const onUploadProgress = vi.fn();
+    const activity = await import("./activity");
+    activity.recordActivity();
+    try {
+      const fetchSpy = vi
+        .spyOn(globalThis, "fetch")
+        .mockResolvedValue(new Response(null, { status: 200 }));
+      await fresh.hostFetch("/v1/sessions");
+      expect(new Headers(fetchSpy.mock.calls[0][1]?.headers).get(ACTIVITY_AGE_HEADER)).toMatch(
+        /^\d+$/,
+      );
 
-    await fresh.hostFetch("/v1/upload", { method: "POST", body: "x" }, { onUploadProgress });
+      const fetcher = vi.fn().mockResolvedValue(new Response(null, { status: 200 }));
+      fresh.setOmnigentHostConfig({ fetcher });
+      const sentBefore = sentXhrs.length;
+      const onUploadProgress = vi.fn();
 
-    expect(fetcher).toHaveBeenCalledTimes(1);
-    expect(sentXhrs.length).toBe(sentBefore);
-    expect(onUploadProgress).not.toHaveBeenCalled();
+      await fresh.hostFetch("/v1/upload", { method: "POST", body: "x" }, { onUploadProgress });
+
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      expect(new Headers(fetcher.mock.calls[0][1].headers).has(ACTIVITY_AGE_HEADER)).toBe(false);
+      expect(sentXhrs.length).toBe(sentBefore);
+      expect(onUploadProgress).not.toHaveBeenCalled();
+    } finally {
+      activity.resetActivityForTests();
+    }
   });
 });
