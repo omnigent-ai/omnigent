@@ -3167,3 +3167,36 @@ async def test_prompt_input_item_id_is_current_or_null(fresh_session, tail, expe
         assert prompts[0]["params"]["prompt"] == [{"type": "text", "text": ""}]
     if fresh_session and tail.get("role") == "user":
         assert "old reply" in prompts[0]["params"]["prompt"][0]["text"]
+
+
+# ---------------------------------------------------------------------------
+# stdin writes stay bounded when the agent stops reading
+# ---------------------------------------------------------------------------
+
+
+async def _attach_process(ex: AcpExecutor, *argv: str) -> asyncio.subprocess.Process:
+    proc = await asyncio.create_subprocess_exec(
+        *argv,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    ex._proc = proc
+    ex._session_id = "s1"
+    return proc
+
+
+@pytest.mark.asyncio
+async def test_stalled_stdin_write_fails_and_frees_interrupt() -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="x", name="Stalled"))
+    proc = await _attach_process(ex, sys.executable, "-c", "import time; time.sleep(60)")
+    big = {"jsonrpc": "2.0", "method": "session/prompt", "params": {"text": "x" * 4_000_000}}
+    try:
+        with patch.object(acp_executor_module, "_STDIN_WRITE_TIMEOUT_SECONDS", 0.5):
+            with pytest.raises(BrokenPipeError, match="stopped reading stdin"):
+                await asyncio.wait_for(ex._send(big), 5)
+            # The write lock is free again, and the closed pipe fails fast.
+            assert await asyncio.wait_for(ex.interrupt_session("s1"), 5) is False
+    finally:
+        proc.kill()
+        await proc.wait()
