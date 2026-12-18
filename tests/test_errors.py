@@ -18,6 +18,7 @@ from omnigent.errors import (
     ErrorPhase,
     OmnigentError,
     StaleCursorError,
+    WrongReplicaError,
     category_for_code,
     classify_exception,
     impact_for_code,
@@ -88,6 +89,7 @@ def test_omnigent_error_with_harness_violation_code_returns_500() -> None:
         (ErrorCode.UPSTREAM_CANCELLED, 499),
         (ErrorCode.UPSTREAM_PERMISSION_DENIED, 403),
         (ErrorCode.STALE_CURSOR, 400),
+        (ErrorCode.RATE_LIMITED, 429),
     ],
 )
 def test_all_error_codes_have_http_status_mapping(code: str, expected_status: int) -> None:
@@ -134,6 +136,7 @@ def test_every_error_code_has_a_concrete_category() -> None:
         (ErrorCode.UPSTREAM_CANCELLED, ErrorCategory.UPSTREAM),
         (ErrorCode.UPSTREAM_PERMISSION_DENIED, ErrorCategory.UPSTREAM),
         (ErrorCode.STALE_CURSOR, ErrorCategory.USER),
+        (ErrorCode.RATE_LIMITED, ErrorCategory.USER),
     ],
 )
 def test_code_category_mapping(code: str, expected_category: ErrorCategory) -> None:
@@ -205,6 +208,7 @@ def test_every_error_code_has_an_impact() -> None:
         (ErrorCode.HOST_OFFLINE, ErrorImpact.TRANSIENT),
         (ErrorCode.WRONG_REPLICA, ErrorImpact.TRANSIENT),
         (ErrorCode.UPSTREAM_CANCELLED, ErrorImpact.TRANSIENT),
+        (ErrorCode.RATE_LIMITED, ErrorImpact.TRANSIENT),
         # Benign: a rejected request that leaves the session healthy.
         (ErrorCode.NOT_FOUND, ErrorImpact.BENIGN),
         (ErrorCode.INVALID_INPUT, ErrorImpact.BENIGN),
@@ -442,6 +446,7 @@ def test_every_error_code_has_a_phase() -> None:
         (ErrorCode.INTERNAL_ERROR, ErrorPhase.UNKNOWN, False),
         (ErrorCode.UPSTREAM_CANCELLED, ErrorPhase.UNKNOWN, False),
         (ErrorCode.UPSTREAM_PERMISSION_DENIED, ErrorPhase.UNKNOWN, False),
+        (ErrorCode.RATE_LIMITED, ErrorPhase.UNKNOWN, False),
     ],
 )
 def test_code_phase_and_harness_boundary(
@@ -483,6 +488,22 @@ def test_stale_cursor_error_carries_cursor_and_maps_to_400() -> None:
     assert err.http_status == 400
     assert err.cursor_id == "conv_gone"
     assert "conv_gone" in err.message
+
+
+@pytest.mark.parametrize(
+    "host_id",
+    [
+        "0123456789abcdef0123456789abcdef",
+        "host_0123456789abcdef0123456789abcdef",
+        "01234567-89ab-cdef-0123-456789abcdef",
+    ],
+)
+def test_wrong_replica_error_names_the_bare_host_id(host_id: str) -> None:
+    """The host dials with its bare id, and ingress routes on the literal key."""
+    err = WrongReplicaError("host 'laptop' is on another replica", host_id=host_id)
+    assert err.code == ErrorCode.WRONG_REPLICA
+    assert err.http_status == 400
+    assert err.host_id == "0123456789abcdef0123456789abcdef"
 
 
 def test_restart_on_stale_cursor_restarts_then_returns() -> None:

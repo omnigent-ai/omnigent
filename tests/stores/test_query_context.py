@@ -165,8 +165,12 @@ def test_conversation_store_names_create_and_get_queries(
         )
         assert query_names == [
             "omnigent.conversation_store.select_parent_conversation",
+            "omnigent.conversation_store.select_conversation_labels",
             "omnigent.conversation_store.select_conversation_metadata_by_id",
             "omnigent.conversation_store.select_duplicate_child_title",
+            # Read the parent's automation origin and run before inserting its child.
+            "omnigent.conversation_store.insert_conversation",
+            "omnigent.conversation_store.insert_conversation",
             "omnigent.conversation_store.insert_conversation",
             "omnigent.conversation_store.insert_conversation_metadata",
         ]

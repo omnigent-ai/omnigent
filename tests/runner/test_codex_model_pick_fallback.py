@@ -24,7 +24,7 @@ from omnigent.models import model_catalog_store
 from omnigent.runner.app import ResolvedSpec
 from omnigent.runner.native import orchestration as runner_native
 from omnigent.runner.resource_registry import SessionResourceRegistry
-from omnigent.spec.types import AgentSpec, ExecutorSpec
+from omnigent.spec.types import AgentSpec, ExecutorSpec, ToolGroupsConfig
 from tests.runner.conftest import (
     REAL_CODEX_LAUNCH_CATALOG,
     REAL_CODEX_REPROBED_LAUNCH_CATALOG,
@@ -35,6 +35,18 @@ _CODEX_PATH = "/missing-test-bin/codex"
 _SESSION_ID = "c91a9d508b344ad59c65628ed80b5230"
 _PROVIDER_DEFAULT = "gpt-5.6-terra"
 _RETIRED_PICK = "gpt-5.4-retired"
+# Captured before the fixture swaps in its scripted resolver.
+_REAL_RESOLVE_NATIVE_CODEX_LAUNCH = codex_app.resolve_native_codex_launch
+_REAL_BUILD_CODEX_NATIVE_SERVER = codex_app.build_codex_native_server
+# Ambient Codex detection reads ~/.codex/config.toml and needs self-contained auth.
+_GATEWAY_PROVIDER_TOML = (
+    'model_provider = "aigateway"\n\n'
+    "[model_providers.aigateway]\n"
+    'name = "AI Gateway"\n'
+    'base_url = "https://gateway.example.com/openai/v1"\n'
+    'experimental_bearer_token = "gateway-test-token"\n'
+    'wire_api = "responses"\n'
+)
 
 
 def _unavailable_notice(pick: str, launched: str) -> dict[str, str]:
@@ -65,8 +77,30 @@ class _LaunchHarness:
     response_status: dict[str, int]
     workspace_models: Mock
     routing: dict[str, bool]
+    servers: list[Any]
+    home: Path
 
-    async def launch(self) -> SessionResourceView:
+    def use_real_launch_building(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Run the real resolver and server builder; only the app-server process is faked."""
+        # Ambient provider detection reads HOME, so give it a scratch home with its own provider.
+        monkeypatch.setenv("HOME", str(self.home))
+        (self.home / ".codex").mkdir(parents=True, exist_ok=True)
+        (self.home / ".codex" / "config.toml").write_text(_GATEWAY_PROVIDER_TOML)
+        monkeypatch.setattr(
+            codex_app, "resolve_native_codex_launch", _REAL_RESOLVE_NATIVE_CODEX_LAUNCH
+        )
+
+        def build_real_server(**kwargs: Any) -> Any:
+            self.builds.append(kwargs)
+            server = _REAL_BUILD_CODEX_NATIVE_SERVER(**kwargs)
+            self.servers.append(server)
+            return server
+
+        monkeypatch.setattr(codex_app, "build_codex_native_server", build_real_server)
+        monkeypatch.setattr(codex_app.CodexNativeAppServer, "start", AsyncMock())
+        monkeypatch.setattr(codex_app.CodexNativeAppServer, "close", AsyncMock())
+
+    async def launch(self, *, bundle_dir: Path | None = None) -> SessionResourceView:
         """Run the production launch path, including snapshot and catalog reads."""
         return await runner_native._auto_create_codex_terminal(
             _SESSION_ID,
@@ -74,6 +108,7 @@ class _LaunchHarness:
             lambda _sid, _event: None,
             agent_spec=self.agent_spec,
             server_client=self.server_client,
+            bundle_dir=bundle_dir,
         )
 
     def catalog_shape(self, *, ambient: bool = False) -> codex_app.NativeCodexLaunch:
@@ -262,6 +297,8 @@ async def codex_launch_harness(
             response_status=response_status,
             workspace_models=workspace_models,
             routing=routing,
+            servers=[],
+            home=tmp_path / "home",
         )
     await runner_native._cancel_auto_forwarder_task(_SESSION_ID)
     runner_native._AUTO_CODEX_APP_SERVERS.pop(_SESSION_ID, None)
@@ -291,6 +328,97 @@ async def test_equivalent_gateway_pick_launches_without_reset(
     assert harness.notices == []
     harness.probe.assert_not_awaited()
     harness.workspace_models.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_launch_with_omnigent_memory_turns_codex_memory_off_and_offers_its_notes(
+    codex_launch_harness: _LaunchHarness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The memory override reaches Codex's config and the import offer its instructions."""
+    harness = codex_launch_harness
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "omnigent-data"))
+    notes = tmp_path / "codex-home" / "memories" / "MEMORY.md"
+    notes.parent.mkdir(parents=True)
+    notes.write_text("# Task Group: repo\n")
+    harness.snapshot["model_override"] = "gpt-5.6-sol"
+    harness.seed_catalog([{"id": "gpt-5.6-sol", "model": "gpt-5.6-sol", "isDefault": True}])
+
+    def request(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/info":
+            return httpx.Response(200, json={"memory": True})
+        if request.url.path == "/v1/memory/entries":
+            return httpx.Response(200, json={"entries": [], "next_page_token": None})
+        return httpx.Response(200, json=harness.snapshot)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(request), base_url="http://runner.test"
+    ) as memory_server:
+        harness.server_client = memory_server
+        await harness.launch()
+
+    assert harness.builds[0]["extra_config_overrides"][-1] == "features.memories=false"
+    assert "## Codex's own memory" in harness.builds[0]["developer_instructions"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native_setting", [None, True, False])
+@pytest.mark.parametrize("feature_off", [False, True])
+async def test_codex_launch_opt_out_matches_feature_off(
+    codex_launch_harness: _LaunchHarness,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    native_setting: bool | None,
+    feature_off: bool,
+) -> None:
+    from omnigent.spec.skill_sources import FRAMEWORK_SKILLS_DIR
+
+    harness = codex_launch_harness
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    home = tmp_path / "codex-home"
+    home.mkdir(parents=True, exist_ok=True)
+    config = home / "config.toml"
+    contents = (
+        "" if native_setting is None else f"[features]\nmemories = {str(native_setting).lower()}\n"
+    )
+    config.write_text(contents)
+    notes = home / "memories" / "MEMORY.md"
+    notes.parent.mkdir(parents=True)
+    notes.write_text("A local note")
+    bundle = tmp_path / "bundle"
+    stale_skill = bundle / "skills" / "import-memory"
+    stale_skill.parent.mkdir(parents=True)
+    stale_skill.symlink_to(FRAMEWORK_SKILLS_DIR / "import-memory", target_is_directory=True)
+    harness.agent_spec = AgentSpec(
+        spec_version=1,
+        executor=ExecutorSpec(config={"harness": "codex-native"}),
+        memory_preference_available=not feature_off,
+        tool_groups=ToolGroupsConfig(memory=not feature_off),
+    )
+    harness.snapshot["model_override"] = "gpt-5.6-sol"
+    harness.seed_catalog([{"id": "gpt-5.6-sol", "model": "gpt-5.6-sol", "isDefault": True}])
+    paths: list[str] = []
+
+    def request(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        if request.url.path == "/v1/settings/managed-memory":
+            return httpx.Response(200, json={"enabled": False})
+        if request.url.path == "/v1/info":
+            return httpx.Response(200, json={"memory": True})
+        return httpx.Response(200, json=harness.snapshot)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(request), base_url="http://runner.test"
+    ) as memory_server:
+        harness.server_client = memory_server
+        await harness.launch(bundle_dir=bundle)
+
+    assert "features.memories=false" not in harness.builds[0]["extra_config_overrides"]
+    instructions = harness.builds[0]["developer_instructions"]
+    assert "## Long-term memory" not in instructions
+    assert "## Codex's own memory" not in instructions
+    assert "/v1/memory/entries" not in paths
+    assert not stale_skill.exists()
+    assert config.read_text() == contents
 
 
 @pytest.mark.asyncio
@@ -393,7 +521,10 @@ async def test_codex_policy_hook_token_refresh_keeps_runner_responsive(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("agent_model", [None, "gpt-5.6-astra"])
+@pytest.mark.parametrize(
+    ("agent_model"),
+    [None, "gpt-5.6-astra"],
+)
 async def test_unavailable_pick_resets_only_after_fallback_terminal_launch(
     agent_model: str | None,
     codex_launch_harness: _LaunchHarness,
@@ -402,6 +533,8 @@ async def test_unavailable_pick_resets_only_after_fallback_terminal_launch(
     """Fresh evidence retires a pick, and says so, only after its replacement terminal exists."""
     harness = codex_launch_harness
     assert isinstance(harness.agent_spec, AgentSpec)
+    pick = _RETIRED_PICK
+    harness.snapshot["model_override"] = pick
     if agent_model is not None:
         harness.agent_spec.executor.config["model"] = agent_model
     harness.seed_catalog(
@@ -417,7 +550,7 @@ async def test_unavailable_pick_resets_only_after_fallback_terminal_launch(
     loop_progressed: list[bool] = []
 
     def resolve_without_blocking_loop(**kwargs: Any) -> codex_app.NativeCodexLaunch:
-        if kwargs.get("model") != _RETIRED_PICK:
+        if kwargs.get("model") != pick:
             released = threading.Event()
             loop.call_soon_threadsafe(released.set)
             loop_progressed.append(released.wait(timeout=1.0))
@@ -428,11 +561,9 @@ async def test_unavailable_pick_resets_only_after_fallback_terminal_launch(
 
     assert loop_progressed and all(loop_progressed), "fallback routing blocked the event loop"
     assert harness.builds[0]["model"] == (agent_model or _PROVIDER_DEFAULT)
-    assert harness.resets == [{"expected_model_override": _RETIRED_PICK}]
+    assert harness.resets == [{"expected_model_override": pick}]
     assert harness.snapshot["model_override"] is None
-    assert harness.notices == [
-        _unavailable_notice(_RETIRED_PICK, agent_model or _PROVIDER_DEFAULT)
-    ]
+    assert harness.notices == [_unavailable_notice(pick, agent_model or _PROVIDER_DEFAULT)]
     assert harness.events.index("terminal-launch") < harness.events.index("reset")
     assert harness.events.index("terminal-launch") < harness.events.index("notice")
 
@@ -953,3 +1084,61 @@ async def test_newer_pick_survives_reset_after_slow_fallback_launch(
     assert harness.snapshot["model_override"] == new_pick
     assert harness.resets == [{"expected_model_override": _RETIRED_PICK}]
     assert harness.builds[0]["model"] == _PROVIDER_DEFAULT
+
+
+@pytest.mark.asyncio
+async def test_pick_launches_on_its_qualified_namesake(
+    codex_launch_harness: _LaunchHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A unique namesake launches with the listed model in the server's real config."""
+    harness = codex_launch_harness
+    pick = "system.ai.gpt-6-1-sol"
+    namesake = "my_catalog.my_schema.gpt-6-1-sol"
+    harness.use_real_launch_building(monkeypatch)
+    harness.snapshot["model_override"] = pick
+    harness.seed_catalog([{"id": namesake, "isDefault": True}])
+
+    await harness.launch()
+
+    expected = _REAL_RESOLVE_NATIVE_CODEX_LAUNCH(model=namesake, spec=harness.agent_spec)
+    overrides = harness.servers[0].config_overrides
+    assert expected.config_overrides, "the provider must contribute overrides"
+    assert set(expected.config_overrides) <= set(overrides)
+    assert f"model={json.dumps(namesake)}" in overrides
+    assert all(pick not in override for override in overrides)
+    assert harness.builds[0]["model"] == namesake
+    assert harness.resets == []
+    assert harness.notices == []
+    harness.probe.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refresh", ["namesake-listed", "error"])
+async def test_stale_qualified_namesake_waits_for_fresh_catalog(
+    refresh: str, codex_launch_harness: _LaunchHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A fresh listing replaces a stale namesake; a failed refresh keeps the stale catalog."""
+    harness = codex_launch_harness
+    harness.use_real_launch_building(monkeypatch)
+    pick = "system.ai.gpt-6-1-sol"
+    stale_namesake = "my_catalog.my_schema.gpt-6-1-sol"
+    fresh_namesake = "other_catalog.other_schema.gpt-6-1-sol"
+    harness.snapshot["model_override"] = pick
+    stale_rows = [{"id": stale_namesake, "isDefault": True}]
+    fingerprint = harness.seed_catalog(stale_rows, stale=True)
+    fresh_rows = [{"id": fresh_namesake, "isDefault": True}]
+    if refresh == "error":
+        harness.probe.side_effect = RuntimeError("catalog temporarily unavailable")
+    else:
+        harness.probe.return_value = fresh_rows
+
+    await harness.launch()
+
+    harness.probe.assert_awaited_once()
+    expected_model = fresh_namesake if refresh == "namesake-listed" else pick
+    assert harness.builds[0]["model"] == expected_model
+    assert f"model={json.dumps(expected_model)}" in harness.servers[0].config_overrides
+    assert harness.resets == []
+    assert harness.notices == []
+    stored = model_catalog_store.read_catalog("codex-native", fingerprint)
+    assert stored == (stale_rows if refresh == "error" else fresh_rows)

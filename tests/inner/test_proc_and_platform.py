@@ -8,6 +8,7 @@ file runs on both Linux CI and a Windows box.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import os
 import signal
@@ -292,6 +293,34 @@ def test_process_alive_false_for_bogus_pid() -> None:
     assert _proc.process_alive(-1) is False
 
 
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [
+        (psutil.STATUS_RUNNING, True),
+        (psutil.STATUS_SLEEPING, True),
+        (psutil.STATUS_STOPPED, True),
+        (psutil.STATUS_ZOMBIE, False),
+        (psutil.STATUS_DEAD, False),
+    ],
+)
+def test_process_alive_checks_exit_status(
+    monkeypatch: pytest.MonkeyPatch, status: str, expected: bool
+) -> None:
+    process = Mock()
+    process.status.return_value = status
+    monkeypatch.setattr(_proc.psutil, "Process", lambda pid: process)
+
+    assert _proc.process_alive(1234) is expected
+
+
+@pytest.mark.parametrize("status", [psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD])
+def test_process_alive_false_for_exited_process(
+    monkeypatch: pytest.MonkeyPatch, status: str
+) -> None:
+    monkeypatch.setattr(psutil.Process, "status", lambda self: status)
+    assert _proc.process_alive(os.getpid()) is False
+
+
 @pytest.mark.posix_only
 @pytest.mark.parametrize("exit_code", [0, 7])
 def test_pipe_supervisor_preserves_command_io_and_status(tmp_path: Path, exit_code: int) -> None:
@@ -454,27 +483,227 @@ def test_kill_tree_reaps_descendant_that_left_process_group(tmp_path: Path) -> N
     )
     _proc.remember_process_group(proc)
     child_pid: int | None = None
+    child_create_time: float | None = None
     try:
         deadline = time.monotonic() + 5
         while not child_pid_path.exists() and time.monotonic() < deadline:
             time.sleep(0.02)
         assert child_pid_path.exists()
         child_pid = int(child_pid_path.read_text())
+        child_create_time = _proc.process_create_time(child_pid)
 
         _proc.kill_tree(proc)
         proc.wait(timeout=5)
 
         deadline = time.monotonic() + 5
-        while _proc.process_alive(child_pid) and time.monotonic() < deadline:
+        while (child_alive := _proc.process_alive(child_pid)) and time.monotonic() < deadline:
             time.sleep(0.02)
-        assert not _proc.process_alive(child_pid)
+        assert not child_alive
     finally:
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=5)
-        if child_pid is not None and _proc.process_alive(child_pid):
+        if child_pid is not None and child_create_time is not None:
             with contextlib.suppress(psutil.Error):
-                psutil.Process(child_pid).kill()
+                child = psutil.Process(child_pid)
+                if _proc.process_create_time(child_pid) == child_create_time:
+                    child.kill()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires a POSIX shell")
+def test_run_isolated_timeout_kills_the_whole_tree(tmp_path: Path) -> None:
+    child_pid_path = tmp_path / "child.pid"
+    # The direct child forks a long-lived grandchild, then hangs past the timeout.
+    script = f"sleep 300 & echo $! > '{child_pid_path}'; exec sleep 300"
+    child_pid: int | None = None
+    child_create_time: float | None = None
+    try:
+        # A 2s timeout keeps the grandchild's pid write ahead of the kill even
+        # on a loaded machine, so this does not race the process teardown.
+        with pytest.raises(subprocess.TimeoutExpired):
+            _proc.run_isolated(["sh", "-c", script], timeout=2, capture_output=True, text=True)
+        assert child_pid_path.exists()
+        child_pid = int(child_pid_path.read_text())
+        child_create_time = _proc.process_create_time(child_pid)
+        deadline = time.monotonic() + 5
+        while (child_alive := _proc.process_alive(child_pid)) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert not child_alive
+    finally:
+        if child_pid is not None and child_create_time is not None:
+            with contextlib.suppress(psutil.Error):
+                child = psutil.Process(child_pid)
+                if _proc.process_create_time(child_pid) == child_create_time:
+                    child.kill()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires a POSIX shell")
+@pytest.mark.parametrize("drain_fails", [False, True], ids=["drained", "drain-error"])
+def test_run_isolated_kills_the_tree_on_non_timeout_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drain_fails: bool
+) -> None:
+    # A non-timeout failure from communicate() must still tear down the tree and
+    # propagate the original exception, not just the timeout path.
+    child_pid_path = tmp_path / "child.pid"
+    script = f"sleep 300 & echo $! > '{child_pid_path}'; exec sleep 300"
+
+    real_communicate = subprocess.Popen.communicate
+    state = {"raised": False}
+
+    def flaky_communicate(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+        if not state["raised"]:
+            # Let the grandchild come up so there is a real tree to tear down.
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if child_pid_path.exists() and child_pid_path.read_text().strip():
+                    break
+                time.sleep(0.02)
+            state["raised"] = True
+            raise RuntimeError("boom")
+        if drain_fails:
+            raise RuntimeError("cleanup drain failed")
+        return real_communicate(self, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess.Popen, "communicate", flaky_communicate)
+
+    child_pid: int | None = None
+    child_create_time: float | None = None
+    try:
+        started = time.monotonic()
+        with pytest.raises(RuntimeError, match="boom"):
+            _proc.run_isolated(["sh", "-c", script], timeout=30, capture_output=True, text=True)
+        assert time.monotonic() - started < 10
+        assert child_pid_path.exists()
+        child_pid = int(child_pid_path.read_text())
+        child_create_time = _proc.process_create_time(child_pid)
+        deadline = time.monotonic() + 5
+        while (child_alive := _proc.process_alive(child_pid)) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert not child_alive
+    finally:
+        if child_pid is not None and child_create_time is not None:
+            with contextlib.suppress(psutil.Error):
+                child = psutil.Process(child_pid)
+                if _proc.process_create_time(child_pid) == child_create_time:
+                    child.kill()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires a POSIX shell")
+def test_run_isolated_timeout_kills_a_same_group_child_after_the_leader_exits(
+    tmp_path: Path,
+) -> None:
+    # The leader exits right away, but a same-group child keeps the stdout/stderr
+    # pipes open so communicate() blocks until the timeout; cleanup must still
+    # reach that orphaned child through the remembered process group.
+    child_pid_path = tmp_path / "child.pid"
+    script = f"sleep 300 & echo $! > '{child_pid_path}'"
+    child_pid: int | None = None
+    child_create_time: float | None = None
+    try:
+        with pytest.raises(subprocess.TimeoutExpired):
+            _proc.run_isolated(["sh", "-c", script], timeout=2, capture_output=True, text=True)
+        assert child_pid_path.exists()
+        child_pid = int(child_pid_path.read_text())
+        child_create_time = _proc.process_create_time(child_pid)
+        deadline = time.monotonic() + 5
+        while (child_alive := _proc.process_alive(child_pid)) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert not child_alive
+    finally:
+        if child_pid is not None and child_create_time is not None:
+            with contextlib.suppress(psutil.Error):
+                child = psutil.Process(child_pid)
+                if _proc.process_create_time(child_pid) == child_create_time:
+                    child.kill()
+
+
+# POSIX interrupts a genuinely hung waitpid() with SIGALRM for a clean per-test
+# failure; Windows has no SIGALRM and skips these tests anyway, so fall back to
+# the default thread timer there to avoid crashing pytest-timeout's setup.
+_HANG_GUARD = pytest.mark.timeout(30, method="signal" if os.name == "posix" else "thread")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX process semantics")
+@_HANG_GUARD
+def test_run_isolated_timeout_kills_the_leader_when_group_teardown_is_denied(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # If kill_tree cannot reach the leader (a denied killpg, say), the bounded
+    # reap also times out, so run_isolated must still kill the leader directly;
+    # otherwise Popen.__exit__'s unbounded wait() hangs past the probe timeout.
+    seen: dict[str, int] = {}
+
+    def noop_kill_tree(process: object) -> None:
+        pid = getattr(process, "pid", None)
+        if isinstance(pid, int):
+            seen["pid"] = pid
+
+    monkeypatch.setattr(_proc, "kill_tree", noop_kill_tree)
+
+    leader_pid: int | None = None
+    try:
+        start = time.monotonic()
+        with pytest.raises(subprocess.TimeoutExpired):
+            _proc.run_isolated(["sleep", "300"], timeout=1, capture_output=True, text=True)
+        # Without the direct kill, __exit__ would wait on the live leader for the
+        # whole sleep; finishing in seconds proves the fallback bounded teardown.
+        assert time.monotonic() - start < 15
+        assert "pid" in seen
+        leader_pid = seen["pid"]
+        deadline = time.monotonic() + 5
+        while _proc.process_alive(leader_pid) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert not _proc.process_alive(leader_pid)
+    finally:
+        if leader_pid is not None and _proc.process_alive(leader_pid):
+            with contextlib.suppress(psutil.Error):
+                psutil.Process(leader_pid).kill()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX process semantics")
+@_HANG_GUARD
+def test_run_isolated_kills_the_leader_even_if_kill_tree_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # kill_tree can raise an unexpected error from its psutil descendant walk;
+    # the teardown must still run so the live leader is killed and __exit__'s
+    # unbounded wait() cannot hang. The original kill_tree error propagates.
+    seen: dict[str, int] = {}
+
+    def boom_kill_tree(process: object) -> None:
+        pid = getattr(process, "pid", None)
+        if isinstance(pid, int):
+            seen["pid"] = pid
+        raise OSError("descendant walk failed")
+
+    monkeypatch.setattr(_proc, "kill_tree", boom_kill_tree)
+
+    leader_pid: int | None = None
+    try:
+        start = time.monotonic()
+        with pytest.raises(OSError, match="descendant walk failed"):
+            _proc.run_isolated(["sleep", "300"], timeout=1, capture_output=True, text=True)
+        assert time.monotonic() - start < 15
+        assert "pid" in seen
+        leader_pid = seen["pid"]
+        deadline = time.monotonic() + 5
+        while _proc.process_alive(leader_pid) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert not _proc.process_alive(leader_pid)
+    finally:
+        if leader_pid is not None and _proc.process_alive(leader_pid):
+            with contextlib.suppress(psutil.Error):
+                psutil.Process(leader_pid).kill()
+
+
+def test_run_isolated_returns_the_completed_process() -> None:
+    completed = _proc.run_isolated(
+        [sys.executable, "-c", "import sys; print('out'); sys.exit(3)"],
+        timeout=30,
+        capture_output=True,
+        text=True,
+    )
+    assert (completed.returncode, completed.stdout.strip()) == (3, "out")
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="/proc/stat btime is Linux-only")
@@ -540,13 +769,16 @@ def test_endpoint_uds_variant_shape() -> None:
     assert ep.base_url == "http://harness.local"
 
 
-def test_endpoint_tcp_variant_shape() -> None:
+@pytest.mark.parametrize(
+    "host, authority", [("127.0.0.1", "127.0.0.1:54321"), ("::1", "[::1]:54321")]
+)
+def test_endpoint_tcp_variant_shape(host: str, authority: str) -> None:
     from omnigent.runtime.harnesses.process_manager import _HarnessEndpoint
 
-    ep = _HarnessEndpoint(host="127.0.0.1", port=54321)
+    ep = _HarnessEndpoint(host=host, port=54321)
     assert ep.is_uds is False
-    assert ep.spawn_args() == ["--bind", "127.0.0.1:54321"]
-    assert ep.base_url == "http://127.0.0.1:54321"
+    assert ep.spawn_args() == ["--bind", authority]
+    assert ep.base_url == f"http://{authority}"
 
 
 def test_endpoint_create_picks_platform_transport() -> None:
@@ -815,3 +1047,246 @@ def test_malloc_tuning_env_honors_overrides(monkeypatch: pytest.MonkeyPatch) -> 
         "MALLOC_ARENA_MAX": "1",
         "MALLOC_TRIM_THRESHOLD_": "65536",
     }
+
+
+@pytest.mark.skipif(not _platform.IS_LINUX, reason="reads Linux procfs clock ticks")
+def test_linux_process_age_ms_uses_the_boot_relative_clock(tmp_path: Path) -> None:
+    """Age is uptime minus the process start time, both boot-relative."""
+    (tmp_path / "self").mkdir()
+    (tmp_path / "uptime").write_text("1000.50 4000.00\n")
+    ticks_per_s = os.sysconf("SC_CLK_TCK")
+    start_ticks = int(998.25 * ticks_per_s)
+    # A command name with spaces and ")" must not shift the fields.
+    fields = ["S", *["0"] * 18, str(start_ticks), "0"]
+    (tmp_path / "self" / "stat").write_text(f"123 (python (x) y) {' '.join(fields)}\n")
+
+    assert _proc.linux_process_age_ms(str(tmp_path)) == 2250
+
+
+def test_linux_process_age_ms_is_none_without_procfs(tmp_path: Path) -> None:
+    assert _proc.linux_process_age_ms(str(tmp_path / "missing")) is None
+
+
+def test_process_age_ms_falls_back_to_psutil_off_linux(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without procfs, the age is wall time since psutil's creation time."""
+
+    class _Process:
+        def create_time(self) -> float:
+            return 1_000.0
+
+    monkeypatch.setattr(_proc, "linux_process_age_ms", lambda: None)
+    monkeypatch.setattr("psutil.Process", _Process)
+    monkeypatch.setattr(_proc.time, "time", lambda: 1_002.5)
+
+    assert _proc.process_age_ms() == 2_500
+
+
+def test_process_age_ms_is_none_when_the_process_is_unreadable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A psutil failure leaves the age unknown instead of failing the connect row."""
+
+    class _Process:
+        def create_time(self) -> float:
+            raise psutil.AccessDenied()
+
+    monkeypatch.setattr(_proc, "linux_process_age_ms", lambda: None)
+    monkeypatch.setattr("psutil.Process", _Process)
+
+    assert _proc.process_age_ms() is None
+
+
+@pytest.mark.asyncio
+async def test_pi_gateway_auth_helper_runs_and_kills_tree_cross_platform(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pi's gateway auth helper runs under the platform shell and reaps its tree on timeout."""
+    import shutil
+
+    from omnigent.inner import pi_executor
+    from omnigent.inner.databricks_executor import databricks_bearer_token_command
+    from omnigent.onboarding.provider_config import FamilyConfig
+    from omnigent.runtime.workflow import _provider_auth_command
+
+    quoted_token = "tok with 'quotes' & $var %TEMP%"
+    family = FamilyConfig(base_url="https://gateway.invalid/openai", api_key=quoted_token)
+    assert (
+        await pi_executor._fetch_shell_command_token(_provider_auth_command(family))
+        == quoted_token
+    )
+
+    if shutil.which("sh") is not None:
+        fake_bin = tmp_path / "fake_bin"
+        fake_bin.mkdir()
+        for tool_name in ("databricks", "jq"):
+            fake_tool = fake_bin / tool_name
+            fake_tool.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            fake_tool.chmod(0o755)
+        with monkeypatch.context() as bearer_env:
+            bearer_env.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}")
+            bearer_env.setenv("DATABRICKS_BEARER", "tok-from-bearer")
+            assert (
+                await pi_executor._fetch_shell_command_token(
+                    databricks_bearer_token_command("https://example.invalid")
+                )
+                == "tok-from-bearer"
+            )
+
+    if _platform.IS_POSIX:
+        stderr_child_pid_file = tmp_path / "stderr_child.pid"
+        try:
+            assert (
+                await pi_executor._fetch_shell_command_token(
+                    f"sleep 2 >/dev/null & echo $! > '{stderr_child_pid_file}'; "
+                    "printf review-token",
+                    timeout_s=0.5,
+                )
+                == "review-token"
+            )
+        finally:
+            if stderr_child_pid_file.exists():
+                stderr_pid = int(stderr_child_pid_file.read_text(encoding="utf-8").strip())
+                if _proc.process_alive(stderr_pid):
+                    with contextlib.suppress(psutil.Error, OSError):
+                        psutil.Process(stderr_pid).kill()
+
+    py = f'"{sys.executable}"'
+    assert (
+        await pi_executor._fetch_shell_command_token(f"{py} -c \"print('tok-123')\"") == "tok-123"
+    )
+
+    async def _assert_cancel_kills_descendant(pid_path: Path) -> None:
+        task = asyncio.create_task(
+            pi_executor._fetch_shell_command_token(
+                f'{py} -c "import pathlib, subprocess, sys; '
+                "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+                f"pathlib.Path('{pid_path.as_posix()}').write_text("
+                "str(p.pid), encoding='utf-8')\"",
+                timeout_s=10.0,
+            )
+        )
+        try:
+            wait_deadline = time.monotonic() + 5.0
+            while not pid_path.exists() and time.monotonic() < wait_deadline:
+                await asyncio.sleep(0.05)
+            assert pid_path.exists()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            cancelled_pid = int(pid_path.read_text(encoding="utf-8").strip())
+            kill_deadline = time.monotonic() + 2.0
+            while _proc.process_alive(cancelled_pid) and time.monotonic() < kill_deadline:
+                await asyncio.sleep(0.05)
+            assert not _proc.process_alive(cancelled_pid)
+        finally:
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+            if pid_path.exists():
+                cancelled_pid = int(pid_path.read_text(encoding="utf-8").strip())
+                if _proc.process_alive(cancelled_pid):
+                    with contextlib.suppress(psutil.Error, OSError):
+                        psutil.Process(cancelled_pid).kill()
+
+    if _platform.IS_WINDOWS:
+        with monkeypatch.context() as no_sh:
+            no_sh.setattr(pi_executor.shutil, "which", lambda _: None)
+            assert (
+                await pi_executor._fetch_shell_command_token(f"{py} -c \"print('tok-cmd')\"")
+                == "tok-cmd"
+            )
+            await _assert_cancel_kills_descendant(tmp_path / "cmd_cancel_child.pid")
+    else:
+        await _assert_cancel_kills_descendant(tmp_path / "posix_cancel_child.pid")
+
+    with pytest.raises(OSError, match="command failed") as failed:
+        await pi_executor._fetch_shell_command_token(
+            f"{py} -c \"import sys; print('secret'); "
+            "print('secret', file=sys.stderr); sys.exit(1)\""
+        )
+    assert "secret" not in str(failed.value)
+
+    with pytest.raises(OSError, match="empty token"):
+        await pi_executor._fetch_shell_command_token(f"{py} -c \"print('   ')\"")
+
+    pid_file = tmp_path / "grandchild.pid"
+    started = time.monotonic()
+    try:
+        with pytest.raises(OSError, match="timed out"):
+            await pi_executor._fetch_shell_command_token(
+                f'{py} -c "import pathlib, subprocess, sys, time; '
+                "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+                f"pathlib.Path('{pid_file.as_posix()}').write_text(str(p.pid), encoding='utf-8'); "
+                'time.sleep(30)"',
+                timeout_s=1.5,
+            )
+        assert time.monotonic() - started < 10.0
+        grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        deadline = time.monotonic() + 2.0
+        while _proc.process_alive(grandchild_pid) and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+        assert not _proc.process_alive(grandchild_pid)
+    finally:
+        if pid_file.exists():
+            grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            if _proc.process_alive(grandchild_pid):
+                with contextlib.suppress(psutil.Error, OSError):
+                    psutil.Process(grandchild_pid).kill()
+
+    exited_pid_file = tmp_path / "exited_parent_child.pid"
+    started = time.monotonic()
+    try:
+        with pytest.raises(OSError, match="timed out"):
+            await pi_executor._fetch_shell_command_token(
+                f'{py} -c "import pathlib, subprocess, sys; '
+                "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+                f"pathlib.Path('{exited_pid_file.as_posix()}').write_text("
+                "str(p.pid), encoding='utf-8')\"",
+                timeout_s=1.5,
+            )
+        assert time.monotonic() - started < 10.0
+        orphan_pid = int(exited_pid_file.read_text(encoding="utf-8").strip())
+        deadline = time.monotonic() + 2.0
+        while _proc.process_alive(orphan_pid) and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+        assert not _proc.process_alive(orphan_pid)
+    finally:
+        if exited_pid_file.exists():
+            orphan_pid = int(exited_pid_file.read_text(encoding="utf-8").strip())
+            if _proc.process_alive(orphan_pid):
+                with contextlib.suppress(psutil.Error, OSError):
+                    psutil.Process(orphan_pid).kill()
+
+
+@pytest.mark.windows_only
+def test_claude_bridge_accepts_long_path_when_tempdir_is_short_alias(tmp_path: Path) -> None:
+    """Claude bridge normalizes an 8.3 short TEMP root to match resolved long bridge paths."""
+    import ctypes
+
+    long_temp = (tmp_path / "long_temp_directory_name").resolve()
+    long_temp.mkdir()
+    buf = ctypes.create_unicode_buffer(1024)
+    kernel32 = ctypes.windll.kernel32
+    length = kernel32.GetShortPathNameW(str(long_temp), buf, len(buf))
+    short_temp = buf.value if length else ""
+    if not short_temp or short_temp == str(long_temp):
+        pytest.skip("volume does not expose an 8.3 short alias for temp paths")
+
+    target = long_temp / f"omnigent-{_platform.stable_user_id()}" / "claude-native" / "case"
+    env = {**os.environ, "TEMP": short_temp, "TMP": short_temp}
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from pathlib import Path; "
+            "from omnigent.harnesses.claude_native import bridge; "
+            f"bridge._ensure_secure_dir(Path(r'{target}'))",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert target.is_dir()

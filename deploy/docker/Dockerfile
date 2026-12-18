@@ -134,6 +134,9 @@ COPY omnigent/ ./omnigent/
 # symlink resolves at boot; without it the new-session picker silently drops
 # polly (the seeder skips it when its bundle is absent). ~120K of YAML.
 COPY examples/ ./examples/
+# setup.py's _bundle_scripts copies this into omnigent/resources/scripts/
+# and aborts the build when it's absent (`omnigent uninstall` needs it).
+COPY scripts/uninstall_oss.sh ./scripts/uninstall_oss.sh
 
 # Standalone venv we can copy out as a single directory. VIRTUAL_ENV
 # tells uv to install into this venv (not the slim image's system
@@ -418,6 +421,12 @@ RUN if [ -n "${EXTRA_HARNESS_CLIS}" ]; then \
         bash /tmp/install-harness-cli.sh ${EXTRA_HARNESS_CLIS}; \
     fi; \
     rm -f /tmp/install-harness-cli.sh
+
+# Precompile the standard library and installed packages: neither the base image
+# nor the uv-built venv ships bytecode and PYTHONDONTWRITEBYTECODE stops caching,
+# so every Python start (host, runner, git helper) would recompile its imports.
+RUN python -c "import compileall, os, sys; [compileall.compile_dir(path, quiet=2, workers=0) for path in sys.path if os.path.isdir(path)]" \
+ && python -c "import importlib.util as u, os, sys; missing = [name for name in ('asyncio', 'httpx', 'omnigent.host.connect') if not os.path.exists(u.cache_from_source(u.find_spec(name).origin))]; sys.exit(f'no bytecode for {missing}' if missing else 0)"
 
 WORKDIR /root
 
