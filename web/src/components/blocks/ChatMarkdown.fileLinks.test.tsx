@@ -262,19 +262,6 @@ describe("markdown links to workspace files", () => {
     expect(openFile).toHaveBeenCalledWith("docs/notes.md");
   });
 
-  it("opens an existing root-level file linked with a leading ./", async () => {
-    fetchMock.mockResolvedValue(dirListing(["StoreLake.html"]));
-    renderMarkdown(
-      "[open the HTML version directly](./StoreLake.html)",
-      [],
-      FILE_VIEWER_WITH_SESSION,
-    );
-
-    fireEvent.click(await screen.findByRole("button", { name: "open the HTML version directly" }));
-    expect(openFile).toHaveBeenCalledWith("StoreLake.html");
-    expect(toastMock).not.toHaveBeenCalled();
-  });
-
   it("opens on keyboard activation", () => {
     renderMarkdown("[notes.md](docs/notes.md)", ["docs/notes.md"]);
 

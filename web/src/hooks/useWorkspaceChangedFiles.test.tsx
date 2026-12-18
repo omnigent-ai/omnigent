@@ -2039,7 +2039,7 @@ describe("resolveChatFilePath", () => {
     ["~/ws/../secret.md", ROOT, HOME, null, "tilde with interior .. → unresolvable"],
     ["a/../b.md", ROOT, HOME, null, "relative with '..' segment → unresolvable"],
     ["./../b.md", ROOT, HOME, null, "leading ./ before '..' → unresolvable"],
-    ["a/./b.md", ROOT, HOME, null, "relative with interior '.' segment → unresolvable"],
+    ["./a/./b.md", ROOT, HOME, null, "leading ./ before an interior '.' → unresolvable"],
     ["./", ROOT, HOME, null, "the working folder itself, not a file"],
     ["./~/secret.md", ROOT, HOME, null, "leading ./ before '~' → unresolvable"],
     [".//etc/hosts", ROOT, HOME, null, "leading ./ before an absolute path → unresolvable"],
