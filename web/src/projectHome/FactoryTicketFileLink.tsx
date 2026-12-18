@@ -1,0 +1,46 @@
+import { createContext, useContext, useState, type ReactNode } from "react";
+import { FileTextIcon } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { LEVEL_READ } from "@/lib/permissionsApi";
+import { ProjectFileViewer } from "./ProjectFileViewer";
+
+/** The caller's permission level for the file viewers its ticket links open. */
+export const TicketFileLevel = createContext<number>(LEVEL_READ);
+
+/** An attached text file by name, which opens in the project file viewer. */
+export function FactoryTicketFileLink({
+  projectId,
+  fileId,
+  children,
+}: {
+  projectId: string;
+  fileId: string;
+  children: ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  const level = useContext(TicketFileLevel);
+  return (
+    <>
+      <Button
+        type="button"
+        variant="link"
+        size="sm"
+        className="h-auto max-w-full min-w-0 justify-start whitespace-normal"
+        onClick={() => setOpen(true)}
+      >
+        <FileTextIcon aria-hidden />
+        <span className="min-w-0 break-all">{children}</span>
+      </Button>
+      {open && (
+        <ProjectFileViewer
+          projectId={projectId}
+          fileId={fileId}
+          initialAction="view"
+          level={level}
+          onClose={() => setOpen(false)}
+          onDeleted={() => setOpen(false)}
+        />
+      )}
+    </>
+  );
+}
