@@ -5,6 +5,7 @@
 
 import type { Comment } from "@/hooks/useComments";
 import type { ActiveSelection } from "./codeViewerHelpers";
+import { findTextRanges } from "./previewSearch";
 
 /** Prefix that marks anchor_content as a PDF geometry payload, not raw text. */
 export const PDF_ANCHOR_PREFIX = "__pdf__";
@@ -109,6 +110,32 @@ export function getSelectionNormalizedRects(
     });
   }
   return rects;
+}
+
+/** Revalidate saved geometry against the current PDF's rendered text. */
+export function pdfAnchorMatchesPage(anchor: PdfAnchorData, page: HTMLElement): boolean {
+  const layer = page.querySelector(".react-pdf__Page__textContent");
+  if (!layer || !anchor.rects.length) return false;
+  const bounds = (rects: PdfNormalizedRect[]) => ({
+    left: Math.min(...rects.map((rect) => rect.x)),
+    top: Math.min(...rects.map((rect) => rect.y)),
+    right: Math.max(...rects.map((rect) => rect.x + rect.w)),
+    bottom: Math.max(...rects.map((rect) => rect.y + rect.h)),
+  });
+  const saved = bounds(anchor.rects);
+  const quote = anchor.text.replace(/\r?\n/g, "");
+  return findTextRanges(layer, quote, true).some((range) => {
+    if (range.toString() !== quote) return false;
+    const rects = getSelectionNormalizedRects(range, page);
+    if (!rects.length) return false;
+    const current = bounds(rects);
+    return (
+      current.left < saved.right &&
+      current.right > saved.left &&
+      current.top < saved.bottom &&
+      current.bottom > saved.top
+    );
+  });
 }
 
 /** Walk up from a selection node to the react-pdf page root (`[data-page-number]`). */

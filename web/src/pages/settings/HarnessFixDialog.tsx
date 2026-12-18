@@ -1090,7 +1090,7 @@ function ChooseCredential({
       {canUseCredentialForm && (
         <button
           type="button"
-          className="self-start text-sm text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
+          className="cursor-pointer self-start text-sm text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
           {...parts.control("useCredentialForm", { ...SETTINGS_NO_TOOLTIP, outside: {} })}
           onClick={onUseCredentialForm}
         >
@@ -1133,7 +1133,7 @@ function CredentialCard({
       aria-describedby={descriptionId}
       onClick={onClick}
       className={cn(
-        "flex items-center gap-3 rounded-xl border px-3.5 py-3 text-left transition-colors",
+        "flex cursor-pointer items-center gap-3 rounded-xl border px-3.5 py-3 text-left transition-colors",
         selected ? "border-foreground bg-foreground/5" : "border-border hover:bg-muted/50",
       )}
     >

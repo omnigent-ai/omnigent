@@ -211,6 +211,45 @@ async def test_sdk_upload_follows_a_refusal_with_the_whole_file(
 
 
 @pytest.mark.asyncio
+async def test_sdk_upload_rate_limited_on_its_host_is_resent_whole_to_that_host(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """A 429 from the session's host is waited out, and the full file goes back to that host."""
+    from omnigent import sdk_rate_limit
+
+    async def no_wait(seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(sdk_rate_limit, "_sleep", no_wait)
+    monkeypatch.setenv("OMNIGENT_REMOTE_AUTH_TOKEN", "test-token")
+    monkeypatch.setattr("omnigent.cli_auth.load_databricks_org_id", lambda _url: None)
+    mount = "https://workspace.example.com/api/2.0/omnigent"
+    path = tmp_path / "notes.txt"
+    content = b"attachment line\n" * 8192
+    path.write_bytes(content)
+    sends: list[tuple[str | None, bool]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        key = request.headers.get(OMNIGENT_SLICE_KEY_HEADER)
+        sends.append((key, content in request.content))
+        if key != "host_owner":
+            error = {"code": "wrong_replica", "slice_key": "host_owner"}
+            return httpx.Response(400, json={"error": error})
+        if len(sends) == 2:
+            error = {"code": "rate_limited", "message": "slow down"}
+            return httpx.Response(429, headers={"retry-after": "1"}, json={"error": error})
+        return httpx.Response(201, json={"id": "file_1", "metadata": {"filename": path.name}})
+
+    async with open_sdk_client(
+        mount, auth=_DatabricksTokenAuth(server_url=mount), transport=httpx.MockTransport(handler)
+    ) as client:
+        uploaded = await client.files.for_session(NEW_SESSION).upload(str(path))
+
+    assert uploaded.id == "file_1"
+    assert sends == [("client_key", True), ("host_owner", True), ("host_owner", True)]
+
+
+@pytest.mark.asyncio
 async def test_sdk_client_without_auth_keeps_the_default_key_and_selectors(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -299,15 +338,27 @@ _MANAGER_REFUSALS = [
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "path,refusals,succeeds",
+    "path,initial_key,expected_key,refusals,succeeds",
     [
-        ("/v1/projects/project/slack/links", refusals, succeeds)
+        ("/v1/projects/project/slack/links", "runner", "runner", refusals, succeeds)
         for refusals, succeeds in _MANAGER_REFUSALS
     ]
-    + [("/v1/projects/project/slack/links/link/repair", ("host-owner",), True)],
+    + [
+        (
+            "/v1/projects/project/slack/links/link/repair",
+            "runner",
+            "runner",
+            ("host-owner",),
+            True,
+        ),
+        ("/v1/projects/project/tickets", "runner", "project", (), True),
+        ("/v1/projects/project/tickets", None, None, (), True),
+    ],
 )
 async def test_manager_setup_retries_a_named_host_only_once(
     path: str,
+    initial_key: str | None,
+    expected_key: str | None,
     refusals: tuple[str | None, ...],
     succeeds: bool,
 ) -> None:
@@ -335,9 +386,11 @@ async def test_manager_setup_retries_a_named_host_only_once(
     async with httpx.AsyncClient(
         transport=SessionRoutingTransport(transport=httpx.MockTransport(respond)),
         base_url="http://localhost",
+        headers={OMNIGENT_SLICE_KEY_HEADER: initial_key} if initial_key else {},
     ) as client:
         response = await client.post(path, json={"channel_id": "C123"})
     assert len(requests) == len(refusals) + int(succeeds)
+    assert requests[0][0] == expected_key
     expected_keys = refusals if succeeds else refusals[:-1]
     assert [key for key, _ in requests[1:]] == list(expected_keys)
     assert all(body == requests[0][1] for _, body in requests)

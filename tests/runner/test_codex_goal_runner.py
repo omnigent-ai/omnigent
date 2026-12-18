@@ -7,6 +7,7 @@ import json
 import logging
 import sys
 from collections.abc import Callable
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -14,7 +15,13 @@ import pytest
 from fastapi.responses import JSONResponse
 
 from omnigent.harness_plugins import CODEX_NATIVE_CODING_AGENT
-from omnigent.runner.codex.goal import CodexGoalRunner
+from omnigent.harnesses.codex_native.bridge import (
+    CODEX_STARTUP_PENDING_CODE,
+    CodexNativeBridgeState,
+    write_bridge_startup_error,
+    write_bridge_state,
+)
+from omnigent.runner.codex.goal import CodexGoalRunner, codex_bridge_not_loaded
 
 
 class _FakeCodexClient:
@@ -56,17 +63,17 @@ def _make_runner(
     safe_detail: str = "safe detail",
     bridge_is_inactive: Callable[[str, object], bool] | None = None,
 ) -> CodexGoalRunner:
-    async def _bridge_state_for_session(
+    async def _bridge_state_and_dir_for_session(
         conv_id: str,
         *,
         action: str,
         missing_state_log_level: int = logging.WARNING,
-    ) -> object | None:
+    ) -> tuple[object | None, Path]:
         del conv_id, action, missing_state_log_level
-        return bridge_state
+        return bridge_state, Path("/nonexistent/codex-bridge")
 
     return CodexGoalRunner(
-        bridge_state_for_session=_bridge_state_for_session,
+        bridge_state_and_dir_for_session=_bridge_state_and_dir_for_session,
         client_safe_error_detail=lambda exc, *, context: f"{safe_detail}: {context}: {exc}",
         logger=logging.getLogger("tests.codex_goal_runner"),
         bridge_is_inactive=bridge_is_inactive,
@@ -147,23 +154,53 @@ def test_goal_result_requires_result_object() -> None:
         CodexGoalRunner._goal_result({}, action="read")
 
 
-@pytest.mark.asyncio
-async def test_request_returns_bridge_error_without_loaded_bridge() -> None:
-    runner = _make_runner(None)
-
-    result = await runner._request(
-        "conv_1",
-        action="read",
-        method="thread/goal/get",
-        params={},
+def _bridge_state_for(session_id: str) -> CodexNativeBridgeState:
+    return CodexNativeBridgeState(
+        session_id=session_id,
+        socket_path="ws://127.0.0.1:1",
+        thread_id="thread_1",
+        codex_home="/tmp/codex-home",
     )
 
-    assert isinstance(result, JSONResponse)
-    assert result.status_code == 502
-    assert _json_response(result) == {
-        "error": "codex_native_goal_failed",
-        "detail": "Codex-native goal read requires a loaded Codex bridge.",
-    }
+
+def _write_bridge(bridge_dir: Path, case: str) -> None:
+    if case == "startup_pending":
+        write_bridge_startup_error(
+            bridge_dir, "Codex is still starting.", code=CODEX_STARTUP_PENDING_CODE
+        )
+    elif case == "startup_failed":
+        write_bridge_startup_error(
+            bridge_dir, "Codex stopped before it could start.", code="codex_thread_not_started"
+        )
+    elif case == "undecodable_startup_record":
+        (bridge_dir / "startup_error.json").write_bytes(b"\xff\xfe{")
+    elif case == "malformed_state":
+        (bridge_dir / "state.json").write_text("{not json", encoding="utf-8")
+    elif case == "own_state":
+        write_bridge_state(bridge_dir, _bridge_state_for("conv_1"))
+    elif case == "other_session_state":
+        write_bridge_state(bridge_dir, _bridge_state_for("conv_other"))
+
+
+@pytest.mark.parametrize(
+    ("case", "not_loaded"),
+    [
+        ("no_files", True),
+        ("startup_pending", True),
+        ("undecodable_startup_record", True),
+        # Codex published this session's thread after the caller's lookup.
+        ("own_state", True),
+        ("startup_failed", False),
+        ("malformed_state", False),
+        ("other_session_state", False),
+    ],
+)
+def test_codex_bridge_not_loaded_reads_the_bridge_files(
+    tmp_path: Path, case: str, not_loaded: bool
+) -> None:
+    _write_bridge(tmp_path, case)
+
+    assert codex_bridge_not_loaded(tmp_path, "conv_1") is not_loaded
 
 
 @pytest.mark.asyncio

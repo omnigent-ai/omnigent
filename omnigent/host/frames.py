@@ -23,6 +23,7 @@ import base64
 import importlib.util
 import json
 import math
+import sys
 from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from enum import Enum
@@ -107,12 +108,33 @@ CAP_LONG_SESSION_MESSAGES = "long_session_messages"
 # The host's runners ship the ``import-memory`` framework skill, so the server may
 # list it; an older runner cannot load its content:
 CAP_MEMORY_IMPORT_SKILL = "memory_import_skill"
+# The host's runners ship the ``orchestrator`` framework skill and the
+# ``sys_trigger_subscription_update`` tool, so the server may list the skill:
+CAP_ORCHESTRATOR_SKILL = "orchestrator_skill"
+# The host's runners keep the framework skills a session-init offers its session,
+# such as ``setup-project``, so the server may list them for that session:
+CAP_SESSION_SKILLS = "session_skills"
 # The host accepts ``host.chrome_profile_setup_settings`` and passes the setting
 # to its runners' Chrome browser tab:
 CAP_CHROME_PROFILE_SETUP = "chrome_profile_setup"
 # The host runs ``host.chrome_profile_setup*`` and ``host.chrome_profile_reset``
 # for its host-owned Chrome:
 CAP_CHROME_PROFILE_SETUP_FLOW = "chrome_profile_setup_flow"
+# The host's setup takes a ``start_url`` and runs without a profile setup
+# setting, and its setup status says whether it can open the sign-in window:
+CAP_CHROME_MANUAL_SIGN_IN = "chrome_manual_sign_in"
+# The host reads and saves its own profile setup setting
+# (``host.chrome_profile_setup_config``), which its runners use when the server sends none:
+CAP_CHROME_PROFILE_SETUP_CONFIG = "chrome_profile_setup_config"
+# The host copies the owner's cookies for chosen sites from their everyday
+# Google Chrome into its running host-owned Chrome (``host.chrome_copy_sign_ins``):
+CAP_CHROME_COPY_SIGN_INS = "chrome_copy_sign_ins"
+# The host turns its host-owned Chrome on or off without a restart and saves it as
+# ``host.chrome_browser`` (``host.chrome_browser_config``):
+CAP_CHROME_BROWSER_CONFIG = "chrome_browser_config"
+# The host leaves unread the sessions a re-run lists in ``skip_external_session_ids``
+# (``host.import_local``), and counts them as skipped on its done frame:
+CAP_IMPORT_SKIP_KNOWN = "import_skip_known"
 
 # Every capability THIS build supports; reported verbatim in the hello frame.
 HOST_CAPABILITIES: list[str] = [
@@ -137,9 +159,18 @@ HOST_CAPABILITIES: list[str] = [
     CAP_CLONE_REPOSITORY,
     CAP_LONG_SESSION_MESSAGES,
     CAP_MEMORY_IMPORT_SKILL,
+    CAP_ORCHESTRATOR_SKILL,
+    CAP_SESSION_SKILLS,
     CAP_CHROME_PROFILE_SETUP,
     CAP_CHROME_PROFILE_SETUP_FLOW,
+    CAP_CHROME_MANUAL_SIGN_IN,
+    CAP_CHROME_PROFILE_SETUP_CONFIG,
+    CAP_CHROME_BROWSER_CONFIG,
+    CAP_IMPORT_SKIP_KNOWN,
 ]
+# The copy reads Chrome's key from the macOS Keychain, so only Macs offer it.
+if sys.platform == "darwin":
+    HOST_CAPABILITIES.append(CAP_CHROME_COPY_SIGN_INS)
 # The workspace API needs the optional `omnigent[workspace-api]` extra.
 if importlib.util.find_spec("connectrpc") is not None:
     HOST_CAPABILITIES.append(CAP_WORKSPACE_API)
@@ -320,6 +351,9 @@ class HostFrameKind(str, Enum):
     IMPORT_LOCAL_SESSION = "host.import_local_session"
     IMPORT_LOCAL_SESSION_CHUNK = "host.import_local_session_chunk"
     IMPORT_LOCAL_DONE = "host.import_local_done"
+    IMPORT_LOCAL_PROGRESS = "host.import_local_progress"
+    IMPORT_LOCAL_CANCEL = "host.import_local_cancel"
+    IMPORT_LOCAL_PROGRESS_STOP = "host.import_local_progress_stop"
     CHROME_PROFILE_SETUP_SETTINGS = "host.chrome_profile_setup_settings"
     CHROME_PROFILE_SETUP = "host.chrome_profile_setup"
     CHROME_PROFILE_SETUP_RESULT = "host.chrome_profile_setup_result"
@@ -330,6 +364,12 @@ class HostFrameKind(str, Enum):
     CHROME_PROFILE_SETUP_STATUS_RESULT = "host.chrome_profile_setup_status_result"
     CHROME_PROFILE_RESET = "host.chrome_profile_reset"
     CHROME_PROFILE_RESET_RESULT = "host.chrome_profile_reset_result"
+    CHROME_PROFILE_SETUP_CONFIG = "host.chrome_profile_setup_config"
+    CHROME_PROFILE_SETUP_CONFIG_RESULT = "host.chrome_profile_setup_config_result"
+    CHROME_COPY_SIGN_INS = "host.chrome_copy_sign_ins"
+    CHROME_COPY_SIGN_INS_RESULT = "host.chrome_copy_sign_ins_result"
+    CHROME_BROWSER_CONFIG = "host.chrome_browser_config"
+    CHROME_BROWSER_CONFIG_RESULT = "host.chrome_browser_config_result"
 
 
 # ── Frame dataclasses ────────────────────────────────────
@@ -376,6 +416,8 @@ class HostHelloFrame:
     :param workspace_token_key: Key the server signs direct-access tokens with
         (see :mod:`omnigent.host.workspace_tokens`). Sent with
         ``workspace_socket``; never logged.
+    :param process_age_ms: Age of the host process at its first hello, e.g.
+        ``850``. ``None`` on a reconnect, or from an older host.
     """
 
     version: str
@@ -393,6 +435,8 @@ class HostHelloFrame:
     workspace_socket: str | None = None
     workspace_token_key: str | None = field(default=None, repr=False)
     recover_interrupted_sessions: bool = False
+    workspace_file_mentions: dict[str, bool] | None = None
+    process_age_ms: int | None = None
 
 
 @dataclass
@@ -1388,6 +1432,10 @@ class HostWorkspaceCallFrame:
         server stores none of the session's PRs yet, so the host's own record decides.
     :param account_rights: Whether a review read may include what the host's account may do
         and did. The server asks only for the session's owner; an older one never asks.
+    :param github_read_budget: The server's ``github_read_budget`` flag on a pull request
+        call, or ``None`` from an older server, which counts as on.
+    :param github_etag_reads: The server's ``github_etag_reads`` flag on a pull request call,
+        or ``None`` from an older server, which counts as off.
     """
 
     request_id: str
@@ -1397,6 +1445,8 @@ class HostWorkspaceCallFrame:
     session_id: str | None = None
     vouch: PullRequestVouch | None = None
     account_rights: bool = False
+    github_read_budget: bool | None = None
+    github_etag_reads: bool | None = None
 
 
 @dataclass
@@ -1497,6 +1547,10 @@ class HostSkillsFrame:
     sub_agent_name: str | None = None
     skills_filter: str | list[str] = "all"
     workflows_enabled: bool = False
+    session_triggers_enabled: bool = False
+    # Framework skills the server offers this session, e.g. ["setup-project"]; sent only
+    # to a host with CAP_SESSION_SKILLS.
+    session_skills: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -1668,12 +1722,20 @@ class HostImportLocalFrame:
     :param allow_session_chunks: Whether the requesting server understands
         ``host.import_local_session_chunk``. Missing from older servers, so the
         safe default is legacy whole-session framing.
+    :param progress: Whether the requesting server understands
+        :class:`HostImportLocalProgressFrame`. A host sends heartbeats only when it is
+        set, so an older server never sees a frame it would log as malformed.
+    :param skip_external_session_ids: Sessions the server already has. A host that
+        advertises :data:`CAP_IMPORT_SKIP_KNOWN` leaves them unread and counts them as
+        skipped; capped at :data:`MAX_IMPORT_SKIP_IDS` on the wire.
     """
 
     request_id: str
     source: str
     limit: int = 10
     allow_session_chunks: bool = False
+    progress: bool = False
+    skip_external_session_ids: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -1685,12 +1747,14 @@ class HostImportLocalByIdFrame:
     :param session_id: Exact harness-native session id to load.
     :param allow_session_chunks: Whether the requesting server understands
         ``host.import_local_session_chunk``. Missing from older servers.
+    :param progress: As on :class:`HostImportLocalFrame`.
     """
 
     request_id: str
     source: str
     session_id: str
     allow_session_chunks: bool = False
+    progress: bool = False
 
 
 @dataclass
@@ -1748,6 +1812,11 @@ class HostImportLocalDoneFrame:
     :param failures: Per-session detail for the sessions counted in ``failed``,
         each ``{"external_session_id", "source", "reason"}``, so the UI can name
         each failed session and why. Empty from older hosts (only ``failed``).
+    :param import_code: The import code for the failure when the host classified
+        it (``host_read_failed``, ``host_python_missing_sqlite``). Only a classified
+        ``error`` text is shown to the user; without a code, the text is logged.
+    :param skipped: Sessions left unread because the request listed them in
+        ``skip_external_session_ids``. ``0`` from older hosts.
     """
 
     request_id: str
@@ -1755,6 +1824,56 @@ class HostImportLocalDoneFrame:
     error: str | None = None
     failed: int = 0
     failures: list[_JsonObject] = field(default_factory=list)
+    import_code: str | None = None
+    skipped: int = 0
+
+
+@dataclass
+class HostImportLocalProgressFrame:
+    """Host → server: how far a local import got, sent only when the request asked.
+
+    Sent every :data:`~omnigent.host.connect._IMPORT_PROGRESS_INTERVAL_S` seconds and
+    before each session, so a long enumeration or a slow read still shows the server
+    the host is working.
+
+    :param request_id: Correlates to the :class:`HostImportLocalFrame`.
+    :param done: Sessions finished so far (sent, failed, or skipped unread).
+    :param total: Sessions the host will process for this request, once it knows.
+    :param skipped: How many of ``done`` were skipped unread (see
+        :attr:`HostImportLocalFrame.skip_external_session_ids`).
+    """
+
+    request_id: str
+    done: int
+    total: int | None = None
+    skipped: int = 0
+
+
+@dataclass
+class HostImportLocalProgressStopFrame:
+    """Server → host: stop an import's progress frames; the import keeps reading.
+
+    Sent once, when the server's ``import_progress`` gate turns off during an import
+    that asked for progress. Hosts that predate it drop the unknown kind.
+
+    :param request_id: The import whose progress frames to stop.
+    """
+
+    request_id: str
+
+
+@dataclass
+class HostImportLocalCancelFrame:
+    """Server → host: stop an import the server no longer reads.
+
+    Sent when the server ends the stream before the host's done frame (the client went
+    away, or the time limit passed), so the host doesn't keep reading transcripts nobody
+    will persist. Hosts that predate it drop the unknown kind and finish the batch.
+
+    :param request_id: The import to stop.
+    """
+
+    request_id: str
 
 
 @dataclass
@@ -1779,11 +1898,15 @@ class HostChromeProfileSetupFrame:
     :param request_id: Correlates the result, e.g. ``"9f2c41d0a7b3e6c5"``.
     :param setup_id: Server-assigned id the completion frame carries back.
     :param session_id: The session whose owner asked, e.g. ``"conv_abc123"``.
+    :param start_url: The http(s) page the sign-in window opens at, in place of
+        the setting's ``setup_start_url``; with it, setup runs without a setting.
+        Sent only to hosts advertising :data:`CAP_CHROME_MANUAL_SIGN_IN`.
     """
 
     request_id: str
     setup_id: str
     session_id: str
+    start_url: str | None = None
 
 
 @dataclass
@@ -1793,12 +1916,14 @@ class HostChromeProfileSetupResultFrame:
     :param status: ``"started"``, ``"already_running"`` (*setup_id* names the
         running one), ``"rate_limited"`` or ``"unavailable"``.
     :param error: A fixed, user-facing reason when it didn't start.
+    :param close_when_done: The running setup ends when its window closes signed in.
     """
 
     request_id: str
     status: str
     setup_id: str | None = None
     error: str | None = None
+    close_when_done: bool = False
 
 
 @dataclass
@@ -1850,6 +1975,8 @@ class HostChromeProfileSetupStatusResultFrame:
     :param state: ``"idle"``, ``"setting_up"`` or ``"setup_failed"``.
     :param message: The fixed, user-facing text for *state*, if any.
     :param setup_completed_at: ISO-8601 UTC time setup last finished.
+    :param sign_in_available: Whether the host can open a sign-in window, so the tab
+        may offer one; always false from a host without :data:`CAP_CHROME_MANUAL_SIGN_IN`.
     """
 
     request_id: str
@@ -1860,6 +1987,7 @@ class HostChromeProfileSetupStatusResultFrame:
     message: str | None = None
     setup_completed_at: str | None = None
     error: str | None = None
+    sign_in_available: bool = False
 
 
 @dataclass
@@ -1877,6 +2005,117 @@ class HostChromeProfileResetResultFrame:
     request_id: str
     status: str
     error: str | None = None
+
+
+@dataclass
+class HostChromeProfileSetupConfigFrame:
+    """Server → host: read the host's saved profile setup setting, or save one.
+
+    :param save: Replace the saved setting with *profile_setup*; read it otherwise.
+    :param profile_setup: The ``ChromeBrowserProfileSetup`` fields to save, or
+        ``None`` to remove the saved setting.
+    """
+
+    request_id: str
+    save: bool = False
+    profile_setup: _JsonObject | None = None
+
+
+@dataclass
+class HostChromeProfileSetupConfigResultFrame:
+    """Host → server: the saved setting after the read or save.
+
+    :param status: ``"ok"``, ``"invalid"`` (the setting to save was rejected) or ``"failed"``.
+    :param profile_setup: The saved setting, or ``None`` when there is none.
+    :param environment: The setting from the host's own environment variable, which
+        applies when nothing is saved, or ``None``.
+    """
+
+    request_id: str
+    status: str
+    profile_setup: _JsonObject | None = None
+    error: str | None = None
+    environment: _JsonObject | None = None
+
+
+@dataclass
+class HostChromeBrowserConfigFrame:
+    """Server → host: read whether the host runs its own Chrome, or turn it on or off.
+
+    :param save: Turn host-owned Chrome to *enabled* and save it; read it otherwise.
+    """
+
+    request_id: str
+    save: bool = False
+    enabled: bool = False
+
+
+@dataclass
+class HostChromeBrowserConfigResultFrame:
+    """Host → server: host-owned Chrome's state after the read or change.
+
+    :param status: ``"ok"``, ``"busy"`` (setup or a copy holds Chrome), ``"unavailable"``
+        (Chrome isn't installed, or another host owns the profile) or ``"failed"`` (the host
+        couldn't record that Chrome is off, so left it on, or couldn't save config.yaml).
+    :param enabled: Whether the host runs its own Chrome now.
+    :param saved: Whether ``host.chrome_browser: host`` is in its config.yaml.
+    :param requested_by_flag: The host was started with ``--chrome-browser``.
+    :param external: ``OMNIGENT_CHROME_BROWSER_CDP_URL`` points runners at another Chrome.
+    """
+
+    request_id: str
+    status: str
+    enabled: bool = False
+    saved: bool = False
+    requested_by_flag: bool = False
+    external: bool = False
+    error: str | None = None
+
+
+@dataclass
+class HostChromeCopySignInsFrame:
+    """Server → host: copy the owner's cookies from their everyday Chrome, or preview it.
+
+    :param session_id: The session whose owner asked, e.g. ``"conv_abc123"``.
+    :param preview: Only say what a copy would use (profile, the setting's
+        domains) or why it can't run; nothing is read beyond Chrome's ``Local State``.
+    :param domains: Bare domains to copy, e.g. ``["example.com"]``; the host's
+        setting's ``copy_sign_in_domains`` when ``None``.
+    """
+
+    request_id: str
+    session_id: str
+    preview: bool = False
+    domains: list[str] | None = None
+
+
+@dataclass
+class HostChromeCopySignInsResultFrame:
+    """Host → server: how the copy went.
+
+    :param status: ``"ok"``, ``"refused"``, ``"busy"``, ``"invalid"``,
+        ``"unavailable"`` or ``"failed"``.
+    :param reason: For ``refused``, a fixed code such as ``"keychain_denied"``.
+    :param copied: Cookies the host's Chrome holds after the copy.
+    :param domains: Domains copied, or for a preview, the setting's domains.
+    :param domains_copied: Listed domains with a cookie the host's Chrome now holds.
+    :param domains_without_cookies: Listed domains the everyday Chrome had none for.
+    :param domains_rejected: Listed domains with a cookie the host's Chrome didn't keep.
+    :param skipped: Cookies that couldn't be decrypted.
+    :param source_profile: The everyday Chrome profile's name, as Chrome shows it.
+    """
+
+    request_id: str
+    status: str
+    error: str | None = None
+    reason: str | None = None
+    copied: int = 0
+    domains: list[str] = field(default_factory=list)
+    domains_copied: list[str] = field(default_factory=list)
+    domains_without_cookies: list[str] = field(default_factory=list)
+    domains_rejected: list[str] = field(default_factory=list)
+    skipped: int = 0
+    source_profile: str | None = None
 
 
 HostFrame = (
@@ -1950,6 +2189,9 @@ HostFrame = (
     | HostImportLocalSessionFrame
     | HostImportLocalSessionChunkFrame
     | HostImportLocalDoneFrame
+    | HostImportLocalProgressFrame
+    | HostImportLocalProgressStopFrame
+    | HostImportLocalCancelFrame
     | HostChromeProfileSetupSettingsFrame
     | HostChromeProfileSetupFrame
     | HostChromeProfileSetupResultFrame
@@ -1960,6 +2202,12 @@ HostFrame = (
     | HostChromeProfileSetupStatusResultFrame
     | HostChromeProfileResetFrame
     | HostChromeProfileResetResultFrame
+    | HostChromeProfileSetupConfigFrame
+    | HostChromeProfileSetupConfigResultFrame
+    | HostChromeCopySignInsFrame
+    | HostChromeCopySignInsResultFrame
+    | HostChromeBrowserConfigFrame
+    | HostChromeBrowserConfigResultFrame
 )
 
 
@@ -2050,6 +2298,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "harness_accounts": frame.harness_accounts,
                 "gateway_inference": frame.gateway_inference,
                 "interactive_shells": frame.interactive_shells,
+                "workspace_file_mentions": frame.workspace_file_mentions,
                 "telemetry_opt_out": frame.telemetry_opt_out,
                 "installation_id": frame.installation_id,
                 "capabilities": list(frame.capabilities),
@@ -2057,6 +2306,12 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "workspace_socket": frame.workspace_socket,
                 "workspace_token_key": frame.workspace_token_key,
                 "recover_interrupted_sessions": frame.recover_interrupted_sessions,
+                # Omitted when unset, as on the runner hello.
+                **(
+                    {"process_age_ms": frame.process_age_ms}
+                    if frame.process_age_ms is not None
+                    else {}
+                ),
             }
         )
     if isinstance(frame, HostConnectionErrorFrame):
@@ -2527,6 +2782,16 @@ def encode_host_frame(frame: HostFrame) -> str:
                     else {}
                 ),
                 **({"account_rights": True} if frame.account_rights else {}),
+                **(
+                    {"github_read_budget": frame.github_read_budget}
+                    if frame.github_read_budget is not None
+                    else {}
+                ),
+                **(
+                    {"github_etag_reads": frame.github_etag_reads}
+                    if frame.github_etag_reads is not None
+                    else {}
+                ),
             }
         )
     if isinstance(frame, HostWorkspaceCancelFrame):
@@ -2591,6 +2856,8 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "sub_agent_name": frame.sub_agent_name,
                 "skills_filter": frame.skills_filter,
                 "workflows_enabled": frame.workflows_enabled,
+                "session_triggers_enabled": frame.session_triggers_enabled,
+                "session_skills": frame.session_skills,
             }
         )
     if isinstance(frame, HostSkillsResultFrame):
@@ -2718,25 +2985,33 @@ def encode_host_frame(frame: HostFrame) -> str:
             }
         )
     if isinstance(frame, HostImportLocalFrame):
-        return _encode_payload(
-            {
-                "kind": HostFrameKind.IMPORT_LOCAL.value,
-                "request_id": frame.request_id,
-                "source": frame.source,
-                "limit": frame.limit,
-                "allow_session_chunks": frame.allow_session_chunks,
-            }
-        )
+        request: _JsonObject = {
+            "kind": HostFrameKind.IMPORT_LOCAL.value,
+            "request_id": frame.request_id,
+            "source": frame.source,
+            "limit": frame.limit,
+            "allow_session_chunks": frame.allow_session_chunks,
+        }
+        # Only the fields a request uses are sent, so a request without them is the same
+        # frame an older server sends.
+        if frame.progress:
+            request["progress"] = True
+        if frame.skip_external_session_ids:
+            request["skip_external_session_ids"] = list(
+                frame.skip_external_session_ids[:MAX_IMPORT_SKIP_IDS]
+            )
+        return _encode_payload(request)
     if isinstance(frame, HostImportLocalByIdFrame):
-        return _encode_payload(
-            {
-                "kind": HostFrameKind.IMPORT_LOCAL_BY_ID.value,
-                "request_id": frame.request_id,
-                "source": frame.source,
-                "session_id": frame.session_id,
-                "allow_session_chunks": frame.allow_session_chunks,
-            }
-        )
+        by_id: _JsonObject = {
+            "kind": HostFrameKind.IMPORT_LOCAL_BY_ID.value,
+            "request_id": frame.request_id,
+            "source": frame.source,
+            "session_id": frame.session_id,
+            "allow_session_chunks": frame.allow_session_chunks,
+        }
+        if frame.progress:
+            by_id["progress"] = True
+        return _encode_payload(by_id)
     if isinstance(frame, HostImportLocalSessionFrame):
         return _encode_payload(
             {
@@ -2758,14 +3033,37 @@ def encode_host_frame(frame: HostFrame) -> str:
             }
         )
     if isinstance(frame, HostImportLocalDoneFrame):
+        done_payload: _JsonObject = {
+            "kind": HostFrameKind.IMPORT_LOCAL_DONE.value,
+            "request_id": frame.request_id,
+            "status": frame.status,
+            "error": frame.error,
+            "failed": frame.failed,
+            "failures": frame.failures,
+            "import_code": frame.import_code,
+        }
+        if frame.skipped:
+            done_payload["skipped"] = frame.skipped
+        return _encode_payload(done_payload)
+    if isinstance(frame, HostImportLocalProgressFrame):
+        progress_payload: _JsonObject = {
+            "kind": HostFrameKind.IMPORT_LOCAL_PROGRESS.value,
+            "request_id": frame.request_id,
+            "done": frame.done,
+            "total": frame.total,
+        }
+        if frame.skipped:
+            progress_payload["skipped"] = frame.skipped
+        return _encode_payload(progress_payload)
+    if isinstance(frame, HostImportLocalCancelFrame):
+        return _encode_payload(
+            {"kind": HostFrameKind.IMPORT_LOCAL_CANCEL.value, "request_id": frame.request_id}
+        )
+    if isinstance(frame, HostImportLocalProgressStopFrame):
         return _encode_payload(
             {
-                "kind": HostFrameKind.IMPORT_LOCAL_DONE.value,
+                "kind": HostFrameKind.IMPORT_LOCAL_PROGRESS_STOP.value,
                 "request_id": frame.request_id,
-                "status": frame.status,
-                "error": frame.error,
-                "failed": frame.failed,
-                "failures": frame.failures,
             }
         )
     if isinstance(frame, HostChromeProfileSetupSettingsFrame):
@@ -2776,14 +3074,15 @@ def encode_host_frame(frame: HostFrame) -> str:
             }
         )
     if isinstance(frame, HostChromeProfileSetupFrame):
-        return _encode_payload(
-            {
-                "kind": HostFrameKind.CHROME_PROFILE_SETUP.value,
-                "request_id": frame.request_id,
-                "setup_id": frame.setup_id,
-                "session_id": frame.session_id,
-            }
-        )
+        setup_payload: _JsonObject = {
+            "kind": HostFrameKind.CHROME_PROFILE_SETUP.value,
+            "request_id": frame.request_id,
+            "setup_id": frame.setup_id,
+            "session_id": frame.session_id,
+        }
+        if frame.start_url is not None:
+            setup_payload["start_url"] = frame.start_url
+        return _encode_payload(setup_payload)
     if isinstance(frame, HostChromeProfileSetupResultFrame):
         return _encode_payload(
             {
@@ -2792,6 +3091,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "status": frame.status,
                 "setup_id": frame.setup_id,
                 "error": frame.error,
+                "close_when_done": frame.close_when_done,
             }
         )
     if isinstance(frame, HostChromeProfileSetupCancelFrame):
@@ -2840,6 +3140,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "message": frame.message,
                 "setup_completed_at": frame.setup_completed_at,
                 "error": frame.error,
+                "sign_in_available": frame.sign_in_available,
             }
         )
     if isinstance(frame, HostChromeProfileResetFrame):
@@ -2857,6 +3158,75 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "request_id": frame.request_id,
                 "status": frame.status,
                 "error": frame.error,
+            }
+        )
+    if isinstance(frame, HostChromeProfileSetupConfigFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.CHROME_PROFILE_SETUP_CONFIG.value,
+                "request_id": frame.request_id,
+                "save": frame.save,
+                "profile_setup": frame.profile_setup,
+            }
+        )
+    if isinstance(frame, HostChromeProfileSetupConfigResultFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.CHROME_PROFILE_SETUP_CONFIG_RESULT.value,
+                "request_id": frame.request_id,
+                "status": frame.status,
+                "profile_setup": frame.profile_setup,
+                "error": frame.error,
+                "environment": frame.environment,
+            }
+        )
+    if isinstance(frame, HostChromeBrowserConfigFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.CHROME_BROWSER_CONFIG.value,
+                "request_id": frame.request_id,
+                "save": frame.save,
+                "enabled": frame.enabled,
+            }
+        )
+    if isinstance(frame, HostChromeBrowserConfigResultFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.CHROME_BROWSER_CONFIG_RESULT.value,
+                "request_id": frame.request_id,
+                "status": frame.status,
+                "enabled": frame.enabled,
+                "saved": frame.saved,
+                "requested_by_flag": frame.requested_by_flag,
+                "external": frame.external,
+                "error": frame.error,
+            }
+        )
+    if isinstance(frame, HostChromeCopySignInsFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.CHROME_COPY_SIGN_INS.value,
+                "request_id": frame.request_id,
+                "session_id": frame.session_id,
+                "preview": frame.preview,
+                "domains": frame.domains,
+            }
+        )
+    if isinstance(frame, HostChromeCopySignInsResultFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.CHROME_COPY_SIGN_INS_RESULT.value,
+                "request_id": frame.request_id,
+                "status": frame.status,
+                "error": frame.error,
+                "reason": frame.reason,
+                "copied": frame.copied,
+                "domains": frame.domains,
+                "domains_copied": frame.domains_copied,
+                "domains_without_cookies": frame.domains_without_cookies,
+                "domains_rejected": frame.domains_rejected,
+                "skipped": frame.skipped,
+                "source_profile": frame.source_profile,
             }
         )
     raise TypeError(f"unknown host frame type: {type(frame).__name__}")
@@ -2892,6 +3262,10 @@ IMPORT_SESSION_MAX_REASSEMBLED_CHARS = 512 * 1024 * 1024
 # several concurrent import requests, so the per-session cap alone is not an
 # aggregate memory bound.
 IMPORT_SESSION_MAX_CONNECTION_REASSEMBLED_CHARS = 512 * 1024 * 1024
+
+# The most external session ids a server sends a host to skip. A re-run remembers at
+# most this many, so the list stays a short frame.
+MAX_IMPORT_SKIP_IDS = 200
 
 
 class ImportSessionChunkingUnsupportedError(ValueError):
@@ -3004,6 +3378,21 @@ class ImportLocalSessionChunkAssembler:
             the slices do not reassemble into a valid session object. The
             caller counts one failed session and keeps the stream alive.
         """
+        text = self.add_text(frame, budget=budget)
+        return None if text is None else decode_imported_local_session_json(text)
+
+    def add_text(
+        self,
+        frame: HostImportLocalSessionChunkFrame,
+        *,
+        budget: int | None = None,
+    ) -> str | None:
+        """Like :meth:`add`, but return the reassembled session JSON undecoded.
+
+        For a caller that queues the session and decodes it later, so a large one
+        waits as text and decodes off the event loop (:func:`decode_imported_local_session_json`).
+        Raises like :meth:`add`, except that an invalid session object only decoding finds.
+        """
         if frame.seq == 0:
             self._reset()
         elif self._skipping:
@@ -3026,11 +3415,19 @@ class ImportLocalSessionChunkAssembler:
             return None
         parts = self._parts
         self._reset()
-        try:
-            raw = json.loads("".join(parts))
-        except (json.JSONDecodeError, RecursionError) as exc:
-            raise ValueError(f"chunked session is not valid JSON: {exc}") from exc
-        return _decode_imported_local_session(raw)
+        return "".join(parts)
+
+
+def decode_imported_local_session_json(text: str) -> HostImportedLocalSession:
+    """Decode a reassembled chunked session's JSON.
+
+    :raises ValueError: If it is not valid JSON or not a valid session object.
+    """
+    try:
+        raw = json.loads(text)
+    except (json.JSONDecodeError, RecursionError) as exc:
+        raise ValueError(f"chunked session is not valid JSON: {exc}") from exc
+    return _decode_imported_local_session(raw)
 
 
 def decode_host_frame(text: str) -> HostFrame:
@@ -3240,6 +3637,16 @@ def _decode_known_host_frame(
                 session_id=_optional_nullable_str(msg, "session_id"),
                 vouch=_optional_pull_request_vouch(msg, "vouch"),
                 account_rights=_optional_bool(msg, "account_rights"),
+                github_read_budget=(
+                    _optional_bool(msg, "github_read_budget")
+                    if msg.get("github_read_budget") is not None
+                    else None
+                ),
+                github_etag_reads=(
+                    _optional_bool(msg, "github_etag_reads")
+                    if msg.get("github_etag_reads") is not None
+                    else None
+                ),
             )
         case HostFrameKind.WORKSPACE_CANCEL:
             return HostWorkspaceCancelFrame(request_id=_required_str(msg, "request_id"))
@@ -3278,6 +3685,8 @@ def _decode_known_host_frame(
                 sub_agent_name=_optional_nullable_str(msg, "sub_agent_name"),
                 skills_filter=skills_filter,
                 workflows_enabled=msg.get("workflows_enabled") is True,
+                session_triggers_enabled=msg.get("session_triggers_enabled") is True,
+                session_skills=_optional_str_list(msg, "session_skills"),
             )
         case HostFrameKind.SKILLS_RESULT:
             return _decode_skills_result(msg)
@@ -3354,6 +3763,12 @@ def _decode_known_host_frame(
             return _decode_import_local_session_chunk(msg)
         case HostFrameKind.IMPORT_LOCAL_DONE:
             return _decode_import_local_done(msg)
+        case HostFrameKind.IMPORT_LOCAL_PROGRESS:
+            return _decode_import_local_progress(msg)
+        case HostFrameKind.IMPORT_LOCAL_CANCEL:
+            return HostImportLocalCancelFrame(request_id=_required_str(msg, "request_id"))
+        case HostFrameKind.IMPORT_LOCAL_PROGRESS_STOP:
+            return HostImportLocalProgressStopFrame(request_id=_required_str(msg, "request_id"))
         case HostFrameKind.CHROME_PROFILE_SETUP_SETTINGS:
             profile_setup = msg.get("profile_setup")
             if not isinstance(profile_setup, dict):
@@ -3364,6 +3779,7 @@ def _decode_known_host_frame(
                 request_id=_required_str(msg, "request_id"),
                 setup_id=_required_str(msg, "setup_id"),
                 session_id=_required_str(msg, "session_id"),
+                start_url=_optional_nullable_str(msg, "start_url"),
             )
         case HostFrameKind.CHROME_PROFILE_SETUP_RESULT:
             return HostChromeProfileSetupResultFrame(
@@ -3371,6 +3787,7 @@ def _decode_known_host_frame(
                 status=_required_str(msg, "status"),
                 setup_id=_optional_nullable_str(msg, "setup_id"),
                 error=_optional_nullable_str(msg, "error"),
+                close_when_done=_optional_bool(msg, "close_when_done"),
             )
         case HostFrameKind.CHROME_PROFILE_SETUP_CANCEL:
             return HostChromeProfileSetupCancelFrame(
@@ -3402,6 +3819,7 @@ def _decode_known_host_frame(
                 message=_optional_nullable_str(msg, "message"),
                 setup_completed_at=_optional_nullable_str(msg, "setup_completed_at"),
                 error=_optional_nullable_str(msg, "error"),
+                sign_in_available=_optional_bool(msg, "sign_in_available"),
             )
         case HostFrameKind.CHROME_PROFILE_RESET:
             return HostChromeProfileResetFrame(
@@ -3413,6 +3831,61 @@ def _decode_known_host_frame(
                 request_id=_required_str(msg, "request_id"),
                 status=_required_str(msg, "status"),
                 error=_optional_nullable_str(msg, "error"),
+            )
+        case HostFrameKind.CHROME_PROFILE_SETUP_CONFIG:
+            return HostChromeProfileSetupConfigFrame(
+                request_id=_required_str(msg, "request_id"),
+                save=_optional_bool(msg, "save"),
+                profile_setup=_optional_profile_setup(msg),
+            )
+        case HostFrameKind.CHROME_PROFILE_SETUP_CONFIG_RESULT:
+            return HostChromeProfileSetupConfigResultFrame(
+                request_id=_required_str(msg, "request_id"),
+                status=_required_str(msg, "status"),
+                profile_setup=_optional_profile_setup(msg),
+                error=_optional_nullable_str(msg, "error"),
+                environment=_optional_profile_setup(msg, "environment"),
+            )
+        case HostFrameKind.CHROME_BROWSER_CONFIG:
+            return HostChromeBrowserConfigFrame(
+                request_id=_required_str(msg, "request_id"),
+                save=_optional_bool(msg, "save"),
+                enabled=_optional_bool(msg, "enabled"),
+            )
+        case HostFrameKind.CHROME_BROWSER_CONFIG_RESULT:
+            return HostChromeBrowserConfigResultFrame(
+                request_id=_required_str(msg, "request_id"),
+                status=_required_str(msg, "status"),
+                enabled=_optional_bool(msg, "enabled"),
+                saved=_optional_bool(msg, "saved"),
+                requested_by_flag=_optional_bool(msg, "requested_by_flag"),
+                external=_optional_bool(msg, "external"),
+                error=_optional_nullable_str(msg, "error"),
+            )
+        case HostFrameKind.CHROME_COPY_SIGN_INS:
+            return HostChromeCopySignInsFrame(
+                request_id=_required_str(msg, "request_id"),
+                session_id=_required_str(msg, "session_id"),
+                preview=_optional_bool(msg, "preview"),
+                domains=(
+                    None if msg.get("domains") is None else _optional_str_list(msg, "domains")
+                ),
+            )
+        case HostFrameKind.CHROME_COPY_SIGN_INS_RESULT:
+            copied = _optional_nullable_int(msg, "copied")
+            skipped = _optional_nullable_int(msg, "skipped")
+            return HostChromeCopySignInsResultFrame(
+                request_id=_required_str(msg, "request_id"),
+                status=_required_str(msg, "status"),
+                error=_optional_nullable_str(msg, "error"),
+                reason=_optional_nullable_str(msg, "reason"),
+                copied=copied if copied is not None else 0,
+                domains=_optional_str_list(msg, "domains"),
+                domains_copied=_optional_str_list(msg, "domains_copied"),
+                domains_without_cookies=_optional_str_list(msg, "domains_without_cookies"),
+                domains_rejected=_optional_str_list(msg, "domains_rejected"),
+                skipped=skipped if skipped is not None else 0,
+                source_profile=_optional_nullable_str(msg, "source_profile"),
             )
     raise ValueError(f"unhandled host frame kind: {kind.value!r}")  # pragma: no cover
 
@@ -3436,6 +3909,7 @@ def _decode_host_hello(msg: _JsonObject) -> HostHelloFrame:
             if msg.get("interactive_shells") is not None
             else None
         ),
+        workspace_file_mentions=optional_str_bool_map(msg, "workspace_file_mentions"),
         telemetry_opt_out=bool(msg.get("telemetry_opt_out", False)),
         installation_id=_optional_nullable_str(msg, "installation_id"),
         capabilities=_optional_str_list(msg, "capabilities"),
@@ -3443,6 +3917,8 @@ def _decode_host_hello(msg: _JsonObject) -> HostHelloFrame:
         workspace_socket=_optional_nullable_str(msg, "workspace_socket"),
         workspace_token_key=_optional_nullable_str(msg, "workspace_token_key"),
         recover_interrupted_sessions=_optional_bool(msg, "recover_interrupted_sessions"),
+        # Diagnostic only: a malformed value must not refuse the host.
+        process_age_ms=age if type(age := msg.get("process_age_ms")) is int else None,
     )
 
 
@@ -4258,6 +4734,13 @@ def _decode_mcp_tools_result(msg: _JsonObject) -> HostMcpToolsResultFrame:
 
 def _decode_import_local(msg: _JsonObject) -> HostImportLocalFrame:
     """Decode a host.import_local frame."""
+    raw_skip = msg.get("skip_external_session_ids")
+    # Optional and advisory: a malformed list just means "skip nothing".
+    skip = (
+        [sid for sid in raw_skip if isinstance(sid, str) and sid][:MAX_IMPORT_SKIP_IDS]
+        if isinstance(raw_skip, list)
+        else []
+    )
     return HostImportLocalFrame(
         request_id=_required_str(msg, "request_id"),
         source=_required_str(msg, "source"),
@@ -4265,6 +4748,8 @@ def _decode_import_local(msg: _JsonObject) -> HostImportLocalFrame:
         allow_session_chunks=(
             _required_bool(msg, "allow_session_chunks") if "allow_session_chunks" in msg else False
         ),
+        progress=_required_bool(msg, "progress") if "progress" in msg else False,
+        skip_external_session_ids=skip,
     )
 
 
@@ -4277,6 +4762,20 @@ def _decode_import_local_by_id(msg: _JsonObject) -> HostImportLocalByIdFrame:
         allow_session_chunks=(
             _required_bool(msg, "allow_session_chunks") if "allow_session_chunks" in msg else False
         ),
+        progress=_required_bool(msg, "progress") if "progress" in msg else False,
+    )
+
+
+def _decode_import_local_progress(msg: _JsonObject) -> HostImportLocalProgressFrame:
+    """Decode a host.import_local_progress frame."""
+    total = msg.get("total")
+    return HostImportLocalProgressFrame(
+        request_id=_required_str(msg, "request_id"),
+        done=_required_int(msg, "done"),
+        total=total
+        if isinstance(total, int) and not isinstance(total, bool) and total >= 0
+        else None,
+        skipped=_optional_count(msg, "skipped"),
     )
 
 
@@ -4341,6 +4840,8 @@ def _decode_import_local_done(msg: _JsonObject) -> HostImportLocalDoneFrame:
         # Absent on older hosts; default to 0 so decode stays backward-compatible.
         failed=raw_failed if isinstance(raw_failed := msg.get("failed"), int) else 0,
         failures=failures,
+        import_code=_optional_nullable_str(msg, "import_code"),
+        skipped=_optional_count(msg, "skipped"),
     )
 
 
@@ -4385,6 +4886,12 @@ def _optional_nullable_int(msg: _JsonObject, key: str) -> int | None:
     return val
 
 
+def _optional_count(msg: _JsonObject, key: str) -> int:
+    """A non-negative count that older peers omit; malformed values read as 0."""
+    value = msg.get(key)
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+
 def _required_bool(msg: _JsonObject, key: str) -> bool:
     """Return a required boolean field.
 
@@ -4413,6 +4920,17 @@ def _optional_bool(msg: _JsonObject, key: str) -> bool:
     if not isinstance(val, bool):
         raise ValueError(f"frame field must be a bool: {key!r}")
     return val
+
+
+def _optional_profile_setup(msg: _JsonObject, key: str = "profile_setup") -> _JsonObject | None:
+    """Extract an optional profile setup object, ``profile_setup`` by default.
+
+    :raises ValueError: If the field is present and not an object.
+    """
+    value = msg.get(key)
+    if value is not None and not isinstance(value, dict):
+        raise ValueError(f"{key!r} must be an object")
+    return value
 
 
 def _optional_str_list(msg: _JsonObject, key: str) -> list[str]:

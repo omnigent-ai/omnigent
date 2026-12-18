@@ -1077,6 +1077,7 @@ async def test_capabilities_list_the_served_methods(tmp_path: Path, client_for: 
         "comparison.repository",
         "ListWorkingCopyChanges",
         "ReadBaseFile",
+        "ReadComparisonPatch",
         "ListRepositoryRefs",
         "ListBranchCommits",
         "branch_commits",

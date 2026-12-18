@@ -262,7 +262,7 @@ export interface DiffReviewSourceLayer<A> {
   ) => void;
   /** Loads a file's full text when the reader expands unchanged lines its diff leaves out. */
   expandContext?: { load: FileDiffContentsLoader; lineCount: number };
-  /** Shown in a file's header before its actions menu, such as a conversation count. */
+  /** Shown in a file's header before its line counts, such as a conversation count. */
   renderHeaderExtras?: (file: DiffReviewFile) => ReactNode;
   /** Controls at the toolbar's end, after the review's own. */
   toolbar?: ReactNode;
@@ -1942,7 +1942,6 @@ export function DiffReview<A = undefined>({
             state={contextLoad?.state}
             onRetry={() => contextLoad && retryContextLoad(contextLoad.fileDiff)}
           />
-          {renderHeaderExtras?.(file)}
           {viewedMarksOffered && (
             <ViewedToggle
               path={path}
@@ -1967,7 +1966,6 @@ export function DiffReview<A = undefined>({
       onRetry,
       menuActionsFor,
       ownedFiles,
-      renderHeaderExtras,
       shownRich,
       toggleRichInPlace,
       viewedPaths,
@@ -1986,19 +1984,24 @@ export function DiffReview<A = undefined>({
       const copyPath = fileActions?.(file).find(
         (action) => action.id === "copy-path" && !action.disabledReason,
       );
+      const extras = renderHeaderExtras?.(file);
       return (
-        <ReviewFileTitle
-          path={path}
-          copyPath={copyPath}
-          copyButtonRef={(button) => {
-            const buttons = titleCopyButtons.current;
-            if (button) buttons.set(path, button);
-            else if (buttons.get(path)?.isConnected === false) buttons.delete(path);
-          }}
-        />
+        <span className="flex min-w-0 items-center gap-1.5">
+          <ReviewFileTitle
+            path={path}
+            copyPath={copyPath}
+            copyButtonRef={(button) => {
+              const buttons = titleCopyButtons.current;
+              if (button) buttons.set(path, button);
+              else if (buttons.get(path)?.isConnected === false) buttons.delete(path);
+            }}
+          />
+          {/* At the title's end, so the line counts after it line up from file to file. */}
+          {extras && <span className="ml-auto flex shrink-0 items-center text-xs">{extras}</span>}
+        </span>
       );
     },
-    [filesByPath, fileActions],
+    [filesByPath, fileActions, renderHeaderExtras],
   );
 
   const sourceRenderAnnotation = source?.renderAnnotation;
@@ -2402,6 +2405,7 @@ export function DiffReview<A = undefined>({
       searchFocusRequest={treeSearchFocusRequest}
       dark={themeType === "dark"}
       onClose={onClose}
+      activePath={currentFile?.path ?? null}
     />
   );
 
