@@ -119,21 +119,17 @@ describe("reduceSandboxResume", () => {
     expect(state).toBeUndefined();
   });
 
-  it("times out when the host stays offline with no launch progress", () => {
+  it.each([
+    ["fails a watched session's resume", true],
+    // Nothing on screen reports its host, so it may well have come online.
+    ["ends an unwatched session's resume quietly", false],
+  ] as const)("%s when the host stays offline with no launch progress", (_outcome, watched) => {
     const awaiting = run([start(null, 0), answered(1_000)]);
-    expect(
-      run(
-        [{ type: "tick", now: 1_000 + SANDBOX_RESUME_QUIET_LIMIT_MS - 1, watched: true }],
-        awaiting,
-      ),
-    ).toBe(awaiting);
-    expect(
-      run([{ type: "tick", now: 1_000 + SANDBOX_RESUME_QUIET_LIMIT_MS, watched: true }], awaiting),
-    ).toEqual({
-      phase: "failed",
-      attempt: 1,
-      message: SANDBOX_RESUME_TIMED_OUT,
-    });
+    const at = 1_000 + SANDBOX_RESUME_QUIET_LIMIT_MS;
+    expect(run([{ type: "tick", now: at - 1, watched }], awaiting)).toBe(awaiting);
+    expect(run([{ type: "tick", now: at, watched }], awaiting)).toEqual(
+      watched ? { phase: "failed", attempt: 1, message: SANDBOX_RESUME_TIMED_OUT } : undefined,
+    );
   });
 
   it("holds the quiet limit while a launch stage reports progress, then restarts it", () => {
@@ -179,14 +175,6 @@ describe("reduceSandboxResume", () => {
         message: SANDBOX_RESUME_TIMED_OUT,
       });
     }
-  });
-
-  it("ends an unwatched session's resume quietly at its time limit", () => {
-    // Nothing on screen reports its host, so it may well have come online.
-    const awaiting = run([start(null, 0), answered(1_000)]);
-    const at = 1_000 + SANDBOX_RESUME_QUIET_LIMIT_MS;
-    expect(run([{ type: "tick", now: at, watched: false }], awaiting)).toBeUndefined();
-    expect(run([{ type: "tick", now: at - 1, watched: false }], awaiting)).toBe(awaiting);
   });
 
   it("fails after the scheduled polls find the host offline, counting from the answer", () => {

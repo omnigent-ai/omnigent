@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { toast } from "sonner";
 
 import type * as UseRunnerHealthModule from "@/hooks/useRunnerHealth";
-import { refreshRunnerHealth, useRunnerHealth } from "@/hooks/useRunnerHealth";
+import { POLL_INTERVAL_MS, refreshRunnerHealth, useRunnerHealth } from "@/hooks/useRunnerHealth";
 import {
   SANDBOX_RESUME_OFFLINE_POLLS,
   SANDBOX_RESUME_QUIET_LIMIT_MS,
@@ -68,7 +68,7 @@ function pollHostHealth(host: { online: boolean | null }): void {
 
 /** Let the poll interval run `count` more polls. */
 async function nextPolls(count: number): Promise<void> {
-  await act(() => vi.advanceTimersByTimeAsync(count * 10_000));
+  await act(() => vi.advanceTimersByTimeAsync(count * POLL_INTERVAL_MS));
 }
 
 /** A mounted view reporting `sessionId`'s host and launch, as every Resume surface has. */
