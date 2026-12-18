@@ -127,7 +127,9 @@ describe("macChrome — launch", () => {
     ]) {
       assert.ok(launch.argv.includes(flag), flag);
     }
-    assert.equal(launch.argv.at(-1), "about:blank");
+    assert.ok(launch.argv.includes("about:blank"));
+    assert.ok(launch.argv.includes("--profile-directory=Default"), "always named, Default if none");
+    assert.equal(launch.argv.at(-1), `--user-data-dir=${profileDir}`, "last, for ps parsing");
     assert.ok(!launch.argv.some((arg) => arg.startsWith("--remote-debugging-port")));
     assert.deepEqual(launch.env.sort(), ["HOME", "LOGNAME", "PATH", "SHELL", "USER"]);
     assert.ok(fs.statSync(profileDir).isDirectory());
@@ -410,7 +412,7 @@ describe("macChrome — leftover Chrome", () => {
     const owner = makeOwner(fake, {
       processCommand: async (pid) => {
         if (pid !== 4242 || !alive) return pid === 5151 ? "/usr/bin/other --user-data-dir=x" : null;
-        return `${fake.executablePath} --headless=new --user-data-dir=${owner.paths.profile} about:blank`;
+        return `${fake.executablePath} --headless=new about:blank --profile-directory=Default --user-data-dir=${owner.paths.profile}`;
       },
       kill: (pid, signal) => {
         signals.push([pid, signal]);
@@ -443,13 +445,13 @@ describe("macChrome — paths and profiles", () => {
 
   it("finds the signed-in profile a managed sign-in moved into", () => {
     const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), "mac-chrome-profile-"));
-    assert.equal(signedInProfileDirectory(profileDir), null);
+    assert.equal(signedInProfileDirectory(profileDir), "Default");
     for (const name of ["Default", "Profile 1", "Profile 3"])
       fs.mkdirSync(path.join(profileDir, name));
     const writeState = (profile) =>
       fs.writeFileSync(path.join(profileDir, "Local State"), JSON.stringify({ profile }));
     writeState({ info_cache: { Default: { user_name: "a@b.com" } } });
-    assert.equal(signedInProfileDirectory(profileDir), null, "Default needs no flag");
+    assert.equal(signedInProfileDirectory(profileDir), "Default");
     writeState({
       last_used: "Profile 3",
       info_cache: { "Profile 1": { gaia_id: "1" }, "Profile 3": { user_name: "c@d.com" } },
@@ -460,5 +462,177 @@ describe("macChrome — paths and profiles", () => {
       info_cache: { "Profile 1": { gaia_id: "1" }, "Profile 7": {} },
     });
     assert.equal(signedInProfileDirectory(profileDir), "Profile 1");
+  });
+});
+
+describe("macChrome — readiness and on-demand launches", () => {
+  it("names the Default profile when nothing is recorded, so Chrome opens a tab, not its picker", async () => {
+    const fake = fakeChrome();
+    const owner = makeOwner(fake);
+    // A second, signed-out profile is what makes Chrome show its picker when none is named.
+    fs.mkdirSync(path.join(owner.paths.profile, "Profile 2"), { recursive: true });
+    fs.writeFileSync(
+      path.join(owner.paths.profile, "Local State"),
+      JSON.stringify({ profile: { last_used: "Profile 2", info_cache: { "Profile 2": {} } } }),
+    );
+    await owner.ensure();
+    assert.ok(fake.launches()[0].argv.includes("--profile-directory=Default"));
+  });
+
+  it("does not report ready when Chrome opened no page", async () => {
+    const owner = makeOwner(fakeChrome({ noPageTarget: true }), { restartBackoffMs: [60000] });
+    const failed = once(owner, "launch_failed");
+    await assert.rejects(owner.ensure(), { reason: "no_page" });
+    assert.equal((await failed).error.reason, "no_page");
+    assert.notEqual(owner.status().state, MAC_CHROME_STATES.running);
+  });
+
+  it("relaunches at once for a caller during back-off instead of waiting it out", async () => {
+    const fake = fakeChrome({ perLaunch: { 0: { crashAfterMs: 40 } } });
+    const owner = makeOwner(fake, { restartBackoffMs: [5000] });
+    await owner.ensure();
+    assert.equal((await once(owner, "exited")).restartInMs, 5000);
+    const startedAt = Date.now();
+    const connection = await owner.ensure();
+    assert.ok(Date.now() - startedAt < 2000, `waited ${Date.now() - startedAt} ms`);
+    assert.equal(connection.closed, false);
+    assert.equal(fake.launches().length, 2);
+  });
+
+  it("never hands out a connection whose pipe closed, even while Chrome lingers", async () => {
+    const fake = fakeChrome({ ignorePipeClose: true });
+    const owner = makeOwner(fake, { killGraceMs: 200 });
+    const first = await owner.ensure();
+    first.send("Fake.closePipe").catch(() => {});
+    await once(first, "close");
+    assert.notEqual(owner.status().state, MAC_CHROME_STATES.running);
+    const second = await owner.ensure();
+    assert.notEqual(second, first);
+    assert.equal(second.closed, false);
+    assert.equal((await second.send("Browser.getVersion")).product, "HeadlessChrome/999.0.0.0");
+    assert.equal(fake.launches().length, 2);
+  });
+
+  it("stops a hung launch at once on quit", async () => {
+    const fake = fakeChrome({ hangGetVersion: true });
+    const owner = makeOwner(fake, { launchTimeoutMs: 10000, killGraceMs: 500 });
+    const waiting = owner.ensure();
+    while (fake.launches().length === 0) {
+      // oxlint-disable-next-line no-await-in-loop -- waits for the fake to start
+      await sleep(20);
+    }
+    const quitStarted = Date.now();
+    await owner.quit();
+    assert.ok(Date.now() - quitStarted < 2500, `quit took ${Date.now() - quitStarted} ms`);
+    await assert.rejects(waiting, { reason: "quitting" });
+    assert.equal(await untilGone(fake.launches()[0].pid), true);
+  });
+
+  it("stops restarting an unused, crash-looping Chrome once the idle period passes", async () => {
+    const fake = fakeChrome({ crashAfterMs: 20 });
+    const owner = makeOwner(fake, { restartBackoffMs: [10], idleStopMs: 300 });
+    await owner.ensure();
+    const stopped = await new Promise((resolve) => {
+      owner.on("stopped", resolve);
+    });
+    assert.deepEqual(stopped, { reason: "idle" });
+    const launches = fake.launches().length;
+    await sleep(200);
+    assert.equal(fake.launches().length, launches, "no launch after the idle stop");
+    assert.equal(owner.status().state, MAC_CHROME_STATES.stopped);
+  });
+
+  it("treats a clean exit it didn't ask for as a stop, not a crash", async () => {
+    const fake = fakeChrome({ perLaunch: { 0: { crashAfterMs: 50, crashCode: 0 } } });
+    const owner = makeOwner(fake);
+    const crashes = [];
+    owner.on("exited", (info) => crashes.push(info));
+    await owner.ensure();
+    assert.deepEqual(await once(owner, "stopped"), { reason: "exited" });
+    await sleep(150);
+    assert.deepEqual(crashes, []);
+    assert.equal(fake.launches().length, 1);
+    assert.equal(owner.status().state, MAC_CHROME_STATES.stopped);
+    await owner.ensure();
+    assert.equal(fake.launches().length, 2);
+  });
+
+  it("keeps a healthy Chrome when a started listener throws", async () => {
+    const fake = fakeChrome();
+    const owner = makeOwner(fake);
+    owner.on("started", () => {
+      throw new Error("listener bug");
+    });
+    const connection = await owner.ensure();
+    assert.equal(connection.closed, false);
+    assert.equal(owner.status().state, MAC_CHROME_STATES.running);
+    assert.equal(fake.launches().length, 1);
+  });
+});
+
+describe("macChrome — leftover Chrome, exact match", () => {
+  it("leaves a Chrome whose --user-data-dir only starts with this profile", async () => {
+    const fake = fakeChrome();
+    const signals = [];
+    const owner = makeOwner(fake, {
+      processCommand: async () =>
+        `${fake.executablePath} --headless=new about:blank --user-data-dir=${owner.paths.profile} copy`,
+      kill: (pid, signal) => signals.push([pid, signal]),
+    });
+    fs.mkdirSync(owner.paths.profile, { recursive: true });
+    fs.symlinkSync("mac.local-4242", path.join(owner.paths.profile, "SingletonLock"));
+    await owner.stopLeftover();
+    assert.deepEqual(signals, []);
+  });
+
+  it("refuses to launch beside a leftover that outlives SIGKILL", async () => {
+    const fake = fakeChrome();
+    const signals = [];
+    const owner = makeOwner(fake, {
+      killGraceMs: 150,
+      processCommand: async () =>
+        `${fake.executablePath} --headless=new about:blank --user-data-dir=${owner.paths.profile}`,
+      kill: (pid, signal) => signals.push([pid, signal]),
+      restartBackoffMs: [60000],
+    });
+    fs.mkdirSync(owner.paths.profile, { recursive: true });
+    fs.symlinkSync("mac.local-4242", path.join(owner.paths.profile, "SingletonLock"));
+    await assert.rejects(owner.ensure(), { reason: "stop_failed" });
+    assert.deepEqual(signals, [
+      [4242, "SIGTERM"],
+      [4242, "SIGKILL"],
+    ]);
+    assert.equal(fake.launches().length, 0);
+  });
+});
+
+describe("macChrome — file safety", () => {
+  it("refuses a chrome.log that is a symlink, leaving its target alone", async () => {
+    const fake = fakeChrome();
+    const owner = makeOwner(fake);
+    const outside = path.join(fake.userDataPath, "..", "outside.txt");
+    fs.writeFileSync(outside, "keep me");
+    fs.mkdirSync(owner.paths.profile, { recursive: true });
+    fs.symlinkSync(outside, owner.paths.log);
+    await assert.rejects(owner.ensure(), { reason: "unsafe_path" });
+    assert.equal(fs.readFileSync(outside, "utf8"), "keep me");
+    assert.equal(fake.launches().length, 0);
+  });
+
+  it("creates userData private and tightens existing profile directories", async () => {
+    const fake = fakeChrome();
+    const userDataPath = path.join(fake.userDataPath, "fresh");
+    const owner = makeOwner(fake, { userDataPath });
+    fs.mkdirSync(userDataPath, { mode: 0o700 });
+    fs.mkdirSync(owner.paths.root, { recursive: true, mode: 0o755 });
+    fs.chmodSync(owner.paths.root, 0o755);
+    await owner.ensure();
+    assert.equal(fs.statSync(owner.paths.root).mode & 0o777, 0o700);
+    assert.equal(fs.statSync(path.join(userDataPath, "chrome-browser")).mode & 0o777, 0o700);
+
+    const missing = path.join(fake.userDataPath, "missing", "userData");
+    const second = makeOwner(fake, { userDataPath: missing, server: "https://two.example.com" });
+    await second.ensure();
+    assert.equal(fs.statSync(missing).mode & 0o777, 0o700);
   });
 });

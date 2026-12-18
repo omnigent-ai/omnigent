@@ -48,8 +48,18 @@ function reply(message) {
   const { id, method, params = {}, sessionId } = message;
   switch (method) {
     case "Browser.getVersion":
+      if (behaviour.hangGetVersion) return undefined;
       return write({ id, result: { product: "HeadlessChrome/999.0.0.0", protocolVersion: "1.3" } });
     case "Target.getTargets":
+      // What headless Chrome shows when it opens its profile picker instead of a tab.
+      if (behaviour.noPageTarget) {
+        return write({
+          id,
+          result: {
+            targetInfos: [{ targetId, type: "browser_ui", url: "chrome://profile-picker/" }],
+          },
+        });
+      }
       return write({
         id,
         result: { targetInfos: [{ targetId, type: "page", url: "about:blank", attached: false }] },
@@ -85,6 +95,11 @@ function reply(message) {
         params: { sessionId: params.sessionId },
       });
     case "Fake.hang":
+      return undefined;
+    case "Fake.closePipe":
+      // Close the DevTools pipe but keep running, as a wedged Chrome might.
+      input.destroy();
+      output.destroy();
       return undefined;
     case "Browser.close":
       write({ id, result: {} });

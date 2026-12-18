@@ -78,6 +78,36 @@ describe(
       assert.ok(perCommandMs < 20, `round trip ${perCommandMs} ms`);
     });
 
+    it("opens a page, not the profile picker, when the profile has a second, signed-out profile", async () => {
+      const picker = new MacChrome({
+        userDataPath,
+        server: "https://real.example.com",
+        user: "two",
+      });
+      try {
+        // Run once so Chrome writes its own Local State, then add a signed-out "Profile 2" as last used.
+        await picker.ensure();
+        await picker.stop();
+        fs.mkdirSync(path.join(picker.paths.profile, "Profile 2"), { recursive: true });
+        const localStatePath = path.join(picker.paths.profile, "Local State");
+        const localState = JSON.parse(fs.readFileSync(localStatePath, "utf8"));
+        localState.profile = {
+          ...localState.profile,
+          last_used: "Profile 2",
+          info_cache: { ...localState.profile?.info_cache, "Profile 2": { name: "Person 2" } },
+        };
+        fs.writeFileSync(localStatePath, JSON.stringify(localState));
+        const connection = await picker.ensure();
+        const { targetInfos } = await connection.send("Target.getTargets");
+        assert.ok(
+          targetInfos.some((target) => target.type === "page" && target.url === "about:blank"),
+          JSON.stringify(targetInfos.map((target) => [target.type, target.url])),
+        );
+      } finally {
+        await picker.quit();
+      }
+    });
+
     it("exits with the app: a killed owner process leaves no Chrome behind", async () => {
       const script = `
       const { MacChrome } = require(${JSON.stringify(path.join(__dirname, "..", "src", "macChrome.js"))});
