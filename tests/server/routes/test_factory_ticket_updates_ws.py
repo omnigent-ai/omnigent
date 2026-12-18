@@ -890,7 +890,8 @@ def test_a_negative_sweep_interval_reads_nothing(
     monkeypatch.setattr(store, "newest_positions", read)
     socket, _initial = _watching(client, project, ticket)
     try:
-        assert app.state.factory_updates_sweep.running
+        # The socket joins once its first read has observed an owner whose gate is on.
+        _until(lambda: app.state.factory_updates_sweep.running)
         reads.clear()
         _remote_comment(db_uri, project, ticket)
         for _ in range(3):
@@ -1081,7 +1082,7 @@ def test_a_failed_first_read_closes_for_a_reconnect_that_recovers(swept: Any, db
     import sqlalchemy as sa
     from starlette.websockets import WebSocketDisconnect
 
-    app, client, project, ticket, _sweep_seconds = swept
+    _app, client, project, ticket, _sweep_seconds = swept
     failed: list[str] = []
 
     def fail_once(_conn: Any, _cursor: Any, sql: str, *_args: Any) -> None:
@@ -1095,13 +1096,8 @@ def test_a_failed_first_read_closes_for_a_reconnect_that_recovers(swept: Any, db
         "tickets": [{"project_id": project, "ticket_id": ticket}],
     }
     with client.websocket_connect("/v1/factory/updates", headers=AS_BOB) as socket:
-        # The socket joins the sweep once it reads that its rescan is off.
-        _until(
-            lambda: bool(
-                getattr(app.state, "factory_updates_sweep", None)
-                and app.state.factory_updates_sweep._projects_of
-            )
-        )
+        # The first heartbeat comes after the socket read that its rescan is off.
+        assert socket.receive_json()["type"] == "heartbeat"
         sa.event.listen(sa.Engine, "before_cursor_execute", fail_once)
         try:
             socket.send_json(watch)
@@ -1115,6 +1111,51 @@ def test_a_failed_first_read_closes_for_a_reconnect_that_recovers(swept: Any, db
     assert closed.value.code == 1011
     socket, initial = _watching(client, project, ticket)
     try:
+        _remote_comment(db_uri, project, ticket)
+        changed = _next_ticket(socket, deadline=time.monotonic() + 5)
+        assert changed == {**initial, "position": initial["position"] + 1}
+    finally:
+        socket.__exit__(None, None, None)
+
+
+@pytest.mark.usefixtures("factory_fast_rescan")
+def test_the_sweep_task_stops_while_the_owners_gate_is_off(
+    swept: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Gate off: the socket leaves at its heartbeat and the task stops, so no pass, no
+    # interval-hook read and no positions read happens. Gate on again: it rejoins and
+    # recovers a write that sent no hint.
+    app, client, project, ticket, sweep_seconds = swept
+    gate = [True]
+    monkeypatch.setattr(app.state.factory, "_background_enabled", lambda: gate[0])
+    hook_reads: list[float] = []
+
+    def interval() -> float:
+        hook_reads.append(sweep_seconds[0])
+        return sweep_seconds[0]
+
+    app.state.factory_updates_sweep_seconds = interval
+    passes: list[int] = []
+    sweep_pass = ticket_updates.TicketSweep.sweep
+
+    async def counted(self: Any) -> None:
+        passes.append(1)
+        await sweep_pass(self)
+
+    monkeypatch.setattr(ticket_updates.TicketSweep, "sweep", counted)
+    socket, initial = _watching(client, project, ticket)
+    try:
+        sweep = app.state.factory_updates_sweep
+        _until(lambda: sweep.running and bool(passes))
+        gate[0] = False
+        _until(lambda: not sweep.running)
+        quiet_hooks, quiet_passes = len(hook_reads), len(passes)
+        for _ in range(3):
+            assert _recv_until(socket, {"heartbeat"}, deadline=time.monotonic() + 5)
+        assert not sweep.running
+        assert (len(hook_reads), len(passes)) == (quiet_hooks, quiet_passes)
+        gate[0] = True
+        _until(lambda: sweep.running)
         _remote_comment(db_uri, project, ticket)
         changed = _next_ticket(socket, deadline=time.monotonic() + 5)
         assert changed == {**initial, "position": initial["position"] + 1}

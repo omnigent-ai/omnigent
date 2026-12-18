@@ -98,6 +98,10 @@ class SocketTickets:
         # missing here has no owner observed yet.
         self._owners: dict[str, str | None] = {}
         self._sweep: TicketSweep | None = None
+        # Whether this socket's rescan is off, so only the process sweep would reread it.
+        self.sweep_mode = False
+        # The watch generation whose unknown owners this socket last asked a read for.
+        self._owner_read_generation = -1
         self._unsubscribe = runtime.on_ticket_activity(self._hinted)
 
     def _hinted(self, hint: TicketActivityHint) -> None:
@@ -158,6 +162,24 @@ class SocketTickets:
             self._read_needed = True
             self._wake.set()
 
+    def request_owner_read(self) -> None:
+        """Ask for one read to find unknown owners, at most once per watch."""
+        if self.owners_unknown() and self._owner_read_generation != self._generation:
+            self._owner_read_generation = self._generation
+            self.request_read()
+
+    def observed_owners(self) -> set[str | None]:
+        """Owners observed for this socket's watched projects; unknown ones are left out."""
+        return {
+            owner
+            for project_id in self.watched_projects()
+            if not isinstance(owner := self.owner_of(project_id), _Unknown)
+        }
+
+    @property
+    def runtime(self) -> FactoryRuntime:
+        return self._runtime
+
     def take_read_needed(self) -> bool:
         needed, self._read_needed = self._read_needed, False
         return needed
@@ -217,7 +239,7 @@ class SocketTickets:
                         self._read_positions, project_id, ticket_ids
                     )
                 except Exception as error:
-                    if self._sweep is not None and project_id not in self._owners:
+                    if self.sweep_mode and project_id not in self._owners:
                         # With the rescan off, nothing would read this project again: the
                         # sweep skips a project with no owner observed. Closing lets the
                         # client's reconnect resend the watch, which reads it again.
@@ -447,6 +469,9 @@ class TicketSweep:
     def running(self) -> bool:
         return self._task is not None and not self._task.done()
 
+    def has(self, tickets: SocketTickets) -> bool:
+        return tickets in self._projects_of
+
     def join(self, tickets: SocketTickets) -> None:
         if tickets not in self._projects_of:
             self._projects_of[tickets] = set()
@@ -454,8 +479,7 @@ class TicketSweep:
             self.rewatched(tickets)
             # A watch whose first read failed before joining has no owner yet, and the
             # sweep skips it; one read now finds the owner or closes for a reconnect.
-            if tickets.owners_unknown():
-                tickets.request_read()
+            tickets.request_owner_read()
         if not self.running:
             # A clean context: the first member's request must not decide gates for others.
             self._task = asyncio.create_task(
@@ -568,6 +592,26 @@ class TicketSweep:
                 member.offer(project_id, ticket_ids, positions, generation)
 
 
+async def _sweep_eligible(tickets: SocketTickets) -> bool:
+    """Whether the sweep has work for *tickets*: an observed owner whose gate is on.
+
+    Checked at the socket's heartbeat, not on a timer of its own, so with every watched
+    owner's background gate off the socket leaves the sweep and, once no member is left,
+    the sweep's task stops.
+    """
+    owners = tickets.observed_owners()
+    if not owners:
+        return False
+    runtime = tickets.runtime
+    # The deployment kill switch with no user, then each owner's gate as that owner.
+    if not await asyncio.to_thread(contextvars.Context().run, runtime.may_be_enabled):
+        return False
+    for owner in owners:
+        if await asyncio.to_thread(_owner_background_enabled, runtime, owner):
+            return True
+    return False
+
+
 def _sweep_for(state: Any) -> TicketSweep:
     sweep = getattr(state, "factory_updates_sweep", None)
     if sweep is None:
@@ -638,21 +682,33 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
                     await send({"type": "snapshot", "items": []})
                     if tickets.watch(message):
                         await emit(snapshot=True)
+                await rejoin()
 
         sweep = _sweep_for(websocket.app.state)
 
-        def follow(interval: float | None) -> None:
-            # With the rescan off, the process's sweep rereads this socket's tickets.
-            if interval is None:
+        async def rejoin() -> None:
+            # A read may have just observed an owner: with the rescan off, join now rather
+            # than at the next heartbeat. Only after a read, never on a timer.
+            if tickets.sweep_mode and not sweep.has(tickets) and await _sweep_eligible(tickets):
+                sweep.join(tickets)
+
+        async def follow(interval: float | None) -> None:
+            # With the rescan off, the process's sweep rereads this socket's tickets, but
+            # only while one of their owners' background gates is on.
+            tickets.sweep_mode = interval is None
+            if interval is None and await _sweep_eligible(tickets):
                 sweep.join(tickets)
             else:
                 sweep.leave(tickets)
+                if interval is None:
+                    # No owner observed yet: one read finds it, or closes for a reconnect.
+                    tickets.request_owner_read()
 
         async def ticker() -> None:
             # Each read is due a fixed time after the previous read started, whatever it took.
             read_at = time.monotonic()
             interval = await _rescan_seconds(websocket.app.state)
-            follow(interval)
+            await follow(interval)
             last_scan = time.monotonic()
             while True:
                 # A slow rescan must not hold back the heartbeat the client's watchdog expects.
@@ -665,7 +721,7 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
                 if time.monotonic() - read_at >= HEARTBEAT_INTERVAL_S:
                     read_at = time.monotonic()
                     interval = await _rescan_seconds(websocket.app.state)
-                    follow(interval)
+                    await follow(interval)
                 async with emit_lock:
                     if interval is not None and time.monotonic() - last_scan >= interval:
                         await emit()
@@ -679,6 +735,7 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
                 async with emit_lock:
                     # A hint rereads; a sweep's handover is sent without another read.
                     await emit(read=tickets.take_read_needed())
+                await rejoin()
 
         tasks = {asyncio.create_task(run()) for run in (reader, ticker, wakes)}
         close_code = status.WS_1000_NORMAL_CLOSURE
