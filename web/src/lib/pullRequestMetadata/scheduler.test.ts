@@ -7,7 +7,17 @@ import { PullRequestListField } from "@/gen/omnigent/api/workspace/v1alpha1/work
 import { PullRequestMetadataClient } from "./client";
 import type { ChannelFactory, LeaderLocks, SchedulerChannel } from "./leadership";
 import type { Activity } from "./pacing";
-import { PullRequestMetadataScheduler, type ActivitySource, type Target } from "./scheduler";
+import { createGitHubCooldowns, githubCooldownKey } from "@/lib/githubCooldown";
+import { createGitHubReadBudgets } from "@/lib/githubReadBudget";
+import type { AutomaticReadPacers } from "@/lib/githubAutomaticReads";
+
+import { DUE_STEP_MS } from "./pacing";
+import {
+  COALESCE_MS,
+  PullRequestMetadataScheduler,
+  type ActivitySource,
+  type Target,
+} from "./scheduler";
 import type { Namespace } from "./store";
 import {
   COLD_FILL_CAPABILITY,
@@ -139,7 +149,7 @@ function repeat(times: number, step: (index: number) => Promise<void>): Promise<
 }
 
 /** Let microtasks, IndexedDB and channel messages run, without moving the fake clock. */
-function settle(): Promise<void> {
+function flush(): Promise<void> {
   return repeat(
     30,
     () =>
@@ -149,6 +159,13 @@ function settle(): Promise<void> {
   );
 }
 
+/** Let the scheduler's coalesced pass run, and what it sends settle. */
+async function settle(): Promise<void> {
+  await flush();
+  await vi.advanceTimersByTimeAsync(COALESCE_MS + 10);
+  await flush();
+}
+
 /**
  * Move the fake clock in steps, letting IndexedDB and messages run between them: a pass that
  * reserves its slot in IndexedDB finishes before the clock moves on.
@@ -156,8 +173,31 @@ function settle(): Promise<void> {
 function advance(ms: number, step = Math.max(1000, Math.ceil(ms / 120))): Promise<void> {
   return repeat(Math.ceil(ms / step), async (index) => {
     await vi.advanceTimersByTimeAsync(Math.min(step, ms - index * step));
-    await settle();
+    await flush();
   });
+}
+
+/** The app's pacers, fresh for one tab: no budget or cooldown, and a focus pause tests set. */
+function testPacers() {
+  let paused = false;
+  const focusListeners = new Set<() => void>();
+  const pacers: AutomaticReadPacers = {
+    budgets: createGitHubReadBudgets(),
+    cooldowns: createGitHubCooldowns(),
+    focus: {
+      paused: () => paused,
+      subscribe: (listener) => {
+        focusListeners.add(listener);
+        return () => focusListeners.delete(listener);
+      },
+    },
+    now: () => Date.now(),
+  };
+  const setPaused = (next: boolean) => {
+    paused = next;
+    for (const listener of focusListeners) listener();
+  };
+  return { pacers, setPaused };
 }
 
 const opened: { close: () => void }[] = [];
@@ -171,6 +211,7 @@ async function tab(
     channel?: ChannelFactory;
     activity?: FakeActivity;
     tabId?: string;
+    pacers?: AutomaticReadPacers;
   } = {},
 ) {
   const client = new PullRequestMetadataClient({
@@ -189,6 +230,7 @@ async function tab(
     locks: options.locks ?? null,
     channel: options.channel,
     tabId: options.tabId,
+    pacers: options.pacers ?? testPacers().pacers,
   });
   opened.push(scheduler, client);
   return { client, transport, scheduler, activity };
@@ -336,7 +378,7 @@ describe("revalidation", () => {
       readAt: 1000,
     });
 
-    await advance(60_000);
+    await advance(DUE_STEP_MS + 60_000);
 
     expect(transport.calls).toHaveLength(2);
     expect(transport.calls[1].call.validators[URL].pull).toBe('W/"one"');
@@ -367,7 +409,7 @@ describe("pacing and priority", () => {
     await settle();
     await advance(23 * 60 * 60_000);
     expect(closedTransport.calls).toHaveLength(1);
-    await advance(60 * 60_000);
+    await advance(DUE_STEP_MS + 60 * 60_000);
     expect(closedTransport.calls).toHaveLength(2);
   });
 
@@ -412,7 +454,7 @@ describe("the per-reader cap", () => {
 
     expect(transport.calls).toHaveLength(6);
     // The window frees a minute after the first calls, for at most 6 more.
-    await advance(61_000);
+    await advance(DUE_STEP_MS + 61_000);
     expect(transport.calls.length).toBeGreaterThan(6);
     expect(transport.calls.length).toBeLessThanOrEqual(12);
   });
@@ -449,7 +491,7 @@ describe("the per-reader cap", () => {
     void follower.scheduler.refresh([TARGET]);
     await settle();
     expect(follower.transport.calls).toHaveLength(0);
-    await advance(61_000);
+    await advance(DUE_STEP_MS + 61_000);
     expect(follower.transport.calls.length).toBeGreaterThan(0);
     expect(leader.transport.calls).toHaveLength(sent);
   });
@@ -645,5 +687,194 @@ describe("refresh", () => {
     await scheduler.refresh([TARGET]);
 
     expect(entryOf(client)?.data.state).toBe("OPEN");
+  });
+});
+
+describe("sessions only another tab has opened", () => {
+  it("are sent by the leader with the capabilities the forwarding tab's route lists", async () => {
+    const locks = fakeLocks();
+    const channel = fakeChannels();
+    const leaderTransport = new FakeTransport();
+    // The leader never decided this session's route: its own check lists nothing.
+    leaderTransport.capabilities.clear();
+    const leader = await tab({ locks, channel, transport: leaderTransport, tabId: "tab-a" });
+    leader.scheduler.want({ ...TARGET, sessionId: "conv_other", url: urlOf(1) }, VISIBLE);
+    await settle();
+    const follower = await tab({ locks, channel, tabId: "tab-b" });
+
+    follower.scheduler.want(TARGET, VISIBLE);
+    await settle();
+
+    expect(follower.transport.calls).toHaveLength(0);
+    expect(leaderTransport.calls.map((entry) => [entry.sessionId, entry.call.prUrls])).toEqual([
+      [SESSION, [URL]],
+    ]);
+  });
+});
+
+describe("GitHub's pacing", () => {
+  const KEY = githubCooldownKey(GITHUB, "active-user");
+
+  async function seeded(pacers = testPacers()) {
+    const transport = new FakeTransport();
+    transport.answer = (call, index) =>
+      index === 0
+        ? transport.coldFill(call, 1000)
+        : revalidation(call, 2000 + index, () => ({ unchanged: true }));
+    const seededTab = await tab({ transport, pacers: pacers.pacers });
+    seededTab.scheduler.want(TARGET, VISIBLE);
+    await settle();
+    expect(transport.calls).toHaveLength(1);
+    return { ...seededTab, ...pacers };
+  }
+
+  it("holds automatic reads while the window has been unfocused, and resumes on focus", async () => {
+    const { transport, setPaused } = await seeded();
+    setPaused(true);
+
+    await advance(10 * 60_000);
+    expect(transport.calls).toHaveLength(1);
+
+    setPaused(false);
+    await settle();
+    expect(transport.calls).toHaveLength(2);
+  });
+
+  it("holds a login's reads through its cooldown, while a refresh still goes", async () => {
+    const { transport, scheduler, pacers } = await seeded();
+    pacers.cooldowns.rateLimited(KEY, Date.now() + 10 * 60_000);
+
+    await advance(5 * 60_000);
+    expect(transport.calls).toHaveLength(1);
+    await scheduler.refresh([TARGET]);
+    expect(transport.calls).toHaveLength(2);
+
+    await advance(6 * 60_000);
+    expect(transport.calls.length).toBeGreaterThan(2);
+  });
+
+  it("holds a login's reads while its budget is nearly spent", async () => {
+    const { transport, pacers } = await seeded();
+    pacers.budgets.observe(KEY, {
+      resource: "core",
+      limit: 5000,
+      remaining: 10,
+      resetAt: Date.now() + 30 * 60_000,
+    });
+
+    await advance(10 * 60_000);
+
+    expect(transport.calls).toHaveLength(1);
+  });
+
+  it("puts a rate-limited login in a cooldown until GitHub's reset, and keeps its budget", async () => {
+    const reset = Math.floor((Date.now() + 20 * 60_000) / 1000);
+    const pacers = testPacers();
+    const transport = new FakeTransport();
+    transport.answer = (call, index) =>
+      index === 0
+        ? transport.coldFill(call, 1000)
+        : {
+            object: "list",
+            mode: "revalidate",
+            data: call.prUrls.map((url) => ({
+              url,
+              status: "failed",
+              login: "active-user",
+              rate_limited: true,
+            })),
+            rate_limit: { core: { remaining: 0, limit: 5000, reset } },
+            rate_limited: true,
+            pull_request_metadata: stamp(2000),
+          };
+    const { scheduler } = await tab({ transport, pacers: pacers.pacers });
+    scheduler.want(TARGET, VISIBLE);
+    await settle();
+
+    await scheduler.refresh([TARGET]);
+
+    expect(pacers.pacers.cooldowns.heldUntil(KEY)).toBe(reset * 1000);
+    expect(pacers.pacers.budgets.pace(KEY).pace).toBe("stopped");
+    await advance(10 * 60_000);
+    expect(transport.calls).toHaveLength(2);
+  });
+});
+
+describe("the shared rate window", () => {
+  it("falls back to this tab's window when another tab deletes the database", async () => {
+    const locks = fakeLocks();
+    const leader = await tab({ persistent: true, locks, channel: fakeChannels() });
+    leader.scheduler.want(TARGET, VISIBLE);
+    await settle();
+    expect(leader.client.persisting).toBe(true);
+
+    await new Promise<void>((resolve) => {
+      const request = indexedDB.deleteDatabase("omnigent-pr-metadata");
+      request.onsuccess = () => resolve();
+    });
+    for (let number = 1; number <= 200; number += 1)
+      leader.scheduler.want(
+        { ...TARGET, url: urlOf(number) },
+        { fields: ["title"], visibility: "visible" },
+      );
+    await settle();
+
+    expect(leader.client.persisting).toBe(false);
+    // Still capped, now by this tab alone: the call before the delete and 5 more.
+    expect(leader.transport.calls).toHaveLength(6);
+  });
+
+  it("falls back to this tab's window when a reservation throws", async () => {
+    const locks = fakeLocks();
+    const leader = await tab({ persistent: true, locks, channel: fakeChannels() });
+    const store = leader.client.persistentStore;
+    expect(store).not.toBeNull();
+    vi.spyOn(store!, "reserveCall").mockRejectedValue(new Error("The transaction was aborted"));
+
+    leader.scheduler.want(TARGET, VISIBLE);
+    await settle();
+
+    expect(leader.transport.calls).toHaveLength(1);
+  });
+});
+
+describe("coalescing", () => {
+  it("joins wants within 50 ms at first, and within 250 ms after", async () => {
+    const { scheduler, transport } = await tab();
+    scheduler.want({ ...TARGET, url: urlOf(1) }, VISIBLE);
+    await vi.advanceTimersByTimeAsync(20);
+    scheduler.want({ ...TARGET, url: urlOf(2) }, VISIBLE);
+    await settle();
+    expect(transport.calls.map((entry) => entry.call.prUrls)).toEqual([[urlOf(1), urlOf(2)]]);
+
+    scheduler.want({ ...TARGET, url: urlOf(3) }, VISIBLE);
+    await vi.advanceTimersByTimeAsync(200);
+    await flush();
+    expect(transport.calls).toHaveLength(1);
+    scheduler.want({ ...TARGET, url: urlOf(4) }, VISIBLE);
+    await settle();
+    expect(transport.calls.map((entry) => entry.call.prUrls)[1]).toEqual([urlOf(3), urlOf(4)]);
+  });
+});
+
+describe("a tab that hears a leader step down", () => {
+  it("waits, while hidden, for the tab that asked rather than taking the lock", async () => {
+    const locks = fakeLocks();
+    const channel = fakeChannels();
+    const activity = new FakeActivity();
+    activity.state = { visible: false, idleMs: 0 };
+    const hidden = await tab({ locks, channel, activity, tabId: "tab-b" });
+    const spy = channel("observer");
+
+    spy.postMessage({ type: "stepped-down", namespace: "memory", tabId: "tab-a" });
+    await flush();
+    hidden.scheduler.want(TARGET, VISIBLE);
+    await settle();
+    expect(hidden.transport.calls).toHaveLength(0);
+
+    await advance(31_000);
+    hidden.scheduler.want({ ...TARGET, url: urlOf(2) }, VISIBLE);
+    await settle();
+    expect(hidden.transport.calls.length).toBeGreaterThan(0);
   });
 });

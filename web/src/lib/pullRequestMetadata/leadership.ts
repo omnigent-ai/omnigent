@@ -1,8 +1,6 @@
 // Which tab sends the catalog's calls: one leader per namespace, chosen with Web Locks, so the
 // per-reader cap holds across every tab of the browser. Other tabs forward their due keys.
 
-import type { PullRequestMetadataStore } from "./store";
-
 /** A lock a tab holds while it leads; `release` gives it up. */
 export type ReleaseLock = () => void;
 
@@ -76,16 +74,5 @@ export function memoryRateWindow(perMinute: number): RateWindow {
       sent.set(readerKey, [...recent, now]);
       return true;
     },
-  };
-}
-
-/**
- * A window kept in the namespace's IndexedDB record, written in a transaction before each
- * call goes, so every tab, and a leader taking over, counts the same calls.
- */
-export function storeRateWindow(store: PullRequestMetadataStore, perMinute: number): RateWindow {
-  return {
-    reserve: (readerKey, now) =>
-      store.reserveCall(readerKey, now, perMinute, RATE_WINDOW_MS).catch(() => false),
   };
 }
