@@ -10,6 +10,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import math
 import time
 from collections import defaultdict
 from collections.abc import AsyncGenerator
@@ -22,7 +23,7 @@ from omnigent.db.db_models import current_workspace_id
 from omnigent.debug_logging import set_current_user_id
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import FactoryAccess, project_access
-from omnigent.factory.board_scan import positive_seconds
+from omnigent.factory.board_scan import seconds_or_off
 from omnigent.factory.runtime import FactoryRuntime, TicketActivityChange
 from omnigent.factory.ticket_store import parse_id
 from omnigent.server.routes.scheduled_task_permissions import request_from_agent
@@ -117,18 +118,19 @@ class SocketTickets:
         self._unsubscribe()
 
 
-async def _rescan_seconds(state: Any) -> float:
+async def _rescan_seconds(state: Any) -> float | None:
     """The deployment's rescan interval, read off the event loop, or ``RESCAN_INTERVAL_S``.
 
     A deployment may set ``app.state.factory_updates_rescan_seconds`` to a callable. Each
-    socket reads it when it starts and again every ``HEARTBEAT_INTERVAL_S``. Anything but
-    a positive finite number, or a failed read, keeps the default.
+    socket reads it when it starts and again every ``HEARTBEAT_INTERVAL_S``. A negative
+    value turns the rescan off (``None``): local writes still wake the socket and
+    heartbeats continue. Zero, a non-number or a failed read keeps the default.
     """
     read = getattr(state, "factory_updates_rescan_seconds", None)
     if read is None:
         return RESCAN_INTERVAL_S
     try:
-        return positive_seconds(await asyncio.to_thread(read), RESCAN_INTERVAL_S)
+        return seconds_or_off(await asyncio.to_thread(read), RESCAN_INTERVAL_S)
     except Exception:
         _logger.warning("Could not read the Factory updates rescan interval", exc_info=True)
         return RESCAN_INTERVAL_S
@@ -195,7 +197,7 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
             while True:
                 # A slow rescan must not hold back the heartbeat the client's watchdog expects.
                 due = min(
-                    last_scan + interval,
+                    math.inf if interval is None else last_scan + interval,
                     last_sent + HEARTBEAT_INTERVAL_S,
                     read_at + HEARTBEAT_INTERVAL_S,
                 )
@@ -204,7 +206,7 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
                     read_at = time.monotonic()
                     interval = await _rescan_seconds(websocket.app.state)
                 async with emit_lock:
-                    if time.monotonic() - last_scan >= interval:
+                    if interval is not None and time.monotonic() - last_scan >= interval:
                         await emit()
                         last_scan = time.monotonic()
                     if time.monotonic() - last_sent >= HEARTBEAT_INTERVAL_S:

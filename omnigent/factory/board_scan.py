@@ -122,12 +122,18 @@ def wait_origin(events: list[ScanEvent], raw: str) -> ScanEvent | None:
     return origin
 
 
-def positive_seconds(value: object, default: float) -> float:
-    """*value* as a positive finite number of seconds, or *default*."""
+def seconds_or_off(value: object, default: float) -> float | None:
+    """*value* as a positive number of seconds, ``None`` (off) when negative, else *default*.
+
+    A deployment turns a loop off with a finite negative value. Zero, NaN, infinities and
+    non-numbers keep *default*, so an unset or malformed hook never stops the loop.
+    """
     if isinstance(value, bool) or not isinstance(value, int | float):
         return default
     seconds = float(value)
-    return seconds if math.isfinite(seconds) and seconds > 0 else default
+    if not math.isfinite(seconds) or seconds == 0:
+        return default
+    return None if seconds < 0 else seconds
 
 
 class BoardScanDelivery(Protocol):
@@ -266,12 +272,12 @@ class BoardScan:
         # Each project's own rotation through its active tickets.
         self._merge_cursor: dict[tuple[int, str], str | None] = {}
 
-    async def _seconds_between_scans(self) -> float:
-        """Read the scan interval off the event loop; a failed read keeps ``SCAN_SECONDS``."""
+    async def _seconds_between_scans(self) -> float | None:
+        """The scan interval, read off the event loop: ``None`` is off, a failed read is 60 s."""
         if self._scan_interval is None:
             return SCAN_SECONDS
         try:
-            return positive_seconds(await asyncio.to_thread(self._scan_interval), SCAN_SECONDS)
+            return seconds_or_off(await asyncio.to_thread(self._scan_interval), SCAN_SECONDS)
         except Exception:
             _logger.warning("Could not read the Factory board scan interval", exc_info=True)
             return SCAN_SECONDS
@@ -289,7 +295,11 @@ class BoardScan:
         """Scan the pod's slice or use the existing election without project ownership."""
         if not await asyncio.to_thread(self._open) or self._monotonic() < self._next_at:
             return
-        self._next_at = self._monotonic() + await self._seconds_between_scans()
+        seconds = await self._seconds_between_scans()
+        # Off: check the setting again after the built-in interval.
+        self._next_at = self._monotonic() + (SCAN_SECONDS if seconds is None else seconds)
+        if seconds is None:
+            return
         deadline = self._monotonic() + 90
         try:
             if self._owned_projects is not None:
