@@ -139,6 +139,65 @@ class ReadBudgetTest(HomeTestCase):
         assert _texts(session) == ["final summary", "after the summary"]
         assert session.trimmed is True
 
+    def test_an_omp_transcript_over_budget_finds_the_header_past_the_title(self) -> None:
+        # An omp transcript leads with a ``title`` record, not the ``session`` header.
+        # Over the read budget the header read must scan past the title (and any other
+        # leading records) for the session header, or the import reports a mismatch.
+        session_id = "019f8648-2797-7170-bf73-837f2655c472"
+        records = [
+            {"type": "title", "title": "omp budgeted"},
+            {"type": "session", "version": 3, "id": session_id, "cwd": "/repo"},
+            {
+                "type": "message",
+                "id": "u1",
+                "parentId": None,
+                "message": {"role": "user", "content": "hello"},
+            },
+            {
+                "type": "message",
+                "id": "a1",
+                "parentId": "u1",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "hi"}]},
+            },
+        ]
+        path = jsonl(
+            self.home, Path(".omp/agent/sessions/-repo") / f"stamp_{session_id}.jsonl", records
+        )
+        size = path.stat().st_size
+        # A budget that ends mid-transcript still reads the header (past the title) and
+        # the tail history; it must not raise a mismatched-metadata error.
+        session = self.load("omp", session_id, size - 1)
+        assert session.source == "omp"
+        assert session.native_title == "omp budgeted"
+        assert session.workspace == "/repo"
+        assert _texts(session)[-1] == "hi"
+
+    def test_an_omp_transcript_as_large_as_the_budget_reads_whole(self) -> None:
+        session_id = "019f8648-2797-7170-bf73-837f2655c473"
+        records = [
+            {"type": "title", "title": "omp whole"},
+            {"type": "session", "version": 3, "id": session_id, "cwd": "/repo"},
+            {
+                "type": "message",
+                "id": "u1",
+                "parentId": None,
+                "message": {"role": "user", "content": "first"},
+            },
+            {
+                "type": "message",
+                "id": "a1",
+                "parentId": "u1",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "last"}]},
+            },
+        ]
+        path = jsonl(
+            self.home, Path(".omp/agent/sessions/-repo") / f"stamp_{session_id}.jsonl", records
+        )
+        size = path.stat().st_size
+        whole = self.load("omp", session_id, None)
+        assert self.load("omp", session_id, size) == whole
+        assert _texts(whole) == ["first", "last"]
+
 
 class UnreadableTest(HomeTestCase):
     def test_a_budget_used_up_before_any_history_is_a_read_error_not_empty(self) -> None:
