@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 import threading
 from pathlib import Path
 
@@ -1432,6 +1433,86 @@ async def test_shell_start_counts_when_its_tool_call_was_read_in_an_earlier_poll
     await _poll_forwarder(client, tmp_path, state)
 
     assert _status_bodies(client)[0]["background_task_count"] == 1
+
+
+async def test_a_retried_turn_end_keeps_the_answer_it_already_mirrored(tmp_path: Path) -> None:
+    """A failed turn-end POST re-reads the batch; the delivered answer must still be its output."""
+    tool_only = _asst_ev("tool", [{"type": "tool_use", "id": "t1", "name": "x"}], "tool_use")
+    events_file_path(tmp_path).write_bytes(
+        _ev_bytes(tool_only)
+        + _ev_bytes(_message_stop_ev("tool-stop"))
+        + _ev_bytes(_tool_result_ev("tool-result", "t1", "ok"))
+        + _turn_bytes("final answer")
+    )
+    client = _FailingFirstPostClient("external_session_status")
+    state = fwd._ForwardState(offset=0, seen_uuids=[])
+
+    with pytest.raises(httpx.ConnectError):
+        await _poll_forwarder(client, tmp_path, state)
+    await _poll_forwarder(client, tmp_path, state)
+
+    (turn_end,) = _status_bodies(client)
+    assert turn_end["output"] == "final answer"
+    assert turn_end["turn_completed"] is True
+
+
+async def test_a_failed_drop_to_zero_report_is_retried_as_zero(tmp_path: Path) -> None:
+    """When the shell's finish report fails, the retry still sends 0 rather than omitting it."""
+    events = events_file_path(tmp_path)
+    events.write_bytes(
+        _shell_call_bytes("call-1")
+        + _shell_result_bytes("call-1", "bg_1a2b3c4d")
+        + _turn_bytes("a")
+    )
+    state = fwd._ForwardState(offset=0, seen_uuids=[])
+    await _poll_forwarder(_RecordingClient(), tmp_path, state)
+    _append(events, _notification_bytes("note-1", "bg_1a2b3c4d") + _turn_bytes("b"))
+    client = _FailingFirstPostClient("external_session_status")
+
+    with pytest.raises(httpx.ConnectError):
+        await _poll_forwarder(client, tmp_path, state)
+    await _poll_forwarder(client, tmp_path, state)
+
+    assert [status.get("background_task_count") for status in _status_bodies(client)] == [0]
+
+
+def test_stop_marks_and_takes_from_two_threads_need_the_lock(tmp_path: Path) -> None:
+    """A take scanning a large Stop set while another thread adds must not see it change size."""
+    events = events_file_path(tmp_path)
+    events.write_bytes(b"")
+    with qnb._INTERRUPTED_TURNS_LOCK:
+        qnb._INTERRUPTED_TURNS[str(tmp_path)] = set(range(1_000_000, 1_020_000))
+    errors: list[BaseException] = []
+    done = threading.Event()
+
+    def add_stops() -> None:
+        try:
+            for _ in range(300):
+                with events.open("ab") as fh:
+                    fh.write(b"x")
+                qnb.mark_turn_interrupted(tmp_path)
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            done.set()
+
+    previous = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    try:
+        adder = threading.Thread(target=add_stops)
+        adder.start()
+        while not done.is_set():
+            try:
+                qnb.take_turn_interrupted(tmp_path, record_offset=-1)
+            except BaseException as exc:
+                errors.append(exc)
+                break
+        adder.join()
+    finally:
+        sys.setswitchinterval(previous)
+        qnb.clear_turn_interrupted(tmp_path)
+
+    assert errors == []
 
 
 async def test_failed_idle_post_retries_with_the_same_background_count(tmp_path: Path) -> None:

@@ -539,9 +539,12 @@ def _read_new_forward_events(
             last_assistant_stop_reason = assistant_stop_reason
         _track_background_shells(event, shells)
         item = _event_to_item(event, agent_name)
-        if item is not None and item.uuid not in encountered:
-            actions.append(item)
-            encountered.add(item.uuid)
+        if item is not None:
+            # A record already delivered (a retry re-reading the batch) still sets the
+            # turn's answer; only its POST is skipped.
+            if item.uuid not in encountered:
+                actions.append(item)
+                encountered.add(item.uuid)
             last_assistant_text = _assistant_text_after_action(last_assistant_text, item)
             continue
         if item is None and assistant_stop_reason is not None:
