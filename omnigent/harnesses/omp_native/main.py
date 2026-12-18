@@ -20,15 +20,36 @@ import re
 import subprocess
 from collections.abc import Callable, Mapping
 from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import click
 import yaml
+
 from omnigent._platform import resolve_cli_binary
+from omnigent._wrapper_labels import OMP_NATIVE_WRAPPER_VALUE as _OMP_WRAPPER_LABEL_VALUE
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.harnesses.pi_native.main import (
+    NativeHarnessIdentity,
+    _normalize_extra_args,
+    _preflight_local_tools,
+    _run_with_remote_server,
+)
 from omnigent.native.native_coding_agents import native_shell_terminal_spec
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 _AGENT_NAME = "omp-native-ui"
 _OMP_PATH_ENV = "OMNIGENT_OMP_PATH"
 _DEFAULT_OMP_COMMAND = "omp"
+_TERMINAL_NAME = "omp"
+_TERMINAL_SESSION_KEY = "main"
+
+OMP_IDENTITY = NativeHarnessIdentity(
+    agent_name=_AGENT_NAME,
+    wrapper_label=_OMP_WRAPPER_LABEL_VALUE,
+    terminal_name=_TERMINAL_NAME,
+    terminal_session_key=_TERMINAL_SESSION_KEY,
+    display_name="omp",
+)
 
 
 def _find_omp_cli(
@@ -153,23 +174,56 @@ def omp_skills_args(skills_filter: str | list[str]) -> list[str]:
     return []
 
 
-def run_omp_native(*args: object, **kwargs: object) -> None:
+def run_omp_native(
+    *,
+    server: str | None,
+    session_id: str | None,
+    extra_args: tuple[str, ...] | None = None,
+    omp_args: tuple[str, ...] | None = None,
+    resume_picker: bool = False,
+    auto_open_conversation: bool = False,
+) -> None:
     """
-    CLI entry for ``omnigent omp`` — not implemented.
+    Launch the omp TUI in an Omnigent terminal (the ``omnigent omp`` path).
 
-    omp sessions run through the web UI's runner terminal path; a CLI
-    launcher would duplicate the terminal spawn without the bridge
-    wiring. Raise with guidance instead of silently doing the wrong
-    thing.
+    omp speaks pi's ``--mode rpc`` protocol, so it rides the pi-native
+    bridge: the same generated extension and the same daemon-runner launch
+    machinery (:func:`omnigent.harnesses.pi_native.main._run_with_remote_server`).
+    Only the harness identity differs (agent/bundle name, wrapper label,
+    terminal name), carried by :data:`OMP_IDENTITY`.
 
-    :raises NotImplementedError: Always, with the supported path named.
+    Mirrors ``omnigent pi``: ensure a local daemon + runner, create-or-resume
+    the ``omp-native-ui`` session (the runner auto-creates the omp terminal),
+    then attach this TTY to that runner-owned tmux pane.
+
+    :param server: Resolved Omnigent server URL. ``None`` is an error (the
+        CLI must resolve a backend first).
+    :param session_id: Optional existing Omnigent conversation id to resume.
+    :param omp_args: Raw omp CLI args to persist for the runner-owned TUI.
+    :param resume_picker: When ``True``, run the omp-native resume picker.
+    :param auto_open_conversation: Open the browser conversation URL on launch.
+    :returns: None after the terminal attach session ends.
     """
-    raise NotImplementedError(
-        "omp-native sessions are launched through the omnigent web UI "
-        "(the runner spawns the omp executable in the session terminal). "
-        "A standalone 'omnigent omp' CLI launcher is not implemented; "
-        "use an agent bound to the omp-native harness."
+    omp_args = _normalize_extra_args(
+        extra_args=extra_args, legacy_args=omp_args, legacy_param="omp_args"
     )
+    _preflight_local_tools()
+    if server is None:
+        raise click.ClickException(
+            "omp requires a resolved Omnigent server URL. The CLI should call "
+            "_ensure_backend before run_omp_native."
+        )
+    with TemporaryDirectory(prefix="omnigent-omp-native-") as tmpdir:
+        spec_path = _materialize_omp_agent_spec(Path(tmpdir))
+        _run_with_remote_server(
+            server.rstrip("/"),
+            spec_path,
+            session_id=session_id,
+            resume_picker=resume_picker,
+            pi_args=omp_args,
+            auto_open_conversation=auto_open_conversation,
+            identity=OMP_IDENTITY,
+        )
 
 
 def _materialize_omp_agent_spec(tmpdir: Path) -> Path:

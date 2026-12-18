@@ -158,3 +158,75 @@ def test_omp_skills_args_translates_the_filter() -> None:
     assert omp_skills_args(["git", 5, None]) == ["--skills=git"]
     # An empty name list adds no flag (omp defaults: auto-discovery on).
     assert omp_skills_args([]) == []
+
+
+def test_omp_identity_carries_the_harness_seams() -> None:
+    """``OMP_IDENTITY`` names omp's agent/label/terminal, distinct from pi's."""
+    from omnigent.harnesses.omp_native.main import OMP_IDENTITY
+
+    assert OMP_IDENTITY.agent_name == "omp-native-ui"
+    assert OMP_IDENTITY.wrapper_label == "omp-native-ui"
+    assert OMP_IDENTITY.terminal_name == "omp"
+    assert OMP_IDENTITY.terminal_session_key == "main"
+    assert OMP_IDENTITY.display_name == "omp"
+    # The session labels carry the omp wrapper label (the resume picker filters
+    # on it), and the bundle filename keys off the agent name.
+    assert OMP_IDENTITY.session_labels["omnigent.ui"] == "terminal"
+    assert OMP_IDENTITY.bundle_filename == "omp-native-ui.tar.gz"
+    # The terminal resource id is the deterministic omp terminal, not pi's.
+    assert OMP_IDENTITY.terminal_resource_id() != "terminal_pi_main"
+    assert "omp" in OMP_IDENTITY.terminal_resource_id()
+
+
+def test_pi_identity_is_the_unchanged_default() -> None:
+    """The launch machinery defaults to pi, so pi behavior is bit-identical."""
+    from omnigent.harnesses.pi_native.main import PI_IDENTITY, _SESSION_LABELS
+
+    assert PI_IDENTITY.agent_name == "pi-native-ui"
+    assert PI_IDENTITY.terminal_name == "pi"
+    # The identity's labels match the module's historical _SESSION_LABELS.
+    assert PI_IDENTITY.session_labels == _SESSION_LABELS
+    assert PI_IDENTITY.bundle_filename == "pi-native-ui.tar.gz"
+
+
+def test_run_omp_native_requires_a_resolved_server() -> None:
+    """``run_omp_native`` raises a usage error when the server is unresolved."""
+    import click
+
+    from omnigent.harnesses.omp_native.main import run_omp_native
+
+    with pytest.raises(click.ClickException) as exc_info:
+        run_omp_native(server=None, session_id=None)
+    assert "resolved Omnigent server URL" in str(exc_info.value.message)
+
+
+def test_run_omp_native_reuses_the_pi_launch_machinery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``run_omp_native`` drives the shared pi launch path with the omp identity.
+
+    omp speaks pi's RPC protocol, so it reuses ``_run_with_remote_server``
+    rather than duplicating it; the omp identity (agent/label/terminal) is what
+    must reach that call.
+    """
+    from omnigent.harnesses import omp_native, pi_native
+    from omnigent.harnesses.omp_native.main import OMP_IDENTITY, run_omp_native
+
+    captured: dict[str, object] = {}
+
+    def _fake_run(*args: object, **kwargs: object) -> None:
+        captured["args"] = args
+        captured["kwargs"] = kwargs
+
+    # tmux preflight must pass for the launch to reach the remote-server call.
+    # The preflight helper lives in pi_native.main, so patch its shutil there.
+    monkeypatch.setattr(pi_native.main.shutil, "which", lambda name: "/usr/bin/tmux")
+    # run_omp_native calls the _run_with_remote_server name bound in its own
+    # module (imported from pi_native.main), so patch that reference.
+    monkeypatch.setattr(omp_native.main, "_run_with_remote_server", _fake_run)
+
+    run_omp_native(server="http://ap.example", session_id=None)
+
+    assert captured["kwargs"]["identity"] is OMP_IDENTITY
+    # The spec path is the materialized omp-native-ui wrapper spec.
+    assert captured["args"][1].name == "omp-native-ui.yaml"
