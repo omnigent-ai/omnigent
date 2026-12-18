@@ -5276,20 +5276,21 @@ def _is_native_interrupt_record(data: MessageData) -> bool:
 def _merge_pending_file_blocks(
     item: NewConversationItem,
     pending_content: list[dict[str, Any]],
+    *,
+    text_matched: bool,
 ) -> NewConversationItem:
     """
     Prepend a pending entry's file blocks onto a user-message item.
 
-    The claude-native transcript mirrors a user message back as
-    text-only — ``input_image`` / ``input_file`` blocks are dropped. The
-    optimistic pending-input entry still carries them (with real
-    ``file_id``s, assigned at upload), so we fold them into the durable
-    item here. Without it the image renders only on the optimistic
-    bubble and vanishes from history on the next reload.
+    Native transcripts do not retain Omnigent upload ids. The pending web
+    input keeps the original file blocks, so restore those references before
+    persisting its text echo. This keeps uploaded previews intact on reload.
 
-    No-op when the pending entry has no file blocks, or when the item
-    already carries file blocks (defensive — a future transcript that
-    does include them must not be doubled).
+    Each attachment kind is restored when the echo has none of it. A
+    text-matched entry with at least as many images as the echo also replaces
+    the echo's images with its own uploads: the echo can point at an earlier
+    upload of the same bytes, and any missing ones reached Claude as file
+    references.
 
     :param item: The parsed user-message item about to be persisted.
         Its ``data`` is a :class:`MessageData` whose ``content`` is a
@@ -5298,25 +5299,39 @@ def _merge_pending_file_blocks(
     :param pending_content: The drained pending entry's content blocks,
         e.g. ``[{"type": "input_image", "file_id": "file_x",
         "filename": "a.png"}, {"type": "input_text", "text": "hi"}]``.
+    :param text_matched: Whether the echo's text identified this entry. A
+        positional drain passes ``False``.
     :returns: A copy of *item* with the file blocks prepended, or *item*
         unchanged when there is nothing to merge.
     """
     if not isinstance(item.data, MessageData):
         return item
+    native_content = item.data.content
+    if text_matched and sum(
+        isinstance(block, dict) and block.get("type") == "input_image" for block in pending_content
+    ) >= sum(
+        isinstance(block, dict) and block.get("type") == "input_image" for block in native_content
+    ):
+        native_content = [
+            block
+            for block in native_content
+            if not isinstance(block, dict) or block.get("type") != "input_image"
+        ]
+    existing_types = {
+        block["type"]
+        for block in native_content
+        if isinstance(block, dict) and block.get("type") in ("input_image", "input_file")
+    }
     file_blocks = [
         block
         for block in pending_content
-        if isinstance(block, dict) and block.get("type") in ("input_image", "input_file")
+        if isinstance(block, dict)
+        and block.get("type") in ("input_image", "input_file")
+        and block["type"] not in existing_types
     ]
     if not file_blocks:
         return item
-    already_has_files = any(
-        isinstance(block, dict) and block.get("type") in ("input_image", "input_file")
-        for block in item.data.content
-    )
-    if already_has_files:
-        return item
-    merged_data = item.data.model_copy(update={"content": [*file_blocks, *item.data.content]})
+    merged_data = item.data.model_copy(update={"content": [*file_blocks, *native_content]})
     return item.model_copy(update={"data": merged_data})
 
 
@@ -8727,7 +8742,9 @@ async def _proxy_get_session_resources_to_runner(
         ) from exc
 
 
-def _native_coding_agent_for_session(conv: Conversation) -> NativeCodingAgent | None:
+def _native_coding_agent_for_session(
+    conv: Conversation, *, agent: Agent | None = None
+) -> NativeCodingAgent | None:
     """
     Resolve native terminal metadata for a session, by wrapper label OR harness.
 
@@ -8750,6 +8767,8 @@ def _native_coding_agent_for_session(conv: Conversation) -> NativeCodingAgent | 
       harnesses resolve to ``None``.
 
     :param conv: Conversation row for the target session.
+    :param agent: The bound agent row when the caller already holds it, so the store
+        is not read again.
     :returns: The :class:`NativeCodingAgent` for the session's harness, or
         ``None`` when it is not a native terminal harness.
     """
@@ -8757,7 +8776,7 @@ def _native_coding_agent_for_session(conv: Conversation) -> NativeCodingAgent | 
     native_agent = native_coding_agent_for_wrapper_label(wrapper)
     if native_agent is not None:
         return native_agent
-    return native_coding_agent_for_harness(_resolve_harness(conv))
+    return native_coding_agent_for_harness(_resolve_harness(conv, agent=agent))
 
 
 def _native_terminal_name_for_harness(harness: str) -> str:

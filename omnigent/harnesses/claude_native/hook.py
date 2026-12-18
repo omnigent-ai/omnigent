@@ -21,6 +21,7 @@ from omnigent.harnesses.claude_native.bridge import (
     _CLAUDE_POLICY_HOOK_TIMEOUT_S,
     BRIDGE_ID_LABEL_KEY,
     CLAUDE_FRAMEWORK_CONTEXT_FILE,
+    CLAUDE_FRAMEWORK_CONTEXT_IMAGES_FILE,
     CLAUDE_FRAMEWORK_CONTEXT_PROMPT_FILE,
     CLAUDE_INSTRUCTIONS_UPDATE_FILE,
     CLAUDE_STARTUP_CONTEXT_FILE,
@@ -44,6 +45,7 @@ from omnigent.native.elicitation_reattach import (
     HELD_POLL_READ_TIMEOUT_S,
     PRE_RESOLVED_ELICITATION_TTL_S,
 )
+from omnigent.native.image_content import IMAGE_LABEL_PREFIX, strip_leading_image_labels
 
 # The observer path (the default, most frequent invocation — Claude blocks
 # on it per Stop/UserPromptSubmit/TaskCreated/...) must not pay the
@@ -1446,6 +1448,7 @@ def _main_framework_context(
         filename = CLAUDE_INSTRUCTIONS_UPDATE_FILE
     path = Path(args.bridge_dir) / filename
     prompt_path = Path(args.bridge_dir) / CLAUDE_FRAMEWORK_CONTEXT_PROMPT_FILE
+    images_path = Path(args.bridge_dir) / CLAUDE_FRAMEWORK_CONTEXT_IMAGES_FILE
     claimed_path = None
     try:
         if instructions_update:
@@ -1464,12 +1467,15 @@ def _main_framework_context(
         else:
             text = path.read_text(encoding="utf-8")
         if not startup:
-            if not instructions_update and not _context_matches_prompt(prompt_path, payload):
+            if not instructions_update and not _context_matches_prompt(
+                prompt_path, images_path, payload
+            ):
                 # Another prompt's context, e.g. one written after Claude queued this prompt.
                 return 0
             if not instructions_update:
                 path.unlink(missing_ok=True)
                 prompt_path.unlink(missing_ok=True)
+                images_path.unlink(missing_ok=True)
     except OSError:
         return 0
     finally:
@@ -1490,20 +1496,29 @@ def _main_framework_context(
     return 0
 
 
-def _context_matches_prompt(prompt_path: Path, payload: str) -> bool:
+def _context_matches_prompt(prompt_path: Path, images_path: Path, payload: str) -> bool:
     """Whether pending context belongs to the prompt this hook is submitting.
 
-    Context written without its prompt applies to whichever prompt comes next.
+    Context written without its prompt applies to whichever prompt comes next. A prompt
+    pasted with images must open with one label per image, followed by the typed text.
     """
     try:
         expected = prompt_path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return True
     try:
+        image_count = int(images_path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        image_count = 0
+    try:
         prompt = json.loads(payload).get("prompt")
     except (ValueError, AttributeError):
         return False
-    return isinstance(prompt, str) and " ".join(prompt.split()) == " ".join(expected.split())
+    if not isinstance(prompt, str):
+        return False
+    typed = strip_leading_image_labels(prompt, image_count)
+    stripped = prompt[: len(prompt) - len(typed)].count(IMAGE_LABEL_PREFIX)
+    return stripped == image_count and " ".join(typed.split()) == " ".join(expected.split())
 
 
 def _parse_evaluate_policy_args(argv: list[str]) -> argparse.Namespace:

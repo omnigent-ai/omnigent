@@ -1731,6 +1731,15 @@ against the real app, including retries and independent calls that share a call 
 
 ## Gotchas
 
+- Claude Code images: behind `claude_native_images` (off by default), Claude Code
+  gets PNG, JPEG, GIF and WebP chat images as image attachments, and the chat shows
+  each image Claude Code attached as a thumbnail; resume and fork keep images recorded
+  that way. With the flag off, Claude Code gets them as file paths and the chat keeps
+  its `[Image #1]` labels. A message whose image uploads are refused or keep failing
+  also keeps its labels, without the images, and an image pasted alone shows as its
+  label. See [composer](composer.md) `attachments` and
+  [terminals](terminals.md) `file-input`.
+
 - An enterprise `managed-mcp.json` applies to every Claude Code process on the
   machine, whatever its `HOME` or `CLAUDE_CONFIG_DIR`, including other test
   runs and the developer's own sessions. Drive `claude-managed-mcp-relay` only on

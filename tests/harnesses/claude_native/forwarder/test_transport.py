@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from pathlib import Path
 from typing import Any
 
@@ -59,6 +60,330 @@ async def test_handback_provenance_is_transported_outside_message_content(candid
     assert "subagent_return_id" not in captured[0]["data"]["item_data"]
     assert "agent_message_candidate" not in captured[0]["data"]["item_data"]
     assert forwarder._external_conversation_item_event(item) == captured[0]
+
+
+def _server_info(flag: bool | None) -> httpx.Response:
+    """``GET /v1/info`` with the flag on, off, or missing as on servers that predate it."""
+    features = {} if flag is None else {"claude_native_images": flag}
+    return httpx.Response(200, json={"features": features})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry", [False, True])
+async def test_large_user_images_reference_existing_uploads(retry: bool) -> None:
+    image_url = "data:image/png;base64," + base64.b64encode(b"image" * 300_000).decode("ascii")
+    item = ClaudeTranscriptItem(
+        source_id="image-prompt",
+        item_type="message",
+        response_id="turn",
+        data={
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "compare these images"},
+                *[{"type": "input_image", "image_url": image_url} for _ in range(6)],
+            ],
+        },
+    )
+    delivered: list[dict[str, Any]] = []
+    attempts = 0
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        if request.url.path == "/v1/info":
+            return _server_info(True)
+        if request.method == "GET":
+            return httpx.Response(200, json={"id": "stored-image", "name": "image.png"})
+        assert request.url.path.endswith("/events")
+        assert len(request.content) < MAX_SESSION_EVENT_REQUEST_BYTES
+        attempts += 1
+        if retry and attempts == 1:
+            raise httpx.ReadTimeout("reply lost", request=request)
+        delivered.append(json.loads(request.content))
+        return httpx.Response(202)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="http://example.test"
+    ) as client:
+        if retry:
+            with pytest.raises(httpx.ReadTimeout):
+                await forwarder._post_external_conversation_item(
+                    client, session_id="parent", item=item
+                )
+        await forwarder._post_external_conversation_item(client, session_id="parent", item=item)
+
+    content = delivered[0]["data"]["item_data"]["content"]
+    assert content[0] == item.data["content"][0]
+    assert (
+        content[1:]
+        == [{"type": "input_image", "file_id": "stored-image", "filename": "image.png"}] * 6
+    )
+    assert item.data["content"][1]["image_url"] == image_url
+    assert attempts == (2 if retry else 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "info",
+    [
+        pytest.param(lambda: _server_info(False), id="off"),
+        pytest.param(lambda: _server_info(None), id="older-server"),
+        pytest.param(lambda: httpx.Response(503), id="unreadable"),
+    ],
+)
+@pytest.mark.parametrize("text", ["[Image #1] describe this image", "[Image #1]"])
+async def test_images_stay_out_of_the_mirror_while_the_flag_is_off(
+    info: Callable[[], httpx.Response], text: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    item = ClaudeTranscriptItem(
+        source_id="flag-off-image",
+        item_type="message",
+        response_id="turn",
+        data={
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": text},
+                {"type": "input_image", "image_url": "data:image/png;base64,AAAA"},
+            ],
+        },
+    )
+    delivered: list[dict[str, Any]] = []
+    reads = 0
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal reads
+        if request.url.path == "/v1/info":
+            reads += 1
+            return info()
+        assert request.url.path.endswith("/events"), f"unexpected {request.method} {request.url}"
+        delivered.append(json.loads(request.content))
+        return httpx.Response(202)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="http://example.test"
+    ) as client:
+        for _ in range(2):
+            await forwarder._post_external_conversation_item(
+                client, session_id="parent", item=item
+            )
+        assert reads == 1
+        monkeypatch.setattr(forwarder, "_SERVER_IMAGE_FLAG_OFF_TTL_S", 0.0)
+        await forwarder._post_external_conversation_item(client, session_id="parent", item=item)
+
+    assert reads == 2
+    assert [event["data"]["item_data"]["content"] for event in delivered] == [
+        [{"type": "input_text", "text": text}]
+    ] * 3
+    assert [event["data"]["native_image_count"] for event in delivered] == [1] * 3
+
+
+@pytest.mark.asyncio
+async def test_turning_the_flag_off_stops_the_mirror_at_the_next_message() -> None:
+    item = ClaudeTranscriptItem(
+        source_id="flag-turned-off",
+        item_type="message",
+        response_id="turn",
+        data={
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "[Image #1] describe"},
+                {"type": "input_image", "image_url": "data:image/png;base64,AAAA"},
+            ],
+        },
+    )
+    flag = True
+    requests: list[tuple[str, str]] = []
+    delivered: list[dict[str, Any]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append((request.method, request.url.path))
+        if request.url.path == "/v1/info":
+            return _server_info(flag)
+        if request.method == "GET":
+            return httpx.Response(200, json={"id": "stored-image", "name": "image.png"})
+        delivered.append(json.loads(request.content))
+        return httpx.Response(202)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="http://example.test"
+    ) as client:
+        await forwarder._post_external_conversation_item(client, session_id="parent", item=item)
+        flag = False
+        requests.clear()
+        await forwarder._post_external_conversation_item(client, session_id="parent", item=item)
+
+    assert requests == [("GET", "/v1/info"), ("POST", "/v1/sessions/parent/events")]
+    assert [event["data"]["item_data"]["content"] for event in delivered] == [
+        [
+            {"type": "input_text", "text": "describe"},
+            {"type": "input_image", "file_id": "stored-image", "filename": "image.png"},
+        ],
+        [{"type": "input_text", "text": "[Image #1] describe"}],
+    ]
+
+
+def _two_image_item() -> ClaudeTranscriptItem:
+    return ClaudeTranscriptItem(
+        source_id="two-images",
+        item_type="message",
+        response_id="turn",
+        data={
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "[Image #1] [Image #2] describe these images"},
+                {
+                    "type": "input_image",
+                    "image_url": "data:image/png;base64," + base64.b64encode(b"first").decode(),
+                },
+                {
+                    "type": "input_image",
+                    "image_url": "data:image/png;base64," + base64.b64encode(b"second").decode(),
+                },
+            ],
+        },
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refusal", [413, 415])
+async def test_refused_image_upload_keeps_the_rest_of_the_message(refusal: int) -> None:
+    item = _two_image_item()
+    delivered: list[dict[str, Any]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/info":
+            return _server_info(True)
+        if request.method == "GET":
+            return httpx.Response(404)
+        if request.url.path.endswith("/resources/files"):
+            if b"first" in request.read():
+                return httpx.Response(refusal)
+            return httpx.Response(201, json={"id": "second-upload", "name": "image.png"})
+        delivered.append(json.loads(request.content))
+        return httpx.Response(202)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="http://example.test"
+    ) as client:
+        await forwarder._post_external_conversation_item(client, session_id="parent", item=item)
+
+    assert len(delivered) == 1
+    assert delivered[0]["data"]["item_data"]["content"] == [
+        {"type": "input_text", "text": "describe these images"},
+        {"type": "input_image", "file_id": "second-upload", "filename": "image.png"},
+    ]
+    assert delivered[0]["data"]["native_image_count"] == 2
+
+
+# Claude Code records an image pasted without text as the image alone; a label stands in for it.
+@pytest.mark.asyncio
+@pytest.mark.parametrize("labelled", [False, True], ids=["image-alone", "with-its-label"])
+@pytest.mark.parametrize("flag", [None, True], ids=["older-server", "refused"])
+async def test_a_message_of_left_out_images_posts_their_labels(
+    flag: bool | None, labelled: bool
+) -> None:
+    label = {"type": "input_text", "text": "[Image #1]"}
+    image = {"type": "input_image", "image_url": "data:image/png;base64,AAAA"}
+    item = ClaudeTranscriptItem(
+        source_id="image-only",
+        item_type="message",
+        response_id="turn",
+        data={"role": "user", "content": [label, image] if labelled else [image]},
+    )
+    delivered: list[dict[str, Any]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/info":
+            return _server_info(flag)
+        if request.method == "GET":
+            return httpx.Response(404)
+        if request.url.path.endswith("/resources/files"):
+            return httpx.Response(413)
+        delivered.append(json.loads(request.content))
+        return httpx.Response(202)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="http://example.test"
+    ) as client:
+        await forwarder._post_external_conversation_item(client, session_id="parent", item=item)
+
+    assert [event["data"]["item_data"]["content"] for event in delivered] == [[label]]
+    assert delivered[0]["data"]["native_image_count"] == 1
+
+
+# A 403 gives up after three attempts; a 503 once it has failed for the retry budget.
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("upload_status", "image_attempts"), [(403, 3), (503, 1)])
+async def test_image_requests_that_keep_failing_leave_the_images_out(
+    tmp_path: Path, upload_status: int, image_attempts: int
+) -> None:
+    images = [
+        {
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": "image/png",
+                "data": base64.b64encode(image).decode(),
+            },
+        }
+        for image in (b"first", b"second")
+    ]
+    text = {"type": "text", "text": "[Image #1] [Image #2] describe these images"}
+    record = {
+        "type": "user",
+        "uuid": "two-images",
+        "message": {"role": "user", "content": [text, *images]},
+    }
+    transcript = json.dumps(record) + "\n"
+    transcript_path = tmp_path / "session.jsonl"
+    transcript_path.write_text(transcript, encoding="utf-8")
+    bridge_dir = tmp_path / "bridge"
+    uploads = 0
+    delivered: list[dict[str, Any]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal uploads
+        if request.url.path == "/v1/info":
+            return _server_info(True)
+        if request.method == "GET":
+            return httpx.Response(404)
+        if request.url.path.endswith("/resources/files"):
+            uploads += 1
+            return httpx.Response(upload_status)
+        delivered.append(json.loads(request.content))
+        return httpx.Response(202, json={})
+
+    forwarder._reset_forward_health()
+    tracker = forwarder._PostRetryTracker(
+        base_delay_s=0.0, max_delay_s=0.0, transient_budget_s=0.0
+    )
+    dedupe = forwarder._ForwardDedupeState()
+    state = forwarder.TranscriptForwardState(
+        transcript_path=transcript_path, line_cursor=0, byte_offset=0
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="http://test"
+    ) as client:
+        for _ in range(image_attempts + 1):
+            # No part of the message is posted while its image requests are retried.
+            assert delivered == []
+            state = await forwarder._forward_available_items(
+                client=client,
+                session_id="conv_abc",
+                bridge_dir=bridge_dir,
+                agent_name="claude-native-ui",
+                state=state,
+                retry_tracker=tracker,
+                dedupe=dedupe,
+            )
+    forwarder._reset_forward_health()
+
+    assert uploads == image_attempts
+    assert [event["data"]["item_data"]["content"] for event in delivered] == [
+        [{"type": "input_text", "text": text["text"]}]
+    ]
+    assert delivered[0]["data"]["native_image_count"] == 2
+    assert state.byte_offset == len(transcript.encode("utf-8"))
+    assert not (bridge_dir / "dead_letter.jsonl").exists()
 
 
 @pytest.mark.asyncio
