@@ -171,7 +171,6 @@ class RoleSessionRequest(BaseModel):
     user_id: str | None
     title: str
     fields: dict[str, Any] = Field(default_factory=dict)
-    inherits_project_mode: bool = Field(default=False, exclude_if=lambda value: not value)
     identity_source: str | None = None
     stopped_session_id: str | None = None
     authority: RoleSessionAuthority | None = None

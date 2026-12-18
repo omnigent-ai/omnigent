@@ -132,7 +132,6 @@ type IdentityPermissionView = Pick<
   | "saved_permission_mode"
   | "effective_harness"
   | "effective_permission_mode"
-  | "project_permission_mode_unknown"
   | "available_permission_modes"
 >;
 
@@ -147,7 +146,6 @@ export function IdentitySessionSettings({
   agentSelectionSupported,
   ownerSet,
   permission: savedPermission,
-  projectHarness,
   owner,
   canEdit,
   className,
@@ -161,7 +159,6 @@ export function IdentitySessionSettings({
   agentSelectionSupported: boolean;
   ownerSet?: string[];
   permission?: IdentityPermissionView;
-  projectHarness?: string | null;
   owner: boolean;
   canEdit: boolean;
   className?: string;
@@ -199,12 +196,7 @@ export function IdentitySessionSettings({
       {permission?.effective_harness !== undefined && (
         <div className="text-muted-foreground">
           <p>Harness: {permission.effective_harness ?? "Unavailable"}</p>
-          <p>
-            Effective permission mode:{" "}
-            {permission.project_permission_mode_unknown
-              ? "Unknown"
-              : (permission.effective_permission_mode ?? "Unavailable")}
-          </p>
+          <p>Effective permission mode: {permission.effective_permission_mode ?? "Unavailable"}</p>
           {!owner && (
             <p>Available modes: {permission.available_permission_modes?.join(", ") || "None"}</p>
           )}
@@ -251,7 +243,6 @@ export function IdentitySessionSettings({
       {owner && (
         <OwnerSettings
           permission={permission}
-          projectHarness={projectHarness}
           projectId={projectId}
           overrides={overrides}
           agentId={agentId}
@@ -371,7 +362,6 @@ function PermissionReadOnly({ saved }: { saved: string | null }) {
 /** The owner's own keys: the agent and its permission mode, and any others set. */
 function OwnerSettings({
   permission,
-  projectHarness,
   projectId,
   overrides,
   onChange,
@@ -381,7 +371,6 @@ function OwnerSettings({
   canEdit,
 }: {
   permission?: IdentityPermissionView;
-  projectHarness?: string | null;
   projectId: string;
   overrides: SessionOverrides;
   onChange: (next: SessionOverrides) => void;
@@ -394,9 +383,7 @@ function OwnerSettings({
   const projectConfig = project.data;
   const ownAgent = ownAgentId ?? "";
   const agentId = ownAgent || projectConfig?.agent_id || "";
-  const available = useAvailableAgents({
-    pinnedAgentIds: [ownAgent, projectConfig?.agent_id || ""].filter(Boolean),
-  });
+  const available = useAvailableAgents({ pinnedAgentIds: agentId ? [agentId] : [] });
   const agents = available.data ?? [];
   const resolved = project.isSuccess && available.isSuccess && !available.isPlaceholderData;
   const settingsFailed = project.isError || available.isError;
@@ -407,7 +394,6 @@ function OwnerSettings({
     canonicalNativeHarness(
       (typeof overrides.harness === "string" ? overrides.harness : projectConfig?.harness) ||
         harnessOf(id) ||
-        (!id ? projectHarness : "") ||
         "",
     );
   const harness = permission?.effective_harness ?? effectiveHarness(agentId);
@@ -415,29 +401,24 @@ function OwnerSettings({
     ({ value }) => permission?.available_permission_modes?.includes(value) ?? true,
   );
   const mode = typeof overrides.permission_mode === "string" ? overrides.permission_mode : "";
-  const projectModeFor = (target: string) =>
-    target && target === canonicalNativeHarness(projectHarness ?? "")
-      ? projectConfig?.permission_mode
-      : undefined;
-  const needsExplicitMode = (target: string) =>
-    !projectModeFor(target) && (target === "cursor-native" || target === "devin-native");
-  const inherited = modes.find((option) => option.value === projectModeFor(harness));
+  const projectMode =
+    !overrides.harness &&
+    identityPermissionModes(projectConfig?.harness).find(
+      (option) => option.value === projectConfig?.permission_mode,
+    );
+  const defaultLabel =
+    !ownAgent && projectMode
+      ? `Project default · ${projectMode.label}`
+      : projectConfig?.permission_mode
+        ? "Agent / harness default"
+        : "Project / agent default";
+  const needsExplicitMode = (target: string, roleAgent: string) =>
+    (target === "cursor-native" || target === "devin-native") &&
+    (Boolean(roleAgent) || !projectMode);
   const displayedMode = harness === "codex-native" && mode === "default" ? "approve-for-me" : mode;
-  const modeOptions = needsExplicitMode(harness)
+  const modeOptions = needsExplicitMode(harness, ownAgent)
     ? modes
-    : [
-        {
-          value: INHERIT,
-          label: inherited
-            ? `Project default · ${inherited.label}`
-            : projectConfig?.permission_mode
-              ? projectHarness == null
-                ? "Project default · Unknown"
-                : "Agent / harness default"
-              : "Project / agent default",
-        },
-        ...modes,
-      ];
+    : [{ value: INHERIT, label: defaultLabel }, ...modes];
   const unsupportedMode =
     Boolean(displayedMode) &&
     (permission?.available_permission_modes !== undefined
@@ -478,11 +459,8 @@ function OwnerSettings({
     const comparableMode =
       nextHarness === "codex-native" && mode === "default" ? "approve-for-me" : mode;
     if (!offered.some((option) => option.value === comparableMode)) {
-      changed = withOverride(
-        changed,
-        "permission_mode",
-        needsExplicitMode(nextHarness) ? offered[0]?.value : "",
-      );
+      const needsMode = needsExplicitMode(nextHarness, next);
+      changed = withOverride(changed, "permission_mode", needsMode ? offered[0]?.value : "");
     }
     onChange(changed);
   }
@@ -522,7 +500,7 @@ function OwnerSettings({
           This harness has no supported permission mode for Factory role sessions.
         </p>
       )}
-      {(unsupportedMode || (resolved && needsExplicitMode(harness) && !mode)) && (
+      {(unsupportedMode || (resolved && needsExplicitMode(harness, ownAgent) && !mode)) && (
         <p role="alert" className="text-destructive">
           {unsupportedMode
             ? "This permission mode is not offered for the selected harness. New sessions may be refused until it is changed."

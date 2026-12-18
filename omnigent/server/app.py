@@ -415,7 +415,7 @@ class ServerInfoResponse(BaseModel):
     project_mute: bool = True
     # Project create accepts Factory intent and validates its runtime target.
     factory_project_runtime_validation: bool = True
-    # Project permission modes apply only to roles on the project's resolved harness.
+    # Factory roles without their own agent or harness inherit the project mode.
     factory_project_permission_modes: bool = True
     # GET /v1/sessions applies ``include_archived`` to ``visibility=mine`` and
     # ``shared``; older servers drop archived rows there.

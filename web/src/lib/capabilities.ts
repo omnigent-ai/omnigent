@@ -315,7 +315,7 @@ export interface ServerInfo {
   project_mute?: boolean;
   /** Project create accepts Factory intent and validates its runtime target. */
   factory_project_runtime_validation?: boolean;
-  /** Project permission modes inherit only on the project's resolved harness. */
+  /** Factory roles without their own agent or harness inherit the project mode. */
   factory_project_permission_modes?: boolean;
   /**
    * True when scheduled tasks accept ``session_mode`` and ``session_id``.

@@ -14623,7 +14623,6 @@ async def _create_session_from_existing_agent(
             project_store=project_store,
             launchable_sandbox_providers=server_sandbox_providers(request),
             factory=factory,
-            request=request,
             # Only the start route's caller: an agent creating sessions itself is refused.
             source_session_id=identity_source_session_id,
             from_agent=request_from_agent(request),
@@ -14638,7 +14637,6 @@ async def _create_session_from_existing_agent(
             # identity_session_settings checked project_active for this start.
             factory_active=True,
             project=getattr(request.state, "role_project", None),
-            inherits_project_mode=role_session.inherits_project_mode,
         )
     body = project_resolution.body
     launch_project = project_resolution.project
@@ -15196,20 +15194,6 @@ async def _create_session_from_existing_agent(
         labels=body.labels,
         host_registry=getattr(request.app.state, "host_registry", None),
     )
-    # A direct create can supply its own agent or override the role's harness.
-    inherited_mode = project_resolution.inherits_project_mode
-    if inherited_mode and role_session is None and body.permission_mode is None:
-        from omnigent.factory.identities import RoleAgents
-
-        assert launch_project is not None and factory is not None
-        role_agents = project_resolution.role_agents or RoleAgents(
-            factory, launch_project, request
-        )
-        role_agents.agents[agent.id] = agent
-        mode_fields = await asyncio.to_thread(role_agents.project_mode_fields, selected_harness)
-        inherited_mode = bool(mode_fields)
-        body = body.model_copy(update=mode_fields)
-
     # Checked before a worktree exists, so a refused mode leaves nothing behind.
     permission_launch_args: list[str] | None = None
     if body.permission_mode is not None:
@@ -15224,9 +15208,7 @@ async def _create_session_from_existing_agent(
             from omnigent.factory.role_launch import role_create_permission_args
 
             permission_launch_args = role_create_permission_args(
-                selected_harness,
-                body.permission_mode,
-                inherited=inherited_mode,
+                selected_harness, body.permission_mode
             )
         else:
             try:

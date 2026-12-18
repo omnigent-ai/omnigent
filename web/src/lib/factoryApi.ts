@@ -1506,15 +1506,11 @@ export interface ProjectIdentity {
   /** Resolved for the next launch. Older servers omit these fields. */
   effective_harness?: string | null;
   effective_permission_mode?: string | null;
-  /** The project harness could not be resolved, so inheritance is unknown. */
-  project_permission_mode_unknown?: boolean;
   available_permission_modes?: string[];
   retired: { retired_at: number; reason: string } | null;
 }
 
 export interface IdentityPage extends Page<ProjectIdentity> {
-  /** Server-resolved project harness, including its host's default; null when unknown. */
-  project_harness?: string | null;
   router_identity_id: string | null;
   /** Manager Lead starts and Lead Stop are available only when explicitly supported. */
   lead_session_controls?: boolean;

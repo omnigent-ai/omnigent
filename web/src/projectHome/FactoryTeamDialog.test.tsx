@@ -152,14 +152,12 @@ function serve({
   reviewStage,
   override,
   projectConfig = {},
-  projectHarness,
   betaAvailable = false,
   leadSessionControls = true,
   roleKpis = {},
 }: {
   owned: boolean;
   projectConfig?: Record<string, unknown>;
-  projectHarness?: string | null;
   betaAvailable?: boolean;
   leadSessionControls?: boolean;
   /** Each role's own KPI values, by identity id; a role left out has none. */
@@ -289,7 +287,6 @@ function serve({
         200,
         {
           ...list(storedIdentities),
-          ...(projectHarness !== undefined && { project_harness: projectHarness }),
           ...(leadSessionControls && { lead_session_controls: true }),
           router_identity_id: routerId,
           reviewer_identity_id: reviewerId,
@@ -1118,74 +1115,14 @@ describe("a role's session settings", () => {
   });
 
   it.each([
-    ["configured Claude", "claude-native", "plan", true, false],
-    ["host-default Claude", "claude-native", "plan", false, false],
-    ["host-default Cursor", "cursor-native", "ask", false, false],
-    ["host-default Cursor with an override", "cursor-native", "ask", false, true],
-    ["unknown project harness", null, "plan", false, false],
-  ] as const)("inherits the project mode on %s", async (_, harness, mode, configured, explicit) => {
-    const recorded = serve({
-      owned: true,
-      projectConfig: { ...(configured && { agent_id: "ag_claude" }), permission_mode: mode },
-      projectHarness: harness,
-      identities: [
-        LEAD,
-        {
-          ...DESIGNER,
-          ...(explicit && {
-            agent_id: "ag_cursor",
-            session_overrides: { permission_mode: "ask" },
-          }),
-          ...(harness === null && {
-            agent_id: "ag_claude",
-            saved_permission_mode: null,
-            effective_harness: "claude-native",
-            effective_permission_mode: null,
-            project_permission_mode_unknown: true,
-            available_permission_modes: ["default", "plan", "acceptEdits", "auto"],
-          }),
-        },
-      ],
-    });
-    renderHome();
-    const dialog = await openTeam();
-    pick(dialog, "Designer");
-    if (harness === null) {
-      expect(await enabledSelect(dialog, "Permission mode")).toHaveTextContent(
-        "Project default · Unknown",
-      );
-      expect(dialog).toHaveTextContent("Effective permission mode: Unknown");
-      return;
-    }
-    if (harness === "cursor-native") {
-      if (!explicit) await pickOption(dialog, "Agent", "Cursor");
-      await pickOption(dialog, "Permission mode", "Project default · Ask");
-      expect(await enabledSelect(dialog, "Permission mode")).toHaveTextContent(
-        "Project default · Ask",
-      );
-      fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
-      await waitFor(() => expect(writes(recorded)).toHaveLength(1));
-      expect(JSON.parse(writes(recorded)[0].body!)).toEqual({
-        ...(explicit ? { session_overrides: {} } : { agent_id: "ag_cursor" }),
-      });
-      return;
-    }
-    await pickOption(dialog, "Agent", "Claude Code");
-    expect(await enabledSelect(dialog, "Permission mode")).toHaveTextContent(
-      "Project default · Plan",
-    );
-    await pickOption(dialog, "Agent", "Codex");
-    expect(await enabledSelect(dialog, "Permission mode")).toHaveTextContent(
-      "Agent / harness default",
-    );
-    await pickOption(dialog, "Agent", "Cursor");
-    expect(await enabledSelect(dialog, "Permission mode")).toHaveTextContent("Ask");
-    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
-    await waitFor(() => expect(writes(recorded)).toHaveLength(1));
-    expect(JSON.parse(writes(recorded)[0].body!)).toEqual({
-      agent_id: "ag_cursor",
-      session_overrides: { permission_mode: "ask" },
-    });
+    ["own agent", "ag_claude", {}, "Agent / harness default"],
+    ["same harness", null, { harness: "claude-native" }, "Agent / harness default"],
+    ["project settings", null, {}, "Project default · Plan"],
+    ["own mode", null, { permission_mode: "acceptEdits" }, "Accept edits"],
+  ] as const)("shows the mode for %s", async (_, agentId, overrides, label) => {
+    serve({ owned: true, projectConfig: { harness: "claude-native", permission_mode: "plan" } });
+    const dialog = renderSettings(agentId, overrides);
+    expect(await enabledSelect(dialog, "Permission mode")).toHaveTextContent(label);
   });
 
   it.each([
@@ -3444,6 +3381,7 @@ describe("the Team's layout", () => {
   it("calls a role Project defaults when the project copied its agent from the default", async () => {
     serve({
       owned: true,
+      projectConfig: { harness: "claude-native", permission_mode: "plan" },
       identities: [
         LEAD,
         { ...DESIGNER, agent_id: "ag_role", agent_is_role_copy: true, owner_set: ["agent_id"] },
@@ -3458,7 +3396,13 @@ describe("the Team's layout", () => {
     // The project's own copy is no choice: it reads as the default it came from.
     expect(fold).toHaveTextContent("Project defaults");
     unfoldSettings(dialog);
+    expect(await enabledSelect(dialog, "Permission mode")).toHaveTextContent(
+      "Project default · Plan",
+    );
     await pickOption(dialog, "Agent", "Codex");
+    expect(await enabledSelect(dialog, "Permission mode")).toHaveTextContent(
+      "Agent / harness default",
+    );
     expect(fold).toHaveTextContent("Custom");
   });
 

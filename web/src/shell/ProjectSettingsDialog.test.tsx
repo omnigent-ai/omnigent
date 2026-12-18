@@ -717,33 +717,26 @@ describe("ProjectSettingsDialog", () => {
     });
   const ladder = (...efforts: string[]) => efforts.map((reasoningEffort) => ({ reasoningEffort }));
 
-  it("offers Factory role modes only for the chosen default harness", async () => {
-    factoryEnabledMock.value = true;
-    availableAgentsMock.mockReturnValue({ data: [claudeAgent(), codexAgent()] });
-    getProjectMock.mockResolvedValue({ id: "p_1", name: "Work", config: {} });
-    renderDialog();
-    const field = "project-settings-permission-mode";
-    await waitFor(() => expect(screen.getByTestId("project-settings-save")).toBeEnabled());
-    expect(screen.queryByTestId(field)).toBeNull();
-    for (const [id, options] of [
-      ["ag_claude", ["Manual", "Plan", "Accept edits", "Auto"]],
-      ["ag_codex", ["Read Only", "Ask for approval", "Approve for me"]],
-    ] as const) {
-      fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
-      fireEvent.click(screen.getByTestId(`new-chat-landing-agent-${id}`));
-      expect(screen.getByTestId(field)).toHaveTextContent("Agent / harness default");
-      fireEvent.pointerDown(screen.getByTestId(field), { button: 0, pointerType: "mouse" });
-      expect(screen.getAllByRole("option").map((option) => option.textContent)).toEqual([
-        "Agent / harness default",
-        ...options,
-      ]);
-      fireEvent.click(screen.getByRole("option", { name: options[0] }));
-    }
-    fireEvent.click(screen.getByRole("button", { name: "Clear" }));
-    expect(screen.queryByTestId(field)).toBeNull();
-    fireEvent.click(screen.getByTestId("project-settings-save"));
-    await waitFor(() => expect(updateMock).toHaveBeenCalledWith("p_1", {}));
-  });
+  it.each([undefined, "auto"])(
+    "lets the owner clear a stored mode without a picker for harness %s",
+    async (harness) => {
+      factoryEnabledMock.value = true;
+      availableAgentsMock.mockReturnValue({ data: [claudeAgent()] });
+      const config = { agent_id: "ag_claude", harness };
+      getProjectMock.mockResolvedValue({
+        id: "p_1",
+        name: "Work",
+        config: { ...config, permission_mode: "plan" },
+      });
+      renderDialog();
+
+      const clear = await screen.findByRole("button", { name: "Clear saved permission mode" });
+      expect(screen.queryByTestId("project-settings-permission-mode")).toBeNull();
+      fireEvent.click(clear);
+      fireEvent.click(screen.getByTestId("project-settings-save"));
+      await waitFor(() => expect(updateMock).toHaveBeenCalledWith("p_1", config));
+    },
+  );
 
   it("keeps a hidden mode when saving a new base branch", async () => {
     factoryEnabledMock.value = true;
@@ -766,10 +759,13 @@ describe("ProjectSettingsDialog", () => {
     );
   });
 
-  it("keeps the configured harness modes across agent changes", async () => {
+  it.each([
+    ["claude-native", ["Manual", "Plan", "Accept edits", "Auto"], "plan"],
+    ["codex-native", ["Read Only", "Ask for approval", "Approve for me"], "ask-for-approval"],
+  ] as const)("keeps %s modes across agent changes", async (harness, options, mode) => {
     factoryEnabledMock.value = true;
     availableAgentsMock.mockReturnValue({ data: [claudeAgent(), codexAgent()] });
-    const config = { agent_id: "ag_claude", harness: "claude-native" };
+    const config = { agent_id: "ag_claude", harness };
     getProjectMock.mockResolvedValue({ id: "p_1", name: "Work", config });
     writeProjectLaunchDefaults("p_1", { agentId: "ag_codex" }, config);
     renderDialog();
@@ -778,19 +774,16 @@ describe("ProjectSettingsDialog", () => {
     fireEvent.pointerDown(field, { button: 0, pointerType: "mouse" });
     expect(screen.getAllByRole("option").map((option) => option.textContent)).toEqual([
       "Agent / harness default",
-      "Manual",
-      "Plan",
-      "Accept edits",
-      "Auto",
+      ...options,
     ]);
-    fireEvent.click(screen.getByRole("option", { name: "Plan" }));
+    fireEvent.click(screen.getByRole("option", { name: options[1] }));
     fireEvent.click(screen.getByRole("button", { name: "Clear" }));
-    expect(screen.getByTestId("project-settings-permission-mode")).toHaveTextContent("Plan");
+    expect(screen.getByTestId("project-settings-permission-mode")).toHaveTextContent(options[1]);
     fireEvent.click(screen.getByTestId("project-settings-save"));
     await waitFor(() =>
       expect(updateMock).toHaveBeenCalledWith("p_1", {
-        harness: "claude-native",
-        permission_mode: "plan",
+        harness,
+        permission_mode: mode,
       }),
     );
   });
@@ -802,7 +795,7 @@ describe("ProjectSettingsDialog", () => {
     factoryEnabledMock.value = factory;
     serverInfoMock.value.factory_project_permission_modes = capability;
     availableAgentsMock.mockReturnValue({ data: [claudeAgent()] });
-    const config = { agent_id: "ag_claude", permission_mode: "plan" };
+    const config = { agent_id: "ag_claude", harness: "claude-native", permission_mode: "plan" };
     getProjectMock.mockResolvedValue({ id: "p_1", name: "Work", config });
     renderDialog();
     const clear = await screen.findByRole("button", { name: "Clear" });
@@ -811,7 +804,10 @@ describe("ProjectSettingsDialog", () => {
     expect(screen.queryByTestId("project-settings-permission-mode")).toBeNull();
     fireEvent.click(screen.getByTestId("project-settings-save"));
     await waitFor(() =>
-      expect(updateMock).toHaveBeenCalledWith("p_1", { permission_mode: "plan" }),
+      expect(updateMock).toHaveBeenCalledWith("p_1", {
+        harness: "claude-native",
+        permission_mode: "plan",
+      }),
     );
   });
 

@@ -87,15 +87,10 @@ def require_role_launch_flags(args: object) -> None:
         )
 
 
-def role_create_permission_args(
-    harness: str | None, mode: str, *, inherited: bool = False
-) -> list[str] | None:
-    """A role mode must be a valid session-create choice and preserve approval."""
+def role_create_permission_args(harness: str | None, mode: str) -> list[str] | None:
+    """A role override must be a valid session-create choice and preserve approval."""
     try:
-        args = created_session_launch_args(harness, mode)
-        # A project's Manual choice must not become Codex's automatic role default.
-        if inherited and not args:
-            raise ValueError(f"Project permission_mode {mode!r} is unavailable for {harness!r}")
+        created_session_launch_args(harness, mode)
     except ValueError as exc:
         raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
     return role_permission_args(harness, mode)

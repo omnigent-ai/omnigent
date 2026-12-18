@@ -30,8 +30,8 @@ from omnigent.db.db_models import current_workspace_id
 from omnigent.entities import Agent, Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import FactoryAccess, FactoryAuthority, FactoryCaller, factory_for
-from omnigent.factory.agent_rules import usable_by_identities
-from omnigent.factory.identities import RoleAgents, router_identity
+from omnigent.factory.agent_rules import require_agent_keeps_approval, usable_by_identities
+from omnigent.factory.identities import router_identity
 from omnigent.factory.identity_store import (
     LEAD_IDENTITY_UUID,
     ProjectIdentity,
@@ -767,7 +767,7 @@ async def _start_identity_session(
             )
         return agent
 
-    def settings_for(identity: ProjectIdentity, agents: RoleAgents | None = None) -> _RoleSettings:
+    def settings_for(identity: ProjectIdentity) -> _RoleSettings:
         # A role in a sandbox project gets its own sandbox, as a person's session there does.
         managed = bool(sandbox_providers) and uses_sandbox_placement(
             identity.session_overrides, project.config
@@ -780,7 +780,6 @@ async def _start_identity_session(
             managed=managed,
             identity=identity,
             check_live=False,
-            agents=agents,
         )
         fields = dict(start.fields)
         if managed:
@@ -820,8 +819,6 @@ async def _start_identity_session(
                     claim = _CopyClaim(default, named_copy_id)
         elif identity.agent_id is None or follows_native_copy:
             host_native = host_native_agent(identity, keep_on_miss=identity.agent_id is not None)
-            if agents is not None:
-                agents.defaults[fields.get("host_id")] = host_native
             loaded_copy = agent if agent is not None and agent.id == identity.agent_id else None
             effective = (
                 host_native
@@ -843,7 +840,9 @@ async def _start_identity_session(
                 f"Choose an agent for the {identity.name}",
                 code=ErrorCode.FACTORY_ROLE_AGENT_REQUIRED,
             )
-        return _RoleSettings(replace(start, fields=fields), agent, claim)
+        return _RoleSettings(
+            IdentityStart(start.identity_id, fields, start.active_session_id), agent, claim
+        )
 
     def resolve_settings() -> _RoleSettings | None:
         existing = (
@@ -859,13 +858,9 @@ async def _start_identity_session(
             and existing.labels.get(PROJECT_IDENTITY_LABEL_KEY) == snapshot.id
         ):
             return None
-        agents = RoleAgents(factory, project, request)
-        settings = settings_for(snapshot, agents)
+        settings = settings_for(snapshot)
         if settings.agent is not None:
-            start = factory.checked_identity_start(
-                settings.start, snapshot, settings.agent, agents
-            )
-            settings = settings._replace(start=start)
+            require_agent_keeps_approval(factory, settings.agent, snapshot.name)
         return settings
 
     def claim_role_copy(identity: ProjectIdentity, claim: _CopyClaim) -> ProjectIdentity | None:
@@ -986,9 +981,6 @@ async def _start_identity_session(
             user_id=caller.principal_id,
             title=identity.name,
             fields=fields,
-            # Only "default" can be an explicit mode on one harness and a fallback on another.
-            inherits_project_mode=validated.start.inherits_project_mode
-            and fields.get("permission_mode") == "default",
             identity_source=caller.source_session_id,
             stopped_session_id=expected
             if fields.get("host_type") == "managed"

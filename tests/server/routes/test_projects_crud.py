@@ -382,17 +382,6 @@ async def test_patch_replaces_config(project_client: httpx.AsyncClient) -> None:
     assert body["updated_at"] is not None
 
 
-async def test_non_factory_project_accepts_a_mode_without_a_harness(
-    project_client: httpx.AsyncClient,
-) -> None:
-    created = await project_client.post("/v1/projects", json={"name": "Project"})
-    url = f"/v1/projects/{created.json()['id']}"
-    config = {"permission_mode": "plan"}
-    saved = await project_client.patch(url, json={"config": config})
-    assert saved.status_code == 200, saved.text
-    assert (await project_client.get(url)).json()["config"] == config
-
-
 async def test_patch_without_config_preserves_it(project_client: httpx.AsyncClient) -> None:
     """A PATCH that omits config (e.g. a rename) leaves the stored config intact."""
     created = (

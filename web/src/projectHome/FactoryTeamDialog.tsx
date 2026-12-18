@@ -429,7 +429,6 @@ export function FactoryTeamEditor({
               {editorPane === NEW_ROLE && (
                 <NewMemberForm
                   projectId={projectId}
-                  projectHarness={identities.data.project_harness}
                   owner={access.owner}
                   agentSelectionSupported={agentSelectionSupported}
                   onCreated={(id) => selectAfterWrite(id, NEW_ROLE)}
@@ -439,7 +438,6 @@ export function FactoryTeamEditor({
                 <IdentityPane
                   key={current.id}
                   projectId={projectId}
-                  projectHarness={identities.data.project_harness}
                   identity={current}
                   access={access}
                   betaAvailable={betaAvailable}
@@ -645,13 +643,11 @@ export function useTeamCache(projectId: string) {
 
 function NewMemberForm({
   projectId,
-  projectHarness,
   owner,
   agentSelectionSupported,
   onCreated,
 }: {
   projectId: string;
-  projectHarness?: string | null;
   owner: boolean;
   agentSelectionSupported: boolean;
   onCreated: (identityId: string) => void;
@@ -711,7 +707,6 @@ function NewMemberForm({
       <AgentAndModel custom={agentId !== null || Object.keys(submittedOverrides).length > 0}>
         <IdentitySessionSettings
           projectId={projectId}
-          projectHarness={projectHarness}
           overrides={overrides}
           agentId={agentId}
           onAgentChange={setAgentId}
@@ -951,7 +946,6 @@ function refreshedOverrides(
 
 function IdentityPane({
   projectId,
-  projectHarness,
   identity,
   access,
   betaAvailable,
@@ -959,7 +953,6 @@ function IdentityPane({
   onDeleted,
 }: {
   projectId: string;
-  projectHarness?: string | null;
   identity: ProjectIdentity;
   access: TeamAccess;
   betaAvailable: boolean;
@@ -1120,9 +1113,8 @@ function IdentityPane({
           )}
           <IdentitySessionSettings
             projectId={projectId}
-            projectHarness={projectHarness}
             overrides={overrides}
-            agentId={agentId}
+            agentId={fromProjectDefault ? null : agentId}
             agentChanged={agentId !== identityAgentId(identity)}
             agentSelectionSupported={agentSelectionSupported}
             ownerSet={identity.owner_set}
