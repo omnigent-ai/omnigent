@@ -5993,6 +5993,8 @@ async def _auto_create_codex_terminal(
             # A Default resume keeps the model the session last reported running
             # while the list still offers it: the catalog default can name
             # another model (the first launch may have run before it was cached).
+            # A stale list still counts, as for an explicit pick: the session ran on
+            # this model, and a model the list no longer names falls back below.
             _resumed_slug = (
                 codex_reachable_model_slug(launch_config.reported_model, _codex_catalog)
                 if launch_config.reported_model
@@ -9989,6 +9991,7 @@ def _claude_launch_metadata_from_envelope(
     session_init: RunnerSessionInitEnvelope,
 ) -> _ClaudeSessionLaunchMetadata:
     """Project Claude launch metadata without server callbacks."""
+    from omnigent.models.model_metadata import concrete_reported_model
     from omnigent.runner.subagent_routing import routing_class_from_snapshot
     from omnigent.stores.conversation_store import (
         FORK_CARRY_HISTORY_LABEL_KEY,
@@ -10016,7 +10019,7 @@ def _claude_launch_metadata_from_envelope(
         ),
         fork_carry_history=snapshot.labels.get(FORK_CARRY_HISTORY_LABEL_KEY) == "1",
         resume_cost_usd=snapshot.own_cost_usd,
-        reported_model=_snapshot_reported_model(snapshot.model_dump()),
+        reported_model=concrete_reported_model(snapshot.reported_model),
         has_parent=bool(snapshot.parent_session_id),
         side_chat=snapshot.labels.get(SIDE_CHAT_LABEL_KEY) == "1",
     )
@@ -10932,7 +10935,7 @@ async def _auto_create_claude_terminal(
         if launch_model is None and launch_catalog:
             # A Default resume keeps the model the session last reported running
             # while the catalog still offers it: the catalog default can name
-            # another model.
+            # another model. A stale catalog still counts, as for an explicit pick.
             resumed_model = (
                 _claude_resumed_catalog_model(launch_catalog, launch_metadata.reported_model)
                 if launch_metadata.reported_model

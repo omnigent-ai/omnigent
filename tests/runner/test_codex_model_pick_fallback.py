@@ -1000,6 +1000,29 @@ async def test_default_resume_keeps_the_reported_model(
 
 
 @pytest.mark.asyncio
+async def test_default_resume_keeps_a_reported_model_a_stale_list_names(
+    codex_launch_harness: _LaunchHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stale list still pins the reported model it names, as it would an explicit pick."""
+    harness = codex_launch_harness
+    harness.use_real_launch_building(monkeypatch)
+    harness.seed_catalog(
+        [{"id": "gpt-6-astra", "isDefault": True}, {"id": "gpt-6.1-sol"}], stale=True
+    )
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.main._ensure_local_codex_resume_rollout", AsyncMock()
+    )
+    monkeypatch.setattr(codex_app, "preload_codex_thread_for_resume", AsyncMock())
+    monkeypatch.setattr(runner_native, "_codex_forward_known_thread", AsyncMock())
+
+    await _launch_from_init_envelope(
+        harness, pick=None, reported_model="gpt-6.1-sol", external_session_id=_RESUMED_THREAD
+    )
+
+    assert 'model="gpt-6.1-sol"' in harness.servers[0].config_overrides
+
+
+@pytest.mark.asyncio
 async def test_default_new_session_ignores_a_reported_model(
     codex_launch_harness: _LaunchHarness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
