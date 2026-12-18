@@ -30,7 +30,12 @@ export interface PullRequestMetadata {
   /** Each reviewer's latest review. */
   reviews?: { login: string; state: ReviewState }[];
   labels?: { name: string; color: string | null }[];
-  ci?: { rollup: "passing" | "failing" | "pending" | null; headSha: string };
+  /** The head's CI, and which source decided it: REST's rollup or GraphQL's. */
+  ci?: {
+    rollup: "passing" | "failing" | "pending" | null;
+    headSha: string;
+    source?: "rest" | "graphql";
+  };
   additions?: number;
   deletions?: number;
   changedFiles?: number;

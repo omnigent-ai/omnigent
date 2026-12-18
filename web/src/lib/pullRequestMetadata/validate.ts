@@ -66,6 +66,11 @@ export function validCheckName(value: unknown): value is string {
   );
 }
 
+/** A team reviewer, as `org/team`. */
+export function validTeam(value: unknown): value is string {
+  return typeof value === "string" && TEAM.test(value);
+}
+
 export function validLogin(value: unknown): value is string {
   return typeof value === "string" && LOGIN.test(value);
 }
@@ -109,7 +114,8 @@ const FIELD_CHECKS: Partial<Record<keyof PullRequestMetadata, Check>> = {
     return (
       !!ci &&
       (ci.rollup === null || ROLLUPS.has(ci.rollup as string)) &&
-      SHA.test(String(ci.headSha))
+      SHA.test(String(ci.headSha)) &&
+      (ci.source === undefined || ci.source === "rest" || ci.source === "graphql")
     );
   },
   additions: isCount,
