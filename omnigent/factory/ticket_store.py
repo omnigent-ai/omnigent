@@ -559,7 +559,7 @@ def _update_notifications(
     changes: Sequence[tuple[TicketEvent | PendingNotification | SqlProjectTicketEvent, int]],
     payloads: Sequence[dict[str, Any]] | None = None,
 ) -> bool:
-    """Write each observed state and its optional metadata together, or lose the whole group."""
+    """Write states and metadata. A partial match rolls back the caller's whole transaction."""
     table = cast(Table, SqlProjectTicketEvent.__table__)
     statement = (
         update(table)
