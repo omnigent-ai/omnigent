@@ -2874,6 +2874,61 @@ async def test_unavailable_beta_preserves_legacy_cadence(
         runtime.close()
 
 
+def _raise_scale() -> float:
+    raise RuntimeError("flag store unavailable")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scale, expected",
+    [
+        (2.0, 60.0),
+        (0.5, 15.0),
+        (0, 30.0),
+        (-1.0, 30.0),
+        (float("nan"), 30.0),
+        (float("inf"), 30.0),
+        ("2", 30.0),
+        (True, 30.0),
+        (_raise_scale, 30.0),
+    ],
+)
+async def test_interval_scale_multiplies_the_wait_between_passes(
+    board: _Board, db_uri: str, monkeypatch: pytest.MonkeyPatch, scale: object, expected: float
+) -> None:
+    # Only a positive finite number changes the wait; anything else keeps the built-in one.
+    runtime = FactoryRuntime(
+        db_uri,
+        enabled_for=lambda _: True,
+        access_provider=SqlProjectShareProvider(db_uri),
+        beta_ready=lambda: False,
+    )
+    checked = asyncio.Event()
+    intervals = []
+
+    async def record_wait(awaitable, timeout):
+        intervals.append(timeout)
+        checked.set()
+        return await asyncio.wait_for(awaitable, timeout)
+
+    monkeypatch.setattr(
+        notifications, "asyncio", SimpleNamespace(**(vars(asyncio) | {"wait_for": record_wait}))
+    )
+    worker = FactoryNotifications(
+        runtime,
+        board.sent,
+        elect_scanner=lambda: True,
+        interval_scale=scale if callable(scale) else lambda: scale,
+    )
+    try:
+        worker.start(turn_end_enabled=lambda: True)
+        await asyncio.wait_for(checked.wait(), 5)
+        assert intervals == pytest.approx([expected], abs=1e-6)
+    finally:
+        await worker.stop()
+        runtime.close()
+
+
 @pytest.mark.asyncio
 async def test_outbox_lease_race_and_live_off_handover(board: _Board, db_uri: str) -> None:
     # Competing real transactions and expired ownership expose dialect-specific election bugs.

@@ -68,7 +68,7 @@ from omnigent.factory.background import (
     ResolveProjects,
     project_background_scope,
 )
-from omnigent.factory.board_scan import SYSTEM_ACTOR, BoardScan
+from omnigent.factory.board_scan import SYSTEM_ACTOR, BoardScan, positive_seconds
 from omnigent.factory.identity_store import (
     IDENTITY_PAGE_MAX,
     effective_router,
@@ -379,6 +379,11 @@ class FactoryNotifications:
     :param owner_scope: Binds an owner for request pushes and BoardScan.
     :param owned_projects: Resolve ownership once per distinct project each tick.
     :param batch_writes_enabled: Whether compatible readers permit new digest reservations.
+    :param interval_scale: Multiplies the loop's waits between passes (``POLL_SECONDS``,
+        ``DIGEST_POLL_SECONDS`` and ``LEASE_POLL_SECONDS`` together), read once per tick.
+        Anything but a positive finite number keeps the built-in waits.
+    :param scan_interval: Seconds between board scans, read before each scan. Anything but
+        a positive finite number keeps ``SCAN_SECONDS``.
     """
 
     def __init__(
@@ -396,6 +401,8 @@ class FactoryNotifications:
         elect_scanner: Callable[[], bool] = lambda: False,
         batch_writes_enabled: Callable[[], bool] = lambda: False,
         github_credential: Callable[[str | None], Awaitable[tuple[str, str | None]]] | None = None,
+        interval_scale: Callable[[], float] | None = None,
+        scan_interval: Callable[[], float] | None = None,
     ) -> None:
         self._runtime = runtime
         self._deliver = deliver
@@ -409,6 +416,9 @@ class FactoryNotifications:
         self._election_at = 0.0
         self._legacy_polling = False
         self._batch_writes_enabled = batch_writes_enabled
+        self._interval_scale = interval_scale
+        # The scale read at the start of this tick; 1.0 until the first read.
+        self._scale = 1.0
         self._board_scan = BoardScan(
             runtime,
             owner_scope,
@@ -418,6 +428,7 @@ class FactoryNotifications:
             monotonic=monotonic,
             enabled=lambda: self._enabled(),
             github_credential=github_credential,
+            scan_interval=scan_interval,
         )
         self._cursor: str | None = None
         self._lane_cursors: dict[int, str | None] = {}
@@ -594,12 +605,14 @@ class FactoryNotifications:
                 await self._board_scan.maybe_scan(leased=True)
             except Exception:
                 _logger.exception("Could not deliver Factory ticket activity")
-            await asyncio.sleep(LEASE_POLL_SECONDS)
+            await self._read_scale()
+            await asyncio.sleep(LEASE_POLL_SECONDS * self._scale)
 
     async def _run(self) -> None:
         timed = True
         due_at = self._monotonic()
         while True:
+            await self._read_scale()
             interval = LEASE_POLL_SECONDS
             try:
                 # Local events bypass the polling lease on every pod.
@@ -619,6 +632,7 @@ class FactoryNotifications:
                 if self._legacy_polling or not await asyncio.to_thread(self._elect_scanner):
                     interval = POLL_SECONDS
                 _logger.exception("Could not deliver Factory ticket activity")
+            interval *= self._scale
             now = self._monotonic()
             due_at = now + interval if timed else min(due_at, now + interval)
             try:
@@ -627,6 +641,16 @@ class FactoryNotifications:
             except TimeoutError:
                 timed = True
             self._wake.clear()
+
+    async def _read_scale(self) -> None:
+        """Read this tick's interval scale off the event loop; a failed read keeps 1.0."""
+        if self._interval_scale is None:
+            return
+        try:
+            self._scale = positive_seconds(await asyncio.to_thread(self._interval_scale), 1.0)
+        except Exception:
+            _logger.warning("Could not read the Factory loop interval scale", exc_info=True)
+            self._scale = 1.0
 
     def _set_legacy_polling(self, enabled: bool) -> None:
         if self._legacy_polling == enabled:
@@ -656,7 +680,7 @@ class FactoryNotifications:
             return True
         self._set_legacy_polling(False)
         if saved is None:
-            self._election_at = self._monotonic() + LEASE_POLL_SECONDS
+            self._election_at = self._monotonic() + LEASE_POLL_SECONDS * self._scale
             return False
         self._election_at = 0.0
         self._lease_until = started + LEASE_SECONDS

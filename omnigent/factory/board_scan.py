@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import time
 import uuid
 from collections import Counter
@@ -118,6 +119,14 @@ def wait_origin(events: list[ScanEvent], raw: str) -> ScanEvent | None:
     return origin
 
 
+def positive_seconds(value: object, default: float) -> float:
+    """*value* as a positive finite number of seconds, or *default*."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return default
+    seconds = float(value)
+    return seconds if math.isfinite(seconds) and seconds > 0 else default
+
+
 class BoardScan:
     def __init__(
         self,
@@ -131,9 +140,11 @@ class BoardScan:
         monotonic: Callable[[], float] = time.monotonic,
         github_transport: httpx.AsyncBaseTransport | None = None,
         github_credential: Callable[[str | None], Awaitable[tuple[str, str | None]]] | None = None,
+        scan_interval: Callable[[], float] | None = None,
     ) -> None:
         self._runtime = runtime
         self._owner_scope = owner_scope
+        self._scan_interval = scan_interval
         self._digest_writes = digest_writes
         self._router = router
         self._enabled = enabled
@@ -155,6 +166,16 @@ class BoardScan:
         # Each project's own rotation through its active tickets.
         self._merge_cursor: dict[tuple[int, str], str | None] = {}
 
+    async def _seconds_between_scans(self) -> float:
+        """Read the scan interval off the event loop; a failed read keeps ``SCAN_SECONDS``."""
+        if self._scan_interval is None:
+            return SCAN_SECONDS
+        try:
+            return positive_seconds(await asyncio.to_thread(self._scan_interval), SCAN_SECONDS)
+        except Exception:
+            _logger.warning("Could not read the Factory board scan interval", exc_info=True)
+            return SCAN_SECONDS
+
     def _open(self) -> bool:
         return self._enabled() and self._runtime.background_enabled() and self._digest_writes()
 
@@ -162,7 +183,7 @@ class BoardScan:
         """Use the notification election, or take a separate lease for sharded ticks."""
         if not await asyncio.to_thread(self._open) or self._monotonic() < self._next_at:
             return
-        self._next_at = self._monotonic() + SCAN_SECONDS
+        self._next_at = self._monotonic() + await self._seconds_between_scans()
         deadline = self._monotonic() + 90
         try:
             if leased:

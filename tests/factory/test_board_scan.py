@@ -17,7 +17,7 @@ import sqlalchemy as sa
 from omnigent.db.db_models import SqlProjectTicket, SqlProjectTicketEvent, current_workspace_id
 from omnigent.db.query_context import current_query_name
 from omnigent.db.utils import get_or_create_engine
-from omnigent.factory import ticket_store, tickets
+from omnigent.factory import board_scan, ticket_store, tickets
 from omnigent.factory.assignees import Roles
 from omnigent.factory.board_scan import (
     MERGE_CHECKS_PER_TICK,
@@ -1931,3 +1931,31 @@ def test_system_reminder_reads_as_system_in_activity_and_digest(scan_board):
     assert "system" not in event_view(person, Roles())
     assert "From System:" in ticket_batch_turn([reminder])
     assert "From System:" not in ticket_batch_turn([person])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "interval, expected",
+    [(None, board_scan.SCAN_SECONDS), (300, 300), (0, 60), (-5, 60), ("300", 60), ("raise", 60)],
+)
+async def test_scan_interval_sets_the_wait_before_the_next_scan(scan_board, interval, expected):
+    # Only a positive finite number changes the wait; anything else keeps SCAN_SECONDS.
+    board, clock = scan_board
+
+    def read() -> float:
+        if interval == "raise":
+            raise RuntimeError("flag store unavailable")
+        return interval
+
+    worker = FactoryNotifications(
+        board.factory,
+        board.sent,
+        clock=clock,
+        monotonic=clock,
+        elect_scanner=lambda: True,
+        batch_writes_enabled=lambda: board.flags.enabled(Feature.FACTORY_DIGEST_WRITES),
+        scan_interval=None if interval is None else read,
+    )
+    started = clock()
+    await worker._board_scan.maybe_scan(leased=False)
+    assert worker._board_scan._next_at == started + expected
