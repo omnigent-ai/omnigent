@@ -538,14 +538,15 @@ export function useForkRunConfig({
   // pick from the last host, or the source's own model, isn't offered at the destination.
   // A host's or provider's list bounds the launched model; a saved-inference source keeps its own.
   const hostCatalogShown = modelCatalog === undefined;
+  // Only Cursor's host catalog is checked here; other harnesses keep the server's carry.
+  const cursorTarget = targetHarness === "cursor-native";
   // Cursor lists base ids, so a variant the source launched is offered when its base is.
   const catalogOffers = (id: string) =>
-    modelOptions.some(
-      (m) => m.id === id || (targetHarness === "cursor-native" && m.id === cursorBaseModelId(id)),
-    );
+    modelOptions.some((m) => m.id === id || m.id === cursorBaseModelId(id));
   const catalogLacks = (id: string | null | undefined) =>
     catalogSettled && !!id && !catalogOffers(id);
   const carriesSourceModelAcross =
+    cursorTarget &&
     !modelCatalog?.keepsSourceModel &&
     !remembered &&
     sameFamilyAsSource &&
@@ -555,13 +556,13 @@ export function useForkRunConfig({
   const sourceModelOffHost = carriesSourceModelAcross && catalogLacks(sourceSession?.modelOverride);
   const reseededToDefault =
     model === MODEL_SELECT_DEFAULT &&
-    ((hostCatalogShown && catalogLacks(discardedPick)) || sourceModelOffHost);
+    ((cursorTarget && hostCatalogShown && catalogLacks(discardedPick)) || sourceModelOffHost);
   // Until the catalog settles, a submit can't tell Default from the model it would copy.
   const modelPending =
     showModel &&
     !touched.model &&
     !catalogSettled &&
-    ((hostCatalogShown && !!discardedPick) || carriesSourceModelAcross);
+    ((cursorTarget && hostCatalogShown && !!discardedPick) || carriesSourceModelAcross);
   useEffect(() => {
     onModelPendingChange?.(modelPending);
   }, [modelPending, onModelPendingChange]);
@@ -586,9 +587,9 @@ export function useForkRunConfig({
   // (e.g. after switching hosts). Once that catalog has resolved, fall back to
   // the explicit Default rather than letting the source model be inherited.
   useEffect(() => {
-    if (!touched.model || modelsLoading || model === MODEL_SELECT_DEFAULT) return;
+    if (!cursorTarget || !touched.model || modelsLoading || model === MODEL_SELECT_DEFAULT) return;
     if (!modelOptions.some((m) => m.id === model)) setModel(MODEL_SELECT_DEFAULT);
-  }, [touched.model, modelsLoading, model, modelOptions]);
+  }, [cursorTarget, touched.model, modelsLoading, model, modelOptions]);
 
   // Report the ready-to-send value on every change. Each field is included
   // ONLY when its control was touched (see `touched` above); an untouched

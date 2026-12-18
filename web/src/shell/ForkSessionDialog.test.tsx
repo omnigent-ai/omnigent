@@ -1420,6 +1420,45 @@ describe("ForkSessionDialog", () => {
       },
     );
 
+    it("leaves another harness's model to the server's carry on a cross-host fork", async () => {
+      // A Claude row's picker id ("opus") differs from the wire id a session can persist.
+      setAgents(AVAILABLE_AGENTS, "claude-native");
+      useSessionMock.mockReturnValue({
+        session: { hostId: "host_1", modelOverride: "claude-opus-5" },
+        isLoading: false,
+        error: null,
+      } as unknown as ReturnType<typeof useSession>);
+      setHosts([host(), host({ host_id: "host_2", name: "other-laptop" })]);
+      useHostModelOptionsMock.mockImplementation(
+        (hostId) =>
+          ({
+            data:
+              hostId === "host_2"
+                ? [{ id: "opus", model: "claude-opus-5", displayName: "Opus" }]
+                : [],
+            isLoading: false,
+            error: null,
+          }) as unknown as ReturnType<typeof useHostModelOptions>,
+      );
+      renderDialog(CURSOR_SOURCE);
+
+      const hostTrigger = screen.getByTestId("fork-session-host-select");
+      fireEvent.pointerDown(
+        hostTrigger,
+        new MouseEvent("pointerdown", { bubbles: true, button: 0 }),
+      );
+      fireEvent.click(hostTrigger);
+      fireEvent.click(screen.getByTestId("fork-session-host-option-host_2"));
+      const input = await screen.findByTestId("workspace-path-input");
+      fireEvent.change(input, { target: { value: "~/git/omnigent" } });
+      fireEvent.keyDown(input, { key: "Enter" });
+      fireEvent.click(screen.getByTestId("mock-pick-workspace"));
+      fireEvent.click(screen.getByTestId("fork-session-submit"));
+
+      await waitFor(() => expect(forkSessionMock).toHaveBeenCalledTimes(1));
+      expect(forkSessionMock.mock.calls[0]![1]?.config).toEqual({});
+    });
+
     it("holds a cross-host fork until the host's catalog loads or first fails", async () => {
       // Submitting mid-load would send nothing, and the server would copy the source's model.
       setAgents([...AVAILABLE_AGENTS, CURSOR_AGENT], "cursor-native");
@@ -3636,6 +3675,16 @@ describe("ForkSessionDialog", () => {
 
       it("names Default when a new sandbox's provider doesn't offer the source's model", async () => {
         // A same-agent fork copies the source's model unless the request names one.
+        setAgents(
+          [
+            ...AVAILABLE_AGENTS,
+            testAgent("ag_cursor_native", "cursor-native-ui", {
+              display_name: "Cursor",
+              harness: "cursor-native",
+            }),
+          ],
+          "cursor-native",
+        );
         useSessionMock.mockReturnValue({
           session: { hostId: "host_1", modelOverride: "host-only-model" },
           isLoading: false,
@@ -3646,7 +3695,7 @@ describe("ForkSessionDialog", () => {
         selectSandbox();
         openModelSelect();
         expect(
-          await screen.findByRole("option", { name: "Gateway claude-native" }),
+          await screen.findByRole("option", { name: "Gateway cursor-native" }),
         ).toBeInTheDocument();
         fireEvent.keyDown(screen.getByRole("listbox"), { key: "Escape" });
         fireEvent.click(screen.getByTestId("fork-session-submit"));
