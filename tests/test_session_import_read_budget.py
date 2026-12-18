@@ -24,8 +24,6 @@ from tests.test_session_import_read_faults import (
     _texts,
     codex,
     jsonl,
-    kimi,
-    kiro,
 )
 
 _CODEX_ID = "0199a5c0-0000-7abc-8def-000000000001"
@@ -56,7 +54,7 @@ def _size(lines: list[bytes]) -> int:
 
 
 class HomeTestCase(unittest.TestCase):
-    """A throwaway HOME for Claude, Codex, Kiro and Kimi transcripts."""
+    """A throwaway HOME for Claude and Codex transcripts."""
 
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
@@ -66,7 +64,6 @@ class HomeTestCase(unittest.TestCase):
             "HOME": str(self.home),
             "CLAUDE_CONFIG_DIR": "",
             "CODEX_HOME": str(self.home / ".codex"),
-            "KIMI_CODE_HOME": str(self.home / ".kimi-code"),
         }
         self.enterContext(mock.patch.dict(os.environ, env))
         os.environ.pop("CLAUDE_CONFIG_DIR")
@@ -94,8 +91,6 @@ class ReadBudgetTest(HomeTestCase):
             "claude": (_CLAUDE_ID, self.claude(claude_records), 1),
             "claude-unfinished": ("c-unfinished", unfinished, 0),
             "codex": (_CODEX_ID, codex(self.home, _CODEX_ID, _codex_lines(_CODEX_ID, 2)), 1),
-            "kiro": ("k1", kiro(self.home, "k1", 3), 1),
-            "kimi": ("session_1", kimi(self.home, "session_1", 3), 1),
         }
         for case, (session_id, path, unread_texts) in cases.items():
             source = case.partition("-")[0]
@@ -134,21 +129,9 @@ class UnreadableTest(HomeTestCase):
             _codex_message("user", "<environment_context>\n</environment_context>"),
         ]
         codex(self.home, _CODEX_ID, [*hidden, _codex_message("user", "real prompt")])
-        kiro_path = kiro(self.home, "k1", 1)
-        kiro_rest = kiro_path.read_bytes()
-        kiro_prefix = [json.dumps({"kind": "ToolResults", "data": {}}).encode()] * 20
-        kiro_path.write_bytes(b"".join(line + b"\n" for line in kiro_prefix) + kiro_rest)
-        kimi_prefix = [{"type": "llm.request", "model": "kimi-k2"}] * 20
-        kimi_path = kimi(self.home, "session_1", 1)
-        kimi_rest = kimi_path.read_bytes()
-        kimi_path.write_bytes(
-            b"".join(json.dumps(row).encode() + b"\n" for row in kimi_prefix) + kimi_rest
-        )
         cases = {
             "claude": (_CLAUDE_ID, _size([json.dumps(r).encode() for r in claude_prefix])),
             "codex": (_CODEX_ID, _size(hidden)),
-            "kiro": ("k1", _size(kiro_prefix)),
-            "kimi": ("session_1", _size([json.dumps(row).encode() for row in kimi_prefix])),
         }
         for source, (session_id, prefix_bytes) in cases.items():
             with self.subTest(source=source):

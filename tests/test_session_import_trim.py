@@ -1021,15 +1021,45 @@ def _tree_history(*, giant: str = "") -> list[tuple[str, str | None, str]]:
 
 
 class TailWindowTest(BudgetTestCase):
-    """A Qwen or Pi transcript past the budget is read from its end, where its branch ends."""
+    """A Qwen, Pi, Kiro or Kimi transcript past the budget is read from its end.
+
+    That keeps its newest history: a Qwen or Pi branch ends at the transcript's last record.
+    """
 
     def setUp(self) -> None:
         super().setUp()
         env = {
             "QWEN_HOME": str(self.home / ".qwen"),
             "PI_CODING_AGENT_DIR": str(self.home / ".pi"),
+            "KIMI_CODE_HOME": str(self.home / ".kimi-code"),
         }
         self.enterContext(mock.patch.dict(os.environ, env))
+
+    def lines(self, path: Path, records: list[dict[str, Any]]) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+        return path
+
+    def kiro(self, texts: list[str]) -> Path:
+        root = self.home / ".kiro" / "sessions" / "cli"
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "kiro-tail.json").write_text(json.dumps({"cwd": "/w"}), encoding="utf-8")
+        prompts = [
+            {
+                "kind": "Prompt",
+                "data": {"message_id": f"m{n}", "content": [{"kind": "text", "data": text}]},
+            }
+            for n, text in enumerate(texts)
+        ]
+        return self.lines(root / "kiro-tail.jsonl", prompts)
+
+    def kimi(self, rows: list[dict[str, Any]]) -> Path:
+        wire = self.home / ".kimi-code" / "sessions" / "ws" / "session_tail" / "agents" / "main"
+        return self.lines(wire / "wire.jsonl", rows)
+
+    @staticmethod
+    def kimi_prompt(text: str) -> dict[str, Any]:
+        return {"type": "turn.prompt", "input": [{"type": "text", "text": text}]}
 
     def write(self, source: str, records: list[dict[str, Any]]) -> Path:
         path = (
@@ -1131,6 +1161,26 @@ class TailWindowTest(BudgetTestCase):
             (duplicate, "c8", FileNotFoundError, "broken parent chain"),
             (no_history, "q0", SessionReadBudgetError, "within the read budget"),
         ]
+        # A linear log whose window holds only a record without history is a budget stop,
+        # though the prompt before it would fit in the budget.
+        quiet_kiro = self.kiro(["the only prompt"])
+        with quiet_kiro.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"kind": "ToolResults", "data": {"out": "x" * 300}}) + "\n")
+        quiet_kimi = self.kimi(
+            [
+                self.kimi_prompt("the only prompt"),
+                {"type": "llm.request", "model": "kimi-k2", "messages": "x" * 300},
+            ]
+        )
+        for source, session_id, quiet in (
+            ("kiro", "kiro-tail", quiet_kiro),
+            ("kimi", "session_tail", quiet_kimi),
+        ):
+            with self.subTest(source=source):
+                assert self.full_read(source, session_id).items
+                self.budget(len(quiet.read_bytes().splitlines(keepends=True)[-1]))
+                with self.assertRaises(SessionReadBudgetError):
+                    load_local_session(source, session_id)  # type: ignore[arg-type]
         for nodes, start, error, message in cases:
             with self.subTest(error=error.__name__):
                 path = self.qwen(nodes)
@@ -1154,22 +1204,43 @@ class TailWindowTest(BudgetTestCase):
                 assert max(reads) <= budget + 1
 
     def test_a_transcript_within_the_budget_is_read_as_before(self) -> None:
-        # Within the budget the read is whole; a budget that leaves out the first
-        # history record starts the import past it, with the notice.
+        # Within the budget the read is whole. A budget that leaves out the first history
+        # record, here a giant one, reads the whole lines after it: the import is the end
+        # of the whole one, after the notice, and the giant record isn't read.
+        giant = "first " + "G" * 20_000
         nodes: list[tuple[str, str | None, str]] = [
-            ("r0", None, "root"),
+            ("r0", None, giant),
             *((f"c{n}", "r0" if n == 1 else f"c{n - 1}", f"t{n}") for n in range(1, 6)),
         ]
-        for source, session_id in (("qwen", "qwen-tree"), ("pi", "pi-tree")):
+        texts = [giant, *(f"t{n}" for n in range(1, 6))]
+        cases = {
+            "qwen": ("qwen-tree", self.qwen(nodes), '"c1"'),
+            "pi": ("pi-tree", self.pi(nodes), '"c1"'),
+            "kiro": ("kiro-tail", self.kiro(texts), '"m1"'),
+            "kimi": ("session_tail", self.kimi([self.kimi_prompt(t) for t in texts]), '"t1"'),
+        }
+        for source, (session_id, path, second) in cases.items():
             with self.subTest(source=source):
-                path = (self.qwen if source == "qwen" else self.pi)(nodes)
                 whole = self.full_read(source, session_id)
                 self.budget(path.stat().st_size)
                 assert load_local_session(source, session_id) == whole  # type: ignore[arg-type]
-                self.budget(self.budget_from(path, "c1"))
+                lines = path.read_bytes().splitlines(keepends=True)
+                start = next(n for n, line in enumerate(lines) if second.encode() in line)
+                budget = sum(len(line) for line in lines[start:])
+                self.budget(budget)
+                reads = self.reads(path)
                 short = load_local_session(source, session_id)  # type: ignore[arg-type]
                 assert short.items[1:] == whole.items[1:]
-                assert _err(short.items[0]).title == "Earlier history not imported"
+                assert _err(short.items[0]).message == (
+                    "This session was too long to import in full, so only its last 5 items "
+                    "were imported; earlier history was left out."
+                )
+                assert (short.earlier_history_omitted, short.later_history_omitted) == (
+                    True,
+                    False,
+                )
+                assert short.workspace == whole.workspace
+                assert max(reads) <= budget + 1
 
     def test_a_window_over_the_cap_keeps_its_last_items_and_resends_its_compaction(self) -> None:
         # The window holds 20 items under a cap of 10: the import keeps its last 9. Its

@@ -834,7 +834,6 @@ class KimiWireRead:
     ``undecodable`` counts non-blank lines that aren't JSON objects; ``invalid_utf8``
     counts lines that aren't valid UTF-8. ``complete`` is False when the final line is a
     torn write that never became a row. ``os_error`` is set when the file can't be read.
-    ``byte_limit_reached`` is True when a byte limit ended the read before the file's end.
     """
 
     items: list[KimiWireItem]
@@ -842,7 +841,6 @@ class KimiWireRead:
     invalid_utf8: int = 0
     complete: bool = True
     os_error: OSError | None = None
-    byte_limit_reached: bool = False
 
 
 def _invalid_utf8_lines(raw: bytes) -> int:
@@ -868,37 +866,35 @@ def _valid_utf8(piece: bytes) -> bool:
 
 
 def read_kimi_wire_result(
-    wire_path: Path, last_line: int, *, byte_limit: int | None = None
+    wire_path: Path, last_line: int, *, byte_offset: int = 0, first_line: int = 0
 ) -> KimiWireRead:
     """Parse wire-log lines beyond *last_line*, reporting what the read couldn't use.
 
     The wire log is append-only JSONL, so a line count is a stable high-water mark.
     Non-JSON / unrecognized lines advance the cursor without emitting. Invalid UTF-8 (a
     torn concurrent write) is replace-decoded rather than raised — a persistently
-    malformed file must not crash-loop the supervisor. With *byte_limit*, the read stops
-    before the first line that ends past that many bytes into the file.
+    malformed file must not crash-loop the supervisor. With *byte_offset*, a line start,
+    only the log from there on is read, and its first line is line *first_line*.
     """
     try:
-        if byte_limit is None:
-            raw = wire_path.read_bytes()
-        else:
+        if byte_offset:
             with wire_path.open("rb") as handle:
-                raw = handle.read(byte_limit + 1)
+                handle.seek(byte_offset)
+                raw = handle.read()
+        else:
+            raw = wire_path.read_bytes()
     except OSError as exc:
         _warn_once(
             f"wire-unreadable:{wire_path}", "kimi forwarder: cannot read %s: %s", wire_path, exc
         )
         return KimiWireRead(items=[], os_error=exc)
-    byte_limit_reached = byte_limit is not None and len(raw) > byte_limit
-    if byte_limit_reached:
-        raw = raw[: raw.rfind(b"\n", 0, byte_limit) + 1]
     text = raw.decode("utf-8", errors="replace")
     terminated = raw.endswith(b"\n")
     lines = text.splitlines()
     items: list[KimiWireItem] = []
     undecodable = 0
     complete = True
-    for idx in range(last_line, len(lines)):
+    for idx in range(max(last_line - first_line, 0), len(lines)):
         line = lines[idx].strip()
         if not line:
             continue
@@ -929,11 +925,13 @@ def read_kimi_wire_result(
                 "kimi forwarder: skipping unparseable wire row(s) in %s "
                 "(first: line %d; further rows logged at debug)",
                 wire_path,
-                idx + 1,
+                first_line + idx + 1,
             )
-            _logger.debug("kimi forwarder: unparseable wire row %d: %.200s", idx + 1, line)
+            _logger.debug(
+                "kimi forwarder: unparseable wire row %d: %.200s", first_line + idx + 1, line
+            )
             continue
-        item = _row_to_item(idx, row)
+        item = _row_to_item(first_line + idx, row)
         if item is not None:
             items.append(item)
     return KimiWireRead(
@@ -941,7 +939,6 @@ def read_kimi_wire_result(
         undecodable=undecodable,
         invalid_utf8=_invalid_utf8_lines(raw),
         complete=complete,
-        byte_limit_reached=byte_limit_reached,
     )
 
 

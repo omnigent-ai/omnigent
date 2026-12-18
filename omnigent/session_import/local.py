@@ -100,11 +100,12 @@ IMPORT_MAX_ITEMS = 100_000
 IMPORT_TRIMMED_NOTICE_CODE = "import_history_trimmed"
 _IMPORT_TRIMMED_NOTICE_RESPONSE_ID = "import:trimmed"
 
-# Most bytes of a transcript the import reads, from where the read starts; the import
-# says the history past them was left out. A Qwen or Pi transcript, whose current branch
-# ends at its last record, is read that far back from its end instead, and the import
-# says the earlier history was left out. ``None`` reads every transcript whole. Codex
-# forks without a compaction and Claude ``full_history`` imports are always read whole.
+# Most bytes of a transcript the import reads. A Claude or Codex transcript past it is
+# read from its last compaction that far on, and the import says the later history was
+# left out. A Qwen, Pi, Kiro or Kimi transcript is read that far back from its end, so
+# the newest history is kept, and the import says the earlier history was left out.
+# ``None`` reads every transcript whole. Codex forks without a compaction and Claude
+# ``full_history`` imports are always read whole.
 IMPORT_READ_BUDGET_BYTES: int | None = None
 
 
@@ -416,6 +417,19 @@ def _over_read_budget(path: Path) -> bool:
         return path.stat().st_size > IMPORT_READ_BUDGET_BYTES
     except OSError:
         return False
+
+
+def _lines_before(path: Path, offset: int) -> int:
+    """How many lines of a file end before byte ``offset``.
+
+    Counted over a memory map a mebibyte at a time, so the lines aren't held.
+    """
+    step = 1 << 20
+    with path.open("rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as view:
+        return sum(
+            view[start : min(start + step, offset)].count(b"\n")
+            for start in range(0, offset, step)
+        )
 
 
 def _tail_window_start(path: Path) -> int:
@@ -2195,11 +2209,12 @@ def load_kiro_session(
     workspace_value = metadata.get("cwd") if isinstance(metadata, dict) else None
     workspace = workspace_value.strip() if isinstance(workspace_value, str) else None
     read = TranscriptRead()
+    # Past the budget only the transcript's end is read, and what came before is left out.
+    byte_offset = _tail_window_start(transcript_path)
+    read.earlier_history_omitted = bool(byte_offset)
     messages: list[KiroConversationMessage] = []
     try:
-        for line, record in _transcript_records(
-            transcript_path, read, byte_limit=IMPORT_READ_BUDGET_BYTES
-        ):
+        for line, record in _transcript_records(transcript_path, read, byte_offset=byte_offset):
             if not isinstance(record.get("kind"), str):
                 read.undecodable += 1
             elif (message := parse_kiro_jsonl_line(line)) is not None:
@@ -2235,7 +2250,7 @@ def load_kiro_session(
         external_session_id=session_id,
         workspace=workspace or None,
         items=items,
-        later_history_omitted=read.stopped_early,
+        earlier_history_omitted=read.earlier_history_omitted,
     )
 
 
@@ -2656,15 +2671,22 @@ def load_kimi_session(
     session_dir = wire_path.parent.parent.parent
     workspace_value = workdirs_for_kimi_sessions(home).get(str(session_dir))
     workspace = workspace_value.strip() if isinstance(workspace_value, str) else None
-    wire = read_kimi_wire_result(wire_path, 0, byte_limit=IMPORT_READ_BUDGET_BYTES)
+    # Past the budget only the log's end is read, and what came before is left out. Its
+    # lines keep their numbers, which the items' ids carry.
+    byte_offset = _tail_window_start(wire_path)
+    wire = read_kimi_wire_result(
+        wire_path,
+        0,
+        byte_offset=byte_offset,
+        first_line=_lines_before(wire_path, byte_offset) if byte_offset else 0,
+    )
     read = TranscriptRead(
         undecodable=wire.undecodable,
         replaced=wire.invalid_utf8,
         complete=wire.complete,
         os_error=wire.os_error,
+        earlier_history_omitted=bool(byte_offset),
     )
-    if wire.byte_limit_reached:
-        read.stop_early()
     mirrored = wire.items
     items = tuple(
         NewConversationItem(
@@ -2694,7 +2716,7 @@ def load_kimi_session(
         external_session_id=session_id,
         workspace=workspace or None,
         items=items,
-        later_history_omitted=read.stopped_early,
+        earlier_history_omitted=read.earlier_history_omitted,
     )
 
 
@@ -2920,12 +2942,12 @@ def load_local_session(
 
     Shared by ``omnigent import`` and the host's import handler. A history over
     :data:`IMPORT_MAX_ITEMS` keeps its first items (after any compaction trim
-    the harness loader applied). A Claude, Codex, Kiro or Kimi transcript is read
-    no further than :data:`IMPORT_READ_BUDGET_BYTES`, and one the budget stopped ends
-    with a notice that later history was left out. A Qwen or Pi transcript is read only
-    that far back from its end, and one whose current branch goes back further starts
-    with a notice that earlier history was left out. ``full_history`` keeps a large
-    Claude Code session whole; other harnesses ignore it.
+    the harness loader applied). A Claude or Codex transcript is read no further than
+    :data:`IMPORT_READ_BUDGET_BYTES`, and one the budget stopped ends with a notice that
+    later history was left out. A Qwen, Pi, Kiro or Kimi transcript is read only that
+    far back from its end, and one whose history goes back further starts with a notice
+    that earlier history was left out. ``full_history`` keeps a large Claude Code
+    session whole; other harnesses ignore it.
     """
     return _cap_session_items(
         _load_uncapped_local_session(source, session_id, full_history=full_history)
