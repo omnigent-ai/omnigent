@@ -457,6 +457,8 @@ export function useForkRunConfig({
     permission: false,
     mode: false,
   });
+  // A pick dropped because the destination changed, until the user picks again.
+  const [discardedPick, setDiscardedPick] = useState<string | null>(null);
   const changeModel = (v: string) => {
     const nextEfforts = nativeEffortOptions(
       targetHarness,
@@ -465,6 +467,7 @@ export function useForkRunConfig({
     );
     // Settle effort too, so a clone cannot inherit an effort the new model rejects.
     setTouched((t) => ({ ...t, model: true, effort: true }));
+    setDiscardedPick(null);
     setModel(v);
     setEffort(
       nextEfforts?.some((option) => option.value === selectedEffort)
@@ -491,6 +494,7 @@ export function useForkRunConfig({
   if (settingsOf !== settingsKey) {
     setSettingsOf(settingsKey);
     setTouched({ model: false, effort: false, permission: false, mode: false });
+    setDiscardedPick(null);
     setModel(seededModel);
     setPermission(seededPermission);
     setMode(seededModeValue);
@@ -499,11 +503,28 @@ export function useForkRunConfig({
   // A model picked from another destination's list, and the effort that goes
   // with it, starts over rather than naming a model this list may lack.
   const catalogKeyRef = useRef(modelCatalogKey);
+  const pickRef = useRef({ touched: false, model: MODEL_SELECT_DEFAULT });
+  useEffect(() => {
+    pickRef.current = { touched: touched.model, model };
+  }, [touched.model, model]);
   useEffect(() => {
     if (catalogKeyRef.current === modelCatalogKey) return;
     catalogKeyRef.current = modelCatalogKey;
+    const pick = pickRef.current;
+    setDiscardedPick(pick.touched && pick.model !== MODEL_SELECT_DEFAULT ? pick.model : null);
     setTouched((t) => ({ ...t, model: false, effort: false }));
   }, [modelCatalogKey]);
+  // Shown as Default, but a same-agent fork would otherwise copy the source's model: the
+  // pick from the last destination, or the source's own model, isn't offered by this host.
+  const catalogLacks = (id: string | null | undefined) =>
+    !modelsLoading && !!id && !modelOptions.some((m) => m.id === id);
+  const sourceModelOffHost =
+    !remembered &&
+    sameFamilyAsSource &&
+    (sourceSession?.hostId ?? null) !== selectedHostId &&
+    catalogLacks(sourceSession?.modelOverride);
+  const reseededToDefault =
+    model === MODEL_SELECT_DEFAULT && (catalogLacks(discardedPick) || sourceModelOffHost);
 
   // Re-seed whenever the seeding basis changes (agent switch, source load), but
   // never clobber a control the user already touched — a catalog refetch that
@@ -536,6 +557,8 @@ export function useForkRunConfig({
     const value: ForkRunConfigValue = {};
     if (showModel && (touched.model || reportAll)) {
       value.modelOverride = model === MODEL_SELECT_DEFAULT ? "default" : model;
+    } else if (showModel && reseededToDefault) {
+      value.modelOverride = "default";
     }
     if (touched.effort || (showEffort && reportAll)) {
       value.reasoningEffort = selectedEffort === EFFORT_SELECT_NONE ? "default" : selectedEffort;
@@ -572,6 +595,7 @@ export function useForkRunConfig({
     hasAgySkip,
     isCodex,
     model,
+    reseededToDefault,
     selectedEffort,
     permission,
     mode,

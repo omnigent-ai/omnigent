@@ -1302,9 +1302,8 @@ describe("ForkSessionDialog", () => {
       fireEvent.click(screen.getByRole("option", { name: "Grok 4.7" }));
       expect(screen.getByTestId("fork-session-config-model")).toHaveTextContent("Grok 4.7");
 
-      // host_2's Cursor catalog has no grok-4.7. Switching destination starts the
-      // model pick over, as for every model-picker harness, so the stale id never
-      // rides the fork.
+      // host_2's Cursor catalog has no grok-4.7, so the pick falls back to an
+      // explicit Default: neither the stale id nor the source model rides the fork.
       const hostTrigger = screen.getByTestId("fork-session-host-select");
       fireEvent.pointerDown(
         hostTrigger,
@@ -1328,8 +1327,52 @@ describe("ForkSessionDialog", () => {
         "conv_src",
         expect.objectContaining({
           agentId: "ag_cursor_native",
-          config: expect.not.objectContaining({ modelOverride: "grok-4.7" }),
+          config: { modelOverride: "default" },
         }),
+      );
+    });
+
+    it("names Default when the source's model isn't offered on the fork's host", async () => {
+      // A same-agent fork copies the source's model unless the request names one.
+      setAgents([...AVAILABLE_AGENTS, CURSOR_AGENT], "cursor-native");
+      useSessionMock.mockReturnValue({
+        session: { hostId: "host_1", modelOverride: "grok-4.7" },
+        isLoading: false,
+        error: null,
+      } as unknown as ReturnType<typeof useSession>);
+      setHosts([host(), host({ host_id: "host_2", name: "other-laptop" })]);
+      useHostModelOptionsMock.mockImplementation(
+        (hostId) =>
+          ({
+            data: hostId === "host_2" ? CURSOR_MODELS.slice(0, 1) : CURSOR_MODELS,
+            isLoading: false,
+            error: null,
+          }) as unknown as ReturnType<typeof useHostModelOptions>,
+      );
+      renderDialog(CURSOR_SOURCE);
+      expect(screen.getByTestId("fork-session-config-model")).toHaveTextContent("Grok 4.7");
+
+      const hostTrigger = screen.getByTestId("fork-session-host-select");
+      fireEvent.pointerDown(
+        hostTrigger,
+        new MouseEvent("pointerdown", { bubbles: true, button: 0 }),
+      );
+      fireEvent.click(hostTrigger);
+      fireEvent.click(screen.getByTestId("fork-session-host-option-host_2"));
+      await waitFor(() =>
+        expect(screen.getByTestId("fork-session-config-model")).toHaveTextContent("Default (Auto)"),
+      );
+
+      const input = await screen.findByTestId("workspace-path-input");
+      fireEvent.change(input, { target: { value: "~/git/omnigent" } });
+      fireEvent.keyDown(input, { key: "Enter" });
+      fireEvent.click(screen.getByTestId("mock-pick-workspace"));
+      fireEvent.click(screen.getByTestId("fork-session-submit"));
+
+      await waitFor(() => expect(forkSessionMock).toHaveBeenCalledTimes(1));
+      expect(forkSessionMock).toHaveBeenCalledWith(
+        "conv_src",
+        expect.objectContaining({ config: { modelOverride: "default" } }),
       );
     });
   });
