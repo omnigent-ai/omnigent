@@ -138,3 +138,12 @@ export interface EffectiveReader {
   hostId: string;
   readAt: number;
 }
+
+/**
+ * The host a session's answers come from now, and when it became that host: the browser time
+ * the call whose answer moved it was sent. A host's answer to a call sent before then is late.
+ */
+export interface SessionHost {
+  hostId: string;
+  movedAt: number;
+}

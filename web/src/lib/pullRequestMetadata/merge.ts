@@ -24,6 +24,8 @@ export interface ReadAnswer {
   validators?: readonly GroupValidators[];
   /** The user asked for it: only such an answer may replace `MERGED`. */
   refresh?: boolean;
+  /** When this tab sent the call it answers, on the browser's clock; see the session's host. */
+  sentAt?: number;
 }
 
 export function emptyEntry(key: CatalogKey, identity: Identity, now: number): CatalogEntry {
