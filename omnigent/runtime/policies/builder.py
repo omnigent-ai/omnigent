@@ -44,7 +44,7 @@ from omnigent.policies.schema import (
 from omnigent.policies.types import PolicyLLMClient
 from omnigent.runtime.credentials.databricks import resolve_databricks_workspace
 from omnigent.runtime.policies.engine import PolicyEngine
-from omnigent.session_level_cap import reject_level_cap_labels
+from omnigent.server_owned_labels import reject_policy_reserved_labels
 from omnigent.spec.types import (
     DEFAULT_ASK_TIMEOUT,
     AgentSpec,
@@ -1270,7 +1270,7 @@ def _seed_and_load_labels(
     :returns: Full post-seed snapshot of the conversation's
         labels.
     """
-    reject_level_cap_labels(label_defs)
+    reject_policy_reserved_labels(label_defs)
     if existing is None:
         existing = _load_existing_labels(conversation_id, conversation_store)
     to_seed = {

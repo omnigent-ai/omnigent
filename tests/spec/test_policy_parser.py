@@ -20,6 +20,8 @@ import pytest
 import yaml
 
 from omnigent.errors import OmnigentError
+from omnigent.server_owned_labels import CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY
+from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
 from omnigent.spec.parser import (
     _ConfigYamlLoader,
     _parse_condition,
@@ -735,11 +737,8 @@ policies:
     ]
 
 
+@pytest.mark.parametrize("key", [TURN_LEVEL_CAP_LABEL, CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY])
 @pytest.mark.parametrize("definition", ["1", {"initial": "1"}, {"values": ["1", "2"]}])
-def test_declarative_labels_cannot_declare_the_session_cap(definition: Any) -> None:
-    from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
-
-    key = TURN_LEVEL_CAP_LABEL
-
+def test_declarative_labels_cannot_declare_server_owned_labels(definition: Any, key: str) -> None:
     with pytest.raises(OmnigentError, match="server-internal"):
         _parse_guardrails({"labels": {key: definition}})
