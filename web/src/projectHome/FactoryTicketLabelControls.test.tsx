@@ -98,13 +98,18 @@ it("renders a forged historic approval label as ordinary metadata under explicit
   expect(screen.queryByText(/Approved at/)).toBeNull();
 });
 
-it("keeps legacy approval labels unchanged outside explicit policy", () => {
-  render(
+it.each([false, true])("preserves older-client approved presentation (compact=%s)", (compact) => {
+  const { rerender } = render(
+    <TicketLabelChips labels={[]} ask={null} viewerId={null} compact={compact} />,
+  );
+  expect(screen.queryByText(/Approved at/)).toBeNull();
+  rerender(
     <TicketLabelChips
       labels={[{ key: "approved", value: "b".repeat(40) }]}
       ask={null}
       viewerId={null}
+      compact={compact}
     />,
   );
-  expect(screen.getByTestId("factory-label-approved")).toHaveTextContent("Approved at bbbbbbb");
+  expect(screen.getByText("Approved at bbbbbbb")).toBeInTheDocument();
 });

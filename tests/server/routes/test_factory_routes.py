@@ -1023,6 +1023,10 @@ async def test_work_rules_settings_keep_authority_and_profile_history(
     project_url = f"/v1/projects/{project_id}"
     opened = await client.get(f"{project_url}/factory", headers=AS_ALICE)
     assert opened.headers["ETag"] == f'"{opened.json()["work_rules_fingerprint"]}"'
+    import hashlib
+
+    old_absent = hashlib.sha256(json.dumps(None, sort_keys=True).encode()).hexdigest()
+    assert opened.headers["ETag"] == f'"{old_absent}"'
     defaults = opened.json()["work_rules"]
     assert defaults == default_work_rules().document()
     config = (await client.get(project_url, headers=AS_ALICE)).json()["config"]
@@ -1034,12 +1038,14 @@ async def test_work_rules_settings_keep_authority_and_profile_history(
     saved = await client.patch(
         url,
         json={"work_rules": document},
-        headers={**AS_ALICE, "If-Match": opened.headers["ETag"]},
+        headers={**AS_ALICE, "If-Match": f'"{old_absent}"'},
     )
     assert saved.status_code == 200, saved.text
     rules = saved.json()["work_rules"]
     assert rules["kinds"][:-1] == kinds
     assert rules["kinds"][-1]["land"]["non_owner"] is None
+    old_saved = hashlib.sha256(json.dumps(rules, sort_keys=True).encode()).hexdigest()
+    assert saved.json()["work_rules_fingerprint"] == old_saved
     config["factory"]["work_rules"] = rules
     assert (await client.get(project_url, headers=AS_ALICE)).json()["config"] == config
     assert (await client.get(url.removesuffix("/settings"), headers=AS_BOB)).json()[

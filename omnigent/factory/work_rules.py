@@ -255,7 +255,11 @@ class ApprovalWorkRules(_Rule):
 
 
 def work_rules_fingerprint(settings: Mapping[str, Any]) -> str:
-    """Include absence and exact stored revision in the policy compare-and-set token."""
+    """Keep legacy validators stable and include explicit approval revisions."""
+    if not claims_approval_policy(settings):
+        return hashlib.sha256(
+            json.dumps(settings.get(WORK_RULES_SETTING), sort_keys=True).encode()
+        ).hexdigest()
     stored = (
         {WORK_RULES_SETTING: settings[WORK_RULES_SETTING]}
         if WORK_RULES_SETTING in settings

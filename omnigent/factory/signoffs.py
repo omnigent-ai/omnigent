@@ -152,8 +152,7 @@ def given_sign_offs(
         )
     from omnigent.factory.project_settings import factory_settings
 
-    if isinstance(project_work_rules(factory_settings(caller.project.config)), ApprovalWorkRules):
-        return []
+    # Older clients still present these reserved labels as trusted sign-offs.
     for key in given:
         if key in MANAGER_SIGN_OFFS:
             if not person:
@@ -169,6 +168,8 @@ def given_sign_offs(
                 f"{key} must be the full 40-character lowercase commit SHA",
                 code=ErrorCode.INVALID_INPUT,
             )
+    if isinstance(project_work_rules(factory_settings(caller.project.config)), ApprovalWorkRules):
+        return []
     return given
 
 

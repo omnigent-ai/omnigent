@@ -351,6 +351,47 @@ def test_access_removal_survives_a_damaged_approval_policy(
     )
 
 
+def test_converted_policy_preserves_legacy_label_authority_for_older_clients(
+    board: tuple[FactoryRuntime, str],
+    db_uri: str,
+) -> None:
+    from omnigent.errors import ErrorCode
+    from omnigent.factory.approval_actions import ticket_approval_action
+
+    _explicit_approval_policy(board)
+    factory, project = board
+    owner, editor = _caller(board, OWNER), _caller(board, EDITOR)
+    worker = identities.create_identity(factory, owner, name="Worker")["id"]
+    agent = _caller(board, OWNER, _working_as(db_uri, project, worker))
+    ticket = tickets.create_ticket(factory, editor, title="Non-Git review")["id"]
+    before = factory.tickets.get_ticket(project, ticket)
+    existing = factory.tickets.list_tickets(project).items
+    labels = [{"key": "approved", "value": "a" * 40}]
+    for caller in (editor, agent):
+        with pytest.raises(OmnigentError) as refused:
+            tickets.create_ticket(factory, caller, title="Forged approval", labels=labels)
+        assert refused.value.code == ErrorCode.FORBIDDEN
+        with pytest.raises(OmnigentError) as refused:
+            tickets.update_ticket(factory, caller, ticket, add_labels=labels)
+        assert refused.value.code == ErrorCode.FORBIDDEN
+        assert factory.tickets.get_ticket(project, ticket) == before
+        assert factory.tickets.list_tickets(project).items == existing
+    with pytest.raises(OmnigentError) as refused:
+        tickets.update_ticket(
+            factory, owner, ticket, add_labels=[{"key": "approved", "value": "not-a-sha"}]
+        )
+    assert refused.value.code == ErrorCode.INVALID_INPUT
+    assert factory.tickets.get_ticket(project, ticket) == before
+    tickets.update_ticket(factory, owner, ticket, add_labels=labels)
+    assert factory.tickets.get_ticket(project, ticket).labels == labels
+    view = ticket_approval_action(factory, editor, ticket)
+    assert not view["satisfied"]
+    granted = ticket_approval_action(
+        factory, editor, ticket, action="approve", key="legal-review", snapshot=view["snapshot"]
+    )
+    assert granted["satisfied"]
+
+
 def test_explicit_sign_off_journey(board: tuple[FactoryRuntime, str]) -> None:
     """Snapshot signing preserves existing authority, ask semantics and human audit attribution."""
     from omnigent.errors import ErrorCode
