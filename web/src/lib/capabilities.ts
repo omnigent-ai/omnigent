@@ -73,6 +73,8 @@ export type FeatureKey =
   | "workspace_content_search"
   | "grid_sessions_display_ui"
   | "automations_v2"
+  // Automations can run on Omnigent session and ticket events (`trigger_config`).
+  | "session_triggers"
   | "automation_run_history_chart"
   | "splittable_terminal_view_ui"
   | "sidebar_owner_filter_all_default"
@@ -329,11 +331,6 @@ export interface ServerInfo {
    * the prompt that runs the workflow; older servers reject them.
    */
   scheduled_task_workflow_id?: boolean;
-  /**
-   * Scheduled tasks accept a `trigger_config` that runs them on Omnigent session and
-   * ticket events instead of a schedule; older servers, or ones with the feature off, reject it.
-   */
-  scheduled_task_session_triggers?: boolean;
   /**
    * True when a session create (and so ``sys_session_create``) accepts
    * ``permission_mode``. Older servers ignore the field, so trigger templates
@@ -685,7 +682,6 @@ export const FALLBACK_SERVER_INFO: ServerInfo = {
   session_create_workflow_id: false,
   scheduled_task_mcp_services: false,
   scheduled_task_workflow_id: false,
-  scheduled_task_session_triggers: false,
   scheduled_task_source_sessions: false,
   scheduled_task_subhour: false,
   scheduled_task_subhour_new_sandbox: false,
@@ -966,7 +962,6 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         session_create_workflow_id: data.session_create_workflow_id === true,
         scheduled_task_mcp_services: data.scheduled_task_mcp_services === true,
         scheduled_task_workflow_id: data.scheduled_task_workflow_id === true,
-        scheduled_task_session_triggers: data.scheduled_task_session_triggers === true,
         scheduled_task_source_sessions: data.scheduled_task_source_sessions === true,
         scheduled_task_subhour: data.scheduled_task_subhour === true,
         scheduled_task_subhour_new_sandbox: data.scheduled_task_subhour_new_sandbox === true,

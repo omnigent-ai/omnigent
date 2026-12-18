@@ -255,7 +255,7 @@ export interface CreateScheduledTaskInput {
   workflowDetails?: string;
   /** Required unless `triggerConfig` runs the task on events, for which the server sets one. */
   rrule?: string;
-  /** Runs the task on Omnigent events, on a server that advertises `scheduled_task_session_triggers`. */
+  /** Runs the task on Omnigent events, on a server with the `session_triggers` feature on. */
   triggerConfig?: OmnigentEventTriggerConfig;
   agentId: string;
   timezone?: string;

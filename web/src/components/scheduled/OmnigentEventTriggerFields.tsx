@@ -5,6 +5,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/scheduled/Label";
 import {
   keptOmnigentEventFilters,
+  keptOmnigentEvents,
   OMNIGENT_EVENT_LABELS,
   OMNIGENT_SESSION_EVENTS,
   OMNIGENT_TICKET_EVENTS,
@@ -68,6 +69,7 @@ export function OmnigentEventTriggerFields({
   onChange: (config: OmnigentEventTriggerConfig) => void;
 }) {
   const kept = keptOmnigentEventFilters(config);
+  const keptEvents = keptOmnigentEvents(config);
   return (
     <div className="flex flex-col gap-4" data-testid="task-event-trigger-fields">
       <p className="text-ui text-muted-foreground">
@@ -118,6 +120,12 @@ export function OmnigentEventTriggerFields({
           Also run on this automation&apos;s own sessions
         </label>
       </div>
+      {keptEvents.length > 0 && (
+        <p className="text-ui text-muted-foreground" data-testid="task-event-kept-events">
+          Also runs on {keptEvents.join(", ")}, which this page doesn&apos;t list. Saving keeps
+          them.
+        </p>
+      )}
       {kept.length > 0 && (
         <p className="text-ui text-muted-foreground" data-testid="task-event-kept-filters">
           Also filtered by {kept.join(", ")}, set outside this form. Saving keeps them.

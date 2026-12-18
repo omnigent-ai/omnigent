@@ -1,25 +1,31 @@
+// Guards how the automations form reads, saves and describes an Omnigent event trigger.
 import { describe, expect, it } from "vitest";
 import {
   describeOmnigentEventTrigger,
   keptOmnigentEventFilters,
+  keptOmnigentEvents,
   normalizeOmnigentEventTrigger,
   omnigentEventTriggerFromWire,
   sameOmnigentEventTrigger,
 } from "./omnigentEventTriggers";
 
 describe("omnigent event triggers", () => {
-  it("drops events this client doesn't know and keeps other filters", () => {
+  it("keeps events this client doesn't offer, and other filters, through a save", () => {
     const config = omnigentEventTriggerFromWire({
       provider: "omnigent",
-      events: ["turn.failed", "turn.someday"],
+      events: ["turn.someday", "turn.failed"],
       labels: { team: "a" },
-    });
-    expect(config).toEqual({
+    })!;
+    expect(keptOmnigentEventFilters(config)).toEqual(["labels"]);
+    expect(keptOmnigentEvents(config)).toEqual(["turn.someday"]);
+    expect(
+      normalizeOmnigentEventTrigger({ ...config, events: [...config.events, "turn.completed"] }),
+    ).toEqual({
       provider: "omnigent",
-      events: ["turn.failed"],
+      events: ["turn.completed", "turn.failed", "turn.someday"],
       labels: { team: "a" },
     });
-    expect(keptOmnigentEventFilters(config!)).toEqual(["labels"]);
+    expect(describeOmnigentEventTrigger(config)).toBe("Runs on Turn failed, turn.someday");
     expect(omnigentEventTriggerFromWire(null)).toBeNull();
     expect(omnigentEventTriggerFromWire({ provider: "omnigent" })).toBeNull();
   });
@@ -38,6 +44,12 @@ describe("omnigent event triggers", () => {
       events: ["turn.completed", "ticket.ask"],
       project_ids: ["p1"],
     });
+    expect(
+      describeOmnigentEventTrigger({
+        provider: "omnigent",
+        events: ["ticket.ask", "turn.completed", "turn.failed", "input.requested"],
+      }),
+    ).toBe("Runs on Turn completed, Turn failed +2 more");
   });
 
   it("compares triggers as saved, whatever their key or event order", () => {
@@ -53,20 +65,5 @@ describe("omnigent event triggers", () => {
         { provider: "omnigent", events: ["turn.failed"] },
       ),
     ).toBe(false);
-  });
-
-  it("names up to two events and counts the rest", () => {
-    expect(
-      describeOmnigentEventTrigger({
-        provider: "omnigent",
-        events: ["turn.failed", "turn.completed"],
-      }),
-    ).toBe("Runs on Turn completed, Turn failed");
-    expect(
-      describeOmnigentEventTrigger({
-        provider: "omnigent",
-        events: ["turn.completed", "turn.failed", "input.requested", "ticket.ask"],
-      }),
-    ).toBe("Runs on Turn completed, Turn failed +2 more");
   });
 });

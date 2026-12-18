@@ -4660,7 +4660,9 @@ describe("automation trigger type", () => {
   });
 
   describe("Omnigent events", () => {
-    const events = { scheduled_task_session_triggers: true };
+    const events = {
+      features: { automations_v2: true, session_orchestration: true, session_triggers: true },
+    };
 
     async function triggerTypeOptions() {
       fireEvent.keyDown(screen.getByTestId("task-trigger-type"), { key: "Enter" });
@@ -4704,6 +4706,27 @@ describe("automation trigger type", () => {
       });
       expect(input.rrule).toBeUndefined();
       expect(input).not.toHaveProperty("templateId");
+    });
+
+    it("continues one session on a sandbox, where a new session per run can't be saved", async () => {
+      render(dialog({}, { ...events, managed_sandboxes_enabled: true }));
+      expect(screen.getByTestId("task-host-trigger")).toHaveTextContent("Sandbox");
+      await choose("Omnigent events");
+      type("task-name-input", "Watch my turns");
+      type("task-prompt-input", "Summarize what happened.");
+      fireEvent.click(screen.getByTestId("task-event-turn-failed"));
+      const submit = screen.getByTestId("create-scheduled-task-submit");
+      expect(submit).toBeEnabled();
+      openAutomationSection("Controls");
+      fireEvent.keyDown(screen.getByTestId("task-session-mode-trigger"), { key: "Enter" });
+      fireEvent.click(screen.getByRole("menuitemradio", { name: "New session each run" }));
+      expect(submit).toBeDisabled();
+      await userEvent.hover(screen.getByRole("group", { name: "Create" }));
+      await waitFor(() =>
+        expect(screen.getByRole("tooltip")).toHaveTextContent(
+          "On a sandbox, an event trigger continues one session.",
+        ),
+      );
     });
 
     const eventTask = scheduledTask({

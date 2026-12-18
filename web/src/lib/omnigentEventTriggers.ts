@@ -54,7 +54,8 @@ export const UNMUTABLE_OMNIGENT_EVENTS: ReadonlySet<OmnigentEventType> = new Set
  */
 export interface OmnigentEventTriggerConfig {
   provider: "omnigent";
-  events: OmnigentEventType[];
+  // May hold events a newer server added, which the form keeps without offering them.
+  events: string[];
   title_contains?: string;
   include_own_sessions?: boolean;
   [filter: string]: unknown;
@@ -63,7 +64,7 @@ export interface OmnigentEventTriggerConfig {
 // Filters the form shows; the others are listed as kept.
 const FORM_KEYS = new Set(["provider", "events", "title_contains", "include_own_sessions"]);
 
-const KNOWN_EVENTS: ReadonlySet<string> = new Set(Object.keys(OMNIGENT_EVENT_LABELS));
+const EVENT_ORDER: readonly string[] = [...OMNIGENT_SESSION_EVENTS, ...OMNIGENT_TICKET_EVENTS];
 
 export function emptyOmnigentEventTrigger(): OmnigentEventTriggerConfig {
   return { provider: "omnigent", events: [] };
@@ -77,9 +78,7 @@ export function omnigentEventTriggerFromWire(value: unknown): OmnigentEventTrigg
   return {
     ...config,
     provider: "omnigent",
-    events: config.events.filter((event): event is OmnigentEventType =>
-      KNOWN_EVENTS.has(event as string),
-    ),
+    events: config.events.filter((event): event is string => typeof event === "string"),
   };
 }
 
@@ -90,17 +89,24 @@ export function keptOmnigentEventFilters(config: OmnigentEventTriggerConfig): st
     .sort();
 }
 
-/** The config to save: events in list order, and no empty title filter. */
+/** Saved events this client doesn't offer, e.g. ones a newer server added; saving keeps them. */
+export function keptOmnigentEvents(config: OmnigentEventTriggerConfig): string[] {
+  return config.events.filter((event) => !EVENT_ORDER.includes(event));
+}
+
+/** The config to save: offered events in list order, then any others, and no empty title filter. */
 export function normalizeOmnigentEventTrigger(
   config: OmnigentEventTriggerConfig,
 ): OmnigentEventTriggerConfig {
-  const order = [...OMNIGENT_SESSION_EVENTS, ...OMNIGENT_TICKET_EVENTS] as OmnigentEventType[];
   const { title_contains: title, include_own_sessions: includeOwn, ...rest } = config;
   const trimmedTitle = title?.trim() ?? "";
   return {
     ...rest,
     provider: "omnigent",
-    events: order.filter((event) => config.events.includes(event)),
+    events: [
+      ...EVENT_ORDER.filter((event) => config.events.includes(event)),
+      ...[...new Set(keptOmnigentEvents(config))].sort(),
+    ],
     ...(trimmedTitle !== "" ? { title_contains: trimmedTitle } : {}),
     ...(includeOwn ? { include_own_sessions: true } : {}),
   };
@@ -124,7 +130,7 @@ export function sameOmnigentEventTrigger(
 /** One line for the automation's list row and page, e.g. "Runs on Turn completed, Turn failed". */
 export function describeOmnigentEventTrigger(config: OmnigentEventTriggerConfig): string {
   const labels = normalizeOmnigentEventTrigger(config).events.map(
-    (event) => OMNIGENT_EVENT_LABELS[event],
+    (event) => OMNIGENT_EVENT_LABELS[event as OmnigentEventType] ?? event,
   );
   if (labels.length === 0) return "Runs on Omnigent events";
   const shown = labels.slice(0, 2).join(", ");

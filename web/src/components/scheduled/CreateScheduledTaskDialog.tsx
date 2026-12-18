@@ -409,8 +409,8 @@ function ScheduledTaskDialogContent({
   );
   const triggersSupported =
     sessionModesSupported && isFeatureEnabled(info, "session_orchestration");
-  const eventTriggersSupported =
-    info !== "loading" && info.scheduled_task_session_triggers === true;
+  // The feature that gates the server's event triggers.
+  const eventTriggersSupported = isFeatureEnabled(info, "session_triggers");
   // Provider-named label for the sandbox host option (e.g. "Modal Sandbox"),
   // falling back to the generic "New Sandbox" — same helper the New Chat picker uses.
   const sandboxLabel = sandboxOptionLabel(info !== "loading" ? info.sandbox_provider : null);
