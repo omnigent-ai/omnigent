@@ -30,6 +30,8 @@ export function ConversationBreadcrumb({
   projectName,
   projectIcon,
   projectLinkTo,
+  projectLucideIcon,
+  projectColor,
   projectTag,
   titleSlot,
   titleLinkTo,
@@ -53,6 +55,10 @@ export function ConversationBreadcrumb({
   projectIcon?: string | null;
   /** Project home for an authorized Factory role session. */
   projectLinkTo?: string;
+  /** The filed project's lucide icon name, or `null`/absent for the folder glyph. */
+  projectLucideIcon?: string | null;
+  /** The filed project's palette color, or `null`/absent for a muted folder. */
+  projectColor?: string | null;
   /**
    * Leading folder segment. When set (the desktop title shortcut), it replaces
    * the static folder icon with an interactive "Move to…" trigger and self-gates
@@ -127,19 +133,31 @@ export function ConversationBreadcrumb({
                       aria-label={`Project: ${projectName}`}
                       className="breadcrumb-folder flex min-w-0 items-center gap-1.5 rounded-sm text-muted-foreground hover:text-foreground hover:underline focus-visible:outline-2 focus-visible:outline-ring"
                     >
-                      <ProjectRowIcon icon={projectIcon} className="size-4 shrink-0 text-[16px]" />
+                      <ProjectRowIcon
+                        icon={projectIcon}
+                        lucideIcon={projectLucideIcon}
+                        color={projectColor}
+                        className="size-4 shrink-0 text-[16px]"
+                      />
                       <span className="max-w-48 truncate">{projectName}</span>
                     </Link>
                   ) : (
                     <span
                       className={cn(
                         "breadcrumb-folder flex items-center text-muted-foreground hover:opacity-100",
-                        projectIcon ? "opacity-100" : "opacity-40",
+                        // A full-color emoji or colored folder reads as washed-out
+                        // when faded, so only dim the muted folder fallback.
+                        projectIcon || projectColor ? "opacity-100" : "opacity-40",
                       )}
                       aria-label={`Project: ${projectName}`}
                     >
                       <span className="flex size-6 shrink-0 items-center justify-center">
-                        <ProjectRowIcon icon={projectIcon} className="size-4 text-[16px]" />
+                        <ProjectRowIcon
+                          icon={projectIcon}
+                          lucideIcon={projectLucideIcon}
+                          color={projectColor}
+                          className="size-4 text-[16px]"
+                        />
                       </span>
                     </span>
                   )}
@@ -148,7 +166,12 @@ export function ConversationBreadcrumb({
                   <div>
                     <span className="font-semibold text-ui">{conversationTitle}</span>
                     <div className="flex gap-1 text-muted-foreground">
-                      <ProjectRowIcon icon={projectIcon} className="size-4 text-[16px]" />
+                      <ProjectRowIcon
+                        icon={projectIcon}
+                        lucideIcon={projectLucideIcon}
+                        color={projectColor}
+                        className="size-4 text-[16px]"
+                      />
                       {projectName}
                     </div>
                   </div>
