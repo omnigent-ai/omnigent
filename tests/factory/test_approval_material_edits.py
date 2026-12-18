@@ -6,6 +6,7 @@ from omnigent.errors import OmnigentError
 from omnigent.factory import tickets
 from omnigent.factory.approval_actions import ticket_approval_action
 from omnigent.factory.runtime import FactoryRuntime
+from tests._helpers.statements import recorded_statements
 from tests.factory.test_signoffs import (
     EDITOR,
     OWNER,
@@ -19,29 +20,49 @@ from tests.factory.test_signoffs import (
 
 def test_ticket_edit_restore_never_revives_acceptance_and_comments_preserve_it(
     board: tuple[FactoryRuntime, str],
+    db_uri: str,
 ) -> None:
     _explicit_approval_policy(board)
     factory, project = board
     owner, editor = _caller(board, OWNER), _caller(board, EDITOR)
-    ticket = tickets.create_ticket(factory, owner, title="Original", description="Plan")["id"]
+    ticket = tickets.create_ticket(
+        factory,
+        owner,
+        title="Original",
+        description="Plan",
+        labels=[{"key": "kind", "value": "docs"}],
+    )["id"]
     view = ticket_approval_action(factory, editor, ticket)
     granted = ticket_approval_action(
         factory, editor, ticket, action="approve", key="legal-review", snapshot=view["snapshot"]
     )
     assert granted["satisfied"]
     before = factory.tickets.list_events_of_kind(project, ticket, "approval_state").items
-    tickets.update_ticket(factory, owner, ticket, comment="A conversational update")
+    with recorded_statements(db_uri) as comment_reads:
+        tickets.update_ticket(factory, owner, ticket, comment="A conversational update")
+    assert sum("FROM projects" in sql for sql in comment_reads) == 1
     assert ticket_approval_action(factory, editor, ticket)["satisfied"]
     assert factory.tickets.list_events_of_kind(project, ticket, "approval_state").items == before
-    tickets.update_ticket(factory, owner, ticket, title="Changed")
+    with recorded_statements(db_uri) as edit_reads:
+        tickets.update_ticket(factory, owner, ticket, title="Changed")
+    assert sum("FROM projects" in sql for sql in edit_reads) == 1
     assert ticket_approval_action(factory, editor, ticket)["requirements"][0]["status"] == "stale"
-    tickets.update_ticket(factory, owner, ticket, title="Original")
+    with recorded_statements(db_uri) as restore_reads:
+        tickets.update_ticket(factory, owner, ticket, title="Original")
+    assert sum("FROM projects" in sql for sql in restore_reads) == 1
     restored = ticket_approval_action(factory, editor, ticket)
     assert not restored["satisfied"]
     assert restored["requirements"][0]["status"] == "stale"
     events = factory.tickets.list_events_of_kind(project, ticket, "approval_state").items
     assert len(events) == len(before) + 2
     assert events[0].payload["state"]["context_generation"] == 3
+    current_ticket = factory.tickets.get_ticket(project, ticket)
+    assert [
+        item.id
+        for item in factory.tickets.list_tickets(
+            project, stage_id=current_ticket.stage_id, kind="docs"
+        ).items
+    ] == [ticket]
 
 
 def test_explicit_policy_questions_route_to_named_people_independently_of_grants(
@@ -137,9 +158,14 @@ def test_legacy_label_edits_keep_only_mains_existing_project_locks(
 
     from tests.factory.test_ticket_contracts import queries
 
-    factory, _project = board
+    factory, project = board
     owner = _caller(board, OWNER)
-    ticket = tickets.create_ticket(factory, owner, title="Legacy label edit")["id"]
+    ticket = tickets.create_ticket(
+        factory,
+        owner,
+        title="Legacy label edit",
+        labels=[{"key": "kind", "value": "feature"}],
+    )["id"]
     monkeypatch.setattr(factory, "_approval_policies_enabled", lambda: enabled)
     with queries(factory.tickets) as statements:
         changed = tickets.update_ticket(
@@ -150,6 +176,7 @@ def test_legacy_label_edits_keep_only_mains_existing_project_locks(
             stage_id="in_progress" if move_stage else None,
         )
     compiled = [statement.compile(dialect=postgresql.dialect()) for statement in statements]
+    assert sum("FROM projects" in str(statement) for statement in compiled) == 1
     project_locks = [
         str(statement)
         for statement in compiled
@@ -164,6 +191,12 @@ def test_legacy_label_edits_keep_only_mains_existing_project_locks(
         for statement in compiled
     )
     assert {"key": "note", "value": "progress"} in changed["labels"]
+    assert [
+        item.id
+        for item in factory.tickets.list_tickets(
+            project, stage_id=changed["stage_id"], kind="feature"
+        ).items
+    ] == [ticket]
 
 
 def test_plain_store_material_drift_requires_fresh_approval_without_wedging_updates(

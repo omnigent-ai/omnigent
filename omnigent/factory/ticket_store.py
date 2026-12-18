@@ -2058,7 +2058,9 @@ class SqlAlchemyProjectTicketStore:
             if events and change.latest_update is not None:
                 row.latest_update = change.latest_update
             if changed or events:
-                _keep_filter_columns(session, row)
+                _keep_filter_columns(
+                    session, row, project_config=project.config if project is not None else None
+                )
             flush_envelope_rows(session)
             return _ticket(row), [_event(event, self._session_ids) for event in events]
 
@@ -3424,7 +3426,12 @@ def _cell(stmt: Any, project_id: str, lane: TicketFilter, stage_id: str) -> Any:
     )
 
 
-def _keep_filter_columns(session: Session, row: SqlProjectTicket) -> None:
+def _keep_filter_columns(
+    session: Session,
+    row: SqlProjectTicket,
+    *,
+    project_config: Mapping[str, Any] | None = None,
+) -> None:
     """Derive filter values from current sources, preserving every encrypted label."""
     # Import locally: assignee encoding also uses this store's id parser.
     from omnigent.factory.assignees import assigned_identity
@@ -3434,8 +3441,8 @@ def _keep_filter_columns(session: Session, row: SqlProjectTicket) -> None:
         row.owner_id = owner_filter_id(row.requested_by)
     row.assignee_id = assigned_identity(labels.get("assignee"))
     kind = labels.get("kind")
-    config: dict[str, Any] = {}
-    if kind:
+    config: Mapping[str, Any] = project_config if project_config is not None else {}
+    if kind and project_config is None:
         with session.no_autoflush:
             project = session.get(
                 SqlProject,
