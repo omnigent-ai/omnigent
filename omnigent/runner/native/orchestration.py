@@ -3283,6 +3283,30 @@ async def _auto_create_pi_terminal(
         session_dir=session_dir,
         external_session_id=resume_session_id,
     )
+    if harness == "omp-native":
+        # omp protocol deltas (the pi RPC bridge is otherwise identical):
+        #
+        # - ``--auto-approve`` when the resolved omp advertises it. A
+        #   runner-owned session has no TTY to answer omp's internal
+        #   tool-approval prompts; ``--no-ui`` only covers extension
+        #   dialogs. Feature-detected because omp errors hard on unknown
+        #   flags, and it fails open so an older omp keeps working.
+        #   Omnigent stays the approval authority (bridged tools are
+        #   gated server-side).
+        # - skills translation: the spec's ``skills_filter`` maps onto
+        #   omp's ``--no-skills`` / ``--skills=a,b`` knobs.
+        from omnigent.harnesses.omp_native.main import (
+            omp_skills_args,
+            omp_supports_auto_approve,
+        )
+
+        if omp_supports_auto_approve(pi_command):
+            pi_args.append("--auto-approve")
+        pi_args.extend(
+            omp_skills_args(
+                getattr(pi_spec, "skills_filter", "all") if pi_spec is not None else "all"
+            )
+        )
     pi_args.extend(provider_args)
     from omnigent.harnesses.pi_native.auth_command import AUTH_DIR_ENV, refresh_model_auth
 
