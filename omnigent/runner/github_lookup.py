@@ -1,7 +1,11 @@
 """Reading pull requests by URL, beyond the ones a session links, for its owner's lists.
 
-Each read runs as gh's active account on the URL's host, never the account saved for a
-repository, since a URL may name any repository. The host must be one the user set up
+A read for a list or a chat link runs as gh's active account on the URL's host, never the
+account saved for a repository, since a URL may name any repository. A revalidation by the
+web's pull request metadata client (``pull_request_revalidate``) instead reads each URL as
+the account its repository is read as everywhere else: the account saved for that
+repository, else the active one. Its answers are recorded per login and replace those of a
+full read, so they must come from the same account. The host must be one the user set up
 for GitHub, checked without running ``gh``: with an enterprise token in the environment,
 ``gh`` treats every host as signed in and would send that token to any host a URL names.
 
@@ -17,17 +21,11 @@ import time
 from typing import Any
 
 from omnigent.runner import github_resource as github
+from omnigent.runner.pull_request_ci import GRAPHQL_STATES
 from omnigent.runner.pull_request_errors import InvalidPullRequestInput, PullRequestError
 from omnigent.runner.session_prs import PullRequestRef
 
 MAX_PULL_REQUEST_URLS = 50
-_CI_ROLLUPS = {
-    "SUCCESS": "passing",
-    "FAILURE": "failing",
-    "ERROR": "failing",
-    "PENDING": "pending",
-    "EXPECTED": "pending",
-}
 _NOT_A_PULL_REQUEST = "Expected a GitHub pull request URL"
 _UNREADABLE = "GitHub couldn't read these pull requests. Try again."
 _NOT_FOUND = "GitHub has no such pull request, or this account can't see it."
@@ -46,13 +44,21 @@ def _reference(pr_url: str) -> PullRequestRef:
     return reference
 
 
-def _query(root: str, host: str, query: str, variables: dict[str, Any]) -> dict[str, Any]:
-    """One read-only GraphQL query on ``host`` as gh's active account, keeping partial data."""
-    with github._gh_deadline_scope(time.monotonic() + github._PR_EDIT_REQUEST_SECONDS):
+def _query(
+    root: str, host: str, query: str, variables: dict[str, Any], *, token: str | None = None
+) -> dict[str, Any]:
+    """One read-only GraphQL query on ``host``, keeping partial data.
+
+    :param token: The account to read as; by default gh's active one.
+    """
+    deadline = time.monotonic() + github._PR_EDIT_REQUEST_SECONDS
+    if (outer := github._gh_deadline.get()) is not None:
+        deadline = min(deadline, outer)
+    with github._gh_deadline_scope(deadline):
         _, output, _ = github._pr_json_write(
             root,
             host=["--hostname", host],
-            token=None,
+            token=token,
             method="POST",
             endpoint="graphql",
             fields={"query": query, "variables": variables},
@@ -112,9 +118,65 @@ def _stats_entry(reference: PullRequestRef, node: dict[str, Any]) -> dict[str, A
         "base_sha": node.get("baseRefOid"),
         "state": node.get("state"),
         "is_draft": node.get("isDraft") is True,
-        "ci": _CI_ROLLUPS.get(str(rollup.get("state"))) if isinstance(rollup, dict) else None,
+        "ci": GRAPHQL_STATES.get(str(rollup.get("state"))) if isinstance(rollup, dict) else None,
         "ci_head_sha": commit.get("oid"),
     }
+
+
+def list_references(pr_urls: list[str]) -> list[PullRequestRef]:
+    """A list read's pull requests, once each, refused before any ``gh`` call.
+
+    :raises InvalidPullRequestInput: For no URLs, too many, one that isn't a GitHub pull
+        request, or URLs on more than one host.
+    :raises PullRequestError: For a host the user never set up.
+    """
+    if not 1 <= len(pr_urls) <= MAX_PULL_REQUEST_URLS:
+        raise InvalidPullRequestInput(f"Ask for 1 to {MAX_PULL_REQUEST_URLS} pull requests")
+    parsed: list[PullRequestRef] = []
+    for url in pr_urls:
+        try:
+            parsed.append(PullRequestRef.from_url(url))
+        except ValueError as exc:
+            raise InvalidPullRequestInput(_NOT_A_PULL_REQUEST) from exc
+    if len({reference.host for reference in parsed}) != 1:
+        raise InvalidPullRequestInput("Ask for one code host's pull requests at a time")
+    return list({reference.url: _reference(reference.url) for reference in parsed}.values())
+
+
+_CI_FIELDS = "commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } }"
+
+
+def ci_rollups(
+    root: str, references: list[PullRequestRef], *, token: str | None
+) -> dict[str, tuple[str | None, str | None]]:
+    """Each pull request's GraphQL CI state and the head it's for, in one query on one host.
+
+    :param references: Pull requests on one host.
+    :param token: The account to read as.
+    :returns: By URL, ``(state, head)``; a pull request GitHub didn't answer for is left out.
+    :raises PullRequestError: When GitHub's answer can't be read.
+    """
+    declared: list[str] = []
+    parts: list[str] = []
+    variables: dict[str, Any] = {}
+    for index, reference in enumerate(references):
+        owner, name = reference.repository.split("/", 1)
+        declared.append(f"$o{index}: String!, $n{index}: String!, $k{index}: Int!")
+        parts.append(
+            f"p{index}: repository(owner: $o{index}, name: $n{index}) "
+            f"{{ pullRequest(number: $k{index}) {{ {_CI_FIELDS} }} }}"
+        )
+        variables |= {f"o{index}": owner, f"n{index}": name, f"k{index}": reference.number}
+    query = f"query({', '.join(declared)}) {{ {' '.join(parts)} }}"
+    data = _query(root, references[0].host, query, variables, token=token)
+    rollups: dict[str, tuple[str | None, str | None]] = {}
+    for index, reference in enumerate(references):
+        repository = data.get(f"p{index}")
+        node = repository.get("pullRequest") if isinstance(repository, dict) else None
+        if isinstance(node, dict):
+            entry = _stats_entry(reference, node)
+            rollups[reference.url] = (entry["ci"], entry["ci_head_sha"])
+    return rollups
 
 
 def pull_request_list_stats(root: str, *, pr_urls: list[str]) -> dict[str, Any]:
@@ -129,17 +191,7 @@ def pull_request_list_stats(root: str, *, pr_urls: list[str]) -> dict[str, Any]:
     :raises PullRequestError: For a host the user never set up, before any ``gh`` call,
         or when GitHub's answer can't be read.
     """
-    if not 1 <= len(pr_urls) <= MAX_PULL_REQUEST_URLS:
-        raise InvalidPullRequestInput(f"Ask for 1 to {MAX_PULL_REQUEST_URLS} pull requests")
-    parsed: list[PullRequestRef] = []
-    for url in pr_urls:
-        try:
-            parsed.append(PullRequestRef.from_url(url))
-        except ValueError as exc:
-            raise InvalidPullRequestInput(_NOT_A_PULL_REQUEST) from exc
-    if len({reference.host for reference in parsed}) != 1:
-        raise InvalidPullRequestInput("Ask for one code host's pull requests at a time")
-    references = list({reference.url: _reference(reference.url) for reference in parsed}.values())
+    references = list_references(pr_urls)
     declared: list[str] = []
     parts: list[str] = []
     variables: dict[str, Any] = {}
