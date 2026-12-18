@@ -50,15 +50,12 @@ def factory_default_launch_args(
 
     # A known mode can intentionally produce no inherited flags (plan, default).
     mode = source_permission_mode(source)
-    if mode is None:
+    if mode is None or mode in AUTOMATIC_REVIEW_PERMISSION_MODES.values():
         return automatic_review_launch_args(harness)
     if harness == "codex-native":
         # Without flags Codex roles select auto and uploaded workers select bypass.
         role = role_requires_approval(source.labels)
-        if mode in AUTOMATIC_REVIEW_PERMISSION_MODES.values():
-            if headless and not role:
-                return automatic_review_launch_args(harness)
-        elif role or headless:
+        if role or headless:
             return manual_review_launch_args(harness)
     return None
 

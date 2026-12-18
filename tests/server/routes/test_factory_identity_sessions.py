@@ -3198,6 +3198,7 @@ def _agent_in(
     agent_id: str = IDENTITY_AGENT_ID,
     launch_args: list[str] | None = None,
     parent_session_id: str | None = None,
+    sub_agent_name: str | None = None,
 ) -> dict[str, str]:
     """Headers of a verified request from Alice's agent session filed in *project_id*.
 
@@ -3215,6 +3216,7 @@ def _agent_in(
         workspace="/work/agent" if host_id else None,
         terminal_launch_args=launch_args,
         parent_conversation_id=parent_session_id,
+        sub_agent_name=sub_agent_name,
     )
     permissions = SqlAlchemyPermissionStore(db_uri)
     permissions.ensure_user(ALICE)
@@ -5015,6 +5017,9 @@ async def test_factory_agent_interprets_profile_arguments_for_the_targets_harnes
         ("same-name", "json"),
         ("claude-auto", "bundle"),
         ("claude-auto", "named"),
+        ("role-auto", "json"),
+        ("auto", "named"),
+        ("approve-for-me", "json"),
         *[
             (parent, path)
             for parent in ("codex-wrapper", "codex-override", "claude-wrapper", "claude-override")
@@ -5031,7 +5036,7 @@ async def test_factory_child_keeps_default_when_parent_mode_is_not_inherited(
 
     client = client_for("factory")
     client.headers.update(HEADERS)
-    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
     parent_agent_id = NATIVE_AGENT_ID
     child_harness = "claude-native"
     launch_args = None
@@ -5041,14 +5046,21 @@ async def test_factory_child_keeps_default_when_parent_mode_is_not_inherited(
     elif mode in ("claude-wrapper", "claude-override", "claude-auto"):
         native_parent = CLAUDE_NATIVE_CODING_AGENT
         child_harness = "codex-native"
+    elif mode in ("role-auto", "auto"):
+        native_parent = CLAUDE_NATIVE_CODING_AGENT
+    elif mode == "approve-for-me":
+        native_parent = CODEX_NATIVE_CODING_AGENT
+        child_harness = "codex-native"
     if native_parent is not None:
         parent_agent_id = await _upload_native_worker(
             client,
             harness=native_parent.harness,
             sub_agents=[{"name": "worker", "executor": {"config": {"harness": child_harness}}}],
         )
-        if mode == "claude-auto":
+        if mode in ("claude-auto", "role-auto", "auto"):
             launch_args = PERMISSION_LAUNCH_ARGS["claude-native"]["auto"]
+        elif mode == "approve-for-me":
+            launch_args = PERMISSION_LAUNCH_ARGS["codex-native"][mode]
     elif mode == "read-only":
         parent_agent_id = await _upload_native_worker(client)
         launch_args = PERMISSION_LAUNCH_ARGS["codex-native"][mode]
@@ -5088,6 +5100,8 @@ async def test_factory_child_keeps_default_when_parent_mode_is_not_inherited(
         store.set_labels(parent, native_parent.presentation_labels)
         if mode in ("codex-override", "claude-override"):
             store.update_conversation(parent, harness_override=native_parent.harness)
+    if mode == "role-auto":
+        store.set_labels(parent, {PROJECT_IDENTITY_LABEL_KEY: identity_id})
     if mode == "client-wrapper":
         # A legacy client can advertise the child's wrapper on a Codex parent.
         labels = {WRAPPER_LABEL_KEY: CLAUDE_NATIVE_CODING_AGENT.wrapper_label}
@@ -5116,7 +5130,9 @@ async def test_factory_child_keeps_default_when_parent_mode_is_not_inherited(
     assert created.status_code == 201, created.text
     child = store.get_conversation(created.json()["session_id" if path == "bundle" else "id"])
     assert child is not None
-    if mode is None:
+    if mode == "approve-for-me":
+        assert child.terminal_launch_args == PERMISSION_LAUNCH_ARGS[child_harness][mode]
+    elif mode is None or mode in ("role-auto", "auto"):
         # A matching bound spec is sufficient without a presentation label.
         assert child.terminal_launch_args == PERMISSION_LAUNCH_ARGS[child_harness]["auto"]
     elif child_harness == "codex-native" and path != "json":
@@ -5273,6 +5289,7 @@ async def test_factory_worker_checks_owner_before_loading_a_different_parent_age
         ("claude-bundle", "auto"),
         ("auto", "ask-for-approval"),
         ("approve-for-me", "approve-for-me"),
+        ("named-approve-for-me", "approve-for-me"),
         ("plan", "ask-for-approval"),
         ("role-plan", "ask-for-approval"),
         ("owner-off", None),
@@ -5319,12 +5336,20 @@ async def test_uploaded_child_uses_the_project_owners_factory_flag(
     )
     if scenario == "auto":
         parent_args = PERMISSION_LAUNCH_ARGS["claude-native"]["auto"]
-    elif scenario == "approve-for-me":
-        agent_id = await _upload_native_worker(client)
+    elif scenario in ("approve-for-me", "named-approve-for-me"):
+        agent_id = (
+            NATIVE_PARENT_AGENT_ID
+            if scenario == "named-approve-for-me"
+            else await _upload_native_worker(client)
+        )
         parent_args = PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"]
-    parent = _agent_in(db_uri, project_id, agent_id=agent_id, launch_args=parent_args)[
-        ORCHESTRATION_SOURCE_HEADER
-    ]
+    parent = _agent_in(
+        db_uri,
+        project_id,
+        agent_id=agent_id,
+        launch_args=parent_args,
+        sub_agent_name="default_native" if scenario == "named-approve-for-me" else None,
+    )[ORCHESTRATION_SOURCE_HEADER]
     store = SqlAlchemyConversationStore(db_uri)
     if direct_grant:
         SqlAlchemyPermissionStore(db_uri).grant(BOB, parent, LEVEL_EDIT)
@@ -5334,7 +5359,7 @@ async def test_uploaded_child_uses_the_project_owners_factory_flag(
     if scenario == "claude-bundle":
         # A stale presentation label cannot veto the verified Claude harness.
         store.set_labels(parent, CODEX_NATIVE_CODING_AGENT.presentation_labels)
-    elif scenario == "approve-for-me":
+    elif scenario in ("approve-for-me", "named-approve-for-me"):
         store.set_labels(parent, CODEX_NATIVE_CODING_AGENT.presentation_labels)
     elif collaborator:
         store.update_conversation(parent, harness_override="codex-native")

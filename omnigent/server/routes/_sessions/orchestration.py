@@ -14304,7 +14304,7 @@ def _factory_parent_harness_match(
     if child_harness not in ("claude-native", "codex-native"):
         return "mismatch"
     if not parent.harness_override:
-        if parent.agent_id is None or parent.sub_agent_name is not None:
+        if parent.agent_id is None:
             return "mismatch"
         if spec_harness is None:
             return "needs-spec"
