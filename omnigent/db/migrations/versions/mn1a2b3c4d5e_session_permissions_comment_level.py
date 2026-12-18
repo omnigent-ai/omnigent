@@ -28,6 +28,8 @@ from typing import Any
 import sqlalchemy as sa
 from alembic import op
 
+from omnigent.db.keyset import keyset_after
+
 revision: str = "mn1a2b3c4d5e"
 down_revision: str | None = "c41f7a92d5b6"
 branch_labels: str | Sequence[str] | None = None
@@ -70,19 +72,6 @@ def _commit_batch(bind: sa.Connection) -> None:
             pass
 
 
-def _after(bind: sa.Connection, cursor: Sequence[Any]) -> Any:
-    if bind.dialect.name == "mysql":
-        # MySQL treats tuple inequalities as filters over a full index scan, so
-        # expand the comparison into a PRIMARY range MySQL can seek.
-        expression = _KEY[-1] > cursor[-1]
-        for column, value in zip(reversed(_KEY[:-1]), reversed(cursor[:-1]), strict=True):
-            expression = sa.or_(column > value, sa.and_(column == value, expression))
-        return expression
-    # Elsewhere the row-value comparison is the index condition; the expanded
-    # form makes PostgreSQL filter every earlier row.
-    return sa.tuple_(*_KEY) > tuple(cursor)
-
-
 def _key_of(row: sa.Row[Any]) -> tuple[Any, ...]:
     conversation_id = row.conversation_id
     if not isinstance(conversation_id, str | bytes):
@@ -107,7 +96,7 @@ def _demote_comment_grants(bind: sa.Connection) -> None:
     while True:
         query = sa.select(*_KEY, _PERMISSIONS.c.level).order_by(*_KEY).limit(_BATCH_SIZE)
         if cursor is not None:
-            query = query.where(_after(bind, cursor))
+            query = query.where(keyset_after(bind.dialect.name, _KEY, cursor))
         rows = bind.execute(query).all()
         if not rows:
             return
