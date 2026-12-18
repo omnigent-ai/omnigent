@@ -67,6 +67,7 @@ export interface FactorySettings {
   /** Explicit deployment opt-in after all ticket writers preserve independent owners. */
   ticket_owner_handoffs?: boolean;
   ticket_approvals?: TicketApprovalSettings | null;
+  approval_repair_token?: string;
   mandate: string;
   stages: { stages: FactoryStage[] };
   /** The stage whose tickets go to the project's Reviewer, the owner's choice or a default. */
@@ -1312,6 +1313,7 @@ export interface TicketApprovalRule {
 }
 
 export interface TicketApprovalSettings {
+  repair_token?: string;
   revision: number;
   rules: TicketApprovalRule[];
 }

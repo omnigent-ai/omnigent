@@ -13337,17 +13337,34 @@ describe("Rules contents", () => {
     const regions = () =>
       screen.getAllByRole("region", { name: "Ticket kinds and configured work rules" });
 
-    it("saves an owner ticket approval with conditions and retains a refused draft", async () => {
+    it("retains the refused draft and lets the owner recover unreadable ticket approvals", async () => {
+      const token = "a".repeat(64);
+      let refused = false;
       const recorded = serve({
         owned: true,
         level: LEVEL_MANAGE,
         betaAvailable: true,
         extraSettings: () => ({
           work_rules: defaults,
-          ticket_approvals: { revision: 2, rules: [] },
+          ticket_approvals: refused ? null : { revision: 2, rules: [] },
+          approval_repair_token: refused ? token : undefined,
         }),
         override(method, path) {
-          if (method === "PATCH" && path === project + "/factory/settings")
+          if (method === "PATCH" && path === project + "/factory/settings") {
+            if (refused)
+              return [
+                200,
+                {
+                  enabled: true,
+                  beta_available: true,
+                  permission_level: LEVEL_MANAGE,
+                  stages: { stages: [] },
+                  mandate: "",
+                  work_rules: defaults,
+                  ticket_approvals: { revision: 8, rules: [] },
+                },
+              ];
+            refused = true;
             return [
               409,
               {
@@ -13357,6 +13374,7 @@ describe("Rules contents", () => {
                 },
               },
             ];
+          }
           return serveLead(method, path);
         },
       });
@@ -13375,6 +13393,15 @@ describe("Rules contents", () => {
           revision: 2,
           rules: [{ name: "Counsel", id: null, kind: "feature", risk: true, requester: "any" }],
         },
+      });
+      fireEvent.click(section.getByText("Cancel"));
+      fireEvent.click(await section.findByText("Reset ticket approvals"));
+      expect(section.getByRole("alert")).toHaveTextContent("Saving replaces");
+      expect(recorded.filter((r) => r.method === "PATCH")).toHaveLength(1);
+      fireEvent.click(section.getByText("Replace ticket approvals"));
+      expect(await section.findByText("No ticket approvals configured.")).toBeVisible();
+      expect(recorded.filter((r) => r.method === "PATCH")[1].body).toEqual({
+        ticket_approvals: { revision: 0, rules: [], repair_token: token },
       });
     });
 
@@ -13414,8 +13441,13 @@ describe("Rules contents", () => {
           expect(screen.queryByRole("button", { name: "Approve Counsel" })).toBeNull();
           return;
         }
-        fireEvent.click(screen.getByRole("button", { name: "Approve Counsel" }));
-        fireEvent.click(await screen.findByRole("button", { name: "Withdraw Counsel" }));
+        const approve = screen.getByRole("button", { name: "Approve Counsel" });
+        approve.focus();
+        fireEvent.click(approve);
+        const withdraw = await screen.findByRole("button", { name: "Withdraw Counsel" });
+        await waitFor(() => expect(withdraw).toHaveAttribute("aria-disabled", "false"));
+        expect(withdraw).toHaveFocus();
+        fireEvent.click(withdraw);
         await screen.findByRole("button", { name: "Approve Counsel" });
         expect(
           recorded

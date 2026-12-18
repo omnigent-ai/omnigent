@@ -212,6 +212,44 @@ async def test_owner_ticket_approvals_survive_edits_without_blocking_done(
     assert (await view())["rows"][0] == {**legal, "approved": False, "applies": True}
 
 
+@pytest.mark.asyncio
+async def test_only_owner_can_replace_the_invalid_approval_settings_they_saw(
+    server: Any, db_uri: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    client, _, _ = await server("factory")
+    project = await _project(client, db_uri)
+    _share(db_uri, project, LEVEL_MANAGE)
+    url = f"/v1/projects/{project}/factory"
+    config = _stored_config(db_uri, project)
+    invalid = {"revision": 1, "rules": [], "future_field": "private value"}
+    config["factory"]["ticket_approvals"] = invalid
+    _write_stored_config(db_uri, project, config)
+    opened = await _view(client, project)
+    assert opened["ticket_approvals"] is None
+    assert "approval_repair_token" not in (await client.get(url, headers=AS_BOB)).json()
+    draft: dict[str, Any] = {"revision": 0, "rules": [{"name": "Editorial"}]}
+
+    async def save(headers: dict[str, str]) -> httpx.Response:
+        return await client.patch(
+            url + "/settings", headers=headers, json={"ticket_approvals": draft}
+        )
+
+    assert (await save(AS_ALICE)).status_code == 409
+    draft["repair_token"] = opened["approval_repair_token"]
+    assert (await save(AS_BOB)).status_code == 403
+    invalid["future_field"] = "new private value"
+    _write_stored_config(db_uri, project, config)
+    assert (await save(AS_ALICE)).status_code == 409
+    draft["repair_token"] = (await _view(client, project))["approval_repair_token"]
+    repaired = await save(AS_ALICE)
+    assert repaired.status_code == 200, repaired.text
+    saved = (await _view(client, project))["ticket_approvals"]
+    assert saved["revision"] > 1 and saved["rules"][0]["name"] == "Editorial"
+    assert (await save(AS_ALICE)).status_code == 409
+    assert "Replacing invalid ticket approvals" in caplog.text
+    assert "private value" not in caplog.text
+
+
 def _share(db_uri: str, project_id: str, level: int) -> None:
     project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
     assert project is not None

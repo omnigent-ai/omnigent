@@ -271,17 +271,14 @@ export function FactoryRulesOverview({
         <h3 className="text-lg font-medium">Who approves what</h3>
         {settings.ticket_approvals !== undefined && (
           <Section title="Ticket approvals">
-            {settings.ticket_approvals ? (
-              <ApprovalSettings
-                key={projectId}
-                projectId={projectId}
-                owner={owner}
-                settings={settings.ticket_approvals}
-                kinds={work?.kinds ?? []}
-              />
-            ) : (
-              <p role="alert">Ticket approval settings are unavailable.</p>
-            )}
+            <ApprovalSettings
+              key={projectId}
+              projectId={projectId}
+              owner={owner}
+              settings={settings.ticket_approvals}
+              repairToken={settings.approval_repair_token}
+              kinds={work?.kinds ?? []}
+            />
           </Section>
         )}
         <h4 className="font-medium">Landing sign-offs</h4>

@@ -29,7 +29,8 @@ from omnigent.factory.helper_limit import MAX_CONCURRENT_HELPERS_SETTING, max_co
 from omnigent.factory.project_settings import (
     HOME_SPACE_SETTING,
     FactorySettingsSnapshot,
-    TicketApprovals,
+    TicketApprovalEdit,
+    approval_repair_token,
     factory_turned_on,
     ticket_approvals,
 )
@@ -82,7 +83,9 @@ class FactoryOptIn(BaseModel):
 
 
 class FactorySettingsChange(BaseModel):
-    """Settings to change; a key left out is kept and ``null`` removes it."""
+    """Omitted keys are kept. Clear ticket approvals with a revision and empty rules.
+    Other settings can be removed with null.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
@@ -91,7 +94,7 @@ class FactorySettingsChange(BaseModel):
     review_stage: str | None = Field(default=None, max_length=64)
     home_space_id: str | None = Field(default=None, max_length=64)
     work_rules: WorkRules | None = None
-    ticket_approvals: TicketApprovals | None = None
+    ticket_approvals: TicketApprovalEdit | None = None
     # The settings store checks its range.
     max_concurrent_helpers: StrictInt | None = None
 
@@ -142,6 +145,8 @@ def settings_view(
         view["ticket_approvals"] = ticket_approvals(settings).model_dump()
     except OmnigentError:
         view["ticket_approvals"] = None
+        if caller.is_owner and caller.source_session_id is None:
+            view["approval_repair_token"] = approval_repair_token(settings)
     if error := rules.error:
         view["work_rules_error"] = error
     if caller.is_owner:

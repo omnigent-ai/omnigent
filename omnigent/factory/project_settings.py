@@ -18,8 +18,11 @@ tickets of removed stages.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import logging
 import re
+import secrets
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import cached_property
@@ -193,6 +196,17 @@ class TicketApprovals(BaseModel):
     rules: list[TicketApprovalRule] = Field(max_length=16)
 
 
+class TicketApprovalEdit(TicketApprovals):
+    repair_token: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+
+
+def approval_repair_token(settings: Mapping[str, Any]) -> str:
+    """Bind an explicit reset to the unreadable value the owner encountered."""
+    return hashlib.sha256(
+        json.dumps(settings["ticket_approvals"], sort_keys=True).encode()
+    ).hexdigest()
+
+
 def ticket_approvals(settings: Mapping[str, Any]) -> TicketApprovals:
     if "ticket_approvals" not in settings:
         return TicketApprovals(revision=0, rules=[])
@@ -204,11 +218,16 @@ def ticket_approvals(settings: Mapping[str, Any]) -> TicketApprovals:
 
 def _save_approvals(settings: Mapping[str, Any], value: object) -> dict[str, Any]:
     try:
-        draft = TicketApprovals.model_validate(value)
+        draft = TicketApprovalEdit.model_validate(value)
     except ValidationError as exc:
         raise _invalid("Provide a revision and up to 16 named ticket approvals") from exc
-    current = ticket_approvals(settings)
-    if draft.revision != current.revision:
+    expected_repair = None
+    try:
+        current = ticket_approvals(settings)
+    except OmnigentError:
+        expected_repair = approval_repair_token(settings)
+        current = TicketApprovals(revision=0, rules=[])
+    if draft.revision != current.revision or draft.repair_token != expected_repair:
         raise OmnigentError(
             "Ticket approvals changed. Reload before saving.", code=ErrorCode.CONFLICT
         )
@@ -227,8 +246,13 @@ def _save_approvals(settings: Mapping[str, Any], value: object) -> dict[str, Any
             remaining.remove(rule.id)
         else:
             raise _invalid("Unknown or repeated ticket approval")
-    draft.revision += 1
-    return draft.model_dump()
+    if expected_repair:
+        # Do not let pre-rollback drafts at revision one overwrite the replacement.
+        draft.revision = (1 << 48) + secrets.randbits(48)
+        logging.getLogger(__name__).warning("Replacing invalid ticket approvals at owner request")
+    else:
+        draft.revision += 1
+    return draft.model_dump(exclude={"repair_token"})
 
 
 def factory_settings(config: Mapping[str, Any]) -> dict[str, Any]:

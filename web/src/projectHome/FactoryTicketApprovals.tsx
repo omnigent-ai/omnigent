@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import {
   decideTicketApproval,
@@ -34,11 +34,13 @@ function conditions(rule: TicketApprovalRule) {
 export function ApprovalSettings({
   projectId,
   settings,
+  repairToken,
   owner,
   kinds,
 }: {
   projectId: string;
-  settings: TicketApprovalSettings;
+  settings: TicketApprovalSettings | null;
+  repairToken?: string;
   owner: boolean;
   kinds: { id: string; name: string }[];
 }) {
@@ -46,6 +48,7 @@ export function ApprovalSettings({
   const [draft, setDraft] = useState<TicketApprovalSettings | null>(null);
   const save = useMutation({
     mutationFn: (next: TicketApprovalSettings) => saveTicketApprovals(projectId, next),
+    onError: () => client.invalidateQueries({ queryKey: factoryKeys.settings(projectId) }),
     onSuccess: async (updated) => {
       const queryKey = factoryKeys.settings(projectId);
       await client.cancelQueries({ queryKey, exact: true });
@@ -53,7 +56,25 @@ export function ApprovalSettings({
       setDraft(null);
     },
   });
-  if (!owner || !draft)
+  if (!owner || !draft) {
+    if (!settings)
+      return (
+        <>
+          <p role="alert">Ticket approval settings are unavailable.</p>
+          {owner && repairToken && (
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => {
+                save.reset();
+                setDraft({ revision: 0, rules: [], repair_token: repairToken });
+              }}
+            >
+              Reset ticket approvals
+            </Button>
+          )}
+        </>
+      );
     return (
       <>
         <p>
@@ -80,10 +101,17 @@ export function ApprovalSettings({
         )}
       </>
     );
+  }
   const { rules } = draft;
   const change = (next: TicketApprovalRule[]) => setDraft({ ...draft, rules: next });
   return (
     <fieldset disabled={save.isPending} className="min-w-0 space-y-3">
+      {draft.repair_token && (
+        <p role="alert">
+          Saving replaces the unreadable settings. Previous approvals will remain in ticket history
+          only. Cancel to keep the current settings.
+        </p>
+      )}
       <p>
         Each approval applies when all its conditions match. Renaming keeps decisions. Removing an
         approval removes it from all tickets, but preserves its history.
@@ -178,7 +206,7 @@ export function ApprovalSettings({
           disabled={draft.rules.some((rule) => !rule.name.trim())}
           onClick={() => save.mutate(draft)}
         >
-          Save ticket approvals
+          {draft.repair_token ? "Replace ticket approvals" : "Save ticket approvals"}
         </Button>
         <Button variant="ghost" size="sm" onClick={() => setDraft(null)}>
           Cancel
@@ -207,6 +235,7 @@ export function TicketApprovals({
     queryKey: [...key, "approvals", revision, ticket.last_position],
     queryFn: ({ signal }) => getTicketApprovals(projectId, ticket.id, signal),
     enabled: open,
+    placeholderData: keepPreviousData,
     refetchOnWindowFocus: false,
   });
   const decide = useMutation({
@@ -254,16 +283,17 @@ export function TicketApprovals({
                     <Button
                       variant="outline"
                       size="sm"
-                      disabled={query.isFetching || decide.isPending}
+                      aria-disabled={query.isFetching || decide.isPending}
                       aria-label={`${row.approved ? "Withdraw" : "Approve"} ${row.name}`}
-                      onClick={() =>
+                      onClick={() => {
+                        if (query.isFetching || decide.isPending) return;
                         decide.mutate({
                           id: row.id,
                           approved: !row.approved,
                           revision: view.revision,
                           last_position: view.last_position,
-                        })
-                      }
+                        });
+                      }}
                     >
                       {row.approved ? "Withdraw" : "Approve"}
                     </Button>
