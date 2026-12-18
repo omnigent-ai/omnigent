@@ -1375,6 +1375,65 @@ describe("ForkSessionDialog", () => {
         expect.objectContaining({ config: { modelOverride: "default" } }),
       );
     });
+    it("holds a cross-host fork until the host's catalog loads or first fails", async () => {
+      // Submitting mid-load would send nothing, and the server would copy the source's model.
+      setAgents([...AVAILABLE_AGENTS, CURSOR_AGENT], "cursor-native");
+      useSessionMock.mockReturnValue({
+        session: { hostId: "host_1", modelOverride: "grok-4.7" },
+        isLoading: false,
+        error: null,
+      } as unknown as ReturnType<typeof useSession>);
+      setHosts([host(), host({ host_id: "host_2", name: "other-laptop" })]);
+      const refetch = vi.fn();
+      let otherHost = { data: undefined, isLoading: true, failureCount: 0, isError: false };
+      useHostModelOptionsMock.mockImplementation(
+        (hostId) =>
+          ({
+            ...(hostId === "host_2"
+              ? otherHost
+              : { data: CURSOR_MODELS, isLoading: false, failureCount: 0, isError: false }),
+            error: null,
+            refetch,
+          }) as unknown as ReturnType<typeof useHostModelOptions>,
+      );
+      const { refresh } = renderDialog(CURSOR_SOURCE);
+
+      const hostTrigger = screen.getByTestId("fork-session-host-select");
+      fireEvent.pointerDown(
+        hostTrigger,
+        new MouseEvent("pointerdown", { bubbles: true, button: 0 }),
+      );
+      fireEvent.click(hostTrigger);
+      fireEvent.click(screen.getByTestId("fork-session-host-option-host_2"));
+      const input = await screen.findByTestId("workspace-path-input");
+      fireEvent.change(input, { target: { value: "~/git/omnigent" } });
+      fireEvent.keyDown(input, { key: "Enter" });
+      fireEvent.click(screen.getByTestId("mock-pick-workspace"));
+      const callsBeforeSubmit = useHostModelOptionsMock.mock.calls.length;
+      fireEvent.click(screen.getByTestId("fork-session-submit"));
+      expect(screen.getByTestId("fork-session-submit")).toBeDisabled();
+      expect(forkSessionMock).not.toHaveBeenCalled();
+
+      // The first failure settles it while the hook's own retries continue.
+      otherHost = { data: undefined, isLoading: true, failureCount: 1, isError: false };
+      refresh();
+      await waitFor(() => expect(screen.getByTestId("fork-session-submit")).toBeEnabled());
+      fireEvent.click(screen.getByTestId("fork-session-submit"));
+
+      await waitFor(() => expect(forkSessionMock).toHaveBeenCalledTimes(1));
+      expect(forkSessionMock).toHaveBeenCalledWith(
+        "conv_src",
+        expect.objectContaining({ config: { modelOverride: "default" } }),
+      );
+      // Waiting reads the existing query: no refetch and no other catalog request.
+      expect(refetch).not.toHaveBeenCalled();
+      const laterKeys = useHostModelOptionsMock.mock.calls
+        .slice(callsBeforeSubmit)
+        .map((call) => JSON.stringify(call));
+      expect(new Set(laterKeys)).toEqual(
+        new Set([JSON.stringify(["host_2", "cursor-native", true])]),
+      );
+    });
   });
 
   it("labels the keep-current option with the source agent's name, not generic text", () => {

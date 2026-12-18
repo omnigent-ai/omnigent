@@ -286,6 +286,8 @@ export interface ForkRunConfigProps {
   settingsKey?: string;
   remembered?: ForkRunConfigValue;
   onChange: (value: ForkRunConfigValue) => void;
+  /** Reports whether the model to send still waits on the destination's catalog. */
+  onModelPendingChange?: (pending: boolean) => void;
 }
 
 /**
@@ -304,6 +306,7 @@ export function useForkRunConfig({
   settingsKey,
   remembered,
   onChange,
+  onModelPendingChange,
 }: ForkRunConfigProps) {
   const reportAll = remembered !== undefined;
   const hasPermission = nativeAgentHasCapability(targetAgent, "permissionMode");
@@ -327,6 +330,10 @@ export function useForkRunConfig({
   );
   const catalogOptions = modelCatalog?.options ?? hostCatalog.data;
   const modelsLoading = modelCatalog?.loading ?? hostCatalog.isLoading;
+  // Loaded, or failed once: retries keep the query pending but can't be waited on.
+  const catalogSettled =
+    !modelsLoading ||
+    (modelCatalog === undefined && (hostCatalog.failureCount > 0 || hostCatalog.isError));
   const modelOptions = useMemo(
     () =>
       (catalogOptions ?? []).map((option) => ({
@@ -517,14 +524,27 @@ export function useForkRunConfig({
   // Shown as Default, but a same-agent fork would otherwise copy the source's model: the
   // pick from the last destination, or the source's own model, isn't offered by this host.
   const catalogLacks = (id: string | null | undefined) =>
-    !modelsLoading && !!id && !modelOptions.some((m) => m.id === id);
-  const sourceModelOffHost =
+    catalogSettled && !!id && !modelOptions.some((m) => m.id === id);
+  const carriesSourceModelAcrossHosts =
     !remembered &&
     sameFamilyAsSource &&
     (sourceSession?.hostId ?? null) !== selectedHostId &&
-    catalogLacks(sourceSession?.modelOverride);
+    !!sourceSession?.modelOverride;
+  const sourceModelOffHost =
+    carriesSourceModelAcrossHosts && catalogLacks(sourceSession?.modelOverride);
   const reseededToDefault =
     model === MODEL_SELECT_DEFAULT && (catalogLacks(discardedPick) || sourceModelOffHost);
+  // Until the host's catalog settles, a submit can't tell Default from the model it would copy.
+  const modelPending =
+    showModel &&
+    modelCatalog === undefined &&
+    !touched.model &&
+    !catalogSettled &&
+    (!!discardedPick || carriesSourceModelAcrossHosts);
+  useEffect(() => {
+    onModelPendingChange?.(modelPending);
+  }, [modelPending, onModelPendingChange]);
+  useEffect(() => () => onModelPendingChange?.(false), [onModelPendingChange]);
 
   // Re-seed whenever the seeding basis changes (agent switch, source load), but
   // never clobber a control the user already touched — a catalog refetch that
@@ -1036,6 +1056,7 @@ function SupportedForkSessionForm({
   // section. Empty until that section (rendered only for a native target)
   // reports its seeded value.
   const [runConfig, setRunConfig] = useState<ForkRunConfigValue>({});
+  const [runConfigModelPending, setRunConfigModelPending] = useState(false);
   // Working directory + git worktree live behind "Advanced settings",
   // collapsed by default (they prefill sensibly from the source, so the
   // common "clone & start in the same place" path needs no input).
@@ -1637,7 +1658,8 @@ function SupportedForkSessionForm({
     }
     return null;
   })();
-  const canSubmit = submitBlocker === null && !sandboxBranchesPending;
+  const submitPending = sandboxBranchesPending || runConfigModelPending;
+  const canSubmit = submitBlocker === null && !submitPending;
   const fieldError = (field: ForkField) =>
     showErrors && submitBlocker?.field === field ? submitBlocker.message : null;
   useEffect(() => {
@@ -1747,7 +1769,7 @@ function SupportedForkSessionForm({
   }
 
   async function handleFork(): Promise<void> {
-    if (sandboxBranchesPending) return;
+    if (submitPending) return;
     if (submitBlocker !== null) {
       // Point at what's missing rather than ignoring the click.
       setShowErrors(true);
@@ -2226,6 +2248,7 @@ function SupportedForkSessionForm({
             modelCatalog={sandboxModelCatalog}
             modelCatalogKey={modelCatalogSource}
             onChange={setRunConfig}
+            onModelPendingChange={setRunConfigModelPending}
           />
         )}
 
@@ -2451,7 +2474,7 @@ function SupportedForkSessionForm({
           data-testid="fork-session-submit"
           onClick={handleFork}
           loading={busy}
-          disabled={sandboxBranchesPending}
+          disabled={submitPending}
           // Greyed but clickable: a blocked click points at the missing field.
           aria-disabled={!canSubmit || undefined}
           className="aria-disabled:opacity-50"
