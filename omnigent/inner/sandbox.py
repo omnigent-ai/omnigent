@@ -1165,7 +1165,11 @@ def _assert_outside_writable_grants(path: Path, sandbox: SandboxPolicy, *, label
 
 
 def protect_credential_source(
-    source: CredentialSourceSpec, sandbox: SandboxPolicy | None, *, cwd: Path | None = None
+    source: CredentialSourceSpec,
+    sandbox: SandboxPolicy | None,
+    *,
+    cwd: Path | None = None,
+    _resolved_read_roots: list[Path] | None = None,
 ) -> Path:
     """Validate private source placement and carry its canonical path into every launcher."""
     if sandbox is None or not sandbox.active:
@@ -1182,6 +1186,8 @@ def protect_credential_source(
         *(root.resolve() for root in (sandbox.read_roots or [])),
         (cwd or Path.cwd()).resolve(),
     )
+    if _resolved_read_roots is not None:
+        _resolved_read_roots.extend(read_roots)
     for component in (path, *path.parents):
         for candidate in (component.absolute(), component.resolve()):
             readable_grant = next(
@@ -1249,7 +1255,10 @@ def protect_rotating_credential_source(
     at launch (Seatbelt) also deny future replacement files (``/opt/certs/v2``).
     Returns ``(canonical_file, protected_boundary)``.
     """
-    canonical = protect_credential_source(source, sandbox, cwd=cwd)
+    resolved_read_roots: list[Path] = []
+    canonical = protect_credential_source(
+        source, sandbox, cwd=cwd, _resolved_read_roots=resolved_read_roots
+    )
     assert sandbox is not None and source.path is not None
     raw_path = Path(source.path).expanduser()
     rotation_root = _find_symlink_rotation_root(raw_path)
@@ -1268,8 +1277,7 @@ def protect_rotating_credential_source(
     all_grants = (
         *(root.resolve() for root in sandbox.write_roots),
         *(allowed.resolve() for allowed in sandbox.write_files),
-        *(root.resolve() for root in (sandbox.read_roots or [])),
-        (cwd or Path.cwd()).resolve(),
+        *resolved_read_roots,
     )
     for grant in all_grants:
         if rotation_root.is_relative_to(grant) or grant.is_relative_to(rotation_root):
