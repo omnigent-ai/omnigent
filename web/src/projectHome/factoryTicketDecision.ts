@@ -15,6 +15,23 @@ export function askAudience(ask: TicketAsk, viewerId: string | null): AskAudienc
   return { kind: "others", names: responders.map(personName) };
 }
 
+/** Whether the card's open question waits on the viewer, which its hand mark says. */
+export function askNeedsViewer(
+  ask: TicketAsk | null | undefined,
+  viewerId: string | null,
+): boolean {
+  return ask ? askAudience(ask, viewerId).kind === "you" : false;
+}
+
+/** A ticket ask's kind and actual audience; this offers no sign-off or permission action. */
+export function askAttentionText(ask: TicketAsk, viewerId: string | null): string {
+  const audience = askAudience(ask, viewerId);
+  if (audience.kind === "you")
+    return ask.reason === "question" ? "Question for you" : "Your sign-off is needed";
+  const kind = ask.reason === "question" ? "Question" : "Sign-off";
+  return `${kind} · ${waitingOnText(audience)}`;
+}
+
 /** "Waiting on Ann Lee", "Waiting on Ann Lee and 2 others", or the generic line. */
 export function waitingOnText(audience: AskAudience): string {
   if (audience.kind === "you") return "Waiting on you";
@@ -89,9 +106,10 @@ function decisionChoices(question: string): { options: DecisionOption[]; lines: 
     const lines: string[] = [];
     for (const [line, key = "", text = ""] of question.matchAll(pattern)) {
       const option = splitOption(marker(key), text);
-      lines.push(line);
+      // A repeated label isn't a button, so its line stays in the question's text.
       if (seen.has(option.label)) continue;
       seen.add(option.label);
+      lines.push(line);
       options.push(option);
     }
     return { options, lines };
@@ -124,6 +142,11 @@ function decisionChoices(question: string): { options: DecisionOption[]; lines: 
  */
 export function decisionOptions(question: string): DecisionOption[] {
   return decisionChoices(question).options;
+}
+
+/** The source lines of *question* that its choice buttons show. */
+export function choiceLines(question: string): string[] {
+  return decisionChoices(question).lines;
 }
 
 // "I recommend A, …" or "Recommended: A"; a bare "Recommended …" needs its colon, so a
@@ -169,10 +192,12 @@ export function questionStem(
   question: string,
   recommendationLine: string | null,
   asButtons: boolean,
+  buttonLines?: readonly string[],
 ): string {
   const { options, lines } = decisionChoices(question);
   const shownAsButtons = asButtons && options.length > 0;
-  const hidden = new Set(shownAsButtons ? lines.map((line) => line.trim()) : []);
+  // Only lines the buttons show are removed; given *buttonLines*, exactly those lines.
+  const hidden = new Set(shownAsButtons ? (buttonLines ?? lines).map((line) => line.trim()) : []);
   if (recommendationLine) hidden.add(recommendationLine.trim());
   return question
     .split("\n")

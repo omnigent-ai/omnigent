@@ -1006,7 +1006,7 @@ export interface SessionSupersededEvent {
   /** The conversation id to redirect to. */
   targetConversationId: string;
   /** Why the session was superseded. */
-  reason: "clear" | "rewind";
+  reason: "clear" | "rewind" | "role_restart";
 }
 
 /**

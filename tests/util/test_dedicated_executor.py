@@ -20,9 +20,16 @@ def _pool_threads(prefix: str) -> list[threading.Thread]:
 
 
 async def test_runs_with_caller_context_on_its_own_threads_started_on_first_use() -> None:
+    # A usable pool can silently lose diagnostics if its watchdog starts early or twice.
+    watchdog_name = "omnigent-runner-pool-watchdog"
+    watchdogs = {thread for thread in threading.enumerate() if thread.name == watchdog_name}
     executor = DedicatedExecutor(max_workers=1, thread_name_prefix="dedicated-test")
     # No worker exists until first use, so a process can still fork safely.
     assert _pool_threads("dedicated-test") == []
+    assert (
+        not {thread for thread in threading.enumerate() if thread.name == watchdog_name}
+        - watchdogs
+    )
     request_id.set("req-123")
 
     def observe() -> tuple[str, str]:
@@ -32,7 +39,14 @@ async def test_runs_with_caller_context_on_its_own_threads_started_on_first_use(
         thread_name, seen_request_id = await executor.run(observe)
         assert thread_name == "dedicated-test_0"
         assert seen_request_id == "req-123"
+        [watchdog] = {
+            thread for thread in threading.enumerate() if thread.name == watchdog_name
+        } - watchdogs
+        assert watchdog.is_alive() and watchdog.daemon
         assert await executor.run(observe) == (thread_name, seen_request_id)
+        assert {
+            thread for thread in threading.enumerate() if thread.name == watchdog_name
+        } - watchdogs == {watchdog}
     finally:
         executor.close(wait=True)
 

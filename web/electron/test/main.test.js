@@ -59,7 +59,7 @@ async function until(condition, label, deadline = Date.now() + 1000) {
   await until(condition, label, deadline);
 }
 const urlHelpers = require("../src/url");
-const { FLOATING_LAUNCH_OFFER_TIMEOUT_MS } = require("../src/floating_launch_offers");
+const { FLOATING_LAUNCH_NOTE_TIMEOUT_MS } = require("../src/floating_launch_notes");
 
 // Strip block comments, then line comments (leaving `://` in URLs intact).
 const liveCode = mainSource.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1");
@@ -160,6 +160,8 @@ function loadNavigationHarness({
   ensureSession = async (_ses, origin) => origin,
   normalizeServer = (url) => url,
   expandWorkspace = async (url) => url,
+  // Which origins count as Databricks hosts; the real rule by default.
+  isDatabricksHost = urlHelpers.isDatabricksOAuthServerUrl,
   realBrowserRegistry = false,
   arcaPath = null,
   arcaResult = { ok: true, alreadyRunning: false },
@@ -196,6 +198,8 @@ function loadNavigationHarness({
   refusedChords = [],
   // macOS user defaults the shell reads, e.g. { DeveloperMode: true }.
   userDefaults = null,
+  // A createWorkspaceSshForwards() result to use instead of real SSH forwards.
+  workspaceSshForwards = null,
 } = {}) {
   const userData = fs.mkdtempSync(path.join(os.tmpdir(), "omnigent-navigation-test-"));
   if (savedServerUrl) {
@@ -277,6 +281,8 @@ function loadNavigationHarness({
     },
   };
   const bannerCalls = { show: [], hide: 0 };
+  const menuBuilds = []; // templates passed to Menu.buildFromTemplate
+  const copyImageCalls = []; // webContents.copyImageAt(x, y) invocations
   // The reconnect overlay's behavior is unit-tested in reconnect_overlay.test.js.
   const overlay = { hint: null, shows: [], hides: 0, raises: 0, cancel: null };
   const browserRegistryCalls = { setActive: [], closeAll: [], setOpenTabSupported: [] };
@@ -317,6 +323,7 @@ function loadNavigationHarness({
     },
     getURL: () => currentUrl,
     setWindowOpenHandler: () => {},
+    copyImageAt: (x, y) => copyImageCalls.push([x, y]),
   };
   const winListeners = new Map();
   const win = {
@@ -451,20 +458,25 @@ function loadNavigationHarness({
       return electron.createWebContentsView(opts);
     },
     Menu: {
-      buildFromTemplate: (template) => ({
-        template,
-        getMenuItemById: (id) => {
-          const find = (items) => {
-            for (const item of items ?? []) {
-              if (item.id === id) return item;
-              const nested = Array.isArray(item.submenu) ? find(item.submenu) : null;
-              if (nested) return nested;
-            }
-            return null;
-          };
-          return find(template);
-        },
-      }),
+      buildFromTemplate: (template) => {
+        menuBuilds.push(template);
+        return {
+          template,
+          popup: () => {},
+          closePopup: () => {},
+          getMenuItemById: (id) => {
+            const find = (items) => {
+              for (const item of items ?? []) {
+                if (item.id === id) return item;
+                const nested = Array.isArray(item.submenu) ? find(item.submenu) : null;
+                if (nested) return nested;
+              }
+              return null;
+            };
+            return find(template);
+          },
+        };
+      },
       setApplicationMenu: (menu) => {
         calls.appMenu = menu;
       },
@@ -545,6 +557,7 @@ function loadNavigationHarness({
       ...urlHelpers,
       normalizeUrl: normalizeServer,
       expandDatabricksWorkspaceUrl: expandWorkspace,
+      isDatabricksOAuthServerUrl: isDatabricksHost,
       fetchServerManifest: async (url) => {
         calls.manifests.push(url);
         return manifest;
@@ -776,6 +789,12 @@ function loadNavigationHarness({
     localRequires["./desktopOpenServer"] = { startDesktopOpenServer: desktopOpenServer };
   }
 
+  if (workspaceSshForwards) {
+    localRequires["./workspaceSshForwards"] = {
+      createWorkspaceSshForwards: () => workspaceSshForwards,
+    };
+  }
+
   if (sshPreviewVerification) {
     localRequires["./sshPreviewIdentity"] = {
       verifySshPreviewIdentity: sshPreviewVerification,
@@ -810,6 +829,7 @@ function loadNavigationHarness({
     "\nmodule.exports.setBrowserHandoffTimeoutMs = (ms) => { browserHandoffTimeoutMs = ms; };" +
     "\nmodule.exports.registerConversationShownReset = registerConversationShownReset;" +
     "\nmodule.exports.registerLocalhostAccess = registerLocalhostAccess;" +
+    "\nmodule.exports.attachContextMenu = attachContextMenu;" +
     "\nmodule.exports.notificationTestApi = { retainedNotifications: () => retainedNotifications, maxRetainedNotifications: () => MAX_RETAINED_NOTIFICATIONS };" +
     "\nmodule.exports.testApi = { handleDeepLink, buildMenu, openFindBar, signOutOfServer, createWindow, createBrowserRegistryForWindow, loadServerUrl, loadSetupPage, pinWindow, setWindowServerUrl, startArcaHostConnect, pickWorkspaceForBridge, registerIpc, registerPermissions, registerSessionExpiryAccess, registerNavigationFallbacks, windows, SETUP_PAGE, SERVER_SELECTOR_V2_PAGE, disposeAuth: () => { databricksAuth?.dispose(); oidcAuth?.dispose(); for (const watch of awayWatches.values()) watch.dispose(); }, setAwayBannerDelayMs: (ms) => { awayBannerDelayMs = ms; }, setReconnectDelaysMs: (delays) => { reconnectDelaysMs = delays; }, reconnectDelaysMs: () => reconnectDelaysMs, setReconnectSlowDelayMs: (ms) => { reconnectSlowDelayMs = ms; }, reconnectSlowDelayMs: () => reconnectSlowDelayMs, setBlockedHintDelayMs: (ms) => { blockedHintDelayMs = ms; }, blockedHintDelayMs: () => blockedHintDelayMs, setServerResponseTimeoutMs: (ms) => { serverResponseTimeoutMs = ms; }, serverResponseTimeoutMs: () => serverResponseTimeoutMs, cancelReconnect };";
   const module = { exports: {} };
@@ -850,6 +870,7 @@ function loadNavigationHarness({
   api.setBrowserHandoffTimeoutMs = module.exports.setBrowserHandoffTimeoutMs;
   api.registerConversationShownReset = module.exports.registerConversationShownReset;
   api.registerLocalhostAccess = module.exports.registerLocalhostAccess;
+  api.attachContextMenu = module.exports.attachContextMenu;
   api.windows.set(win, {
     origin: new URL(serverUrl).origin,
     serverUrl,
@@ -866,6 +887,8 @@ function loadNavigationHarness({
     overlay,
     bannerCalls,
     browserRegistryCalls,
+    menuBuilds,
+    copyImageCalls,
     browserRegistryDeps: () => browserRegistryDeps,
     browserIpcDeps: () => browserIpcDeps,
     permissionPromptCalls,
@@ -4120,8 +4143,66 @@ describe("browser conversation handoff", () => {
     // The window's current server, and one saved from an earlier connection.
     assert.equal(options.isKnownOrigin("http://localhost:6767"), true);
     assert.equal(options.isKnownOrigin("https://saved.example.com"), true);
-    assert.equal(options.isKnownOrigin("https://attacker.example"), false);
+    assert.equal(await options.isKnownOrigin("https://attacker.example"), false);
+    assert.equal(
+      await options.serverOriginFor("http://localhost:6767", undefined),
+      "http://localhost:6767",
+    );
     h.api.disposeAuth();
+  });
+
+  // Wiring only: the listener and the Databricks-host rule are stand-ins here, and are
+  // tested for real in desktopOpenServer.test.js and url.test.js.
+  it("takes a page on an account's shared host to the connected workspace its address names", async (t) => {
+    const front = "https://front.cloud.example";
+    const first = "https://workspace-1.cloud.example";
+    const second = "https://workspace-2.cloud.example";
+    const configs = {
+      [front]: { host_type: "unified", account_id: "account-a" },
+      [first]: { host_type: "workspace", account_id: "account-a", workspace_id: "111" },
+      [second]: { host_type: "workspace", account_id: "account-a", workspace_id: "222" },
+      // A shared host of an account the app has no workspace of.
+      "https://other.cloud.example": { host_type: "unified", account_id: "account-b" },
+    };
+    const asked = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (url) => {
+      asked.push(String(url));
+      const config = configs[new URL(url).origin];
+      return new Response(JSON.stringify(config ?? {}), { status: config ? 200 : 404 });
+    };
+    t.after(() => {
+      globalThis.fetch = originalFetch;
+    });
+    let options;
+    const h = loadNavigationHarness({
+      // One workspace has a window open; the other is only saved from an earlier connection.
+      serverUrl: `${first}/omnigent`,
+      savedServerUrl: `${second}/omnigent`,
+      isDatabricksHost: (origin) => /^https:\/\/[a-z0-9-]+\.cloud\.example$/.test(origin),
+      desktopOpenServer: async (given) => {
+        options = given;
+        return { port: 28417, close: async () => {} };
+      },
+    });
+    t.after(() => h.api.disposeAuth());
+    await h.api.startDesktopOpenListener();
+
+    assert.equal(await options.isKnownOrigin(front), true);
+    assert.equal(await options.serverOriginFor(front, `${front}/ml/c/abc?o=222`), second);
+    assert.equal(await options.serverOriginFor(front, `${front}/ml/c/abc?o=111`), first);
+    // The page names no workspace, or one the app isn't connected to.
+    for (const pageUrl of [undefined, `${front}/?o=333`]) {
+      // oxlint-disable-next-line no-await-in-loop -- one address at a time
+      assert.equal(await options.serverOriginFor(front, pageUrl), null, String(pageUrl));
+    }
+    // Another account's shared host, and a host the Databricks-host rule turns away, unasked.
+    assert.equal(await options.isKnownOrigin("https://other.cloud.example"), false);
+    assert.equal(await options.isKnownOrigin("https://front.elsewhere.example"), false);
+    assert.equal(
+      asked.some((url) => url.includes("elsewhere.example")),
+      false,
+    );
   });
 
   /** Start the listener with a short wait, and return what it hands to `openLink`. */
@@ -4551,11 +4632,13 @@ describe("floating panel wiring", () => {
     assert.equal(panel.destroyed, true);
   });
 
-  const openFromPanel = async (h, routePath, launchMessage) => ({
+  // Args: route, retired message slot (always null from the panel), launch note.
+  const openFromPanel = async (h, routePath, launchMessage, launchNote) => ({
     ...(await h.ipc.get("omnigent:floating-composer:open-in-main-window")(
       fromPanel(h),
       routePath,
       launchMessage,
+      launchNote,
     )),
   });
 
@@ -4648,52 +4731,44 @@ describe("floating panel wiring", () => {
     h.ipc.get("omnigent:floating-composer:announce")(event, 1);
     return event;
   };
-  /** The same document, also subscribed to launch offers. */
+  /** The same document, also subscribed to launch notes. */
   const subscribeMain = (h, main) => {
     const event = announceMain(h, main);
-    h.ipc.get("omnigent:floating-composer:launch-takers")(event, true);
+    h.ipc.get("omnigent:floating-composer:launch-notes")(event, true);
     return event;
   };
-  const launchMessage = (overrides = {}) => ({
+  const STABLE_ID = "e".repeat(32);
+  const launchNote = (overrides = {}) => ({
+    sessionId: "abc",
+    stableId: STABLE_ID,
     text: "Fix the build",
-    skill: null,
     files: [],
     ...overrides,
   });
-  const offerTo = (main) =>
-    main.sent.findLast(([channel]) => channel === "omnigent:floating-composer:launch-offer")?.[1];
-  const confirmOffer = (h, event, offerId) =>
-    h.ipc.get("omnigent:floating-composer:launch-confirm")(event, offerId);
+  /** The launch-note events a main window was sent, in order. */
+  const notesTo = (main) =>
+    main.sent
+      .filter(([channel]) => channel === "omnigent:floating-composer:launch-note")
+      .map(([, event]) => event);
+  const expiredLines = (log) =>
+    log.mock.calls.filter(({ arguments: [line] }) => String(line).includes("launch note expired"));
 
-  it("offers a launch's message to the subscribed window it routes to, and resolves once that window confirms", async (t) => {
-    t.mock.timers.enable({ apis: ["setTimeout"] });
+  it("sends a subscribed window the launch's note, then the route, in that order", async (t) => {
     const h = loadNavigationHarness({ platform: "darwin" });
     t.after(h.cleanup);
     h.api.registerIpc();
     openPanel(h);
     const main = addMain(h);
-    const event = subscribeMain(h, main);
-    const bytes = new Uint8Array([1, 2]);
-    const opened = openFromPanel(
-      h,
-      "/c/abc",
-      launchMessage({ files: [{ name: "notes.txt", type: "text/plain", bytes }] }),
-    );
-    // Routed first, so the page can navigate before it takes the message.
-    assert.deepEqual(main.sent[0], ["omnigent:open-path", "/c/abc"]);
-    const offer = offerTo(main);
-    assert.deepEqual(offer, { offerId: offer.offerId, sessionId: "abc" });
-    const taken = await h.ipc.get("omnigent:floating-composer:launch-take")(event, offer.offerId);
-    assert.deepEqual(taken, {
-      text: "Fix the build",
-      skill: null,
-      files: [{ name: "notes.txt", type: "text/plain", bytes }],
-    });
-    assert.equal(await confirmOffer(h, event, offer.offerId), true);
-    assert.deepEqual(await opened, { ok: true, delivery: "page" });
+    subscribeMain(h, main);
+
+    assert.deepEqual(await openFromPanel(h, "/c/abc", null, launchNote()), { ok: true });
+    assert.deepEqual(main.sent, [
+      ["omnigent:floating-composer:launch-note", { kind: "show", note: launchNote() }],
+      ["omnigent:open-path", "/c/abc"],
+    ]);
   });
 
-  it("gives a window that only announced, without subscribing, the route but no offer", async (t) => {
+  it("routes an unsubscribed window at once, and sends its note when the page subscribes", async (t) => {
     t.mock.timers.enable({ apis: ["setTimeout"] });
     const h = loadNavigationHarness({ platform: "darwin" });
     t.after(h.cleanup);
@@ -4701,11 +4776,324 @@ describe("floating panel wiring", () => {
     openPanel(h);
     const main = addMain(h);
     announceMain(h, main);
-    assert.deepEqual(await openFromPanel(h, "/c/abc", launchMessage()), { ok: true });
+
+    assert.deepEqual(await openFromPanel(h, "/c/abc", null, launchNote()), { ok: true });
+    assert.deepEqual(main.sent, [["omnigent:open-path", "/c/abc"]]);
+    subscribeMain(h, main);
+    assert.deepEqual(notesTo(main), [{ kind: "show", note: launchNote() }]);
+  });
+
+  it("queues the note for the window it opens, and sends it when that page subscribes", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const h = loadNavigationHarness({ platform: "darwin" });
+    t.after(h.cleanup);
+    h.api.registerIpc();
+    openPanel(h);
+    const built = h.calls.windowOptions.length;
+
+    assert.deepEqual(await openFromPanel(h, "/c/abc", null, launchNote()), { ok: true });
+    assert.equal(h.calls.windowOptions.length, built + 1);
+    // The new window's page loads the session, announces, and subscribes: the queued note follows.
+    const opened = [...h.api.windows.keys()].at(-1);
+    const frame = { url: `${serverUrl}/c/abc` };
+    opened.webContents.getURL = () => frame.url;
+    opened.webContents.mainFrame = frame;
+    opened.webContents.send = (channel, event) => (opened.sent ??= []).push([channel, event]);
+    const fromWebContents = h.electron.BrowserWindow.fromWebContents;
+    h.electron.BrowserWindow.fromWebContents = (sender) =>
+      sender === opened.webContents ? opened : fromWebContents(sender);
+    const event = { sender: opened.webContents, senderFrame: frame };
+    h.ipc.get("omnigent:floating-composer:announce")(event, 1);
+    h.ipc.get("omnigent:floating-composer:launch-notes")(event, true);
+    assert.deepEqual(notesTo(opened), [{ kind: "show", note: launchNote() }]);
+  });
+
+  it("logs once when a note expires unsent, and never sends it afterwards", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const log = t.mock.method(console, "log", () => {});
+    const h = loadNavigationHarness({ platform: "darwin" });
+    t.after(h.cleanup);
+    h.api.registerIpc();
+    openPanel(h);
+    const main = addMain(h);
+    announceMain(h, main);
+    await openFromPanel(h, "/c/abc", null, launchNote());
+
+    t.mock.timers.tick(FLOATING_LAUNCH_NOTE_TIMEOUT_MS - 1);
+    assert.equal(expiredLines(log).length, 0);
+    t.mock.timers.tick(1);
+    assert.equal(expiredLines(log).length, 1);
+    subscribeMain(h, main);
+    assert.deepEqual(notesTo(main), []);
+  });
+
+  it("forwards a withdrawal to the window holding the note", async (t) => {
+    const h = loadNavigationHarness({ platform: "darwin" });
+    t.after(h.cleanup);
+    h.api.registerIpc();
+    openPanel(h);
+    const main = addMain(h);
+    subscribeMain(h, main);
+    await openFromPanel(h, "/c/abc", null, launchNote());
+
+    h.ipc.get("omnigent:floating-composer:launch-note-withdraw")(fromPanel(h), {
+      sessionId: "abc",
+      stableId: STABLE_ID,
+    });
+
+    assert.deepEqual(notesTo(main).at(-1), {
+      kind: "withdraw",
+      sessionId: "abc",
+      stableId: STABLE_ID,
+    });
+  });
+
+  for (const goneEvent of ["destroyed", "render-process-gone"]) {
+    it(`withdraws the notes a panel delivered when the panel goes away (${goneEvent})`, async (t) => {
+      const h = loadNavigationHarness({ platform: "darwin" });
+      t.after(h.cleanup);
+      h.api.registerIpc();
+      openPanel(h);
+      const main = addMain(h);
+      subscribeMain(h, main);
+      await openFromPanel(h, "/c/abc", null, launchNote());
+
+      // The panel's page crashed or was replaced before it could settle its note.
+      h.webContents.emit(goneEvent);
+
+      assert.deepEqual(notesTo(main).at(-1), {
+        kind: "withdraw",
+        sessionId: "abc",
+        stableId: STABLE_ID,
+      });
+    });
+  }
+
+  it("drops a queued note that is withdrawn before its page subscribes", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const h = loadNavigationHarness({ platform: "darwin" });
+    t.after(h.cleanup);
+    h.api.registerIpc();
+    openPanel(h);
+    const main = addMain(h);
+    announceMain(h, main);
+    await openFromPanel(h, "/c/abc", null, launchNote());
+
+    h.ipc.get("omnigent:floating-composer:launch-note-withdraw")(fromPanel(h), {
+      sessionId: "abc",
+      stableId: STABLE_ID,
+    });
+    subscribeMain(h, main);
+
+    assert.deepEqual(notesTo(main), []);
+  });
+
+  it("ignores a message in the old second argument, and offers nothing", async (t) => {
+    const h = loadNavigationHarness({ platform: "darwin" });
+    t.after(h.cleanup);
+    h.api.registerIpc();
+    openPanel(h);
+    const main = addMain(h);
+    subscribeMain(h, main);
+
+    const oldMessage = { text: "Fix the build", skill: null, files: [] };
+    assert.deepEqual(await openFromPanel(h, "/c/abc", oldMessage), { ok: true });
     assert.deepEqual(main.sent, [["omnigent:open-path", "/c/abc"]]);
   });
 
-  it("refuses to take a window that subscribes without announcing support", async (t) => {
+  for (const [what, routePath, overrides] of [
+    ["a route that isn't a session", "/settings/import", {}],
+    ["a session other than the route's", "/c/abc", { sessionId: "xyz" }],
+    ["a malformed stable id", "/c/abc", { stableId: "not-a-stable-id" }],
+    [
+      "attachment bytes that aren't a Uint8Array",
+      "/c/abc",
+      { files: [{ name: "a.txt", type: "text/plain", bytes: [104, 105] }] },
+    ],
+  ]) {
+    it(`drops a note with ${what}, and opens the route alone`, async (t) => {
+      const h = loadNavigationHarness({ platform: "darwin" });
+      t.after(h.cleanup);
+      h.api.registerIpc();
+      openPanel(h);
+      const main = addMain(h);
+      subscribeMain(h, main);
+
+      assert.deepEqual(await openFromPanel(h, routePath, null, launchNote(overrides)), {
+        ok: true,
+      });
+      assert.deepEqual(main.sent, [["omnigent:open-path", routePath]]);
+      assert.deepEqual(notesTo(main), []);
+    });
+  }
+
+  it("settles a shown note without sending its window anything", async (t) => {
+    const h = loadNavigationHarness({ platform: "darwin" });
+    t.after(h.cleanup);
+    h.api.registerIpc();
+    openPanel(h);
+    const main = addMain(h);
+    subscribeMain(h, main);
+    await openFromPanel(h, "/c/abc", null, launchNote());
+
+    h.ipc.get("omnigent:floating-composer:launch-note-settle")(fromPanel(h), {
+      sessionId: "abc",
+      stableId: STABLE_ID,
+    });
+    // The settled note is gone: a later withdraw has nothing left to reach.
+    h.ipc.get("omnigent:floating-composer:launch-note-withdraw")(fromPanel(h), {
+      sessionId: "abc",
+      stableId: STABLE_ID,
+    });
+
+    assert.deepEqual(notesTo(main), [{ kind: "show", note: launchNote() }]);
+  });
+
+  it("takes a shown note back from a document that has been replaced, so a later withdraw reaches none", async (t) => {
+    const h = loadNavigationHarness({ platform: "darwin" });
+    t.after(h.cleanup);
+    h.api.registerIpc();
+    openPanel(h);
+    const main = addMain(h);
+    subscribeMain(h, main);
+    await openFromPanel(h, "/c/abc", null, launchNote());
+
+    // The window navigates to a new document: the old one's shown note goes with it.
+    main.webContents.emit("did-navigate");
+    h.ipc.get("omnigent:floating-composer:launch-note-withdraw")(fromPanel(h), {
+      sessionId: "abc",
+      stableId: STABLE_ID,
+    });
+
+    assert.deepEqual(notesTo(main), [{ kind: "show", note: launchNote() }]);
+  });
+
+  it("keeps a shown note through an unsubscribe, so a later withdraw still reaches the page", async (t) => {
+    const h = loadNavigationHarness({ platform: "darwin" });
+    t.after(h.cleanup);
+    h.api.registerIpc();
+    openPanel(h);
+    const main = addMain(h);
+    const event = subscribeMain(h, main);
+    await openFromPanel(h, "/c/abc", null, launchNote());
+
+    // The page unsubscribes, but its document is still the one showing the note.
+    h.ipc.get("omnigent:floating-composer:launch-notes")(event, false);
+    h.ipc.get("omnigent:floating-composer:launch-note-withdraw")(fromPanel(h), {
+      sessionId: "abc",
+      stableId: STABLE_ID,
+    });
+
+    assert.deepEqual(notesTo(main), [
+      { kind: "show", note: launchNote() },
+      { kind: "withdraw", sessionId: "abc", stableId: STABLE_ID },
+    ]);
+  });
+
+  it("sends a queued note whose message was posted once its page subscribes, then forgets it", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const h = loadNavigationHarness({ platform: "darwin" });
+    t.after(h.cleanup);
+    h.api.registerIpc();
+    openPanel(h);
+    const main = addMain(h);
+    announceMain(h, main);
+    await openFromPanel(h, "/c/abc", null, launchNote());
+
+    // The panel's message is posted before the window's page subscribes.
+    h.ipc.get("omnigent:floating-composer:launch-note-settle")(fromPanel(h), {
+      sessionId: "abc",
+      stableId: STABLE_ID,
+    });
+    subscribeMain(h, main);
+    h.ipc.get("omnigent:floating-composer:launch-note-withdraw")(fromPanel(h), {
+      sessionId: "abc",
+      stableId: STABLE_ID,
+    });
+
+    assert.deepEqual(notesTo(main), [{ kind: "show", note: launchNote() }]);
+  });
+
+  it("expires a settled queued note at the usual time when no page takes it", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const log = t.mock.method(console, "log", () => {});
+    const h = loadNavigationHarness({ platform: "darwin" });
+    t.after(h.cleanup);
+    h.api.registerIpc();
+    openPanel(h);
+    const main = addMain(h);
+    announceMain(h, main);
+    await openFromPanel(h, "/c/abc", null, launchNote());
+    h.ipc.get("omnigent:floating-composer:launch-note-settle")(fromPanel(h), {
+      sessionId: "abc",
+      stableId: STABLE_ID,
+    });
+
+    t.mock.timers.tick(FLOATING_LAUNCH_NOTE_TIMEOUT_MS);
+    assert.equal(expiredLines(log).length, 1);
+    subscribeMain(h, main);
+    assert.deepEqual(notesTo(main), []);
+  });
+
+  it("drops a queued note whose window has moved to another server before its page subscribes", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const h = loadNavigationHarness({ platform: "darwin" });
+    t.after(h.cleanup);
+    h.api.registerIpc();
+    openPanel(h);
+    const main = addMain(h);
+    announceMain(h, main);
+    await openFromPanel(h, "/c/abc", null, launchNote());
+
+    const other = "https://other.example/omnigent";
+    const state = h.api.windows.get(main);
+    state.serverUrl = other;
+    state.origin = "https://other.example";
+    main.url = `${other}/`;
+    subscribeMain(h, main);
+
+    assert.deepEqual(notesTo(main), [], "the other server gets none of the note");
+  });
+
+  it("ignores a withdrawal or settlement from a main window or a foreign origin, and still sends the queued note", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const h = loadNavigationHarness({ platform: "darwin" });
+    t.after(h.cleanup);
+    h.api.registerIpc();
+    openPanel(h);
+    const main = addMain(h);
+    announceMain(h, main);
+    await openFromPanel(h, "/c/abc", null, launchNote());
+
+    const fromMain = { sender: main.webContents, senderFrame: { url: main.url } };
+    const foreign = { sender: h.webContents, senderFrame: { url: "https://evil.example/" } };
+    for (const event of [fromMain, foreign]) {
+      h.ipc.get("omnigent:floating-composer:launch-note-withdraw")(event, {
+        sessionId: "abc",
+        stableId: STABLE_ID,
+      });
+      h.ipc.get("omnigent:floating-composer:launch-note-settle")(event, {
+        sessionId: "abc",
+        stableId: STABLE_ID,
+      });
+    }
+    assert.deepEqual(notesTo(main), [], "nothing is forwarded");
+
+    subscribeMain(h, main);
+    assert.deepEqual(notesTo(main), [{ kind: "show", note: launchNote() }]);
+    // The note is still the panel's: a refused settlement would have ended it on subscribe.
+    h.ipc.get("omnigent:floating-composer:launch-note-withdraw")(fromPanel(h), {
+      sessionId: "abc",
+      stableId: STABLE_ID,
+    });
+    assert.deepEqual(notesTo(main).at(-1), {
+      kind: "withdraw",
+      sessionId: "abc",
+      stableId: STABLE_ID,
+    });
+  });
+
+  it("refuses to send notes to a window that subscribes without announcing support", async (t) => {
     t.mock.timers.enable({ apis: ["setTimeout"] });
     const h = loadNavigationHarness({ platform: "darwin" });
     t.after(h.cleanup);
@@ -4714,158 +5102,13 @@ describe("floating panel wiring", () => {
     const main = addMain(h);
     const frame = { url: main.url };
     main.webContents.mainFrame = frame;
-    h.ipc.get("omnigent:floating-composer:launch-takers")(
+    h.ipc.get("omnigent:floating-composer:launch-notes")(
       { sender: main.webContents, senderFrame: frame },
       true,
     );
-    assert.deepEqual(await openFromPanel(h, "/c/abc", launchMessage()), { ok: true });
+
+    assert.deepEqual(await openFromPanel(h, "/c/abc", null, launchNote()), { ok: true });
     assert.deepEqual(main.sent, [["omnigent:open-path", "/c/abc"]]);
-  });
-
-  it("delivers the message itself when the offered window doesn't confirm in time, and refuses its late confirm", async (t) => {
-    t.mock.timers.enable({ apis: ["setTimeout"] });
-    const h = loadNavigationHarness({ platform: "darwin" });
-    t.after(h.cleanup);
-    h.api.registerIpc();
-    openPanel(h);
-    const main = addMain(h);
-    const event = subscribeMain(h, main);
-    const opened = openFromPanel(h, "/c/abc", launchMessage());
-    const offer = offerTo(main);
-    t.mock.timers.tick(FLOATING_LAUNCH_OFFER_TIMEOUT_MS - 1);
-    const taken = h.ipc.get("omnigent:floating-composer:launch-take")(event, offer.offerId);
-    assert.notEqual(taken, null, "still open a tick before the timeout");
-    t.mock.timers.tick(1);
-    assert.deepEqual(await opened, { ok: true });
-    assert.equal(await confirmOffer(h, event, offer.offerId), false);
-  });
-
-  it("ends an offer at once when its document goes or its page unsubscribes, without waiting", async (t) => {
-    t.mock.timers.enable({ apis: ["setTimeout"] });
-    const h = loadNavigationHarness({ platform: "darwin" });
-    t.after(h.cleanup);
-    h.api.registerIpc();
-    openPanel(h);
-    const main = addMain(h);
-    subscribeMain(h, main);
-    const gone = openFromPanel(h, "/c/abc", launchMessage());
-    main.webContents.emit("did-navigate");
-    assert.deepEqual(await gone, { ok: true });
-
-    // The reloaded document announces and subscribes again, then unsubscribes.
-    const event = subscribeMain(h, main);
-    const unsubscribed = openFromPanel(h, "/c/def", launchMessage());
-    assert.equal(offerTo(main).sessionId, "def");
-    h.ipc.get("omnigent:floating-composer:launch-takers")(event, false);
-    assert.deepEqual(await unsubscribed, { ok: true });
-  });
-
-  it("tells the panel whether the window it would route to can take a launch", async (t) => {
-    t.mock.timers.enable({ apis: ["setTimeout"] });
-    const h = loadNavigationHarness({ platform: "darwin" });
-    t.after(h.cleanup);
-    h.api.registerIpc();
-    openPanel(h);
-    const probe = () => h.ipc.get("omnigent:floating-composer:can-hand-off")(fromPanel(h));
-    const main = addMain(h);
-    assert.equal(await probe(), false);
-    subscribeMain(h, main);
-    assert.equal(await probe(), true);
-  });
-
-  it("a decline from the offered page ends its offer at once, so the panel delivers", async (t) => {
-    t.mock.timers.enable({ apis: ["setTimeout"] });
-    const h = loadNavigationHarness({ platform: "darwin" });
-    t.after(h.cleanup);
-    h.api.registerIpc();
-    openPanel(h);
-    const main = addMain(h);
-    const event = subscribeMain(h, main);
-    const opened = openFromPanel(h, "/c/abc", launchMessage());
-    const offer = offerTo(main);
-    const decline = h.ipc.get("omnigent:floating-composer:launch-decline");
-    assert.equal(await decline(event, offer.offerId), true);
-    assert.deepEqual(await opened, { ok: true });
-    assert.equal(await confirmOffer(h, event, offer.offerId), false);
-  });
-
-  it("refuses take, confirm and decline from another window, a subframe or another origin", async (t) => {
-    t.mock.timers.enable({ apis: ["setTimeout"] });
-    const h = loadNavigationHarness({ platform: "darwin" });
-    t.after(h.cleanup);
-    h.api.registerIpc();
-    openPanel(h);
-    const main = addMain(h);
-    const event = subscribeMain(h, main);
-    const opened = openFromPanel(h, "/c/abc", launchMessage());
-    const offer = offerTo(main);
-    const take = h.ipc.get("omnigent:floating-composer:launch-take");
-    const decline = h.ipc.get("omnigent:floating-composer:launch-decline");
-    const foreign = addMain(h, { url: `${serverUrl}/` });
-    const foreignFrame = { url: foreign.url };
-    foreign.webContents.mainFrame = foreignFrame;
-    const refused = [
-      {
-        label: "another window",
-        event: { sender: foreign.webContents, senderFrame: foreignFrame },
-      },
-      { label: "a subframe", event: { sender: main.webContents, senderFrame: { url: main.url } } },
-    ];
-    const answers = await Promise.all(
-      refused.map(async ({ label, event: foreignEvent }) => ({
-        label,
-        took: await take(foreignEvent, offer.offerId),
-        confirmed: await confirmOffer(h, foreignEvent, offer.offerId),
-        declined: await decline(foreignEvent, offer.offerId),
-      })),
-    );
-    for (const { label, took, confirmed, declined } of answers) {
-      assert.equal(took, null, label);
-      assert.equal(confirmed, false, label);
-      assert.equal(declined, false, label);
-    }
-    // A top frame on another origin, from the offered window: only the origin check refuses it,
-    // since the window, the frame and the registry all match the offer.
-    const realFrame = main.webContents.mainFrame;
-    const realUrl = main.url;
-    const otherOriginFrame = { url: "https://evil.example/" };
-    main.webContents.mainFrame = otherOriginFrame;
-    main.url = otherOriginFrame.url;
-    const otherOrigin = { sender: main.webContents, senderFrame: otherOriginFrame };
-    try {
-      assert.equal(await take(otherOrigin, offer.offerId), null, "another origin");
-      assert.equal(await confirmOffer(h, otherOrigin, offer.offerId), false, "another origin");
-      assert.equal(await decline(otherOrigin, offer.offerId), false, "another origin");
-    } finally {
-      main.webContents.mainFrame = realFrame;
-      main.url = realUrl;
-    }
-    // Refusals leave the offer open for the page it was made to.
-    assert.deepEqual(await take(event, offer.offerId), {
-      text: "Fix the build",
-      skill: null,
-      files: [],
-    });
-    assert.equal(await confirmOffer(h, event, offer.offerId), true);
-    assert.deepEqual(await opened, { ok: true, delivery: "page" });
-  });
-
-  it("never offers a message that fails the shell's checks, or a page that isn't a session", async (t) => {
-    t.mock.timers.enable({ apis: ["setTimeout"] });
-    const h = loadNavigationHarness({ platform: "darwin" });
-    t.after(h.cleanup);
-    h.api.registerIpc();
-    openPanel(h);
-    const main = addMain(h);
-    subscribeMain(h, main);
-    assert.deepEqual(await openFromPanel(h, "/c/abc", launchMessage({ files: "notes" })), {
-      ok: true,
-    });
-    assert.deepEqual(await openFromPanel(h, "/settings/import", launchMessage()), { ok: true });
-    assert.deepEqual(main.sent, [
-      ["omnigent:open-path", "/c/abc"],
-      ["omnigent:open-path", "/settings/import"],
-    ]);
   });
 
   it("skips a more recent window that isn't showing the app for one that is", async (t) => {
@@ -6562,6 +6805,96 @@ describe("browser-view teardown on server change (src/main.js)", () => {
   });
 });
 
+// The shell window's context menu is the ONLY copy affordance for an image the
+// SPA previews (the desktop shell owns the right-click menu; there is no
+// browser-native fallback). Without an image branch, right-clicking a previewed
+// PNG popped no menu at all, so the image could not be copied.
+describe("shell window context menu — images", () => {
+  const baseParams = {
+    misspelledWord: "",
+    dictionarySuggestions: [],
+    linkURL: "",
+    isEditable: false,
+    selectionText: "",
+    mediaType: "none",
+    hasImageContents: false,
+    x: 0,
+    y: 0,
+  };
+
+  function makeMenuHarness() {
+    const harness = loadNavigationHarness({ registerFallbacks: false });
+    harness.api.attachContextMenu(harness.win);
+    return harness;
+  }
+
+  it("pops a menu with Copy Image over an image and copies at the click point", () => {
+    const harness = makeMenuHarness();
+    try {
+      harness.emit("context-menu", {
+        ...baseParams,
+        mediaType: "image",
+        hasImageContents: true,
+        x: 40,
+        y: 50,
+      });
+      assert.equal(harness.menuBuilds.length, 1, "an image right-click must pop a menu");
+      const labels = harness.menuBuilds[0].map((item) => item.label || item.type);
+      assert.ok(
+        labels.some((label) => /copy image/i.test(String(label))),
+        `the menu over an image must offer a copy-image item (got: ${labels.join(", ")})`,
+      );
+      harness.menuBuilds[0].find((item) => item.label === "Copy Image").click();
+      assert.deepEqual(harness.copyImageCalls, [[40, 50]]);
+    } finally {
+      harness.cleanup();
+    }
+  });
+
+  it("keeps link items ahead of Copy Image for a linked image", () => {
+    const harness = makeMenuHarness();
+    try {
+      harness.emit("context-menu", {
+        ...baseParams,
+        linkURL: "https://example.com/page",
+        mediaType: "image",
+        hasImageContents: true,
+        x: 1,
+        y: 2,
+      });
+      assert.equal(harness.menuBuilds.length, 1);
+      // Spread into a host-realm array: the template was built inside the vm
+      // context, and deepEqual rejects cross-realm Array prototypes.
+      assert.deepEqual(
+        [...harness.menuBuilds[0].map((item) => item.label || item.type)],
+        ["Copy Link Address", "separator", "Copy Image"],
+      );
+    } finally {
+      harness.cleanup();
+    }
+  });
+
+  it("pops no menu for an image with no contents to copy", () => {
+    const harness = makeMenuHarness();
+    try {
+      harness.emit("context-menu", { ...baseParams, mediaType: "image" });
+      assert.equal(harness.menuBuilds.length, 0, "a broken image has nothing to copy");
+    } finally {
+      harness.cleanup();
+    }
+  });
+
+  it("still pops nothing over dead space", () => {
+    const harness = makeMenuHarness();
+    try {
+      harness.emit("context-menu", { ...baseParams });
+      assert.equal(harness.menuBuilds.length, 0);
+    } finally {
+      harness.cleanup();
+    }
+  });
+});
+
 describe("onboarding runner IPC", () => {
   const server = "https://host.example/ml/omnigents";
   const setupFrame = (h) => ({ url: `file://${h.api.SETUP_PAGE}` });
@@ -7809,6 +8142,88 @@ describe("SSH connect IPC", () => {
       [...h.ipc.keys()].filter((channel) => /ssh/i.test(channel)),
       ["omnigent:ssh-connect"],
     );
+  });
+});
+
+describe("the SSH file access question", () => {
+  const server = "https://host.example/ml/omnigents";
+  // SSH would start here; failing it keeps the tests off the network.
+  const forwards = (tried = []) => ({
+    localSocket: async (destination) => {
+      tried.push(destination);
+      throw new Error("no SSH in tests");
+    },
+  });
+  const read = (h, hostId = "0123456789abcdef0123456789abcdef") =>
+    h.ipc.get("omnigent:workspace-socket-request")(
+      { sender: h.webContents, senderFrame: { url: server } },
+      {
+        hostId,
+        sshTarget: "devbox_alpha.ssh",
+        socketPath: "/tmp/omnigent-workspace-abc/workspace.sock",
+        path: "/omnigent.api.workspace.v1alpha1.WorkspaceService/ReadFile",
+        headers: {},
+        body: new Uint8Array(),
+      },
+    );
+  const savedSettings = (h) =>
+    fs.existsSync(h.settingsPath) ? JSON.parse(fs.readFileSync(h.settingsPath)) : {};
+
+  for (const [label, leave] of [
+    ["closed", (h) => (h.win.isDestroyed = () => true)],
+    ["moved to another server", (h) => h.api.setWindowServerUrl(h.win, "https://other.example/")],
+  ]) {
+    it(`saves nothing when Allow comes after its window ${label}`, async (t) => {
+      const h = loadNavigationHarness({ serverUrl: server, workspaceSshForwards: forwards() });
+      t.after(h.cleanup);
+      h.api.registerIpc();
+      const consent = Promise.withResolvers();
+      let asked = 0;
+      h.electron.dialog.showMessageBox = () => {
+        asked++;
+        return consent.promise;
+      };
+      const pending = read(h);
+      await until(() => asked === 1, "the question");
+      leave(h);
+      consent.resolve({ response: 1 });
+
+      await assert.rejects(pending, /not allowed/);
+      assert.equal(savedSettings(h).ssh_file_access_servers, undefined);
+    });
+  }
+
+  it("saves Allow for the server, asks none of its later hosts, and asks again once it is removed", async (t) => {
+    const tried = [];
+    const h = loadNavigationHarness({ serverUrl: server, workspaceSshForwards: forwards(tried) });
+    t.after(h.cleanup);
+    fs.writeFileSync(
+      h.settingsPath,
+      JSON.stringify({ ssh_file_access_servers: ["https://other.example/"] }),
+    );
+    h.api.registerIpc();
+    const questions = [];
+    let answer = 1;
+    h.electron.dialog.showMessageBox = async (_win, options) => {
+      questions.push([options.message, options.detail.split("\n")[0]]);
+      return { response: answer };
+    };
+
+    await assert.rejects(read(h, "a".repeat(32)));
+    assert.deepEqual(questions, [
+      ["Read session files over SSH for host.example?", `Server: ${server}`],
+    ]);
+    assert.deepEqual(savedSettings(h).ssh_file_access_servers, ["https://other.example/", server]);
+
+    await assert.rejects(read(h, "b".repeat(32)));
+    assert.equal(questions.length, 1, "the saved Allow covers the server's next host");
+    assert.deepEqual(tried, ["devbox_alpha.ssh", "devbox_alpha.ssh"], "each host is still probed");
+
+    fs.writeFileSync(h.settingsPath, JSON.stringify({ ssh_file_access_servers: [] }));
+    answer = 0;
+    await assert.rejects(read(h, "c".repeat(32)), /not allowed/);
+    assert.equal(questions.length, 2, "removing the server asks again, with no restart");
+    assert.equal(tried.length, 2, "and no SSH runs after Not now");
   });
 });
 

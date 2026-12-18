@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time
+import uuid
 from collections.abc import Callable
+from contextvars import ContextVar
 from pathlib import Path
 
 import pytest
@@ -16,7 +18,9 @@ from httpx import ASGITransport, AsyncClient
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.host.frames import (
+    CAP_CHROME_COPY_SIGN_INS,
     CAP_CHROME_PROFILE_SETUP,
+    CAP_CHROME_PROFILE_SETUP_CONFIG,
     CAP_HARNESS_ACCOUNTS,
     CAP_HARNESS_LOGIN,
     CAP_LONG_SESSION_MESSAGES,
@@ -33,6 +37,7 @@ from omnigent.host.frames import (
 )
 from omnigent.runner.chrome_browser_profile import ChromeBrowserProfileSetup
 from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_LOCAL
+from omnigent.server.feature_flags import DeploymentGate
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.routes._host_launch import HostLaunchTarget, resolve_host_launch
 from omnigent.server.routes.host_tunnel import create_host_tunnel_router
@@ -62,6 +67,7 @@ def _make_hello(
     gateway_inference: dict[str, bool] | None = None,
     harness_accounts: dict[str, dict[str, object]] | None = None,
     capabilities: list[str] | None = None,
+    workspace_file_mentions: dict[str, bool] | None = None,
 ) -> str:
     """Encode a HostHelloFrame for tests.
 
@@ -83,6 +89,7 @@ def _make_hello(
             gateway_inference=gateway_inference,
             harness_accounts=harness_accounts,
             capabilities=capabilities or [],
+            workspace_file_mentions=workspace_file_mentions,
         )
     )
 
@@ -104,6 +111,7 @@ def _build_host_api_app(
     *,
     harness_install: bool | Callable[[], bool] | None = None,
     chrome_profile_setup: ChromeBrowserProfileSetup | None = None,
+    chrome_browser_profile_setup_enabled: DeploymentGate = True,
 ) -> tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore]:
     """Build one replica's app over *db_uri*.
 
@@ -127,6 +135,7 @@ def _build_host_api_app(
             host_store,
             harness_install=False if harness_install is None else harness_install,
             chrome_profile_setup=chrome_profile_setup,
+            chrome_browser_profile_setup_enabled=chrome_browser_profile_setup_enabled,
         ),
         prefix="/v1",
     )
@@ -163,6 +172,7 @@ async def _connect_host(
     gateway_inference: dict[str, bool] | None = None,
     harness_accounts: dict[str, dict[str, object]] | None = None,
     capabilities: list[str] | None = None,
+    workspace_file_mentions: dict[str, bool] | None = None,
 ) -> ApplicationCommunicator:
     """Connect a mock host via WebSocket tunnel.
 
@@ -191,6 +201,7 @@ async def _connect_host(
                 gateway_inference,
                 harness_accounts,
                 capabilities,
+                workspace_file_mentions,
             ),
         },
     )
@@ -467,21 +478,35 @@ async def test_connect_requests_accounts_only_when_enabled_and_supported(
         assert isinstance(decode_host_frame(output["text"]), HostProbeAccountsFrame)
 
 
+_DOMAINS_ONLY_SETTING = ChromeBrowserProfileSetup(copy_sign_in_domains=["example.com"])
+
+
 @pytest.mark.parametrize(
     ("capabilities", "has_setting", "expects_settings"),
     [
         ([CAP_CHROME_PROFILE_SETUP], True, True),
         ([], True, False),
         ([CAP_CHROME_PROFILE_SETUP], False, False),
+        ([CAP_CHROME_PROFILE_SETUP, CAP_CHROME_COPY_SIGN_INS], "domains_only", True),
+        # A host that predates copy_sign_in_domains would read it as invalid.
+        ([CAP_CHROME_PROFILE_SETUP], "domains_only", False),
     ],
-    ids=["current-host", "older-host", "no-server-setting"],
+    ids=[
+        "current-host",
+        "older-host",
+        "no-server-setting",
+        "domains-only-copy-host",
+        "domains-only-older-host",
+    ],
 )
 async def test_connect_sends_chrome_profile_setup_only_to_capable_hosts(
-    db_uri: str, capabilities: list[str], has_setting: bool, expects_settings: bool
+    db_uri: str, capabilities: list[str], has_setting: bool | str, expects_settings: bool
 ) -> None:
     """An older host, or a server without a setting, sends no frame; hosts keep their own."""
     setting = (
-        ChromeBrowserProfileSetup(
+        _DOMAINS_ONLY_SETTING
+        if has_setting == "domains_only"
+        else ChromeBrowserProfileSetup(
             setup_start_url="https://sso.example.com/start",
             needs_setup_patterns=[r"https://sso\.example\.com/signin.*"],
         )
@@ -500,6 +525,104 @@ async def test_connect_sends_chrome_profile_setup_only_to_capable_hosts(
         assert ChromeBrowserProfileSetup.model_validate(frame.profile_setup) == setting
     else:
         assert await comm.receive_nothing(timeout=0.2)
+
+
+@pytest.mark.parametrize(
+    ("capabilities", "expects_prefix"),
+    [
+        ([CAP_CHROME_PROFILE_SETUP, CAP_CHROME_PROFILE_SETUP_CONFIG], True),
+        ([CAP_CHROME_PROFILE_SETUP], False),
+    ],
+    ids=["current-host", "host-without-match-modes"],
+)
+async def test_a_prefix_setting_reaches_older_hosts_as_equivalent_regexes(
+    db_uri: str, capabilities: list[str], expects_prefix: bool
+) -> None:
+    setting = ChromeBrowserProfileSetup(
+        setup_start_url="https://sso.example.com/start",
+        needs_setup_patterns=["https://sso.example.com/signin"],
+        needs_setup_match="prefix",
+    )
+    app, registry, _host_store, _conversations = _build_host_api_app(
+        db_uri, chrome_profile_setup=setting
+    )
+    comm = await _connect_host(app, registry, capabilities=capabilities)
+
+    frame = decode_host_frame((await comm.receive_output(timeout=1))["text"])
+    assert isinstance(frame, HostChromeProfileSetupSettingsFrame)
+    if expects_prefix:
+        assert frame.profile_setup == setting.to_json_object()
+    else:
+        assert "needs_setup_match" not in frame.profile_setup
+        assert frame.profile_setup["needs_setup_patterns"] == [
+            r"https://sso\.example\.com/signin.*"
+        ]
+
+
+async def test_profile_setup_is_gated_in_each_host_connections_workspace(db_uri: str) -> None:
+    workspace = ContextVar("workspace", default="outside-request")
+    setting = ChromeBrowserProfileSetup(setup_start_url="https://sso.example.com/start")
+    settings = {"enabled": True, "disabled": False}
+    calls: list[str] = []
+
+    def profile_setup_enabled() -> bool:
+        current = workspace.get()
+        calls.append(current)
+        if current == "error":
+            raise RuntimeError("flag unavailable")
+        return settings[current]
+
+    app, registry, _hosts, _conversations = _build_host_api_app(
+        db_uri,
+        chrome_profile_setup=setting,
+        chrome_browser_profile_setup_enabled=profile_setup_enabled,
+    )
+    assert calls == []
+    workspaces: dict[str, str] = {}
+
+    class WorkspaceContext:
+        def __init__(self, app):
+            self.app = app
+
+        async def __call__(self, scope, receive, send):
+            token = workspace.set(workspaces[scope["path"]])
+            try:
+                await self.app(scope, receive, send)
+            finally:
+                workspace.reset(token)
+
+    app.add_middleware(WorkspaceContext)
+    steps = (("enabled", setting), ("disabled", None), ("error", None), ("enabled", setting))
+    for index, (current, expected) in enumerate(steps):
+        host_id = str(uuid.uuid4())
+        workspaces[f"/v1/hosts/{host_id}/tunnel"] = current
+        comm = await _connect_host(
+            app,
+            registry,
+            host_id=host_id,
+            name=f"profile-host-{index}",
+            capabilities=[CAP_CHROME_PROFILE_SETUP],
+        )
+        if expected is not None:
+            frame = decode_host_frame((await comm.receive_output(timeout=1))["text"])
+            assert isinstance(frame, HostChromeProfileSetupSettingsFrame)
+            assert frame.profile_setup == expected.to_json_object()
+        else:
+            assert await comm.receive_nothing(timeout=0.2)
+        assert calls == [step[0] for step in steps[: index + 1]]
+
+    settings["enabled"] = False
+    assert await comm.receive_nothing(timeout=0.2)
+    assert calls == [step[0] for step in steps]
+
+    await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+    await comm.wait(timeout=5)
+    assert registry.get(host_id) is None
+    reconnected = await _connect_host(
+        app, registry, host_id=host_id, capabilities=[CAP_CHROME_PROFILE_SETUP]
+    )
+    assert await reconnected.receive_nothing(timeout=0.2)
+    assert calls == [*[step[0] for step in steps], "enabled"]
 
 
 async def test_hosts_api_surfaces_gateway_inference(
@@ -555,6 +678,7 @@ async def test_hosts_api_gateway_inference_null_for_older_host(
     assert listing.json()["hosts"][0]["gateway_inference"] is None
     assert single.status_code == 200
     assert single.json()["gateway_inference"] is None
+    assert single.json()["workspace_file_mentions"] is None
 
 
 async def test_gateway_inference_reconverges_after_a_server_restart(
@@ -649,7 +773,8 @@ async def test_list_and_get_host_report_online_from_other_replica(
     """
     app, registry_b, _hs, _cs = host_api_app
     # Replica B owns the WebSocket connection.
-    comm = await _connect_host(app, registry_b)
+    mentions = {"acp:demo": True}
+    comm = await _connect_host(app, registry_b, workspace_file_mentions=mentions)
 
     # Replica A: fresh app, fresh registry, same DB. It never sees
     # the host's WebSocket — only the persisted row.
@@ -675,6 +800,8 @@ async def test_list_and_get_host_report_online_from_other_replica(
     assert list_resp.status_code == 200
     hosts = list_resp.json()["hosts"]
     assert len(hosts) == 1, f"Replica A should see 1 host via the shared DB, got {len(hosts)}."
+    assert hosts[0]["workspace_file_mentions"] is None
+    assert get_resp.json()["workspace_file_mentions"] is None
     assert hosts[0]["status"] == "online", (
         "Replica A reported offline for a host connected to replica B — "
         "the read path is consulting the local registry instead of the DB."
@@ -693,6 +820,9 @@ async def test_list_and_get_host_report_online_from_other_replica(
             AsyncClient(transport=ASGITransport(app=app_a), base_url="http://test") as any_replica,
             AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as host_routed,
         ):
+            assert (await host_routed.get(f"/v1/hosts/{_HOST_ID}")).json()[
+                "workspace_file_mentions"
+            ] == mentions
             for free_gib, level in [(1, "critical"), (30, "normal")]:
                 await comm.send_input(
                     {

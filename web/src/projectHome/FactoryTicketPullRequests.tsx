@@ -1,7 +1,7 @@
 // A ticket's linked pull requests: each stays a link, and shows its live provider state
 // and CI once the server reads them.
 
-import { useId, useRef, useState } from "react";
+import { useCallback, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { GitPullRequestIcon } from "lucide-react";
 import {
   type InfiniteData,
@@ -9,6 +9,7 @@ import {
   type QueryClient,
   useInfiniteQuery,
   useQuery,
+  useQueryClient,
 } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import {
@@ -32,6 +33,33 @@ const NO_LINKS: Page<{ url: string }> & { unavailable: true } = {
 };
 
 type Listing = InfiniteData<Page<{ url: string }>>;
+
+export interface LoadedTicketPullRequests {
+  urls: readonly string[];
+  complete: boolean;
+}
+
+/** The listing already loaded by the pull request section, without starting a request. */
+export function useLoadedTicketPullRequests(
+  projectId: string,
+  ticketId: string,
+): LoadedTicketPullRequests {
+  const client = useQueryClient();
+  const subscribe = useCallback(
+    (onChange: () => void) => client.getQueryCache().subscribe(onChange),
+    [client],
+  );
+  const data = useSyncExternalStore(subscribe, () =>
+    client.getQueryData<Listing>(factoryKeys.ticketPullRequests(projectId, ticketId)),
+  );
+  return useMemo(
+    () => ({
+      urls: data?.pages.flatMap((page) => page.data.map(({ url }) => url)) ?? [],
+      complete: data?.pages.at(-1)?.next_cursor === null,
+    }),
+    [data],
+  );
+}
 
 /** A server without the listing (or a ticket that's gone) answers 404: show no section. */
 function isMissing(error: unknown): boolean {

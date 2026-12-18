@@ -13,6 +13,7 @@ from omnigent.db import envelope
 from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
 from omnigent.db.db_models import current_workspace_id
 from omnigent.db.utils import get_or_create_engine
+from omnigent.errors import OmnigentError
 from omnigent.factory.beta import kinds
 from omnigent.factory.beta import store as beta_store
 from omnigent.factory.beta.kinds import COUNTER_KIND_CODE
@@ -27,7 +28,7 @@ from omnigent.factory.beta.store import (
     day_of,
 )
 from omnigent.factory.beta.workers import run_sweep
-from omnigent.factory.runtime import FactoryRuntime
+from omnigent.factory.runtime import BETA_RETENTION_INTERVAL_SECONDS, FactoryRuntime
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.access import DefaultProjectAccessProvider
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
@@ -129,6 +130,30 @@ def test_a_moved_binding_locks_both_claims_before_any_counter(
     assert _link(store, project, binding, "C0SECOND") == Claimed(took_over=False)
     assert order[:3] == [binding, "C0SECOND", "C0FIRST"]
     assert set(order[3:]) == {"counter"}
+
+
+@pytest.mark.parametrize("legacy", [{}, {"cursor": [1]}], ids=["fresh", "legacy-cursor"])
+def test_hooked_pods_walk_claims_once_per_cycle(
+    store: SqlAlchemyBetaFactoryStore, clock: FakeClock, legacy: dict[str, Any]
+) -> None:
+    from unittest.mock import patch
+
+    if legacy:
+        store.acquire_lease("sweep", "legacy", 120, state=legacy)
+        store.release_lease("sweep", "legacy")
+
+    def tick(holder: str) -> None:
+        run_sweep(store, holder=holder, filter_projects=lambda _: set())
+
+    with patch.object(store, "next_claim_workspace", wraps=store.next_claim_workspace) as walk:
+        tick("first")
+        clock.now += BETA_RETENTION_INTERVAL_SECONDS - 1
+        tick("second")
+        tick("first")
+        assert walk.call_count == 1
+        clock.now += 1
+        tick("second")
+        assert walk.call_count == 2
 
 
 @pytest.mark.parametrize("failure", ["refusal", "cipher", "storage"])
@@ -317,3 +342,79 @@ def test_displaced_watcher_cleanup_deletes_only_its_generated_watcher(
     assert store.get_doc(project, BINDING, binding).payload["manager_pending_retirement"] is None
     runtime._stores.pop("beta")
     runtime.close()
+
+
+@pytest.mark.parametrize(
+    "created_by_link,cleanup_fails", [(False, False), (True, False), (True, True)]
+)
+@pytest.mark.usefixtures("frozen_recurrence_clock")
+def test_slack_unlink_stops_only_the_owners_manager(
+    db_uri: str,
+    created_by_link: bool,
+    cleanup_fails: bool,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from sqlalchemy import event
+
+    from omnigent.factory.beta.slack_manager import stop_manager
+    from omnigent.server.auth import LEVEL_READ
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+
+    # Factory must never delete a task it did not create, even when grant cleanup fails.
+    store = SqlAlchemyScheduledTaskStore(db_uri)
+    project_id = uuid.uuid4().hex
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    for user in ("owner@example.com", "viewer@example.com"):
+        permissions.ensure_user(user)
+    task_id = uuid.uuid4().hex
+    store.create(
+        task_id,
+        "Slack manager",
+        "Watch Slack",
+        "FREQ=HOURLY",
+        "owner@example.com",
+        uuid.uuid4().hex,
+        "UTC",
+        session_mode="continue",
+    )
+    permissions.grant_for_scheduled_task("viewer@example.com", task_id, LEVEL_READ)
+    binding = {
+        "manager_task_id": task_id,
+        "created_manager_task_id": task_id if created_by_link else None,
+    }
+    with pytest.raises(OmnigentError):
+        stop_manager(store, project_id, binding, actor="other@example.com")
+    assert store.get(task_id).state == "active"
+
+    # A database outage during grant deletion must not undo an owner's manager retirement.
+    def refuse_cleanup(cursor: Any, statement: str, parameters: Any, context: Any) -> None:
+        if statement.lstrip().startswith("DELETE") and "scheduled_task_shares" in statement:
+            cursor.execute('SELECT * FROM "private grant failure"')
+
+    if cleanup_fails:
+        event.listen(permissions._engine, "do_execute", refuse_cleanup)
+    try:
+        action = stop_manager(
+            store, project_id, binding, actor="owner@example.com", permissions=permissions
+        )
+    finally:
+        if cleanup_fails:
+            event.remove(permissions._engine, "do_execute", refuse_cleanup)
+    if not created_by_link:
+        # Only a link-created watcher may be deleted; another reference leaves the task as is.
+        assert action == "manager_reference_cleared"
+        assert store.get(task_id).state == "active"
+        assert permissions.list_for_scheduled_task(task_id)[0]
+        return
+    assert task_id not in {task.id for task in store.list_active_all_workspaces()}
+    if cleanup_fails:
+        assert "grant cleanup" in caplog.text
+        assert "private grant failure" not in caplog.text
+        assert permissions.list_for_scheduled_task(task_id)[0]
+        assert store.get(task_id) is None
+        stop_manager(
+            store, project_id, binding, actor="owner@example.com", permissions=permissions
+        )
+    assert not permissions.list_for_scheduled_task(task_id)[0]
+    saved = store.get(task_id)
+    assert saved is None or saved.state == "deleted"

@@ -26,6 +26,7 @@ import { resetArchiveNavigationForTests } from "./sessionCommands/archiveNavigat
 
 const mocks = vi.hoisted(() => ({
   isMobile: false,
+  factoryAvailable: false,
   projects: [{ id: "project-1", name: "Sprint 42" }] as {
     id: string | null;
     name: string;
@@ -136,6 +137,7 @@ function menuTree(
         info={{
           ...FALLBACK_SERVER_INFO,
           archive_worktree_cleanup: true,
+          factory_available: mocks.factoryAvailable,
           ...(capability === "missing" ? {} : { sibling_sessions: capability }),
         }}
       >
@@ -169,9 +171,43 @@ function openMenu() {
   });
 }
 
+it.each([false, true])("keeps a Factory role's project fixed on mobile=%s", (mobile) => {
+  mocks.isMobile = mobile;
+  mocks.factoryAvailable = true;
+  renderMenu({
+    conversation: { ...CONVERSATION, labels: { "omnigent.project_identity_id": "reviewer-role" } },
+    currentProject: "Sprint 42",
+  });
+  openMenu();
+  expect(screen.queryByTestId("header-move-to-project")).not.toBeInTheDocument();
+  expect(screen.getByRole("menuitem", { name: /^Rename/ })).toBeInTheDocument();
+  expect(
+    screen.queryByRole("textbox", { name: "Search or create project" }),
+  ).not.toBeInTheDocument();
+});
+
+it("restores a labelled session's project action when Factory turns off live", () => {
+  const overrides = {
+    conversation: { ...CONVERSATION, labels: { "omnigent.project_identity_id": "reviewer-role" } },
+    currentProject: "Sprint 42",
+  };
+  const client = new QueryClient();
+  mocks.factoryAvailable = true;
+  const view = render(menuTree(overrides, true, client));
+  openMenu();
+  expect(screen.queryByTestId("header-move-to-project")).not.toBeInTheDocument();
+  mocks.factoryAvailable = false;
+  view.rerender(menuTree(overrides, true, client));
+  expect(screen.getByTestId("header-move-to-project")).toBeInTheDocument();
+  mocks.factoryAvailable = true;
+  view.rerender(menuTree(overrides, true, client));
+  expect(screen.queryByTestId("header-move-to-project")).not.toBeInTheDocument();
+});
+
 beforeEach(() => {
   setOmnigentHostConfig({});
   mocks.isMobile = false;
+  mocks.factoryAvailable = false;
   mocks.projects = [{ id: "project-1", name: "Sprint 42" }];
   vi.clearAllMocks();
 });

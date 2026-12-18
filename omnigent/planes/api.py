@@ -10,6 +10,9 @@ from omnigent.stores.conversation_store import DeliveryClaim
 PLANE_API_VERSION = "1.2"
 PLANE_API_HEADER = "X-Omnigent-Plane-Api"
 PLANE_TOKEN_HEADER = "X-Omnigent-Plane-Token"
+ROLE_SESSION_PATH = "/internal/v1/role-sessions"
+DELEGATED_ROLE_SESSION_PATH = ROLE_SESSION_PATH + "/delegated"
+ROLE_DELEGATION_HEADER = "X-Omnigent-Role-Delegation"
 
 
 class PlaneError(BaseModel):
@@ -169,11 +172,15 @@ class RoleSessionRequest(BaseModel):
     title: str
     fields: dict[str, Any] = Field(default_factory=dict)
     identity_source: str | None = None
+    stopped_session_id: str | None = None
     authority: RoleSessionAuthority | None = None
     client_surface: str | None = Field(
         default=None, pattern=r"^(web|desktop|ios|android|mobile|cli|unknown)$"
     )
     browser_agent_tools: str | None = Field(default=None, pattern=r"^(on|trusted)$")
+    caller_slice_keyed: bool = False
+    started_by: str | None = None
+    starter_authority: RoleSessionAuthority | None = None
 
 
 class RoleSessionReply(BaseModel):

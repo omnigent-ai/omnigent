@@ -20,8 +20,8 @@ to customize.
   draft until the dialog closes, including the schedule and any custom prompt edits.
 - `factory-intake`: a Factory project's Connections menu offers Jira, Linear,
   GitHub and PagerDuty intake presets with the project and initial stage filled in.
-  The generated title follows the provider when starting a new provider draft;
-  each provider restores its own custom title when revisited. Instructions
+  A generated title follows the provider; a custom title carries into new provider
+  drafts, and a revisited provider restores its draft's title. Instructions
   ask for a bounded, best-effort search by source key/title and matching output
   links before commenting on an existing ticket or creating one with `external_ref`.
   They forbid source-status changes and source comments from the task session.
@@ -57,12 +57,16 @@ to customize.
   Calendar (in the event description). Sessions start whether it is checked or not.
 - `slack-thread-replies`: Slack **Message posted in a channel** triggers also send
   later replies in a handled message's thread to the session that handled it. The
-  session must reply to each canonical mention of the Omnigent bot; for other replies
-  it may respond when asked or needed, not for acknowledgements or conversation
-  between people. The manager resolves and saves the bot's Slack user ID and marks
-  mentions before truncating text. If identity or text cannot be verified, it still
-  forwards replies and the session uses the non-mention judgment. Factory followed
-  threads use the same rule. No reply starts a session, and the form has no control
+  session must reply to each reply marked as mentioning the Omnigent bot; for other
+  replies it may respond when asked or needed, not for acknowledgements or
+  conversation between people. The manager recognizes the bot by name: it checks
+  mentioned users with `users.info` and treats a bot named `omni` or `Omnigent`
+  (ignoring case) as the Omnigent bot, saving the verified IDs for later runs, and
+  plain `@omni` or `@Omnigent` text also counts; it marks replies before truncating
+  text. A mention whose lookup fails is marked unknown, and the reply is still
+  forwarded for the non-mention judgment. Factory followed threads use the same rule,
+  while Factory's top-level messages still need the exact canonical bot mention. No
+  reply starts a session, and the form has no control
   for it. Saving an existing form-based trigger again picks up the rule. Threads are
   followed for 24 hours after their latest reply, at most 10 at a time; DM and group
   DM triggers don't follow threads.
@@ -241,7 +245,24 @@ to customize.
   and session instructions. Returning to Schedule restores the schedule draft.
   Choose Run on, Agent, and session mode above Repeat. Expand Advanced to change
   model, effort, permissions, or an ending; for an integration trigger it also has
-  **Start a new session for each match**. With `automations_v2` on a server
+  **Start a new session for each match**. On a server that advertises
+  `scheduled_task_policies`, Advanced also has **Policies**: its + opens the
+  session Info panel's Add Policy dialog, each added policy shows as a chip with
+  a remove button, and every session a run starts is given them. Editing an
+  automation from its row menu or its detail page shows the saved policies;
+  removing chips replaces the list, and removing the last one clears it. A new
+  automation starts with the registry's default policies as chips (an
+  allowlist of tools, Slack reads limited to a Slack channel trigger's public
+  channels, and session containment), under a line saying they can be removed. A Slack trigger that watches
+  direct messages watches no channel, so it starts without the Slack channel
+  chip, which returns when the trigger is switched to a channel. While the tool allowlist is
+  kept, picking an MCP service the allowlist does not list adds a sentence to
+  that line naming the service and saying how to replace the allowlist. Create
+  stays off until those defaults have loaded; if loading fails, the row shows
+  **Couldn't load the policies** with **Retry**. On a
+  server without the capability, an automation that still has policies shows
+  them with **Remove all** only, since it does not run there until they are
+  removed. With `automations_v2` on a server
   supporting sub-hour schedules, use Repeat → Interval
   for a connected host or a continued sandbox session.
 - **Retries:** when `/v1/info` reports `scheduled_task_retries`, which needs

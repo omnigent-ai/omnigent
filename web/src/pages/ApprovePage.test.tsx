@@ -13,9 +13,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ApprovePage } from "./ApprovePage";
 import * as identity from "@/lib/identity";
+import { resetRateLimitWindowForTests, runRateLimitRecoveries } from "@/lib/throttleWindow";
+import * as sessionsApi from "@/lib/sessionsApi";
+import { ApiError } from "@/lib/apiError";
 
 vi.mock("@/lib/identity", () => ({
   authenticatedFetch: vi.fn(),
+}));
+vi.mock("@/lib/sessionsApi", async (importOriginal) => ({
+  ...(await importOriginal<typeof sessionsApi>()),
+  getSessionSlim: vi.fn(),
 }));
 
 /** A Response-like stub: only `ok`, `status`, and `json()` are read. */
@@ -43,6 +50,13 @@ function renderPage(sessionId = "sess_1", elicitationId = "eli_1") {
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+  resetRateLimitWindowForTests();
+});
+
+beforeEach(() => {
+  vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
+    labels: {},
+  } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
 });
 
 describe("ApprovePage states", () => {
@@ -105,6 +119,65 @@ describe("ApprovePage states", () => {
     expect(await screen.findByTestId("approval-card-command")).toHaveTextContent(
       "git push origin release",
     );
+  });
+
+  it("reads the session again once a rate limit lets it", async () => {
+    // WHY: a rate-limited session read isn't its answer, so the page keeps checking.
+    vi.mocked(identity.authenticatedFetch).mockResolvedValue(
+      jsonResponse({ status: "pending", message: "Run the migration?" }),
+    );
+    vi.mocked(sessionsApi.getSessionSlim)
+      .mockRejectedValueOnce(new ApiError("Too many requests", 429, null))
+      .mockResolvedValueOnce({
+        labels: {},
+      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
+    renderPage();
+    await waitFor(() => expect(sessionsApi.getSessionSlim).toHaveBeenCalledTimes(1));
+    expect(screen.getByText("Loading elicitation…")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
+
+    await act(async () => {
+      await runRateLimitRecoveries();
+    });
+    expect(await screen.findByRole("button", { name: "Approve" })).toBeInTheDocument();
+    expect(sessionsApi.getSessionSlim).toHaveBeenCalledTimes(2);
+  });
+
+  it("offers a Retry, not read-only, when the session read fails", async () => {
+    // WHY: a failed read says nothing about the session, so it mustn't read as read-only
+    // or leave the request unanswerable until a reload.
+    vi.mocked(identity.authenticatedFetch).mockResolvedValue(
+      jsonResponse({ status: "pending", message: "Run the migration?" }),
+    );
+    vi.mocked(sessionsApi.getSessionSlim)
+      .mockRejectedValueOnce(new ApiError("Service unavailable", 503, null))
+      .mockResolvedValueOnce({
+        labels: {},
+      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
+    renderPage();
+    expect(
+      await screen.findByText("Couldn't check whether this session can take an answer."),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("This session is read-only.")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByRole("button", { name: "Approve" })).toBeInTheDocument();
+    expect(sessionsApi.getSessionSlim).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps a structural read-only approval visible without actions", async () => {
+    vi.mocked(identity.authenticatedFetch).mockResolvedValue(
+      jsonResponse({ status: "pending", message: "Run the migration?" }),
+    );
+    vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
+      labels: { "omnigent.wrapper": "claude-code-native-ui-subagent" },
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
+    renderPage();
+
+    expect(await screen.findByText("This session is read-only.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Approve/ })).not.toBeInTheDocument();
+    expect(identity.authenticatedFetch).toHaveBeenCalledTimes(1);
   });
 
   it.each([
@@ -191,6 +264,65 @@ describe("ApprovePage states", () => {
     );
     renderPage();
     expect(await screen.findByText("Server error: 500")).toBeInTheDocument();
+  });
+
+  it("waits out a rate-limited load and loads again through the page's recovery", async () => {
+    // WHY: a 429 isn't the request's answer. The page keeps showing it's loading,
+    // and the page's rate-limit recovery loads it again once the limit lets it.
+    vi.mocked(identity.authenticatedFetch)
+      .mockResolvedValueOnce(jsonResponse(null, { ok: false, status: 429 }))
+      .mockResolvedValueOnce(jsonResponse({ status: "pending", message: "Run the migration?" }));
+    renderPage();
+    await waitFor(() => expect(identity.authenticatedFetch).toHaveBeenCalledTimes(1));
+    expect(screen.getByText("Loading elicitation…")).toBeInTheDocument();
+    expect(screen.queryByText(/Server error/)).not.toBeInTheDocument();
+
+    await act(async () => {
+      await runRateLimitRecoveries();
+    });
+    expect(await screen.findByRole("button", { name: "Approve" })).toBeInTheDocument();
+    // Loaded, so the recovery has nothing left to retry.
+    await act(async () => {
+      await runRateLimitRecoveries();
+    });
+    expect(identity.authenticatedFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps the page open until the server accepts the verdict, which retries a rate limit", async () => {
+    // WHY: a rate-limited verdict is retried from this page. Until the server accepts
+    // it, closing the page would drop the retry, so the page mustn't say it's safe to.
+    let accept!: (res: Response) => void;
+    vi.mocked(identity.authenticatedFetch)
+      .mockResolvedValueOnce(jsonResponse({ status: "pending", message: "Run the migration?" }))
+      .mockReturnValueOnce(
+        new Promise<Response>((resolve) => {
+          accept = resolve;
+        }),
+      );
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Approve" }));
+    const post = vi
+      .mocked(identity.authenticatedFetch)
+      .mock.calls.find(([, init]) => init?.method === "POST");
+    expect(post?.[1]).toMatchObject({ retryRateLimited: true });
+    expect(screen.getByText(/Keep this page open/)).toBeInTheDocument();
+    expect(screen.queryByText("You can close this page.")).not.toBeInTheDocument();
+
+    await act(async () => accept(jsonResponse({ queued: false })));
+    expect(await screen.findByText("You can close this page.")).toBeInTheDocument();
+    expect(screen.getByText("Approved")).toBeInTheDocument();
+  });
+
+  it("tells a viewer without edit access that they can't answer", async () => {
+    // WHY: the server shows a request only at edit access, so a viewer lands on its 403.
+    vi.mocked(identity.authenticatedFetch).mockResolvedValue(
+      jsonResponse(null, { ok: false, status: 403 }),
+    );
+    renderPage();
+    expect(
+      await screen.findByText("Only people with edit access can answer this request."),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Approve/ })).not.toBeInTheDocument();
   });
 
   it("surfaces a load error when the GET rejects", async () => {
