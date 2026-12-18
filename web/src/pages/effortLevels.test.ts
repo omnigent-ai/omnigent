@@ -13,6 +13,7 @@ import {
   shouldShowClaudeNativeGoalControl,
   shouldShowPollyClaudeGoalControl,
   shouldShowPollyCodexGoalControl,
+  shouldShowPermissionModeControl,
 } from "./ChatPage";
 
 const CODEX_MODEL_OPTIONS: NativeModelOption[] = [
@@ -235,6 +236,21 @@ describe("shouldShowCodexPlanModeControl", () => {
     ).toBe(false);
     expect(shouldShowCodexPlanModeControl({ labels: { "omnigent.ui": "terminal" } })).toBe(false);
     expect(shouldShowCodexPlanModeControl(null)).toBe(false);
+  });
+});
+
+describe("shouldShowPermissionModeControl", () => {
+  it("shows for claude-native and for a harness declaring live_permission_mode", () => {
+    const declared = new Set(["claude-sdk"]);
+    expect(
+      shouldShowPermissionModeControl({ labels: { "omnigent.wrapper": "claude-code-native-ui" } }),
+    ).toBe(true);
+    expect(shouldShowPermissionModeControl({ labels: {}, harness: "claude-sdk" }, declared)).toBe(
+      true,
+    );
+    expect(shouldShowPermissionModeControl({ labels: {}, harness: "codex" }, declared)).toBe(false);
+    expect(shouldShowPermissionModeControl({ labels: {}, harness: "claude-sdk" })).toBe(false);
+    expect(shouldShowPermissionModeControl(null, declared)).toBe(false);
   });
 });
 

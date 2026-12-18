@@ -1326,6 +1326,154 @@ async def test_forwarded_reasoning_effort_reaches_the_harness() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("harness", "forwarded"),
+    [pytest.param("claude-sdk", "plan", id="claude-sdk"), pytest.param("codex", None, id="other")],
+)
+async def test_switched_permission_mode_rides_each_claude_sdk_turn(
+    harness: str, forwarded: str | None
+) -> None:
+    """A switched mode reaches every later claude-sdk turn; other harnesses never get it."""
+    hc = _ScriptedHarnessClient(
+        [
+            _sse({"type": "response.created", "response": {"id": "resp_1"}}),
+            _sse({"type": "response.completed", "response": {"id": "resp_1"}}),
+        ]
+    )
+    spec = AgentSpec(
+        spec_version=1,
+        name="t",
+        executor=ExecutorSpec(type="omnigent", config={"harness": harness}),
+    )
+
+    async def _resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        del agent_id, session_id
+        return spec
+
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(hc),  # type: ignore[arg-type]
+        spec_resolver=_resolver,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    session = "ee1f2b3c4d5e6f708192a3b4c5d6e7fa"
+    message = {
+        "type": "message",
+        "role": "user",
+        "agent_id": "agent",
+        "model": "test-agent",
+        "content": [{"type": "input_text", "text": "hi"}],
+    }
+
+    async with _runner_client(app) as client:
+        # Before any turn the runner has not resolved the harness, and keeps the mode.
+        switch = await client.post(
+            f"/v1/sessions/{session}/events",
+            json={"type": "permission_mode_change", "permission_mode": "plan"},
+        )
+        refused = await client.post(
+            f"/v1/sessions/{session}/events",
+            json={"type": "permission_mode_change", "permission_mode": "bypassPermissions"},
+        )
+        for _ in range(2):
+            hc.posted_bodies.clear()
+            resp = await client.post(f"/v1/sessions/{session}/events", json=message)
+            assert resp.status_code == 202
+            for _ in range(200):
+                if hc.posted_bodies:
+                    break
+                await asyncio.sleep(0.01)
+            assert hc.posted_bodies, "harness never received a turn"
+            assert hc.posted_bodies[0].get("permission_mode") == forwarded
+
+    assert switch.status_code == 200, switch.text
+    assert switch.json() == {"permission_mode": "plan"}
+    assert refused.status_code == 400, refused.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("label", "forwarded"),
+    [
+        pytest.param("acceptEdits", "acceptEdits", id="switched"),
+        pytest.param("dontAsk", None, id="launch-only"),
+    ],
+)
+async def test_restarted_runner_takes_the_claude_sdk_mode_from_session_init(
+    label: str, forwarded: str | None
+) -> None:
+    """A runner that starts after a switch reads the session's mode label from session init."""
+    from omnigent.runner.session_init_protocol import (
+        SESSION_INIT_PROTOCOL_VERSION,
+        RunnerSessionInitEnvelope,
+        RunnerSessionInitSnapshot,
+    )
+
+    hc = _ScriptedHarnessClient(
+        [
+            _sse({"type": "response.created", "response": {"id": "resp_1"}}),
+            _sse({"type": "response.completed", "response": {"id": "resp_1"}}),
+        ]
+    )
+    spec = AgentSpec(
+        spec_version=1,
+        name="t",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "claude-sdk"}),
+    )
+
+    async def _resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        del agent_id, session_id
+        return spec
+
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(hc),  # type: ignore[arg-type]
+        spec_resolver=_resolver,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    session = "ee1f2b3c4d5e6f708192a3b4c5d6e7fb"
+    envelope = RunnerSessionInitEnvelope(
+        protocol_version=SESSION_INIT_PROTOCOL_VERSION,
+        server_version="0.0.0.dev0",
+        session_id=session,
+        agent_id="agent",
+        sub_agent_name=None,
+        snapshot=RunnerSessionInitSnapshot(
+            created_at=0,
+            updated_at=0,
+            labels={"omnigent.claude_native.permission_mode": label},
+        ),
+    )
+
+    async with _runner_client(app) as client:
+        created = await client.post(
+            "/v1/sessions",
+            json={
+                "session_id": session,
+                "agent_id": "agent",
+                "session_init": envelope.model_dump(mode="json"),
+            },
+        )
+        assert created.status_code == 201, created.text
+        resp = await client.post(
+            f"/v1/sessions/{session}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "agent_id": "agent",
+                "model": "test-agent",
+                "content": [{"type": "input_text", "text": "hi"}],
+            },
+        )
+        assert resp.status_code == 202
+        for _ in range(200):
+            if hc.posted_bodies:
+                break
+            await asyncio.sleep(0.01)
+
+    assert hc.posted_bodies, "harness never received a turn"
+    assert hc.posted_bodies[0].get("permission_mode") == forwarded
+
+
+@pytest.mark.asyncio
 async def test_forwarded_reasoning_effort_keeps_codex_native_full_ladder(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

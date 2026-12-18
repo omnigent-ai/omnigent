@@ -167,6 +167,7 @@ import {
 } from "@/lib/sessionTimersApi";
 import { readAlwaysSteer } from "@/lib/alwaysSteerPreferences";
 import { skillInvocationPrefix } from "@/lib/harnessSetup";
+import { useLivePermissionModeHarnesses } from "@/lib/agentLabels";
 import { readSubmitWithModEnter } from "@/lib/composerSendShortcutPreferences";
 import {
   composerInlineMentions,
@@ -1229,6 +1230,7 @@ export function ChatPage() {
     composerSessionModelSeeded,
     activeConversationId,
   ]);
+  const livePermissionModeHarnesses = useLivePermissionModeHarnesses();
 
   // The active conversation's picker inputs; the full-screen view layers its
   // fallbacks (a chat not created yet, a launching sandbox's catalog) on top.
@@ -1351,7 +1353,10 @@ export function ChatPage() {
       modelsFromLaunchPreview={modelsFromLaunchPreview}
       modelLabelOptions={modelLabelOptions}
       showCodexPlanMode={shouldShowCodexPlanModeControl(capabilitySource)}
-      showClaudePermissionMode={shouldShowPermissionModeControl(capabilitySource)}
+      showClaudePermissionMode={shouldShowPermissionModeControl(
+        capabilitySource,
+        livePermissionModeHarnesses,
+      )}
       showCodexApprovalMode={shouldShowCodexApprovalModeControl(capabilitySource)}
       showGoalControl={shouldShowGoalControl(capabilitySource)}
       showClaudeGoalControl={
@@ -6286,21 +6291,27 @@ export function shouldShowCodexPlanModeControl(
 }
 
 /**
- * True when the claude-native permission-mode picker should be visible.
+ * True when the Claude Code permission-mode picker should be visible.
  *
- * Claude-native sessions only: the switch drives Claude Code's own
- * shift+tab cycle, which no other harness has.
+ * Claude-native sessions switch through Claude Code's shift+tab cycle; a
+ * harness the server declares ``live_permission_mode`` for (claude-sdk)
+ * switches its live client.
  *
- * :param conv: Session-like object carrying `labels`; a missing session
- *     or missing labels fails closed.
- * :returns: True only for sessions running the claude-native wrapper.
+ * :param conv: Session-like object carrying `labels` and `harness`; a missing
+ *     session or missing labels fails closed.
+ * :param livePermissionModeHarnesses: Catalog harness ids declaring
+ *     ``live_permission_mode`` (see `useLivePermissionModeHarnesses`).
+ * :returns: True for the claude-native wrapper, Devin, or a declared harness.
  */
 export function shouldShowPermissionModeControl(
-  conv: { labels?: Record<string, string | null> | null } | null | undefined,
+  conv:
+    { labels?: Record<string, string | null> | null; harness?: string | null } | null | undefined,
+  livePermissionModeHarnesses: ReadonlySet<string> = new Set(),
 ): boolean {
   // Devin cycles its own rungs with Shift+Tab, which the runner drives, so it
   // gets the same control — with its own vocabulary (see `permissionOptions`).
-  return isClaudeNativeSession(conv) || modelPickerKindForConv(conv) === "devin";
+  if (isClaudeNativeSession(conv) || modelPickerKindForConv(conv) === "devin") return true;
+  return !!conv?.harness && livePermissionModeHarnesses.has(conv.harness);
 }
 
 /**

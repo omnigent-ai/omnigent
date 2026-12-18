@@ -140,6 +140,14 @@ describe("permissionChipKind", () => {
   it("has no chip without a wrapper", () => {
     expect(permissionChipKind({ labels: {} })).toBeNull();
   });
+
+  it("gives Claude's chip to a harness the server declares live_permission_mode for", () => {
+    const declared = new Set(["claude-sdk"]);
+    expect(permissionChipKind({ labels: {}, harness: "claude-sdk" }, declared)).toBe("claude");
+    expect(permissionChipKind({ labels: {}, harness: "codex" }, declared)).toBeNull();
+    // An older server declares nothing, so the chip stays hidden.
+    expect(permissionChipKind({ labels: {}, harness: "claude-sdk" })).toBeNull();
+  });
 });
 
 describe("permissionChip", () => {

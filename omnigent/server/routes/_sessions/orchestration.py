@@ -324,6 +324,7 @@ from omnigent.server.routes._sessions.helpers import (
     _build_new_item,
     _build_policy_engine_from_spec,
     _child_session_summary_from_conversation,
+    _claude_sdk_permission_mode,
     _clear_model_options_hold,
     _codex_side_chat_resume_supported,
     _codex_subagent_labels_from_body,
@@ -1971,7 +1972,15 @@ def _build_session_response(
         root_conversation_id=conv.root_conversation_id,
         llm_model=llm_model,
         harness=harness,
-        permission_mode=session_permission_mode(conv, harness) if harness else None,
+        permission_mode=(
+            _claude_sdk_permission_mode(
+                conv, agent_store=agent_store, agent_cache=agent_cache, agent=agent
+            )
+            if harness == "claude-sdk"
+            else session_permission_mode(conv, harness)
+            if harness
+            else None
+        ),
         model_override=conv.model_override,
         cost_control_mode_override=conv.cost_control_mode_override,
         subagent_routing_override=conv.subagent_routing_override,

@@ -145,6 +145,9 @@ class HarnessCapabilities:
         ``[Attached: <path>]`` marker in a user message with its own file tools.
         Enables the web composer's ``@``-file mentions and the file viewer's
         "Attach to agent" action. ``None`` makes no claim.
+    :param live_permission_mode: Whether a running session's permission mode can
+        be switched with ``PATCH /v1/sessions/{id}`` ``permission_mode``. Shows
+        the web composer's permission-mode picker. ``None`` makes no claim.
     """
 
     integration_mode: IntegrationMode
@@ -165,6 +168,7 @@ class HarnessCapabilities:
     shell_tool_prompt: str | None = None
     instruction_delivery: InstructionDelivery = InstructionDelivery.UNKNOWN
     workspace_file_mentions: bool | None = None
+    live_permission_mode: bool | None = None
 
     def as_dict(self) -> dict[str, str | bool | None]:
         """Return a JSON-serializable view for the ``/v1/harnesses`` catalog."""
@@ -187,4 +191,5 @@ class HarnessCapabilities:
             "shell_tool_prompt": self.shell_tool_prompt,
             "instruction_delivery": self.instruction_delivery.value,
             "workspace_file_mentions": self.workspace_file_mentions,
+            "live_permission_mode": self.live_permission_mode,
         }
