@@ -116,6 +116,7 @@ class Feature(StrEnum):
     IMPORT_CONCURRENT_SAVES = "import_concurrent_saves"
     IMPORT_SKIP_KNOWN = "import_skip_known"
     LARGE_SESSION_JOURNALS = "large_session_journals"
+    KMS_ENVELOPE_WRITES = "kms_envelope_writes"
 
 
 class FeatureIntent(StrEnum):
@@ -141,6 +142,14 @@ class FeatureDefinition:
 
 
 FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
+    FeatureDefinition(
+        feature=Feature.KMS_ENVELOPE_WRITES,
+        description="Store credentials over 4096 serialized bytes with a KMS data key",
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
     FeatureDefinition(
         feature=Feature.DAYTONA_SNAPSHOT_REACTIVATION,
         description="Check and reactivate registered Daytona snapshots before sandbox creation",
@@ -949,16 +958,21 @@ def github_etag_reads_stamp() -> bool | None:
         return False
 
 
-def _live_feature_enabled(feature: Feature) -> bool:
-    """A server gate's live value; off outside a server, and when the provider fails."""
+def _serving_feature_enabled(feature: Feature) -> bool:
+    """Read a live opt-in gate; off outside a server or when the provider fails."""
     current = _serving_feature_flags
     if current is None:
         return False
     try:
         return current().enabled(feature)
-    except Exception:  # these gates are off unless they are known to be on
+    except Exception:
         _logger.warning("Couldn't read %s; treating it as off", feature.value, exc_info=True)
         return False
+
+
+def kms_envelope_writes_enabled() -> bool:
+    """Whether an oversized credential write may request a new KMS data key."""
+    return _serving_feature_enabled(Feature.KMS_ENVELOPE_WRITES)
 
 
 def import_progress_enabled() -> bool:
@@ -968,7 +982,7 @@ def import_progress_enabled() -> bool:
     Read on each import request, and again as the host's frames arrive, so turning it
     off stops the heartbeats of imports already running.
     """
-    return _live_feature_enabled(Feature.IMPORT_PROGRESS)
+    return _serving_feature_enabled(Feature.IMPORT_PROGRESS)
 
 
 def import_concurrent_saves_enabled() -> bool:
@@ -978,7 +992,7 @@ def import_concurrent_saves_enabled() -> bool:
     Read per request and at each admission of a concurrent save, so turning it off admits
     no new overlap while the saves already running finish.
     """
-    return _live_feature_enabled(Feature.IMPORT_CONCURRENT_SAVES)
+    return _serving_feature_enabled(Feature.IMPORT_CONCURRENT_SAVES)
 
 
 def import_skip_known_enabled() -> bool:
@@ -986,7 +1000,7 @@ def import_skip_known_enabled() -> bool:
     Whether a re-run of an interrupted local import probes its remembered sessions and has
     the host skip the ones the store still has. Read before any probe, so off costs no reads.
     """
-    return _live_feature_enabled(Feature.IMPORT_SKIP_KNOWN)
+    return _serving_feature_enabled(Feature.IMPORT_SKIP_KNOWN)
 
 
 def large_session_journals_enabled() -> bool:
@@ -996,7 +1010,7 @@ def large_session_journals_enabled() -> bool:
     Read on each journal append before its transaction, so turning it off refuses the
     next entry past the old limit while every entry already written stays readable.
     """
-    return _live_feature_enabled(Feature.LARGE_SESSION_JOURNALS)
+    return _serving_feature_enabled(Feature.LARGE_SESSION_JOURNALS)
 
 
 def deployment_gate_enabled(gate: DeploymentGate, name: str) -> bool:

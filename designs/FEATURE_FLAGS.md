@@ -95,6 +95,7 @@ when people should be able to try it before it ramps;
 | `import_concurrent_saves` | Off | Server | 0.34.0 | Lets a local session import save up to the deployment's `import_save_concurrency` sessions at once, within an estimated memory bound (`create_app(import_save_concurrency=...)`, clamped to 1..32). Off, sessions save one at a time whatever is configured. Turning it off admits no new overlapping save while saves already running finish. Server-only; not exposed to the frontend. |
 | `import_skip_known` | Off | Server | 0.34.0 | A re-run of an interrupted local import probes the sessions it remembers against the store, at most 200 `LIMIT 1` probes, and a host that advertises `import_skip_known` leaves the ones still recorded unread. Off, the re-run reads every session and the server dedupes them, and the store is not probed for remembered ids. Server-only; not exposed to the frontend. |
 | `large_session_journals` | Off | Server | 0.34.0 | A session's journal may hold more than 10,000 entries, up to 1,000,000 or the server's `OMNIGENT_SESSION_JOURNAL_MAX_ENTRIES` (1 to 2,147,483,647), so a long-running or recurring automation that continues one session keeps writing instead of failing with `journal_full`. Read on each journal append, before its transaction; an append does the same work whatever the limit. Forking or deleting a session copies or removes its whole journal in 200-entry batches, so those take longer for journals this lets grow, for example 5,000 batches at 1,000,000 entries. Off, the 10,000 limit applies to the next append, and entries already written past it stay readable. Turn it on only once every server runs code that knows it: an older server still refuses appends past 10,000 and misses a run's plans written past that position, and an older process refuses to start with an unknown name in `OMNIGENT_FEATURES`. Server-only; not exposed to the frontend. |
+| `kms_envelope_writes` | Off | Server | 0.32.0 | Allows one `kms:GenerateDataKey` request per credential write over 4096 serialized bytes. Off rejects those writes before calling KMS. Reads do not depend on the flag. Server-only; see [rollout and rollback](#kms-envelope-writes). |
 
 At the review release, each flag must be removed by making the feature
 unconditional, removing the feature, or moving a genuinely permanent operator
@@ -179,6 +180,22 @@ finish or complete recovery, including any required resource cleanup. Disabling
 the flag stops startup recovery and deleted-task sweeps; clearing scheduling
 cursors does not resolve unfinished runs or remove their retained task rows.
 
+
+## KMS envelope writes
+
+1. **Reader release:** leave `kms_envelope_writes` out of `OMNIGENT_FEATURES`.
+   Older servers reject unknown flag names, even with a minus sign. During this
+   upgrade and rollback, writers keep the direct format and the 4096-byte cap.
+2. **Separate write rollout:** defer until the oldest supported reader and
+   rollback build for this database both support `kms-envelope-v1`. Grant
+   `kms:GenerateDataKey` on the credential key and enable `kms_envelope_writes`.
+   The cipher checks the serving flag provider on each oversized write. Servers
+   with the flag off can read rows written by servers with it on.
+3. **Rollback:** disable writes or return to the reader release. This does not
+   convert stored envelopes. Pre-reader builds see those accounts as disconnected
+   and are not rollback targets once envelopes exist. Oversized OAuth refreshes
+   also need writes enabled; a provider that rotates tokens may require reconnect
+   if the new grant cannot be saved.
 
 ## Spaces rollout
 

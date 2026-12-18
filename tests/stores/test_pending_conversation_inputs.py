@@ -191,6 +191,18 @@ def test_settlement_reads_only_pending_control_columns(db_uri, conversation_db_u
     assert store.transition_pending_input(
         session.id, submitted.id, expected="in_progress", status="incomplete"
     )
+    if not cancel:
+        with recorded_statements(engines=[store._conv_engine]) as failure:
+            assert store.settle_launch_failure(session.id, {STARTUP_LABEL: "failed"})
+        [selection] = [sql for sql in failure if "FROM conversation_items" in sql]
+        assert "LIMIT" in selection
+        [update] = [sql for sql in failure if sql.startswith("UPDATE conversation_items")]
+        assert "(conversation_items.id, conversation_items.created_at) IN" in update
+        assert "conversation_items.status =" in update
+        assert [item.status for item in store.list_pending_inputs(session.id)] == [
+            "incomplete",
+            "failed",
+        ]
     with recorded_statements(engines=[store._conv_engine]) as statements:
         assert store.settle_pending_inputs(session.id, cancel=cancel) == [submitted.id]
     item_reads = [

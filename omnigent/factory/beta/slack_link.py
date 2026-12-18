@@ -722,7 +722,10 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         if existing is None:
             # Only a new link is refused; a retry for a channel already linked returns it.
             await asyncio.to_thread(
-                require_factory_sharing_allowed, request.app.state, caller.project.user_id
+                require_factory_sharing_allowed,
+                request.app.state,
+                caller.project.user_id,
+                actor=caller.user_id,
             )
         placement = None
         placement_error = None

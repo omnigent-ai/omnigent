@@ -431,7 +431,12 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   Without it, the button starts macOS Dictation in the message box on a Mac,
   which then uses its own Dictation controls, and is absent elsewhere.
 - `send-shortcut`: Enter or Mod+Enter, chosen in settings; only one gesture sends.
-  Shift+Enter and Alt/Option+Enter insert a newline in both composers.
+  Shift+Enter and Alt/Option+Enter insert a newline in both composers. On touch
+  and narrow layouts (the mobile apps, and windows under the mobile breakpoint)
+  plain Enter is a newline and an attached keyboard uses the Mod+Enter mapping
+  whatever the setting: Mod+Enter sends, Mod+Shift+Enter sends with the queue,
+  and Mod+Alt+Enter interrupts and sends. The Factory ticket comment box follows
+  the same rule.
 - `blocked-start`: hovering or focusing disabled Start explains the missing
   setup. Clicking, tapping, or trying to submit pins that explanation until
   dismissed or the missing setup is completed.
@@ -1383,7 +1388,13 @@ node --test e2e/desktop_dictation_availability.e2e.js`): no mic against a
   a side chat to see its stacked quote inputs, which this doesn't change.
 - **`send-shortcut`:**
   `tests/e2e_ui/chat/test_composer_submit_shortcut.py::test_submit_with_mod_enter_persists_and_is_the_only_send_gesture`,
-  `tests/e2e_ui/chat/test_composer_submit_shortcut.py::test_alt_enter_inserts_newline_in_both_composers`
+  `tests/e2e_ui/chat/test_composer_submit_shortcut.py::test_alt_enter_inserts_newline_in_both_composers`.
+  Touch and narrow layouts have no browser-level coverage; the hardware Mod+Enter
+  mapping is covered by `web/src/lib/composerSendShortcutPreferences.test.ts`,
+  `web/src/components/composer/ChatComposer.test.tsx` and the mobile cases in
+  `web/src/projectHome/FactorySmokeJourneys.test.tsx` (`pnpm --dir web test`).
+  Manually: at a phone-width window, type two lines with Enter, then press
+  Ctrl+Enter (⌘↵ on a Mac) and expect the message to send.
 - **`list-formatting`, both composers:** no browser-level coverage; the list
   cases in `web/src/components/composer/ChatComposer.test.tsx`
   (`pnpm --dir web test`). Manually: type `1.` then Space and expect ` 1.`;
