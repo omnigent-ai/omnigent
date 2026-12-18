@@ -4347,6 +4347,9 @@ async def test_role_launch_permission_mode(
     assert started.status_code == 200, started.text
     session = SqlAlchemyConversationStore(db_uri).get_conversation(started.json()["session_id"])
     assert session is not None
+    role = await client.get(f"/v1/projects/{project_id}/identities/{identity_id}", headers=HEADERS)
+    assert role.status_code == 200, role.text
+    assert role.json()["effective_permission_mode"] == expected
     assert session.terminal_launch_args == PERMISSION_LAUNCH_ARGS["claude-native"][expected]
 
 

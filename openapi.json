@@ -9042,6 +9042,11 @@
             "title": "Factory Available",
             "type": "boolean"
           },
+          "factory_project_permission_modes": {
+            "default": true,
+            "title": "Factory Project Permission Modes",
+            "type": "boolean"
+          },
           "factory_project_runtime_validation": {
             "default": true,
             "title": "Factory Project Runtime Validation",

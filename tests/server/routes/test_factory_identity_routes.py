@@ -1114,6 +1114,16 @@ async def test_identity_start_inherits_project_launch_defaults(
     projects.update(
         project_id, user_id=ALICE, config={**project.config, "permission_mode": ["default"]}
     )
+    started = await client.post(_url(project_id, f"/{identity_id}/session"), headers=AS_ALICE)
+    assert started.status_code == 200, started.text
+    assert resolved[-1].permission_mode is None
+
+    assert app.state.factory.identities.set_active_session(project_id, identity_id, None)
+    projects.update(
+        project_id,
+        user_id=ALICE,
+        config={**project.config, "harness": "claude-native", "permission_mode": ["default"]},
+    )
     refused = await client.post(_url(project_id, f"/{identity_id}/session"), headers=AS_ALICE)
     assert refused.status_code == 400, refused.text
     assert "permission_mode must be a string or null" in refused.json()["error"]["message"]
