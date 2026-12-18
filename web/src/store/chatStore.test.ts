@@ -4643,8 +4643,43 @@ describe("chatStore — handleSessionEvent (resource events)", () => {
           last_message_preview: "looking…",
           // Insert path defaults the count to 0 when the delta omits it.
           pending_elicitations_count: 0,
+          agent_type: null,
+          model: null,
         },
       ]);
+    });
+
+    it("applies a sub-agent's type and model, keeping them through partial deltas", () => {
+      client.setQueryData<ChildSessionInfo[]>(childSessionsQueryKey("conv_parent"), []);
+      handleSessionEvent({
+        type: "session_child_session_updated",
+        conversationId: "conv_parent",
+        childSessionId: "conv_child1",
+        child: child({ agent_type: "general-purpose", model: "claude-opus-4-8" }),
+      });
+      handleSessionEvent({
+        type: "session_child_session_updated",
+        conversationId: "conv_parent",
+        childSessionId: "conv_child1",
+        child: { id: "conv_child1", busy: false, current_task_status: "completed" },
+      });
+      const afterPartial = client.getQueryData<ChildSessionInfo[]>(
+        childSessionsQueryKey("conv_parent"),
+      )?.[0];
+      expect(afterPartial?.agent_type).toBe("general-purpose");
+      expect(afterPartial?.model).toBe("claude-opus-4-8");
+      handleSessionEvent({
+        type: "session_child_session_updated",
+        conversationId: "conv_parent",
+        childSessionId: "conv_child1",
+        // The harness reported the model the sub-agent actually ran.
+        child: child({ agent_type: "general-purpose", model: "claude-haiku-4-5", busy: false }),
+      });
+      const row = client.getQueryData<ChildSessionInfo[]>(
+        childSessionsQueryKey("conv_parent"),
+      )?.[0];
+      expect(row?.agent_type).toBe("general-purpose");
+      expect(row?.model).toBe("claude-haiku-4-5");
     });
 
     it("merges an existing child in place on a status change", () => {

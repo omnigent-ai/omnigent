@@ -13266,6 +13266,52 @@ def _child_session_current_task_status_from_cached_status(status: object) -> str
     return None
 
 
+def _subagent_agent_type(conv: Conversation) -> str | None:
+    """
+    Return the agent type a sub-agent's harness reported for this child.
+
+    Claude Code and OpenCode children store their agent type in
+    ``sub_agent_name``, as do Omnigent-spawned children (the spec's sub-agent
+    name). Codex and Antigravity record it in labels. Placeholder names written
+    only to keep a title parseable are not types, and ACP and Devin children
+    report no type, so those return ``None``.
+
+    :param conv: Conversation row to inspect.
+    :returns: Agent type, e.g. ``"general-purpose"`` or ``"explorer"``; ``None``
+        for a top-level session or when the harness did not report one.
+    """
+    if conv.kind != "sub_agent":
+        return None
+    labels = conv.labels
+    if _is_codex_native_subagent(conv):
+        return labels.get(_CODEX_NATIVE_SUBAGENT_ROLE_LABEL_KEY) or None
+    if _is_devin_native_subagent(conv) or labels.get(_ACP_SUBAGENT_ID_LABEL_KEY):
+        return None
+    if (
+        labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY)
+        == _ANTIGRAVITY_NATIVE_SUBAGENT_WRAPPER_LABEL_VALUE
+    ):
+        labelled_type = labels.get(_ANTIGRAVITY_NATIVE_SUBAGENT_TYPE_LABEL_KEY)
+        if labelled_type:
+            return labelled_type
+        if conv.sub_agent_name == _ANTIGRAVITY_NATIVE_SUBAGENT_DISPLAY_FALLBACK:
+            return None
+    return (conv.sub_agent_name or "").strip() or None
+
+
+def _subagent_effective_model(conv: Conversation) -> str | None:
+    """
+    Return the model a sub-agent runs on, as far as the server knows it.
+
+    The harness-reported model wins; before the first report, an explicit or
+    parent-inherited ``model_override`` stands in.
+
+    :param conv: Child conversation row.
+    :returns: Model id, e.g. ``"claude-haiku-4-5"``; ``None`` when unknown.
+    """
+    return concrete_reported_model(conv.reported_model) or conv.model_override or None
+
+
 def _child_session_summary_from_conversation(
     conv: Conversation,
     parent_session_id: str,
@@ -13415,6 +13461,8 @@ def _child_session_summary_from_conversation(
         # conversation label rather than a new column.
         routed_model=conv.model_override if routing_decision_id is not None else None,
         routing_decision_id=routing_decision_id,
+        agent_type=_subagent_agent_type(conv),
+        model=_subagent_effective_model(conv),
     )
 
 
@@ -14644,6 +14692,7 @@ __all__ = [
     "_stored_file_to_resource",
     "_stream_live_events",
     "_structured_ask_user_question",
+    "_subagent_agent_type",
     "_targeted_elicitation_event",
     "_title_content_from_item",
     "_truncate_label",

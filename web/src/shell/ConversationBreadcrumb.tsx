@@ -8,6 +8,7 @@ import {
   nativeCodingAgentForSubagentWrapper,
 } from "@/lib/nativeCodingAgents";
 import type { Agent } from "@/hooks/useAgents";
+import { subagentIdentitySummary } from "@/components/SubagentIdentityBadges";
 import { cn } from "@/lib/utils";
 import { ProjectRowIcon } from "./ProjectPicker";
 
@@ -37,6 +38,9 @@ export function ConversationBreadcrumb({
   subAgentName,
   boundAgent,
   wrapperLabel,
+  subAgentType,
+  subAgentModel,
+  parentModel,
   actions,
   compact = false,
   className,
@@ -80,6 +84,12 @@ export function ConversationBreadcrumb({
   boundAgent: Agent | undefined;
   /** The session's `omnigent.wrapper` label — names a native sub-agent's vendor. */
   wrapperLabel: string | null;
+  /** The sub-agent's agent type, e.g. `"general-purpose"`, shown after its name. */
+  subAgentType?: string | null;
+  /** The sub-agent's model, e.g. `"claude-haiku-4-5"`, shown after its name. */
+  subAgentModel?: string | null;
+  /** The parent session's model, to mark the sub-agent's model as inherited. */
+  parentModel?: string | null;
   /** Session-management menu rendered immediately after the title. */
   actions?: ReactNode;
   /** Show only a Back link on phones; omit titles and session identity. */
@@ -101,6 +111,14 @@ export function ConversationBreadcrumb({
       nativeCodingAgentForAgentName(boundAgent?.name)?.displayName ??
       boundAgent?.name ??
       null)
+    : null;
+  const subAgentIdentity = isChildSession
+    ? subagentIdentitySummary({
+        agentType:
+          subAgentType?.toLowerCase() === subAgentSegment?.toLowerCase() ? null : subAgentType,
+        model: subAgentModel,
+        parentModel,
+      })
     : null;
   // Phone headers and native chrome use a short Back link to the parent.
   const compactBack = compact || isIOSShell() || isAndroidShell();
@@ -191,6 +209,15 @@ export function ConversationBreadcrumb({
             <span className="truncate font-semibold text-foreground">
               {subAgentSegment ?? "Sub-agent"}
             </span>
+            {subAgentIdentity && (
+              <span
+                data-testid="breadcrumb-subagent-identity"
+                title={subAgentModel ? `Model: ${subAgentModel}` : undefined}
+                className="min-w-0 truncate text-muted-foreground"
+              >
+                · {subAgentIdentity}
+              </span>
+            )}
           </span>
         </>
       )}

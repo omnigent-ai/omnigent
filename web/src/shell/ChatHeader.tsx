@@ -173,6 +173,12 @@ interface ChatHeaderProps {
    * Add-Agent child bound to its own agent).
    */
   subAgentName?: string | null;
+  /** The sub-agent's agent type, e.g. ``"general-purpose"``. */
+  subAgentType?: string | null;
+  /** The sub-agent's model, e.g. ``"claude-haiku-4-5"``. */
+  subAgentModel?: string | null;
+  /** The parent session's model, to mark the sub-agent's model as inherited. */
+  parentModel?: string | null;
   /** Active session id, or undefined on the landing composer. */
   conversationId: string | undefined;
   /** The session the main column shows, whose chat pane row holds the Chat/Terminal switch. */
@@ -383,6 +389,9 @@ export function ChatHeader({
   settingsMode = false,
   isChildSession,
   subAgentName,
+  subAgentType,
+  subAgentModel,
+  parentModel,
   conversationId,
   workspaceConversationId = conversationId,
   workingDirectory,
@@ -740,6 +749,9 @@ export function ChatHeader({
             titleLinkTo={titleLinkTo}
             isChildSession={isChildSession}
             subAgentName={subAgentName}
+            subAgentType={subAgentType}
+            subAgentModel={subAgentModel}
+            parentModel={parentModel}
             boundAgent={boundAgent}
             wrapperLabel={wrapperLabel}
             actions={isMobile ? undefined : (conversationMenu ?? undefined)}

@@ -145,6 +145,7 @@ import { useTrueForAtMost } from "@/hooks/useTrueForAtMost";
 import {
   isNativeWrapper as isNativeWrapperLabel,
   nativeCodingAgentForHarness,
+  nativeCodingAgentForSubagentWrapper,
   WRAPPER_LABEL_KEY,
 } from "@/lib/nativeCodingAgents";
 import {
@@ -246,6 +247,7 @@ import {
 } from "@/components/chat/chatBubbleParts";
 import { useReportConversationShown } from "@/hooks/useReportConversationShown";
 import { useSession } from "@/hooks/useSession";
+import { subagentIdentitySummary } from "@/components/SubagentIdentityBadges";
 import { useOpenGithubTab } from "@/shell/FileViewerContext";
 import { useTabsSidebar } from "@/shell/useTabsSidebar";
 import { useSessionHostOnline, useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
@@ -2580,7 +2582,25 @@ function ComposerStatusLine() {
  * Bottom padding keeps the label above the overlap; opaque surfaces prevent
  * the pink tint from bleeding through the bar.
  */
-function SubagentComposerTray({ label }: { label: string }) {
+function SubagentComposerTray({
+  label,
+  sessionId,
+  wrapperLabel,
+}: {
+  label: string;
+  /** The sub-agent session, whose cached snapshot names its type and model. */
+  sessionId: string | null;
+  wrapperLabel: string | null;
+}) {
+  // Both snapshots are already cached: the chat binds the child, the header its parent.
+  const { session } = useSession(sessionId);
+  const { session: parentSession } = useSession(session?.parentSessionId);
+  const identity = subagentIdentitySummary({
+    leading: nativeCodingAgentForSubagentWrapper(wrapperLabel)?.displayName,
+    agentType: session?.agentType,
+    model: session?.llmModel,
+    parentModel: parentSession?.llmModel,
+  });
   return (
     <div
       data-testid="composer-subagent-tray"
@@ -2590,6 +2610,12 @@ function SubagentComposerTray({ label }: { label: string }) {
       {/* truncate so a long sub-agent name never wraps the tray to two rows */}
       <span className="min-w-0 truncate">
         Chatting with sub-agent <strong className="font-semibold">{label}</strong>
+        {identity && (
+          <span data-testid="composer-subagent-identity" className="opacity-75">
+            {" "}
+            · {identity}
+          </span>
+        )}
       </span>
     </div>
   );
@@ -5355,7 +5381,13 @@ function ComposerImpl(
             its own layout slot so the bar sits below it (see
             SubagentComposerTray). Truthy (not just non-null) so an empty
             label never peeks a nameless tray. */}
-        {subAgentLabel ? <SubagentComposerTray label={subAgentLabel} /> : null}
+        {subAgentLabel ? (
+          <SubagentComposerTray
+            label={subAgentLabel}
+            sessionId={composerSessionId}
+            wrapperLabel={wrapperLabel}
+          />
+        ) : null}
         {/* Mounted on mobile too, where the bar is hidden, so the session's PR reads don't depend on layout. */}
         <ComposerGitStatusSource {...composerGitArgs}>
           {(composerGit) =>

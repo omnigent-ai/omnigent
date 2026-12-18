@@ -1,0 +1,79 @@
+import { describe, expect, it } from "vitest";
+import { isInheritedModel, spawnRequestIdentity, subagentIdentityText } from "./subagentIdentity";
+
+describe("spawnRequestIdentity", () => {
+  it.each([
+    [
+      "Claude Code Task",
+      "Task",
+      { subagent_type: "general-purpose", model: "haiku", description: "Find auth" },
+      { agentType: "general-purpose", model: "haiku" },
+    ],
+    [
+      "Claude Code Agent",
+      "Agent",
+      { subagent_type: "Explore" },
+      { agentType: "Explore", model: null },
+    ],
+    ["OpenCode task", "task", { subagent_type: "general" }, { agentType: "general", model: null }],
+    [
+      "Codex spawn_agent",
+      "spawn_agent",
+      { agent_type: "explorer", model: "gpt-5.4-mini" },
+      { agentType: "explorer", model: "gpt-5.4-mini" },
+    ],
+    [
+      "Antigravity spec list",
+      "invoke_subagent",
+      { subagents: [{ typeName: "research", role: "Reviewer" }] },
+      { agentType: "research", model: null },
+    ],
+    [
+      "Omnigent named send",
+      "sys_session_send",
+      { agent: "researcher", title: "auth", args: JSON.stringify({ model: "claude-sonnet-4-5" }) },
+      { agentType: "researcher", model: "claude-sonnet-4-5" },
+    ],
+    [
+      "inherit is not a model",
+      "Task",
+      { subagent_type: "Explore", model: "inherit" },
+      { agentType: "Explore", model: null },
+    ],
+  ])("reads %s", (_case, tool, args, expected) => {
+    expect(spawnRequestIdentity(tool, args)).toEqual(expected);
+  });
+
+  it.each([
+    ["a non-spawn tool", "Bash", { command: "ls", model: "x" }],
+    ["a send to an existing session", "sys_session_send", { session_id: "conv_1", agent: "x" }],
+    ["a spawn naming neither", "Task", { description: "Find auth" }],
+  ])("returns null for %s", (_case, tool, args) => {
+    expect(spawnRequestIdentity(tool, args)).toBeNull();
+  });
+});
+
+describe("isInheritedModel", () => {
+  it.each([
+    ["databricks-claude-opus-4-8", "claude-opus-4-8", true],
+    ["anthropic/claude-opus-4-8", "claude-opus-4-8[1m]", true],
+    ["claude-haiku-4-5-20251001", "claude-haiku-4-5", true],
+    ["claude-haiku-4-5", "claude-opus-4-8", false],
+    ["claude-haiku-4-5", null, false],
+    [null, "claude-haiku-4-5", false],
+  ])("%s vs parent %s → %s", (model, parent, expected) => {
+    expect(isInheritedModel(model, parent)).toBe(expected);
+  });
+});
+
+describe("subagentIdentityText", () => {
+  it("joins known parts and drops empty or repeated ones", () => {
+    expect(subagentIdentityText(["Claude Code", "general-purpose", "haiku"])).toBe(
+      "Claude Code · general-purpose · haiku",
+    );
+    expect(subagentIdentityText([null, " ", "explorer", "Explorer", "gpt-5.4"])).toBe(
+      "explorer · gpt-5.4",
+    );
+    expect(subagentIdentityText([null, undefined])).toBeNull();
+  });
+});

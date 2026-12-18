@@ -11,6 +11,10 @@ import type { Bubble } from "@/lib/renderItems";
 import { BlockStream } from "@/lib/blockStream";
 import { itemsToBlocks } from "@/lib/itemsToBlocks";
 import { parseEvent } from "@/lib/sse";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { childSessionsQueryKey, type ChildSessionInfo } from "@/hooks/useChildSessions";
+import type { Session } from "@/lib/types";
+import { TaskMarkersProvider } from "./TaskActivityMessage";
 
 afterEach(() => {
   cleanup();
@@ -149,5 +153,65 @@ describe("sub-agent activity", () => {
     expect(screen.getByTestId("current-path").textContent).toBe(path);
     if (enabled && !mobile) expect(opener).toHaveBeenCalledWith("conv_child");
     else expect(opener).not.toHaveBeenCalled();
+  });
+
+  it("shows the started sub-agent's type and model from the parent's child list", () => {
+    const queryClient = new QueryClient();
+    const child: ChildSessionInfo = {
+      id: "conv_child",
+      title: "general-purpose:abc123",
+      task_summary: null,
+      tool: "Find the auth flow",
+      session_name: "abc123",
+      current_task_status: null,
+      busy: true,
+      last_message_preview: null,
+      pending_elicitations_count: 0,
+      agent_type: "general-purpose",
+      model: "claude-opus-4-8",
+    };
+    queryClient.setQueryData(childSessionsQueryKey("conv_parent"), [child]);
+    queryClient.setQueryData(["session", "conv_parent"], {
+      id: "conv_parent",
+      llmModel: "claude-opus-4-8",
+    } as Session);
+    const bubbleFor = (phase: "delegated" | "returned") =>
+      buildBubbles(
+        itemsToBlocks([
+          {
+            id: `activity_${phase}`,
+            type: "resource_event",
+            status: "completed",
+            response_id: "activity_turn",
+            event_type: `session.subagent.${phase}`,
+            resource_type: "session",
+            resource_id: "conv_child",
+            resource: { title: "Find the auth flow" },
+          },
+        ]),
+        null,
+      )[0]!;
+    const view = (phase: "delegated" | "returned") => (
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter>
+          <TaskMarkersProvider value={{ conversationId: "conv_parent", taskIds: new Set() }}>
+            <BubbleView bubble={bubbleFor(phase)} />
+          </TaskMarkersProvider>
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+    const { rerender } = render(view("delegated"));
+
+    const started = screen.getByTestId("subagent-activity");
+    expect(started.querySelector('[data-testid="subagent-type-badge"]')?.textContent).toBe(
+      "general-purpose",
+    );
+    const model = started.querySelector('[data-testid="subagent-model-badge"]');
+    expect(model?.textContent).toBe("opusinherited");
+    expect(model).toHaveAttribute("data-inherited", "true");
+
+    // The completion marker does not repeat the badges.
+    rerender(view("returned"));
+    expect(screen.queryByTestId("subagent-identity-badges")).toBeNull();
   });
 });

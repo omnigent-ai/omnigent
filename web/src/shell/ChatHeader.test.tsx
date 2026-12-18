@@ -84,6 +84,9 @@ function renderHeader(props: {
   serverInfo?: ServerInfo;
   isChildSession?: boolean;
   subAgentName?: string | null;
+  subAgentType?: string | null;
+  subAgentModel?: string | null;
+  parentModel?: string | null;
   conversationId?: string;
   workingDirectory?: string;
   actionConversation?: Conversation | null;
@@ -122,6 +125,9 @@ function renderHeader(props: {
             settingsMode={props.settingsMode}
             isChildSession={props.isChildSession ?? false}
             subAgentName={props.subAgentName ?? null}
+            subAgentType={props.subAgentType ?? null}
+            subAgentModel={props.subAgentModel ?? null}
+            parentModel={props.parentModel ?? null}
             // Defaults to no active session: PresenceAvatars / AgentInfoButton /
             // right-panel toggle / rail entries all gate on conversationId and
             // stay unmounted, isolating the left-slot affordances under test.
@@ -621,6 +627,53 @@ describe("ChatHeader — conversation breadcrumb", () => {
     });
     expect(screen.getByText("Claude Code")).toBeInTheDocument();
     expect(screen.queryByText("general-purpose")).toBeNull();
+  });
+
+  it("follows the sub-agent's name with its type and model", () => {
+    renderHeader({
+      sidebarOpen: true,
+      conversationId: "child-9",
+      isChildSession: true,
+      conversationTitle: "Fix the login bug",
+      titleLinkTo: "/c/parent-123",
+      boundAgent: { id: "a1", name: "claude-native-ui" },
+      wrapperLabel: "claude-code-native-ui-subagent",
+      subAgentType: "general-purpose",
+      subAgentModel: "claude-haiku-4-5",
+      parentModel: "claude-opus-4-8",
+    });
+    const identity = screen.getByTestId("breadcrumb-subagent-identity");
+    expect(identity).toHaveTextContent("· general-purpose · haiku");
+    expect(identity).toHaveAttribute("title", "Model: claude-haiku-4-5");
+  });
+
+  it("drops a type that repeats the segment and marks a model the parent also runs", () => {
+    renderHeader({
+      sidebarOpen: true,
+      conversationId: "child-9",
+      isChildSession: true,
+      subAgentName: "researcher",
+      conversationTitle: "Fix the login bug",
+      titleLinkTo: "/c/parent-123",
+      subAgentType: "researcher",
+      subAgentModel: "gpt-5.4",
+      parentModel: "openai/gpt-5.4",
+    });
+    expect(screen.getByTestId("breadcrumb-subagent-identity")).toHaveTextContent(
+      "· gpt-5.4 (inherited)",
+    );
+  });
+
+  it("omits the identity text when neither type nor model is reported", () => {
+    renderHeader({
+      sidebarOpen: true,
+      conversationId: "child-9",
+      isChildSession: true,
+      subAgentName: "researcher",
+      conversationTitle: "Fix the login bug",
+      titleLinkTo: "/c/parent-123",
+    });
+    expect(screen.queryByTestId("breadcrumb-subagent-identity")).toBeNull();
   });
 
   it("falls back to a 'Sub-agent' segment before the agent snapshot loads", () => {

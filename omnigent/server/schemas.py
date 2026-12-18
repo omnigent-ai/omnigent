@@ -1079,6 +1079,12 @@ class ChildSessionSummary(BaseModel):
     :param depth: Levels below the queried session, ``1`` for a direct
         child. Set only by ``?descendants=true``, so a client can tell the
         server returned the whole subtree; ``None`` otherwise.
+    :param agent_type: Agent type the harness launched this sub-agent as,
+        e.g. ``"general-purpose"`` for a Claude Code Task or ``"explorer"``
+        for a Codex role. ``None`` when the harness reports no type.
+    :param model: Model this sub-agent runs on, e.g. ``"claude-haiku-4-5"``.
+        The harness-reported model, else the explicit or parent-inherited
+        ``model_override``. ``None`` until either is known.
     """
 
     id: str
@@ -1103,6 +1109,8 @@ class ChildSessionSummary(BaseModel):
     routed_model: str | None = None
     routing_decision_id: str | None = None
     depth: int | None = None
+    agent_type: str | None = None
+    model: str | None = None
 
 
 # ── Responses ───────────────────────────────────────────────────
@@ -2508,6 +2516,10 @@ class SessionResponse(BaseModel):
     :param sub_agent_name: For sub-agent sessions, the sub-agent
         type name within the parent's spec tree, e.g.
         ``"summarizer"``. ``None`` for top-level sessions.
+    :param agent_type: For sub-agent sessions, the agent type the
+        harness launched it as, e.g. ``"general-purpose"``. Mirrors
+        :attr:`ChildSessionSummary.agent_type`; ``None`` for top-level
+        sessions or when the harness reports no type.
     :param parent_session_id: For sub-agent sessions, the parent
         conversation's id, e.g. ``"conv_parent987"``. ``None`` for
         top-level sessions. Lets clients identify a session as a
@@ -2742,6 +2754,7 @@ class SessionResponse(BaseModel):
     items: list[ConversationItem] = Field(default_factory=list)
     permission_level: int | None = None
     sub_agent_name: str | None = None
+    agent_type: str | None = None
     kind: str = "default"
     parent_session_id: str | None = None
     root_conversation_id: str | None = None

@@ -12048,6 +12048,8 @@ function applyChildSessionUpdated(
   if (child.pending_elicitations_count !== undefined)
     patch.pending_elicitations_count =
       typeof child.pending_elicitations_count === "number" ? child.pending_elicitations_count : 0;
+  if (child.agent_type !== undefined) patch.agent_type = strOrNull(child.agent_type);
+  if (child.model !== undefined) patch.model = strOrNull(child.model);
 
   const idx = current.findIndex((c) => c.id === childId);
   if (idx === -1) {
@@ -12065,6 +12067,8 @@ function applyChildSessionUpdated(
       busy: patch.busy ?? false,
       last_message_preview: patch.last_message_preview ?? null,
       pending_elicitations_count: patch.pending_elicitations_count ?? 0,
+      agent_type: patch.agent_type ?? null,
+      model: patch.model ?? null,
     };
     queryClient.setQueryData<ChildSessionInfo[]>(key, [inserted, ...current]);
     return;

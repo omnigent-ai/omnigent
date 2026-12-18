@@ -533,6 +533,11 @@ export interface Session {
    */
   subAgentName: string | null;
   /**
+   * For sub-agent sessions, the agent type the harness launched it as, e.g.
+   * ``"general-purpose"``. ``null``/absent when the harness reports none.
+   */
+  agentType?: string | null;
+  /**
    * Conversation kind: ``"sub_agent"`` for child sessions spawned by a
    * parent agent (they have no host binding and recover via their parent's
    * runner), ``"default"`` for all other sessions.

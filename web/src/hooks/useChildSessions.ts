@@ -80,6 +80,16 @@ export interface ChildSessionInfo {
    * not routed (routing off, or a server that predates the field).
    */
   routed_model?: string | null;
+  /**
+   * Agent type the harness launched this sub-agent as, e.g.
+   * ``"general-purpose"``. ``null``/absent when the harness reports none.
+   */
+  agent_type?: string | null;
+  /**
+   * Model this sub-agent runs on, e.g. ``"claude-haiku-4-5"``: the
+   * harness-reported model, else its explicit or inherited override.
+   */
+  model?: string | null;
 }
 
 /**
@@ -100,6 +110,8 @@ export interface ChildSessionWire {
   last_message_preview?: string | null;
   pending_elicitations_count?: number;
   routed_model?: string | null;
+  agent_type?: string | null;
+  model?: string | null;
   /** Set on rows of a ``descendants`` listing: the row's own parent. */
   parent_session_id?: string | null;
   /** Set on rows of a ``descendants`` listing: levels below the requested session. */
@@ -269,6 +281,8 @@ export function childSessionInfoFromWire(row: ChildSessionWire): ChildSessionInf
     last_message_preview: row.last_message_preview ?? null,
     pending_elicitations_count: row.pending_elicitations_count ?? 0,
     routed_model: row.routed_model ?? null,
+    agent_type: row.agent_type ?? null,
+    model: row.model ?? null,
   };
 }
 

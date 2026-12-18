@@ -571,6 +571,7 @@ function useHeaderConversation(conversationId: string | undefined, conversations
     boundAgent,
     permissionLevel,
     isChildSession,
+    parentModel: parentSession?.llmModel ?? null,
     conversationTitle: headerConversationTitle,
     projectName: headerProjectName,
     projectIcon: headerProjectIcon,
@@ -3846,6 +3847,9 @@ function AppShellImpl() {
                     onOpenSidebar={handleSidebarOpen}
                     isChildSession={header.isChildSession}
                     subAgentName={header.activeSession?.subAgentName ?? null}
+                    subAgentType={header.activeSession?.agentType ?? null}
+                    subAgentModel={header.activeSession?.llmModel ?? null}
+                    parentModel={header.parentModel}
                     conversationId={headerConversationId}
                     workspaceConversationId={columnConversationId ?? null}
                     // The switch reads the routed session's view, so it waits for the route.
