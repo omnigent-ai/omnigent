@@ -885,19 +885,27 @@ describe("sharing the updates socket between tabs", () => {
     expect(new URL(root.url).pathname).toBe("/v1/factory/updates");
     root.open();
     root.close(1006);
+    const dialsBeforeSwitch = FakeWebSocket.instances.length;
     leave();
     const leaveSecond = showFactoryProject("second");
     vi.advanceTimersByTime(499);
     expect(latestWs()).toBe(root);
     vi.advanceTimersByTime(1);
+    expect(FakeWebSocket.instances).toHaveLength(dialsBeforeSwitch + 1);
     const second = latestWs();
     expect(new URL(second.url).pathname).toBe("/v1/projects/second/factory/updates");
 
-    second.close(1013, '{"code":"rate_limited","limit":"ws_connect","retry_after_s":8}');
+    second.close(1006);
+    vi.advanceTimersByTime(RECONNECT_BASE_MS + 1);
+    expect(FakeWebSocket.instances).toHaveLength(dialsBeforeSwitch + 2);
+    const secondRetry = latestWs();
+    expect(secondRetry.url).toBe(second.url);
+
+    secondRetry.close(1013, '{"code":"rate_limited","limit":"ws_connect","retry_after_s":8}');
     leaveSecond();
     const leaveThird = showFactoryProject("third");
     vi.advanceTimersByTime(7_999);
-    expect(latestWs()).toBe(second);
+    expect(latestWs()).toBe(secondRetry);
     vi.advanceTimersByTime(1 + 8_000 * RATE_LIMIT_WAIT_JITTER);
     expect(new URL(latestWs().url).pathname).toBe("/v1/projects/third/factory/updates");
     unwatch();
