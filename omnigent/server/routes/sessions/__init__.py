@@ -28,7 +28,7 @@ import mimetypes
 import secrets
 import time
 import urllib.parse
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Annotated, Any
 
 import httpx
@@ -271,6 +271,7 @@ from omnigent.server.routes._sessions.common import (
     _LAST_TASK_ERROR_CODE_LABEL_KEY as _LAST_TASK_ERROR_CODE_LABEL_KEY,
     _LAST_TASK_ERROR_MESSAGE_LABEL_KEY as _LAST_TASK_ERROR_MESSAGE_LABEL_KEY,
     _MANAGED_RESUMABLE_TUNNEL_STALE_S as _MANAGED_RESUMABLE_TUNNEL_STALE_S,
+    _MANAGED_RUNNER_REPLACEMENT_WAIT_S as _MANAGED_RUNNER_REPLACEMENT_WAIT_S,
     _MAX_TERMINAL_LAUNCH_ARGS as _MAX_TERMINAL_LAUNCH_ARGS,
     _MAX_TERMINAL_LAUNCH_ARG_LEN as _MAX_TERMINAL_LAUNCH_ARG_LEN,
     _MCP_ELICITATION_TYPE as _MCP_ELICITATION_TYPE,
@@ -321,6 +322,7 @@ from omnigent.server.routes._sessions.common import (
     _logger as _logger,
     _managed_launch_tasks as _managed_launch_tasks,
     _model_options_cache as _model_options_cache,
+    _model_options_failure_hold as _model_options_failure_hold,
     _model_options_inflight as _model_options_inflight,
     _model_options_stale as _model_options_stale,
     _native_ask_gate_locks as _native_ask_gate_locks,
@@ -329,6 +331,7 @@ from omnigent.server.routes._sessions.common import (
     _pushed_model_options_cache as _pushed_model_options_cache,
     _read_explicit_unread as _read_explicit_unread,
     _read_last_seen as _read_last_seen,
+    _read_state_revision as _read_state_revision,
     _recent_mirrored_tool_calls as _recent_mirrored_tool_calls,
     _runner_relay_tasks as _runner_relay_tasks,
     _runner_status_probe_backoff as _runner_status_probe_backoff,
@@ -336,6 +339,7 @@ from omnigent.server.routes._sessions.common import (
     _server_host_registry as _server_host_registry,
     _server_runner_router as _server_runner_router,
     _session_active_response_cache as _session_active_response_cache,
+    _session_background_agents_cache as _session_background_agents_cache,
     _session_background_task_count_cache as _session_background_task_count_cache,
     _session_background_tasks_cache as _session_background_tasks_cache,
     _session_blocked_on_cache as _session_blocked_on_cache,
@@ -395,7 +399,6 @@ from omnigent.server.routes._sessions.helpers import (
     _create_session_worktree as _create_session_worktree,
     _delete_stored_session_bundle_after_failure as _delete_stored_session_bundle_after_failure,
     _derive_terminal_launch_args_from_spec as _derive_terminal_launch_args_from_spec,
-    _descendant_sessions as _descendant_sessions,
     _discovery_key as _discovery_key,
     _dispatch_skill_slash_command_to_runner as _dispatch_skill_slash_command_to_runner,
     _emit_server_routing_decision as _emit_server_routing_decision,
@@ -826,9 +829,15 @@ def create_sessions_router(
     project_store: ProjectStore | None = None,
     background_title_coordinator: BackgroundSessionTitleCoordinator | None = None,
     pull_request_refresher: PullRequestRefresher | None = None,
+    read_only_code_hosts: Sequence[str] = (),
     register_runner_ingest: Callable[..., None] | None = None,
     register_startup_dispatch: Callable[..., None] | None = None,
     register_initial_file_upload: Callable[..., None] | None = None,
+    register_session_create: Callable[..., None] | None = None,
+    register_session_archive: Callable[..., None] | None = None,
+    register_role_session_replace: Callable[..., None] | None = None,
+    register_role_session_stop: Callable[..., None] | None = None,
+    register_session_interrupt: Callable[..., None] | None = None,
 ) -> APIRouter:
     """
     Factory that builds the sessions router.
@@ -898,6 +907,11 @@ def create_sessions_router(
         background titles in focused router tests.
     :param pull_request_refresher: The app-owned refresher of stored session
         PRs; ``None`` builds one for this router, as focused router tests do.
+    :param read_only_code_hosts: Host patterns whose pull requests are served read-only.
+    :param register_session_create: Receives the JSON create, for server routes that
+        start a session for the person making their request.
+    :param register_session_archive: Receives the owner archive operation used by
+        internal session-plane callers.
     :returns: A configured :class:`APIRouter` exposing the
         ``/sessions`` endpoints.
     """
@@ -905,6 +919,7 @@ def create_sessions_router(
 
     from omnigent.server.routes.sessions.routes_agent import register_agent_routes
     from omnigent.server.routes.sessions.routes_browser import register_browser_routes
+    from omnigent.server.routes.sessions.routes_context import register_context_routes
     from omnigent.server.routes.sessions.routes_core import register_core_routes
     from omnigent.server.routes.sessions.routes_elicitations import register_elicitations_routes
     from omnigent.server.routes.sessions.routes_events import register_events_routes
@@ -934,6 +949,9 @@ def create_sessions_router(
         project_store=project_store,
         background_title_coordinator=background_title_coordinator,
         pull_request_refresher=pull_request_refresher,
+        register_session_create=register_session_create,
+        register_session_archive=register_session_archive,
+        register_role_session_replace=register_role_session_replace,
     )
 
     register_hooks_routes(
@@ -952,6 +970,8 @@ def create_sessions_router(
         agent_store=agent_store,
         auth_provider=auth_provider,
         permission_store=permission_store,
+        liveness_lookup=liveness_lookup,
+        agent_cache=agent_cache,
     )
 
     register_resources_routes(
@@ -966,6 +986,7 @@ def create_sessions_router(
         host_registry=host_registry,
         register_initial_file_upload=register_initial_file_upload,
         pull_request_refresher=pull_request_refresher,
+        read_only_code_hosts=read_only_code_hosts,
     )
 
     register_ui_routes(
@@ -1009,6 +1030,8 @@ def create_sessions_router(
         register_runner_ingest=register_runner_ingest,
         register_startup_dispatch=register_startup_dispatch,
         clear_session_into_fresh_session=clear_session_into_fresh_session,
+        register_role_session_stop=register_role_session_stop,
+        register_session_interrupt=register_session_interrupt,
     )
 
     register_permissions_routes(
@@ -1030,6 +1053,16 @@ def create_sessions_router(
         permission_store=permission_store,
         agent_cache=agent_cache,
         host_registry=host_registry,
+    )
+
+    register_context_routes(
+        router,
+        conversation_store=conversation_store,
+        agent_store=agent_store,
+        file_store=file_store,
+        auth_provider=auth_provider,
+        permission_store=permission_store,
+        agent_cache=agent_cache,
     )
 
     return router

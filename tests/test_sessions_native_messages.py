@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import httpx
 import pytest
 
@@ -63,6 +65,29 @@ def test_codex_native_session_uses_codex_harness_for_web_messages() -> None:
         "harness": "codex-native",
         "agent_id": "d5de5cef9504e12d06e729f3071d4f48",
     }
+
+
+def test_each_native_message_carries_the_servers_host_chrome_answer_now(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.server import feature_flags
+    from omnigent.server.feature_flags import Feature, FeatureFlags
+    from omnigent.server.routes import sessions as sessions_routes
+
+    enabled: set[Feature] = {Feature.CHROME_BROWSER}
+    monkeypatch.setattr(
+        feature_flags, "_serving_feature_flags", lambda: FeatureFlags(frozenset(enabled))
+    )
+    conv = _conversation_with_wrapper("codex-native-ui")
+
+    def forwarded() -> object:
+        event = sessions_routes._build_native_terminal_message_event(conv, _message_event())
+        return event.get("chrome_browser_agent_tools")
+
+    assert forwarded() is False
+    # Turned on live: the session's next message says so, with no reconnect.
+    enabled.add(Feature.CHROME_BROWSER_AGENT_TOOLS)
+    assert forwarded() is True
 
 
 def test_kiro_native_session_uses_kiro_harness_for_web_messages() -> None:
@@ -287,3 +312,74 @@ def test_wrapper_label_session_is_native_without_resolving_harness(
 
     monkeypatch.setattr(sessions_routes, "_resolve_harness", _must_not_run)
     assert sessions_routes._is_native_terminal_session(conv) is True
+
+
+def _chat_first_conversation(**fields: object) -> Conversation:
+    """Build a label-less session bound to a custom agent, with field overrides."""
+    return Conversation(
+        id="5d0c1f0b6a2e4f8e9c3b7a1d2e4f6a8b",
+        created_at=0,
+        updated_at=0,
+        root_conversation_id="5d0c1f0b6a2e4f8e9c3b7a1d2e4f6a8b",
+        agent_id="7c1e2d3f4a5b6c7d8e9f0a1b2c3d4e5f",
+        labels={},
+        **fields,
+    )
+
+
+async def test_native_terminal_check_asks_again_after_a_failed_lookup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A lookup that resolves no harness is not reused, so a recovered read routes natively."""
+    from omnigent.server.routes import sessions as sessions_routes
+    from omnigent.server.routes._sessions.orchestration import _NativeTerminalCheck
+
+    answers = iter([None, "codex-native"])
+    monkeypatch.setattr(sessions_routes, "_resolve_harness", lambda _c, **_kwargs: next(answers))
+    check = _NativeTerminalCheck()
+    conv = _chat_first_conversation()
+
+    assert await check(conv) is False
+    # The same row once the store answers again: dispatch takes the native path.
+    assert await check(conv) is True
+
+
+async def test_native_terminal_check_reuses_a_resolved_answer_until_the_selection_changes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One resolution per request unless the override, agent or sub-agent changes."""
+    from omnigent.server.routes import sessions as sessions_routes
+    from omnigent.server.routes._sessions.orchestration import _NativeTerminalCheck
+
+    resolved: list[Conversation] = []
+
+    def resolve(conv: Conversation, **_kwargs: object) -> str:
+        resolved.append(conv)
+        return conv.harness_override or "claude-sdk"
+
+    monkeypatch.setattr(sessions_routes, "_resolve_harness", resolve)
+    check = _NativeTerminalCheck()
+    conv = _chat_first_conversation()
+
+    assert await check(conv) is False
+    assert await check(replace(conv)) is False
+    assert len(resolved) == 1
+    assert await check(replace(conv, harness_override="codex-native")) is True
+    assert await check(replace(conv, agent_id="0f1e2d3c4b5a69788796a5b4c3d2e1f0")) is False
+    assert await check(replace(conv, sub_agent_name="reviewer")) is False
+    # An override answers from the row; the agent and sub-agent changes resolve again.
+    assert len(resolved) == 3
+
+
+async def test_native_terminal_check_trusts_the_wrapper_label_without_resolving(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A built-in wrapper session is native by label, with no store read or thread hop."""
+    from omnigent.server.routes import sessions as sessions_routes
+    from omnigent.server.routes._sessions.orchestration import _NativeTerminalCheck
+
+    def _must_not_run(_c: object) -> str:
+        raise AssertionError("harness resolution must not run when the wrapper label matches")
+
+    monkeypatch.setattr(sessions_routes, "_resolve_harness", _must_not_run)
+    assert await _NativeTerminalCheck()(_conversation_with_wrapper("codex-native-ui")) is True

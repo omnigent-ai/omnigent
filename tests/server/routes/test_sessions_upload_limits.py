@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+import threading
 from collections.abc import Iterator
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -12,6 +15,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 
+from omnigent.entities.conversation import ResourceEventData
 from omnigent.errors import OmnigentError
 from omnigent.harness_plugins import CLAUDE_NATIVE_CODING_AGENT
 from omnigent.host.frames import HOST_CAPABILITIES, HostHelloFrame
@@ -20,6 +24,7 @@ from omnigent.inner.native_attachments import (
     MAX_FILESYSTEM_ATTACHMENT_UPLOAD_BYTES,
     FilesystemAttachmentPolicy,
 )
+from omnigent.native.native_coding_agents import native_coding_agent_for_harness
 from omnigent.runtime.content_resolver import (
     MAX_TEXT_UPLOAD_BYTES,
 )
@@ -107,32 +112,72 @@ def _upload(
 
 
 @pytest.mark.parametrize(
-    "filename,content_type",
+    "filename,content_type,delivery",
     [
-        ("notes.txt", "text/plain"),
-        ("archive.zip", "application/zip"),
-        ("deck.pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation"),
-        ("app.db", "application/octet-stream"),
-        ("report.docx", "application/zip"),
-        ("data.csv", "application/vnd.ms-excel"),
+        ("notes.txt", "text/plain", None),
+        ("archive.zip", "application/zip", "filesystem"),
+        (
+            "deck.pptx",
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            "filesystem",
+        ),
+        ("app.db", "application/octet-stream", "filesystem"),
+        ("report.docx", "application/zip", "filesystem"),
+        ("data.csv", "application/vnd.ms-excel", None),
+        ("clip.mp4", "video/mp4", "filesystem"),
+        ("clip.MP4", "application/octet-stream", "filesystem"),
+        ("clip.mp4", "text/plain", "filesystem"),
+        ("Screen Recording.mov", "video/quicktime", "filesystem"),
+        ("clip.MOV", "application/octet-stream", "filesystem"),
+        ("demo.webm", "video/webm", "filesystem"),
     ],
 )
 def test_upload_supported_types(
-    upload_client: tuple[TestClient, str], filename: str, content_type: str
+    upload_client: tuple[TestClient, str],
+    db_uri: str,
+    filename: str,
+    content_type: str,
+    delivery: str | None,
 ) -> None:
     """Supported extensions remain usable even with common browser MIME mismatches."""
     client, session_id = upload_client
     response = _upload(client, session_id, filename, content_type=content_type)
     assert response.status_code == 201, response.text
     assert response.json()["name"] == filename
+    stored = SqlAlchemyFileStore(db_uri).get(response.json()["id"])
+    assert stored is not None
+    assert (stored.source_metadata or {}).get("delivery") == delivery
 
 
 def test_upload_rejects_unsupported_type(upload_client: tuple[TestClient, str]) -> None:
     """Unsupported formats are rejected with 415."""
     client, session_id = upload_client
-    resp = _upload(client, session_id, "clip.mp4", b"\x00\x00\x00 fake mp4 bytes", "video/mp4")
+    resp = _upload(
+        client, session_id, "clip.avi", b"\x00\x00\x00 fake video bytes", "video/x-msvideo"
+    )
     assert resp.status_code == 415, resp.text
     assert "Unsupported attachment type" in resp.text
+
+
+@pytest.mark.parametrize(
+    "key", ["pi", "cursor", "kiro", "goose", "antigravity", "qwen", "kimi", "hermes", "devin"]
+)
+@pytest.mark.parametrize("filename", ["archive.zip", "clip.mp4"])
+def test_native_harness_uploads_files(
+    upload_client: tuple[TestClient, str], db_uri: str, key: str, filename: str
+) -> None:
+    """Other local-file native adapters admit recorded binary uploads, including MP4."""
+    client, session_id = upload_client
+    native = native_coding_agent_for_harness(f"{key}-native")
+    assert native is not None
+    SqlAlchemyConversationStore(db_uri).set_labels(session_id, native.presentation_labels)
+    response = _upload(
+        client, session_id, filename, b"synthetic binary", "application/octet-stream"
+    )
+    assert response.status_code == 201, response.text
+    stored = SqlAlchemyFileStore(db_uri).get(response.json()["id"])
+    assert stored is not None
+    assert stored.source_metadata["delivery"] == "filesystem"
 
 
 @pytest.fixture
@@ -170,12 +215,21 @@ def test_all_types_policy_records_filesystem_delivery(
     assert (stored.source_metadata or {}).get("delivery") == delivery
 
 
-@pytest.mark.parametrize("filename,status", [("trace.gz", 409), ("bundle.zip", 201)])
+@pytest.mark.parametrize(
+    "filename,status",
+    [
+        ("trace.gz", 409),
+        ("bundle.zip", 201),
+        ("clip.mp4", 409),
+        ("Screen Recording.mov", 409),
+        ("demo.webm", 409),
+    ],
+)
 @pytest.mark.usefixtures("all_types_policy")
 def test_host_without_delivery_support_refuses_only_new_types(
     upload_client: tuple[TestClient, str], filename: str, status: int
 ) -> None:
-    """A host that predates per-file delivery keeps accepting the default extensions."""
+    """A host that predates per-file delivery keeps accepting the original extensions."""
     client, session_id = upload_client
     host = client.app.state.host_registry.get("d75381f2c94b4e49a3c684946d4ddbc4")
     host.hello.capabilities = [CAP_FILESYSTEM_ATTACHMENTS]
@@ -185,11 +239,22 @@ def test_host_without_delivery_support_refuses_only_new_types(
         assert "this file type" in response.text
 
 
-@pytest.mark.parametrize("content_type", ["application/zip", "text/plain"])
+@pytest.mark.parametrize(
+    "filename,content_type",
+    [
+        ("bundle.zip", "application/zip"),
+        ("bundle.zip", "text/plain"),
+        ("clip.mp4", "video/mp4"),
+        ("clip.mp4", "text/plain"),
+        ("Screen Recording.mov", "video/quicktime"),
+        ("demo.webm", "text/plain"),
+    ],
+)
 def test_empty_policy_refuses_default_filesystem_types(
     upload_client: tuple[TestClient, str],
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
+    filename: str,
     content_type: str,
 ) -> None:
     """An empty extension list turns filesystem attachments off, even for a text MIME."""
@@ -198,9 +263,15 @@ def test_empty_policy_refuses_default_filesystem_types(
         lambda: FilesystemAttachmentPolicy(frozenset()),
     )
     client, session_id = upload_client
-    response = _upload(client, session_id, "bundle.zip", content_type=content_type)
+    response = _upload(client, session_id, filename, content_type=content_type)
     assert response.status_code == 415, response.text
-    assert "'application/zip'" in response.text
+    refused_type = {
+        ".zip": "application/zip",
+        ".mp4": "video/mp4",
+        ".mov": "video/quicktime",
+        ".webm": "video/webm",
+    }[Path(filename).suffix]
+    assert f"'{refused_type}'" in response.text
     assert "Claude Code or Codex" not in response.text
     assert SqlAlchemyFileStore(db_uri).list(session_id).data == []
 
@@ -216,7 +287,7 @@ def test_unsupported_type_message_names_the_configured_extensions(
     client, session_id = upload_client
     response = _upload(client, session_id, "clip.mp4", content_type="video/mp4")
     assert response.status_code == 415, response.text
-    assert "use Claude Code or Codex for .gz, .har files." in response.text
+    assert "use a supported native coding agent for .gz, .har files." in response.text
 
 
 _GZ_BYTES = "data:application/gzip;base64,H4s="
@@ -292,11 +363,14 @@ def test_quota_counts_files_recorded_for_filesystem_delivery(
     "filename,content_type,policy",
     [
         ("archive.zip", "application/zip", None),
+        ("clip.mp4", "video/mp4", None),
+        ("Screen Recording.mov", "video/quicktime", None),
         # Configured types are still delivered as files, so they need native tools too.
         ("trace.gz", "application/gzip", FilesystemAttachmentPolicy(all_types=True)),
     ],
-    ids=["default-type", "all-types"],
+    ids=["default-type", "mp4", "mov", "all-types"],
 )
+@pytest.mark.parametrize("harness", ["openai-agents", "opencode-native"])
 def test_upload_rejects_filesystem_types_for_an_unsupported_harness(
     upload_client: tuple[TestClient, str],
     db_uri: str,
@@ -304,6 +378,7 @@ def test_upload_rejects_filesystem_types_for_an_unsupported_harness(
     filename: str,
     content_type: str,
     policy: FilesystemAttachmentPolicy | None,
+    harness: str,
 ) -> None:
     """An SDK session refuses formats requiring native filesystem tools."""
     if policy is not None:
@@ -314,9 +389,12 @@ def test_upload_rejects_filesystem_types_for_an_unsupported_harness(
     sdk_session = SqlAlchemyConversationStore(db_uri).create_conversation(
         title="sdk session", agent_id="087b7cb7ac30abf4debfaa578d052ec6"
     )
+    native = native_coding_agent_for_harness(harness)
+    if native is not None:
+        SqlAlchemyConversationStore(db_uri).set_labels(sdk_session.id, native.presentation_labels)
     resp = _upload(client, sdk_session.id, filename, b"PK\x03\x04 fake", content_type)
     assert resp.status_code == 415, resp.text
-    assert "Claude Code or Codex" in resp.text
+    assert "local file attachments" in resp.text
 
 
 @pytest.mark.parametrize(
@@ -334,6 +412,11 @@ def test_upload_rejects_filesystem_types_for_an_unsupported_harness(
             "filename": "payload.zip",
             "file_data": "data:application/zip;base64,UEs=",
         },
+        {
+            "type": "input_file",
+            "filename": "payload.mp4",
+            "file_data": "data:video/mp4;base64,AAAA",
+        },
     ],
 )
 def test_message_cannot_inline_a_filesystem_attachment(
@@ -346,16 +429,18 @@ def test_message_cannot_inline_a_filesystem_attachment(
         json={"type": "message", "data": {"role": "user", "content": [block]}},
     )
     assert resp.status_code == 400, resp.text
-    assert "payload.zip" in resp.text
+    assert block["filename"] in resp.text
 
 
 @pytest.mark.parametrize(
     "filename,target_harness,event_type,block_type,status",
     [
-        ("archive.zip", "cursor-native", "message", "input_file", 415),
+        ("archive.zip", "cursor-native", "message", "input_file", 202),
         ("archive.zip", "openai-agents", "message", "input_file", 415),
         ("archive.zip", "openai-agents", "message", "input_image", 415),
-        ("archive.zip", "cursor-native", "slash_command", "input_file", 415),
+        ("archive.zip", "cursor-native", "slash_command", "input_file", 202),
+        ("archive.zip", "pi-native", "message", "input_file", 202),
+        ("archive.zip", "opencode-native", "message", "input_file", 415),
         ("archive.zip", "claude-native", "message", "input_file", 202),
         ("archive.zip", "codex-native", "message", "input_file", 202),
         ("notes.txt", "openai-agents", "message", "input_file", 202),
@@ -407,6 +492,7 @@ def test_send_rechecks_unsent_upload_after_fork_into_another_harness(
         json={
             "type": event_type,
             "data": {
+                "name": "inspect",
                 "role": "user",
                 "content": [
                     {"type": block_type, "file_id": files[0].id, "filename": "renamed.txt"}
@@ -417,7 +503,7 @@ def test_send_rechecks_unsent_upload_after_fork_into_another_harness(
     assert response.status_code == status, response.text
     if status == 415:
         assert filename in response.text
-        assert "Claude Code or Codex" in response.text
+        assert "local file attachments" in response.text
         policy.assert_not_awaited()
     else:
         assert response.json()["denied"] is True
@@ -426,13 +512,15 @@ def test_send_rechecks_unsent_upload_after_fork_into_another_harness(
     assert conversations.list_items(session_id).data == before
 
 
+@pytest.mark.parametrize("filename", ["huge.zip", "huge.mp4", "huge.mov"])
 def test_upload_rejects_oversized_filesystem_file(
     upload_client: tuple[TestClient, str],
+    filename: str,
 ) -> None:
-    """A zip over the filesystem per-file cap is rejected with 413."""
+    """A filesystem attachment over the per-file cap is rejected with 413."""
     client, session_id = upload_client
     oversized = b"\x00" * (MAX_FILESYSTEM_ATTACHMENT_UPLOAD_BYTES + 1)
-    resp = _upload(client, session_id, "huge.zip", oversized, "application/zip")
+    resp = _upload(client, session_id, filename, oversized)
     assert resp.status_code == 413, resp.status_code
 
 
@@ -858,3 +946,108 @@ def test_failed_upload_releases_quota_and_can_retry(
     files = SqlAlchemyFileStore(db_uri).list(session_id).data
     assert [stored.id for stored in files] == [retried.json()["id"]]
     assert len(conversations.list_items(session_id, type="resource_event").data) == 1
+
+
+@pytest.mark.parametrize("blocked_step", ["blob", "event"])
+async def test_cancelled_upload_still_records_its_file_before_the_next_quota_check(
+    upload_client: tuple[TestClient, str],
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    blocked_step: str,
+) -> None:
+    """A request cancelled mid-write finishes the file and its event under the quota lock."""
+    from omnigent.runtime import session_stream
+
+    monkeypatch.setattr(
+        "omnigent.server.server_config.filesystem_attachment_file_limit", lambda: 1
+    )
+    writing, release = threading.Event(), threading.Event()
+    published: list[str] = []
+    published_before_append: list[bool] = []
+    real_publish = session_stream.publish
+
+    def recording_publish(session: str, payload: dict) -> None:
+        published.append(payload.get("type", ""))
+        real_publish(session, payload)
+
+    monkeypatch.setattr(session_stream, "publish", recording_publish)
+    if blocked_step == "blob":
+        real_put = LocalArtifactStore.put
+
+        def blocked_put(store: LocalArtifactStore, key: str, data: bytes) -> None:
+            writing.set()
+            assert release.wait(10), "test never released the blob write"
+            real_put(store, key, data)
+
+        monkeypatch.setattr(LocalArtifactStore, "put", blocked_put)
+    else:
+        real_append = SqlAlchemyConversationStore.append
+
+        def blocked_append(store, session: str, items, *args, **kwargs):
+            if any(item.type == "resource_event" for item in items):
+                published_before_append.append("session.resource.created" in published)
+                writing.set()
+                assert release.wait(10), "test never released the event append"
+            return real_append(store, session, items, *args, **kwargs)
+
+        monkeypatch.setattr(SqlAlchemyConversationStore, "append", blocked_append)
+    client, session_id = upload_client
+    url = f"/v1/sessions/{session_id}/resources/files"
+    transport = httpx.ASGITransport(app=client.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+        try:
+            first = asyncio.create_task(
+                http.post(url, files={"file": ("first.zip", b"PK\x03\x04 a", "application/zip")})
+            )
+            assert await asyncio.to_thread(writing.wait, 10)
+            first.cancel()
+            second = asyncio.create_task(
+                http.post(url, files={"file": ("second.zip", b"PK\x03\x04 b", "application/zip")})
+            )
+            await asyncio.sleep(0.3)
+            # The cancelled upload waits for its write; the next one waits for the lock.
+            assert not first.done()
+            assert not second.done()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        # The first file holds the session's only slot.
+        assert (await second).status_code == 413
+
+    if blocked_step == "event":
+        # The live event goes out before it is persisted.
+        assert published_before_append == [True]
+    stored = SqlAlchemyFileStore(db_uri).list(session_id=session_id, limit=10).data
+    assert [f.filename for f in stored] == ["first.zip"]
+    (event,) = (
+        SqlAlchemyConversationStore(db_uri).list_items(session_id, type="resource_event").data
+    )
+    assert isinstance(event.data, ResourceEventData)
+    assert event.data.resource_id == stored[0].id
+
+
+async def test_filesystem_upload_quota_check_reads_files_off_the_event_loop(
+    upload_client: tuple[TestClient, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The per-session quota walk over stored files runs in a worker thread."""
+    loop_thread = threading.get_ident()
+    list_threads: list[int] = []
+    real_list = SqlAlchemyFileStore.list
+
+    def recording_list(store: SqlAlchemyFileStore, *args, **kwargs):
+        list_threads.append(threading.get_ident())
+        return real_list(store, *args, **kwargs)
+
+    monkeypatch.setattr(SqlAlchemyFileStore, "list", recording_list)
+    client, session_id = upload_client
+    transport = httpx.ASGITransport(app=client.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+        response = await http.post(
+            f"/v1/sessions/{session_id}/resources/files",
+            files={"file": ("bundle.zip", b"PK\x03\x04 quota", "application/zip")},
+        )
+    assert response.status_code == 201, response.text
+    assert list_threads, "the filesystem upload never checked its quota"
+    assert loop_thread not in list_threads

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -10,6 +10,17 @@ from omnigent.entities import MessageData, NewConversationItem
 from omnigent.entities.conversation import synthesize_conversation_title
 
 ImportSource = Literal["claude", "codex", "kimi", "kiro", "opencode", "pi", "qwen"]
+
+# How each harness is named in messages to the user.
+IMPORT_SOURCE_LABELS: Mapping[str, str] = {
+    "claude": "Claude Code",
+    "codex": "Codex",
+    "kimi": "Kimi",
+    "kiro": "Kiro",
+    "opencode": "OpenCode",
+    "pi": "Pi",
+    "qwen": "Qwen Code",
+}
 
 # Upper bound on items in one imported session. The import API rejects a larger
 # session; the Codex loader may first trim it to its last compaction.
@@ -53,6 +64,16 @@ class SessionImportNotFoundError(FileNotFoundError):
     """Raised when a requested local harness session cannot be found."""
 
 
+class SessionImportEmptyError(SessionImportNotFoundError):
+    """Raised when a local session exists but holds no history to import.
+
+    Typically a harness opened and closed without a prompt. Nothing is lost by
+    not importing it, so callers report it as skipped rather than failed. It
+    subclasses :class:`SessionImportNotFoundError` so callers that predate it
+    still treat it as an unimportable session.
+    """
+
+
 @dataclass(frozen=True)
 class LocalSessionImport:
     """One local transcript normalized for the import API."""
@@ -65,9 +86,15 @@ class LocalSessionImport:
     # title) when the transcript carried one; None to fall back to the first
     # user message.
     native_title: str | None = None
+    # Latest items the loader left out because the transcript was over the
+    # import item cap (0 when nothing was trimmed or the count is unknown); see
+    # ``omnigent.session_import.local.cap_import_items``.
+    trimmed_item_count: int = 0
     # Whether the harness had archived the session (Codex ``threads.archived`` or
     # an ``archived_sessions/`` rollout); the import lands archived in Omnigent too.
     archived: bool = False
+    # Whether the loader cut the history to its last compaction to fit the import caps.
+    trimmed: bool = False
 
     @property
     def title(self) -> str | None:
