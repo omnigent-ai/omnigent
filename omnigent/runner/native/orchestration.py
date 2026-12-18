@@ -9944,6 +9944,8 @@ class _ClaudeSessionLaunchMetadata:
     fork_carry_history: bool = False
     #: The session's own recorded cost, which a cold resume restores into Claude.
     resume_cost_usd: float | None = None
+    #: The session's title, which a cold resume gives Claude as its name.
+    resume_title: str | None = None
     #: Both routing fields come from ``routing_class_from_snapshot``, so an
     #: auto-harness session always reads as routing-enabled too. Deriving them
     #: separately was the bug: a sub-agent child of a routed parent carries the
@@ -9971,6 +9973,7 @@ def _claude_launch_metadata_from_envelope(
     session_init: RunnerSessionInitEnvelope,
 ) -> _ClaudeSessionLaunchMetadata:
     """Project Claude launch metadata without server callbacks."""
+    from omnigent.harnesses.claude_native.main import _claude_resume_title
     from omnigent.runner.subagent_routing import routing_class_from_snapshot
     from omnigent.stores.conversation_store import (
         FORK_CARRY_HISTORY_LABEL_KEY,
@@ -9998,6 +10001,9 @@ def _claude_launch_metadata_from_envelope(
         ),
         fork_carry_history=snapshot.labels.get(FORK_CARRY_HISTORY_LABEL_KEY) == "1",
         resume_cost_usd=snapshot.own_cost_usd,
+        resume_title=_claude_resume_title(
+            snapshot.title, parent_session_id=snapshot.parent_session_id
+        ),
         has_parent=bool(snapshot.parent_session_id),
         side_chat=snapshot.labels.get(SIDE_CHAT_LABEL_KEY) == "1",
     )
@@ -10008,7 +10014,10 @@ async def _load_legacy_claude_launch_metadata(
     session_id: str,
 ) -> _ClaudeSessionLaunchMetadata:
     """Fetch Claude launch metadata for servers predating the init envelope."""
-    from omnigent.harnesses.claude_native.main import _claude_resume_cost_from_snapshot
+    from omnigent.harnesses.claude_native.main import (
+        _claude_resume_cost_from_snapshot,
+        _claude_resume_title,
+    )
     from omnigent.runner.subagent_routing import routing_class_from_snapshot
     from omnigent.stores.conversation_store import (
         FORK_CARRY_HISTORY_LABEL_KEY,
@@ -10070,6 +10079,9 @@ async def _load_legacy_claude_launch_metadata(
         ),
         fork_carry_history=labels.get(FORK_CARRY_HISTORY_LABEL_KEY) == "1",
         resume_cost_usd=_claude_resume_cost_from_snapshot(snapshot),
+        resume_title=_claude_resume_title(
+            snapshot.get("title"), parent_session_id=snapshot.get("parent_session_id")
+        ),
         has_parent=bool(snapshot.get("parent_session_id")),
         side_chat=labels.get(SIDE_CHAT_LABEL_KEY) == "1",
     )
@@ -10460,6 +10472,7 @@ async def _auto_create_claude_terminal(
                 bridge_dir=bridge_dir,
                 resume_copy=resume_session_id != session_external_id,
                 resume_cost_usd=launch_metadata.resume_cost_usd,
+                resume_title=launch_metadata.resume_title,
                 reference_boundary=reference_boundary,
             )
             if _transcript is not None:

@@ -345,6 +345,9 @@ def _managed_settings_paths() -> tuple[Path, ...]:
 _CLAUDE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 # Transcript record Claude Code restores a resumed session's running cost from.
 _CLAUDE_COST_STATE_RECORD_TYPE = "cost-state"
+# Transcript records Claude Code restores a resumed session's name from, as `/rename` writes them.
+_CLAUDE_CUSTOM_TITLE_RECORD_TYPE = "custom-title"
+_CLAUDE_AGENT_NAME_RECORD_TYPE = "agent-name"
 _RESUME_ACTION_SWITCH = "switch"
 _RESUME_ACTION_MOVE = "move"
 _RESUME_ACTION_LEAVE = "leave"
@@ -6063,6 +6066,9 @@ async def _resolve_cold_resume_args(
         bridge_dir=bridge_dir_for_bridge_id(labels.get(BRIDGE_ID_LABEL_KEY) or session_id),
         resume_copy=resume_session_id != external_session_id,
         resume_cost_usd=_claude_resume_cost_from_snapshot(payload),
+        resume_title=_claude_resume_title(
+            payload.get("title"), parent_session_id=payload.get("parent_session_id")
+        ),
     )
     if transcript is None:
         # No resumable records: ``claude --resume`` against an empty (or
@@ -6186,6 +6192,50 @@ def _claude_cost_state_record(external_session_id: str, cost_usd: float) -> _Jso
     }
 
 
+def _claude_resume_title(title: object, *, parent_session_id: object) -> str | None:
+    """
+    Pick the Omnigent title a cold-resumed Claude session takes as its name.
+
+    Only a top-level session is named: a child's title is a structural key
+    such as ``"<agent>:<label>"``, not a display name.
+
+    :param title: The session's title, e.g. ``"auth-refactor"``.
+    :param parent_session_id: The parent session's id, e.g. ``"conv_parent"``,
+        or ``None`` for a top-level session.
+    :returns: The title, or ``None`` for a child or a blank or missing title.
+    """
+    if parent_session_id or not isinstance(title, str) or not title.strip():
+        return None
+    return title
+
+
+def _claude_session_name_records(external_session_id: str, title: str) -> list[_JsonObject]:
+    """
+    Build the records Claude Code restores a resumed session's name from.
+
+    ``/rename`` writes both: ``custom-title`` names the session in the prompt
+    box and the ``/resume`` picker, and ``agent-name`` is the name other
+    sessions address it by.
+
+    :param external_session_id: Claude session id the records belong to, e.g.
+        ``"02857840-6362-408f-b41f-309e396ed7c6"``.
+    :param title: Name to restore, e.g. ``"auth-refactor"``.
+    :returns: The JSONL records.
+    """
+    return [
+        {
+            "type": _CLAUDE_CUSTOM_TITLE_RECORD_TYPE,
+            "customTitle": title,
+            "sessionId": external_session_id,
+        },
+        {
+            "type": _CLAUDE_AGENT_NAME_RECORD_TYPE,
+            "agentName": title,
+            "sessionId": external_session_id,
+        },
+    ]
+
+
 async def _ensure_local_claude_resume_transcript(
     client: httpx.AsyncClient,
     *,
@@ -6195,6 +6245,7 @@ async def _ensure_local_claude_resume_transcript(
     bridge_dir: Path | None = None,
     resume_copy: bool = False,
     resume_cost_usd: float | None = None,
+    resume_title: str | None = None,
     reference_boundary: str | None = None,
 ) -> Path | None:
     """
@@ -6230,6 +6281,11 @@ async def _ensure_local_claude_resume_transcript(
         from it instead of from zero, and the bridge dir records it so the
         forwarder can tell whether Claude did. ``None`` when there is no cost
         to restore, such as for a fork, which starts its own.
+    :param resume_title: The session's Omnigent title, e.g. ``"auth-refactor"``,
+        which the rebuilt transcript gives the resumed Claude as its name.
+        Claude re-appends it after the forwarder's start offset, so the
+        forwarder posts the same title back, and the server ignores an
+        unchanged title. ``None`` leaves the session unnamed.
     :param reference_boundary: Hidden note placed after the history a side chat
         copied from its parent, e.g. the reference-only instruction. ``None``
         for sessions that inherited nothing.
@@ -6292,6 +6348,8 @@ async def _ensure_local_claude_resume_transcript(
     # launches fresh instead of resuming nothing.
     if not records:
         return None
+    if resume_title is not None:
+        records.extend(_claude_session_name_records(external_session_id, resume_title))
     if resume_cost_usd is not None:
         records.append(_claude_cost_state_record(external_session_id, resume_cost_usd))
     target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)

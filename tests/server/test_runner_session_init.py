@@ -339,6 +339,29 @@ def test_init_envelope_carries_the_sessions_own_cost(db_uri: str) -> None:
 
 
 @pytest.mark.parametrize(
+    ("parent_conversation_id", "expected"),
+    [(None, "auth-refactor"), ("conv_parent", None)],
+    ids=["top-level", "child"],
+)
+def test_init_envelope_carries_the_title_a_cold_resume_names_claude_after(
+    parent_conversation_id: str | None, expected: str | None
+) -> None:
+    """The runner names a cold-resumed top-level Claude after the session's title."""
+    conversation = replace(
+        _conversation(), title="auth-refactor", parent_conversation_id=parent_conversation_id
+    )
+    envelope = parse_runner_session_init_envelope(
+        build_runner_session_init_payload(conversation, server_version="0.6.0.dev0")
+    )
+
+    assert envelope is not None
+    assert envelope.snapshot.title == "auth-refactor"
+    from omnigent.runner.app import _claude_launch_metadata_from_envelope
+
+    assert _claude_launch_metadata_from_envelope(envelope).resume_title == expected
+
+
+@pytest.mark.parametrize(
     "session_usage",
     [{}, {"total_cost_usd": 0}, {"total_cost_usd": 10**400}],
     ids=["absent", "zero", "overflow"],

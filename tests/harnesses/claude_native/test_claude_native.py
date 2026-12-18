@@ -6774,12 +6774,80 @@ async def test_ensure_local_claude_resume_transcript_restores_the_session_cost(
     assert records[-1]["totalCostUSD"] == 1.25
 
 
+@pytest.mark.parametrize("resume_title", ["auth-refactor", None], ids=["title", "no-title"])
 @pytest.mark.asyncio
-async def test_resolve_cold_resume_args_restores_the_session_cost(
+async def test_ensure_local_claude_resume_transcript_restores_the_session_name(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    resume_title: str | None,
+) -> None:
+    """
+    The rebuilt transcript names the resumed Claude after the session's title.
+
+    ``claude --resume`` restores a session's name only from its ``custom-title``
+    and ``agent-name`` records. Without them a cold-resumed session comes back
+    unnamed, and other sessions can no longer reach it by name. The
+    ``cost-state`` record stays last.
+    """
+    from omnigent.harnesses.claude_native import bridge as claude_bridge
+
+    monkeypatch.setattr(claude_bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(claude_bridge, "_BRIDGE_ROOT", tmp_path / "bridges")
+    monkeypatch.setattr(claude_native, "_CLAUDE_PROJECTS_DIR", tmp_path / "projects")
+    client = await _httpx_client_with_canned_response(None, 200)
+    async with client:
+        written = await claude_native._ensure_local_claude_resume_transcript(
+            client,
+            session_id="conv_abc",
+            external_session_id="sid123",
+            workspace=tmp_path / "workspace",
+            resume_cost_usd=1.25,
+            resume_title=resume_title,
+        )
+
+    assert written is not None
+    records = [json.loads(line) for line in written.read_text(encoding="utf-8").splitlines()]
+    name_records = [
+        record for record in records if record.get("type") in {"custom-title", "agent-name"}
+    ]
+    assert records[-1]["type"] == "cost-state"
+    if resume_title is None:
+        assert name_records == []
+        return
+    assert name_records == [
+        {"type": "custom-title", "customTitle": "auth-refactor", "sessionId": "sid123"},
+        {"type": "agent-name", "agentName": "auth-refactor", "sessionId": "sid123"},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("title", "parent_session_id", "expected"),
+    [
+        ("auth-refactor", None, "auth-refactor"),
+        ("claude-native:auth-refactor", "conv_parent", None),
+        ("   ", None, None),
+        (None, None, None),
+        (42, None, None),
+    ],
+    ids=["top-level", "child", "blank", "missing", "not-a-string"],
+)
+def test_claude_resume_title_names_only_top_level_sessions(
+    title: object,
+    parent_session_id: str | None,
+    expected: str | None,
+) -> None:
+    """A child's structural title, or a blank one, gives the resumed Claude no name."""
+    assert (
+        claude_native._claude_resume_title(title, parent_session_id=parent_session_id) == expected
+    )
+
+
+@pytest.mark.asyncio
+async def test_resolve_cold_resume_args_restores_the_session_cost_and_name(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """A CLI cold resume carries the server's own-session cost into the transcript."""
+    """A CLI cold resume carries the session's own cost and title into the transcript."""
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     projects = tmp_path / "projects"
@@ -6790,6 +6858,7 @@ async def test_resolve_cold_resume_args_restores_the_session_cost(
         external_session_id="claude-uuid-abc",
     )
     snapshot["native_usage_baseline"] = {"cumulative_cost_usd": 2.5}
+    snapshot["title"] = "auth-refactor"
     client = await _httpx_client_with_canned_response(snapshot, 200)
     async with client:
         args = await claude_native._resolve_cold_resume_args(client, "conv_abc")
@@ -6800,9 +6869,15 @@ async def test_resolve_cold_resume_args_restores_the_session_cost(
         / claude_native._sanitize_claude_project_name(str(workspace.resolve()))
         / "claude-uuid-abc.jsonl"
     )
-    last_record = json.loads(transcript.read_text(encoding="utf-8").splitlines()[-1])
-    assert last_record["type"] == "cost-state"
-    assert last_record["totalCostUSD"] == 2.5
+    records = [json.loads(line) for line in transcript.read_text(encoding="utf-8").splitlines()]
+    assert records[-1]["type"] == "cost-state"
+    assert records[-1]["totalCostUSD"] == 2.5
+    name_record = {
+        "type": "agent-name",
+        "agentName": "auth-refactor",
+        "sessionId": "claude-uuid-abc",
+    }
+    assert name_record in records
 
 
 @pytest.mark.parametrize(
