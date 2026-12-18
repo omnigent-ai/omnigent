@@ -7,7 +7,7 @@ import os
 import tempfile
 import unittest
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -602,11 +602,23 @@ class LoaderShapeTest(LoaderTrimTestCase):
 
 
 class _RecordingFile:
-    """A real file object that records the size of each read made through it."""
+    """A real file object that records the size of each read made through it.
 
-    def __init__(self, handle: Any, sizes: list[int]) -> None:
+    ``after_seek`` runs once, before the first read after a seek past the file's start:
+    the read of a window chosen from the file's end.
+    """
+
+    def __init__(
+        self, handle: Any, sizes: list[int], after_seek: Callable[[], None] | None = None
+    ) -> None:
         self._handle = handle
         self._sizes = sizes
+        self._after_seek = after_seek
+        self._sought = False
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        self._sought = self._sought or offset > 0
+        return self._handle.seek(offset, whence)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._handle, name)
@@ -621,13 +633,21 @@ class _RecordingFile:
         return self
 
     def __next__(self) -> Any:
+        self._before_read()
         return self._record(next(self._handle))
 
     def read(self, size: int = -1) -> Any:
+        self._before_read()
         return self._record(self._handle.read(size))
 
     def readline(self, size: int = -1) -> Any:
+        self._before_read()
         return self._record(self._handle.readline(size))
+
+    def _before_read(self) -> None:
+        if self._sought and self._after_seek is not None:
+            after_seek, self._after_seek = self._after_seek, None
+            after_seek()
 
     def _record(self, data: bytes | str) -> bytes | str:
         self._sizes.append(len(data))
@@ -648,14 +668,24 @@ class BudgetTestCase(LoaderTrimTestCase):
     def budget(self, size: int) -> None:
         self.enterContext(mock.patch.object(local_module, "IMPORT_READ_BUDGET_BYTES", size))
 
-    def reads(self, path: Path) -> list[int]:
-        """The size of each read from a file object opened on ``path``, from now on."""
+    def reads(self, path: Path, *, append_before_window_read: bytes = b"") -> list[int]:
+        """The size of each read from a file object opened on ``path``, from now on.
+
+        With ``append_before_window_read``, those bytes are appended to the file once the
+        window to read has been chosen, just before it is read.
+        """
         sizes: list[int] = []
         real_open = Path.open
 
+        def append() -> None:
+            with open(path, "ab") as handle:
+                handle.write(append_before_window_read)
+
         def opening(target: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
             handle = real_open(target, mode, *args, **kwargs)
-            return _RecordingFile(handle, sizes) if target == path else handle
+            if target != path:
+                return handle
+            return _RecordingFile(handle, sizes, append if append_before_window_read else None)
 
         self.enterContext(mock.patch.object(Path, "open", opening))
         return sizes
@@ -1249,6 +1279,54 @@ class TailWindowTest(BudgetTestCase):
                 )
                 assert short.workspace == whole.workspace
                 assert max(reads) <= budget + 1
+
+    def test_a_record_written_after_the_window_is_chosen_is_not_read(self) -> None:
+        # A large record appended between choosing the window and reading it is newer than
+        # the import: the read stops at the end the file had, after the window's own lines,
+        # and the import says only that earlier history was left out.
+        late_text = "late " + "L" * 50_000
+        qwen_nodes: list[tuple[str, str | None, str]] = [
+            (f"c{n}", None if n == 0 else f"c{n - 1}", f"t{n}") for n in range(10)
+        ]
+        texts = [f"t{n}" for n in range(10)]
+        late_qwen = {
+            "uuid": "late",
+            "parentUuid": "c9",
+            "type": "user",
+            "cwd": "/w",
+            "message": {"role": "user", "parts": [{"text": late_text}]},
+        }
+        late_kiro = {
+            "kind": "Prompt",
+            "data": {"message_id": "late", "content": [{"kind": "text", "data": late_text}]},
+        }
+        cases = {
+            "qwen": ("qwen-tree", self.qwen(qwen_nodes), late_qwen),
+            "kiro": ("kiro-tail", self.kiro(texts), late_kiro),
+            "kimi": (
+                "session_tail",
+                self.kimi([self.kimi_prompt(t) for t in texts]),
+                self.kimi_prompt(late_text),
+            ),
+        }
+        for source, (session_id, path, late) in cases.items():
+            with self.subTest(source=source):
+                whole = self.full_read(source, session_id)
+                window = sum(
+                    len(line) for line in path.read_bytes().splitlines(keepends=True)[-5:]
+                )
+                self.budget(window)
+                reads = self.reads(
+                    path, append_before_window_read=json.dumps(late).encode() + b"\n"
+                )
+                session = load_local_session(source, session_id)  # type: ignore[arg-type]
+                assert session.items[1:] == whole.items[-5:]
+                assert _err(session.items[0]).title == "Earlier history not imported"
+                assert (session.earlier_history_omitted, session.later_history_omitted) == (
+                    True,
+                    False,
+                )
+                assert max(reads) <= window + 1
 
     def test_a_compaction_whose_kept_entries_start_before_the_window_is_kept(self) -> None:
         # The compaction keeps entries from e20 on, but the window starts at e25: the

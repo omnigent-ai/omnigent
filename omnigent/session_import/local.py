@@ -437,18 +437,21 @@ def _lines_before(path: Path, offset: int) -> int:
         )
 
 
-def _tail_window_start(path: Path) -> int:
-    """Where a read of a transcript's end starts when it's over the budget, else ``0``.
+def _tail_window(path: Path) -> tuple[int, int | None]:
+    """``(byte_offset, byte_limit)`` of a read of a transcript's end, ``(0, None)`` within it.
 
-    That is the first line start at most the budget from the end, found over a memory map
-    so no line is read; the line the edge cuts into isn't read at all.
+    The window starts at the first line start at most the budget from the end, found over
+    a memory map so no line is read; the line the edge cuts into isn't read at all. It
+    ends at the end the file has now, so what is written after isn't read either: that
+    is newer than the import, so the loaders don't report it as later history left out.
     """
     budget = IMPORT_READ_BUDGET_BYTES
     if budget is None or not _over_read_budget(path):
-        return 0
+        return 0, None
     with path.open("rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as view:
         newline = view.find(b"\n", max(len(view) - budget - 1, 0))
-        return len(view) if newline < 0 else newline + 1
+        start = len(view) if newline < 0 else newline + 1
+        return start, len(view) - start
 
 
 # The records a budgeted read can start at; the format's own reader confirms each.
@@ -2148,9 +2151,11 @@ def load_qwen_session(
 
     read = TranscriptRead()
     # Past the budget only the transcript's end is read: the current branch ends there.
-    byte_offset = _tail_window_start(transcript_path)
+    byte_offset, byte_limit = _tail_window(transcript_path)
     records: list[dict[str, object]] = []
-    for _, record in _transcript_records(transcript_path, read, byte_offset=byte_offset):
+    for _, record in _transcript_records(
+        transcript_path, read, byte_offset=byte_offset, byte_limit=byte_limit
+    ):
         if not isinstance(record.get("type"), str):
             read.undecodable += 1
         records.append(record)
@@ -2216,11 +2221,13 @@ def load_kiro_session(
     workspace = workspace_value.strip() if isinstance(workspace_value, str) else None
     read = TranscriptRead()
     # Past the budget only the transcript's end is read, and what came before is left out.
-    byte_offset = _tail_window_start(transcript_path)
+    byte_offset, byte_limit = _tail_window(transcript_path)
     read.earlier_history_omitted = bool(byte_offset)
     messages: list[KiroConversationMessage] = []
     try:
-        for line, record in _transcript_records(transcript_path, read, byte_offset=byte_offset):
+        for line, record in _transcript_records(
+            transcript_path, read, byte_offset=byte_offset, byte_limit=byte_limit
+        ):
             if not isinstance(record.get("kind"), str):
                 read.undecodable += 1
             elif (message := parse_kiro_jsonl_line(line)) is not None:
@@ -2622,7 +2629,7 @@ def load_pi_session(
     records: list[dict[str, object]] = []
     # Past the budget only the transcript's end is read, where the current branch ends;
     # the header that names the session and its workspace is read first, within the budget.
-    byte_offset = _tail_window_start(transcript_path)
+    byte_offset, byte_limit = _tail_window(transcript_path)
     if byte_offset:
         header_read = TranscriptRead()
         first = next(
@@ -2633,7 +2640,9 @@ def load_pi_session(
             raise_without_history("pi", session_id, header_read)
         if first is not None and first[1].get("type") == "session":
             records.append(first[1])
-    for _, record in _transcript_records(transcript_path, read, byte_offset=byte_offset):
+    for _, record in _transcript_records(
+        transcript_path, read, byte_offset=byte_offset, byte_limit=byte_limit
+    ):
         message = record.get("message")
         if not isinstance(record.get("type"), str):
             read.undecodable += 1
@@ -2706,12 +2715,13 @@ def load_kimi_session(
     workspace = workspace_value.strip() if isinstance(workspace_value, str) else None
     # Past the budget only the log's end is read, and what came before is left out. Its
     # lines keep their numbers, which the items' ids carry.
-    byte_offset = _tail_window_start(wire_path)
+    byte_offset, byte_limit = _tail_window(wire_path)
     wire = read_kimi_wire_result(
         wire_path,
         0,
         byte_offset=byte_offset,
         first_line=_lines_before(wire_path, byte_offset) if byte_offset else 0,
+        byte_limit=byte_limit,
     )
     read = TranscriptRead(
         undecodable=wire.undecodable,
@@ -2720,6 +2730,8 @@ def load_kimi_session(
         os_error=wire.os_error,
         earlier_history_omitted=bool(byte_offset),
     )
+    if wire.byte_limit_reached:
+        read.stop_early()
     mirrored = wire.items
     items = tuple(
         NewConversationItem(
