@@ -944,11 +944,13 @@ class TestConstructor(unittest.TestCase):
         self.assertEqual(executor._clients, {})
         self.assertEqual(executor._crashed_sessions, {})
         self.assertFalse(executor._gateway)
-        # _extra_env carries Tool Search plus the default RetryPolicy's CLI env.
+        # _extra_env carries Tool Search, foreground-only sub-agents and the
+        # default RetryPolicy's CLI env.
         self.assertEqual(
             executor._extra_env,
             {
                 "ENABLE_TOOL_SEARCH": "true",
+                "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1",
                 **RetryPolicy().claude_cli.env(),
             },
         )
@@ -1279,12 +1281,13 @@ class TestConstructor(unittest.TestCase):
         with patch.dict("os.environ"):
             os.environ.pop("OMNIGENT_CLAUDE_CODE_ENTRYPOINT", None)
             executor = ClaudeSDKExecutor(gateway=False)
-        # gateway=False → no Databricks env, but Tool Search and RetryPolicy
-        # CLI env are always merged in.
+        # gateway=False → no Databricks env, but Tool Search, foreground-only
+        # sub-agents and RetryPolicy CLI env are always merged in.
         self.assertEqual(
             executor._extra_env,
             {
                 "ENABLE_TOOL_SEARCH": "true",
+                "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1",
                 **RetryPolicy().claude_cli.env(),
             },
         )
@@ -3502,9 +3505,11 @@ class TestStreamEventStreaming(unittest.TestCase):
                 {"no-session-persistence": None, "replay-user-messages": None},
             )
             # Skill remains available for configured skills; ToolSearch
-            # keeps large MCP definitions deferred until they are needed.
-            self.assertEqual(query_calls[0]["tools"], ["Skill", "ToolSearch"])
+            # keeps large MCP definitions deferred until they are needed;
+            # Agent spawns foreground sub-agents mirrored as child sessions.
+            self.assertEqual(query_calls[0]["tools"], ["Skill", "ToolSearch", "Agent"])
             self.assertEqual(query_calls[0]["env"]["ENABLE_TOOL_SEARCH"], "true")
+            self.assertEqual(query_calls[0]["env"]["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"], "1")
             self.assertEqual(query_calls[0]["allowed_tools"], [])
             self.assertEqual(query_calls[1]["session_id"], "session-b")
             self.assertEqual(query_calls[2]["session_id"], "session-a")
@@ -3574,8 +3579,8 @@ class TestStreamEventStreaming(unittest.TestCase):
                     )
                 ]
             # OS operations route through sys_os_* MCP tools, not SDK
-            # built-ins. Skill and ToolSearch do not widen OS access.
-            self.assertEqual(captured_options["tools"], ["Skill", "ToolSearch"])
+            # built-ins. Skill, ToolSearch and Agent do not widen OS access.
+            self.assertEqual(captured_options["tools"], ["Skill", "ToolSearch", "Agent"])
             self.assertIn("mcp__omnigent__sleep", captured_options["allowed_tools"])
             self.assertNotIn("Bash", captured_options["allowed_tools"])
             self.assertIsInstance(events[-1], TurnComplete)
@@ -3643,7 +3648,7 @@ class TestStreamEventStreaming(unittest.TestCase):
             # (Bash/Read/Edit/Write/Glob/Grep) stay absent — that's
             # what this test pins. Neither base tool widens the FS attack
             # surface.
-            self.assertEqual(captured_options["tools"], ["Skill", "ToolSearch"])
+            self.assertEqual(captured_options["tools"], ["Skill", "ToolSearch", "Agent"])
             self.assertEqual(captured_options["allowed_tools"], ["mcp__omnigent__sleep"])
             self.assertIsInstance(events[-1], TurnComplete)
 
@@ -6303,7 +6308,7 @@ async def test_sandboxed_sdk_exposes_bash_for_skill_expansion(
                 "",
             )
         ]
-        assert captured_options["tools"] == ["Skill", "ToolSearch", "Bash"]
+        assert captured_options["tools"] == ["Skill", "ToolSearch", "Agent", "Bash"]
         expected_allowed = (
             ["mcp__omnigent__sys_ping"] if permission_mode in ("auto", "bypassPermissions") else []
         )
@@ -7384,25 +7389,36 @@ def _sdk_result(usage: dict[str, int], num_turns: int):
     )
 
 
-async def _run_usage_turns(turn_scripts: list[list[object]]) -> list[dict]:
-    """Drive the real executor through each scripted turn; return each turn's usage."""
+async def _run_scripted_turns(turn_scripts: list[list[object]]) -> list[list[object]]:
+    """Drive the real executor through each scripted turn; return each turn's events."""
     from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
 
     executor = ClaudeSDKExecutor()
-    usages = []
+    turns = []
     with patch(
         "omnigent.inner.claude_sdk_executor._ensure_sdk",
         return_value=_scripted_usage_sdk(turn_scripts),
     ):
         while turn_scripts:
-            events = [
-                event
-                async for event in executor.run_turn([{"role": "user", "content": "hi"}], [], "")
-            ]
-            turn = next(event for event in events if isinstance(event, TurnComplete))
-            assert turn.usage is not None
-            usages.append(turn.usage)
+            turns.append(
+                [
+                    event
+                    async for event in executor.run_turn(
+                        [{"role": "user", "content": "hi"}], [], ""
+                    )
+                ]
+            )
     await executor.close()
+    return turns
+
+
+async def _run_usage_turns(turn_scripts: list[list[object]]) -> list[dict]:
+    """Drive the real executor through each scripted turn; return each turn's usage."""
+    usages = []
+    for events in await _run_scripted_turns(turn_scripts):
+        turn = next(event for event in events if isinstance(event, TurnComplete))
+        assert turn.usage is not None
+        usages.append(turn.usage)
     return usages
 
 
@@ -7496,6 +7512,177 @@ async def test_context_tokens_measure_last_main_call_with_subagent_traffic(
     assert usage["total_tokens"] == 900
     assert usage["cache_read_input_tokens"] == 20540
     assert usage["cache_creation_input_tokens"] == 200
+
+
+def _agent_spawn_turn(streaming: bool, *, agent_result: bool = True) -> list[object]:
+    """One turn that spawns a sub-agent with Claude Code's ``Agent`` tool."""
+    from claude_agent_sdk.types import (
+        AssistantMessage,
+        StreamEvent,
+        TextBlock,
+        ToolResultBlock,
+        ToolUseBlock,
+        UserMessage,
+    )
+
+    def text_delta(text: str, parent: str | None = None) -> list[object]:
+        if not streaming:
+            return []
+        delta = {"type": "text_delta", "text": text}
+        return [
+            StreamEvent(
+                uuid="u",
+                session_id="s1",
+                event={"type": "content_block_delta", "delta": delta},
+                parent_tool_use_id=parent,
+            )
+        ]
+
+    spawn = ToolUseBlock(
+        id="toolu_agent",
+        name="Agent",
+        input={
+            "description": "Count files",
+            "prompt": "Count the Python files.",
+            "subagent_type": "general-purpose",
+            "model": "haiku",
+        },
+    )
+    script: list[object] = [
+        *text_delta("Delegating."),
+        AssistantMessage(content=[TextBlock(text="Delegating."), spawn], model="claude-opus-4-7"),
+        *text_delta("Looking.", parent="toolu_agent"),
+        AssistantMessage(
+            content=[
+                TextBlock(text="Looking."),
+                ToolUseBlock(id="toolu_glob", name="Glob", input={"pattern": "**/*.py"}),
+                ToolUseBlock(
+                    id="toolu_read", name="mcp__omnigent__sys_os_read", input={"path": "a.py"}
+                ),
+            ],
+            model="claude-haiku-4-5",
+            parent_tool_use_id="toolu_agent",
+        ),
+        UserMessage(
+            content=[
+                ToolResultBlock(tool_use_id="toolu_glob", content="a.py"),
+                ToolResultBlock(tool_use_id="toolu_read", content="print()"),
+            ],
+            parent_tool_use_id="toolu_agent",
+        ),
+    ]
+    if agent_result:
+        script += [
+            UserMessage(
+                content=[
+                    ToolResultBlock(
+                        tool_use_id="toolu_agent",
+                        content=[{"type": "text", "text": "There is 1 Python file."}],
+                    )
+                ]
+            ),
+            *text_delta("One file."),
+            AssistantMessage(content=[TextBlock(text="One file.")], model="claude-opus-4-7"),
+        ]
+    script.append(_sdk_result({"input_tokens": 10, "output_tokens": 5}, num_turns=2))
+    return script
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True], ids=["non_streaming", "streaming"])
+async def test_agent_spawn_is_mirrored_as_a_child_session(streaming: bool) -> None:
+    """A Claude Code ``Agent`` spawn becomes a child session, not parent output.
+
+    The sub-agent's text and model stay out of the parent's reply and usage;
+    its tool calls go to the child, and the ``Agent`` result completes it.
+    """
+    from omnigent.inner.executor import SubAgentCompleted, SubAgentStarted, SubAgentToolCall
+
+    [events] = await _run_scripted_turns([_agent_spawn_turn(streaming)])
+
+    turn = events[-1]
+    assert isinstance(turn, TurnComplete)
+    assert turn.response == "Delegating.One file."
+    assert turn.usage is not None
+    assert turn.usage["model"] == "claude-opus-4-7"
+    assert "".join(e.text for e in events if isinstance(e, TextChunk)) == "Delegating.One file."
+    assert [e for e in events if isinstance(e, SubAgentStarted)] == [
+        SubAgentStarted(
+            child_key="toolu_agent", title="Count files", task="Count the Python files."
+        )
+    ]
+    assert [e for e in events if isinstance(e, SubAgentToolCall)] == [
+        SubAgentToolCall(
+            child_key="toolu_agent", call_id="toolu_glob", name="Glob", args={"pattern": "**/*.py"}
+        ),
+        SubAgentToolCall(
+            child_key="toolu_agent",
+            call_id="toolu_read",
+            name="sys_os_read",
+            args={"path": "a.py"},
+        ),
+    ]
+    # The parent shows its own Agent call, plus the sub-agent's Omnigent call,
+    # which dispatches through this turn and must pair with its observed id.
+    requests = [e.metadata["call_id"] for e in events if isinstance(e, ToolCallRequest)]
+    completions = [e.metadata["call_id"] for e in events if isinstance(e, ToolCallComplete)]
+    assert requests == ["toolu_agent", "toolu_read"]
+    assert completions == ["toolu_read", "toolu_agent"]
+    assert [e for e in events if isinstance(e, SubAgentCompleted)] == [
+        SubAgentCompleted(child_key="toolu_agent", ok=True, summary="There is 1 Python file.")
+    ]
+    # The child closes after its last tool call and before the parent's reply.
+    kinds = [type(e).__name__ for e in events if type(e).__name__.startswith("SubAgent")]
+    assert kinds == [
+        "SubAgentStarted",
+        "SubAgentToolCall",
+        "SubAgentToolCall",
+        "SubAgentCompleted",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_agent_spawn_without_a_result_fails_its_child_at_turn_end() -> None:
+    from omnigent.inner.executor import SubAgentCompleted
+
+    [events] = await _run_scripted_turns([_agent_spawn_turn(True, agent_result=False)])
+
+    done = [e for e in events if isinstance(e, SubAgentCompleted)]
+    assert [(e.child_key, e.ok) for e in done] == [("toolu_agent", False)]
+    assert events.index(done[0]) < len(events) - 1
+    assert isinstance(events[-1], TurnComplete)
+
+
+@pytest.mark.asyncio
+async def test_denied_agent_spawn_mints_no_child() -> None:
+    """A spawn the router denies never runs, so no child session is started."""
+    from claude_agent_sdk.types import AssistantMessage, ToolResultBlock, ToolUseBlock, UserMessage
+
+    from omnigent.inner.executor import SubAgentCompleted, SubAgentStarted
+
+    script = [
+        AssistantMessage(
+            content=[ToolUseBlock(id="toolu_agent", name="Agent", input={"prompt": "x"})],
+            model="claude-opus-4-7",
+        ),
+        UserMessage(
+            content=[
+                ToolResultBlock(
+                    tool_use_id="toolu_agent",
+                    content="Smart Routing picked another model; use sys_session_create.",
+                    is_error=True,
+                )
+            ]
+        ),
+        _sdk_result({"input_tokens": 10, "output_tokens": 5}, num_turns=1),
+    ]
+
+    [events] = await _run_scripted_turns([script])
+
+    assert not [e for e in events if isinstance(e, SubAgentStarted | SubAgentCompleted)]
+    assert [e.metadata["call_id"] for e in events if isinstance(e, ToolCallComplete)] == [
+        "toolu_agent"
+    ]
 
 
 @pytest.mark.asyncio

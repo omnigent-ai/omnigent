@@ -115,6 +115,9 @@ from .executor import (
     LiveMcpServerUnknown,
     Message,
     ReasoningChunk,
+    SubAgentCompleted,
+    SubAgentStarted,
+    SubAgentToolCall,
     TextChunk,
     ToolCallComplete,
     ToolCallRequest,
@@ -164,6 +167,9 @@ logger = logging.getLogger(__name__)
 _GATEWAY_AUTH_REFRESH_MS = 900_000
 _CLAUDE_CODE_ENABLE_TOOL_SEARCH_ENV = "ENABLE_TOOL_SEARCH"
 _CLAUDE_CODE_ENABLE_CLAUDEAI_MCP_ENV = "ENABLE_CLAUDEAI_MCP_SERVERS"
+# A background sub-agent reports after the turn ends, when no turn reads the CLI's
+# output, so its result would never reach the parent. Keep spawns in the foreground.
+_CLAUDE_CODE_DISABLE_BACKGROUND_TASKS_ENV = "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"
 # Claude Code floors a thinking budget at this size and requires max_tokens above it.
 _CLAUDE_CODE_MIN_THINKING_BUDGET_TOKENS = 1024
 
@@ -1709,6 +1715,98 @@ def _tool_call_metadata(tool_block: _ToolUseBlockObj) -> dict[str, object]:
     }
 
 
+def _tool_result_text(content: object) -> str:
+    """Join the text of a ``ToolResultBlock``'s content (a string or text blocks)."""
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    return "\n".join(
+        text
+        for block in content
+        if isinstance(block, dict) and isinstance((text := block.get("text")), str)
+    )
+
+
+class _AgentSpawnMirror:
+    """Mirrors Claude Code ``Agent`` spawns into Omnigent child sessions, for one turn.
+
+    A main-thread ``Agent`` call registers the spawn. The sub-agent's first own
+    message (``parent_tool_use_id`` naming that call) starts the child, so a
+    spawn the router denies mints nothing. The ``Agent`` result completes it.
+    """
+
+    def __init__(self) -> None:
+        self._spawns: dict[str, tuple[str, str]] = {}
+        self._started: set[str] = set()
+
+    def note_spawn(self, tool_block: _ToolUseBlockObj) -> None:
+        """Register a main-thread tool call when it is an ``Agent`` spawn."""
+        if not subagent_router.is_agent_tool(tool_block.name):
+            return
+        tool_input = tool_block.input if isinstance(tool_block.input, dict) else {}
+        title = next(
+            (
+                value
+                for key in ("description", "subagent_type")
+                if isinstance((value := tool_input.get(key)), str) and value
+            ),
+            "Sub-agent",
+        )
+        prompt = tool_input.get("prompt")
+        self._spawns[tool_block.id] = (title, prompt if isinstance(prompt, str) else "")
+
+    def owns(self, parent_tool_use_id: str) -> bool:
+        """Whether *parent_tool_use_id* names a spawn registered this turn."""
+        return parent_tool_use_id in self._spawns
+
+    def subagent_events(
+        self, parent_tool_use_id: str, tool_blocks: list[_ToolUseBlockObj]
+    ) -> list[ExecutorEvent]:
+        """Child-session events for one sub-agent message: its start, then its tool calls."""
+        events: list[ExecutorEvent] = []
+        if parent_tool_use_id not in self._started:
+            self._started.add(parent_tool_use_id)
+            title, task = self._spawns[parent_tool_use_id]
+            events.append(SubAgentStarted(child_key=parent_tool_use_id, title=title, task=task))
+        events.extend(
+            SubAgentToolCall(
+                child_key=parent_tool_use_id,
+                call_id=block.id,
+                name=block.name.removeprefix(_OMNIGENT_MCP_PREFIX),
+                args=block.input if isinstance(block.input, dict) else {},
+            )
+            for block in tool_blocks
+        )
+        return events
+
+    def completion(self, result_block: _ToolResultBlockObj) -> SubAgentCompleted | None:
+        """The child's completion for an ``Agent`` result, or ``None`` if it never started."""
+        call_id = result_block.tool_use_id
+        self._spawns.pop(call_id, None)
+        if call_id not in self._started:
+            return None
+        self._started.discard(call_id)
+        return SubAgentCompleted(
+            child_key=call_id,
+            ok=not result_block.is_error,
+            summary=_tool_result_text(result_block.content),
+        )
+
+    def unfinished(self) -> list[SubAgentCompleted]:
+        """Failed completions for children whose ``Agent`` call got no result this turn."""
+        events = [
+            SubAgentCompleted(
+                child_key=call_id,
+                ok=False,
+                summary="The sub-agent stopped when its parent's turn ended.",
+            )
+            for call_id in sorted(self._started)
+        ]
+        self._started.clear()
+        return events
+
+
 def _mark_mcp_error(response: McpResponse) -> McpResponse:
     """Flag an SDK MCP handler response as a tool error, in both spellings.
 
@@ -3005,6 +3103,7 @@ class ClaudeSDKExecutor(Executor):
                 )
             self._extra_env.update(gateway_env)
         self._extra_env[_CLAUDE_CODE_ENABLE_TOOL_SEARCH_ENV] = "true"
+        self._extra_env[_CLAUDE_CODE_DISABLE_BACKGROUND_TASKS_ENV] = "1"
         if entrypoint := os.environ.get("OMNIGENT_CLAUDE_CODE_ENTRYPOINT"):
             self._extra_env["CLAUDE_CODE_ENTRYPOINT"] = entrypoint
 
@@ -4240,14 +4339,17 @@ class ClaudeSDKExecutor(Executor):
         """Native Claude Code tools exposed to the model.
 
         ``Skill`` and ``ToolSearch`` are always present so MCP tool
-        definitions can be discovered on demand. ``AskUserQuestion`` is added
+        definitions can be discovered on demand. ``Agent`` spawns Claude Code
+        sub-agents, which inherit this tool set, go through the subagent router
+        when one is advertised, and are mirrored as child sessions (see
+        :class:`_AgentSpawnMirror`). ``AskUserQuestion`` is added
         only when :meth:`_ask_user_question_enabled` — the tool would hang
         headless without the PreToolUse intercept, so it's never exposed
         without the bridge that answers it. OS-environment operations route
         through Omnigent ``sys_os_*`` MCP tools, not the SDK's native
         Bash/Read/Edit/Write.
         """
-        tools = ["Skill", "ToolSearch"]
+        tools = ["Skill", "ToolSearch", "Agent"]
         if self._ask_user_question_enabled(sdk):
             tools.append("AskUserQuestion")
         return tools
@@ -4991,6 +5093,7 @@ class ClaudeSDKExecutor(Executor):
         # Track in-flight tool calls so we can emit ToolCallComplete
         # with the tool name and duration when results arrive.
         pending_tools: dict[str, tuple[str, float]] = {}  # id → (name, start_mono)
+        agent_spawns = _AgentSpawnMirror()
 
         # Track whether we've received any StreamEvent messages.
         # When True, we skip text/tool events from AssistantMessage to
@@ -5190,6 +5293,10 @@ class ClaudeSDKExecutor(Executor):
                                 )
                             continue
 
+                        if getattr(stream_evt, "parent_tool_use_id", None) is not None:
+                            # A sub-agent's own output is not the parent's reply.
+                            continue
+
                         if evt_type == "content_block_start":
                             block_evt = evt.get("content_block", {})
                             block_type = block_evt.get("type")
@@ -5252,6 +5359,36 @@ class ClaudeSDKExecutor(Executor):
                                     client_state.safety_check_calls[tool_use.id] = step_id
                                     if tool_use.id == client_state.safety_check_round_call:
                                         client_state.safety_check_round_step = step_id
+                        tool_blocks = [
+                            cast(_ToolUseBlockObj, block)
+                            for block in assistant_msg.content
+                            if isinstance(block, sdk.ToolUseBlock)
+                        ]
+                        subagent_parent = getattr(assistant_msg, "parent_tool_use_id", None)
+                        if subagent_parent is not None:
+                            # A sub-agent's turn: its tool calls go to its child
+                            # session; its text and model are not the parent's.
+                            if agent_spawns.owns(subagent_parent):
+                                for subagent_event in agent_spawns.subagent_events(
+                                    subagent_parent, tool_blocks
+                                ):
+                                    yield subagent_event
+                            for tool_block in tool_blocks:
+                                # Omnigent tools dispatch through this turn, which
+                                # pairs each dispatch with an observed call id.
+                                if tool_block.name.startswith(_OMNIGENT_MCP_PREFIX):
+                                    pending_tools[tool_block.id] = (
+                                        tool_block.name,
+                                        time.monotonic(),
+                                    )
+                                    yield ToolCallRequest(
+                                        name=tool_block.name,
+                                        args=tool_block.input,
+                                        metadata=_tool_call_metadata(tool_block),
+                                    )
+                            continue
+                        for tool_block in tool_blocks:
+                            agent_spawns.note_spawn(tool_block)
                         # Capture the concrete model the SDK used (the resolved
                         # config ``model`` is None when the spec pins none).
                         _am_model = concrete_reported_model(getattr(assistant_msg, "model", None))
@@ -5342,14 +5479,23 @@ class ClaudeSDKExecutor(Executor):
                             for block in content:
                                 if isinstance(block, sdk.ToolResultBlock):
                                     result_block = cast(_ToolResultBlockObj, block)
-                                    tool_name, start = pending_tools.pop(
-                                        result_block.tool_use_id,
-                                        ("unknown", time.monotonic()),
-                                    )
                                     if client_state is not None:
                                         client_state.safety_check_calls.pop(
                                             result_block.tool_use_id, None
                                         )
+                                    from_subagent = (
+                                        getattr(user_msg, "parent_tool_use_id", None) is not None
+                                    )
+                                    if (
+                                        from_subagent
+                                        and result_block.tool_use_id not in pending_tools
+                                    ):
+                                        # Only a sub-agent's Omnigent calls render here.
+                                        continue
+                                    tool_name, start = pending_tools.pop(
+                                        result_block.tool_use_id,
+                                        ("unknown", time.monotonic()),
+                                    )
                                     duration_ms = (time.monotonic() - start) * 1000
                                     classification = classify_tool_result(
                                         result_block.content,
@@ -5374,6 +5520,10 @@ class ClaudeSDKExecutor(Executor):
                                         # back to its function_call.
                                         metadata={"call_id": result_block.tool_use_id},
                                     )
+                                    if not from_subagent and (
+                                        spawn_done := agent_spawns.completion(result_block)
+                                    ):
+                                        yield spawn_done
 
                     elif isinstance(message, sdk.ResultMessage):
                         result_msg = cast(_ResultMessageObj, message)
@@ -5576,6 +5726,8 @@ class ClaudeSDKExecutor(Executor):
             raise
         except Exception as exc:  # noqa: BLE001 — top-level executor error boundary; records crash and surfaces to caller
             self._pending_framework_context.pop(session_key, None)
+            for spawn_done in agent_spawns.unfinished():
+                yield spawn_done
             if (
                 client_state is not None
                 and client_state.safety_check_failure is not None
@@ -5644,6 +5796,8 @@ class ClaudeSDKExecutor(Executor):
             client_state.last_context_tokens = (
                 turn_usage.get("context_tokens") if turn_usage is not None else None
             )
+        for spawn_done in agent_spawns.unfinished():
+            yield spawn_done
 
         if client_state is not None and client_state.interrupted:
             # The CLI's result for an interrupted query is not a turn outcome. Its compaction
