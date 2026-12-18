@@ -3589,6 +3589,36 @@ describe("ForkSessionDialog", () => {
         expect(forkSessionMock.mock.calls[0]![1]?.config).toEqual({});
       });
 
+      it("names Default when a new sandbox's provider doesn't offer the source's model", async () => {
+        // A same-agent fork copies the source's model unless the request names one.
+        useSessionMock.mockReturnValue({
+          session: { hostId: "host_1", modelOverride: "host-only-model" },
+          isLoading: false,
+          error: null,
+        } as unknown as ReturnType<typeof useSession>);
+        renderDialog({ ...CODING, info: GATEWAY_SANDBOX });
+
+        selectSandbox();
+        openModelSelect();
+        expect(
+          await screen.findByRole("option", { name: "Gateway claude-native" }),
+        ).toBeInTheDocument();
+        fireEvent.keyDown(screen.getByRole("listbox"), { key: "Escape" });
+        fireEvent.click(screen.getByTestId("fork-session-submit"));
+
+        await waitFor(() => expect(forkSessionMock).toHaveBeenCalledTimes(1));
+        expect(forkSessionMock.mock.calls[0]![1]?.config).toEqual({ modelOverride: "default" });
+        // Deciding reads the provider list already fetched; the host's query stays off.
+        expect(useHostModelOptionsMock).toHaveBeenLastCalledWith(
+          expect.anything(),
+          expect.anything(),
+          false,
+        );
+        expect(
+          fetchMock.mock.calls.filter(([input]) => String(input).includes("/model-options")),
+        ).toHaveLength(1);
+      });
+
       it("keeps a source's saved inference settings instead of offering the provider's models", async () => {
         // The server checks a fork's model against the source's saved policy.
         useSessionMock.mockReturnValue({

@@ -277,7 +277,13 @@ export interface ForkRunConfigProps {
   sameFamilyAsSource: boolean;
   sameAgentAsSource: boolean;
   selectedHostId: string | null;
-  modelCatalog?: { options: NativeModelOption[]; loading: boolean; emptyReason?: string | null };
+  modelCatalog?: {
+    options: NativeModelOption[];
+    loading: boolean;
+    emptyReason?: string | null;
+    /** The fork keeps the source's saved model whatever this list offers. */
+    keepsSourceModel?: boolean;
+  };
   modelCatalogKey?: string;
   /**
    * Names whose settings these are, for a form that keeps this mounted while its agent
@@ -522,27 +528,28 @@ export function useForkRunConfig({
     setTouched((t) => ({ ...t, model: false, effort: false }));
   }, [modelCatalogKey]);
   // Shown as Default, but a same-agent fork would otherwise copy the source's model: the
-  // pick from the last destination, or the source's own model, isn't offered by this host.
-  // Only a host's catalog decides; a sandbox's list says nothing about what the fork copies.
+  // pick from the last host, or the source's own model, isn't offered at the destination.
+  // A host's or provider's list bounds the launched model; a saved-inference source keeps its own.
+  const hostCatalogShown = modelCatalog === undefined;
   const catalogLacks = (id: string | null | undefined) =>
-    modelCatalog === undefined && catalogSettled && !!id && !modelOptions.some((m) => m.id === id);
-  const carriesSourceModelAcrossHosts =
-    modelCatalog === undefined &&
+    catalogSettled && !!id && !modelOptions.some((m) => m.id === id);
+  const carriesSourceModelAcross =
+    !modelCatalog?.keepsSourceModel &&
     !remembered &&
     sameFamilyAsSource &&
-    (sourceSession?.hostId ?? null) !== selectedHostId &&
+    // A given catalog is a new sandbox's; otherwise the destination is the picked host.
+    (!hostCatalogShown || (sourceSession?.hostId ?? null) !== selectedHostId) &&
     !!sourceSession?.modelOverride;
-  const sourceModelOffHost =
-    carriesSourceModelAcrossHosts && catalogLacks(sourceSession?.modelOverride);
+  const sourceModelOffHost = carriesSourceModelAcross && catalogLacks(sourceSession?.modelOverride);
   const reseededToDefault =
-    model === MODEL_SELECT_DEFAULT && (catalogLacks(discardedPick) || sourceModelOffHost);
-  // Until the host's catalog settles, a submit can't tell Default from the model it would copy.
+    model === MODEL_SELECT_DEFAULT &&
+    ((hostCatalogShown && catalogLacks(discardedPick)) || sourceModelOffHost);
+  // Until the catalog settles, a submit can't tell Default from the model it would copy.
   const modelPending =
     showModel &&
-    modelCatalog === undefined &&
     !touched.model &&
     !catalogSettled &&
-    (!!discardedPick || carriesSourceModelAcrossHosts);
+    ((hostCatalogShown && !!discardedPick) || carriesSourceModelAcross);
   useEffect(() => {
     onModelPendingChange?.(modelPending);
   }, [modelPending, onModelPendingChange]);
@@ -1518,6 +1525,7 @@ function SupportedForkSessionForm({
         options: [],
         loading: false,
         emptyReason: "The fork keeps the original session's model settings.",
+        keepsSourceModel: true,
       };
     }
     return {
