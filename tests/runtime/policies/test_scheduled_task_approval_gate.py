@@ -161,8 +161,8 @@ async def test_watch_registration_honors_shell_deny_policies(
     benign_expected: PolicyAction,
 ) -> None:
     """Configured shell DENY guardrails (e.g. ``blast_radius``) hard-deny ``sys_watch_set``."""
+    from omnigent.policies.function import resolve_function_policy
     from omnigent.runtime.policies.engine import PolicyEngine
-    from omnigent.runtime.policies.function_policy import resolve_function_policy
     from omnigent.spec.types import FunctionPolicySpec, FunctionRef
 
     _spec, conv = _no_guardrails_spec(tmp_path, conversation_store)
