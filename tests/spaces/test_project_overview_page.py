@@ -145,6 +145,18 @@ def test_a_match_beyond_the_first_page_is_never_reported_as_all_clear(tmp_path: 
     assert after["reads"] > first["reads"]  # one more page read, only because the viewer asked
 
 
+def test_a_refresh_reads_as_deep_as_the_viewer_asked(tmp_path: Path) -> None:
+    items = [_ticket("open", f"Sample ticket {n}") for n in range(50)]
+    items.append(_ticket("open", "Sample old question", needsInput=True))
+    seen = _run(tmp_path, _seed(items), [{"click": "Check older tickets"}, "fire"])
+    clicked, refreshed = seen["click#0"], seen["fire#1"]
+    assert "Sample old question" in clicked["text"]
+    assert "Sample old question" in refreshed["text"], "the older match survives the refresh"
+    # The summary, the four stage lists, and the one older page of the open stage.
+    assert refreshed["reads"] - clicked["reads"] == 6
+    assert refreshed["timers"] == 1
+
+
 def test_a_recently_updated_old_ticket_beyond_the_first_page_can_be_found(tmp_path: Path) -> None:
     items = [
         _ticket("done", f"Sample finished {n}", updatedAgoSeconds=86400 * 30) for n in range(50)

@@ -184,6 +184,7 @@ const REFRESH_MS = 30000;      // re-read this often while the page is visible
 const RETRY_MS = [2000, 4000, 8000, 15000, 30000]; // after a failed read, in order
 const QUIET_FAILURES = 2;      // failed reads before the page says so (the Home tab may be off screen)
 const LIST_LIMIT = 50;         // tickets per page; a page read is also the server's largest
+const MAX_EXTRA_PAGES = 4;     // older pages a refresh re-reads per stage (five pages in all)
 const READ_POOL = 3;           // stage reads in flight at once; the SDK allows 8 requests at a time
 
 /* ------------------------------------------------------------------------------------------
@@ -204,6 +205,7 @@ const READ_POOL = 3;           // stage reads in flight at once; the SDK allows 
   const isHidden = () => (hostVisibility ? !client.ui.visible : document.visibilityState !== "visible");
   const expanded = new Set();
   const olderFailed = new Set();
+  const depth = {};          // stage id -> older pages the viewer asked for
   let paging = false;
 
   /* ---- small helpers ---- */
@@ -272,9 +274,17 @@ const READ_POOL = 3;           // stage reads in flight at once; the SDK allows 
       while (!failed && next < needed.length) {
         const id = needed[next++];
         try {
-          const page = await client.tickets.list({ stageId: id, limit: LIST_LIMIT });
-          tickets[id] = page.items;
-          cursors[id] = page.nextCursor || null;
+          let page = await client.tickets.list({ stageId: id, limit: LIST_LIMIT });
+          let items = page.items;
+          let cursor = page.nextCursor || null;
+          // A refresh reads as deep as the viewer asked, one page after another, up to the cap.
+          for (let n = 0; n < Math.min(depth[id] || 0, MAX_EXTRA_PAGES) && cursor; n += 1) {
+            page = await client.tickets.list({ stageId: id, limit: LIST_LIMIT, cursor });
+            items = items.concat(page.items);
+            cursor = page.nextCursor || null;
+          }
+          tickets[id] = items;
+          cursors[id] = cursor;
         } catch (error) {
           failed = true;
           throw error;
@@ -433,6 +443,7 @@ const READ_POOL = 3;           // stage reads in flight at once; the SDK allows 
         const page = await client.tickets.list({ stageId: stage.id, limit: LIST_LIMIT, cursor });
         current.tickets[stage.id] = (current.tickets[stage.id] || []).concat(page.items);
         current.cursors[stage.id] = page.nextCursor || null;
+        depth[stage.id] = (depth[stage.id] || 0) + 1;
       }
       expanded.add(index);
     } catch (error) {
