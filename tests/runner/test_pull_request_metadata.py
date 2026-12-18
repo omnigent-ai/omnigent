@@ -387,6 +387,80 @@ def test_an_environment_token_counts_only_for_the_hosts_gh_reads_it_for(
     assert metadata._default_account(host) == account
 
 
+EMU_LOGIN = "dev-user_example"
+
+
+def test_a_managed_users_login_is_named_on_the_active_path(
+    tmp_path: Path, gh: FakeGh, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(LOGINS, ACTIVE_TOKEN, EMU_LOGIN)
+    root = str(tmp_path)
+
+    answer = metadata.run_marked(
+        "GetPullRequest", root, _marked(pr_url=PR), lambda: _read_as_today(root)
+    )
+
+    assert answer["token"] == ACTIVE_TOKEN
+    assert (_stamp(answer)["login"], _stamp(answer)["account"]) == (EMU_LOGIN, "active")
+
+
+def test_a_managed_users_login_is_named_on_the_saved_path(
+    tmp_path: Path, gh: FakeGh, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gh.saved_tokens = {EMU_LOGIN: SAVED_TOKEN}
+    monkeypatch.setattr(github._config, "github_account_preference", lambda _key: EMU_LOGIN)
+    root = str(tmp_path)
+
+    answer = metadata.run_marked(
+        "UpdateLabels", root, _marked(pr_url=PR), lambda: _read_as_today(root)
+    )
+
+    assert answer["token"] == SAVED_TOKEN
+    assert (_stamp(answer)["login"], _stamp(answer)["account"]) == (EMU_LOGIN, "saved")
+
+
+def test_a_managed_users_login_is_named_on_the_list_stats_and_chosen_paths(
+    tmp_path: Path, gh: FakeGh
+) -> None:
+    stats = metadata.run_marked(
+        "GetPullRequestListStats",
+        str(tmp_path),
+        _marked(pr_urls=[PR]),
+        lambda: {"object": "list", "reader": EMU_LOGIN, "data": []},
+    )
+    chosen = metadata.run_marked(
+        "MergePullRequestAsAccount",
+        str(tmp_path),
+        _marked(pr_url=PR, account=EMU_LOGIN),
+        lambda: {"object": "session.github.pr_merge"},
+    )
+
+    assert (_stamp(stats)["login"], _stamp(stats)["account"]) == (EMU_LOGIN, "active")
+    assert (_stamp(chosen)["login"], _stamp(chosen)["account"]) == (EMU_LOGIN, "chosen")
+
+
+@pytest.mark.parametrize(
+    ("login", "named"),
+    [
+        ("octo-user", True),
+        ("a", True),
+        ("dev-user_example", True),
+        ("x" * 39, True),
+        ("-leading", False),
+        ("trailing-", False),
+        ("two_under_scores", False),
+        ("ends_", False),
+        ("_starts", False),
+        ("not a login", False),
+        ("x" * 40, False),
+    ],
+)
+def test_the_login_pattern_takes_github_logins_and_managed_user_logins(
+    login: str, named: bool
+) -> None:
+    assert bool(metadata._LOGIN.fullmatch(login)) is named
+
+
 def test_a_chosen_account_that_isnt_a_login_names_no_one(tmp_path: Path, gh: FakeGh) -> None:
     answer = metadata.run_marked(
         "MergePullRequestAsAccount",

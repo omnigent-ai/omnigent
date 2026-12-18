@@ -51,8 +51,9 @@ Account = Literal["active", "saved", "env", "chosen"]
 # The environment variables gh reads a token from, by kind of host, in its order.
 _GITHUB_COM_TOKEN_VARIABLES = ("GH_TOKEN", "GITHUB_TOKEN")
 _ENTERPRISE_TOKEN_VARIABLES = ("GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
-# A GitHub login, as GitHub allows them; anything else names no one.
-_LOGIN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
+# A GitHub login, as GitHub allows them; anything else names no one. As the web's
+# ``GITHUB_OWNER``: a managed user's login adds one ``_`` and its enterprise's short code.
+_LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?(?:_[A-Za-z0-9]+)?")
 # How long a marked call may spend finding its account before it reads as it would have.
 _RESOLVE_SECONDS = 10.0
 # A token GitHub wouldn't name isn't asked about again for this long.
