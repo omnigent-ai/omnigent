@@ -33,6 +33,7 @@ def require_router_source(
     action: str,
     refusal: OmnigentError,
     lead_only: bool = False,
+    project: Project | None = None,
 ) -> tuple[Conversation, Project]:
     """The session *request* verifiably comes from, and its project, when that session is
     the project's live router and not a side chat of it. Raises *refusal* otherwise, or
@@ -40,6 +41,8 @@ def require_router_source(
 
     With *lead_only*, the session must instead be the Lead's own live session, whichever
     role the project routes events to.
+
+    A *project* the caller has just loaded and checked active stands in for reading it again.
 
     The session header must name the caller's verified session, and the runner token
     must be bound to that session's runner.
@@ -64,9 +67,10 @@ def require_router_source(
         )
     ):
         raise refusal
-    project = factory.project(caller.project.id)
-    if project is None or not factory.project_active(project):
-        raise refusal
+    if project is None:
+        project = factory.project(caller.project.id)
+        if project is None or not factory.project_active(project):
+            raise refusal
     if lead_only:
         lead = factory.identities.get_identity(project.id, LEAD_IDENTITY_UUID)
         router = (

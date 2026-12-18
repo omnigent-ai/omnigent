@@ -320,6 +320,15 @@ describe("Factory Home Space", () => {
           }),
         ).toBeInTheDocument(),
       );
+
+      // Once linked, the board's clock stops re-reading settings.
+      const settingsReads = () =>
+        server.requests.filter((r) => r.path === `${PROJECT}/factory` && r.method === "GET").length;
+      const linkedReads = settingsReads();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(95_000);
+      });
+      expect(settingsReads()).toBe(linkedReads);
     } finally {
       vi.useRealTimers();
     }

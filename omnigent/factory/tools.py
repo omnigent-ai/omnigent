@@ -521,6 +521,8 @@ async def _set_home_space(call: _Call, arguments: BaseModel) -> dict[str, Any]:
             action="Linking the project's Home space",
             refusal=refusal,
             lead_only=True,
+            # The call's caller loaded this project and checked it active.
+            project=call.caller.project,
         )
         state = request.app.state
         spaces_on = bool(getattr(state, "spaces_available", lambda: False)())

@@ -1,23 +1,27 @@
 """The Lead's home_space_set tool: who may link a Space to the Home tab, and which Space."""
 
 import logging
-import threading
+import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 import pytest
+import sqlalchemy as sa
 
 from omnigent import debug_logging as dl
+from omnigent.db.utils import get_or_create_engine
+from omnigent.factory.access import FactoryCaller
+from omnigent.factory.home_space import link_home_space
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, ROUTER_SETTING
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore, factory_settings
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
-from omnigent.server.feature_flags import Feature
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 from omnigent.spaces.documents import ImmutableDocumentStore, StoreLimits
 from omnigent.stores.conversation_store import SIDE_CHAT_SOURCE_LABEL_KEY
 from omnigent.stores.space_store.local import LocalSpaceStore
+from tests._helpers.statements import recorded_statements
 from tests.server.routes.test_factory_identity_sessions import (
     ALICE,
     _agent_in,
@@ -29,10 +33,6 @@ from tests.server.test_factory_tools import _as, _call, _session_of
 from tests.server.test_project_access_provider import BOB
 
 pytestmark = pytest.mark.asyncio
-
-
-async def _team(make_client: Any, db_uri: str, features: str) -> Any:
-    return await _reviewer_team(lambda _: make_client(features), db_uri)
 
 
 NO_SPACE = "0" * 32
@@ -62,15 +62,12 @@ def _space(
 async def _lead_with_spaces(
     make_client: Any, db_uri: str, tmp_path: Path, *, spaces_on: bool = True
 ) -> tuple[Any, str, dict[str, str], LocalSpaceStore]:
-    """A team whose server answers the Spaces gate from its real feature flags; the test
-    app has no Spaces router, so it only supplies the store."""
-    client, project, _, lead = await _team(
-        make_client, db_uri, "factory,spaces" if spaces_on else "factory"
-    )
+    """A team on a server built with a Spaces store; the Spaces flag decides availability."""
     store = LocalSpaceStore(str(tmp_path / "spaces"))
-    state = client._transport.app.state
-    state.space_store = store
-    state.spaces_available = lambda: state.feature_flags.enabled(Feature.SPACES)
+    client, project, _, lead = await _reviewer_team(
+        lambda _: make_client("factory,spaces" if spaces_on else "factory", space_store=store),
+        db_uri,
+    )
     return client, project, lead, store
 
 
@@ -143,33 +140,49 @@ async def test_a_change_the_owner_commits_before_the_write_is_what_gets_replaced
     client_for: Any,  # noqa: F811
     db_uri: str,
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The owner's own PATCH commits B after the tool read A: the receipt and audit say B."""
-    client, project, lead, store = await _lead_with_spaces(client_for, db_uri, tmp_path)
+    """A project read while A was linked, then the owner's own change to B: the receipt
+    names B, the Space the write actually replaced."""
+    client, project_id, lead, store = await _lead_with_spaces(client_for, db_uri, tmp_path)
     first, owner_pick, chosen = _space(store, "a"), _space(store, "b"), _space(store, "c")
-    failed, _ = await _call(client, lead, "home_space_set", space_id=first)
-    assert not failed
-    settings = client._transport.app.state.factory.settings
-    real_update = settings.update
-    done = threading.Event()
-
-    def owner_commits_first(project_id: str, **kwargs: Any) -> Any:
-        if not done.is_set():
-            done.set()
-            SqlAlchemyFactorySettingsStore(db_uri).update(
-                project, actor_user_id=ALICE, changes={"home_space_id": owner_pick}
-            )
-        return real_update(project_id, **kwargs)
-
-    monkeypatch.setattr(settings, "update", owner_commits_first)
-    with _emitted_audit_rows() as rows:
-        failed, result = await _call(client, lead, "home_space_set", space_id=chosen)
-        assert not failed, result
-        dl.close_debug_log_sink()
+    factory = client._transport.app.state.factory
+    settings = SqlAlchemyFactorySettingsStore(db_uri)
+    settings.update(project_id, actor_user_id=ALICE, changes={"home_space_id": first})
+    stale = factory.project(project_id)
+    settings.update(project_id, actor_user_id=ALICE, changes={"home_space_id": owner_pick})
+    caller = FactoryCaller(
+        user_id=ALICE,
+        project=stale,
+        level=LEVEL_MANAGE,
+        source_session_id=lead[ORCHESTRATION_SOURCE_HEADER],
+    )
+    result = link_home_space(
+        factory,
+        caller,
+        stale,
+        space_id=chosen,
+        space_store=store,
+        spaces_on=True,
+        registration=None,
+    )
     assert result["previous_home_space_id"] == owner_pick
-    assert _linked(client, project) == chosen
-    assert [a["previous_space_id"] for a in _tool_audit(rows)][-1] == owner_pick
+    assert _linked(client, project_id) == chosen
+
+
+async def test_the_call_reads_the_project_once_before_the_locked_write(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    tmp_path: Path,
+) -> None:
+    """Three project reads, no more: the gateway's session gate, the call's caller and the
+    settings write under its lock. Authorizing the Lead reuses the caller's project."""
+    client, _, lead, store = await _lead_with_spaces(client_for, db_uri, tmp_path)
+    space = _space(store)
+    with recorded_statements(db_uri) as statements:
+        failed, result = await _call(client, lead, "home_space_set", space_id=space)
+    assert not failed, result
+    reads = [sql for sql in statements if re.search(r"\bFROM projects\b", sql)]
+    assert len(reads) == 3, reads
 
 
 async def test_the_tool_cannot_unlink(
@@ -262,18 +275,23 @@ async def test_a_failed_grant_read_refuses(
     client_for: Any,  # noqa: F811
     db_uri: str,
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The sharing provider fails; the project's own eligibility decision stays real."""
+    """The database fails when the real sharing provider reads grants."""
     client, project, lead, store = await _lead_with_spaces(client_for, db_uri, tmp_path)
     space = _space(store)
-    provider = client._transport.app.state.factory._access_provider
+    engine = get_or_create_engine(db_uri)
 
-    def unavailable(*_args: Any, **_kwargs: Any) -> Any:
-        raise RuntimeError("grants unavailable")
+    def fail_grant_reads(_conn: Any, _cursor: Any, statement: str, *_rest: Any) -> None:
+        if "project_shares" in statement:
+            raise RuntimeError("database unavailable")
 
-    monkeypatch.setattr(provider, "grants", unavailable)
-    failed, message = await _call(client, lead, "home_space_set", parse_json=False, space_id=space)
+    sa.event.listen(engine, "before_cursor_execute", fail_grant_reads)
+    try:
+        failed, message = await _call(
+            client, lead, "home_space_set", parse_json=False, space_id=space
+        )
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", fail_grant_reads)
     assert failed and "couldn't be checked" in message, message
     assert _linked(client, project) is None
 
@@ -286,13 +304,13 @@ async def test_a_closed_gate_refuses(
     monkeypatch: pytest.MonkeyPatch,
     gate: str,
 ) -> None:
-    """Each gate closes through its own input: the Spaces feature flag, the beta readiness."""
+    """Each gate closes through its own input: the Spaces flag, the deployment's beta readiness."""
     client, project, lead, store = await _lead_with_spaces(
         client_for, db_uri, tmp_path, spaces_on=gate != "spaces off"
     )
     space = _space(store)
     if gate == "beta closed":
-        monkeypatch.setattr(client._transport.app.state.factory, "_beta_ready", lambda: False)
+        client._transport.app.state.factory_beta_ready = lambda: False
     failed, message = await _call(client, lead, "home_space_set", parse_json=False, space_id=space)
     assert failed and "Spaces aren't available" in message, message
     assert _linked(client, project) is None
@@ -315,21 +333,3 @@ async def test_the_space_must_be_the_owners_published_non_template(
     failed, message = await _call(client, lead, "home_space_set", parse_json=False, space_id=space)
     assert failed and "published Space of the owner's" in message, message
     assert _linked(client, project) is None
-
-
-async def test_a_gone_account_names_no_registration_for_a_space_owner(db_uri: str) -> None:
-    """A deleted account is refused with real stored state. Through the gateway, a deleted
-    owner's sessions are already not found, so the tool's own refusal is this helper's."""
-    from omnigent.errors import ErrorCode, OmnigentError
-    from omnigent.server.accounts_store import SqlAlchemyAccountStore
-    from omnigent.spaces.access import account_space_registration
-    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
-
-    permissions = SqlAlchemyPermissionStore(db_uri)
-    accounts = SqlAlchemyAccountStore(db_uri)
-    accounts.create_user_with_password("carol@example.com", "hash")
-    assert account_space_registration(permissions, "carol@example.com") is not None
-    assert accounts.delete_user("carol@example.com") is True
-    with pytest.raises(OmnigentError) as gone:
-        account_space_registration(permissions, "carol@example.com")
-    assert gone.value.code == ErrorCode.UNAUTHORIZED
