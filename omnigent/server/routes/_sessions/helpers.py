@@ -394,6 +394,7 @@ from omnigent.stores.conversation_store import (
 from omnigent.stores.file_store import FileStore
 from omnigent.stores.host_store import Host, HostStore
 from omnigent.stores.permission_store import PermissionStore
+from omnigent.tools.builtins.session_message import LAUNCH_FAILED_MESSAGE_PREFIX
 from omnigent.util.cost_plan import (
     COST_CONTROL_LABEL_NAMESPACE,
     reserved_cost_control_keys,
@@ -8529,7 +8530,9 @@ class ManagedLaunchWaitTimeoutError(OmnigentError):
         self.provider_hint = provider_hint
 
 
-async def _await_settled_managed_launch(launch: ManagedLaunch) -> None:
+async def _await_settled_managed_launch(
+    launch: ManagedLaunch, *, timeout_s: float | None = None
+) -> None:
     """
     Block until a managed launch settles, raising its failure.
 
@@ -8542,6 +8545,7 @@ async def _await_settled_managed_launch(launch: ManagedLaunch) -> None:
     with the provider's recovery guidance when it offers some.
 
     :param launch: The session's tracker entry.
+    :param timeout_s: The wait's budget, or ``None`` for the rendezvous budget.
     :raises ManagedLaunchWaitTimeoutError: 503 when the launch is still
         running at the timeout.
     :raises OmnigentError: 503 when the launch failed.
@@ -8554,7 +8558,7 @@ async def _await_settled_managed_launch(launch: ManagedLaunch) -> None:
     try:
         await asyncio.wait_for(
             launch.settled.wait(),
-            timeout=MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S,
+            timeout=MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S if timeout_s is None else timeout_s,
         )
     except TimeoutError:
         message = "The session's managed sandbox is still provisioning; try again shortly"
@@ -8571,7 +8575,7 @@ async def _await_settled_managed_launch(launch: ManagedLaunch) -> None:
             raise ManagedLaunchWaitTimeoutError(message, provider_hint=hint) from None
     if launch.error is not None:
         raise OmnigentError(
-            f"The session's managed sandbox failed to launch: {launch.error}",
+            f"{LAUNCH_FAILED_MESSAGE_PREFIX}: {launch.error}",
             code=ErrorCode.RUNNER_UNAVAILABLE,
         )
 

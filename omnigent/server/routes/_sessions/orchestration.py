@@ -6622,6 +6622,7 @@ async def _maybe_relaunch_managed_sandbox(
     request: Any = None,
     keyed_wake: bool | None = None,
     unattended: bool = False,
+    launch_wait_s: float | None = None,
 ) -> bool:
     """
     Relaunch a dead managed sandbox for a session, if it has one.
@@ -6734,7 +6735,7 @@ async def _maybe_relaunch_managed_sandbox(
             )
         launch = tracker.get(session_id)
     if launch is not None:
-        await _await_settled_managed_launch(launch)
+        await _await_settled_managed_launch(launch, timeout_s=launch_wait_s)
     # A wake settles SUCCESSFULLY even when the host came online on a DIFFERENT
     # replica — and this one then holds no tunnel to write ``host.launch_runner``
     # to, so letting the caller fall through would spend its whole runner budget
@@ -6930,6 +6931,7 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
     conversation_store: ConversationStore,
     request: Any = None,
     unattended: bool = False,
+    launch_wait_s: float | None = None,
 ) -> bool:
     """
     Wake a resumable managed host whose persisted liveness has gone stale.
@@ -6947,6 +6949,8 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
     :param request: The client request that triggered the wake, or ``None``.
     :param unattended: Whether no user is waiting on the wake; see
         :func:`_maybe_relaunch_managed_sandbox`.
+    :param launch_wait_s: How long to wait for the wake before raising 503, or ``None``
+        for the rendezvous budget. The wake keeps running after the wait ends.
     :returns: ``True`` when a managed wake ran and settled.
     """
     host_store = getattr(app_state, "host_store", None)
@@ -7017,6 +7021,7 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
         conversation_store=conversation_store,
         keyed_wake=_managed_wake_is_keyed(conv, request),
         unattended=unattended,
+        launch_wait_s=launch_wait_s,
     )
 
 

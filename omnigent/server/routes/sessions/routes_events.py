@@ -386,6 +386,7 @@ from omnigent.telemetry.request_headers import (
 from omnigent.telemetry.request_headers import (
     parse_installation_id_header as _tel_parse_installation_id,
 )
+from omnigent.tools.builtins.session_message import PEER_SEND_WAKE_WAIT_S, PEER_WAKE_RETRY_HEADER
 from omnigent.tools.client_specified import parse_client_side_tool_specs
 from omnigent.util.session_lifecycle import (
     CLOSED_LABEL_KEY,
@@ -889,6 +890,18 @@ def _client_holds_host_offline_sends(headers: Mapping[str, str]) -> bool:
 def _host_offline_hold_message() -> str:
     """Return the refusal text for a send the client holds until the host reconnects."""
     return "The host for this session is offline. Your message will be sent when it reconnects."
+
+
+def _peer_wake_wait_s(peer_message: bool, headers: Mapping[str, str]) -> float | None:
+    """Return the short wake wait for a peer send whose sender retries that 503, else ``None``.
+
+    Only the retry header selects the short wait. A hold-only sender (an older runner
+    with a 60 s budget) keeps the full rendezvous wait, since it cannot retry in time.
+    """
+    retries_short_wait = headers.get(PEER_WAKE_RETRY_HEADER, "").lower() == "on"
+    if peer_message and _client_holds_host_offline_sends(headers) and retries_short_wait:
+        return PEER_SEND_WAKE_WAIT_S
+    return None
 
 
 def _sandbox_starting_message(provider_hint: str | None) -> str:
@@ -4166,6 +4179,7 @@ def register_events_routes(
                     app_state=request.app.state,
                     conversation_store=conversation_store,
                     request=request,
+                    launch_wait_s=_peer_wake_wait_s(peer_message, request.headers),
                 ),
                 headers=request.headers,
             )
@@ -4383,6 +4397,7 @@ def register_events_routes(
                             app_state=request.app.state,
                             conversation_store=conversation_store,
                             request=request,
+                            launch_wait_s=_peer_wake_wait_s(peer_message, request.headers),
                         ),
                         headers=request.headers,
                     ):
