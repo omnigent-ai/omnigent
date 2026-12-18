@@ -8,7 +8,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
-import { factoryKeys, type FactoryKpiValue, type FactoryKpiValues } from "@/lib/factoryApi";
+import {
+  factoryKeys,
+  startIdentitySession,
+  type FactoryKpiValue,
+  type FactoryKpiValues,
+} from "@/lib/factoryApi";
 import { SLICE_KEY_HEADER } from "@/lib/routingKey";
 import { ProjectHomePage } from "@/pages/ProjectHomePage";
 import {
@@ -2131,6 +2136,30 @@ describe("the Factory Team", () => {
       expect(writes(recorded)).toEqual([]);
     },
   );
+
+  it("resends a role Start with the host key from a wrong_replica refusal", async () => {
+    const startPath = `${PROJECT}/identities/${REVIEWER_ID}/session`;
+    const sliceKeys: (string | null)[] = [];
+    const recorded = serve({
+      owned: true,
+      override: (method, path, _body, headers) => {
+        if (method !== "POST" || path !== startPath) return undefined;
+        sliceKeys.push(headers.get(SLICE_KEY_HEADER));
+        if (sliceKeys.length === 1) {
+          return [400, { error: { code: "wrong_replica", slice_key: "host-key" } }];
+        }
+        return undefined;
+      },
+    });
+
+    await expect(startIdentitySession(PROJECT_ID, REVIEWER_ID)).resolves.toEqual({
+      identity_id: REVIEWER_ID,
+      session_id: NEW_SESSION,
+      created: true,
+    });
+    expect(recorded).toHaveLength(2);
+    expect(sliceKeys[1]).toBe("host-key");
+  });
 
   it.each(["owner-host", null])(
     "lets a Manager start and stop the Lead and shows who did each (%s)",
