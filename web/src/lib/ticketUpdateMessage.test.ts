@@ -275,7 +275,10 @@ describe("routed ticket comments", () => {
   ) =>
     `Session \`${from}\`, ${role}, commented on ticket \`${ticketId}\`, which is in review.\n\n${fence(`session ${from}`, "Fixed in abc.")}\n\n${then}${ending}`;
   const info = "It's for your information. No reply is needed.";
-  const reviewerThen = "Address what it raises, then say on the ticket what changed.";
+  const reviewerThen =
+    'Address what it raises. Then say on the ticket what changed: if you changed something, include the new commit SHA or write "Ready for re-review".';
+  const readThen =
+    "Read it and act on anything it asks for; no reply is needed if it asks for nothing.";
 
   it.each([
     [
@@ -306,6 +309,12 @@ describe("routed ticket comments", () => {
       "the Lead's note in review",
       relay("the Lead", info, session, ""),
       "The Lead",
+      "Fixed in abc.",
+    ],
+    [
+      "another listed reviewer's comment to the worker",
+      relay("another reviewer", readThen),
+      "Another reviewer",
       "Fixed in abc.",
     ],
     // A deployment's own session ids, not only the default 32-hex ones.

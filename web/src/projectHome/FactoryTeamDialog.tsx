@@ -1625,8 +1625,9 @@ function ReviewerChoices({
     <fieldset className="flex flex-col gap-2" disabled={!canManage || busy}>
       <legend className="mb-1">Reviews changes</legend>
       <p className="text-muted-foreground">
-        Any selected role may approve changes. Tickets entering review go to the first role. Choose
-        up to {FACTORY_REVIEWERS_MAX}; additional reviewers must be roles created by a person.
+        Any selected role may approve changes. Tickets entering review go to every selected role.
+        Choose up to {FACTORY_REVIEWERS_MAX}; additional reviewers must be roles created by a
+        person.
       </p>
       {identityIds.length === 0 ? (
         <ReviewerEmptyState reviewWorkflow={reviewWorkflow} />

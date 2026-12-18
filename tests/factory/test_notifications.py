@@ -37,6 +37,7 @@ from omnigent.entities import Project
 from omnigent.factory import background, notifications, ticket_store, tickets
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.asks import ASK_QUESTION_MAX_CHARS, QUESTION, Ask, normalize_question
+from omnigent.factory.assignees import ASSIGNEE_LABEL, identity_assignee
 from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
 from omnigent.factory.board_scan import SYSTEM_ACTOR
 from omnigent.factory.identity_store import (
@@ -614,7 +615,7 @@ def _card_event(
         ),
         *(
             pytest.param(
-                relay_turn(_CARD_TICKET, _CARD_SESSION, "Fixed in abc.", author=author, act=act),
+                relay_turn(_CARD_TICKET, _CARD_SESSION, "Fixed in abc.", author=author, ask=ask),
                 f"Session `{_CARD_SESSION}`, {role}, commented on ticket `{'b' * 32}`, which is "
                 "in review.\n\n"
                 + _card_fence(
@@ -625,11 +626,11 @@ def _card_event(
                 + f"\n\n{then}",
                 id=f"relay-{side}",
             )
-            for side, author, act, role, then in [
+            for side, author, ask, role, then in [
                 (
                     "to-reviewer",
                     "worker",
-                    True,
+                    "review",
                     "the ticket's worker",
                     "Re-review what it points to and post your findings. "
                     "Reply with omnigent_factory__ticket_comment.",
@@ -637,15 +638,24 @@ def _card_event(
                 (
                     "to-worker",
                     "the_reviewer",
-                    True,
+                    "address",
                     "the Reviewer",
-                    "Address what it raises, then say on the ticket what changed. "
+                    "Address what it raises. Then say on the ticket what changed: if you changed "
+                    'something, include the new commit SHA or write "Ready for re-review". '
                     "Reply with omnigent_factory__ticket_comment.",
+                ),
+                (
+                    "to-worker-read",
+                    "co_reviewer",
+                    "read",
+                    "another reviewer",
+                    "Read it and act on anything it asks for; no reply is needed if it asks "
+                    "for nothing. Reply with omnigent_factory__ticket_comment.",
                 ),
                 (
                     "lead-info",
                     "lead",
-                    False,
+                    "info",
                     "the Lead",
                     "It's for your information. No reply is needed.",
                 ),
@@ -1626,7 +1636,8 @@ async def test_without_a_review_stage_a_move_isnt_handed_off(board: _Board) -> N
 
 @pytest.mark.asyncio
 async def test_listed_reviewers_are_left_out_of_the_worker_relay(board: _Board) -> None:
-    """Each listed reviewer gets one review handoff; only the first gets worker relays."""
+    """Each listed reviewer gets one review handoff. Another listed reviewer's comment goes to
+    the worker, never to the first reviewer."""
     project = board.project()
     board.lead(project)
     first = board.role(project, "First reviewer", running=False)
@@ -1652,30 +1663,32 @@ async def test_listed_reviewers_are_left_out_of_the_worker_relay(board: _Board) 
     assert len(label_reads) == 2 and all('labels."key" IN' in sql for sql in label_reads)
     handoffs = [(turn.session_id, turn.automatic) for turn in board.sent.turns]
     assert handoffs == [(reviewing, "ticket_update"), (also_listed, "ticket_update")]
-    # A worker's comment still goes to the first reviewer, but the second reviewer's
-    # doesn't, just as the first reviewer's own comments don't.
+    # A worker's comment goes to the first reviewer. The second reviewer's goes to the worker
+    # as another reviewer's, never to the first reviewer.
     board.comment(project, ticket, "Ready: commit abc1234.", by=worker)
-    board.comment(project, ticket, "Second opinion: @Lead looks fine.", by=also_listed)
+    board.comment(project, ticket, "Second opinion: looks fine.", by=also_listed)
     with recorded_statements(engines=[sa.Engine]) as statements:
         await board.worker.run_pass()
-    # The mention wakes the router by digest. One role listing serves the whole pass, the
-    # planning hop and the digest's router lookup alike.
-    assert board.states(project, ticket)[1] == NOTIFICATION_DIGEST_PENDING
+    # One role listing serves the whole pass, the worker's relay and the other reviewer's alike.
     role_listings = [sql for sql in statements if "ORDER BY project_identities.created_at" in sql]
     assert len(role_listings) == 1
     # The first reviewer's reply goes to the worker, not to the other reviewer, even
     # though the other reviewer commented last.
     board.comment(project, ticket, "One blocking finding.", by=reviewing)
     await board.worker.run_pass()
-    _first, _second, relayed, replied = board.sent.turns
+    _first, _second, relayed, opinion, replied = board.sent.turns
     assert relayed.session_id == reviewing and "Ready: commit abc1234." in relayed.text
+    assert opinion.session_id == worker and "another reviewer, commented" in opinion.text
     assert replied.session_id == worker and "One blocking finding." in replied.text
     assert board.sent.to().count(also_listed) == 1
-    assert not any("Second opinion" in turn.text for turn in board.sent.turns)
 
 
 _RE_REVIEW = "Re-review what it points to and post your findings."
-_ADDRESS = "Address what it raises, then say on the ticket what changed."
+_ADDRESS = (
+    "Address what it raises. Then say on the ticket what changed: if you changed something, "
+    'include the new commit SHA or write "Ready for re-review".'
+)
+_READ = "Read it and act on anything it asks for; no reply is needed if it asks for nothing."
 _INFO = "It's for your information. No reply is needed."
 _WORKER = "the ticket's worker"
 
@@ -1687,8 +1700,20 @@ _WORKER = "the ticket's worker"
         ("worker", f"Status: session {'c' * 31}1 is done.", None),
         ("worker", "Pushed 4f9c2ab with the fix.", ("reviewer", _WORKER, _RE_REVIEW)),
         ("worker", "Please review the retry change.", ("reviewer", _WORKER, _RE_REVIEW)),
+        ("worker", "Fixed both findings. Ready for Re-Review.", ("reviewer", _WORKER, _RE_REVIEW)),
         ("worker", "@Reviewer the log is attached.", ("reviewer", _WORKER, _RE_REVIEW)),
+        ("preview", "Pushed 9d8e7f6 with the fix.", ("reviewer", _WORKER, _RE_REVIEW)),
         ("reviewer", "Blocking: the retry never stops.", ("worker", "the Reviewer", _ADDRESS)),
+        (
+            "reviewer",
+            "@Engineer add a regression test for the retry before merging",
+            ("worker", "the Reviewer", _ADDRESS),
+        ),
+        (
+            "reviewer",
+            "Consider a regression test for the retry.",
+            ("worker", "the Reviewer", _READ),
+        ),
         ("reviewer", "Thanks, noted. No blockers left.", ("worker", "the Reviewer", _INFO)),
         (
             "reviewer",
@@ -1696,7 +1721,7 @@ _WORKER = "the ticket's worker"
             ("worker", "the Reviewer", _ADDRESS),
         ),
         ("reviewer", "Not approved yet: one issue to fix", ("worker", "the Reviewer", _ADDRESS)),
-        ("reliability", "Blocking: 4f9c2ab loops.", ("reviewer", "another reviewer", _INFO)),
+        ("reliability", "Blocking: 4f9c2ab loops.", ("worker", "another reviewer", _ADDRESS)),
         ("lead", "Status: waiting on CI.", ("reviewer", "the Lead", _INFO)),
     ],
     ids=[
@@ -1704,8 +1729,12 @@ _WORKER = "the ticket's worker"
         "session-id",
         "new-head-past-gate-ok",
         "review-ask",
+        "ready-for-re-review",
         "mention",
+        "preview-engineer",
         "blocker",
+        "mention-of-worker",
+        "neutral-ask",
         "ack",
         "blocked-verdict",
         "not-approved",
@@ -1720,15 +1749,22 @@ async def test_review_relays_ask_for_action_only_when_there_is_some(
     """A relay names its author's role and asks for work only when the comment needs it;
     a worker's status doesn't wake the Reviewer."""
     project = board.project()
-    sessions = {"lead": board.lead(project), "worker": board.session(project)}
-    for key, name in [("reviewer", "Reviewer"), ("reliability", "Reliability Reviewer")]:
-        role = board.role(project, name)
+    sessions = {"lead": board.lead(project)}
+    roles = {
+        "worker": board.role(project, "Engineer"),
+        "reviewer": board.role(project, "Reviewer"),
+        "reliability": board.role(project, "Reliability Reviewer"),
+        "preview": board.role(project, "Preview Engineer"),
+    }
+    for key, role in roles.items():
         assert role.active_session_id is not None
         sessions[key] = role.active_session_id
-        if key == "reviewer":
-            board.factory.settings.update(
-                project.id, actor_user_id=OWNER, changes={REVIEWER_SETTING: role.id}
-            )
+    # The first reviewer and one more listed reviewer, whose comments go to the worker.
+    board.factory.settings.update(
+        project.id,
+        actor_user_id=OWNER,
+        changes=reviewer_settings([roles["reviewer"].id, roles["reliability"].id]),
+    )
     project = board.factory.project(project.id)
     assert project is not None
     ticket = board.ticket(project, sessions["worker"], sessions["reviewer"])
@@ -1741,12 +1777,17 @@ async def test_review_relays_ask_for_action_only_when_there_is_some(
         add_labels=[
             {"key": "approved", "value": "abc1234" + "0" * 33},
             {"key": "gate-ok", "value": "4f9c2ab" + "0" * 33},
+            {"key": ASSIGNEE_LABEL, "value": identity_assignee(roles["worker"].id)},
         ],
     )
     board.comment(project, ticket, text, by=sessions[author])
     await board.worker.run_pass()
-    handoff, *relays = board.sent.turns
-    assert (handoff.session_id, handoff.automatic) == (sessions["reviewer"], "ticket_update")
+    handoffs = [turn for turn in board.sent.turns if turn.automatic == "ticket_update"]
+    relays = [turn for turn in board.sent.turns if turn.automatic != "ticket_update"]
+    assert [turn.session_id for turn in handoffs] == [
+        sessions["reviewer"],
+        sessions["reliability"],
+    ]
     if relayed is None:
         assert relays == []
         return
@@ -1756,6 +1797,36 @@ async def test_review_relays_ask_for_action_only_when_there_is_some(
     assert f", {role_name}, commented on ticket" in relay.text
     reply = "" if then == _INFO else " Reply with omnigent_factory__ticket_comment."
     assert relay.text.split("TICKET_COMMENT>>>\n\n", 1)[1] == then + reply
+
+
+@pytest.mark.asyncio
+async def test_a_blocker_is_addressed_and_the_fix_wakes_the_reviewer(board: _Board) -> None:
+    """The worker is told to cite its new commit or ask for a re-review, and the reply that
+    does wakes the Reviewer."""
+    project = board.project()
+    reviewer = board.role(project, "Reviewer")
+    board.factory.settings.update(
+        project.id, actor_user_id=OWNER, changes={REVIEWER_SETTING: reviewer.id}
+    )
+    project = board.factory.project(project.id)
+    assert project is not None
+    assert reviewer.active_session_id is not None
+    worker = board.session(project)
+    ticket = board.ticket(project, worker, reviewer.active_session_id)
+    tickets.update_ticket(board.factory, board.person(project), ticket, stage_id="review")
+    await board.worker.run_pass()
+    board.comment(
+        project, ticket, "Blocking: the retry never stops.", by=reviewer.active_session_id
+    )
+    await board.worker.run_pass()
+    _handoff, address = board.sent.turns
+    assert address.session_id == worker
+    assert address.text.endswith(_ADDRESS + " Reply with omnigent_factory__ticket_comment.")
+    board.comment(project, ticket, "Fixed both findings and pushed 9d8e7f6.", by=worker)
+    await board.worker.run_pass()
+    rereview = board.sent.turns[-1]
+    assert rereview.session_id == reviewer.active_session_id
+    assert rereview.text.endswith(_RE_REVIEW + " Reply with omnigent_factory__ticket_comment.")
 
 
 @pytest.mark.asyncio

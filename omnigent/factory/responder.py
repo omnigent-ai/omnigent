@@ -249,17 +249,27 @@ def ticket_batch_turn(events: list[TicketEvent], names: Mapping[str, str] | None
     return text
 
 
-RelayAuthor = Literal["worker", "lead", "router", "reviewer", "the_reviewer"]
+# `reviewer` is a reviewer-named role that isn't listed; `co_reviewer` is a listed reviewer
+# other than the first. Both are labelled as another reviewer.
+RelayAuthor = Literal["worker", "lead", "router", "reviewer", "co_reviewer", "the_reviewer"]
+RelayAsk = Literal["review", "address", "read", "info"]
+#: The authors whose comments go to the worker rather than the Reviewer.
+_TO_WORKER: frozenset[RelayAuthor] = frozenset({"co_reviewer", "the_reviewer"})
 #: How a relay names a comment's author to the other side, by kind of author.
 RELAY_AUTHORS: dict[RelayAuthor, str] = {
     "worker": "the ticket's worker",
     "lead": "the Lead",
     "router": "the project's router",
     "reviewer": "another reviewer",
+    "co_reviewer": "another reviewer",
     "the_reviewer": "the Reviewer",
 }
 _RELAY_REVIEW = "Re-review what it points to and post your findings."
-_RELAY_ADDRESS = "Address what it raises, then say on the ticket what changed."
+_RELAY_ADDRESS = (
+    "Address what it raises. Then say on the ticket what changed: if you changed something, "
+    'include the new commit SHA or write "Ready for re-review".'
+)
+_RELAY_READ = "Read it and act on anything it asks for; no reply is needed if it asks for nothing."
 _RELAY_INFO = "It's for your information. No reply is needed."
 # Short or full commit hashes; 32-hex ticket and session ids don't count.
 _SHA_LIKE = re.compile(r"\b(?=[0-9a-f]*[0-9])(?=[0-9a-f]*[a-f])(?:[0-9a-f]{7,12}|[0-9a-f]{40})\b")
@@ -278,45 +288,56 @@ _CHANGE_ASK = re.compile(
     r"request(?:ing)? changes|needs? changes|not approved|issues? to fix)\b",
     re.IGNORECASE,
 )
+_APPROVAL = re.compile(
+    r"\b(?:approved|lgtm|looks good|thanks|thank you|ack(?:ed|nowledged)?)\b", re.IGNORECASE
+)
 
 
-def relay_needs_action(text: str, *, author: RelayAuthor, reviewed: Iterable[str] = ()) -> bool:
-    """Whether a relayed comment asks the other side to act, rather than informs it.
+def relay_ask(
+    text: str, *, author: RelayAuthor, reviewed: Iterable[str] = (), mentioned: bool = False
+) -> RelayAsk:
+    """What a relayed comment asks the other side to do.
 
-    The Reviewer's comment needs action when it raises a change to address; another's when
-    it asks for a review or, unless a reviewer wrote it, names a commit not among *reviewed*.
-    Thanks and other acknowledgements match none of these, so they can't bounce back and forth.
+    The Reviewer's and another listed reviewer's comments go to the worker: ``address`` when
+    they raise a change or *mentioned* the worker, ``info`` for an approval or acknowledgement,
+    else ``read``. The rest go to the Reviewer: ``review`` when they ask for a review,
+    *mentioned* the Reviewer or name a commit not among *reviewed*, else ``info``.
     """
-    if author == "the_reviewer":
-        return bool(_CHANGE_ASK.search(_NOT_BLOCKING.sub("", text)))
-    if _REVIEW_ASK.search(text):
-        return True
+    if author in _TO_WORKER:
+        if mentioned or _CHANGE_ASK.search(_NOT_BLOCKING.sub("", text)):
+            return "address"
+        return "info" if _APPROVAL.search(text) else "read"
+    if mentioned or _REVIEW_ASK.search(text):
+        return "review"
     if author == "reviewer":
-        return False
+        return "info"
     signed = [sha.lower() for sha in reviewed if _SHA_LIKE.fullmatch(sha.lower())]
-    return any(
+    unreviewed = any(
         not any(sha.startswith(cited) or cited.startswith(sha) for sha in signed)
         for cited in _SHA_LIKE.findall(text.lower())
     )
+    return "review" if unreviewed else "info"
+
+
+_RELAY_THEN: dict[RelayAsk, str] = {
+    "review": f"{_RELAY_REVIEW} Reply with omnigent_factory__ticket_comment.",
+    "address": f"{_RELAY_ADDRESS} Reply with omnigent_factory__ticket_comment.",
+    "read": f"{_RELAY_READ} Reply with omnigent_factory__ticket_comment.",
+    "info": _RELAY_INFO,
+}
 
 
 # web/src/lib/ticketUpdateMessage.ts parses this text into chat ticket cards; change both together.
 def relay_turn(
-    ticket: Ticket, author_session_id: str, text: str, *, author: RelayAuthor, act: bool
+    ticket: Ticket, author_session_id: str, text: str, *, author: RelayAuthor, ask: RelayAsk
 ) -> str:
     """The turn that passes an agent's comment on a ticket in review to the other side.
 
-    *author* is a :data:`RELAY_AUTHORS` key; only ``the_reviewer``'s comment goes to the
-    worker. Without *act*, the comment is passed on as information.
+    *ask* is what :func:`relay_ask` decided; ``info`` passes the comment on without a reply.
     """
-    if not act:
-        then = _RELAY_INFO
-    else:
-        then = _RELAY_ADDRESS if author == "the_reviewer" else _RELAY_REVIEW
-        then += " Reply with omnigent_factory__ticket_comment."
     source = f"Ticket comment from session {author_session_id}"
     return (
         f"Session `{author_session_id}`, {RELAY_AUTHORS[author]}, commented on ticket "
         f"`{ticket.id}`, which is in review.\n\n"
-        f"{fenced('TICKET_COMMENT', source, _ticket_text(ticket, text))}\n\n{then}"
+        f"{fenced('TICKET_COMMENT', source, _ticket_text(ticket, text))}\n\n{_RELAY_THEN[ask]}"
     )
