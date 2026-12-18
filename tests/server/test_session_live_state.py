@@ -233,25 +233,27 @@ def test_a_report_begun_before_a_handoff_never_lands(
     assert recording_store.background_writes == [("conv_2", True)]
 
 
-def test_a_slow_fan_out_does_not_delay_status_writes(
+def test_status_writes_run_before_waiting_fan_outs(
     recording_store: _RecordingStore,
 ) -> None:
-    """Status writes land while a fan-out is still running; fan-outs keep their own order."""
+    """Writes queued behind fan-outs run first; each kind keeps its own order."""
     release = threading.Event()
-    fanned: list[str] = []
-    session_live_state.submit("child_status_fanout", release.wait, 10, fan_out=True)
+    fanned: list[tuple[str, int]] = []
+
+    def fan_out(status: str) -> None:
+        fanned.append((status, len(recording_store.status_writes)))
+
+    session_live_state.submit("hold the worker", release.wait, 10)
     try:
         for status in ("running", "idle"):
-            session_live_state.submit("child_status_fanout", fanned.append, status, fan_out=True)
+            session_live_state.submit("child_status_fanout", fan_out, status, fan_out=True)
         session_live_state.persist_live_status("conv_1", "running")
         session_live_state.persist_live_status("conv_1", "idle")
-        _wait_until(lambda: len(recording_store.status_writes) >= 2)
-        assert recording_store.status_writes == [("conv_1", "running"), ("conv_1", "idle")]
-        assert fanned == []
     finally:
         release.set()
     session_live_state.submit("test barrier", lambda: None, fan_out=True).result(timeout=10)
-    assert fanned == ["running", "idle"]
+    assert recording_store.status_writes == [("conv_1", "running"), ("conv_1", "idle")]
+    assert fanned == [("running", 2), ("idle", 2)]
 
 
 def test_persist_blocked_on_dedupes_changes(recording_store: _RecordingStore) -> None:

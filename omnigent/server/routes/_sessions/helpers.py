@@ -5561,11 +5561,12 @@ def _publish_child_status_to_parent(session_id: str, status: str) -> None:
     it republishes the child's current summary to the parent from here; a
     top-level session (no parent) publishes nothing.
 
-    The store reads run on the live-state fan-out worker, in submission
-    order, so a ``running`` → ``idle`` pair can never fan out reversed, and
-    the event-loop caller only pays a queue put. They write no row and read
-    no live-state column (the edge's status is captured), so they don't hold
-    up the status writes on the writer.
+    The store reads run on the ordered live-state worker as a fan-out, in
+    submission order, so a ``running`` → ``idle`` pair can never fan out
+    reversed, and the event-loop caller only pays a queue put. They write no
+    row and read no live-state column (the edge's status is captured), so
+    they run after the status writes waiting with them instead of holding
+    those up.
 
     :param session_id: Session whose cached status just changed,
         e.g. ``"conv_child123"``.
