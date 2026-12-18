@@ -5991,16 +5991,17 @@ async def _auto_create_codex_terminal(
             _codex_catalog, _codex_catalog_was_stale = _launch_models.rows, _launch_models.stale
         if _codex_launch.model is None and _codex_launch.profile is None and _codex_catalog:
             # A Default resume keeps the model the session last reported running
-            # while the list still offers it: the catalog default can name
+            # while a fresh list still offers it: the catalog default can name
             # another model (the first launch may have run before it was cached).
-            # A stale list still counts, as for an explicit pick: the session ran on
-            # this model, and a model the list no longer names falls back below.
+            # A stale list keeps the bare launch below, since the reported model
+            # may have been retired since it was cached.
             _resumed_slug = (
                 codex_reachable_model_slug(launch_config.reported_model, _codex_catalog)
                 if launch_config.reported_model
                 and launch_config.external_session_id is not None
                 and launch_config.model_override is None
                 and unpinned_model is None
+                and not _codex_catalog_was_stale
                 else None
             )
             if _resumed_slug is not None:
@@ -10205,6 +10206,21 @@ def _snapshot_reported_model(snapshot: Mapping[str, object]) -> str | None:
     return concrete_reported_model(snapshot.get("reported_model"))
 
 
+def _same_model_ignoring_1m(model: str, other: str) -> bool:
+    """
+    Whether two Claude model ids name the same model, ignoring the ``[1m]`` marker.
+
+    :param model: A model id, e.g. ``"claude-opus-5"``.
+    :param other: Another model id, e.g. ``"claude-opus-5[1m]"``.
+    :returns: ``True`` when they differ at most by catalog prefix, case or ``[1m]``.
+    """
+    from omnigent.models.claude_model_vocabulary import prefix_folded_model_id
+
+    return prefix_folded_model_id(model).removesuffix("[1m]") == prefix_folded_model_id(
+        other
+    ).removesuffix("[1m]")
+
+
 async def _auto_create_claude_terminal(
     session_id: str,
     resource_registry: SessionResourceRegistry,
@@ -10882,15 +10898,31 @@ async def _auto_create_claude_terminal(
                     launch_model = unpinned_launch_model
         if launch_model is None and launch_catalog:
             # A Default resume keeps the model the session last reported running
-            # while the catalog still offers it: the catalog default can name
-            # another model. A stale catalog still counts, as for an explicit pick.
-            resumed_model = (
-                claude_catalog_launch_spelling(launch_catalog, launch_metadata.reported_model)
-                if launch_metadata.reported_model
+            # while a fresh catalog still offers it: the catalog default can name
+            # another model. A stale catalog keeps the bare launch below, since the
+            # reported model may have been retired since it was cached.
+            resumed_model: str | None = None
+            reported_model = launch_metadata.reported_model
+            if (
+                reported_model
                 and session_external_id is not None
                 and not session_model_override
-                else None
-            )
+                and not launch_catalog_was_stale
+            ):
+                resumed_default = default_row(launch_catalog)
+                resumed_default_model = (
+                    str(resumed_default.get("model") or resumed_default.get("id") or "") or None
+                    if resumed_default is not None
+                    else None
+                )
+                # Claude Code reports a Claude model without [1m], so a report of the
+                # default's model keeps the default row and its 1M window.
+                if resumed_default_model and _same_model_ignoring_1m(
+                    reported_model, resumed_default_model
+                ):
+                    resumed_model = resumed_default_model
+                else:
+                    resumed_model = claude_catalog_launch_spelling(launch_catalog, reported_model)
             if resumed_model:
                 _logger.info(
                     "claude session=%s resumes on its reported model %r",

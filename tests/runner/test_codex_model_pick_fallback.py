@@ -1000,10 +1000,10 @@ async def test_default_resume_keeps_the_reported_model(
 
 
 @pytest.mark.asyncio
-async def test_default_resume_keeps_a_reported_model_a_stale_list_names(
+async def test_default_resume_on_a_stale_list_launches_bare(
     codex_launch_harness: _LaunchHarness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A stale list still pins the reported model it names, as it would an explicit pick."""
+    """A stale list cannot vouch for the reported model, so the resume launches bare."""
     harness = codex_launch_harness
     harness.use_real_launch_building(monkeypatch)
     harness.seed_catalog(
@@ -1019,7 +1019,9 @@ async def test_default_resume_keeps_a_reported_model_a_stale_list_names(
         harness, pick=None, reported_model="gpt-6.1-sol", external_session_id=_RESUMED_THREAD
     )
 
-    assert 'model="gpt-6.1-sol"' in harness.servers[0].config_overrides
+    assert not any(
+        override.startswith("model=") for override in harness.servers[0].config_overrides
+    )
 
 
 @pytest.mark.asyncio

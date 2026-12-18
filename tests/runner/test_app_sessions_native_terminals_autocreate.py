@@ -8706,33 +8706,112 @@ _GLM_1M_ROW = {
 }
 
 
+_REAL_SHAPE_WITH_GLM = [*_REAL_SHAPE_CATALOG, _GLM_1M_ROW]
+# Claude's own login can list a model twice, with the [1m] row as the default.
+_ONE_M_DEFAULT_CATALOG = [
+    {"id": "opus", "model": "claude-opus-5"},
+    {"id": "opus[1m]", "model": "claude-opus-5[1m]", "isDefault": True},
+]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("reported_model", "external_session_id", "expected_model"),
+    ("catalog", "stale", "pick", "reported_model", "external_session_id", "expected_model"),
     [
-        (
+        pytest.param(
+            _REAL_SHAPE_WITH_GLM,
+            False,
+            None,
             "my_catalog.my_schema.claude-haiku-5-5",
             _RESUMED_CLAUDE_SESSION,
             "my_catalog.my_schema.claude-haiku-5-5",
+            id="listed",
         ),
-        (
+        pytest.param(
+            _REAL_SHAPE_WITH_GLM,
+            False,
+            None,
             "my_catalog.my_schema.claude-sonnet-5-5",
             _RESUMED_CLAUDE_SESSION,
             "my_catalog.my_schema.claude-sonnet-5-5",
+            id="1m-claude",
         ),
-        (_GLM_1M_ROW["model"], _RESUMED_CLAUDE_SESSION, _GLM_1M_ROW["model"]),
+        pytest.param(
+            _REAL_SHAPE_WITH_GLM,
+            False,
+            None,
+            _GLM_1M_ROW["model"],
+            _RESUMED_CLAUDE_SESSION,
+            _GLM_1M_ROW["model"],
+            id="1m-other",
+        ),
+        pytest.param(
+            _ONE_M_DEFAULT_CATALOG,
+            False,
+            None,
+            "claude-opus-5",
+            _RESUMED_CLAUDE_SESSION,
+            "claude-opus-5[1m]",
+            id="1m-default",
+        ),
+        # A stale catalog cannot vouch for the reported model: launch bare.
+        pytest.param(
+            _REAL_SHAPE_WITH_GLM,
+            True,
+            None,
+            "my_catalog.my_schema.claude-haiku-5-5",
+            _RESUMED_CLAUDE_SESSION,
+            None,
+            id="stale-listed",
+        ),
         # A same-family model no row lists is not a match.
-        ("claude-opus-4-8", _RESUMED_CLAUDE_SESSION, _REAL_SHAPE_OPUS),
-        ("other_catalog.other_schema.claude-retired-1", _RESUMED_CLAUDE_SESSION, _REAL_SHAPE_OPUS),
+        pytest.param(
+            _REAL_SHAPE_WITH_GLM,
+            False,
+            None,
+            "claude-opus-4-8",
+            _RESUMED_CLAUDE_SESSION,
+            _REAL_SHAPE_OPUS,
+            id="same-family",
+        ),
+        pytest.param(
+            _REAL_SHAPE_WITH_GLM,
+            False,
+            None,
+            "other_catalog.other_schema.claude-retired-1",
+            _RESUMED_CLAUDE_SESSION,
+            _REAL_SHAPE_OPUS,
+            id="unlisted",
+        ),
+        # An unavailable explicit pick keeps falling back to the catalog default.
+        pytest.param(
+            _REAL_SHAPE_WITH_GLM,
+            False,
+            "other_catalog.other_schema.claude-retired-1",
+            "my_catalog.my_schema.claude-haiku-5-5",
+            _RESUMED_CLAUDE_SESSION,
+            _REAL_SHAPE_OPUS,
+            id="unavailable-pick",
+        ),
         # A new session keeps the catalog default even with a reported model.
-        ("my_catalog.my_schema.claude-haiku-5-5", None, _REAL_SHAPE_OPUS),
+        pytest.param(
+            _REAL_SHAPE_WITH_GLM,
+            False,
+            None,
+            "my_catalog.my_schema.claude-haiku-5-5",
+            None,
+            _REAL_SHAPE_OPUS,
+            id="new-session",
+        ),
     ],
-    ids=["listed", "1m-claude", "1m-other", "same-family", "unlisted", "new-session"],
 )
 async def test_auto_create_claude_terminal_default_resume_keeps_the_reported_model(
+    catalog: list[dict[str, object]],
+    stale: bool,
+    pick: str | None,
     reported_model: str,
     external_session_id: str | None,
-    expected_model: str,
+    expected_model: str | None,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -8755,7 +8834,7 @@ async def test_auto_create_claude_terminal_default_resume_keeps_the_reported_mod
         "omnigent.harnesses.claude_native.main._CLAUDE_CODE_MANAGED_SETTINGS_PATHS",
         (managed_settings,),
     )
-    _seed_claude_catalog([*_REAL_SHAPE_CATALOG, _GLM_1M_ROW], None, stale=False)
+    _seed_claude_catalog(catalog, None, stale=stale)
     _use_real_claude_catalog(monkeypatch, outcome=None)
     transcript = tmp_path / f"{_RESUMED_CLAUDE_SESSION}.jsonl"
     transcript.write_text('{"type": "user", "message": {"role": "user"}}\n')
@@ -8792,6 +8871,7 @@ async def test_auto_create_claude_terminal_default_resume_keeps_the_reported_mod
             snapshot=RunnerSessionInitSnapshot(
                 created_at=0,
                 updated_at=0,
+                model_override=pick,
                 reported_model=reported_model,
                 external_session_id=external_session_id,
             ),
@@ -8799,7 +8879,7 @@ async def test_auto_create_claude_terminal_default_resume_keeps_the_reported_mod
         resolve_launch_config=_resolve,
     )
     args = captured["spec"].args
-    assert args[args.index("--model") + 1] == expected_model
+    assert (args[args.index("--model") + 1] if "--model" in args else None) == expected_model
     await fake_client.aclose()
 
 
