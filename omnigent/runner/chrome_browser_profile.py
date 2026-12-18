@@ -12,7 +12,6 @@ URL or title above debug level.
 
 from __future__ import annotations
 
-import copy
 import functools
 import json
 import logging
@@ -21,7 +20,7 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Final, Literal, Self
+from typing import Any, Final, Literal
 from urllib.parse import urlsplit
 
 from pydantic import (
@@ -59,9 +58,6 @@ _MATCH_FIELDS: Final[dict[str, str]] = {
     "first_setup_match": "first_setup_patterns",
 }
 _MAX_COPY_SIGN_IN_DOMAINS: Final[int] = 50
-_MAX_PROFILE_SETUP_JSON_LENGTH: Final[int] = 16_384
-_MAX_PROFILE_PATTERNS: Final[int] = 64
-_MAX_PROFILE_PATTERN_LENGTH: Final[int] = 4_096
 _DOMAIN_LABEL: Final[re.Pattern[str]] = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _SINGLE_LABEL_DOMAINS: Final[frozenset[str]] = frozenset({"localhost"})
 # Common shared suffixes, under which unrelated sites live. Not the whole public
@@ -140,24 +136,19 @@ class ChromeBrowserProfileSetup(BaseModel):
     does not match ``https://sso.example.com.evil.test/``. A field whose
     ``*_match`` is ``"prefix"`` holds plain addresses instead, matched as prefixes
     (:func:`address_prefix_matches`).
-
-    Limits: 16,384 compact JSON characters including extras, 64 patterns per list,
-    and 4,096 characters per pattern or start URL.
     """
 
     # Keys a newer version understands are kept, so passing the setting on keeps them.
     model_config = ConfigDict(extra="allow", frozen=True)
 
-    setup_start_url: str | None = Field(
-        default=None, min_length=1, max_length=_MAX_PROFILE_PATTERN_LENGTH
-    )
+    setup_start_url: str | None = Field(default=None, min_length=1)
     """Opened in the visible setup window to start setup. Without it, the setting
     only lists :attr:`copy_sign_in_domains`, and the tab covers no page."""
-    setup_done_pattern: str | None = Field(default=None, max_length=_MAX_PROFILE_PATTERN_LENGTH)
+    setup_done_pattern: str | None = None
     """A page that loads only for a fully signed-in profile."""
-    needs_setup_patterns: list[str] = Field(default=[], max_length=_MAX_PROFILE_PATTERNS)
+    needs_setup_patterns: list[str] = []
     """Pages meaning the profile needs setup, before or after setup."""
-    first_setup_patterns: list[str] = Field(default=[], max_length=_MAX_PROFILE_PATTERNS)
+    first_setup_patterns: list[str] = []
     """Pages meaning "needs setup" only until setup has completed once."""
     setup_done_match: PatternSyntax = "regex"
     """How ``setup_done_pattern`` matches: a regex, or a plain address prefix."""
@@ -199,11 +190,6 @@ class ChromeBrowserProfileSetup(BaseModel):
         if self.setup_start_url is None and not self.copy_sign_in_domains:
             raise ValueError("setup_start_url is required unless copy_sign_in_domains is set")
         for match_field, patterns_field in _MATCH_FIELDS.items():
-            if any(
-                len(pattern) > _MAX_PROFILE_PATTERN_LENGTH
-                for pattern in _field_patterns(self, patterns_field)
-            ):
-                raise ValueError(f"{patterns_field} entries must be at most 4096 characters")
             if getattr(self, match_field) != "regex":
                 continue
             for pattern in _field_patterns(self, patterns_field):
@@ -212,11 +198,6 @@ class ChromeBrowserProfileSetup(BaseModel):
                 # Huge repeat counts overflow, and deep nesting recurses too far.
                 except (re.error, OverflowError, RecursionError) as exc:
                     raise ValueError(f"{patterns_field} isn't a valid regular expression") from exc
-        if (
-            len(json.dumps(self._json_object, separators=(",", ":")))
-            > _MAX_PROFILE_SETUP_JSON_LENGTH
-        ):
-            raise ValueError("profile setup JSON must be at most 16384 characters")
         return self
 
     def needs_setup(self, url: str, *, setup_completed: bool) -> bool:
@@ -265,16 +246,6 @@ class ChromeBrowserProfileSetup(BaseModel):
         A peer that predates ``*_match`` or ``copy_sign_in_domains`` then sees
         exactly the keys it knows.
         """
-        return copy.deepcopy(self._json_object)
-
-    def model_copy(self, *, update: Mapping[str, Any] | None = None, deep: bool = False) -> Self:
-        """Copy the setting without inheriting another instance's prepared JSON."""
-        copied = super().model_copy(update=update, deep=deep)
-        copied.__dict__.pop("_json_object", None)
-        return copied
-
-    @functools.cached_property
-    def _json_object(self) -> dict[str, Any]:
         payload = self.model_dump(mode="json")
         for match_field in _MATCH_FIELDS:
             if payload.get(match_field) == "regex":

@@ -7,7 +7,6 @@ import logging
 import os
 import sys
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 from pydantic import ValidationError
@@ -156,110 +155,38 @@ def test_the_json_form_leaves_out_matching_still_at_its_regex_default() -> None:
     assert parse_profile_setup(json.dumps(prefixed.to_json_object())) == prefixed
 
 
-def test_json_is_serialized_once_per_instance_without_sharing_mutable_results() -> None:
-    with patch.object(
-        ChromeBrowserProfileSetup,
-        "model_dump",
-        autospec=True,
-        return_value={
-            "setup_start_url": "https://example.com/",
-            "needs_setup_patterns": ["signin"],
-        },
-    ) as dump:
-        setting = ChromeBrowserProfileSetup(
-            setup_start_url="https://example.com/", needs_setup_patterns=["signin"]
-        )
-        first = setting.to_json_object()
-        first["needs_setup_patterns"].append("changed")
-        assert setting.to_json_object()["needs_setup_patterns"] == ["signin"]
-    dump.assert_called_once_with(setting, mode="json")
-    copied = setting.model_copy(update={"setup_start_url": "https://other.example.com/"})
-    assert copied.to_json_object()["setup_start_url"] == "https://other.example.com/"
-    assert setting.to_json_object()["setup_start_url"] == "https://example.com/"
-
-
-@pytest.mark.parametrize(
-    "values",
-    [
-        {"needs_setup_patterns": ["signin"] * 65},
-        {"first_setup_patterns": ["signin"] * 65},
-        {"needs_setup_patterns": ["x" * 4097]},
-        {"setup_start_url": "https://example.com/" + "x" * 4096},
-        {"setup_done_pattern": "x" * 4097},
-        {"future": object()},
-    ],
-    ids=[
-        "too-many-needs-patterns",
-        "too-many-first-patterns",
-        "long-pattern",
-        "long-start",
-        "long-done-pattern",
-        "non-json-extra",
-    ],
-)
-def test_setting_bounds_cover_patterns_and_extras(values: dict[str, object]) -> None:
-    with pytest.raises(ValidationError):
-        ChromeBrowserProfileSetup.model_validate(
-            {"setup_start_url": "https://example.com/", **values}
-        )
-
-
-@pytest.mark.parametrize("size", [16_383, 16_384, 16_385])
-def test_setting_compact_json_size_limit(size: int) -> None:
-    payload = ChromeBrowserProfileSetup(
-        setup_start_url="https://example.com/", future=""
-    ).to_json_object()
-    baseline_size = len(json.dumps(payload, separators=(",", ":")))
-    payload["future"] = "x" * (size - baseline_size)
-    assert len(json.dumps(payload, separators=(",", ":"))) == size
-    if size > 16_384:
-        with pytest.raises(ValidationError, match="at most 16384 characters"):
-            ChromeBrowserProfileSetup.model_validate(payload)
-    else:
-        assert ChromeBrowserProfileSetup.model_validate(payload).to_json_object() == payload
-
-
-def test_deployment_shaped_setting_fits_the_limits() -> None:
-    payload = {
-        "setup_start_url": "https://www.google.com/a/example.com/ServiceLogin?continue=https://docs.google.com/",
-        "setup_done_pattern": r"https://docs\.google\.com/document/u/0/.*",
-        "needs_setup_patterns": [
-            r"https://access\.workspace\.google\.com/remediate.*",
-            r"https://accounts\.google\.com/(?!.*(?i:oauth|client_id))"
-            r"(?:v3/signin|signin|ServiceLogin|AccountChooser|InteractiveLogin|speedbump)(?:[/?#].*)?",
-            r"https://www\.google\.com/a/[^/]+/ServiceLogin.*",
-        ],
-        "first_setup_patterns": [
-            r"https://[A-Za-z0-9.-]+\.okta\.com/.*",
-            r"https://[A-Za-z0-9.-]+\.okta-gov\.com/.*",
-        ],
-        "copy_sign_in_domains": [
-            "example.com",
-            "corp.example.com",
-            "signin.example.com",
-            "regulated.example.com",
-            "code.example.com",
-        ],
-    }
-    assert len(json.dumps(payload)) < 1024
-    assert ChromeBrowserProfileSetup.model_validate(payload).to_json_object() == payload
-
-
-def test_small_json_extras_and_generous_pattern_lists_still_round_trip() -> None:
-    payload = {
-        "setup_start_url": "https://example.com/",
-        "needs_setup_patterns": [f"https://example.com/signin/{index}" for index in range(64)],
-        "future": {"enabled": True, "options": [None, 1, 1.5, "value"]},
-    }
-    setting = ChromeBrowserProfileSetup.model_validate(payload)
-    assert setting.to_json_object()["future"] == payload["future"]
-    assert parse_profile_setup(json.dumps(setting.to_json_object())) == setting
-
-
 def test_setting_round_trips_through_its_environment_variable() -> None:
     environ = {CHROME_BROWSER_PROFILE_SETUP_ENV: _SETTING.model_dump_json()}
 
     assert configured_profile_setup(environ) == _SETTING
+
+
+def test_legacy_setting_with_65_patterns_still_requires_setup() -> None:
+    payload = {
+        "setup_start_url": "https://sso.example.com/start",
+        "needs_setup_patterns": [
+            rf"https://sso\.example\.com/login/{index}" for index in range(65)
+        ],
+    }
+    setting = parse_profile_setup(json.dumps(payload))
+    assert setting is not None
+    assert len(setting.needs_setup_patterns) == 65
+    assert (
+        profile_status("https://sso.example.com/login/64", setting, ChromeBrowserState()).status
+        == "needs_setup"
+    )
+
+
+def test_serialization_reflects_in_place_pattern_changes() -> None:
+    setting = ChromeBrowserProfileSetup(
+        setup_start_url="https://sso.example.com/start", needs_setup_patterns=["old"]
+    )
+    original = setting.to_json_object()
+    setting.needs_setup_patterns.append("new")
+    restored = parse_profile_setup(json.dumps(setting.to_json_object()))
+    assert original["needs_setup_patterns"] == ["old"]
+    assert restored is not None
+    assert profile_status("new", restored, ChromeBrowserState()).status == "needs_setup"
 
 
 @pytest.mark.parametrize("raw", [None, "", "  ", "null", "{}"])
@@ -275,7 +202,6 @@ def test_an_empty_or_missing_setting_turns_the_feature_off(raw: str | None) -> N
         json.dumps({"needs_setup_patterns": ["x"]}),
         json.dumps({"setup_start_url": "https://example.com/", "needs_setup_patterns": ["("]}),
         json.dumps({"setup_start_url": "https://example.com/", "setup_done_pattern": "["}),
-        json.dumps({"setup_start_url": "https://example.com/", "future": "x" * 16384}),
         json.dumps(
             {"setup_start_url": "https://example.com/", "needs_setup_patterns": ["a{4294967296}"]}
         ),
@@ -293,7 +219,6 @@ def test_an_empty_or_missing_setting_turns_the_feature_off(raw: str | None) -> N
         "no-start-url",
         "bad-regex",
         "bad-done-regex",
-        "oversized-setting",
         "regex-overflow",
         "regex-too-deep",
         "json-too-deep",

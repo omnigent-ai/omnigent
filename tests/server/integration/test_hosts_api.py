@@ -607,6 +607,23 @@ async def test_profile_setup_is_resolved_in_each_host_connections_workspace(db_u
             assert await comm.receive_nothing(timeout=0.2)
         assert calls == [step[0] for step in steps[: index + 1]]
 
+    updated = ChromeBrowserProfileSetup(setup_start_url="https://sso.example.com/updated")
+    settings["enabled"] = updated
+    assert frame.profile_setup == setting.to_json_object()
+    assert await comm.receive_nothing(timeout=0.2)
+    assert calls == [step[0] for step in steps]
+
+    await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+    await comm.wait(timeout=5)
+    assert registry.get(host_id) is None
+    reconnected = await _connect_host(
+        app, registry, host_id=host_id, capabilities=[CAP_CHROME_PROFILE_SETUP]
+    )
+    updated_frame = decode_host_frame((await reconnected.receive_output(timeout=1))["text"])
+    assert isinstance(updated_frame, HostChromeProfileSetupSettingsFrame)
+    assert updated_frame.profile_setup == updated.to_json_object()
+    assert calls == [*[step[0] for step in steps], "enabled"]
+
 
 async def test_hosts_api_surfaces_gateway_inference(
     host_api_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
