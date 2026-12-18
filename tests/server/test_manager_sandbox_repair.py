@@ -502,7 +502,6 @@ async def test_after_a_crash_a_later_repair_restores_one_watcher_from_the_saved_
             ],
         )
         _finish_runs(app, first.id)
-        tasks.update(first.id, rrule="FREQ=DAILY")
     elif crash == "replacement_gone":
         # The replacement is gone, so the next Repair can only reuse the first watcher's record.
         tasks.delete(first.id)

@@ -263,7 +263,15 @@ async def test_link_prepares_an_unfiled_manager_with_automatic_review(make: Any)
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "scenario",
-    ["devin-first", "deployment-default", "missing-default", "private", "unavailable", "blocked"],
+    [
+        "devin-first",
+        "deployment-default",
+        "missing-default",
+        "private",
+        "project-harness-unavailable",
+        "unavailable",
+        "blocked",
+    ],
 )
 async def test_link_selects_watcher_agent(make: Any, scenario: str) -> None:
     from omnigent.harness_plugins import CLAUDE_NATIVE_CODING_AGENT, DEVIN_NATIVE_CODING_AGENT
@@ -292,13 +300,13 @@ async def test_link_selects_watcher_agent(make: Any, scenario: str) -> None:
         restrict_to_agent_names=(devin.name, claude.name),
         default_agent_name=default.get(scenario),
     )
-    if scenario in ("unavailable", "blocked"):
+    if scenario in ("project-harness-unavailable", "unavailable", "blocked"):
         (host_id,) = app.state.host_registry.online
         app.state.host_store.update_harness_readiness(
             host_id, {"devin-native": False, "claude-native": scenario != "blocked"}
         )
-    else:
-        configured = claude
+    if scenario not in ("unavailable", "blocked"):
+        configured = devin if scenario == "project-harness-unavailable" else claude
         if scenario == "private":
             configured = agents.create_user_agent(
                 uuid.uuid4().hex, claude.name, claude.bundle_location, BOB
@@ -337,13 +345,13 @@ async def test_repair_selects_watcher_agent(make: Any, saved: str) -> None:
     assert response.status_code == 200, response.text
     assert response.json()["id"] == binding["id"] and _claim(app) == claim
     task = app.state.scheduled_task_store.get(response.json()["manager_task_id"])
+    assert task.id != original.id
+    assert task.session_id != original.session_id
     assert task.agent_id == selected.id
     assert (
         app.state.factory.conversation_store.get_conversation(task.session_id).agent_id
         == selected.id
     )
-    if saved == "correct":
-        assert task == original
 
 
 @pytest.mark.asyncio
@@ -1380,7 +1388,6 @@ async def test_pause_wins_while_repair_prepares_a_replacement(
     from omnigent.server.routes import _workspace_validation
 
     app, client, project, binding, original = await _manager(make)
-    app.state.scheduled_task_store.update(original.id, rrule="FREQ=DAILY")
     reached, release = asyncio.Event(), asyncio.Event()
     stat = _workspace_validation._ask_host_stat
 
@@ -1414,8 +1421,7 @@ async def test_resume_after_repair_convergence_is_applied_after_lease_release(ma
 
     from omnigent.db.envelope import FACTORY_ENVELOPE_DOMAIN, open_envelope
 
-    app, client, project, binding, original = await _manager(make)
-    app.state.scheduled_task_store.update(original.id, rrule="FREQ=DAILY")
+    app, client, project, binding, _ = await _manager(make)
     path = f"{_links(project)}/{binding['id']}"
     assert (await client.post(path + "/pause")).status_code == 200
     engine = app.state.factory.beta._engine
@@ -1491,7 +1497,7 @@ async def test_provisioning_failure_and_interrupted_repair_recover(
     path = f"{_links(project)}/{binding['id']}"
     repaired = await client.post(path + "/repair")
     assert repaired.status_code == 200, repaired.text
-    displaced = tasks.update(repaired.json()["manager_task_id"], rrule="FREQ=DAILY")
+    displaced = tasks.get(repaired.json()["manager_task_id"])
     runs = 500
     for index in range(runs):
         tasks.create_run(uuid.uuid4().hex, displaced.id, "succeeded", index)
@@ -1738,7 +1744,6 @@ async def test_a_connected_repair_carries_the_checkpoint_into_the_first_prompt(
     from omnigent.entities import MessageData, NewConversationItem
 
     app, client, project, binding, original = await _manager(make)
-    app.state.scheduled_task_store.update(original.id, rrule="FREQ=DAILY")
     checked = (datetime.now(UTC) - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
     reply = MessageData(
         role="assistant",

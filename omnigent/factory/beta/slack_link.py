@@ -907,7 +907,6 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
     ) -> dict[str, Any]:
         """Repair a link's private manager without changing its channel."""
         from omnigent.factory.beta.slack_manager import (
-            INITIALIZING_FIELD,
             ensure_manager,
             manager_state,
             repair_sandbox_manager,
@@ -938,6 +937,11 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             return binding
         loop = asyncio.get_running_loop()
 
+        def resolve_agent(previous: ScheduledTask | None) -> tuple[str, tuple[str, ...]]:
+            return asyncio.run_coroutine_threadsafe(
+                manager_agent(request, caller, placement, previous), loop
+            ).result()
+
         def interrupt(session_id: str) -> None:
             handler = getattr(request.app.state, "session_interrupt", None)
             if handler is None:
@@ -956,38 +960,6 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         tasks = request.app.state.factory.slack_manager_tasks()
         watcher_id = binding.get("manager_task_id") if binding else None
         watcher = await asyncio.to_thread(tasks.get, watcher_id) if watcher_id and tasks else None
-        # Leave a healthy watcher in place. A partially started sandbox still needs recovery.
-        selection = None
-        if (
-            watcher is not None
-            and binding is not None
-            and previous is not None
-            and "desired_state" in previous.payload
-            and (not watcher.session_id or previous.payload.get(INITIALIZING_FIELD) != watcher.id)
-            and not binding["manager_operation_pending"]
-            and not binding.get("retiring_manager_task_id")
-            and watcher.execution_target == placement.execution_target
-            and watcher.host_id == placement.host_id
-        ):
-            if placement.guard is not None:
-                placement.guard(watcher)
-            status = await asyncio.to_thread(
-                manager_state, request.app.state.factory, caller.project, binding
-            )
-            if status in ("active", "paused", "starting"):
-                selection = await manager_agent(request, caller, placement, watcher)
-                if selection == (watcher.agent_id, watcher.mcp_services):
-                    binding["manager_state"] = status
-                    return binding
-
-        def resolve_agent(current: ScheduledTask | None) -> tuple[str, tuple[str, ...]]:
-            # The placement guard checks the watcher snapshot under the repair lease.
-            if selection is not None and current is not None:
-                return selection
-            return asyncio.run_coroutine_threadsafe(
-                manager_agent(request, caller, placement, current), loop
-            ).result()
-
         if sandbox and handler is not None and watcher is not None and watcher.session_id:
             # Before any write: Repair runs where the watcher's runner is, to stop its check.
             try:
