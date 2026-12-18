@@ -177,12 +177,15 @@ export function FactoryRulesOverview({
   }, [refused, client, projectId]);
   if (refused)
     return active ? (
-      <p role="status">Rules are unavailable. Reload the page to check access again.</p>
+      <p role="status">Config is unavailable. Reload the page to check access again.</p>
     ) : null;
   const pages = identities.isError ? [] : (identities.data?.pages ?? []);
   const roles = [
     ...new Map(pages.flatMap((page) => page.data).map((role) => [role.id, role])).values(),
   ];
+  const sharedPeople = new Set(
+    shares.data?.pages.flatMap((page) => page.data.map((share) => share.user_id)),
+  ).size;
   const head = pages[0];
   const name = (id: string) => roles.find((role) => role.id === id)?.name ?? id;
   const reviewers =
@@ -246,11 +249,11 @@ export function FactoryRulesOverview({
         >
           <ol className="divide-y divide-border/60">
             {settings.stages.stages.map((stage) => (
-              <li key={stage.id} className="flex gap-3 py-4 first:pt-0 last:pb-0">
-                <StageIcon stage={stage} className="mt-1 size-5" />
+              <li key={stage.id} className="py-4 first:pt-0 last:pb-0">
                 <div className="min-w-0 flex-1 space-y-2">
                   <div className="flex flex-wrap items-center gap-2 font-medium">
-                    {stage.name}
+                    <StageIcon stage={stage} className="size-5" />
+                    <span>{stage.name}</span>
                     {stage.id === settings.review_stage && (
                       <span className="rounded-full bg-muted px-2 py-0.5 text-xs">
                         Review stage
@@ -262,7 +265,7 @@ export function FactoryRulesOverview({
                       </span>
                     )}
                   </div>
-                  <p className="whitespace-pre-wrap break-words text-muted-foreground">
+                  <p className="pl-7 whitespace-pre-wrap break-words text-muted-foreground">
                     {stage.instructions}
                   </p>
                 </div>
@@ -409,7 +412,7 @@ export function FactoryRulesOverview({
       <div hidden={selected !== "people"} className="space-y-4">
         <Section
           title="Ownership & access"
-          edit={manage ? { label: "Edit access", open: onShare } : undefined}
+          edit={manage ? { label: "Share", open: onShare } : undefined}
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h4 className="font-medium">Sharing</h4>
@@ -446,25 +449,15 @@ export function FactoryRulesOverview({
             <p role="status">Loading shared access…</p>
           ) : (
             <>
-              <p>The owner has implicit access and is not listed here.</p>
-              {shares.data?.pages.some((page) => page.data.length > 0) ? (
-                <>
-                  <p>Explicit shared-access grants:</p>
-                  <ul>
-                    {shares.data.pages
-                      .flatMap((page) => page.data)
-                      .map((share) => (
-                        <li key={share.user_id}>
-                          {share.user_id} · {share.level}
-                        </li>
-                      ))}
-                  </ul>
-                </>
-              ) : (
-                <p>
-                  {shares.hasNextPage ? "No explicit shares loaded yet." : "No explicit shares."}
-                </p>
-              )}
+              <p>
+                {shares.hasNextPage
+                  ? sharedPeople === 0
+                    ? "Sharing details are incomplete."
+                    : `Shared with at least ${sharedPeople} ${sharedPeople === 1 ? "person" : "people"}.`
+                  : sharedPeople === 0
+                    ? "Not shared with anyone."
+                    : `Shared with ${sharedPeople} ${sharedPeople === 1 ? "person" : "people"}.`}
+              </p>
               {shares.hasNextPage && (
                 <Button
                   variant="outline"
