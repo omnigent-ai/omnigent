@@ -44,6 +44,17 @@ interface ParsedModel {
 
 const GENERIC_MODEL_ERROR = "Unable to render 3D model.";
 
+// Resolves after the next painted frame, so the loading status is on screen before
+// a synchronous parse blocks the page. Hidden tabs run no frames: parse at once.
+function afterNextPaint(): Promise<void> {
+  if (document.visibilityState === "hidden") return Promise.resolve();
+  return new Promise((resolve) => {
+    requestAnimationFrame(() => {
+      setTimeout(resolve, 0);
+    });
+  });
+}
+
 // Shown over the empty canvas host from mount until the first frame renders or
 // the load fails; downloading, parsing and building a large model can take seconds.
 function ModelLoadingOverlay() {
@@ -396,6 +407,7 @@ export function ModelViewer({
     const format = getModelFormat(path, data.content_type);
     if (!format) {
       setErrorMessage(GENERIC_MODEL_ERROR);
+      setLoading(false);
       return;
     }
 
@@ -438,6 +450,8 @@ export function ModelViewer({
         const buffer = data.truncated
           ? await fetchWorkspaceFileBytes(conversationId, path, { signal: abortController.signal })
           : await fileContentToBlob(data).arrayBuffer();
+        if (disposed) return;
+        await afterNextPaint();
         if (disposed) return;
 
         const { object, stlMaterial } = await parseModel(format, buffer, theme);

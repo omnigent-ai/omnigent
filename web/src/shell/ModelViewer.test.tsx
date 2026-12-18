@@ -312,8 +312,19 @@ function makeGlbData(overrides: Partial<FileContentResponse> = {}): FileContentR
   });
 }
 
-// Deterministic RAF: return an id and DON'T recurse, so the render loop runs
-// its body exactly once instead of spinning.
+// Deterministic RAF. Each distinct callback runs once, on a macrotask, so the
+// viewer's wait for a painted frame resolves while the render loop (which
+// re-queues the same function every frame) can't spin. With `frames.manual`,
+// callbacks wait in `frames.queue` until the test runs them.
+const frames: { manual: boolean; queue: FrameRequestCallback[]; seen: WeakSet<object> } = {
+  manual: false,
+  queue: [],
+  seen: new WeakSet(),
+};
+function runQueuedFrames(): void {
+  const queued = frames.queue.splice(0);
+  for (const callback of queued) callback(performance.now());
+}
 beforeEach(() => {
   behavior.mode = "valid";
   behavior.orbitThrows = false;
@@ -329,9 +340,18 @@ beforeEach(() => {
   themeState.resolvedTheme = "light";
   fetchWorkspaceFileBytesMock.mockReset();
   fetchWorkspaceFileBytesMock.mockResolvedValue(new ArrayBuffer(8));
+  frames.manual = false;
+  frames.queue = [];
+  frames.seen = new WeakSet();
   vi.stubGlobal(
     "requestAnimationFrame",
-    vi.fn(() => 1),
+    vi.fn((callback: FrameRequestCallback) => {
+      if (frames.seen.has(callback)) return 1;
+      frames.seen.add(callback);
+      frames.queue.push(callback);
+      if (!frames.manual) setTimeout(runQueuedFrames, 0);
+      return 1;
+    }),
   );
   vi.stubGlobal("cancelAnimationFrame", vi.fn());
   vi.stubGlobal(
@@ -606,6 +626,44 @@ describe("ModelViewer async cleanup", () => {
 describe("ModelViewer loading state", () => {
   const heldDownload = () => new Promise<ArrayBuffer>(() => {});
 
+  it("waits for a painted frame with the status up before parsing", async () => {
+    frames.manual = true;
+    render(
+      <ModelViewer data={makeData({ path: "part.3mf" })} path="part.3mf" conversationId="conv_1" />,
+    );
+
+    // The bytes are read, but the parse waits for the frame that paints the status.
+    await waitFor(() => expect(frames.queue.length).toBeGreaterThan(0));
+    await new Promise((resolve) => {
+      setTimeout(resolve, 0);
+    });
+    expect(parseCalls).toHaveLength(0);
+    expect(screen.getByRole("status")).toHaveTextContent("Preparing model…");
+
+    frames.manual = false;
+    runQueuedFrames();
+    await waitFor(() => expect(parseCalls).toContain("3mf"));
+    await waitFor(() => expect(screen.queryByRole("status")).toBeNull());
+  });
+
+  it("parses without waiting for a frame in a hidden tab", async () => {
+    // A hidden tab runs no animation frames, so waiting for one would stall the load.
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    try {
+      frames.manual = true;
+      render(
+        <ModelViewer
+          data={makeData({ path: "part.3mf" })}
+          path="part.3mf"
+          conversationId="conv_1"
+        />,
+      );
+      await waitFor(() => expect(parseCalls).toContain("3mf"));
+    } finally {
+      visibility.mockRestore();
+    }
+  });
+
   it("shows a loading status while the model is still downloading", () => {
     fetchWorkspaceFileBytesMock.mockImplementation(heldDownload);
     render(
@@ -669,7 +727,9 @@ describe("ModelViewer loading state", () => {
     // The old download lands late; it must neither draw nor end the new load's status.
     await act(async () => {
       finishOld?.(new ArrayBuffer(8));
-      await Promise.resolve();
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0);
+      });
     });
 
     expect(screen.getByRole("status")).toHaveTextContent("Preparing model…");
@@ -720,6 +780,34 @@ describe("ModelViewer loading state", () => {
       "scene.gltf",
       /references external files/,
     ],
+    [
+      "a GLB with a second JSON chunk",
+      () => {
+        const binary = modelBinary();
+        const bytes = new Uint8Array(
+          glbBytes([
+            jsonChunk(gltfDocument({ byteLength: binary.byteLength })),
+            { type: GLB_BIN, data: binary },
+            jsonChunk(gltfDocument({ byteLength: binary.byteLength })),
+          ]),
+        );
+        return makeGlbData({
+          content: btoa(String.fromCharCode(...bytes)),
+          bytes: bytes.byteLength,
+        });
+      },
+      "scene.glb",
+      /Unable to render 3D model/,
+    ],
+    [
+      "a viewer that fails to start",
+      () => {
+        behavior.orbitThrows = true;
+        return makeData();
+      },
+      "part.stl",
+      /Unable to render 3D model/,
+    ],
   ])("replaces the status with the error for %s", async (_label, setup, path, message) => {
     render(<ModelViewer data={setup()} path={path} conversationId="conv_1" />);
 
@@ -743,9 +831,9 @@ describe("ModelViewer error recovery (container stays mounted)", () => {
     rerender(
       <ModelViewer data={makeData({ path: "good.stl" })} path="good.stl" conversationId="conv_1" />,
     );
-    await waitFor(() => expect(parseCalls).toContain("stl"));
     await waitFor(() => expect(screen.queryByText(/Unable to render 3D model/)).toBeNull());
-    expect(lastRenderer).not.toBeNull();
+    // The first (failed) parse already logged "stl", so wait for the new scene itself.
+    await waitFor(() => expect(lastRenderer).not.toBeNull());
   });
 });
 
