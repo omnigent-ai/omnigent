@@ -58,6 +58,7 @@ import { useSessionAgent } from "@/hooks/useAgents";
 import { useSession } from "@/hooks/useSession";
 import type { NativeModelOption, Session } from "@/lib/types";
 import { useHosts, useHostModelOptions, type Host } from "@/hooks/useHosts";
+import { cursorBaseModelId } from "@/lib/cursorModelIds";
 import {
   newSandboxModelOptions,
   noReachableModelsMessage,
@@ -531,8 +532,13 @@ export function useForkRunConfig({
   // pick from the last host, or the source's own model, isn't offered at the destination.
   // A host's or provider's list bounds the launched model; a saved-inference source keeps its own.
   const hostCatalogShown = modelCatalog === undefined;
+  // Cursor lists base ids, so a variant the source launched is offered when its base is.
+  const catalogOffers = (id: string) =>
+    modelOptions.some(
+      (m) => m.id === id || (targetHarness === "cursor-native" && m.id === cursorBaseModelId(id)),
+    );
   const catalogLacks = (id: string | null | undefined) =>
-    catalogSettled && !!id && !modelOptions.some((m) => m.id === id);
+    catalogSettled && !!id && !catalogOffers(id);
   const carriesSourceModelAcross =
     !modelCatalog?.keepsSourceModel &&
     !remembered &&

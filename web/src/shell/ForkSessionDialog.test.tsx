@@ -1375,6 +1375,48 @@ describe("ForkSessionDialog", () => {
         expect.objectContaining({ config: { modelOverride: "default" } }),
       );
     });
+    it.each([
+      ["gpt-5.3-codex-high-fast", "gpt-5.3-codex"],
+      ["claude-4.6-sonnet-thinking", "claude-sonnet-4-6"],
+    ])(
+      "keeps the source's %s variant when the fork's host lists its base %s",
+      async (variant, base) => {
+        // The host lists base ids; sending nothing lets the fork copy the exact variant.
+        setAgents([...AVAILABLE_AGENTS, CURSOR_AGENT], "cursor-native");
+        useSessionMock.mockReturnValue({
+          session: { hostId: "host_1", modelOverride: variant },
+          isLoading: false,
+          error: null,
+        } as unknown as ReturnType<typeof useSession>);
+        setHosts([host(), host({ host_id: "host_2", name: "other-laptop" })]);
+        useHostModelOptionsMock.mockImplementation(
+          () =>
+            ({
+              data: [...CURSOR_MODELS, { id: base, displayName: base }],
+              isLoading: false,
+              error: null,
+            }) as unknown as ReturnType<typeof useHostModelOptions>,
+        );
+        renderDialog(CURSOR_SOURCE);
+
+        const hostTrigger = screen.getByTestId("fork-session-host-select");
+        fireEvent.pointerDown(
+          hostTrigger,
+          new MouseEvent("pointerdown", { bubbles: true, button: 0 }),
+        );
+        fireEvent.click(hostTrigger);
+        fireEvent.click(screen.getByTestId("fork-session-host-option-host_2"));
+        const input = await screen.findByTestId("workspace-path-input");
+        fireEvent.change(input, { target: { value: "~/git/omnigent" } });
+        fireEvent.keyDown(input, { key: "Enter" });
+        fireEvent.click(screen.getByTestId("mock-pick-workspace"));
+        fireEvent.click(screen.getByTestId("fork-session-submit"));
+
+        await waitFor(() => expect(forkSessionMock).toHaveBeenCalledTimes(1));
+        expect(forkSessionMock.mock.calls[0]![1]?.config).toEqual({});
+      },
+    );
+
     it("holds a cross-host fork until the host's catalog loads or first fails", async () => {
       // Submitting mid-load would send nothing, and the server would copy the source's model.
       setAgents([...AVAILABLE_AGENTS, CURSOR_AGENT], "cursor-native");
