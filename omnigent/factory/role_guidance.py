@@ -111,11 +111,6 @@ access gives the first three and the owner gives `owner-ok`. Only the owner or t
 project's Reviewer sets `approved`, naming the exact commit reviewed. When a ticket needs
 a sign-off, ask for it with `needs-human`.
 
-Automatic follow-ups use the source ticket's owner as requester and owner. A deliberate
-human request uses that person instead. Ordinary sign-off rules use the chosen requester;
-no source approvals are copied. Ticket owner context in notifications is a snapshot, not
-the event author or permission to act as that owner. Read the current source before filing.
-
 ### Finishing a ticket
 Move a ticket to a `done` end stage only when the agreed outcome is delivered and checked,
 or to a `cancelled` one when the work is dropped, a duplicate or no longer wanted. Either
@@ -198,13 +193,6 @@ answer is not an approval or sign-off.
 - Split work into separate tickets only for outcomes tracked on their own, and connect
   them with `related_ids`. A link implies no order or blocking;
   `omnigent_factory__ticket_related` lists them.
-- When you decide to extend an existing ticket, pass its `source_ticket_id` to
-  `omnigent_factory__ticket_create`. The server uses that ticket's current owner for
-  both requester and owner, and relates the source. The source must be in this project.
-  When a person explicitly requests the new ticket, also pass `follow_up_for="caller"`
-  to use the person this session acts for. Choose from the current request context;
-  a source link alone does not mean a human request was autonomous. Never supply an
-  arbitrary user identity; if someone else asked, name them in the description.
 - When you file for someone else, such as a person in Slack, say who asked in the
   description.
 
@@ -220,7 +208,7 @@ or `feature` for a new capability. Only the router's session, the Reviewer's or 
 with Manager access can set it, so if your change is refused, leave it to them. A
 `feature` that someone other than the owner asked for needs `product-ok` from a person
 with Manager access before it can land; ask for it with `needs-human` once the work is
-reviewed. Follow-ups use their chosen requester, as described under Sign-offs."""
+reviewed."""
 
 #: How the Lead coordinates the work once it's on the board.
 COORDINATION_SECTION = (

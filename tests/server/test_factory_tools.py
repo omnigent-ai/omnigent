@@ -360,9 +360,17 @@ async def test_tools_call_the_board_in_process_as_the_session(
     create_schema = next(
         tool for tool in listed.json()["result"]["tools"] if tool["name"] == "ticket_create"
     )
-    assert "source_ticket_id" in create_schema["inputSchema"]["properties"]
-    assert "follow_up_for" in create_schema["inputSchema"]["properties"]
-    assert "source_ticket_id" not in create_schema["inputSchema"].get("required", [])
+    # Discovery stays compatible with gateways that forbid the new arguments.
+    assert set(create_schema["inputSchema"]["properties"]) == {
+        "title",
+        "description",
+        "stage_id",
+        "labels",
+        "related_ids",
+        "external_ref",
+    }
+    assert "source_ticket_id" not in json.dumps(create_schema)
+    assert "follow_up_for" not in json.dumps(create_schema)
     failed, follow_up = await _call(
         client, agent, "ticket_create", title="Follow-up", source_ticket_id=ticket["id"]
     )
@@ -371,6 +379,22 @@ async def test_tools_call_the_board_in_process_as_the_session(
     assert not failed, follow_up
     assert follow_up["requested_by"] == follow_up["owner_id"] == ALICE
     assert follow_up["related_ids"] == [ticket["id"]]
+    # Future callers can already send both hidden arguments through the gateway.
+    _as(db_uri, agent, BOB)
+    _share(db_uri, project_id, LEVEL_EDIT)
+    failed, deliberate = await _call(
+        client,
+        agent,
+        "ticket_create",
+        title="Requested follow-up",
+        source_ticket_id=ticket["id"],
+        follow_up_for="caller",
+    )
+    assert not failed, deliberate
+    failed, deliberate = await _call(client, agent, "ticket_get", ticket_id=deliberate["id"])
+    assert not failed, deliberate
+    assert deliberate["requested_by"] == deliberate["owner_id"] == BOB
+    assert deliberate["related_ids"] == [ticket["id"]]
 
 
 async def test_ticket_events_rejects_oversized_cursor_before_numeric_guidance() -> None:
