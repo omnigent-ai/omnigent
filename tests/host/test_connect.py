@@ -13997,8 +13997,12 @@ async def test_connect_and_serve_proxy_socket(
         assert "proxysecret" not in caplog.text
 
 
+@pytest.mark.parametrize(("proxy_error", "budget_factor"), [(OSError, 1), (TimeoutError, 2)])
 async def test_connect_and_serve_dials_direct_when_proxy_fails(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    proxy_error: type[OSError],
+    budget_factor: int,
 ) -> None:
     """A proxy that cannot open the tunnel leaves the host on its old direct route."""
     from omnigent.host import connect as connect_mod
@@ -14015,7 +14019,7 @@ async def test_connect_and_serve_dials_direct_when_proxy_fails(
     monkeypatch.setattr(
         connect_mod,
         "open_proxy_connect_socket",
-        AsyncMock(side_effect=OSError("proxy refused CONNECT with status 403")),
+        AsyncMock(side_effect=proxy_error("proxy refused CONNECT with status 403")),
     )
 
     with pytest.raises(ConnectionError) as raised:
@@ -14024,6 +14028,8 @@ async def test_connect_and_serve_dials_direct_when_proxy_fails(
     assert raised.value is rejection
     assert connect.call_args.kwargs["sock"] is None
     assert "status 403" in caplog.text
+    # Only a proxy timeout earns the next attempt a longer budget.
+    assert host._open_timeout_s == connect_mod._INITIAL_CONNECT_OPEN_TIMEOUT_S * budget_factor
     assert "proxysecret" not in caplog.text
 
 

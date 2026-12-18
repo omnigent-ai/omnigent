@@ -1398,8 +1398,7 @@ async def _serve_tunnel_once(
                 proxy_url, tunnel_url, timeout=_PROXY_CONNECT_TIMEOUT_S
             )
         except OSError as exc:
-            # Tunnels dialed direct before they honored proxies; keep that
-            # route for a runner whose proxy cannot reach the server.
+            # Fall back to a direct dial when the proxy cannot reach the server.
             _logger.warning(
                 "CONNECT proxy failed (%s); connecting runner tunnel directly",
                 exc,

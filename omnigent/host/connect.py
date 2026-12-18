@@ -6686,8 +6686,10 @@ class HostProcess:
             try:
                 proxy_sock = await open_proxy_connect_socket(proxy_url, url, timeout=open_timeout)
             except OSError as exc:
-                # Tunnels dialed direct before they honored proxies; keep that
-                # route for a host whose proxy cannot reach the server.
+                if isinstance(exc, TimeoutError):
+                    # A slow proxy gets a longer budget on the next attempt.
+                    self._open_timeout_s = min(open_timeout * 2, _OPEN_TIMEOUT_CAP_S)
+                # Fall back to a direct dial when the proxy cannot reach the server.
                 _logger.warning("CONNECT proxy failed (%s); connecting to %s directly", exc, url)
         try:
             ws_cm = websockets.asyncio.client.connect(
