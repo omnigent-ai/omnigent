@@ -43,6 +43,7 @@ const input = new net.Socket({ fd: 3, readable: true, writable: false });
 const write = (message) => output.write(`${JSON.stringify(message)}\0`);
 const targetId = "A".repeat(32);
 let nextSession = 1;
+let pagesOpen = true;
 
 function reply(message) {
   const { id, method, params = {}, sessionId } = message;
@@ -52,7 +53,7 @@ function reply(message) {
       return write({ id, result: { product: "HeadlessChrome/999.0.0.0", protocolVersion: "1.3" } });
     case "Target.getTargets":
       // What headless Chrome shows when it opens its profile picker instead of a tab.
-      if (behaviour.noPageTarget) {
+      if (behaviour.noPageTarget || !pagesOpen) {
         return write({
           id,
           result: {
@@ -94,6 +95,13 @@ function reply(message) {
         method: "Target.detachedFromTarget",
         params: { sessionId: params.sessionId },
       });
+    case "Target.setDiscoverTargets":
+      return write({ id, result: {} });
+    case "Fake.closeAllPages":
+      // The user closed the sign-in window; Chrome on macOS keeps running.
+      pagesOpen = false;
+      write({ id, result: {} });
+      return write({ method: "Target.targetDestroyed", params: { targetId } });
     case "Fake.hang":
       return undefined;
     case "Fake.closePipe":

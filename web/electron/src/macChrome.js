@@ -53,15 +53,21 @@ class MacChromeError extends Error {
 }
 
 /** Chrome's command line, with `--user-data-dir` last so `parseUserDataDir` reads it exactly. */
-function chromeLaunchArgs({ profileDir, profileDirectory = DEFAULT_PROFILE_DIRECTORY }) {
+function chromeLaunchArgs({
+  profileDir,
+  profileDirectory = DEFAULT_PROFILE_DIRECTORY,
+  headedStartUrl = null,
+}) {
   if (!PROFILE_DIRECTORY_RE.test(profileDirectory)) {
     throw new MacChromeError(
       "unsafe_path",
       `Refusing Chrome profile directory ${profileDirectory}`,
     );
   }
+  // A headed run is the sign-in window: the display's own scale, opened on the start page.
+  const headed = typeof headedStartUrl === "string";
   return [
-    "--headless=new",
+    ...(headed ? [] : ["--headless=new"]),
     "--remote-debugging-pipe",
     "--no-first-run",
     "--no-default-browser-check",
@@ -69,9 +75,9 @@ function chromeLaunchArgs({ profileDir, profileDirectory = DEFAULT_PROFILE_DIREC
     // Each session streams its own tab; headless Chrome stops painting covered ones.
     "--disable-backgrounding-occluded-windows",
     `--window-size=${CHROME_WINDOW_SIZE}`,
-    `--force-device-scale-factor=${CHROME_DEVICE_SCALE_FACTOR}`,
+    ...(headed ? [] : [`--force-device-scale-factor=${CHROME_DEVICE_SCALE_FACTOR}`]),
     // A managed profile's New Tab page may belong to a forced extension that refuses DevTools.
-    "about:blank",
+    headed ? headedStartUrl : "about:blank",
     // Always named: with two profiles and none named, headless Chrome opens its profile picker, not a page.
     `--profile-directory=${profileDirectory}`,
     // Last, because ps parsing ends the value at the next " -" and the path may contain spaces.
@@ -320,6 +326,8 @@ class MacChrome extends EventEmitter {
     this.holds = 0;
     this.shuttingDown = null;
     this.launching = null;
+    this.headedStartUrl = null;
+    this.headed = false;
   }
 
   /** Resolve with the running Chrome's connection, launching it if needed. */
@@ -378,6 +386,7 @@ class MacChrome extends EventEmitter {
     return {
       state: this.state,
       pid: this.chrome?.pid ?? null,
+      headed: this.chrome ? this.headed : false,
       failures: this.failures,
       lastError: this.lastError?.message ?? null,
     };
@@ -407,6 +416,65 @@ class MacChrome extends EventEmitter {
     ensureSafeDirectory(this.userDataPath, this.paths.parts);
     writeJson(this.paths.meta, { ...readJson(this.paths.meta), profileDirectory: name });
     return name;
+  }
+
+  /**
+   * Relaunch Chrome in a window on the shared profile at `startUrl` (https), so the
+   * user can sign in, including with passkeys a headless Chrome can't show. When
+   * the window's last page closes, Chrome stops; the next `ensure()` is headless.
+   */
+  async signInHeaded(startUrl) {
+    let url;
+    try {
+      url = new URL(startUrl);
+    } catch {
+      url = null;
+    }
+    if (url?.protocol !== "https:") {
+      throw new MacChromeError("invalid_url", "A sign-in window opens an https page");
+    }
+    await this.stop("sign_in");
+    this.headedStartUrl = url.href;
+    let connection;
+    try {
+      connection = await this.ensure();
+    } finally {
+      // Only this launch is headed: a restart after a crash, or the next use, is headless.
+      this.headedStartUrl = null;
+    }
+    await connection.send("Target.setDiscoverTargets", { discover: true });
+    // Chrome on macOS keeps running after its last window closes.
+    connection.on("event", (method) => {
+      if (method !== "Target.targetDestroyed" || this.connection !== connection) return;
+      connection
+        .send("Target.getTargets")
+        .then(({ targetInfos = [] }) => {
+          if (this.connection !== connection) return;
+          if (!targetInfos.some((target) => target.type === "page")) {
+            this.log("Mac Chrome sign-in window closed");
+            this.stop("signed_in").catch(() => {});
+          }
+        })
+        .catch(() => {});
+    });
+    return connection;
+  }
+
+  /** Stop Chrome and delete the shared profile, signing it out of everything; the next `ensure()` starts fresh. */
+  async reset() {
+    await this.stop("reset");
+    const { profile, meta, parts } = this.paths;
+    // Never through a symlink: only the real directories this owner created may go.
+    let current = this.userDataPath;
+    for (const part of [...parts, "profile"]) {
+      current = path.join(current, part);
+      if (!fs.existsSync(current)) break;
+      if (!isRealDirectory(current)) {
+        throw new MacChromeError("unsafe_path", `Refusing to reset through ${current}`);
+      }
+    }
+    fs.rmSync(profile, { recursive: true, force: true });
+    fs.rmSync(meta, { force: true });
   }
 
   /** Stop Chrome; a later `ensure()` launches it again. */
@@ -470,6 +538,7 @@ class MacChrome extends EventEmitter {
         args: chromeLaunchArgs({
           profileDir: this.paths.profile,
           profileDirectory: this.profileDirectory(),
+          headedStartUrl: this.headedStartUrl,
         }),
         env: chromeEnvironment(this.userInfo()),
         logPath: this.paths.log,
@@ -505,6 +574,7 @@ class MacChrome extends EventEmitter {
       return;
     }
     this.launching = null;
+    this.headed = this.headedStartUrl !== null;
     this.chrome = handle;
     this.connection = connection;
     this.startedAt = this.now();

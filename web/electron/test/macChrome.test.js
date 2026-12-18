@@ -636,3 +636,67 @@ describe("macChrome — file safety", () => {
     assert.equal(fs.statSync(missing).mode & 0o777, 0o700);
   });
 });
+
+describe("macChrome — sign-in window and reset", () => {
+  it("relaunches headed on the start page, then headless once its last page closes", async () => {
+    const fake = fakeChrome();
+    const owner = makeOwner(fake);
+    await owner.ensure();
+    const connection = await owner.signInHeaded("https://accounts.google.com/");
+    const headed = fake.launches()[1].argv;
+    assert.ok(!headed.includes("--headless=new"));
+    assert.ok(!headed.some((arg) => arg.startsWith("--force-device-scale-factor")));
+    assert.ok(headed.includes("https://accounts.google.com/"));
+    assert.ok(!headed.includes("about:blank"));
+    assert.equal(owner.status().headed, true);
+
+    const stopped = once(owner, "stopped");
+    await connection.send("Fake.closeAllPages");
+    assert.deepEqual(await stopped, { reason: "signed_in" });
+    await owner.ensure();
+    const after = fake.launches()[2].argv;
+    assert.ok(after.includes("--headless=new"));
+    assert.ok(after.includes("about:blank"));
+    assert.equal(owner.status().headed, false);
+  });
+
+  it("opens only https sign-in pages", async () => {
+    const owner = makeOwner(fakeChrome());
+    for (const url of [
+      "http://example.com/",
+      "file:///etc/passwd",
+      "javascript:alert(1)",
+      "nope",
+    ]) {
+      // oxlint-disable-next-line no-await-in-loop -- one refusal per case
+      await assert.rejects(owner.signInHeaded(url), { reason: "invalid_url" }, url);
+    }
+  });
+
+  it("reset stops Chrome and deletes the shared profile", async () => {
+    const fake = fakeChrome();
+    const owner = makeOwner(fake);
+    await owner.ensure();
+    const { pid } = owner.status();
+    fs.mkdirSync(path.join(owner.paths.profile, "Default"));
+    fs.writeFileSync(path.join(owner.paths.profile, "Default", "Cookies"), "secret");
+    owner.recordProfileDirectory("Default");
+    await owner.reset();
+    assert.equal(await untilGone(pid), true);
+    assert.equal(fs.existsSync(owner.paths.profile), false);
+    assert.equal(fs.existsSync(owner.paths.meta), false);
+    await owner.ensure();
+    assert.equal(fs.existsSync(path.join(owner.paths.profile, "Default", "Cookies")), false);
+  });
+
+  it("reset refuses a profile reached through a symlink, deleting nothing", async () => {
+    const fake = fakeChrome();
+    const owner = makeOwner(fake);
+    const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), "mac-chrome-reset-"));
+    fs.writeFileSync(path.join(elsewhere, "keep"), "x");
+    fs.mkdirSync(owner.paths.root, { recursive: true });
+    fs.symlinkSync(elsewhere, owner.paths.profile);
+    await assert.rejects(owner.reset(), { reason: "unsafe_path" });
+    assert.equal(fs.readFileSync(path.join(elsewhere, "keep"), "utf8"), "x");
+  });
+});
