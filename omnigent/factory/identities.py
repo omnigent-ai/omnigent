@@ -655,6 +655,16 @@ def get_identity(
     )
 
 
+def _canonical_agent_choice(agent_id: object) -> object:
+    """A supplied agent id in the spelling persistence stores, so every comparison sees one id.
+
+    An id that does not parse is left as it is: the agent lookup then refuses it.
+    """
+    if isinstance(agent_id, str):
+        return parse_id(agent_id) or agent_id
+    return agent_id
+
+
 def _refuse_automatic_copy(
     factory: FactoryRuntime,
     project: Project,
@@ -709,6 +719,7 @@ def create_identity(
     _require_level(caller, LEVEL_MANAGE, "Adding an identity")
     factory.require_coordination(caller.source_session_id, "Adding identities")
     agent_id, session_overrides = identity_agent_input(agent_id, session_overrides)
+    agent_id = _canonical_agent_choice(agent_id)
     agents = _RoleAgents(factory, caller.project, launch_request)
     if _owner_in_person(caller):
         agents.validate(name, agent_id, session_overrides)
@@ -804,6 +815,7 @@ def update_identity(
                 key: value for key, value in session_overrides.items() if key != "agent_id"
             }
     agent_id, session_overrides = identity_agent_input(agent_id, session_overrides)
+    agent_id = _canonical_agent_choice(agent_id)
     if agent_id is None and _owner_in_person(caller):
         # "Project default" returns the role to its own copy of the default —
         # the copy creation mints, re-minted here if the role's was released —

@@ -7727,6 +7727,20 @@ async def test_an_automatic_copy_cannot_be_chosen_explicitly(
     assert refused_other.status_code == 400, refused_other.text
     assert identities.get_identity(project_id, pm).agent_id == claude_copy
 
+    # Equivalent spellings of a copy's id name the same copy, so they meet the same refusal.
+    dashed = lambda value: f"{value[:8]}-{value[8:12]}-{value[12:16]}-{value[16:20]}-{value[20:]}"  # noqa: E731
+    for copy in (codex_copy, other_copy):
+        for spelling in (copy.upper(), dashed(copy), f"ag_{copy}"):
+            spelled = await client.patch(
+                f"/v1/projects/{project_id}/identities/{pm}",
+                json={"agent_id": spelling},
+                headers=HEADERS,
+            )
+            assert spelled.status_code == 400, (spelling, spelled.text)
+            assert spelled.json()["error"]["code"] == "invalid_input", spelled.text
+            assert "automatic copy" in spelled.json()["error"]["message"], spelled.text
+    assert identities.get_identity(project_id, pm).agent_id == claude_copy
+
     # The role keeps its current agent, and its next start runs that copy.
     kept = await client.patch(
         f"/v1/projects/{project_id}/identities/{pm}",
@@ -7955,13 +7969,14 @@ async def test_an_edited_copy_is_what_the_views_judge_and_start_runs(
     assert role["effective_harness"] == "codex-native", role
     assert "read-only" in role["available_permission_modes"]
     assert "plan" not in role["available_permission_modes"]
-    # Outcome 2: the placement names the edited copy as the role's own agent.
+    # Outcome 2: the placement names the role's native default, as an unset role is.
     placement = await client.get(
         f"/v1/projects/{project_id}/factory/identities/{pm}/placement", headers=HEADERS
     )
     assert placement.status_code == 200, placement.text
-    assert placement.json()["agent_name"] == CLAUDE_NATIVE_AGENT_NAME
-    assert "(server default)" not in placement.json()["agent_name"]
+    # The copy is named as the unset role it inherits, as before roles had copies; the
+    # views and the edit judge the copy itself, which is outcomes 1 and 3.
+    assert placement.json()["agent_name"] == f"{CLAUDE_NATIVE_AGENT_NAME} (server default)"
     # Outcome 3: the Codex mode is accepted by the permission edit.
     saved = await client.patch(
         f"/v1/projects/{project_id}/identities/{pm}",
@@ -7981,3 +7996,45 @@ async def test_an_edited_copy_is_what_the_views_judge_and_start_runs(
     assert restarted.status_code == 200, restarted.text
     session = store.get_conversation(restarted.json()["session_id"])
     assert (session.host_id, session.agent_id) == (host, copy_id)
+
+
+async def test_an_automatic_copy_is_named_as_the_unset_role_it_inherits(
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A role's placement label reads the same to the owner and to a Manager before its first
+    start and after it claims its automatic copy: the copy is named as the unset role it
+    inherits from, the host's default, as before roles had copies."""
+    from omnigent.factory.identity_store import identity_key
+
+    client = client_for("factory")
+    app = client._transport.app
+    project_id, pm = await _project_without_agents(client, db_uri)
+    _online_host(app, monkeypatch)
+    _share(db_uri, project_id, LEVEL_MANAGE)
+
+    async def labels() -> tuple[dict[str, Any], dict[str, Any]]:
+        url = f"/v1/projects/{project_id}/factory/identities/{pm}/placement"
+        owner = await client.get(url, headers=HEADERS)
+        manager = await client.get(url, headers=AS_BOB)
+        assert owner.status_code == 200 and manager.status_code == 200, (owner.text, manager.text)
+        return (
+            {"agent_name": owner.json()["agent_name"], "unavailable": owner.json()["unavailable"]},
+            {
+                "agent_name": manager.json()["agent_name"],
+                "unavailable": manager.json()["unavailable"],
+            },
+        )
+
+    before = await labels()
+    assert before[0]["agent_name"] == f"{CLAUDE_NATIVE_AGENT_NAME} (server default)"
+    started = await _start(client, project_id, pm)
+    assert started.status_code == 200, started.text
+    copy_id = _native_copy_id(project_id, pm, CLAUDE_NATIVE_AGENT_NAME)
+    stored = SqlAlchemyProjectIdentityStore(db_uri).get_identity(
+        project_id, identity_key(pm) or pm
+    )
+    assert stored is not None and stored.agent_id == copy_id
+    assert await app.state.factory.conversation_store.delete_conversation(
+        started.json()["session_id"]
+    )
+    assert await labels() == before

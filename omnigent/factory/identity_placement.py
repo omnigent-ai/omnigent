@@ -194,6 +194,26 @@ class PlacementChoices:
         agent = self._agent(agent_id) if agent_id else self.project_agent
         return agent_id, agent, explicit is not None
 
+    def _shown_agent(
+        self,
+        identity_id: str,
+        stored: str | None,
+        agent_id: str | None,
+        agent: Agent | None,
+        is_role_agent: bool,
+    ) -> tuple[str | None, Agent | None, bool]:
+        """The agent the view names. An automatic copy is named as the unset role it inherits,
+        the host's native default, as before a role had a copy; it is still judged by *agent*.
+        """
+        _, automatic = split_agent_reference(self.project, identity_id, stored)
+        if (
+            automatic is not None
+            and not self.project.config.get("agent_id")
+            and self.project_agent
+        ):
+            return None, self.project_agent, False
+        return agent_id, agent, is_role_agent
+
     def _agent(self, agent_id: str | None) -> Agent | None:
         if not agent_id:
             return None
@@ -245,12 +265,18 @@ class PlacementChoices:
         agent_id, agent, is_role_agent = self._effective_agent(
             self.identity.id, self.identity.agent_id
         )
-        label = "The role's agent" if is_role_agent else "The project's agent"
+        # Named as an unset role is, which is how it read before a role had its own copy.
+        shown_id, shown, shown_is_role = self._shown_agent(
+            self.identity.id, self.identity.agent_id, agent_id, agent, is_role_agent
+        )
+        label = "The role's agent" if shown_is_role else "The project's agent"
         if agent is None or not usable_by_identities(agent, self.project):
             unavailable["agent"] = "The owner's agent is unavailable. Ask the owner to change it."
-        elif agent.operator_authored or agent.created_by == self.caller.user_id:
-            label = agent.name
-        if not agent_id and agent is not None:
+        elif shown is not None and (
+            shown.operator_authored or shown.created_by == self.caller.user_id
+        ):
+            label = shown.name
+        if not shown_id and shown is not None:
             label = f"{label} (server default)"
         if agent is not None and usable_by_identities(agent, self.project):
             try:
