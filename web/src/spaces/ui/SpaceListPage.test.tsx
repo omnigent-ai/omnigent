@@ -1,4 +1,4 @@
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -6,7 +6,9 @@ import {
   deleteSpace,
   discardUnbuiltSpace,
   getSpace,
+  getSpaceSession,
   getSpaceShelf,
+  linkSpaceToSession,
   listSharedSpaces,
   listSpaces,
   pinSpace,
@@ -31,7 +33,9 @@ vi.mock("@/spaces/api/spaceApi", async (importOriginal) => ({
   deleteSpace: vi.fn(),
   discardUnbuiltSpace: vi.fn(),
   getSpace: vi.fn(),
+  getSpaceSession: vi.fn(),
   getSpaceShelf: vi.fn(),
+  linkSpaceToSession: vi.fn(),
   pinSpace: vi.fn(),
 }));
 // The template thumbnails run real spaces; their frame has its own tests.
@@ -93,12 +97,22 @@ describe("Space page", () => {
     expect(screen.queryByRole("menuitem", { name: "Delete space" })).toBeNull();
     fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
 
-    fireEvent.click(within(yours).getByRole("button", { name: "Open Launch board" }));
-    expect(screen.getByLabelText("location")).toHaveTextContent("/space/board");
-    // Opened from inside Omnigent, whatever key the host's router gives the entry.
-    expect(screen.getByLabelText("location")).toHaveAttribute(
-      "data-state",
-      JSON.stringify({ inApp: true }),
+    // The list stays while the space's session is looked up, then that session opens with the
+    // space full screen, without the space's own page covering the screen first.
+    let answer: (sessionId: string) => void = () => {};
+    vi.mocked(getSpaceSession).mockReturnValue(
+      new Promise<string>((resolve) => (answer = resolve)),
+    );
+    vi.mocked(linkSpaceToSession).mockResolvedValue([]);
+    const open = within(yours).getByRole("button", { name: "Open Launch board" });
+    fireEvent.click(open);
+    await waitFor(() => expect(getSpaceSession).toHaveBeenCalledWith("board"));
+    expect(screen.getByLabelText("location")).toHaveTextContent(/^\/space$/);
+    expect(open).toHaveAttribute("aria-busy", "true");
+    expect(screen.getByTestId("space-row-opening")).toBeInTheDocument();
+    act(() => answer("session-board"));
+    await waitFor(() =>
+      expect(screen.getByLabelText("location")).toHaveTextContent("/c/session-board?space=board"),
     );
   });
 

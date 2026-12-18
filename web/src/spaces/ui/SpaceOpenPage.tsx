@@ -16,15 +16,10 @@ import {
   spaceOpensFullScreen,
   withSpaceFullScreen,
 } from "@/lib/spaceRailTabs";
-import type { Space } from "@/spaces/api/spaceApi";
-import {
-  knownSpaceSession,
-  openSpaceAtKnownSession,
-  openSpaceFullScreen,
-} from "@/spaces/host/spaceSession";
+import { startSpaceOpen } from "./openSpace";
 import { SpaceUnavailable } from "./SpaceUnavailable";
 import { appPathFromUrl, spaceOpenIsInApp } from "./spaceNavigation";
-import { sessionSpacesKey, spaceContentQuery, useLinkedSpacesSync, useSpace } from "./spaceQueries";
+import { useLinkedSpacesSync, useSpace } from "./spaceQueries";
 
 export function SpaceOpenPage() {
   const { spaceId = "" } = useParams<{ spaceId: string }>();
@@ -69,41 +64,27 @@ export function SpaceOpenPage() {
   useEffect(() => {
     if (failed) endSpaceOpening(spaceId);
   }, [failed, spaceId]);
-  // The content loads while the viewer's session is looked up, so its frame finds it there.
-  useEffect(() => {
-    if (data?.published_revision) {
-      void queryClient.prefetchQuery(spaceContentQuery(data, data.published_revision));
-    }
-  }, [data, queryClient]);
   useEffect(() => {
     if (data === undefined) return undefined;
     let cancelled = false;
     setOpenError(undefined);
-    const open = (url: string) => {
-      if (!cancelled) go(url);
-    };
-    // The session this tab last opened the space beside: when it still exists and still shows
-    // the space, the page goes there at once, and the server is asked afterwards.
-    const known = data.permissions.publish ? knownSpaceSession(spaceId) : null;
-    const shownThere =
-      known !== null &&
-      (loadedRowsRef.current ?? []).some((row) => row.id === known) &&
-      (queryClient.getQueryData<Space[]>(sessionSpacesKey(known)) ?? []).some(
-        (shown) => shown.id === spaceId,
-      );
-    if (known !== null && shownThere) {
-      // No cleanup: this page unmounts once the session opens, and that must not cancel the call.
-      // The call itself checks whether the viewer has moved on before it opens the current session.
-      void openSpaceAtKnownSession(data, known, open, { fullScreen });
-      return undefined;
-    }
-    openSpaceFullScreen(data, open, { fullScreen }).catch((failure: unknown) => {
+    const { atKnownSession, done } = startSpaceOpen(
+      data,
+      (url) => {
+        if (!cancelled) go(url);
+      },
+      { fullScreen, loadedRows: loadedRowsRef.current, queryClient },
+    );
+    // No cleanup at a known session: this page unmounts once the session opens, and that must
+    // not cancel the call. The call itself checks whether the viewer has moved on.
+    if (atKnownSession) return undefined;
+    done.catch((failure: unknown) => {
       if (!cancelled) setOpenError(failure);
     });
     return () => {
       cancelled = true;
     };
-  }, [data, go, fullScreen, spaceId, attempt, queryClient]);
+  }, [data, go, fullScreen, attempt, queryClient]);
 
   if (error === undefined) {
     return (

@@ -19,16 +19,22 @@ import {
   resetSpaceRailRequests,
   setFullScreenSpace,
 } from "@/lib/spaceRailTabs";
-import { getSpaceSession, getSpaceShelf, linkSpaceToSession } from "@/spaces/api/spaceApi";
+import {
+  getSpace,
+  getSpaceSession,
+  getSpaceShelf,
+  linkSpaceToSession,
+} from "@/spaces/api/spaceApi";
 import { openSpaceInSession } from "@/spaces/host/spaceSession";
 import { PINNED_SPACES_COLLAPSED_STORAGE_KEY, SpaceSidebarNav } from "./SpaceSidebarNav";
 import { SPACE_SHELF_KEY, spaceSessionKey, useShowSpaceInSession } from "./spaceQueries";
-import { renderWithSpaces, SPACES_INFO } from "./testUtils";
+import { renderWithSpaces, SPACES_INFO, spaceFixture } from "./testUtils";
 import { useChatStore } from "@/store/chatStore";
 import type * as SpaceApiModule from "@/spaces/api/spaceApi";
 
 vi.mock("@/spaces/api/spaceApi", async (importOriginal) => ({
   ...(await importOriginal<typeof SpaceApiModule>()),
+  getSpace: vi.fn(),
   getSpaceShelf: vi.fn(),
   getSpaceSession: vi.fn(),
   linkSpaceToSession: vi.fn(),
@@ -45,7 +51,7 @@ afterEach(() => {
 });
 
 describe("Space in the sidebar", () => {
-  it("lists the viewer's pinned spaces under Space, each opening full screen with the sidebar kept", async () => {
+  it("lists the viewer's pinned spaces under Space, each opening beside its session from where it is", async () => {
     vi.mocked(getSpaceShelf).mockResolvedValue({
       pinned: [
         { id: "board", name: "Launch board" },
@@ -53,15 +59,65 @@ describe("Space in the sidebar", () => {
       ],
       hasOwned: true,
     });
+    vi.mocked(getSpace).mockResolvedValue(spaceFixture({ id: "kpi", name: "KPI story" }));
+    let answer: (sessionId: string) => void = () => {};
+    vi.mocked(getSpaceSession).mockImplementation(async (spaceId) =>
+      spaceId === "kpi" ? new Promise<string>((resolve) => (answer = resolve)) : null,
+    );
+    vi.mocked(linkSpaceToSession).mockResolvedValue([]);
     const onNavigate = vi.fn();
-    renderWithSpaces(<SpaceSidebarNav active={false} onNavigate={onNavigate} />);
+    renderWithSpaces(<SpaceSidebarNav active={false} onNavigate={onNavigate} />, {
+      path: "/c/another",
+    });
 
     expect(screen.getByRole("link", { name: "Spaces" })).toHaveAttribute("href", "/space");
     const pinned = await screen.findByRole("list", { name: "Pinned spaces" });
-    fireEvent.click(within(pinned).getByRole("link", { name: "KPI story" }));
+    const kpi = within(pinned).getByRole("link", { name: "KPI story" });
+    // A link still, for a new tab.
+    expect(kpi).toHaveAttribute("href", "/space/kpi");
+    fireEvent.click(kpi);
     expect(onNavigate).toHaveBeenCalled();
     const location = screen.getByLabelText("location");
-    expect(location).toHaveTextContent("/space/kpi");
+    // The page stays while the space's session is looked up; the row shows the wait.
+    await waitFor(() => expect(getSpaceSession).toHaveBeenCalledWith("kpi"));
+    expect(location).toHaveTextContent(/^\/c\/another$/);
+    expect(kpi).toHaveAttribute("aria-busy", "true");
+    expect(
+      within(kpi.closest("li") as HTMLElement).getByTestId("pinned-space-opening"),
+    ).toBeVisible();
+
+    // Then its session opens, the space full screen there by default.
+    act(() => answer("session-kpi"));
+    await waitFor(() => expect(location).toHaveTextContent("/c/session-kpi?space=kpi"));
+    expect(linkSpaceToSession).toHaveBeenCalledWith("kpi", "session-kpi", true, {});
+    await waitFor(() => expect(kpi).not.toHaveAttribute("aria-busy"));
+    expect(screen.queryByTestId("pinned-space-opening")).toBeNull();
+  });
+
+  it("leaves a pinned space's link to a click for a new tab", async () => {
+    vi.mocked(getSpaceShelf).mockResolvedValue({
+      pinned: [{ id: "kpi", name: "KPI story" }],
+      hasOwned: true,
+    });
+    renderWithSpaces(<SpaceSidebarNav active={false} />, { path: "/c/another" });
+    const pinned = await screen.findByRole("list", { name: "Pinned spaces" });
+    fireEvent.click(within(pinned).getByRole("link", { name: "KPI story" }), { metaKey: true });
+    expect(getSpace).not.toHaveBeenCalled();
+    expect(getSpaceSession).not.toHaveBeenCalledWith("kpi");
+  });
+
+  it("shows a pinned space's own page when it can't be opened", async () => {
+    vi.mocked(getSpaceShelf).mockResolvedValue({
+      pinned: [{ id: "kpi", name: "KPI story" }],
+      hasOwned: true,
+    });
+    vi.mocked(getSpace).mockRejectedValue(new Error("gone"));
+    renderWithSpaces(<SpaceSidebarNav active={false} />, { path: "/c/another" });
+    const pinned = await screen.findByRole("list", { name: "Pinned spaces" });
+    fireEvent.click(within(pinned).getByRole("link", { name: "KPI story" }));
+    // That page says why and offers Retry.
+    const location = screen.getByLabelText("location");
+    await waitFor(() => expect(location).toHaveTextContent(/^\/space\/kpi$/));
     expect(location).toHaveAttribute("data-state", JSON.stringify({ inApp: true }));
   });
 
@@ -92,6 +148,8 @@ describe("Space in the sidebar", () => {
         );
       }
       vi.mocked(getSpaceShelf).mockResolvedValue({ pinned: pins, hasOwned: true });
+      // A click that can't open the space shows the space's own page, which makes its row current.
+      vi.mocked(getSpace).mockRejectedValue(new Error("unavailable"));
     });
     afterEach(() => vi.restoreAllMocks());
 
