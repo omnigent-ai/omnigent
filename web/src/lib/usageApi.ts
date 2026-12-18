@@ -180,6 +180,8 @@ export async function createCostAlert(thresholdUsd: number, period: string): Pro
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ threshold_usd: thresholdUsd, period }),
+    // A replayed create could add a duplicate alert, so it fails visibly.
+    retryRateLimited: false,
   });
   if (!res.ok) throw new Error(`Create alert failed: ${res.status}`);
   const wire: CostAlertWire = await res.json();
@@ -193,7 +195,11 @@ export async function createCostAlert(thresholdUsd: number, period: string): Pro
 }
 
 export async function deleteCostAlert(alertId: string): Promise<void> {
-  const res = await authenticatedFetch(`/v1/usage/alerts/${alertId}`, { method: "DELETE" });
+  const res = await authenticatedFetch(`/v1/usage/alerts/${alertId}`, {
+    method: "DELETE",
+    // A replayed delete targets the same removal, like project deletes.
+    retryRateLimited: true,
+  });
   if (!res.ok) throw new Error(`Delete alert failed: ${res.status}`);
 }
 
@@ -205,6 +211,13 @@ export async function updateCostAlert(
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(updates),
+    // Enable/disable replace one state like scheduled-task state: they retry,
+    // and a newer toggle supersedes a refused one still retrying. A threshold
+    // edit (alone or together with a toggle) sets no single superseded key,
+    // so it fails visibly instead.
+    ...(updates.threshold_usd === undefined
+      ? { retryRateLimited: true, replaces: `cost-alert:${alertId}:enabled` }
+      : { retryRateLimited: false }),
   });
   if (!res.ok) throw new Error(`Update alert failed: ${res.status}`);
   const wire: CostAlertWire = await res.json();
