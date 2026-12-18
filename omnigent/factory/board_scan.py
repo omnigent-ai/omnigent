@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import time
 import uuid
 from collections import Counter
@@ -24,7 +25,7 @@ from omnigent.factory.assignees import Roles, project_roles
 from omnigent.factory.background import background_scope
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.runtime import FactoryRuntime
-from omnigent.factory.stages import project_stages, review_stage
+from omnigent.factory.stages import project_stages
 from omnigent.factory.stall import (
     UNTIMED_WAIT_QUIET_SECONDS,
     agent_label,
@@ -38,6 +39,7 @@ from omnigent.factory.stall import (
     stall_watched,
     system_event,
     untimed_wait_watched,
+    without_holds,
 )
 from omnigent.factory.ticket_outputs import linked_pull_requests
 from omnigent.factory.ticket_store import EventActor, PendingNotification, ScanEvent, Ticket
@@ -54,7 +56,7 @@ MERGE_CHECKS_PER_TICK = 10
 MERGE_REREAD_SECONDS = 300.0
 #: How long one tick waits for GitHub before moving on.
 MERGE_READ_DEADLINE_S = 10.0
-#: Only merges this recent wake a role, so old merges don't wake every review ticket.
+#: Only merges this recent wake a role, so old merges don't wake every active ticket.
 MERGED_RECENT_SECONDS = 24 * 3600
 SYSTEM_MESSAGE_PREFIX = (
     "Automatic board check: the board stall scanner wrote this message. "
@@ -117,6 +119,14 @@ def wait_origin(events: list[ScanEvent], raw: str) -> ScanEvent | None:
     return origin
 
 
+def positive_seconds(value: object, default: float) -> float:
+    """*value* as a positive finite number of seconds, or *default*."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return default
+    seconds = float(value)
+    return seconds if math.isfinite(seconds) and seconds > 0 else default
+
+
 class BoardScan:
     def __init__(
         self,
@@ -130,9 +140,11 @@ class BoardScan:
         monotonic: Callable[[], float] = time.monotonic,
         github_transport: httpx.AsyncBaseTransport | None = None,
         github_credential: Callable[[str | None], Awaitable[tuple[str, str | None]]] | None = None,
+        scan_interval: Callable[[], float] | None = None,
     ) -> None:
         self._runtime = runtime
         self._owner_scope = owner_scope
+        self._scan_interval = scan_interval
         self._digest_writes = digest_writes
         self._router = router
         self._enabled = enabled
@@ -151,8 +163,18 @@ class BoardScan:
         self._merge_read: LRUCache[tuple[str, str], tuple[float, dict[str, Any] | None]] = (
             LRUCache(4096)
         )
-        # Each project's own rotation through its review tickets.
+        # Each project's own rotation through its active tickets.
         self._merge_cursor: dict[tuple[int, str], str | None] = {}
+
+    async def _seconds_between_scans(self) -> float:
+        """Read the scan interval off the event loop; a failed read keeps ``SCAN_SECONDS``."""
+        if self._scan_interval is None:
+            return SCAN_SECONDS
+        try:
+            return positive_seconds(await asyncio.to_thread(self._scan_interval), SCAN_SECONDS)
+        except Exception:
+            _logger.warning("Could not read the Factory board scan interval", exc_info=True)
+            return SCAN_SECONDS
 
     def _open(self) -> bool:
         return self._enabled() and self._runtime.background_enabled() and self._digest_writes()
@@ -161,7 +183,7 @@ class BoardScan:
         """Use the notification election, or take a separate lease for sharded ticks."""
         if not await asyncio.to_thread(self._open) or self._monotonic() < self._next_at:
             return
-        self._next_at = self._monotonic() + SCAN_SECONDS
+        self._next_at = self._monotonic() + await self._seconds_between_scans()
         deadline = self._monotonic() + 90
         try:
             if leased:
@@ -235,13 +257,6 @@ class BoardScan:
             active_attempted = router_loaded = follow_up_loaded = False
             router_session = follow_up_router = None
             resume_after = after
-            # Merge reminders go only to tickets in the project's review stage.
-            review_at = review_stage(configured, stage_list)
-            review = (
-                {review_at.id: review_at.name}
-                if review_at is not None and not review_at.is_complete
-                else {}
-            )
             for page_index in range(6):
                 finished = page_index == 0
                 if not finished and (not scan_stages or attempts >= 10):
@@ -558,10 +573,10 @@ class BoardScan:
             if attempts >= 10 and active_attempted:
                 after = resume_after
                 self._cycles[(workspace, project_id)] = (after, ceiling)
-            if attempts < 10 and review:
+            if attempts < 10 and scan_stages:
                 # Merge reminders share the tick's ten-write budget with stall reminders.
                 attempts += await self._merge_wakes(
-                    workspace, project, review, roles, 10 - attempts, deadline
+                    workspace, project, scan_stages, roles, 10 - attempts, deadline
                 )
             if (
                 after is not None
@@ -589,14 +604,14 @@ class BoardScan:
         self,
         workspace: int,
         project: Project,
-        review: dict[str, str],
+        active: dict[str, str],
         roles: Roles,
         writes: int,
         deadline: float,
     ) -> int:
-        """Remind review tickets' roles once about a newly merged linked PR.
+        """Remind each active ticket's role once about a newly merged linked PR.
 
-        Each tick reads one page of review tickets after its own cursor, at most
+        Each tick reads one page of tickets in the *active* stages after its own cursor, at most
         :data:`MERGE_CHECKS_PER_TICK` of their link lists and as many PR states, in one
         batch as the project owner's GitHub account, and writes at most *writes*
         reminders. It returns how many it wrote, and never moves or completes a ticket.
@@ -613,14 +628,14 @@ class BoardScan:
         page = await asyncio.to_thread(
             self._runtime.tickets.scan_ticket_page,
             project.id,
-            list(review),
+            list(active),
             after=self._merge_cursor.get(scope),
         )
         self._merge_cursor[scope] = page.next_cursor
         link_ids = [
             ticket.id
             for ticket in page.items
-            if needs_link(ticket.labels, ticket.stage_id, review)
+            if needs_link(without_holds(ticket.labels), ticket.stage_id, active)
         ]
         linked = (
             await asyncio.to_thread(
@@ -635,9 +650,9 @@ class BoardScan:
             if assignee_role(ticket.labels) not in roles.retired
             and (
                 stall_watched(
-                    ticket.labels,
+                    without_holds(ticket.labels),
                     ticket.stage_id,
-                    review,
+                    active,
                     roles.names,
                     linked=ticket.id in linked,
                 )
@@ -774,9 +789,9 @@ class BoardScan:
                     event_id=event_id,
                     actor=EventActor(user_id=project.user_id, agent_id=SYSTEM_ACTOR),
                     text=SYSTEM_MESSAGE_PREFIX
-                    + f'T-{ticket.number} "{ticket.title[:80]}": PR {url} merged. '
-                    "Before closing, confirm its merged head matches this ticket's approved "
-                    "SHA and that nothing else on the ticket is still open.",
+                    + f'T-{ticket.number} "{ticket.title[:80]}": linked PR {url} merged. '
+                    "Verify it delivers this ticket's approved change, then finish any duties "
+                    "still open on the ticket. This reminder doesn't move or accept the ticket.",
                     recipient=target.id,
                 )
                 written += saved
@@ -797,7 +812,7 @@ class BoardScan:
         return written
 
     def _recent(self, merged_at: object) -> bool:
-        """A merge from the last day, so old merges don't wake every review ticket at once."""
+        """A merge from the last day, so old merges don't wake every active ticket at once."""
         if not isinstance(merged_at, str):
             return False
         try:

@@ -38,10 +38,12 @@ from omnigent.db.utils import get_or_create_engine, make_named_managed_session_m
 from omnigent.entities import Agent, Conversation, Project, ScheduledTask
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.agent_rules import (
+    agent_owner,
     find_agent,
     require_agent_keeps_approval,
-    resolved_agent_id,
+    resolved_agent,
 )
+from omnigent.factory.background import OwnedProjects, ProjectFilter, ProjectOwnership
 from omnigent.factory.identity_store import (
     LEAD_IDENTITY_UUID,
     ROUTER_SETTING,
@@ -176,6 +178,23 @@ class IdentitySessionLive(OmnigentError):
         self.session_id = session_id
 
 
+_PARENT_PROJECT_OWNERS: contextvars.ContextVar[dict[str, str | None] | None] = (
+    contextvars.ContextVar("factory_parent_project_owners", default=None)
+)
+
+
+@contextmanager
+def capture_parent_project(request: Request) -> Iterator[None]:
+    """Reuse the active project checked for a collaborator during parent authorization."""
+    owners: dict[str, str | None] = {}
+    token = _PARENT_PROJECT_OWNERS.set(owners)
+    try:
+        yield
+    finally:
+        _PARENT_PROJECT_OWNERS.reset(token)
+    request.state.parent_project_owners = owners
+
+
 _TICKET_WRITE_CHANGES: contextvars.ContextVar[list[TicketActivityChange] | None] = (
     contextvars.ContextVar("factory_ticket_write_changes", default=None)
 )
@@ -202,6 +221,9 @@ class TicketActivityChange:
 
     :param events: The events the write recorded, when its writer has them. The
         project plane plans these right after commit; other listeners ignore them.
+    :param push_only: Whether only the write's push delivers it. No ticket listener sees
+        such a change and it records no automation occurrence, so a write that moves many
+        tickets at once (a stage edit) adds no per-ticket automation matching.
     """
 
     workspace_id: int
@@ -209,6 +231,7 @@ class TicketActivityChange:
     ticket_id: str
     position: int
     events: tuple[TicketEvent, ...] = ()
+    push_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -370,7 +393,7 @@ class FactoryRuntime:
             Callable[[str | None, str | None, str, str], Awaitable[ManagerPlacement | None]] | None
         ) = None
         self.slack_manager_create_session: (
-            Callable[[ScheduledTask, dict[str, str]], PreparedManagerSession] | None
+            Callable[[ScheduledTask, Project], PreparedManagerSession] | None
         ) = None
         # Terminates the sandbox under a watcher's own automation host; refuses any other host.
         self.slack_manager_teardown: Callable[[ScheduledTask], None] | None = None
@@ -390,12 +413,14 @@ class FactoryRuntime:
         )
         self.agent_store = agent_store
         self.agent_cache = agent_cache
+        self.identity_spec_failures: dict[tuple[int, str], tuple[int, str]] = {}
         self.artifact_store = artifact_store
         self.file_store = file_store
         self.comment_store = comment_store
         self._enabled_for = enabled_for
         self._may_be_enabled = may_be_enabled
         self._background_enabled = background_enabled
+        self.project_ownership = ProjectOwnership()
         self._access_provider = access_provider
         self._sessions = conversation_store
         self._session_owner = session_owner
@@ -1076,6 +1101,26 @@ class FactoryRuntime:
             except Exception:
                 _logger.exception("A Factory ticket listener failed")
 
+    def ticket_events_pushed(self, event: TicketEvent, events: Sequence[TicketEvent]) -> None:
+        """Hand a ticket write's *events* to the write's push only.
+
+        Unlike :meth:`ticket_events_written`, no ticket listener is told and no automation
+        occurrence is recorded; outside a collecting write this does nothing.
+        """
+        collected = _TICKET_WRITE_CHANGES.get()
+        if collected is None or not events:
+            return
+        collected.append(
+            TicketActivityChange(
+                current_workspace_id(),
+                event.project_id,
+                event.ticket_id,
+                event.position,
+                tuple(events),
+                push_only=True,
+            )
+        )
+
     @staticmethod
     def _has_eligible_hooks(callbacks: list[_SessionCallback[_EventT]]) -> bool:
         return any(registration.is_eligible() for registration in tuple(callbacks))
@@ -1481,14 +1526,13 @@ class FactoryRuntime:
         )
         fields = identity_create_fields(launch_settings, explicit=explicit)
         fields["labels"] = identity_launch_labels(launch_settings)
-        agent_id = None
+        agent = None
         if "agent_id" not in explicit:
-            agent_id = resolved_agent_id(self, project, identity.agent_id)
-            if agent_id is not None:
-                fields["agent_id"] = agent_id
-        if agent_id is None and "agent_id" not in explicit:
-            agent_id = project.config.get("agent_id")
-        agent = find_agent(self, agent_id) if isinstance(agent_id, str) else None
+            agent = resolved_agent(self, project, identity.agent_id)
+            if agent is not None:
+                fields["agent_id"] = agent.id
+            elif isinstance(project_agent := project.config.get("agent_id"), str):
+                agent = find_agent(self, project_agent)
         return IdentityStart(identity.id, fields, identity.active_session_id), agent
 
     def _sharing_on_for(self, user_id: str | None) -> TypeGuard[str]:
@@ -1533,11 +1577,14 @@ class FactoryRuntime:
         ``MAX_LEVELS_BATCH`` per provider call. Levels other than READ, EDIT and
         MANAGE are dropped.
         """
-        asked = list(self._session_projects(user_id, sessions))
-        if not asked or user_id is None:
+        projects = self._session_projects(user_id, sessions)
+        if not projects or user_id is None:
             return {}
+        owners = _PARENT_PROJECT_OWNERS.get()
+        if owners is not None:
+            owners.update((project.id, project.user_id) for project in projects.values())
         levels: dict[str, int] = {}
-        for chunk in batched(asked, MAX_LEVELS_BATCH):
+        for chunk in batched(projects, MAX_LEVELS_BATCH):
             answer = self._access_provider.session_levels(user_id, chunk)
             levels.update(
                 (session_id, answer[session_id])
@@ -1905,8 +1952,8 @@ class FactoryRuntime:
             self._stop_beta_hooks = hooks.register(self)
 
     def prepare_project_deletion(self, project: Project) -> bool:
-        """Drain files, folders and file comments while the project still exists so
-        incomplete cleanup can retry."""
+        """Drain files, folders and file comments while the project still
+        exists so incomplete cleanup can retry."""
         if not self.tables_ready() or FACTORY_CONFIG_KEY not in project.config:
             return True
         if self.tickets.count_project_tickets(project.id, limit=1):
@@ -1914,6 +1961,33 @@ class FactoryRuntime:
         if not self._delete_project_files(project.id):
             return False
         return self._delete_project_file_review(project.id)
+
+    def detach_deleted_project_agents(self, project: Project) -> None:
+        """Return a committed deletion's agents to their owner, bounded and
+        best-effort — never inside the deletion's transaction.
+
+        Runs once the project's row is gone, so a deletion that failed before
+        it left its agents exactly where they were, project-scoped. One batch
+        per call: whatever it leaves is an orphan the personal listing's
+        recovery returns to the owner. Follows the deletion's own readiness —
+        a project whose Factory tables were not ready was deleted by the base
+        path, which did no Factory work — and the detach gates itself on top:
+        schema, and the owner's live Factory flag, so this spends nothing a
+        server with Factory off wouldn't. A failure is logged, never raised,
+        for the project is already deleted.
+        """
+        if self.agent_store is None or not self.tables_ready():
+            return
+        try:
+            self.agent_store.detach_project_agents(
+                project.id, owner=agent_owner(project), max_batches=1
+            )
+        except Exception:
+            _logger.warning(
+                "Could not return the deleted project %s's agents to their owner",
+                project.id,
+                exc_info=True,
+            )
 
     def delete_project_data(
         self, project: Project, *, user_ids: Sequence[str] | None = None
@@ -2066,6 +2140,7 @@ class FactoryRuntime:
         self,
         *,
         enabled: Callable[[], bool],
+        owned_projects: OwnedProjects | None = None,
         interval_seconds: float = BETA_RETENTION_INTERVAL_SECONDS,
     ) -> asyncio.Task[None]:
         """Start the idle retention loop even if the background gate is closed.
@@ -2073,35 +2148,46 @@ class FactoryRuntime:
         Each tick checks the gate before doing work; no user or workspace scope is needed.
         """
         return asyncio.create_task(
-            self.run_beta_retention(enabled=enabled, interval_seconds=interval_seconds)
+            self.run_beta_retention(
+                enabled=enabled, owned_projects=owned_projects, interval_seconds=interval_seconds
+            )
         )
 
     async def run_beta_retention(
         self,
         *,
         enabled: Callable[[], bool],
+        owned_projects: OwnedProjects | None = None,
         interval_seconds: float = BETA_RETENTION_INTERVAL_SECONDS,
     ) -> None:
         """Every *interval_seconds*, run the beta purge and then the deleted-project sweep.
 
         The loop always runs, but each tick does nothing while *enabled*, the server's
         background gate, is closed. The default interval is ten minutes.
-        Every process may run it: the workers' leases let one run at a time. When
-        cancelled mid-run, it lets that bounded run finish and release its lease.
+        Purge and claims always use global leases. Each pod with an ownership hook
+        walks its own project cursor. Cancellation waits for the bounded run to
+        finish and release its lease.
         """
         holder = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
         while True:
             await asyncio.sleep(interval_seconds)
             if not enabled():
                 continue
-            run = asyncio.ensure_future(asyncio.to_thread(self._retention_run, holder))
+            filter_projects = (
+                self.project_ownership.for_sweep(owned_projects)
+                if owned_projects is not None
+                else None
+            )
+            run = asyncio.ensure_future(
+                asyncio.to_thread(self._retention_run, holder, filter_projects=filter_projects)
+            )
             try:
                 await asyncio.shield(run)
             except asyncio.CancelledError:
                 await asyncio.wait([run])
                 raise
 
-    def _retention_run(self, holder: str) -> None:
+    def _retention_run(self, holder: str, *, filter_projects: ProjectFilter | None = None) -> None:
         from omnigent.factory.beta.workers import run_purge, run_sweep
 
         try:
@@ -2111,6 +2197,7 @@ class FactoryRuntime:
             run_sweep(
                 self.beta,
                 holder=holder,
+                filter_projects=filter_projects,
                 before_delete=lambda project: stop_deleted_project_managers(self, project),
             )
         except Exception:

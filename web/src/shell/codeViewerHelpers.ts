@@ -4,7 +4,10 @@
 import type { Element as HastElement, ElementContent, Root } from "hast";
 import type { BundledLanguage } from "shiki";
 import type { ResolvedThemeMode } from "@/components/theme/themeMode";
+import { isVegaLitePath } from "@/components/charts/vegaLiteSpec";
 import { isVideoFile } from "@/lib/video";
+
+import { isDataTablePath, isSpreadsheetPath } from "./dataTable";
 
 // ---------------------------------------------------------------------------
 // Shared selection type
@@ -355,6 +358,42 @@ export function isModelFile(path: string, contentType?: string | null): boolean 
   return getModelFormat(path, contentType) !== null;
 }
 
+/** Options for the preview predicates; Vega-Lite charts preview only while `vega_lite_charts` is on. */
+export interface RichPreviewOptions {
+  chartsEnabled: boolean;
+}
+
+/** HTML, notebooks, delimited tables and Vega-Lite charts: a preview with a Preview/Source toggle. */
+export function hasPreviewSourceToggle(
+  path: string,
+  { chartsEnabled }: RichPreviewOptions,
+): boolean {
+  return (
+    detectLang(path) === "html" ||
+    isNotebookPath(path) ||
+    isDataTablePath(path) ||
+    (chartsEnabled && isVegaLitePath(path))
+  );
+}
+
+/** Whether the app's file viewer shows `path` as something other than plain source text. */
+export function hasRichPreview(
+  path: string,
+  contentType: string | null | undefined,
+  options: RichPreviewOptions,
+): boolean {
+  return (
+    detectLang(path) === "markdown" ||
+    hasPreviewSourceToggle(path, options) ||
+    isImageFile(path, contentType) ||
+    isPdfFile(path, contentType) ||
+    isVideoFile(path, contentType) ||
+    isModelFile(path, contentType) ||
+    isSpreadsheetPath(path) ||
+    isBinaryPath(path)
+  );
+}
+
 /**
  * Theme-derived appearance for the 3D model preview, keyed by the app's
  * resolved light/dark mode.
@@ -472,6 +511,8 @@ export const LANGUAGE_BY_EXTENSION: Readonly<Record<string, BundledLanguage>> = 
   cfg: "ini",
   md: "markdown",
   markdown: "markdown",
+  // MDX opens in the Markdown views, which show its JSX as inert text.
+  mdx: "markdown",
   tex: "latex",
   sh: "bash",
   bash: "bash",

@@ -398,9 +398,35 @@ async def _communicate_or_kill(proc: asyncio.subprocess.Process) -> tuple[bytes,
             await proc.wait()
 
 
+# When this process was last refused a new process for lack of process or thread
+# slots (EAGAIN), on the monotonic clock. Host-wide evidence: the limit is shared
+# by everything the user runs, so a terminal that dies soon after likely hit it too.
+_process_start_refused_at: float | None = None
+
+
+def note_process_start_refusal(exc: OSError) -> None:
+    """Remember an ``EAGAIN`` refusal to start a process, the host's process limit.
+
+    :param exc: The error a process launch raised.
+    """
+    global _process_start_refused_at
+    if exc.errno == errno.EAGAIN:
+        _process_start_refused_at = time.monotonic()
+
+
+def process_start_refused_recently(within_s: float = 300.0) -> bool:
+    """Whether a process launch here was refused with ``EAGAIN`` in the last *within_s* seconds.
+
+    :param within_s: How far back a refusal still counts, e.g. ``300.0``.
+    """
+    refused_at = _process_start_refused_at
+    return refused_at is not None and time.monotonic() - refused_at <= within_s
+
+
 def _tmux_process_start_error(cmd: list[str], exc: OSError) -> RuntimeError:
     """Classify a tmux launch failure without masking permanent errors."""
     detail = f"tmux command could not start: {' '.join(cmd)}: {exc}"
+    note_process_start_refusal(exc)
     if _is_transient_tmux_process_start_error(exc):
         return _TmuxProcessStartError(detail)
     return RuntimeError(detail)
@@ -3137,6 +3163,7 @@ class TerminalInstance:
                 stderr=asyncio.subprocess.PIPE,
             )
         except OSError as exc:
+            note_process_start_refusal(exc)
             if _is_transient_tmux_process_start_error(exc):
                 logger.warning(
                     "tmux liveness probe could not start for terminal %s:%s; "
