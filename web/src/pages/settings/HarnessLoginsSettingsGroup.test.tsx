@@ -203,8 +203,11 @@ describe("HarnessLoginsSettingsGroup", () => {
         return { ...attempt("completed"), connected: true };
       });
       render(<HarnessLoginsSettingsGroup />);
-      // Paste/import fallback remains available alongside the broker flow.
-      expect(await screen.findByTestId("harness-login-claude-access_token")).toBeTruthy();
+      // Sign-in is primary; manual paste is collapsed behind a disclosure.
+      expect(await screen.findByTestId("harness-login-claude-signin")).toBeTruthy();
+      expect(screen.getByText(/paste the authorization code/)).toBeTruthy();
+      expect(screen.queryByTestId("harness-login-claude-access_token")).toBeNull();
+      expect(screen.queryByTestId("harness-login-claude-broker-hint")).toBeNull();
       fireEvent.click(screen.getByTestId("harness-login-claude-signin"));
       expect(await screen.findByTestId("harness-login-claude-url")).toBeTruthy();
       expect(screen.getByText(/never one anyone sent you/)).toBeTruthy();
@@ -218,5 +221,87 @@ describe("HarnessLoginsSettingsGroup", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("expands manual paste fields from the disclosure when broker is available", async () => {
+    api.statuses = {
+      codex: status({ broker_available: true, broker_flow: "device" }),
+    };
+    render(<HarnessLoginsSettingsGroup />);
+    const toggle = await screen.findByTestId("harness-login-codex-manual-toggle");
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByTestId("harness-login-codex-access_token")).toBeNull();
+    // Device flow copy: nothing to paste back.
+    expect(screen.getByText(/nothing to paste back/)).toBeTruthy();
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByTestId("harness-login-codex-access_token")).toBeTruthy();
+    fireEvent.click(toggle);
+    expect(screen.queryByTestId("harness-login-codex-access_token")).toBeNull();
+  });
+
+  it("shows manual fields plus operator hint when broker is unavailable", async () => {
+    api.statuses = { copilot: status({ provider: "copilot" }) };
+    render(<HarnessLoginsSettingsGroup />);
+    expect(await screen.findByTestId("harness-login-copilot-access_token")).toBeTruthy();
+    expect(screen.queryByTestId("harness-login-copilot-signin")).toBeNull();
+    expect(screen.queryByTestId("harness-login-copilot-manual-toggle")).toBeNull();
+    const hint = screen.getByTestId("harness-login-copilot-broker-hint");
+    expect(hint.textContent).toContain("OMNIGENT_HARNESS_LOGIN_BROKER");
+  });
+
+  it("device flow shows prominent code with copy button and cancel works", async () => {
+    api.statuses = {
+      codex: status({ broker_available: true, broker_flow: "device" }),
+    };
+    api.startLogin.mockResolvedValue({
+      attempt_id: "attempt-2",
+      cli: "codex",
+      flow: "device",
+      state: "awaiting_device",
+      verification_url: "https://auth.openai.com/device",
+      user_code: "ABCD-1234",
+      expires_at: Date.now() / 1000 + 300,
+      error: null,
+    });
+    api.cancelLogin.mockResolvedValue(undefined);
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.assign(navigator, { clipboard: { writeText } });
+    render(<HarnessLoginsSettingsGroup />);
+    fireEvent.click(await screen.findByTestId("harness-login-codex-signin"));
+    expect(await screen.findByTestId("harness-login-codex-user-code")).toBeTruthy();
+    expect(screen.getByTestId("harness-login-codex-user-code").textContent).toBe("ABCD-1234");
+    const url = screen.getByTestId("harness-login-codex-url");
+    expect(url.getAttribute("href")).toBe("https://auth.openai.com/device");
+    expect(url.getAttribute("target")).toBe("_blank");
+    expect(screen.getByText(/Waiting for sign-in to complete/)).toBeTruthy();
+    fireEvent.click(screen.getByTestId("harness-login-codex-copy-code"));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith("ABCD-1234"));
+    expect(await screen.findByText("Copied")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("harness-login-codex-cancel"));
+    await waitFor(() => expect(api.cancelLogin).toHaveBeenCalledWith("codex", "attempt-2"));
+    await waitFor(() => expect(screen.queryByTestId("harness-login-codex-attempt")).toBeNull());
+    expect(screen.getByTestId("harness-login-codex-signin")).toBeTruthy();
+  });
+
+  it("surfaces a failed sign-in attempt (allowlist mismatch) as an error", async () => {
+    api.statuses = {
+      claude: status({ provider: "claude", broker_available: true, broker_flow: "paste_code" }),
+    };
+    api.startLogin.mockResolvedValue({
+      attempt_id: "attempt-3",
+      cli: "claude",
+      flow: "paste_code",
+      state: "failed",
+      verification_url: null,
+      user_code: null,
+      expires_at: Date.now() / 1000 + 300,
+      error: "signed-in account is not in the enterprise allowlist",
+    });
+    render(<HarnessLoginsSettingsGroup />);
+    fireEvent.click(await screen.findByTestId("harness-login-claude-signin"));
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    expect(screen.getByRole("alert").textContent).toContain("enterprise allowlist");
+    expect(screen.queryByTestId("harness-login-claude-attempt")).toBeNull();
   });
 });

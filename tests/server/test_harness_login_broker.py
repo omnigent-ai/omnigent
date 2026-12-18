@@ -47,6 +47,7 @@ from omnigent.server.harness_login_verifiers import (
 def _pin(tmp_path: Path, cli: str = "claude") -> CliPin:
     binary = tmp_path / cli
     binary.write_bytes(b"fake-cli-binary")
+    binary.chmod(0o755)
     return CliPin(path=str(binary), sha256=hashlib.sha256(b"fake-cli-binary").hexdigest())
 
 
@@ -269,6 +270,7 @@ async def test_pin_checksum_mismatch_fails_closed(tmp_path: Path) -> None:
     runner = FakeRunner()
     bad_pin = CliPin(path=str(tmp_path / "claude"), sha256="0" * 64)
     (tmp_path / "claude").write_bytes(b"tampered")
+    (tmp_path / "claude").chmod(0o755)
     broker = LoginBroker(
         BrokerConfig(pins={"claude": bad_pin}, isolation="none", home_base=str(tmp_path)),
         runner=runner,
@@ -571,6 +573,55 @@ async def test_egress_proxy_blocks_private_resolution() -> None:
         await proxy.stop()
 
 
+@pytest.mark.asyncio
+async def test_egress_proxy_chains_through_upstream() -> None:
+    """Corporate-proxy chaining: allowlist still applies, CONNECT is relayed
+    with proxy auth, and bytes flow end to end."""
+    seen: dict[str, bytes] = {}
+
+    async def fake_upstream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        header = await reader.readuntil(b"\r\n\r\n")
+        seen["header"] = header
+        writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        await writer.drain()
+        data = await reader.read(5)
+        writer.write(b"echo:" + data)
+        await writer.drain()
+        writer.close()
+
+    upstream = await asyncio.start_server(fake_upstream, "127.0.0.1", 0)
+    upstream_port = upstream.sockets[0].getsockname()[1]
+    proxy = ConnectAllowlistProxy(
+        ["vendor.example"],
+        upstream_proxy=f"http://proxy-user:proxy-pass@127.0.0.1:{upstream_port}",
+    )
+    port = await proxy.start_tcp()
+    try:
+        # Non-allowlisted host is refused before any upstream dial.
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(b"CONNECT evil.example:443 HTTP/1.1\r\nHost: evil.example\r\n\r\n")
+        await writer.drain()
+        assert b"403" in await asyncio.wait_for(reader.readline(), timeout=5)
+        writer.close()
+        assert "header" not in seen
+        # Allowlisted host chains through with auth and pumps bytes.
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(b"CONNECT vendor.example:443 HTTP/1.1\r\nHost: vendor.example\r\n\r\n")
+        await writer.drain()
+        assert b"200" in await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=5)
+        writer.write(b"hello")
+        await writer.drain()
+        assert await asyncio.wait_for(reader.read(10), timeout=5) == b"echo:hello"
+        writer.close()
+        assert b"CONNECT vendor.example:443" in seen["header"]
+        assert b"Proxy-Authorization: Basic" in seen["header"]
+        # Stopping with the tunnel still open must not deadlock (cancel path).
+        await asyncio.wait_for(proxy.stop(), timeout=5)
+    finally:
+        await proxy.stop()
+        upstream.close()
+
+
 # -- real subprocess runner (fake CLI script, real isolation) ------------------
 
 _FAKE_CLAUDE = """#!/usr/bin/env python3
@@ -673,6 +724,31 @@ async def test_worker_subprocess_round_trip(tmp_path: Path, monkeypatch) -> None
         await asyncio.sleep(0.05)
     assert result["state"] == "completed", result
     assert result["result"]["email"] == "alice@example.com"
+
+
+def test_cli_env_creates_config_dirs(tmp_path: Path) -> None:
+    """Codex exits if CODEX_HOME does not exist; broker must create it."""
+    from omnigent.server.harness_login_broker import _cli_env
+
+    env = _cli_env("codex", tmp_path, None)
+    assert Path(env["CODEX_HOME"]).is_dir()
+    env = _cli_env("claude", tmp_path, None)
+    assert Path(env["CLAUDE_CONFIG_DIR"]).is_dir()
+
+
+def test_available_flows_requires_executable_pin(tmp_path: Path) -> None:
+    """broker_available must not advertise a pin whose binary is absent."""
+    missing = BrokerConfig(pins={"claude": CliPin(path=str(tmp_path / "nope"))}, isolation="none")
+    assert missing.available_flows() == {}
+    present = tmp_path / "claude"
+    present.write_text("#!/bin/sh\n")
+    present.chmod(0o755)
+    configured = BrokerConfig(
+        pins={"claude": CliPin(path=str(present))},
+        isolation="none",
+        copilot_client_id="client-example",
+    )
+    assert configured.available_flows() == {"claude": "paste_code", "copilot": "device"}
 
 
 @pytest.mark.asyncio

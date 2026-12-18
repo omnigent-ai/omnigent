@@ -56,11 +56,16 @@ Configuration (environment):
 - Copilot device flow uses ``OMNIGENT_COPILOT_GITHUB_CLIENT_ID``, falling
   back to the operator GitHub App's ``OMNIGENT_GITHUB_APP_CLIENT_ID``.
   No client secret is needed for the device flow.
+- ``OMNIGENT_HARNESS_LOGIN_BROKER_UPSTREAM_PROXY`` optionally chains the
+  egress allowlist proxy through a corporate HTTP proxy
+  (``http://user:pass@proxy:3128``) for deployments without direct
+  egress. The allowlist still applies; only the dial path changes.
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import hashlib
 import ipaddress
@@ -196,6 +201,7 @@ class BrokerConfig:
     pins: Mapping[str, CliPin] = field(default_factory=dict)
     isolation: str = "bwrap"  # "bwrap" | "none"
     copilot_client_id: str | None = None
+    upstream_proxy: str | None = None  # corporate proxy URL for egress chaining
     attempt_ttl_s: float = ATTEMPT_TTL_S
     rate_limit_starts: int = _RATE_LIMIT_STARTS
     rate_limit_window_s: float = _RATE_LIMIT_WINDOW_S
@@ -238,11 +244,29 @@ class BrokerConfig:
             or env.get("OMNIGENT_GITHUB_APP_CLIENT_ID", "").strip()
             or None
         )
-        return cls(pins=pins, isolation=isolation, copilot_client_id=client_id)
+        upstream_proxy = (
+            env.get("OMNIGENT_HARNESS_LOGIN_BROKER_UPSTREAM_PROXY", "").strip() or None
+        )
+        return cls(
+            pins=pins,
+            isolation=isolation,
+            copilot_client_id=client_id,
+            upstream_proxy=upstream_proxy,
+        )
 
     def available_flows(self) -> dict[str, str]:
-        """``{cli: flow_kind}`` the broker can actually run right now."""
-        flows = {cli: FLOW_KINDS[cli] for cli in self.pins if cli in FLOW_KINDS}
+        """``{cli: flow_kind}`` the broker can actually run right now.
+
+        A pin whose binary is missing or not executable is not offered:
+        ``broker_available`` in the Settings UI must mean the sign-in
+        button will work, not merely that a pin was configured.
+        (Checksum verification still happens per attempt, fail-closed.)
+        """
+        flows = {
+            cli: FLOW_KINDS[cli]
+            for cli, pin in self.pins.items()
+            if cli in FLOW_KINDS and os.access(pin.path, os.X_OK) and Path(pin.path).is_file()
+        }
         if self.copilot_client_id:
             flows["copilot"] = FLOW_KINDS["copilot"]
         return flows
@@ -295,6 +319,10 @@ def _is_public_address(address: str) -> bool:
     )
 
 
+class _EgressDenied(Exception):
+    """Allowlisted host resolved to a non-public address."""
+
+
 class ConnectAllowlistProxy:
     """HTTP CONNECT proxy restricted to exact vendor hosts on port 443.
 
@@ -310,9 +338,11 @@ class ConnectAllowlistProxy:
         allowed_hosts: Sequence[str],
         *,
         address_policy: AddressPolicy | None = None,
+        upstream_proxy: str | None = None,
     ) -> None:
         self._allowed = frozenset(host.lower() for host in allowed_hosts)
         self._address_policy = address_policy or _is_public_address
+        self._upstream_proxy = upstream_proxy
         self._server: asyncio.AbstractServer | None = None
         self._writers: set[asyncio.StreamWriter] = set()
 
@@ -331,8 +361,13 @@ class ConnectAllowlistProxy:
     async def stop(self) -> None:
         if self._server is not None:
             self._server.close()
+            # Close live CONNECT tunnels first: wait_closed() otherwise
+            # blocks until they end on their own (a CLI awaiting device
+            # login holds its tunnel open, deadlocking cancel).
+            for writer in list(self._writers):
+                writer.close()
             with contextlib.suppress(Exception):
-                await self._server.wait_closed()
+                await asyncio.wait_for(self._server.wait_closed(), timeout=5)
             self._server = None
         for writer in list(self._writers):
             writer.close()
@@ -370,23 +405,12 @@ class ConnectAllowlistProxy:
             writer.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
             await writer.drain()
             return
-        loop = asyncio.get_running_loop()
         try:
-            answers = await loop.getaddrinfo(host, 443, type=1)  # SOCK_STREAM
-        except OSError:
-            writer.write(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
-            await writer.drain()
-            return
-        addresses = [str(answer[4][0]) for answer in answers]
-        if not addresses or not all(self._address_policy(address) for address in addresses):
-            _logger.warning("login broker egress denied non-public address host=%s", host)
+            upstream_reader, upstream_writer = await self._dial(host)
+        except _EgressDenied:
             writer.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
             await writer.drain()
             return
-        try:
-            upstream_reader, upstream_writer = await asyncio.wait_for(
-                asyncio.open_connection(addresses[0], 443), timeout=15
-            )
         except (OSError, TimeoutError):
             writer.write(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
             await writer.drain()
@@ -402,6 +426,51 @@ class ConnectAllowlistProxy:
         finally:
             self._writers.discard(upstream_writer)
             upstream_writer.close()
+
+    async def _dial(self, host: str) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        """Dial ``host:443`` directly (public IPs only) or via upstream proxy."""
+        if self._upstream_proxy:
+            return await self._dial_via_upstream(host)
+        loop = asyncio.get_running_loop()
+        answers = await loop.getaddrinfo(host, 443, type=1)  # SOCK_STREAM
+        addresses = [str(answer[4][0]) for answer in answers]
+        if not addresses or not all(self._address_policy(address) for address in addresses):
+            _logger.warning("login broker egress denied non-public address host=%s", host)
+            raise _EgressDenied(host)
+        return await asyncio.wait_for(asyncio.open_connection(addresses[0], 443), timeout=15)
+
+    async def _dial_via_upstream(
+        self, host: str
+    ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        """Chain CONNECT through the operator's corporate proxy.
+
+        The allowlist check already ran; the upstream resolves the vendor
+        hostname, so no local DNS/public-address check applies here.
+        """
+        from urllib.parse import unquote, urlsplit
+
+        parts = urlsplit(self._upstream_proxy or "")
+        if parts.scheme not in {"http", "https"} or not parts.hostname:
+            raise BrokerError("invalid OMNIGENT_HARNESS_LOGIN_BROKER_UPSTREAM_PROXY")
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(parts.hostname, parts.port or 3128), timeout=15
+        )
+        try:
+            lines = [f"CONNECT {host}:443 HTTP/1.1", f"Host: {host}:443"]
+            if parts.username:
+                credentials = f"{unquote(parts.username)}:{unquote(parts.password or '')}"
+                token = base64.b64encode(credentials.encode()).decode()
+                lines.append(f"Proxy-Authorization: Basic {token}")
+            writer.write(("\r\n".join(lines) + "\r\n\r\n").encode())
+            await writer.drain()
+            header = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=15)
+            status = header.split(b" ", 2)[1:2]
+            if status != [b"200"]:
+                raise OSError("upstream proxy refused CONNECT")
+        except BaseException:
+            writer.close()
+            raise
+        return reader, writer
 
     @staticmethod
     async def _pump(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -568,8 +637,9 @@ class _SubprocessProcess:
 class SubprocessRunner:
     """Real runner: bubblewrap isolation + egress proxy, or soft mode."""
 
-    def __init__(self, *, isolation: str = "bwrap") -> None:
+    def __init__(self, *, isolation: str = "bwrap", upstream_proxy: str | None = None) -> None:
         self._isolation = isolation
+        self._upstream_proxy = upstream_proxy
 
     async def spawn(
         self,
@@ -579,7 +649,7 @@ class SubprocessRunner:
         home: Path,
         egress_hosts: Sequence[str],
     ) -> RunningProcess:
-        proxy = ConnectAllowlistProxy(egress_hosts)
+        proxy = ConnectAllowlistProxy(egress_hosts, upstream_proxy=self._upstream_proxy)
         child_env = dict(env)
         try:
             if self._isolation == "bwrap":
@@ -730,6 +800,10 @@ def _cli_env(cli: str, home: Path, pin: CliPin | None) -> dict[str, str]:
         "XDG_CACHE_HOME": str(home / ".cache"),
         "XDG_DATA_HOME": str(home / ".local" / "share"),
     }
+    # Some CLIs refuse to start when their config dir does not exist yet
+    # (codex: "CODEX_HOME points to ..., but that path does not exist").
+    for relative in (".config", ".cache", ".local/share", ".claude", ".codex"):
+        (home / relative).mkdir(parents=True, exist_ok=True)
     if cli == "claude":
         env["CLAUDE_CONFIG_DIR"] = str(home / ".claude")
         env["DISABLE_AUTOUPDATER"] = "1"
@@ -764,7 +838,9 @@ class LoginBroker:
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._config = config
-        self._runner = runner or SubprocessRunner(isolation=config.isolation)
+        self._runner = runner or SubprocessRunner(
+            isolation=config.isolation, upstream_proxy=config.upstream_proxy
+        )
         self._transport = transport
         self._verifier = verifier or HarnessTenantVerifier(transport=transport)
         self._clock = clock
