@@ -668,14 +668,23 @@ class GitLabPullRequests:
         del root, reference, add, remove
         raise ValueError("Editing GitLab merge request labels is not supported yet.")
 
-    def merge_options(self, root: str, reference: PullRequestRef) -> dict[str, Any]:
-        del root, reference
+    def merge_options(
+        self, root: str, reference: PullRequestRef, *, commit_messages: bool = False
+    ) -> dict[str, Any]:
+        del root, reference, commit_messages
         raise ValueError("Merging GitLab merge requests from Omnigent is not supported yet.")
 
     def merge(
-        self, root: str, reference: PullRequestRef, *, merge_method: str, expected_head: str
+        self,
+        root: str,
+        reference: PullRequestRef,
+        *,
+        merge_method: str,
+        expected_head: str,
+        commit_title: str | None = None,
+        commit_body: str | None = None,
     ) -> dict[str, Any]:
-        del root, reference, merge_method, expected_head
+        del root, reference, merge_method, expected_head, commit_title, commit_body
         raise ValueError("Merging GitLab merge requests from Omnigent is not supported yet.")
 
     def disable_auto_merge(self, root: str, reference: PullRequestRef) -> dict[str, Any]:
