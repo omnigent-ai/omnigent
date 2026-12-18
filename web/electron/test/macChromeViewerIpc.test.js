@@ -15,6 +15,7 @@ const { createMacChromeHost } = require("../src/macChromeHost");
 const { VIEWER_CLOSE } = require("../src/macChromeViewer");
 const {
   MAC_CHROME_VIEWER_CHANNELS: CHANNELS,
+  askToCopySignIns,
   VIEWER_PORT_MESSAGE,
   registerMacChromeViewerIpc,
 } = require("../src/macChromeViewerIpc");
@@ -230,6 +231,53 @@ describe("macChromeViewerIpc", () => {
       await host.quitAll();
       fs.rmSync(userDataPath, { recursive: true, force: true });
     }
+  });
+
+  it("names main's own sites in the copy confirm, and says how many more", async () => {
+    const shown = [];
+    const dialog = {
+      showMessageBox: async (options) => {
+        shown.push(options);
+        return { response: 1 };
+      },
+    };
+    const sites = Array.from({ length: 10 }, (_, index) => ({
+      domain: `site${index}.example`,
+      count: 10 - index,
+    }));
+    assert.equal(
+      await askToCopySignIns(dialog, null, {
+        sites,
+        requested: 12,
+        profileName: "Work",
+        cookieCount: 55,
+      }),
+      true,
+    );
+    assert.match(shown[0].detail, /site0\.example \(10\), .*site7\.example \(3\) and 2 more sites/);
+    assert.doesNotMatch(shown[0].detail, /site8\.example/);
+    assert.deepEqual(shown[0].buttons, ["Cancel", "Copy"]);
+    assert.equal(shown[0].cancelId, 0);
+  });
+
+  it("says there's nothing to copy, and copies nothing, when no site has cookies", async () => {
+    const shown = [];
+    const dialog = {
+      showMessageBox: async (options) => {
+        shown.push(options);
+        return { response: 0 };
+      },
+    };
+    assert.equal(
+      await askToCopySignIns(dialog, null, {
+        sites: [],
+        requested: 3,
+        profileName: "Work",
+        cookieCount: 0,
+      }),
+      false,
+    );
+    assert.deepEqual(shown[0].buttons, ["OK"]);
   });
 
   it("refuses a malformed session id", async () => {

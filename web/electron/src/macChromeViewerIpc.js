@@ -28,30 +28,56 @@ const MAC_CHROME_VIEWER_CHANNELS = Object.freeze({
 });
 // Panes per Chrome; each holds a page session and a screencast.
 const MAX_VIEWERS_PER_CHROME = 16;
+const DIALOG_SITES = 8;
+
+/** The sites with cookies, most first, as "a.example (3), b.example (1) and 4 more sites". */
+function siteSummary(sites) {
+  const named = sites.slice(0, DIALOG_SITES).map(({ domain, count }) => `${domain} (${count})`);
+  const more = sites.length - named.length;
+  if (more === 0) return named.join(", ");
+  return `${named.join(", ")} and ${more} more ${more === 1 ? "site" : "sites"}`;
+}
+
 /**
  * Ask the user, from main, before Chrome's key is touched, as the desktop's own cookie import
- * does (browserIpc.js): the pane's dialog isn't proof a human asked.
+ * does (browserIpc.js): the pane's dialog isn't proof a human asked. It names main's own count
+ * of the sites that have cookies, never the renderer's list.
  */
-async function askToCopySignIns(dialog, parentWindow, { domains, profileName, cookieCount }) {
+async function askToCopySignIns(
+  dialog,
+  parentWindow,
+  { sites, requested, profileName, cookieCount },
+) {
   if (!dialog || typeof dialog.showMessageBox !== "function") return false;
-  const sites = domains.length > 8 ? `${domains.slice(0, 8).join(", ")}, …` : domains.join(", ");
-  const options = {
-    type: "warning",
-    buttons: ["Cancel", "Copy"],
-    defaultId: 0,
-    cancelId: 0,
-    noLink: true,
-    message: `Copy ${cookieCount} sign-in cookies from your Chrome to Omnigent's Chrome?`,
-    detail:
-      `From the Google Chrome profile "${profileName}", for ${sites}. ` +
-      "Sessions you let use this Mac's Chrome can then use these sites as you. " +
-      "macOS may ask whether Omnigent may use Chrome's key in your Keychain.",
-  };
+  const options =
+    cookieCount === 0
+      ? {
+          type: "info",
+          buttons: ["OK"],
+          defaultId: 0,
+          cancelId: 0,
+          noLink: true,
+          message: "Your Chrome has no sign-ins for these sites",
+          detail: `The Google Chrome profile "${profileName}" has no cookies for the ${requested} ${requested === 1 ? "site" : "sites"} asked for, so nothing was copied.`,
+        }
+      : {
+          type: "warning",
+          buttons: ["Cancel", "Copy"],
+          defaultId: 0,
+          cancelId: 0,
+          noLink: true,
+          message: `Copy ${cookieCount} sign-in cookies from your Chrome to Omnigent's Chrome?`,
+          detail:
+            `From the Google Chrome profile "${profileName}", for ${siteSummary(sites)}. ` +
+            "Sessions you let use this Mac's Chrome can then use these sites as you. " +
+            "macOS may ask whether Omnigent may use Chrome's key in your Keychain.",
+        };
   const parent = parentWindow && !parentWindow.isDestroyed?.() ? parentWindow : null;
   const { response } = parent
     ? await dialog.showMessageBox(parent, options)
     : await dialog.showMessageBox(options);
-  return response === 1;
+  // With nothing to copy the only answer is OK, which copies nothing either way.
+  return cookieCount > 0 && response === 1;
 }
 
 function errorResult(error) {
@@ -291,6 +317,7 @@ function registerMacChromeViewerIpc(
 
 module.exports = {
   MAC_CHROME_VIEWER_CHANNELS,
+  askToCopySignIns,
   MAX_VIEWERS_PER_CHROME,
   VIEWER_PORT_MESSAGE,
   registerMacChromeViewerIpc,

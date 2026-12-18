@@ -57,7 +57,9 @@ export function decideMacChrome({
     return { kind: "elsewhere", canTakeOver: device !== null && runsHere };
   }
   if (!runsHere) return { kind: "unavailable", reason: available?.reason ?? "unavailable" };
-  return { kind: "mac", bind: binding.kind === "unbound" && device !== null };
+  // Without its own id this desktop can't be bound, so the agent would never reach its Chrome.
+  if (device === null) return { kind: "retry" };
+  return { kind: "mac", bind: binding.kind === "unbound" };
 }
 
 async function thisDeviceId(): Promise<string | null> {
@@ -102,6 +104,12 @@ export async function chooseMacChrome({
     if (!(await bindSession(sessionId, device))) return { kind: "retry" };
   }
   return choice;
+}
+
+/** Whether the server binds the session to this desktop now; false when it can't be told. */
+export async function sessionBoundToThisMac(sessionId: string): Promise<boolean> {
+  const [binding, device] = await Promise.all([readSessionBinding(sessionId), thisDeviceId()]);
+  return binding.kind === "bound" && device !== null && binding.deviceId === device;
 }
 
 /** Move the session's Chrome browser to this desktop, at the user's request; whether it did. */
