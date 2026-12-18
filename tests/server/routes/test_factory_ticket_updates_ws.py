@@ -605,10 +605,12 @@ def swept(board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch) -> Any:
     return app, client, project, ticket, sweep_seconds
 
 
-def _watch(watcher: Any, project: str, tickets: list[str]) -> None:
+def _watch(watcher: Any, project: str, tickets: list[str], *, owner: str | None = ALICE) -> None:
     watcher.watch(
         {"tickets": [{"project_id": project, "ticket_id": ticket} for ticket in tickets]}
     )
+    # A socket's own first read records the project's owner; these tests skip that read.
+    watcher.saw_owner(project, owner)
 
 
 async def _sent(watcher: Any) -> list[dict[str, Any]]:
@@ -731,6 +733,36 @@ async def test_the_sweep_reads_nothing_while_the_background_gate_is_off(
         sweep.join(watcher)
         with recorded_statements(db_uri) as statements:
             await sweep.sweep()
+        sent = await _sent(watcher)
+    finally:
+        sweep.leave(watcher)
+        watcher.close()
+    assert statements == []
+    assert sent == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("denial", ["no_share", "owner_flag_off"])
+async def test_a_denied_watch_leaves_the_sweep_reading_nothing(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, denial: str
+) -> None:
+    # A socket already in the sweep watches a project it can't read: the snapshot removes
+    # the ticket, the project leaves the index, and later passes issue no SQL for it.
+    app, _client, project, ticket = board
+    if denial == "no_share":
+        _shares(db_uri, project, None)
+    else:
+        _shares(db_uri, project, LEVEL_READ)
+        monkeypatch.setattr(app.state.factory, "_enabled_for", lambda _user: False)
+    sweep = ticket_updates.TicketSweep(app.state)
+    watcher = ticket_updates.SocketTickets(app.state.factory, BOB)
+    try:
+        sweep.join(watcher)
+        _watch(watcher, project, [ticket], owner=None)
+        assert [f["type"] async for f in watcher.frames(snapshot=True)] == ["ticket_removed"]
+        with recorded_statements(db_uri) as statements:
+            for _ in range(3):
+                await sweep.sweep()
         sent = await _sent(watcher)
     finally:
         sweep.leave(watcher)

@@ -212,6 +212,9 @@ class SocketTickets:
                 if position is None:
                     yield {"type": "ticket_removed", **frame}
                     del self._watched[key]
+                    # A project with nothing left to watch leaves the sweep's index.
+                    if self._sweep is not None:
+                        self._sweep.rewatched(self)
                 elif snapshot or previous is None or position > previous:
                     yield {"type": "ticket_activity", **frame, "position": position}
                     self._watched[key] = position
@@ -467,6 +470,8 @@ class TicketSweep:
             taken: list[SocketTickets] = []
             users: set[str | None] = set()
             for member in islice(members, sockets_left):
+                if not member.watched_ids(key[1]):
+                    continue
                 if member.user_id not in users:
                     if len(users) >= users_left:
                         break
@@ -489,7 +494,9 @@ class TicketSweep:
             owner = next(
                 (o for member, _g, _ids in entries if (o := member.owner_of(project_id))), None
             )
-            if owner is not None and not await asyncio.to_thread(
+            # Fail closed: with no owner seen yet, the owner's gate is unknown, so the
+            # project waits for its sockets' own read rather than costing a project read.
+            if owner is None or not await asyncio.to_thread(
                 _owner_background_enabled, runtime, owner
             ):
                 continue
