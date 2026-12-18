@@ -83,6 +83,24 @@ function renderConnected() {
   return { canvas, reachedDesktop };
 }
 
+/** Give the viewport and a 2:1 desktop real sizes, since jsdom lays nothing out. */
+function sizeViewport(canvas: HTMLCanvasElement) {
+  Object.defineProperties(screen.getByTestId("desktop-pane-viewport"), {
+    clientWidth: { value: 1000 },
+    clientHeight: { value: 500 },
+  });
+  canvas.width = 1000;
+  canvas.height = 500;
+}
+
+function dispatch(target: EventTarget, event: Event): Event {
+  act(() => void target.dispatchEvent(event));
+  return event;
+}
+
+const spaceKey = (type: "keydown" | "keyup") =>
+  new KeyboardEvent(type, { code: "Space", key: " ", bubbles: true, cancelable: true });
+
 function pressEscape(target: HTMLElement): KeyboardEvent {
   const key = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
   target.dispatchEvent(key);
@@ -222,6 +240,85 @@ describe("DesktopPane", () => {
     expect(exitFullscreen).toHaveBeenCalled();
     expect(reachedDesktop).not.toHaveBeenCalled();
     expect(pane.dataset.fullScreen).toBe("off");
+  });
+
+  it("zooms on Ctrl+scroll and pans on Space+drag without sending either to the desktop", () => {
+    const { canvas, reachedDesktop } = renderConnected();
+    sizeViewport(canvas);
+    const zoomedRender = screen.getByTestId("desktop-pane-screen");
+    const remoteWheel = vi.fn();
+    const remoteMouse = vi.fn();
+    canvas.addEventListener("wheel", remoteWheel);
+    canvas.addEventListener("mousedown", remoteMouse);
+
+    const wheel = dispatch(
+      canvas,
+      new WheelEvent("wheel", {
+        deltaY: -60,
+        ctrlKey: true,
+        clientX: 500,
+        clientY: 250,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    expect(wheel.defaultPrevented).toBe(true);
+    expect(remoteWheel).not.toHaveBeenCalled();
+    expect(zoomedRender.style.width).toBe(`${Math.exp(0.5) * 100}%`);
+    expect(screen.getByRole("button", { name: "Fit to pane" }).textContent).toBe("165%");
+
+    dispatch(canvas, spaceKey("keydown"));
+    dispatch(canvas, new MouseEvent("mousedown", { clientX: 500, clientY: 250, bubbles: true }));
+    dispatch(canvas, new MouseEvent("mousemove", { clientX: 450, clientY: 250, bubbles: true }));
+    dispatch(canvas, new MouseEvent("mouseup", { clientX: 450, clientY: 250, bubbles: true }));
+    dispatch(canvas, spaceKey("keyup"));
+
+    // Zoomed around the center, then dragged 50px left: the view moves 50px right.
+    const zoomedX = 500 * Math.exp(0.5) - 500;
+    expect(zoomedRender.style.transform).toContain(`translate(${-(zoomedX + 50)}px`);
+    expect(remoteMouse).not.toHaveBeenCalled();
+    expect(reachedDesktop).not.toHaveBeenCalled();
+    expect(session().sendKey).not.toHaveBeenCalled();
+  });
+
+  it("types a tapped Space while zoomed, and passes Space straight through at fit", () => {
+    const { canvas, reachedDesktop } = renderConnected();
+    sizeViewport(canvas);
+    fireEvent.click(screen.getByRole("button", { name: "Zoom in" }));
+
+    dispatch(canvas, spaceKey("keydown"));
+    dispatch(canvas, spaceKey("keyup"));
+    expect(reachedDesktop).not.toHaveBeenCalled();
+    expect(session().sendKey.mock.calls).toEqual([
+      [0x20, "Space", true],
+      [0x20, "Space", false],
+    ]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Fit to pane" }));
+    expect(screen.getByTestId("desktop-pane-screen").style.width).toBe("100%");
+    dispatch(canvas, spaceKey("keydown"));
+    expect(reachedDesktop).toHaveBeenCalledTimes(1);
+  });
+
+  it("zooms on a pinch, and leaves a two-finger drag at fit to scroll the desktop", () => {
+    const { canvas } = renderConnected();
+    sizeViewport(canvas);
+    const remoteGesture = vi.fn();
+    canvas.addEventListener("gesturestart", remoteGesture);
+    const gesture = (type: string, detail: Record<string, number | string>) =>
+      dispatch(
+        canvas,
+        new CustomEvent(type, { detail: { clientX: 500, clientY: 250, ...detail } }),
+      );
+
+    gesture("gesturestart", { type: "twodrag", magnitudeX: 0, magnitudeY: 0 });
+    expect(remoteGesture).toHaveBeenCalledTimes(1);
+
+    gesture("gesturestart", { type: "pinch", magnitudeX: 100, magnitudeY: 0 });
+    gesture("gesturemove", { type: "pinch", magnitudeX: 200, magnitudeY: 0 });
+    gesture("gestureend", { type: "pinch", magnitudeX: 200, magnitudeY: 0 });
+    expect(remoteGesture).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId("desktop-pane-screen").style.width).toBe("200%");
   });
 
   it("gives up after repeated setups the host never completes", () => {

@@ -1,5 +1,5 @@
 import RFB from "@novnc/novnc";
-import { Loader2Icon, Maximize2Icon, Minimize2Icon } from "lucide-react";
+import { Loader2Icon, Maximize2Icon, Minimize2Icon, ZoomInIcon, ZoomOutIcon } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
@@ -9,6 +9,8 @@ import { cn } from "@/lib/utils";
 import { isHostKeyless, markHostKeyless } from "@/lib/sessionHost";
 
 import { desktopAttachPath, desktopCloseState, type DesktopCloseKind } from "./desktopProtocol";
+import { MAX_ZOOM, MIN_ZOOM } from "./desktopZoom";
+import { useDesktopZoom } from "./useDesktopZoom";
 
 type PaneState =
   | { kind: "connecting" }
@@ -51,11 +53,13 @@ function attachUrl(hostId: string, keyless: boolean): string {
  */
 export function DesktopPane({ hostId }: { hostId: string }) {
   const paneRef = useRef<HTMLDivElement>(null);
+  const viewportRef = useRef<HTMLDivElement>(null);
   const screenRef = useRef<HTMLDivElement>(null);
   const rfbRef = useRef<RFB | null>(null);
   const [state, setState] = useState<PaneState>({ kind: "connecting" });
   const [attempt, setAttempt] = useState(0);
   const [fullScreen, setFullScreen] = useState<FullScreenMode>("off");
+  const { view, spaceHeld, zoomIn, zoomOut, fit } = useDesktopZoom(viewportRef, rfbRef);
 
   const enterFullScreen = useCallback(() => {
     const pane = paneRef.current;
@@ -178,24 +182,81 @@ export function DesktopPane({ hostId }: { hostId: string }) {
       data-testid="desktop-pane"
       data-full-screen={fullScreen}
     >
+      {/* noVNC fits the remote screen to the zoomed render, so its pointer mapping stays exact. */}
       <div
-        ref={screenRef}
-        className="min-h-0 flex-1 overflow-hidden"
-        data-testid="desktop-pane-screen"
-      />
+        ref={viewportRef}
+        className={cn(
+          "relative min-h-0 flex-1 overflow-hidden",
+          spaceHeld && "cursor-grab [&_canvas]:cursor-grab!",
+        )}
+        data-testid="desktop-pane-viewport"
+      >
+        <div
+          ref={screenRef}
+          className="absolute top-0 left-0"
+          style={{
+            width: `${view.zoom * 100}%`,
+            height: `${view.zoom * 100}%`,
+            transform: `translate(${-view.x}px, ${-view.y}px)`,
+          }}
+          data-testid="desktop-pane-screen"
+        />
+      </div>
       {state.kind === "connected" && (
-        <Button
-          type="button"
-          variant="secondary"
-          size="icon-sm"
-          className="absolute top-2 right-2 opacity-60 shadow-sm hover:opacity-100 focus-visible:opacity-100"
-          aria-label={fullScreen === "off" ? "Full screen" : "Exit full screen (Esc)"}
-          title={fullScreen === "off" ? "Full screen" : "Exit full screen (Esc)"}
-          onClick={fullScreen === "off" ? enterFullScreen : exitFullScreen}
-          componentId="desktop.pane.full-screen"
-        >
-          {fullScreen === "off" ? <Maximize2Icon aria-hidden /> : <Minimize2Icon aria-hidden />}
-        </Button>
+        <div className="absolute top-2 right-2 flex items-center gap-1 opacity-60 hover:opacity-100 focus-within:opacity-100">
+          <Button
+            type="button"
+            variant="secondary"
+            size="icon-sm"
+            className="shadow-sm"
+            aria-label="Zoom out"
+            title="Zoom out"
+            disabled={view.zoom <= MIN_ZOOM}
+            onClick={zoomOut}
+            componentId="desktop.pane.zoom-out"
+          >
+            <ZoomOutIcon aria-hidden />
+          </Button>
+          {view.zoom > MIN_ZOOM && (
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              className="h-7 px-2 tabular-nums shadow-sm"
+              aria-label="Fit to pane"
+              title="Fit to pane (pinch, Ctrl+scroll to zoom; Space+drag to pan)"
+              onClick={fit}
+              componentId="desktop.pane.zoom-fit"
+            >
+              {Math.round(view.zoom * 100)}%
+            </Button>
+          )}
+          <Button
+            type="button"
+            variant="secondary"
+            size="icon-sm"
+            className="shadow-sm"
+            aria-label="Zoom in"
+            title="Zoom in (pinch, Ctrl+scroll)"
+            disabled={view.zoom >= MAX_ZOOM}
+            onClick={zoomIn}
+            componentId="desktop.pane.zoom-in"
+          >
+            <ZoomInIcon aria-hidden />
+          </Button>
+          <Button
+            type="button"
+            variant="secondary"
+            size="icon-sm"
+            className="shadow-sm"
+            aria-label={fullScreen === "off" ? "Full screen" : "Exit full screen (Esc)"}
+            title={fullScreen === "off" ? "Full screen" : "Exit full screen (Esc)"}
+            onClick={fullScreen === "off" ? enterFullScreen : exitFullScreen}
+            componentId="desktop.pane.full-screen"
+          >
+            {fullScreen === "off" ? <Maximize2Icon aria-hidden /> : <Minimize2Icon aria-hidden />}
+          </Button>
+        </div>
       )}
       {state.kind !== "connected" && (
         <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-background/90 text-sm text-muted-foreground">
