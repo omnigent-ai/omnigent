@@ -27,7 +27,15 @@ if (config.record) {
     (key) => !key.startsWith("FAKE_CHROME_") && !shellAdded.has(key),
   );
   const entries = readRecord();
-  entries.push({ argv: process.argv.slice(2), env, pid: process.pid });
+  const userDataDir = process.argv.find((arg) => arg.startsWith("--user-data-dir="))?.slice(16);
+  // What the profile held when this Chrome started, e.g. whether a reset had deleted it yet.
+  let profileEntries = [];
+  try {
+    profileEntries = userDataDir ? fs.readdirSync(userDataDir) : [];
+  } catch {
+    profileEntries = [];
+  }
+  entries.push({ argv: process.argv.slice(2), env, pid: process.pid, profileEntries });
   fs.writeFileSync(config.record, JSON.stringify(entries));
 }
 process.stderr.write(`fake chrome ${launches} starting\n`);

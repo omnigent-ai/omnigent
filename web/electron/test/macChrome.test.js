@@ -820,3 +820,45 @@ describe("macChrome — reset, thoroughly", () => {
     assert.equal(fs.existsSync(owner.paths.log), false);
   });
 });
+
+describe("macChrome — sign-in and reset races", () => {
+  it("refuses an ensure() queued behind a stop that a sign-in then rides on", async () => {
+    const fake = fakeChrome();
+    const owner = makeOwner(fake, { signInGraceMs: 50 });
+    await owner.ensure();
+    const stopping = owner.stop();
+    const queued = owner.ensure();
+    const signingIn = owner.signInHeaded("https://accounts.google.com/");
+    await stopping;
+    await assert.rejects(queued, { reason: "signing_in" });
+    const connection = await signingIn;
+    assert.equal(owner.status().headed, true);
+    assert.equal(fake.launches().length, 2, "only the sign-in window launched");
+    const stopped = once(owner, "stopped");
+    await connection.send("Fake.closeAllPages");
+    await stopped;
+  });
+
+  it("starts an ensure() queued behind a reset only after the profile is gone", async () => {
+    const fake = fakeChrome();
+    let checks = 0;
+    const owner = makeOwner(fake, {
+      // The reset's look for a leftover Chrome is slow (ps), the queued launch's is not.
+      processCommand: async () => {
+        checks += 1;
+        if (checks === 1) await sleep(300);
+        return null;
+      },
+    });
+    await owner.ensure();
+    fs.writeFileSync(path.join(owner.paths.profile, "Cookies"), "old sign-in");
+    fs.symlinkSync("mac.local-4242", path.join(owner.paths.profile, "SingletonLock"));
+    const resetting = owner.reset();
+    const queued = owner.ensure();
+    await resetting;
+    await queued;
+    const relaunch = fake.launches()[1];
+    assert.ok(relaunch, "relaunched after the reset");
+    assert.equal(relaunch.profileEntries.includes("Cookies"), false, "launched on the old profile");
+  });
+});

@@ -334,6 +334,8 @@ class MacChrome extends EventEmitter {
     this.headed = false;
     this.backoffSkipped = false;
     this.restartAt = 0;
+    this.signInPending = false;
+    this.resetting = null;
   }
 
   /**
@@ -351,7 +353,9 @@ class MacChrome extends EventEmitter {
       );
     }
     const signingIn =
-      this.headedStartUrl !== null || (this.state === MAC_CHROME_STATES.running && this.headed);
+      this.signInPending ||
+      this.headedStartUrl !== null ||
+      (this.state === MAC_CHROME_STATES.running && this.headed);
     if (signingIn && !allowSignIn) {
       return Promise.reject(
         new MacChromeError(
@@ -359,6 +363,11 @@ class MacChrome extends EventEmitter {
           "Chrome is open for sign-in; try again once its window closes",
         ),
       );
+    }
+    // A launch during a reset would open the profile it is about to delete.
+    if (this.resetting) {
+      const again = () => this.ensure({ allowSignIn });
+      return this.resetting.then(again, again);
     }
     this.touch();
     if (this.state === MAC_CHROME_STATES.running && this.connection && !this.connection.closed) {
@@ -473,14 +482,17 @@ class MacChrome extends EventEmitter {
     if (url?.protocol !== "https:") {
       throw new MacChromeError("invalid_url", "A sign-in window opens an https page");
     }
-    await this.stop("sign_in");
-    this.headedStartUrl = url.href;
+    // Set before the stop, so an ensure() queued behind it is refused rather than given the window.
+    this.signInPending = true;
     let connection;
     try {
+      await this.stop("sign_in");
+      this.headedStartUrl = url.href;
       connection = await this.ensure({ allowSignIn: true });
     } finally {
       // Only this launch is headed: a restart after a crash, or the next use, is headless.
       this.headedStartUrl = null;
+      this.signInPending = false;
     }
     // The user's activity in the window never touches the owner, so the idle stop must not close it.
     const release = this.hold();
@@ -518,7 +530,14 @@ class MacChrome extends EventEmitter {
   }
 
   /** Stop Chrome and delete the shared profile, signing it out of everything; the next `ensure()` starts fresh. */
-  async reset() {
+  reset() {
+    this.resetting ??= this.resetProfile().finally(() => {
+      this.resetting = null;
+    });
+    return this.resetting;
+  }
+
+  async resetProfile() {
     await this.stop("reset");
     // A Chrome an earlier run left on the profile would write its cookies back.
     await this.stopLeftover();
