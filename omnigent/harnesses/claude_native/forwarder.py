@@ -1816,8 +1816,8 @@ async def forward_claude_transcript_to_session(
                         and _transcript_shape(transcript_path) == _TRANSCRIPT_UNUSABLE
                     ):
                         # Reads of an unusable transcript would raise and restart this
-                        # loop, so the poll forwards hook records only; the saved
-                        # transcript cursor is left untouched for when the file is usable.
+                        # loop, so the poll forwards hook records and the model only; the
+                        # saved transcript cursor is left untouched for when the file is usable.
                         hook_state = await _forward_available_status_events(
                             client=client,
                             session_id=current_session_id,
@@ -1832,6 +1832,13 @@ async def forward_claude_transcript_to_session(
                             response_id=state.current_response_id if state is not None else None,
                             diagnostic_health=diagnostic_health,
                             hooks_cutoff_byte_offset=None,
+                        )
+                        await _forward_model_from_status(
+                            client=client,
+                            session_id=current_session_id,
+                            bridge_dir=bridge_dir,
+                            dedupe=dedupe,
+                            rate_limit_gate=rate_limit_gate,
                         )
                     elif transcript_path is not None:
                         state = await _ensure_state_for_transcript(

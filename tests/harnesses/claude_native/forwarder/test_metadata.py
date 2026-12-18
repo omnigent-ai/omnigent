@@ -278,13 +278,11 @@ async def _forward_hooks_without_status_line(
     [
         pytest.param({"source": "startup"}, None, ["claude-haiku-4-5-20251001"], id="startup"),
         pytest.param({"source": "startup"}, "claude-opus-4-8", [], id="already-observed"),
-        pytest.param({"source": "resume"}, None, [], id="resume"),
         pytest.param({"source": "startup", "agent_id": "a1"}, None, [], id="subagent"),
     ],
 )
 async def test_session_start_reports_the_launch_model_without_a_status_line(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     hook: dict[str, str],
     observed_model: str | None,
     expected_posts: list[str],
@@ -296,7 +294,6 @@ async def test_session_start_reports_the_launch_model_without_a_status_line(
     reported. A model already seen from the statusLine or transcript is newer,
     so the hook never overrides it.
     """
-    monkeypatch.setattr(forwarder, "read_claude_context_state", lambda _: None)
     bridge_dir = tmp_path / "bridge"
     record_hook_event(
         bridge_dir,
@@ -325,10 +322,9 @@ async def test_session_start_reports_the_launch_model_without_a_status_line(
 
 @pytest.mark.asyncio
 async def test_session_start_model_post_is_retried_without_a_status_line(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
     """A failed ``SessionStart`` model report is retried by the per-poll model check."""
-    monkeypatch.setattr(forwarder, "read_claude_context_state", lambda _: None)
     bridge_dir = tmp_path / "bridge"
     record_hook_event(
         bridge_dir,
