@@ -235,6 +235,34 @@ async def _ready_role_session(
     return started
 
 
+async def bind_role_session(
+    factory: FactoryRuntime,
+    project_id: str,
+    identity_id: str,
+    expected: str | None,
+    session_id: str,
+) -> bool:
+    """Claim the role, including when the previous session was deleted during creation."""
+    bound = await asyncio.to_thread(
+        factory.identities.set_active_session,
+        project_id,
+        identity_id,
+        session_id,
+        expected=expected,
+    )
+    if not bound:
+        current = await asyncio.to_thread(factory.identities.get_identity, project_id, identity_id)
+        if current is not None and current.active_session_id is None:
+            bound = await asyncio.to_thread(
+                factory.identities.set_active_session,
+                project_id,
+                identity_id,
+                session_id,
+                expected=None,
+            )
+    return bound
+
+
 async def _adopt_role_session(
     factory: FactoryRuntime,
     role_sessions: RoleSessions,
@@ -255,26 +283,16 @@ async def _adopt_role_session(
                     exc_info=True,
                 )
 
+    from omnigent.planes.inprocess import LocalRoleSessionReply
+
     try:
-        bound = await asyncio.to_thread(
-            factory.identities.set_active_session,
-            project_id,
-            identity_id,
-            started.session_id,
-            expected=expected,
-        )
-        if not bound:
-            current = await asyncio.to_thread(
-                factory.identities.get_identity, project_id, identity_id
+        bound = (
+            started.bound
+            if isinstance(started, LocalRoleSessionReply)
+            else await bind_role_session(
+                factory, project_id, identity_id, expected, started.session_id
             )
-            if current is not None and current.active_session_id is None:
-                bound = await asyncio.to_thread(
-                    factory.identities.set_active_session,
-                    project_id,
-                    identity_id,
-                    started.session_id,
-                    expected=None,
-                )
+        )
     except OmnigentError as exc:
         if exc.code in {ErrorCode.UNAUTHORIZED, ErrorCode.CONFLICT}:
             await discard_candidate()
@@ -844,19 +862,32 @@ async def _start_identity_session(
             IdentityStart(start.identity_id, fields, start.active_session_id), agent, claim
         )
 
+    from omnigent.planes.inprocess import InProcessRoleSessions, LocalManagedRoleSessionRequest
+
+    role_sessions = request.app.state.role_sessions
+    local = isinstance(role_sessions, InProcessRoleSessions)
+
+    def resumable(session: Conversation, role_id: str) -> bool:
+        return (
+            not session.archived
+            and not is_session_closed(session.labels, session.title)
+            and session.project_id == project.id
+            and session.labels.get(PROJECT_IDENTITY_LABEL_KEY) == role_id
+            and not (
+                local
+                and session.host_id is None
+                and session.runner_id is None
+                and session.labels.get(STARTUP_LABEL) == "failed"
+            )
+        )
+
     def resolve_settings() -> _RoleSettings | None:
         existing = (
             factory._sessions.get_conversation(snapshot.active_session_id)
             if factory._sessions is not None and snapshot.active_session_id is not None
             else None
         )
-        if (
-            existing is not None
-            and not existing.archived
-            and not is_session_closed(existing.labels, existing.title)
-            and existing.project_id == project.id
-            and existing.labels.get(PROJECT_IDENTITY_LABEL_KEY) == snapshot.id
-        ):
+        if existing is not None and resumable(existing, snapshot.id):
             return None
         settings = settings_for(snapshot)
         if settings.agent is not None:
@@ -924,13 +955,7 @@ async def _start_identity_session(
             if factory._sessions is not None and identity.active_session_id is not None
             else None
         )
-        if (
-            existing is not None
-            and not existing.archived
-            and not is_session_closed(existing.labels, existing.title)
-            and existing.project_id == project.id
-            and existing.labels.get(PROJECT_IDENTITY_LABEL_KEY) == identity.id
-        ):
+        if existing is not None and resumable(existing, identity.id):
             return identity.active_session_id, RoleSessionReply(
                 session_id=existing.id, joined=True
             )
@@ -1020,7 +1045,10 @@ async def _start_identity_session(
                 )
     else:
         await require_starter_access()
-        role_sessions = request.app.state.role_sessions
+        if local and create_request.fields.get("host_type") == "managed":
+            create_request = LocalManagedRoleSessionRequest(
+                **dict(create_request), expected_session_id=expected
+            )
         pending = asyncio.create_task(role_sessions.create(create_request))
 
         async def finish_pending() -> None:
