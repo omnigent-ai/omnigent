@@ -7,8 +7,8 @@ events in pages across workspaces and settles each one:
   (:func:`~omnigent.factory.responder.responder_order`), with the project's router last.
 - A move into the project's review stage hands the ticket to each of its reviewers,
   once the first one, the Reviewer, can take it. While the ticket is there, an agent's
-  comment passes between the Reviewer and the worker. The other reviewers aren't
-  workers, so their comments aren't passed on and the Reviewer's comments don't go to them.
+  comment passes between the Reviewer and the worker. The Reviewer's comments don't go to
+  the other reviewers. Their comments are relayed to the worker, not to the first Reviewer.
 - Anything else waits for the router's digest (``DIGEST_PENDING``).
 
 Each project's events are read in their workspace and as the project's owner, and only

@@ -273,6 +273,8 @@ _RELAY_READ = "Read it and act on anything it asks for; no reply is needed if it
 _RELAY_INFO = "It's for your information. No reply is needed."
 # Short or full commit hashes; 32-hex ticket and session ids don't count.
 _SHA_LIKE = re.compile(r"\b(?=[0-9a-f]*[0-9])(?=[0-9a-f]*[a-f])(?:[0-9a-f]{7,12}|[0-9a-f]{40})\b")
+# A negated clause, up to its punctuation, so "not ready for re-review" isn't a review ask.
+_NEGATED_CLAUSE = re.compile(r"\b(?:not|never|no need to|\w+n't)\b[^.;,!?\n]*", re.IGNORECASE)
 _REVIEW_ASK = re.compile(
     r"\b(?:please (?:re-?)?review|ready for (?:another |a )?(?:re-?)?review|"
     r"(?:can|could) you (?:re-?)?review|review (?:it |this )?again|re-?review please|"
@@ -291,6 +293,12 @@ _CHANGE_ASK = re.compile(
 _APPROVAL = re.compile(
     r"\b(?:approved|lgtm|looks good|thanks|thank you|ack(?:ed|nowledged)?)\b", re.IGNORECASE
 )
+# Words that make an approval or thanks conditional, negated or a request.
+_APPROVAL_CUE = re.compile(
+    r"\b(?:please|fix|add|change|still|but|once|if|after|when|need|should|must|not|never|yet)\b"
+    r"|n't\b|\?",
+    re.IGNORECASE,
+)
 
 
 def relay_ask(
@@ -299,15 +307,16 @@ def relay_ask(
     """What a relayed comment asks the other side to do.
 
     The Reviewer's and another listed reviewer's comments go to the worker: ``address`` when
-    they raise a change or *mentioned* the worker, ``info`` for an approval or acknowledgement,
+    they raise a change or *mentioned* the worker, ``info`` for a plain approval or thanks,
     else ``read``. The rest go to the Reviewer: ``review`` when they ask for a review,
     *mentioned* the Reviewer or name a commit not among *reviewed*, else ``info``.
     """
     if author in _TO_WORKER:
         if mentioned or _CHANGE_ASK.search(_NOT_BLOCKING.sub("", text)):
             return "address"
-        return "info" if _APPROVAL.search(text) else "read"
-    if mentioned or _REVIEW_ASK.search(text):
+        approval_only = _APPROVAL.search(text) and not _APPROVAL_CUE.search(text)
+        return "info" if approval_only else "read"
+    if mentioned or _REVIEW_ASK.search(_NEGATED_CLAUSE.sub("", text)):
         return "review"
     if author == "reviewer":
         return "info"

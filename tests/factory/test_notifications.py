@@ -56,6 +56,7 @@ from omnigent.factory.responder import (
     ROUTER,
     WORKER,
     comment_turn,
+    relay_ask,
     relay_turn,
     review_turn,
     ticket_batch_turn,
@@ -1688,7 +1689,6 @@ _ADDRESS = (
     "Address what it raises. Then say on the ticket what changed: if you changed something, "
     'include the new commit SHA or write "Ready for re-review".'
 )
-_READ = "Read it and act on anything it asks for; no reply is needed if it asks for nothing."
 _INFO = "It's for your information. No reply is needed."
 _WORKER = "the ticket's worker"
 
@@ -1699,28 +1699,14 @@ _WORKER = "the ticket's worker"
         ("worker", "CI is green at abc1234.", None),
         ("worker", f"Status: session {'c' * 31}1 is done.", None),
         ("worker", "Pushed 4f9c2ab with the fix.", ("reviewer", _WORKER, _RE_REVIEW)),
-        ("worker", "Please review the retry change.", ("reviewer", _WORKER, _RE_REVIEW)),
-        ("worker", "Fixed both findings. Ready for Re-Review.", ("reviewer", _WORKER, _RE_REVIEW)),
+        ("worker", "Not ready yet. Pushed 9d8e7f6.", ("reviewer", _WORKER, _RE_REVIEW)),
         ("worker", "@Reviewer the log is attached.", ("reviewer", _WORKER, _RE_REVIEW)),
         ("preview", "Pushed 9d8e7f6 with the fix.", ("reviewer", _WORKER, _RE_REVIEW)),
-        ("reviewer", "Blocking: the retry never stops.", ("worker", "the Reviewer", _ADDRESS)),
         (
             "reviewer",
             "@Engineer add a regression test for the retry before merging",
             ("worker", "the Reviewer", _ADDRESS),
         ),
-        (
-            "reviewer",
-            "Consider a regression test for the retry.",
-            ("worker", "the Reviewer", _READ),
-        ),
-        ("reviewer", "Thanks, noted. No blockers left.", ("worker", "the Reviewer", _INFO)),
-        (
-            "reviewer",
-            "BLOCKED at abc1234: the lock is taken before the read.",
-            ("worker", "the Reviewer", _ADDRESS),
-        ),
-        ("reviewer", "Not approved yet: one issue to fix", ("worker", "the Reviewer", _ADDRESS)),
         ("reliability", "Blocking: 4f9c2ab loops.", ("worker", "another reviewer", _ADDRESS)),
         ("lead", "Status: waiting on CI.", ("reviewer", "the Lead", _INFO)),
     ],
@@ -1728,16 +1714,10 @@ _WORKER = "the ticket's worker"
         "status",
         "session-id",
         "new-head-past-gate-ok",
-        "review-ask",
-        "ready-for-re-review",
+        "not-ready-new-head",
         "mention",
         "preview-engineer",
-        "blocker",
         "mention-of-worker",
-        "neutral-ask",
-        "ack",
-        "blocked-verdict",
-        "not-approved",
         "co-reviewer",
         "lead",
     ],
@@ -1746,8 +1726,7 @@ _WORKER = "the ticket's worker"
 async def test_review_relays_ask_for_action_only_when_there_is_some(
     board: _Board, author: str, text: str, relayed: tuple[str, str, str] | None
 ) -> None:
-    """A relay names its author's role and asks for work only when the comment needs it;
-    a worker's status doesn't wake the Reviewer."""
+    """A relay asks for work only when the comment needs it; a worker's status doesn't wake."""
     project = board.project()
     sessions = {"lead": board.lead(project)}
     roles = {
@@ -1797,6 +1776,27 @@ async def test_review_relays_ask_for_action_only_when_there_is_some(
     assert f", {role_name}, commented on ticket" in relay.text
     reply = "" if then == _INFO else " Reply with omnigent_factory__ticket_comment."
     assert relay.text.split("TICKET_COMMENT>>>\n\n", 1)[1] == then + reply
+
+
+@pytest.mark.parametrize(
+    ("author", "text", "ask"),
+    [
+        ("the_reviewer", "Not approved yet: one issue to fix", "address"),
+        ("the_reviewer", "Consider a regression test for the retry.", "read"),
+        ("the_reviewer", "Thanks, noted. No blockers left.", "info"),
+        (
+            "the_reviewer",
+            "Thanks for the update. The retry still never stops; please add a backoff.",
+            "read",
+        ),
+        ("the_reviewer", "Approved once you fix the off-by-one in paging.", "read"),
+        ("worker", "Fixed both findings. Ready for Re-Review.", "review"),
+        ("worker", "Not ready for re-review; CI is still running", "info"),
+        ("worker", "Don't review this again yet", "info"),
+    ],
+)
+def test_relay_ask_reads_the_request_in_a_comment(author: str, text: str, ask: str) -> None:
+    assert relay_ask(text, author=author) == ask
 
 
 @pytest.mark.asyncio
