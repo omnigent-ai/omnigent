@@ -681,9 +681,12 @@ async def _start_identity_session(
     sandbox_providers = server_sandbox_providers(request)
 
     def host_native_agent(identity: ProjectIdentity, *, keep_on_miss: bool) -> Agent | None:
-        """The native default the identity's host resolves, or ``None`` to keep the
-        role's agent when *keep_on_miss* (a role already on a copy of a native
-        default); otherwise the start refuses, as it always has."""
+        """The native default the identity's host resolves.
+
+        No connected host always refuses the start, as it always has, whether or not
+        the role already holds a copy. With *keep_on_miss* (a role on a copy of a
+        native default), a connected host that resolves no usable native default
+        returns ``None``, and the role keeps its copy; otherwise that refuses too."""
         saved_host = identity.session_overrides.get("host_id") or project.config.get("host_id")
         sandbox = saved_host == "__sandbox__" or uses_sandbox_placement(
             identity.session_overrides, project.config
@@ -704,8 +707,6 @@ async def _start_identity_session(
             else False
         )
         if not online and not sandbox:
-            if keep_on_miss:
-                return None
             raise OmnigentError(
                 f"Connect a host to start the {identity.name}",
                 code=ErrorCode.FACTORY_ROLE_AGENT_REQUIRED,

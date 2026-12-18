@@ -5420,7 +5420,7 @@ async def test_first_run_role_start_resolves_an_agent_after_a_host_connects(
         # An incomplete scan must preserve main's ordinary session creation.
         uncertain = await _start(client, pid, "orchestrator")
         assert uncertain.status_code == 200, uncertain.text
-    _online_host(app, monkeypatch)
+    online_host = _online_host(app, monkeypatch)
     for identity_id in ["orchestrator", role.json()["id"]]:
         started = await _start(client, pid, identity_id)
         assert started.status_code == 200, started.text
@@ -5432,6 +5432,21 @@ async def test_first_run_role_start_resolves_an_agent_after_a_host_connects(
         assert session.host_id is None and session.workspace is None
         again = await _start(client, pid, identity_id)
         assert again.status_code == 200 and again.json()["session_id"] == session.id
+    if offline_hosts < 21:
+        # With the history small enough to know none is online, a role that has claimed its
+        # copy is refused as a role without one is, and persists no session.
+        role_id = role.json()["id"]
+        active = app.state.factory.identities.get_identity(pid, role_id).active_session_id
+        assert await app.state.factory.conversation_store.delete_conversation(active)
+        app.state.host_store.set_offline(online_host)
+        sessions_before = len(app.state.factory.conversation_store.list_conversations().data)
+        refused = await _start(client, pid, role_id)
+        assert refused.status_code == 400, refused.text
+        assert refused.json()["error"]["code"] == "factory_role_agent_required", refused.text
+        assert refused.json()["error"]["message"] == "Connect a host to start the Developer"
+        assert (
+            len(app.state.factory.conversation_store.list_conversations().data) == sessions_before
+        )
     ticket = await client.post(
         f"/v1/projects/{pid}/tickets", json={"title": "Our first task"}, headers=HEADERS
     )
@@ -6526,3 +6541,31 @@ async def test_a_native_default_that_cannot_be_copied_runs_by_reference(
     session = app.state.factory.conversation_store.get_conversation(started.json()["session_id"])
     assert session is not None and session.agent_id == NATIVE_AGENT_ID
     assert SqlAlchemyProjectIdentityStore(db_uri).get_identity(project_id, pm).agent_id is None
+
+
+async def test_a_copy_holding_role_pinned_to_an_offline_host_is_refused(
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A role that claimed its native copy and is pinned to a host that went offline is
+    refused the way a role without a copy is, and no session is persisted."""
+    client = client_for("factory")
+    app = client._transport.app
+    project_id, pm = await _project_without_agents(client, db_uri)
+    host = _online_host(app, monkeypatch)
+    SqlAlchemyProjectIdentityStore(db_uri).update_identity(
+        project_id,
+        pm,
+        actor_user_id=ALICE,
+        session_overrides={"workspace": "/work/reviewer", "host_id": host},
+    )
+    started = await _start(client, project_id, pm)
+    assert started.status_code == 200, started.text
+    store = app.state.factory.conversation_store
+    assert await store.delete_conversation(started.json()["session_id"])
+    app.state.host_store.set_offline(host)
+    sessions_before = len(store.list_conversations().data)
+    refused = await _start(client, project_id, pm)
+    assert refused.status_code == 400, refused.text
+    assert refused.json()["error"]["code"] == "factory_role_agent_required", refused.text
+    assert refused.json()["error"]["message"] == "Connect a host to start the Reviewer"
+    assert len(store.list_conversations().data) == sessions_before
