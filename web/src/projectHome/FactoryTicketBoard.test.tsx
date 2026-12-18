@@ -13090,16 +13090,21 @@ describe("Rules contents", () => {
     );
     const select = (name: string) => fireEvent.click(sections.getByRole("link", { name }));
     if (!editing) {
-      const edits = ["Mandate", "Stages", "Approvals", "Ownership & access", "Advanced"].flatMap(
-        (name) => {
-          select(name);
-          expect(sections.getByRole("link", { name })).toHaveAttribute("aria-current", "page");
-          expect(within(rules).getByRole("heading", { name })).toBeVisible();
-          return within(rules)
-            .queryAllByRole("button", { name: /^Edit/ })
-            .map((button) => button.textContent);
-        },
-      );
+      const edits = [
+        "Mandate",
+        "Stages",
+        "Ticket kinds",
+        "Approvals",
+        "Ownership & access",
+        "Advanced",
+      ].flatMap((name) => {
+        select(name);
+        expect(sections.getByRole("link", { name })).toHaveAttribute("aria-current", "page");
+        expect(within(rules).getByRole("heading", { name })).toBeVisible();
+        return within(rules)
+          .queryAllByRole("button", { name: /^Edit/ })
+          .map((button) => button.textContent);
+      });
       expect(edits).toEqual(
         level >= LEVEL_MANAGE
           ? [
@@ -13128,6 +13133,7 @@ describe("Rules contents", () => {
       expect(sections.queryByRole("link", { name: "Project tools" })).toBeNull();
       select("Approvals");
       expect(within(rules).getByText(/Effective sign-off policy: Not available yet/)).toBeVisible();
+      select("Ticket kinds");
       if ("invalidRules" in row)
         expect(
           within(rules).getByText(
@@ -13144,6 +13150,7 @@ describe("Rules contents", () => {
           within(rules).getByText(/Non-owner landing profile \(configured\): Not configured/),
         ).toBeVisible();
       }
+      select("Approvals");
       await within(rules).findByText(/Router: helper/);
       select("Ownership & access");
       expect(within(rules).queryByText(/Board readers:/)?.textContent ?? null).toBe(
@@ -13306,7 +13313,7 @@ describe("Rules contents", () => {
 
   describe("owner work rules", () => {
     const project = `/v1/projects/${PROJECT_ID}`;
-    const entry = "/projects/Payments?tab=rules&rules_section=approvals";
+    const entry = "/projects/Payments?tab=rules&rules_section=kinds";
     const owner = { allowed: true, requires: ["approved"] };
     const feature = {
       id: "feature",
@@ -13330,13 +13337,13 @@ describe("Rules contents", () => {
     const updatedBug = { ...bug, start: { instructions: "Reproduce" } };
     const updatedRules = { ...defaults, kinds: [updated, bug] };
     const savedRules = { ...defaults, kinds: [updated, updatedBug] };
-    const regions = () =>
-      screen.getAllByRole("region", { name: "Ticket kinds and configured work rules" });
+    const regions = () => screen.getAllByRole("region", { name: "Ticket kinds" });
 
     it("edits defaults and custom approvals together and can clear every rule", async () => {
       const { writes, preconditions, server } = serveWorkRules(true);
-      renderHome(true, entry);
+      renderHome(true, "/projects/Payments?tab=rules&rules_section=approvals");
       const section = within(await screen.findByRole("region", { name: "Approval rules" }));
+      expect(screen.queryByRole("region", { name: "Ticket kinds" })).toBeNull();
       fireEvent.click(section.getByText("Edit approvals"));
       fireEvent.click(section.getByText("Remove approval"));
       fireEvent.click(section.getByText("Restore Technical review"));
@@ -13562,10 +13569,8 @@ describe("Rules contents", () => {
         return serveLead(method, path);
       },
     });
-    renderHome(true, "/projects/Payments?tab=rules&rules_section=approvals");
-    const rules = within(
-      await screen.findByRole("region", { name: "Ticket kinds and configured work rules" }),
-    );
+    renderHome(true, "/projects/Payments?tab=rules&rules_section=kinds");
+    const rules = within(await screen.findByRole("region", { name: "Ticket kinds" }));
     const reads = () =>
       recorded.filter(({ method, path }) => method === "GET" && path === settingsPath);
     const initialReads = reads().length;
