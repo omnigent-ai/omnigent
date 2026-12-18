@@ -1883,6 +1883,14 @@ class FactoryNotifications:
                 for session in (first, *others.values())
                 if session.id != author
             ]
+            held = [
+                delivery
+                for delivery in deliveries
+                if delivery_id(event, delivery.session.id) in self._held_deliveries
+            ]
+            if held and ticket.stage_id != stage.id:
+                # The ticket left review while the move was held: settle with no new handoff.
+                return _Plan([held], automatic="ticket_update")
             # A listed reviewer role not running yet keeps the move pending until it starts.
             extras = reviewer_ids[1:]
             waiting = bool(extras) and len(others) < len(

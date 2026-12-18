@@ -1674,10 +1674,17 @@ async def test_listed_reviewers_are_left_out_of_the_worker_relay(board: _Board) 
     assert handoffs == [(reviewing, "ticket_update"), (also_listed, "ticket_update")]
     # The third reviewer isn't running, so the move stays pending and reaches it once it starts.
     assert board.states(project, ticket, "updated")[-1] == NOTIFICATION_PENDING
+    # A held move whose ticket leaves review first settles with no late or repeated handoff.
+    finished = board.ticket(project, worker)
+    tickets.update_ticket(board.factory, board.agent(project, worker), finished, stage_id="review")
+    await board.worker.run_pass()
+    assert board.sent.to()[2:] == [reviewing, also_listed]
+    tickets.update_ticket(board.factory, board.agent(project, worker), finished, stage_id="done")
     late = board.session(project, third)
     await board.worker.run_pass()
-    assert board.sent.to()[2:] == [late]
+    assert board.sent.to()[4:] == [late]
     assert board.states(project, ticket, "updated")[-1] == NOTIFICATION_QUEUED
+    assert board.states(project, finished, "updated")[0] == NOTIFICATION_QUEUED
     # A worker's comment goes to the first reviewer. The second reviewer's goes to the worker
     # as another reviewer's, never to the first reviewer.
     board.comment(project, ticket, "Ready: commit abc1234.", by=worker)
@@ -1693,11 +1700,11 @@ async def test_listed_reviewers_are_left_out_of_the_worker_relay(board: _Board) 
     # though the other reviewer commented last.
     board.comment(project, ticket, "One blocking finding.", by=reviewing)
     await board.worker.run_pass()
-    _first, _second, _third, relayed, opinion, replied = board.sent.turns
+    relayed, opinion, replied = board.sent.turns[5:]
     assert relayed.session_id == reviewing and "Ready: commit abc1234." in relayed.text
     assert opinion.session_id == worker and "another reviewer, commented" in opinion.text
     assert replied.session_id == worker and "One blocking finding." in replied.text
-    assert board.sent.to().count(also_listed) == 1
+    assert board.sent.to().count(also_listed) == 2
 
 
 _RE_REVIEW = "Re-review what it points to and post your findings."
@@ -1820,6 +1827,7 @@ async def test_review_relays_ask_for_action_only_when_there_is_some(
         ("worker", "Fixed it; review now.", "review"),
         ("worker", "I will review this patch myself.", "info"),
         ("worker", "The failure happens when you review this output.", "info"),
+        ("worker", "The failure happens when you review it again.", "info"),
     ],
 )
 def test_relay_ask_reads_the_request_in_a_comment(author: str, text: str, ask: str) -> None:

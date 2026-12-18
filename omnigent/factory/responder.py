@@ -292,7 +292,7 @@ _CLAUSE_BREAK = re.compile(_CLAUSE_BREAK_TEXT, re.IGNORECASE)
 _CLAUSE_OPENING = re.compile(rf"(?:{_CLAUSE_BREAK_TEXT})?\s*", re.IGNORECASE)
 _REVIEW_ASK = re.compile(
     r"\b(?:please (?:re-?)?review|ready for (?:another |a )?(?:re-?)?review|"
-    r"(?:can|could) you (?:re-?)?review|review (?:it |this )?again|re-?review please|"
+    r"(?:can|could) you (?:re-?)?review|re-?review please|"
     r"request(?:ing)? (?:a |another )?(?:re-?)?review|ptal)\b"
     # A clause that opens with an imperative review: "Fixed it and review now.", "Review, please."
     rf"|(?:^|{_CLAUSE_BREAK_TEXT})\s*(?:re-?)?review\b"
