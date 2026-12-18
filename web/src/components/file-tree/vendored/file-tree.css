@@ -4,7 +4,8 @@
  * custom properties on the root element.
  */
 
-[data-file-tree] {
+[data-file-tree],
+[data-workspace-file-list] {
   --trees-accent: var(--trees-accent-override, #009fff);
   --trees-fg: var(--trees-fg-override, light-dark(#6c6c71, #adadb1));
   --trees-fg-muted: var(--trees-fg-muted-override, #84848a);
