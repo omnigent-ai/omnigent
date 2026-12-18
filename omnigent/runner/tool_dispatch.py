@@ -5477,6 +5477,7 @@ async def _execute_browser_tool(
     )
     from omnigent.runner.chrome_browser_agent_routing import (
         host_chrome_browser_enabled,
+        mac_chrome_eligible,
         session_browser_mode,
         watch_the_flag,
     )
@@ -5501,10 +5502,14 @@ async def _execute_browser_tool(
     # Strip the ``browser_`` prefix so the wire ``action`` matches the
     # frozen contract (navigate / snapshot / click / type / screenshot).
     action = tool_name[len("browser_") :]
+    request: _JsonObject = {"action": action, "args": args}
+    # Sent only when true, so an ineligible action's request is unchanged.
+    if await mac_chrome_eligible(server_client, agent_spec, harness=harness):
+        request["mac_chrome_eligible"] = True
     try:
         resp = await server_client.post(
             f"{_session_url(conversation_id)}/browser/action_request",
-            json={"action": action, "args": args},
+            json=request,
             timeout=_BROWSER_ACTION_TIMEOUT,
         )
     except httpx.ReadTimeout:

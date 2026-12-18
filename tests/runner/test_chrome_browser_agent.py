@@ -44,6 +44,7 @@ from omnigent.runner.chrome_browser_agent_routing import (
     agent_network_restricted,
     apply_host_chrome_answer,
     host_chrome_browser_enabled,
+    mac_chrome_eligible,
     refresh_host_chrome_after_reconnect,
 )
 from omnigent.runner.chrome_browser_state import (
@@ -534,6 +535,109 @@ async def test_host_chrome_needs_a_host_owned_chrome_the_feature_and_an_open_net
     # The tab's own flag alone keeps agents on the desktop app's browser.
     async with _info_client({"chrome_browser": True}, requests) as client:
         assert await host_chrome_browser_enabled(client, _spec()) is False
+
+
+async def test_mac_chrome_eligibility_needs_no_host_chrome_chrome_browser_and_an_open_network(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.delenv(chrome_browser.CHROME_BROWSER_CDP_URL_ENV, raising=False)
+    monkeypatch.delenv(CHROME_BROWSER_STATE_FILE_ENV, raising=False)
+    requests: list[str] = []
+    # chrome_browser alone: the host Chrome's agent tools flag isn't needed.
+    async with _info_client({"chrome_browser": True}, requests) as client:
+        assert await mac_chrome_eligible(client, _spec()) is True
+        assert await mac_chrome_eligible(client, _spec(OSEnvSandboxSpec(type="linux_bwrap")))
+        requests.clear()
+        # Without the spec there's no telling what its sandbox allows: fail closed.
+        assert await mac_chrome_eligible(client, None) is False
+        for sandbox in _RESTRICTED_SANDBOXES:
+            assert await mac_chrome_eligible(client, _spec(sandbox)) is False
+        assert await mac_chrome_eligible(client, _spec(), harness="pi-native") is False
+        # The host's own Chrome drives the tools instead.
+        _host_owns_chrome(monkeypatch, tmp_path / "state.json")
+        assert await mac_chrome_eligible(client, _spec()) is False
+        assert requests == []
+    monkeypatch.delenv(chrome_browser.CHROME_BROWSER_CDP_URL_ENV)
+    for features in ({"chrome_browser": False}, {"chrome_browser_agent_tools": True}, {}):
+        async with _info_client(features, requests) as client:
+            assert await mac_chrome_eligible(client, _spec()) is False
+
+
+def _action_request_server(
+    features: dict[str, bool], bodies: list[dict[str, Any]]
+) -> httpx.AsyncClient:
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/info":
+            return httpx.Response(200, json={"features": features})
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json={"ok": True})
+
+    return httpx.AsyncClient(base_url="http://server", transport=httpx.MockTransport(respond))
+
+
+@pytest.mark.parametrize(
+    ("features", "harness", "stamped"),
+    [
+        ({"chrome_browser": True}, "claude-sdk", True),
+        ({"chrome_browser": False}, "claude-sdk", False),
+        ({"chrome_browser": True}, "pi-native", False),
+    ],
+)
+async def test_a_desktop_browser_action_carries_the_mac_chrome_stamp(
+    monkeypatch: pytest.MonkeyPatch,
+    features: dict[str, bool],
+    harness: str,
+    stamped: bool,
+) -> None:
+    from omnigent.runner.tool_dispatch import execute_tool
+
+    monkeypatch.delenv(chrome_browser.CHROME_BROWSER_CDP_URL_ENV, raising=False)
+    monkeypatch.delenv(CHROME_BROWSER_STATE_FILE_ENV, raising=False)
+    bodies: list[dict[str, Any]] = []
+    async with _action_request_server(features, bodies) as client:
+        output = await execute_tool(
+            tool_name="browser_snapshot",
+            arguments="{}",
+            server_client=client,
+            agent_spec=_spec(),
+            conversation_id="session-a",
+            effective_harness=harness,
+        )
+
+    assert json.loads(output) == {"ok": True}
+    expected: dict[str, Any] = {"action": "snapshot", "args": {}}
+    if stamped:
+        expected["mac_chrome_eligible"] = True
+    assert bodies == [expected]
+
+
+async def test_a_restricted_agent_or_a_host_chrome_sends_no_stamp(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from omnigent.runner.tool_dispatch import execute_tool
+
+    monkeypatch.delenv(chrome_browser.CHROME_BROWSER_CDP_URL_ENV, raising=False)
+    monkeypatch.delenv(CHROME_BROWSER_STATE_FILE_ENV, raising=False)
+    bodies: list[dict[str, Any]] = []
+    async with _action_request_server({"chrome_browser": True}, bodies) as client:
+        await execute_tool(
+            tool_name="browser_snapshot",
+            arguments="{}",
+            server_client=client,
+            agent_spec=_spec(OSEnvSandboxSpec(type="linux_bwrap", allow_network=False)),
+            conversation_id="session-a",
+        )
+        # With host Chrome owned but its agent tools off, actions use the desktop unstamped.
+        _host_owns_chrome(monkeypatch, tmp_path / "state.json")
+        await execute_tool(
+            tool_name="browser_snapshot",
+            arguments="{}",
+            server_client=client,
+            agent_spec=_spec(),
+            conversation_id="session-a",
+        )
+
+    assert bodies == [{"action": "snapshot", "args": {}}] * 2
 
 
 async def test_a_host_that_turned_its_chrome_off_keeps_agents_off_it(

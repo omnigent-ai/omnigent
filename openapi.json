@@ -19791,6 +19791,26 @@
         "summary": "Branding Logo"
       }
     },
+    "/v1/chrome_browser/profile_setup": {
+      "get": {
+        "description": "The server's profile setup setting, which wins over a host's own; `null` if none.",
+        "operationId": "get_chrome_browser_deployment_profile_setup_v1_chrome_browser_profile_setup_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Chrome Browser Deployment Profile Setup",
+        "tags": [
+          "chrome-browser"
+        ]
+      }
+    },
     "/v1/extensions": {
       "get": {
         "description": "List extensions installed and enabled when the server started.\n\nV1 treats operator installation as enablement. Installing, removing, or\nupgrading a package requires a server restart to refresh this snapshot.",
