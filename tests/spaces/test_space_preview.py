@@ -684,15 +684,15 @@ def test_template_literals_reject_what_they_cannot_reproduce(raw: str, message: 
         assets._template_literal("export const NAME = `" + raw + "`;\n", "NAME", "source.ts")
 
 
-def _hold_scenario(tmp_path: Path, steps: list[dict]) -> dict:
+def _hold_scenario(tmp_path: Path, steps: list[dict], seed: dict | None = None) -> dict:
     node = shutil.which("node")
     if node is None:
         pytest.skip("node is needed to run the stand-in host harness")
     scenario = {
         "scriptsDir": str(SCRIPTS_DIR),
         "contract": _contract(),
-        "seed": SEED,
-        "context": _context(SEED),
+        "seed": seed or SEED,
+        "context": _context(seed or SEED),
         "failures": [],
         "steps": steps,
         "settleMs": 200,
@@ -1018,25 +1018,7 @@ def test_seeded_tickets_are_counted_paged_and_refused_while_hidden(tmp_path: Pat
         {"control": "hidden", "hidden": False},
         {"request": {"method": "tickets.v1.summary"}},
     ]
-    scenario = {
-        "scriptsDir": str(SCRIPTS_DIR),
-        "contract": _contract(),
-        "seed": seed,
-        "context": _context(seed),
-        "steps": node_steps,
-    }
-    node = shutil.which("node")
-    if node is None:
-        pytest.skip("node is needed to run the stand-in host harness")
-    (tmp_path / "scenario.json").write_text(json.dumps(scenario))
-    completed = subprocess.run(
-        [node, str(HARNESS), str(tmp_path / "scenario.json")],
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=True,
-    )
-    outcome = json.loads(completed.stdout)
+    outcome = _hold_scenario(tmp_path, node_steps, seed)
     assert outcome["init"]["ticketsAvailable"] is True
     summary, page, refused, shown = outcome["responses"]
     counts = {stage["id"]: stage["count"] for stage in summary["result"]["stages"]}

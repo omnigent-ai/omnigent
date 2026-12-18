@@ -61,23 +61,25 @@ const frameWindow = {
   addEventListener(type, fn) { if (type === "message") frameListeners.push(fn); },
   removeEventListener() {},
 };
-const frameContext = vm.createContext({
-  window: frameWindow, document: { visibilityState: "visible" },
-  crypto: globalThis.crypto, TextEncoder, AbortController, setTimeout, clearTimeout,
-});
-vm.runInContext(`(${scenario.runtime})(${JSON.stringify(config)});`, frameContext);
-
-// The page: fake DOM and manual clock; with `legacyHost` the visibility members are hidden, as on
+// One document for the SDK runtime and the page; with `legacyHost` the visibility members are hidden, as on
 // a host from before they existed.
 const doc = {
   visibilityState: "visible", listeners: {},
   createElement: (tag) => new El(tag),
   createTextNode: (text) => ({ text }),
   getElementById: () => root,
-  addEventListener(type, fn) { this.listeners[type] = fn; },
+  // The SDK and the page listen on the same document, as in a real frame.
+  addEventListener(type, fn) { (this.listeners[type] = this.listeners[type] || []).push(fn); },
 };
 const root = new El("main");
+const frameContext = vm.createContext({
+  window: frameWindow, document: doc,
+  crypto: globalThis.crypto, TextEncoder, AbortController, setTimeout, clearTimeout,
+});
+vm.runInContext(`(${scenario.runtime})(${JSON.stringify(config)});`, frameContext);
+
 let timers = [];
+const delays = []; // every delay the page asked of its clock, in order
 const sdk = frameWindow.omnigent;
 const pageSdk = scenario.legacyHost
   ? Object.freeze({
@@ -91,7 +93,7 @@ const pageSdk = scenario.legacyHost
   : sdk;
 const pageContext = vm.createContext({
   document: doc, Date, Math, Set, Promise, TypeError, Error, Object, console,
-  setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
+  setTimeout: (fn, ms) => { timers.push({ fn, ms }); delays.push(ms); return timers.length; },
   clearTimeout: (id) => { if (timers[id - 1]) timers[id - 1] = null; },
   window: { omnigent: pageSdk },
 });
@@ -104,6 +106,7 @@ const snap = (label) => ({
   rows: root.has("ov-row").length,
   skeleton: root.has("ov-skel").length > 0,
   timers: timers.filter(Boolean).length,
+  delays: delays.slice(),
   reads: ticketReads(),
 });
 function click(text) {
@@ -126,7 +129,7 @@ function click(text) {
     } else if (name === "hostHide") host.configure({ hidden: true });
     else if (name === "hostShow") host.configure({ hidden: false });
     else if (name === "hide") doc.visibilityState = "hidden";
-    else if (name === "show") { doc.visibilityState = "visible"; doc.listeners.visibilitychange(); }
+    else if (name === "show") { doc.visibilityState = "visible"; (doc.listeners.visibilitychange || []).forEach((fn) => fn()); }
     else if (name === "host") host.configure(action.host);
     else if (name === "click") click(action.click);
     else if (name === "wait") await sleep(action.wait);

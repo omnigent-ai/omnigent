@@ -19,9 +19,6 @@ from tests.spaces.test_space_preview import _context, _render
 SKILL_DIR = Path(__file__).resolve().parents[2] / "omnigent" / "resources" / "skills" / "space"
 SCRIPTS_DIR = SKILL_DIR / "scripts"
 PAGE = SKILL_DIR / "references" / "project-overview-page.html"
-KIT_CSS = (
-    Path(__file__).resolve().parents[2] / "web" / "src" / "spaces" / "sdk" / "spaceDesignKit.ts"
-)
 HARNESS = Path(__file__).resolve().parent / "project_overview_harness.cjs"
 
 STAGES = [
@@ -103,7 +100,7 @@ def test_a_populated_board_shows_counts_sections_and_review_tickets(tmp_path: Pa
     assert seen["timers"] == 1  # the next refresh is armed
 
 
-def test_empty_sections_unsupported_pages_and_empty_projects_render_their_own_state(
+def test_empty_unsupported_empty_project_and_declined_states_render_their_own_page(
     tmp_path: Path,
 ) -> None:
     quiet = _run(tmp_path, _seed([_ticket("in_progress", "Sample task")]))["first"]
@@ -114,6 +111,9 @@ def test_empty_sections_unsupported_pages_and_empty_projects_render_their_own_st
     outside = _run(tmp_path, _seed([_ticket("open", "Sample")], ticketsAvailable=False))["first"]
     assert "Open this on the project's Home tab" in outside["text"]
     assert outside["timers"] == 0
+    declined = _run(tmp_path, _seed([_ticket("open", "Sample")], ticketConsent="denied"))["first"]
+    assert "needs your OK" in declined["text"] and "Ask again" in declined["text"]
+    assert declined["timers"] == 0
 
 
 def test_a_board_with_nine_queried_stages_loads_within_the_request_budget(tmp_path: Path) -> None:
@@ -138,23 +138,38 @@ def test_a_match_beyond_the_first_page_is_never_reported_as_all_clear(tmp_path: 
     seen = _run(tmp_path, _seed(items), [{"click": "Check older tickets"}])
     first = seen["first"]
     assert "You're all caught up" not in first["text"]
-    assert "No match in the newest 50 tickets" in first["text"]
+    assert "No match in the 50 tickets read so far" in first["text"]
     assert "Check older tickets" in first["text"]
     after = seen["click#0"]
-    assert "Sample old question" in after["text"] and "No match in the newest" not in after["text"]
+    assert "Sample old question" in after["text"] and "No match in the" not in after["text"]
     assert after["reads"] > first["reads"]  # one more page read, only because the viewer asked
 
 
-def test_a_refresh_reads_as_deep_as_the_viewer_asked(tmp_path: Path) -> None:
-    items = [_ticket("open", f"Sample ticket {n}") for n in range(50)]
-    items.append(_ticket("open", "Sample old question", needsInput=True))
-    seen = _run(tmp_path, _seed(items), [{"click": "Check older tickets"}, "fire"])
+@pytest.mark.parametrize("stage_id", ["open", "constructor", "__proto__"])
+def test_a_refresh_reads_as_deep_as_the_viewer_asked(tmp_path: Path, stage_id: str) -> None:
+    # Stage ids come from the project, so inherited property names must work as ids too.
+    stages = [{**stage, "id": stage_id} if stage["id"] == "open" else stage for stage in STAGES]
+    items = [_ticket(stage_id, f"Sample ticket {n}") for n in range(50)]
+    items.append(_ticket(stage_id, "Sample old question", needsInput=True))
+    seen = _run(tmp_path, _seed(items, stages), [{"click": "Check older tickets"}, "fire"])
     clicked, refreshed = seen["click#0"], seen["fire#1"]
     assert "Sample old question" in clicked["text"]
     assert "Sample old question" in refreshed["text"], "the older match survives the refresh"
     # The summary, the four stage lists, and the one older page of the open stage.
     assert refreshed["reads"] - clicked["reads"] == 6
     assert refreshed["timers"] == 1
+
+
+def test_a_refresh_stops_at_five_pages_a_stage_and_offers_the_search_again(tmp_path: Path) -> None:
+    items = [_ticket("open", f"Sample ticket {n}") for n in range(250)]
+    items.append(_ticket("open", "Sample deep question", needsInput=True))  # on the sixth page
+    seen = _run(tmp_path, _seed(items), [{"click": "Check older tickets"}] * 5 + ["fire"])
+    deepest, refreshed = seen["click#4"], seen["fire#5"]
+    assert "Sample deep question" in deepest["text"]
+    # Summary, four stage lists, and four older pages of the open stage: the ceiling.
+    assert refreshed["reads"] - deepest["reads"] == 9
+    assert "Sample deep question" not in refreshed["text"]
+    assert "Check older tickets" in refreshed["text"]
 
 
 def test_a_refresh_that_overlaps_an_older_page_read_keeps_both_results(tmp_path: Path) -> None:
@@ -173,7 +188,7 @@ def test_a_refresh_that_overlaps_an_older_page_read_keeps_both_results(tmp_path:
     )
     final = seen["wait#4"]
     assert "Sample old question" in final["text"]
-    assert "No match in the newest" not in final["text"]
+    assert "No match in the" not in final["text"]
     assert final["timers"] == 1
 
 
@@ -217,12 +232,7 @@ def test_repeated_failures_say_the_board_could_not_be_reached_without_naming_a_c
     assert "Couldn't reach the board" in final["text"] and "Try again" in final["text"]
     assert "Home tab" not in final["text"] and "hidden" not in final["text"]
     assert final["timers"] == 1
-
-
-def test_a_declined_prompt_offers_to_ask_again_and_stops_polling(tmp_path: Path) -> None:
-    seen = _run(tmp_path, _seed([_ticket("open", "Sample")], ticketConsent="denied"))["first"]
-    assert "needs your OK" in seen["text"] and "Ask again" in seen["text"]
-    assert seen["timers"] == 0
+    assert final["delays"] == [2000, 4000, 8000, 15000]  # the retry backoff, in order
 
 
 def test_with_the_visibility_api_a_hidden_page_reads_nothing_and_a_shown_one_reads_again(
@@ -270,6 +280,39 @@ def test_hiding_the_page_during_the_first_read_is_quiet_and_recovers_when_shown(
     assert shown["timers"] == 1
 
 
+def test_hiding_during_an_older_page_read_is_no_failure_and_a_real_failure_clears_on_refresh(
+    tmp_path: Path,
+) -> None:
+    items = [_ticket("open", f"Sample ticket {n}") for n in range(50)]
+    items.append(_ticket("open", "Sample old question", needsInput=True))
+    hidden = _run(
+        tmp_path,
+        _seed(items),
+        [
+            {"host": {"latencyMs": 300}},
+            {"click": "Check older tickets"},
+            "hostHide",
+            {"wait": 800},
+            "hostShow",
+            {"wait": 1500},
+            {"click": "Check older tickets"},
+            {"wait": 1500},
+        ],
+    )
+    refused = hidden["wait#3"]
+    assert "Couldn't load, try again" not in refused["text"]
+    assert "Check older tickets" in refused["text"]
+    assert "Sample old question" in hidden["wait#7"]["text"]
+    broken = {"method": "tickets.v1.list", "code": "INTERNAL", "count": 1}
+    failed = _run(
+        tmp_path,
+        _seed(items),
+        [{"host": {"failures": [broken]}}, {"click": "Check older tickets"}, "fire"],
+    )
+    assert "Couldn't load, try again" in failed["click#1"]["text"]
+    assert "Couldn't load, try again" not in failed["fire#2"]["text"]
+
+
 def test_a_page_hidden_from_the_start_waits_without_an_error_and_reads_when_shown(
     tmp_path: Path,
 ) -> None:
@@ -295,12 +338,3 @@ def test_without_the_visibility_api_a_failed_read_recovers_when_the_document_is_
         failures=[failing],
     )
     assert "Sample task" in result["show#1"]["text"]
-
-
-def test_the_starter_page_uses_only_design_kit_classes_beyond_its_own() -> None:
-    kit = set(re.findall(r"\.(omni-[a-z_-]+)", KIT_CSS.read_text()))
-    page = PAGE.read_text()
-    used = set(re.findall(r"\bomni-[a-z_-]+", " ".join(re.findall(r'class="([^"]*)"', page))))
-    used |= set(re.findall(r"\bomni-(?:button|badge)(?:--[a-z]+)?", page))
-    assert '<body class="omni-page">' in page
-    assert {name.rstrip("-") for name in used} <= kit

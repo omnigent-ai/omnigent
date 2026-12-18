@@ -205,7 +205,8 @@ const READ_POOL = 3;           // stage reads in flight at once; the SDK allows 
   const isHidden = () => (hostVisibility ? !client.ui.visible : document.visibilityState !== "visible");
   const expanded = new Set();
   const olderFailed = new Set();
-  const depth = {};          // stage id -> older pages the viewer asked for
+  // Stage ids come from the project, so any stage-keyed state is a Map, never a plain object.
+  const depth = new Map();   // stage id -> older pages the viewer asked for
   let paging = false;
 
   /* ---- small helpers ---- */
@@ -265,8 +266,8 @@ const READ_POOL = 3;           // stage reads in flight at once; the SDK allows 
     for (const section of SECTIONS) {
       for (const stage of stagesFor(section, stages)) if (!needed.includes(stage.id)) needed.push(stage.id);
     }
-    const tickets = {};
-    const cursors = {};
+    const tickets = new Map();
+    const cursors = new Map();
     let next = 0;
     let failed = false;
     // A small pool, not one request per stage: the SDK refuses calls past its in-flight budget.
@@ -278,13 +279,13 @@ const READ_POOL = 3;           // stage reads in flight at once; the SDK allows 
           let items = page.items;
           let cursor = page.nextCursor || null;
           // A refresh reads as deep as the viewer asked, one page after another, up to the cap.
-          for (let n = 0; n < Math.min(depth[id] || 0, MAX_EXTRA_PAGES) && cursor; n += 1) {
+          for (let n = 0; n < Math.min(depth.get(id) || 0, MAX_EXTRA_PAGES) && cursor; n += 1) {
             page = await client.tickets.list({ stageId: id, limit: LIST_LIMIT, cursor });
             items = items.concat(page.items);
             cursor = page.nextCursor || null;
           }
-          tickets[id] = items;
-          cursors[id] = cursor;
+          tickets.set(id, items);
+          cursors.set(id, cursor);
         } catch (error) {
           failed = true;
           throw error;
@@ -335,6 +336,7 @@ const READ_POOL = 3;           // stage reads in flight at once; the SDK allows 
           return;
         }
         board = await readBoard();
+        olderFailed.clear(); // a read that worked ends any older-page failure notice
         failure = null;
         failures = 0;
       } catch (error) {
@@ -427,15 +429,18 @@ const READ_POOL = 3;           // stage reads in flight at once; the SDK allows 
     const stages = stagesFor(section, board.stages);
     let items = [];
     let truncated = false;
+    let read = 0; // tickets read for this section so far, whatever the filter keeps
     for (const stage of stages) {
-      for (const t of board.tickets[stage.id] || []) items.push({ t, stage });
-      if (board.cursors[stage.id]) truncated = true;
+      const loaded = board.tickets.get(stage.id) || [];
+      read += loaded.length;
+      for (const t of loaded) items.push({ t, stage });
+      if (board.cursors.get(stage.id)) truncated = true;
     }
     items.sort((a, b) => b.t.updatedAt - a.t.updatedAt);
     if (section.recentDays) items = items.filter((x) => x.t.updatedAt >= now - section.recentDays * 86400);
     if (section.filter) items = items.filter((x) => section.filter(x.t));
     if (section.skipShown) items = items.filter((x) => !shown.has(x.t.id));
-    return { items, truncated };
+    return { items, truncated, read };
   }
 
   // One more page for each of the section's stages that has one, only when the viewer asks.
@@ -448,16 +453,17 @@ const READ_POOL = 3;           // stage reads in flight at once; the SDK allows 
       const current = board;
       try {
         for (const stage of stagesFor(SECTIONS[index], current.stages)) {
-          const cursor = current.cursors[stage.id];
+          const cursor = current.cursors.get(stage.id);
           if (!cursor) continue;
           const page = await client.tickets.list({ stageId: stage.id, limit: LIST_LIMIT, cursor });
-          current.tickets[stage.id] = (current.tickets[stage.id] || []).concat(page.items);
-          current.cursors[stage.id] = page.nextCursor || null;
-          depth[stage.id] = (depth[stage.id] || 0) + 1;
+          current.tickets.set(stage.id, (current.tickets.get(stage.id) || []).concat(page.items));
+          current.cursors.set(stage.id, page.nextCursor || null);
+          depth.set(stage.id, (depth.get(stage.id) || 0) + 1);
         }
         expanded.add(index);
       } catch (error) {
-        olderFailed.add(index);
+        // A read refused because the page was hidden is no failure; the cursor stays for another try.
+        if (!(hostVisibility && isHidden())) olderFailed.add(index);
       } finally {
         paging = false;
         render();
@@ -471,7 +477,7 @@ const READ_POOL = 3;           // stage reads in flight at once; the SDK allows 
   }
 
   function sectionCard(section, shown, index) {
-    const { items, truncated } = sectionTickets(section, shown);
+    const { items, truncated, read } = sectionTickets(section, shown);
     const open = expanded.has(index);
     const limit = section.limit || 6;
     const visible = open ? items : items.slice(0, limit);
@@ -486,7 +492,7 @@ const READ_POOL = 3;           // stage reads in flight at once; the SDK allows 
     if (items.length === 0) {
       // Only the newest tickets were read when more remain, so an empty list is not "nothing".
       const [headline, sentence] = truncated
-        ? ["No match in the newest " + LIST_LIMIT + " tickets", "Older tickets may still match."]
+        ? ["No match in the " + read + " tickets read so far", "Older tickets may still match."]
         : section.empty || ["Nothing here", ""];
       body = h("div", { class: "ov-empty" }, svg(truncated ? ART.search : ART[section.art] || ART.tray),
         h("div", {}, h("p", {}, h("strong", {}, headline), sentence), truncated && olderButton(index)));

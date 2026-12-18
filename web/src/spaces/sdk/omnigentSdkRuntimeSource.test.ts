@@ -1868,6 +1868,8 @@ describe("omnigent SDK runtime", () => {
           .watch((snapshot) => partialSnapshots.push(snapshot));
         await answerChangeCheck(partial.hostPort);
         await answerListReads(partial.hostPort); // read at 0; the safety read is due at 300 s
+        const visibility: boolean[] = [];
+        partial.client.ui.onVisibilityChange((visible) => visibility.push(visible));
 
         const sentBeforeHiding = partial.hostPort.peer?.posted.length ?? 0;
         document.visibilityState = "hidden";
@@ -1875,6 +1877,8 @@ describe("omnigent SDK runtime", () => {
         partial.hostPort.postMessage({ v: 1, kind: "event", event: "ui.visibility", hidden: true });
         // Six minutes hidden: the safety read is overdue, but nothing is read.
         await vi.advanceTimersByTimeAsync(6 * 60_000);
+        expect(visibility).toEqual([false]);
+        expect(partial.client.ui.visible).toBe(false);
         const sentWhileHidden = partial.hostPort.peer?.posted.length ?? 0;
         expect(requestsOn(partial.hostPort, sentBeforeHiding).map(methodOf)).toEqual([]);
 
@@ -1887,6 +1891,9 @@ describe("omnigent SDK runtime", () => {
         });
         await vi.advanceTimersByTimeAsync(0);
         expect(partial.hostPort.peer?.posted.slice(sentWhileHidden)).toEqual([]);
+        // The document is still hidden, so the page is still not visible and nobody is told.
+        expect(partial.client.ui.visible).toBe(false);
+        expect(visibility).toEqual([false]);
 
         // The document shows too: the change check and the overdue read go out at once.
         document.visibilityState = "visible";
@@ -1896,6 +1903,8 @@ describe("omnigent SDK runtime", () => {
           "data.v1.changes",
           "data.v1.list",
         ]);
+        expect(visibility).toEqual([false, true]);
+        expect(partial.client.ui.visible).toBe(true);
         const readOfCards = requestsWithMethod(partial.hostPort, "data.v1.list").at(-1);
         respond(partial.hostPort, {
           id: readOfCards?.id,
@@ -3219,17 +3228,13 @@ describe("omnigent SDK visibility", () => {
     await settle();
   };
 
-  it("starts from the context's hidden state", async () => {
-    const shown = await connected(loadRuntime());
-    expect(shown.client.ui.visible).toBe(true);
-    const hidden = await connected(loadRuntime(), { ...CONTEXT, hidden: true });
-    expect(hidden.client.ui.visible).toBe(false);
-  });
-
-  it("tells listeners each change once and never repeats a state", async () => {
+  it("starts from the context, tells each change once, and stops after unsubscribe", async () => {
+    const started = await connected(loadRuntime(), { ...CONTEXT, hidden: true });
+    expect(started.client.ui.visible).toBe(false);
     const { client, hostPort } = await connected(loadRuntime());
+    expect(client.ui.visible).toBe(true);
     const seen: boolean[] = [];
-    client.ui.onVisibilityChange((visible) => seen.push(visible));
+    const stop = client.ui.onVisibilityChange((visible) => seen.push(visible));
     await setVisible(hostPort, false);
     await setVisible(hostPort, false);
     expect(client.ui.visible).toBe(false);
@@ -3237,17 +3242,10 @@ describe("omnigent SDK visibility", () => {
     await setVisible(hostPort, true);
     expect(client.ui.visible).toBe(true);
     expect(seen).toEqual([false, true]);
-  });
-
-  it("stops calling a listener after it unsubscribes", async () => {
-    const { client, hostPort } = await connected(loadRuntime());
-    const seen: boolean[] = [];
-    const stop = client.ui.onVisibilityChange((visible) => seen.push(visible));
+    stop();
+    stop();
     await setVisible(hostPort, false);
-    stop();
-    stop();
-    await setVisible(hostPort, true);
-    expect(seen).toEqual([false]);
+    expect(seen).toEqual([false, true]);
   });
 
   it("isolates a throwing listener from the others and from the runtime", async () => {

@@ -19,6 +19,7 @@ SKILL_DIR = FRAMEWORK_SKILLS_DIR / "space"
 SKILL = SKILL_DIR / "SKILL.md"
 SDK_REFERENCE = SKILL_DIR / "references" / "sdk.md"
 EXAMPLE_PAGE = SKILL_DIR / "references" / "example-page.html"
+STARTER_PAGE = SKILL_DIR / "references" / "project-overview-page.html"
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SDK_TYPES = REPO_ROOT / "web" / "src" / "spaces" / "sdk" / "omnigentSdkTypes.ts"
 SPACE_PROTOCOL = SDK_TYPES.with_name("spaceProtocol.ts")
@@ -402,15 +403,18 @@ def test_the_design_reference_documents_exactly_the_kit_classes_and_tokens() -> 
     assert kit_tokens - documented_tokens == set(), "declared but not documented"
 
 
-def test_the_example_page_uses_only_kit_classes_on_an_omni_page_body() -> None:
+@pytest.mark.parametrize(
+    "page_path", [EXAMPLE_PAGE, STARTER_PAGE], ids=["example page", "starter page"]
+)
+def test_the_reference_pages_use_only_kit_classes_on_an_omni_page_body(page_path: Path) -> None:
     classes = set(_KIT_CLASS.findall(_kit_stylesheet()))
-    page = EXAMPLE_PAGE.read_text()
+    page = page_path.read_text()
     assert '<body class="omni-page">' in page
-    # Class names in HTML attributes and in the script's `className =` assignments.
+    # Class names in HTML attributes, in `className =` assignments and in `class:` properties.
     used = set(
-        _DOCUMENTED_CLASS.findall(" ".join(re.findall(r'class(?:Name)?\s*=\s*"([^"]*)"', page)))
+        _DOCUMENTED_CLASS.findall(" ".join(re.findall(r'class(?:Name)?\s*[=:]\s*"([^"]*)"', page)))
     )
-    assert used <= classes, used - classes
+    assert used and used <= classes, used - classes
 
 
 def test_the_skill_stays_a_short_first_build_guide() -> None:
