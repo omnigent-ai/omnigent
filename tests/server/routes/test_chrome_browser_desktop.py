@@ -356,9 +356,11 @@ async def test_only_a_true_stamp_from_the_session_runner_is_eligible(
     eligible: Any,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    # An editor can reach the route only on a session shared with them.
-    shared = headers["X-Forwarded-Email"] == _EDITOR["X-Forwarded-Email"]
-    if shared:
+    # An editor can reach the route only on a session shared with them, and an admin's
+    # write marks the session as reached by someone else; either way it isn't private.
+    editor = headers["X-Forwarded-Email"] == _EDITOR["X-Forwarded-Email"]
+    shared = editor or headers["X-Forwarded-Email"] == _ADMIN["X-Forwarded-Email"]
+    if editor:
         _share(db_uri, session_id)
     await _bind(auth_client, session_id, "device-1")
     caplog.set_level(logging.INFO, logger=routes_browser.__name__)

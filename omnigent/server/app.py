@@ -5751,6 +5751,16 @@ def create_app(
         prefix="/v1",
         tags=["chrome-browser"],
     )
+    # Inside the auth and project middlewares added later, so identity and project
+    # shares are in place; inert while chrome_browser is off.
+    from omnigent.server.routes._mac_chrome_input import ForeignSessionWriteMiddleware
+
+    app.add_middleware(
+        ForeignSessionWriteMiddleware,
+        auth_provider=auth_provider,
+        conversation_store=conversation_store,
+        permission_store=permission_store,
+    )
     if resolved_feature_flags.enabled(Feature.CHROME_BROWSER):
         app.include_router(
             create_chrome_browser_attach_router(

@@ -6,12 +6,14 @@ nobody else can post into. Two rules decide that, and both must hold:
 - **Access:** no one but the owner can add input now. That means no editor, manager or
   public-edit grant, no project share, and no shared side-chat source, using the existing
   owner-private boundary with a bounded grant read.
-- **Provenance:** no input from anyone else ever reached the session. A turn-starting input
-  that isn't the owner's own marks the session for good (:data:`FOREIGN_INPUT_LABEL_KEY`),
-  so Mac Chrome is off for it from then on, while the embedded browser keeps working. That
-  covers a message or slash command posted by an admin or another person, a peer message
-  from a session that isn't itself eligible, writable terminal input from anyone but the
-  owner, and a session launched by one that isn't.
+- **Provenance:** no input from anyone else ever reached the session. Input that isn't the
+  owner's own marks the session for good (:data:`FOREIGN_INPUT_LABEL_KEY`), so Mac Chrome
+  is off for it from then on, while the embedded browser keeps working. That covers any
+  write to the session by someone with edit access who isn't its owner, admins included,
+  of any event type or route (:class:`ForeignSessionWriteMiddleware`); a runner-attributed
+  author who isn't the owner, or a peer message from a session that isn't itself eligible;
+  writable terminal input from anyone but the owner; and a session launched by one that
+  isn't.
 
 Marks are written only while ``chrome_browser`` is on, so the off path adds no reads or
 writes. Input taken while it was off isn't remembered.
@@ -21,13 +23,19 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from collections.abc import Mapping
-from typing import Any, Protocol
+from typing import Any, Final, Protocol
+
+import cachetools
+from starlette.requests import Request
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from omnigent.chrome_browser_desktop_binding import FOREIGN_INPUT_LABEL_KEY
 from omnigent.errors import OmnigentError
-from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
+from omnigent.server.auth import LEVEL_EDIT, RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.feature_flags import Feature, FeatureFlags, deployment_gate_enabled
+from omnigent.server.permissions import check_session_access
 from omnigent.server.routes._auth_helpers import is_session_owner
 from omnigent.server.session_orchestration import require_owned_session
 from omnigent.stores import ConversationStore
@@ -172,3 +180,103 @@ async def mark_foreign_input(
         conversation_store.set_labels, session_id, {FOREIGN_INPUT_LABEL_KEY: "1"}
     )
     _logger.info("Session %s took input from %s; Mac Chrome is off for it", session_id, reason)
+
+
+_SESSION_WRITE_METHODS: Final[frozenset[str]] = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+_SESSION_PATH: Final[re.Pattern[str]] = re.compile(
+    r"^/v1/sessions/(?P<session_id>[^/]+)(?P<rest>/.*)?$"
+)
+# Writes that reach neither the agent nor its history: marking a session read, the
+# owner-only desktop binding, and claiming a browser action (its result is a write).
+_NOT_INPUT_ROUTES: Final[frozenset[str]] = frozenset(
+    {"/read-state", "/resources/chrome_browser/desktop"}
+)
+_NOT_INPUT_ROUTE_PREFIXES: Final[tuple[str, ...]] = ("/browser/action_claim/",)
+
+
+def _feeds_the_session(rest: str) -> bool:
+    return rest not in _NOT_INPUT_ROUTES and not rest.startswith(_NOT_INPUT_ROUTE_PREFIXES)
+
+
+class ForeignSessionWriteMiddleware:
+    """
+    Mark a session when someone other than its owner writes to it.
+
+    The one choke point for every session write route (events of any type and role,
+    approvals, comments, uploads, settings, and so on): a caller with edit access who
+    isn't the root owner, admins included, marks the session before the route runs, so
+    its runner can't act on that input first. Callers without edit access, who the route
+    will refuse, mark nothing. The owner's own writes, the runner's event posts among
+    them, cost a cached comparison and no query. Inert while ``chrome_browser`` is off.
+    """
+
+    def __init__(
+        self,
+        app: ASGIApp,
+        *,
+        auth_provider: AuthProvider | None,
+        conversation_store: ConversationStore,
+        permission_store: PermissionStore | None,
+    ) -> None:
+        self._app = app
+        self._auth_provider = auth_provider
+        self._conversations = conversation_store
+        self._permissions = permission_store
+        # Session id -> its root owner, which never changes. Per process.
+        self._owners: cachetools.LRUCache[str, str | None] = cachetools.LRUCache(maxsize=4096)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if (
+            scope["type"] == "http"
+            and scope["method"] in _SESSION_WRITE_METHODS
+            and self._auth_provider is not None
+            and self._permissions is not None
+            and (match := _SESSION_PATH.match(scope["path"])) is not None
+            and _feeds_the_session(match["rest"] or "")
+        ):
+            request = Request(scope)
+            if mac_chrome_on(request):
+                await self._mark_if_foreign(request, match["session_id"])
+        await self._app(scope, receive, send)
+
+    async def _mark_if_foreign(self, request: Request, session_id: str) -> None:
+        assert self._auth_provider is not None and self._permissions is not None
+        try:
+            user_id = self._auth_provider.get_user_id(request)
+        except Exception:  # noqa: BLE001 -- the route answers a failed sign-in itself
+            return
+        if user_id is None or user_id == RESERVED_USER_LOCAL:
+            return
+        owner = await self._owner(session_id)
+        if owner is None or user_id == owner:
+            return
+        if await asyncio.to_thread(
+            check_session_access,
+            user_id,
+            session_id,
+            LEVEL_EDIT,
+            self._permissions,
+            self._conversations,
+        ):
+            await mark_foreign_input(
+                self._conversations, session_id, reason=f"a write by {user_id}"
+            )
+
+    async def _owner(self, session_id: str) -> str | None:
+        if session_id in self._owners:
+            return self._owners[session_id]
+        conversation = await asyncio.to_thread(
+            self._conversations.get_conversation, session_id, label_keys=()
+        )
+        owner = (
+            await asyncio.to_thread(
+                self._conversations.get_session_owner,
+                conversation.root_conversation_id,
+                owner_only=True,
+            )
+            if conversation is not None
+            else None
+        )
+        if owner is not None:
+            self._owners[session_id] = owner
+        return owner

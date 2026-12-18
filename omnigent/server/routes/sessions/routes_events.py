@@ -1501,11 +1501,12 @@ def register_events_routes(
         peer_source: Any,
         author: str | None,
     ) -> None:
-        """Mark the session if this turn-starting input isn't its owner's own.
+        """Mark the session if this turn-starting input, posted as its owner, isn't theirs.
 
-        Foreign: a person other than the owner (admins included), a runner-attributed
-        author who isn't the owner, or a peer message from a session that couldn't drive
-        the owner's Mac Chrome itself. The owner's runner posting for its own agent isn't.
+        A person other than the owner is marked for any write by
+        :class:`ForeignSessionWriteMiddleware`. This catches what arrives with the
+        owner's identity: a runner-attributed author who isn't the owner, or a peer
+        message from a session that couldn't drive the owner's Mac Chrome itself.
         """
         reason: str | None = None
         if peer_source is not None:
@@ -2222,7 +2223,7 @@ def register_events_routes(
                 conv,
                 user_id,
                 peer_source=peer_source,
-                author=user_id if human_input else body_created_by,
+                author=body_created_by,
             )
         if body.type == "message":
             # The runtime origin is server-set provenance, used only where sender
