@@ -567,12 +567,13 @@ class InProcessRoleSessions:
         if isinstance(request, LocalManagedRoleSessionRequest):
             from omnigent.factory.identity_sessions import bind_role_session
 
-            await self._validate_authority(request)
             factory = self._app.state.factory
             expected = request.expected_session_id
 
             async def bind(session_id: str) -> bool:
                 nonlocal outcome
+                # After the create's own checks, so their errors come first, and before the bind.
+                await self._validate_authority(request)
                 bound = await bind_role_session(
                     factory, request.project_id, request.identity_id, expected, session_id
                 )
