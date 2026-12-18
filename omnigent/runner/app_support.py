@@ -33,6 +33,7 @@ from omnigent.util.json_types import JsonObject as _JsonObject
 
 if TYPE_CHECKING:
     from omnigent.harnesses.claude_native.bridge import ClaudeNativeToolRelay
+    from omnigent.runner.subagent_work import SubagentFollowUpTarget
 
 _logger = logging.getLogger("omnigent.runner.app")
 
@@ -43,6 +44,8 @@ class _TurnMessage(dict[str, Any]):
     def __init__(self, body: _JsonObject, scheduled_run: ScheduledRunLogContext | None) -> None:
         super().__init__(body)
         self.scheduled_run = scheduled_run
+        # A queued sub-agent follow-up starts only with the turn that takes this message.
+        self.subagent_follow_up: SubagentFollowUpTarget | None = None
 
 
 def _message_scheduled_run(body: Mapping[str, Any] | None) -> ScheduledRunLogContext | None:

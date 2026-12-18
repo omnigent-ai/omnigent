@@ -17,6 +17,8 @@ PEER_WAKE_RETRY_HEADER = "x-omnigent-peer-wake-retry"
 # A launch failure's error, which the host refused before the server saved the message.
 LAUNCH_FAILED_MESSAGE_PREFIX = "The session's managed sandbox failed to launch"
 SESSION_MESSAGE_ROUTER_ALIASES = frozenset({"lead", "orchestrator"})
+# Message ``origin`` of another session's message, set by the server, never a person.
+SESSION_MESSAGE_ORIGIN = "session_message"
 INVALID_SESSION_MESSAGE_TARGET = "Provide a valid session_id (UUID or numeric managed ID)"
 
 

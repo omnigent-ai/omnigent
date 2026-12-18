@@ -164,9 +164,13 @@ describe("parseSystemMessage", () => {
   });
 
   // Both runtime notice shapes must keep automatic wake rows hidden.
-  it.each(["1 result", "results"])("classifies a %s wake as a sub-agent notice", (waiting) => {
+  it.each([
+    ["1 result", ""],
+    ["results", ""],
+    ["1 result", " (follow-up turn started in its own session)"],
+  ])("classifies a %s%s wake as a sub-agent notice", (waiting, followUp) => {
     const r = parseSystemMessage(
-      `[System: sub-agent claude_code/joke-programming finished (completed) — ${waiting} waiting in inbox. Call sys_read_inbox to collect.]`,
+      `[System: sub-agent claude_code/joke-programming${followUp} finished (completed) — ${waiting} waiting in inbox. Call sys_read_inbox to collect.]`,
     );
 
     expect(r).toEqual({

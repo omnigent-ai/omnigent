@@ -8652,6 +8652,9 @@ def _build_native_terminal_message_event(
     }
     if agent_revision is not None:
         event["agent_revision"] = agent_revision
+    # What sent a message no person typed, e.g. another session; kept like the non-native forward.
+    if data.origin is not None:
+        event["origin"] = data.origin
     from omnigent.tools.browser_agent_tools import host_chrome_turn_flag
 
     # So the session's runner hears host Chrome turned on: an off answer isn't re-read.
