@@ -155,6 +155,8 @@ describe("Codex model-list helpers", () => {
     expect(findNativeModelOption(options.slice(0, 1), "system.ai.gpt-6-2-sol")).toBe(options[0]);
     expect(findNativeModelOption(options, "system.ai.gpt-6-2-sol")).toBeNull();
     expect(findNativeModelOption(options, "other.default.gpt-6-2-sol")).toBeNull();
+    // A single custom namesake must not match a custom pick either.
+    expect(findNativeModelOption(options.slice(0, 1), "other.default.gpt-6-2-sol")).toBeNull();
     expect(findNativeModelOption(options, "gpt-6.2-sol")).toBeNull();
     expect(findNativeModelOption(options, "system.ai.gpt-6-2-astra")).toBeNull();
     expect(findNativeModelOption(options, "system.ai.GPT-6-2-SOL")).toBeNull();
