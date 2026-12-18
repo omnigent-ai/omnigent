@@ -17,6 +17,7 @@ import pytest
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server import session_sharing
 from omnigent.server.auth import (
+    LEVEL_COMMENT,
     LEVEL_EDIT,
     LEVEL_MANAGE,
     LEVEL_OWNER,
@@ -149,7 +150,8 @@ def test_workspace_is_loaded_only_under_restricted_mode(
 
 
 def test_read_only_levels_constant_is_the_overlay_seam(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert frozenset({LEVEL_READ}) == session_sharing.READ_ONLY_MODE_LEVELS
+    # Read-only modes accept comment grants as well as read grants.
+    assert frozenset({LEVEL_READ, LEVEL_COMMENT}) == session_sharing.READ_ONLY_MODE_LEVELS
     # A downstream deployment widens read-only modes by patching this constant.
     monkeypatch.setattr(
         session_sharing, "READ_ONLY_MODE_LEVELS", frozenset({LEVEL_READ, LEVEL_EDIT})

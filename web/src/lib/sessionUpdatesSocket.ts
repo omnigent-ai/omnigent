@@ -110,10 +110,11 @@ export const HEALTHY_CONNECTION_MS = 5_000;
  * @returns The fully-qualified WebSocket URL.
  */
 function buildUpdatesUrl(path = "/v1/sessions/updates"): string {
-  if (!isHostRoutingEnabled()) return resolveWebSocketUrl(path);
-  return resolveWebSocketUrl(
-    `${path}?omnigent_slice_key=${encodeURIComponent(updatesRoutingKey())}`,
-  );
+  // A browser WebSocket can't send PERMISSION_LEVELS_HEADER, so the comment
+  // level is advertised as a query parameter; without it commenters read as read.
+  const params = new URLSearchParams({ omnigent_permission_levels: "comment" });
+  if (isHostRoutingEnabled()) params.set(SLICE_KEY_PARAM, updatesRoutingKey());
+  return resolveWebSocketUrl(`${path}?${params.toString()}`);
 }
 
 /**
