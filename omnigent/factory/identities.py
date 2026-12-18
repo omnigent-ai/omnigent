@@ -434,6 +434,9 @@ class RoleAgents:
             return self.project_harness(memory_only=False)
         except OmnigentError:
             return None
+        except Exception:
+            _logger.exception("Could not resolve harness for project %s", self.project.id)
+            return None
 
     def permission_view(self, identity: ProjectIdentity, *, owner: bool) -> dict[str, Any]:
         """Keep the saved choice visible even when the next start cannot be resolved."""

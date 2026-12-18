@@ -4388,6 +4388,14 @@ async def test_invalid_project_harness_refuses_lead_start(client_for: Any, db_ur
             id="unreadable-project-default",
         ),
         pytest.param(
+            {"permission_mode": "plan"},
+            {},
+            "claude-native",
+            None,
+            "project-agent-store-error",
+            id="project-agent-store-error",
+        ),
+        pytest.param(
             {"agent_id": NATIVE_AGENT_ID, "permission_mode": "plan"},
             {},
             "claude-native",
@@ -4422,7 +4430,8 @@ async def test_role_launch_matches_displayed_permission_mode(
         monkeypatch.setitem(
             AGENT_SPECS, PROJECT_AGENT_ID, ("custom-project-agent", "harness: claude-native")
         )
-    if comparison in {"host-default", "deferred-project-agent"}:
+    store_error = comparison == "project-agent-store-error"
+    if store_error or comparison in {"host-default", "deferred-project-agent"}:
         agent_id = IDENTITY_AGENT_ID
         monkeypatch.setitem(AGENT_SPECS, agent_id, ("role-agent", f"harness: {harness}"))
     if comparison == "host-default":
@@ -4447,10 +4456,22 @@ async def test_role_launch_matches_displayed_permission_mode(
             host_id, {"claude-native": False, "codex-native": True}
         )
         project = {**project, "host_id": host_id, "workspace": "/work/p"}
-    if comparison == "unreadable-project-default":
+    unreadable_default = project.get("agent_id") == BROKEN_AGENT_ID
+    if unreadable_default:
         SqlAlchemyAgentStore(db_uri).create(
             BROKEN_AGENT_ID, "unreadable-default", f"{BROKEN_AGENT_ID}/missing"
         )
+    if store_error:
+        agent_store = app.state.factory.agent_store
+        get_by_name = agent_store.get_by_name
+
+        def lookup_default(name: str):
+            if name == CLAUDE_NATIVE_AGENT_NAME:
+                raise RuntimeError("Project default agent lookup failed")
+            return get_by_name(name)
+
+        monkeypatch.setattr(agent_store, "get_by_name", lookup_default)
+        client._transport.raise_app_exceptions = False
     SqlAlchemyProjectStore(db_uri).update(project_id, user_id=ALICE, config=project)
     SqlAlchemyProjectIdentityStore(db_uri).update_identity(
         project_id,
@@ -4461,6 +4482,13 @@ async def test_role_launch_matches_displayed_permission_mode(
     )
     cache = app.state.factory.agent_cache
     cache.load_spec(agent_id, f"{agent_id}/bundle")
+    if unreadable_default or store_error:
+        listing = await client.get(f"/v1/projects/{project_id}/identities", headers=HEADERS)
+        assert listing.status_code == 200, listing.text
+        assert listing.json()["project_harness"] is None
+        [listed] = [item for item in listing.json()["data"] if item["id"] == identity_id]
+        assert listed["project_permission_mode_unknown"] is True
+        assert listed["effective_permission_mode"] is None
     if comparison == "cold-project-agent":
         assert cache.peek_spec(PROJECT_AGENT_ID, f"{PROJECT_AGENT_ID}/bundle") is None
     role = f"/v1/projects/{project_id}/identities/{identity_id}"
@@ -4485,7 +4513,7 @@ async def test_role_launch_matches_displayed_permission_mode(
             return start
 
         monkeypatch.setattr(FactoryRuntime, "checked_identity_start", record_start)
-    if expected is None:
+    if expected is None and not store_error:
         # An inherited default still needs explicit flags on the matching harness.
         refused = await client.post(
             "/v1/sessions",
@@ -4501,6 +4529,10 @@ async def test_role_launch_matches_displayed_permission_mode(
     sessions = app.state.role_sessions
     with patch.object(sessions, "create", wraps=sessions.create) as create:
         started = await _start(client, project_id, identity_id)
+    if store_error:
+        assert not started.is_success, started.text
+        assert create.call_count == 0
+        return
     if expected is not None:
         assert started.status_code == 200, started.text
     if expected is None:
@@ -4532,12 +4564,10 @@ async def test_role_launch_matches_displayed_permission_mode(
         assert not request.inherits_project_mode
     assert started.status_code == 200, started.text
     if comparison:
-        assert checked_starts[-1].inherits_project_mode == (
-            comparison != "unreadable-project-default"
-        )
+        assert checked_starts[-1].inherits_project_mode == (not unreadable_default)
         assert view["saved_permission_mode"] is None
         assert view["effective_harness"] == harness
-        if comparison == "unreadable-project-default":
+        if unreadable_default:
             assert view["effective_permission_mode"] is None
             assert view["project_permission_mode_unknown"] is True
         else:
