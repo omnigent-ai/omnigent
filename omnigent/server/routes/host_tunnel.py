@@ -527,15 +527,15 @@ def create_host_tunnel_router(
             host_registry.record_gateway_inference(host_id, frame.gateway_inference)
             if (
                 chrome_profile_setup is not None
-                and deployment_gate_enabled(
-                    chrome_browser_profile_setup_enabled, "chrome_browser_profile_setup"
-                )
                 and CAP_CHROME_PROFILE_SETUP in frame.capabilities
                 # A setting with only copy_sign_in_domains is invalid to an older host,
                 # which would then drop its own setting for it.
                 and (
                     chrome_profile_setup.guides_sign_in
                     or CAP_CHROME_COPY_SIGN_INS in frame.capabilities
+                )
+                and deployment_gate_enabled(
+                    chrome_browser_profile_setup_enabled, "chrome_browser_profile_setup"
                 )
             ):
                 # Queued ahead of any launch, so every runner the host spawns gets it.

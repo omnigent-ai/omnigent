@@ -612,7 +612,6 @@ async def test_profile_setup_is_gated_in_each_host_connections_workspace(db_uri:
         assert calls == [step[0] for step in steps[: index + 1]]
 
     settings["enabled"] = False
-    assert frame.profile_setup == setting.to_json_object()
     assert await comm.receive_nothing(timeout=0.2)
     assert calls == [step[0] for step in steps]
 

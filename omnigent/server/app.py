@@ -2722,7 +2722,9 @@ def create_app(
     :param chrome_browser_profile_setup_enabled: Static or callable deployment gate,
         invoked per request and per host connection. The callable must be cheap and
         non-blocking (no network, database or filesystem work). Errors disable the
-        deployment setting. Connected hosts retain their setting until reconnecting.
+        deployment setting. GET/PUT use the current gate, while connected hosts retain
+        their connection's setting until reconnecting; after a flip, the reported
+        deployment setting and save restriction can differ from what a host applies.
     :param mount_factory_gateway: Mount the Factory MCP gateway (``/v1/factory/mcp``)
         whenever Factory exists, even if Factory reads off when the app is built. For a
         deployment that turns Factory on per request, where nothing is known at build

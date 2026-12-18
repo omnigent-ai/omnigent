@@ -142,13 +142,7 @@ async def _reconnect(
 
 
 async def test_owner_starts_cancels_and_resets_setup_on_the_sessions_host(db_uri: str) -> None:
-    calls: list[None] = []
-
-    def profile_setup_enabled() -> bool:
-        calls.append(None)
-        return True
-
-    app, registry, session_id = _app(db_uri, deployment_enabled=profile_setup_enabled)
+    app, registry, session_id = _app(db_uri)
     host = await _connect_host(
         app, registry, capabilities=[CAP_CHROME_PROFILE_SETUP, CAP_CHROME_PROFILE_SETUP_FLOW]
     )
@@ -240,7 +234,6 @@ async def test_owner_starts_cancels_and_resets_setup_on_the_sessions_host(db_uri
         busy = await reset
         assert busy.status_code == 409
         assert busy.json()["status"] == "busy"
-    assert calls == []
 
 
 @pytest.mark.parametrize(

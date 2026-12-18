@@ -168,7 +168,10 @@ def create_chrome_browser_setup_router(
     :param deployment_profile_setup: The profile setup setting this server sends
         hosts, which wins over a host's own; ``None`` when it sends none.
     :param chrome_browser_profile_setup_enabled: Static or callable deployment gate,
-        resolved once per profile-setup configuration request.
+        resolved once per profile-setup configuration request. GET/PUT use the current
+        gate, while connected hosts retain their connection's setting until reconnecting;
+        after a flip, the reported deployment setting and save restriction can differ
+        from what a host applies.
     :returns: An :class:`APIRouter` carrying the routes.
     """
 
