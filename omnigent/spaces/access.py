@@ -164,7 +164,8 @@ def account_space_registration(store: PermissionStore | None, user_id: str) -> s
     """The registration under which *user_id*'s spaces are owned in this workspace.
 
     A database read, unless an enclosing :func:`one_registration_read` already read one for
-    the user. Spaces belong to the account's registration, which a password change keeps.
+    the user (then only the gone check remains). Spaces belong to the account's registration,
+    which a password change keeps.
     An account without one (activated from a sharing placeholder, or an SSO identity) is
     still itself and gets none. Whether the account is gone comes from the same read.
 
@@ -177,7 +178,14 @@ def account_space_registration(store: PermissionStore | None, user_id: str) -> s
     reads = _registration_reads.get()
     if reads is not None and isinstance(known := reads.get(user_id), str):
         return workspace_registration(known)
-    raw, gone = store.account_registration_state(user_id)
+    if reads is not None and reads.get(user_id) is _UNREGISTERED:
+        # The block's batch read found no registration: only whether the account is gone is left.
+        raw = None
+        gone = user_id in store.outlived_accounts([user_id]) or user_id in store.deleted_accounts(
+            [user_id]
+        )
+    else:
+        raw, gone = store.account_registration_state(user_id)
     if gone:
         raise OmnigentError("This account was deleted; sign in again", code=ErrorCode.UNAUTHORIZED)
     if reads is not None:
