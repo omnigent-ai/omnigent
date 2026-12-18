@@ -528,15 +528,17 @@ async def _set_home_space(call: _Call, arguments: BaseModel) -> dict[str, Any]:
         space_store = getattr(state, "space_store", None)
         registration = None
         if spaces_on and space_store is not None and project.user_id is not None:
-            from omnigent.spaces.access import workspace_registration
+            from omnigent.spaces.access import account_space_registration
 
-            permission_store = getattr(state, "permission_store", None)
-            raw = (
-                permission_store.account_registrations([project.user_id]).get(project.user_id)
-                if permission_store is not None
-                else None
-            )
-            registration = workspace_registration(raw)
+            try:
+                registration = account_space_registration(
+                    getattr(state, "permission_store", None), project.user_id
+                )
+            except OmnigentError as exc:
+                raise OmnigentError(
+                    "The project owner's account is gone, so its Home space is left",
+                    code=ErrorCode.FORBIDDEN,
+                ) from exc
         result = link_home_space(
             call.factory,
             call.caller,

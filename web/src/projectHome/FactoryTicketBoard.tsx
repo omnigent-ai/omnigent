@@ -243,9 +243,6 @@ export function FactoryProjectGate({
   );
 }
 
-/** How often an owner's page without a Home space looks for one the Lead linked. */
-const HOME_SPACE_POLL_MS = 15_000;
-
 function FactoryProjectHome({
   owner,
   projectId,
@@ -268,15 +265,6 @@ function FactoryProjectHome({
     queryFn: () => readFactorySettings(projectId),
     retry: false,
     staleTime: 30_000,
-    // The Lead links the Home space from its own session, so an open page has no event for
-    // it: look again while an owner's project has none. Paused in a hidden tab.
-    refetchInterval: (query) =>
-      owner &&
-      spacesEnabled &&
-      query.state.data?.beta_available === true &&
-      !query.state.data.home_space_id
-        ? HOME_SPACE_POLL_MS
-        : false,
   });
   // Settings say which owners this viewer may filter by, so they only count for the
   // viewer they arrived for; a switched viewer refetches before anything is pruned.
@@ -843,6 +831,9 @@ function FactoryProjectHome({
           enabled={settings.data.beta_available === true}
           visible={!boardHidden}
           canEdit={canEditBoard(level)}
+          // The Lead links the Home space from its own session, so no event says so: the
+          // board's clock looks again while an owner's project has none.
+          refreshSettings={owner && spacesEnabled && !settings.data.home_space_id}
         >
           <TicketCardRelationsProvider>
             <FactoryTicketBoard

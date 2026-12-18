@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from omnigent.db.db_models import DEFAULT_WORKSPACE_ID, current_workspace_id
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, RESERVED_USER_LOCAL
 from omnigent.server.session_sharing import LEVEL_SPACE_TEMPLATE, SPACE_GRANT_LEVELS_BY_MODE
 from omnigent.stores.permission_store import MAX_SHARED_SPACES_PAGE_SIZE, PermissionStore
@@ -104,6 +105,30 @@ def workspace_registration(registration: str | None) -> str | None:
     if workspace == DEFAULT_WORKSPACE_ID:
         return registration
     return f"w{workspace}" if registration is None else f"w{workspace}:{registration}"
+
+
+def account_space_registration(store: PermissionStore | None, user_id: str) -> str | None:
+    """The registration under which *user_id*'s spaces are owned in this workspace.
+
+    A database read. Spaces belong to the account's registration, which a password change
+    keeps. An account without one (activated from a sharing placeholder, or an SSO
+    identity) is still itself and gets none.
+
+    :raises OmnigentError: ``UNAUTHORIZED`` when the account is gone (deleted, or its name
+        registered again since): its writes would land where no cleanup looks, or under
+        the new account.
+    """
+    raw = store.account_registrations([user_id]).get(user_id) if store is not None else None
+    if (
+        raw is None
+        and store is not None
+        and (
+            user_id in store.outlived_accounts([user_id])
+            or user_id in store.deleted_accounts([user_id])
+        )
+    ):
+        raise OmnigentError("This account was deleted; sign in again", code=ErrorCode.UNAUTHORIZED)
+    return workspace_registration(raw)
 
 
 def workspace_registrations(

@@ -229,3 +229,28 @@ async def test_the_tool_is_listed_for_the_lead(
     listed = await _rpc(client, lead, "tools/list")
     tool = next(t for t in listed.json()["result"]["tools"] if t["name"] == "home_space_set")
     assert tool["inputSchema"]["required"] == ["space_id"]
+
+
+async def test_an_owner_whose_account_is_gone_is_refused(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, project, lead, store = await _lead_with_spaces(client_for, db_uri, tmp_path)
+    space = _space(store)
+
+    class Gone:
+        def account_registrations(self, _ids: Any) -> dict[str, str]:
+            return {}
+
+        def outlived_accounts(self, ids: Any) -> set[str]:
+            return set(ids)
+
+        def deleted_accounts(self, _ids: Any) -> set[str]:
+            return set()
+
+    monkeypatch.setattr(client._transport.app.state, "permission_store", Gone())
+    failed, message = await _call(client, lead, "home_space_set", parse_json=False, space_id=space)
+    assert failed and "account is gone" in message, message
+    assert _linked(client, project) is None

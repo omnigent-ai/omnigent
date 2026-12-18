@@ -311,7 +311,7 @@ describe("Factory Home Space", () => {
       // The Lead links the space from its own session; the page gets no event for it.
       server.homeSpaceId = "overview_1";
       await act(async () => {
-        await vi.advanceTimersByTimeAsync(16_000);
+        await vi.advanceTimersByTimeAsync(31_000);
       });
       await waitFor(() =>
         expect(

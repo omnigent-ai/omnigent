@@ -425,7 +425,7 @@ def test_the_lead_is_offered_a_home_space_on_an_unshared_project_with_spaces_on(
     assert on is not None and on.count(HOME_SPACE_HEADING) == 1
     assert (
         'overview", so you can tell it' in on
-        and "`home_space_set`" in on
+        and "`omnigent_factory__home_space_set`" in on
         and "ask the owner to link it" not in on
     )
 
