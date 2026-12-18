@@ -12,6 +12,7 @@ keeps it.
 
 from __future__ import annotations
 
+import asyncio
 import re
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
@@ -19,6 +20,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from omnigent.runtime.space_data_stream import Cursor, SpaceUpdateHub
 from omnigent.spaces.access import (
     FULL_ACCESS,
     NO_ACCESS,
@@ -455,7 +457,25 @@ def spaces(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Fixture]:
 # store, keeping the input matrix at the layer each scenario tests.
 ON_EACH_STORE = pytest.mark.parametrize("spaces", ["local", "volume"], indirect=True)
 
+
 # Runs a case on the local store's own file handles, without the test hooks above: for a
 # scenario whose asserted reads and writes must be the store's, with faults only at the OS or
 # the clock.
 ON_PRODUCTION_HANDLES = pytest.mark.parametrize("spaces", ["local-production"], indirect=True)
+
+
+def watch(hub: SpaceUpdateHub, space_id: str, viewer: SpaceViewer) -> Cursor:
+    """Register a socket of *viewer* on *space_id* and take the cursor its stream reads, as the
+    update route does. Call on the event loop."""
+    hub.subscribe(space_id, viewer.user_id, viewer.key)
+    return hub.cursor(space_id, viewer.key)
+
+
+async def delivered(cursor: Cursor) -> list[tuple[str, str, str, str, bool]]:
+    """The changes the hub has appended to *cursor*'s logs, in sequence order, as
+    ``(scope, collection, id, version, deleted)``. Changes published from the loop thread land
+    once the loop runs its callbacks, so a few turns come first."""
+    for _ in range(3):
+        await asyncio.sleep(0)
+    events = sorted([*cursor.space.entries, *cursor.viewer.entries], key=lambda e: e["seq"])
+    return [(e["scope"], e["collection"], e["id"], e["version"], e["deleted"]) for e in events]
