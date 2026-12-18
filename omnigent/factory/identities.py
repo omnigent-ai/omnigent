@@ -335,6 +335,42 @@ def get_identity(
     return _view(factory, caller, identity)
 
 
+def _refuse_automatic_copy(
+    factory: FactoryRuntime,
+    project: Project,
+    agent_id: str,
+    current_agent_id: str | None,
+    identity_id: str | None,
+) -> None:
+    """Refuse an owner's explicit choice of an automatic native copy, a role's own or any
+    other role's.
+
+    Factory sets those copies itself: a role's start moves its copy with the host's
+    default, so a choice of one would be overwritten, or mistaken for an inherited
+    default. Keeping the role's current agent is no new choice and passes. The copies
+    are recognized by derivation from the project's roles, so the bounded role list
+    is read — a check on an explicit choice only, never on a start.
+
+    :raises OmnigentError: ``INVALID_INPUT`` when *agent_id* is an automatic copy.
+    """
+    if agent_id == current_agent_id:
+        return
+    role_ids = [
+        item.id
+        for item in factory.identities.list_identities(project.id, limit=IDENTITY_PAGE_MAX).items
+    ]
+    if identity_id is not None and identity_id not in role_ids:
+        role_ids.append(identity_id)
+    if any(
+        native_role_copy_source(project, role_id, agent_id) is not None for role_id in role_ids
+    ):
+        raise OmnigentError(
+            "That agent is a role's automatic copy of a native default, which follows its "
+            "role's host. Choose another agent, or Project default.",
+            code=ErrorCode.INVALID_INPUT,
+        )
+
+
 def create_identity(
     factory: FactoryRuntime,
     caller: FactoryCaller,
@@ -355,6 +391,7 @@ def create_identity(
     # Anyone else is refused the key itself by the store.
     if isinstance(agent_id, str) and _owner_in_person(caller):
         require_identity_agent(factory, caller.project, agent_id, name)
+        _refuse_automatic_copy(factory, caller.project, agent_id, None, None)
     minted: PreparedAgent | None = None
     # The identity's id is drawn up front so the role's own agent — whose id
     # derives from it — can be prepared before the row exists.
@@ -449,6 +486,7 @@ def update_identity(
         if current is None:
             raise _identity_not_found()
         require_identity_agent(factory, caller.project, agent_id, current.name)
+        _refuse_automatic_copy(factory, caller.project, agent_id, current.agent_id, current.id)
     if agent_id is None and _owner_in_person(caller):
         # "Project default" returns the role to its own copy of the default —
         # the copy creation mints, re-minted here if the role's was released —

@@ -801,7 +801,11 @@ async def _start_identity_session(
             ):
                 # A usable copy of the named default is reused as it is; a missing one, or an
                 # automatic native copy, is replaced by the role's copy of the named default.
-                default = default_role_agent(factory, project)
+                if agent is not None and agent.id == configured:
+                    # identity_session_settings has loaded the named default already.
+                    default = agent if usable_by_identities(agent, project) else None
+                else:
+                    default = default_role_agent(factory, project)
                 if default is not None:
                     # Run the default by reference until the start claims the role's copy of it.
                     fields["agent_id"] = default.id

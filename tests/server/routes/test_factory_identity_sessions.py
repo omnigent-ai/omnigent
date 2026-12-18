@@ -6835,3 +6835,154 @@ async def test_a_named_native_copy_survives_a_later_default_change(
     pm = next(item for item in listed.json()["data"] if item["name"] == "PM")
     assert pm["agent_id"] == named_copy and pm["agent_is_role_copy"] is False
     assert app.state.factory.agent_store.get_for_factory(named_copy) is not None
+
+
+async def test_an_automatic_copy_cannot_be_chosen_explicitly(
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A retained automatic copy is Factory's to move, not an owner's choice: explicitly
+    choosing a role's own copy, or another role's, is refused, and the role keeps the
+    copy its host gives it. Keeping its current agent is no new choice and passes."""
+    codex_agent_id = uuid.uuid4().hex
+    monkeypatch.setitem(
+        AGENT_SPECS, codex_agent_id, (CODEX_NATIVE_AGENT_NAME, "harness: codex-native")
+    )
+    client = client_for("factory")
+    app = client._transport.app
+    store = app.state.factory.conversation_store
+    identities = SqlAlchemyProjectIdentityStore(db_uri)
+    project_id, pm = await _project_without_agents(client, db_uri)
+    created = await client.post(
+        f"/v1/projects/{project_id}/identities", json={"name": "QA"}, headers=HEADERS
+    )
+    assert created.status_code == 200, created.text
+    qa = created.json()["id"]
+    dual_host = _online_host(app, monkeypatch)
+    codex_host = uuid.uuid4().hex
+    app.state.host_store.upsert_on_connect(
+        codex_host,
+        "Codex host",
+        ALICE,
+        configured_harnesses={"claude-native": "binary-missing", "codex-native": True},
+    )
+    from omnigent.host.frames import HostHelloFrame
+
+    app.state.host_registry.register(
+        codex_host,
+        type("FakeWS", (), {"send_text": lambda self, d: None, "receive_text": lambda self: ""})(),
+        HostHelloFrame(version="0.1.0", frame_protocol_version=1, name=codex_host),
+        owner=ALICE,
+    )
+    codex_copy = _native_copy_id(project_id, pm, CODEX_NATIVE_AGENT_NAME)
+    claude_copy = _native_copy_id(project_id, pm, CLAUDE_NATIVE_AGENT_NAME)
+    other_copy = _native_copy_id(project_id, qa, CLAUDE_NATIVE_AGENT_NAME)
+
+    def pin(host: str) -> None:
+        identities.update_identity(
+            project_id,
+            pm,
+            actor_user_id=ALICE,
+            session_overrides={"workspace": "/work/reviewer", "host_id": host},
+        )
+
+    # A codex-only host gives the role its codex copy; a dual host then gives it claude,
+    # and the codex copy stays on the role.
+    pin(codex_host)
+    first = await _start(client, project_id, pm)
+    assert first.status_code == 200, first.text
+    assert await store.delete_conversation(first.json()["session_id"])
+    assert identities.get_identity(project_id, pm).agent_id == codex_copy
+    pin(dual_host)
+    second = await _start(client, project_id, pm)
+    assert second.status_code == 200, second.text
+    assert store.get_conversation(second.json()["session_id"]).agent_id == claude_copy
+    assert await store.delete_conversation(second.json()["session_id"])
+    assert identities.get_identity(project_id, pm).agent_id == claude_copy
+    assert app.state.agent_store.get_for_factory(codex_copy) is not None
+
+    # The owner may not choose the retained codex copy, nor another role's copy.
+    refused = await client.patch(
+        f"/v1/projects/{project_id}/identities/{pm}",
+        json={"agent_id": codex_copy},
+        headers=HEADERS,
+    )
+    assert refused.status_code == 400, refused.text
+    assert refused.json()["error"]["code"] == "invalid_input", refused.text
+    assert "automatic copy" in refused.json()["error"]["message"], refused.text
+    other_role = await _start(client, project_id, qa)
+    assert other_role.status_code == 200, other_role.text
+    assert await store.delete_conversation(other_role.json()["session_id"])
+    refused_other = await client.patch(
+        f"/v1/projects/{project_id}/identities/{pm}",
+        json={"agent_id": other_copy},
+        headers=HEADERS,
+    )
+    assert refused_other.status_code == 400, refused_other.text
+    assert identities.get_identity(project_id, pm).agent_id == claude_copy
+
+    # The role keeps its current agent, and its next start runs that copy.
+    kept = await client.patch(
+        f"/v1/projects/{project_id}/identities/{pm}",
+        json={"agent_id": claude_copy},
+        headers=HEADERS,
+    )
+    assert kept.status_code == 200, kept.text
+    again = await _start(client, project_id, pm)
+    assert again.status_code == 200, again.text
+    assert store.get_conversation(again.json()["session_id"]).agent_id == claude_copy
+
+
+async def test_a_deleted_named_copy_is_recreated_reading_the_default_once(
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A named copy deleted under its role is recreated at the next start, from a default
+    read once: the start's own resolution already loaded it."""
+    client = client_for("factory")
+    app = client._transport.app
+    created = await client.post(
+        "/v1/projects",
+        json={
+            "name": "Named recovery",
+            "config": {
+                "host_type": "managed",
+                "agent_id": PROJECT_AGENT_ID,
+                "workspace": "/work/p",
+            },
+        },
+        headers=HEADERS,
+    )
+    assert created.status_code == 200, created.text
+    pid = created.json()["id"]
+    enabled = await client.put(
+        f"/v1/projects/{pid}/factory", json={"enabled": True}, headers=HEADERS
+    )
+    assert enabled.status_code == 200, enabled.text
+    role = await client.post(
+        f"/v1/projects/{pid}/identities", json={"name": "PM"}, headers=HEADERS
+    )
+    assert role.status_code == 200, role.text
+    role_id = role.json()["id"]
+    copy_id = role.json()["agent_id"]
+    store = app.state.factory.conversation_store
+    first = await _start(client, pid, role_id)
+    assert first.status_code == 200, first.text
+    assert await store.delete_conversation(first.json()["session_id"])
+    removed = await client.delete(
+        f"/v1/agents/{copy_id}", params={"force": "true"}, headers=HEADERS
+    )
+    assert removed.status_code == 200, removed.text
+
+    agents = app.state.factory.agent_store
+    reads: list[str] = []
+    read = agents.get_for_factory
+
+    def counting_read(agent_id: str) -> Any:
+        reads.append(agent_id)
+        return read(agent_id)
+
+    monkeypatch.setattr(agents, "get_for_factory", counting_read)
+    recovered = await _start(client, pid, role_id)
+    assert recovered.status_code == 200, recovered.text
+    session = store.get_conversation(recovered.json()["session_id"])
+    assert session is not None and session.agent_id == copy_id
+    assert reads.count(PROJECT_AGENT_ID) == 1, reads
