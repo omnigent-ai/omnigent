@@ -13,6 +13,7 @@ import {
 import { Link, useNavigate, useSearchParams } from "@/lib/routing";
 import { useScrollRestore } from "@/shell/useScrollRestore";
 import { FactoryTeamEditor, TEAM_ROUTING, teamAccess } from "./FactoryTeamDialog";
+import { FactoryReviewerStatus } from "./FactoryReviewerStatus";
 
 const sections = [
   { key: "mandate", label: "Mandate", icon: FileTextIcon },
@@ -163,6 +164,15 @@ export function FactoryProjectRules({
                     initialSelection={teamSelection}
                     reviewWorkflow={reviewWorkflow}
                     rulesRefusal
+                    routingStatus={
+                      <FactoryReviewerStatus
+                        projectId={projectId}
+                        owner={owner}
+                        repair
+                        reviewWorkflow={reviewWorkflow}
+                        label="Reviewer setup"
+                      />
+                    }
                     onSelectionChange={openTeam}
                   />
                 )}

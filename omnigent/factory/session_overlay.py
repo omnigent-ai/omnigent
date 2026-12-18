@@ -15,6 +15,16 @@ from typing import Any
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
+from omnigent.stores.conversation_store import (
+    AUTO_COMPACT_WINDOW_LABEL_KEY,
+    AUTO_COMPACT_WINDOW_MAX,
+    AUTO_COMPACT_WINDOW_MIN,
+    PROJECT_IDENTITY_LABEL_KEY,
+    auto_compact_window_label_value,
+)
+
+# Token count a role session auto-compacts at unless its identity or project sets one.
+AUTO_COMPACT_WINDOW_DEFAULT = 250_000
 
 _FIELD_FOR_KEY = {
     "model": "model_override",
@@ -102,6 +112,63 @@ def identity_create_fields(
     if mode in APPROVAL_SKIPPING_PERMISSION_MODES:
         raise _invalid("An identity's sessions can't use a mode that skips approval")
     return fields
+
+
+def auto_compact_window_value(value: object) -> int:
+    """*value* as an auto-compaction token count; anything but a whole number in range is refused.
+
+    :raises OmnigentError: ``INVALID_INPUT`` for a value that isn't a whole number in the
+        store's range, :data:`AUTO_COMPACT_WINDOW_MIN` to :data:`AUTO_COMPACT_WINDOW_MAX`.
+    """
+    if (
+        not isinstance(value, int)
+        or isinstance(value, bool)
+        or not AUTO_COMPACT_WINDOW_MIN <= value <= AUTO_COMPACT_WINDOW_MAX
+    ):
+        raise _invalid(
+            f"auto_compact_window must be a whole number from {AUTO_COMPACT_WINDOW_MIN} "
+            f"to {AUTO_COMPACT_WINDOW_MAX}"
+        )
+    return value
+
+
+def identity_launch_labels(launch_settings: Mapping[str, Any]) -> dict[str, str]:
+    """The session labels a role's launch settings set, from the merged role-over-project values.
+
+    Every role session gets the auto-compaction window, the default when neither the role
+    nor its project sets one.
+    """
+    window = auto_compact_window_value(
+        launch_settings.get("auto_compact_window", AUTO_COMPACT_WINDOW_DEFAULT)
+    )
+    return {AUTO_COMPACT_WINDOW_LABEL_KEY: str(window)}
+
+
+def identity_session_launch_window(
+    labels: Mapping[str, Any], project_config: Mapping[str, Any], overrides: Mapping[str, Any]
+) -> int | None:
+    """The auto-compaction window an identity session launches with, from the current settings.
+
+    Resolved at each runner init rather than read from the stored label, so sessions
+    created before the label existed get the default, and override edits apply at the
+    next restart. ``None`` for a session that isn't an identity's.
+    """
+    if PROJECT_IDENTITY_LABEL_KEY not in labels:
+        return None
+    merged = with_project_defaults(overrides, project_config)
+    return auto_compact_window_label_value(
+        identity_launch_labels(merged)[AUTO_COMPACT_WINDOW_LABEL_KEY]
+    )
+
+
+def identity_launch_label_updates(labels: Mapping[str, Any] | None) -> dict[str, str]:
+    """Only the auto-compaction label from a role launch's labels; every other label is dropped."""
+    window = (
+        auto_compact_window_label_value(labels.get(AUTO_COMPACT_WINDOW_LABEL_KEY))
+        if labels
+        else None
+    )
+    return {} if window is None else {AUTO_COMPACT_WINDOW_LABEL_KEY: str(window)}
 
 
 def identity_start_key(

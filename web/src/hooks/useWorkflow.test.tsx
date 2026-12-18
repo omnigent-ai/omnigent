@@ -182,7 +182,9 @@ describe("useWorkflowRuns live refresh", () => {
       );
 
       serverRuns = [RUNNING_RUN, ...history];
-      await act(() => vi.advanceTimersByTimeAsync(10_000));
+      await act(() => vi.advanceTimersByTimeAsync(59_000));
+      expect(authenticatedFetch).toHaveBeenCalledTimes(1);
+      await act(() => vi.advanceTimersByTimeAsync(1_000));
       expect(result.current.data?.pages[0].runs.map((run) => run.id)).toEqual(
         serverRuns.map((run) => run.id),
       );
@@ -209,6 +211,11 @@ describe("useWorkflowRuns live refresh", () => {
         backgroundWorkRunning: false,
         progress: { done: 2 },
       });
+      const callsWhenSettled = vi.mocked(authenticatedFetch).mock.calls.length;
+      await act(() => vi.advanceTimersByTimeAsync(59_000));
+      expect(authenticatedFetch).toHaveBeenCalledTimes(callsWhenSettled);
+      await act(() => vi.advanceTimersByTimeAsync(1_000));
+      expect(authenticatedFetch).toHaveBeenCalledTimes(callsWhenSettled + 1);
 
       unmount();
       const callsAtUnmount = vi.mocked(authenticatedFetch).mock.calls.length;
@@ -237,6 +244,74 @@ describe("useWorkflowRuns live refresh", () => {
     renderRuns("");
     await act(() => vi.advanceTimersByTimeAsync(30_000));
     expect(authenticatedFetch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    {
+      name: "waiting for input",
+      activity: { progress: { ...COMPLETED_RUN.progress, done: 1, needs_input: 1 } },
+    },
+    {
+      name: "an active descendant beyond the loaded page",
+      activity: { descendant_runs_active: true },
+    },
+    {
+      name: "a running descendant from an older server",
+      activity: { descendant_runs: [RUNNING_RUN] },
+    },
+    {
+      name: "a historical run whose session is running",
+      activity: { is_current: false, session_status: "running" },
+    },
+    {
+      name: "a running session without a current-run marker",
+      activity: { is_current: undefined, session_status: "running" },
+    },
+    {
+      name: "background work without a current-run marker",
+      activity: { is_current: undefined, background_work_running: true },
+    },
+    {
+      name: "a sandbox launch without a current-run marker",
+      activity: { is_current: undefined, sandbox_launching: true },
+    },
+  ])("keeps the active cadence for $name", async ({ activity }) => {
+    vi.mocked(authenticatedFetch).mockImplementation(async () =>
+      Response.json({ data: [{ ...COMPLETED_RUN, ...activity }], next_cursor: null }),
+    );
+    const { result } = renderRuns();
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    expect(result.current.isSuccess).toBe(true);
+    await act(() => vi.advanceTimersByTimeAsync(10_000));
+    expect(authenticatedFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps older loaded pages current while a run on them is active", async () => {
+    let completedSteps = 0;
+    vi.mocked(authenticatedFetch).mockImplementation(async (path) => {
+      const olderPage = new URL(String(path), "https://example.test").searchParams.has("before");
+      return Response.json({
+        data: olderPage
+          ? [{ ...RUNNING_RUN, progress: { ...RUNNING_RUN.progress, done: completedSteps } }]
+          : [COMPLETED_RUN],
+        next_cursor: olderPage ? null : "older",
+      });
+    });
+    const { result } = renderRuns();
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    expect(result.current.isSuccess).toBe(true);
+    expect(result.current.hasNextPage).toBe(true);
+    await act(async () => {
+      await result.current.fetchNextPage();
+    });
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    expect(result.current.data?.pages).toHaveLength(2);
+    expect(authenticatedFetch).toHaveBeenCalledTimes(2);
+
+    completedSteps = 1;
+    await act(() => vi.advanceTimersByTimeAsync(10_000));
+    expect(authenticatedFetch).toHaveBeenCalledTimes(4);
+    expect(result.current.data?.pages[1].runs[0].progress.done).toBe(1);
   });
 });
 
@@ -329,7 +404,28 @@ describe("useWorkflowRuns runs below a run", () => {
         next_cursor: "more",
       }),
     );
-    await act(() => vi.advanceTimersByTimeAsync(10_000));
+    await act(() => vi.advanceTimersByTimeAsync(59_000));
+    expect(authenticatedFetch).toHaveBeenCalledTimes(1);
+    await act(() => vi.advanceTimersByTimeAsync(1_000));
     expect(result.current.data?.pages[0]?.runs[0]?.progress.needsInput).toBe(1);
+    await act(() => vi.advanceTimersByTimeAsync(10_000));
+    expect(authenticatedFetch).toHaveBeenCalledTimes(3);
+  });
+
+  it("keeps descendant pages current while the parent reports activity on another page", async () => {
+    vi.mocked(authenticatedFetch).mockImplementation(async () =>
+      Response.json({ data: [COMPLETED_RUN], next_cursor: null }),
+    );
+    const run = {
+      id: "run_parent",
+      sessionId: "session_parent",
+      descendantRunsCursor: "session_x",
+      descendantRunsActive: true,
+    } as WorkflowRun;
+    const { result } = renderQuery(() => useWorkflowRunDescendants("workflow", run, true));
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    expect(result.current.isSuccess).toBe(true);
+    await act(() => vi.advanceTimersByTimeAsync(10_000));
+    expect(authenticatedFetch).toHaveBeenCalledTimes(2);
   });
 });
