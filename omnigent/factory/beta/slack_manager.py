@@ -515,15 +515,12 @@ def _usable_manager_session(factory: FactoryRuntime, task: ScheduledTask) -> str
 def _prepare_manager_session(
     factory: FactoryRuntime,
     task: ScheduledTask,
-    target: tuple[str, str],
+    project: Project,
 ) -> PreparedManagerSession:
-    from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
-
     create = factory.slack_manager_create_session
     if create is None:
         raise OmnigentError("Slack manager preparation is unavailable", code=ErrorCode.CONFLICT)
-    labels = {MANAGER_TARGET_LABEL: ":".join(target)}
-    return create(task, labels)
+    return create(task, project)
 
 
 MANAGER_GRANT_PAGE_SIZE = 100
@@ -1091,9 +1088,7 @@ def ensure_manager(
             if previous is not None and generated:
                 _pause_repair_snapshot(tasks, previous, (project.id, binding_id))
             if not marked:
-                prepared_session = _prepare_manager_session(
-                    factory, created, (project.id, binding_id)
-                )
+                prepared_session = _prepare_manager_session(factory, created, project)
             _require_repair_operation(
                 factory, project.id, binding_id, payload["manager_operation"]
             )

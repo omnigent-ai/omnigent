@@ -249,6 +249,7 @@ from omnigent.server.routes._sessions.helpers import (
     _session_status_cache,
     _session_status_from_cache,
     _set_read_state,
+    _spec_harness,
     _start_managed_launch_task,
     _stop_superseded_loops,
     _surface_model_change_forward_failure,
@@ -270,6 +271,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _ensure_native_terminal_ready,
     _ensure_runner_relay_ready,
     _ensure_runner_session_initialized,
+    _factory_parent_harness_match,
     _get_session_snapshot,
     _host_row_offline,
     _labels_for_viewer,
@@ -284,6 +286,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _session_is_starting,
     _settle_orphaned_running_rows,
     _spawn_archive_stop,
+    _spec_leaves_permission_mode_open,
     _validate_session_model_selection,
     agent_home_factory_active,
     ensure_runner_connected,
@@ -345,6 +348,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
+    STARTUP_LABEL,
     ConversationNotFoundError,
     muted_label_key,
     pinned_label_key,
@@ -1213,6 +1217,8 @@ def register_core_routes(
         session_id = unreturned.session_id
         steps: list[tuple[str, Callable[[], Awaitable[None]]]] = []
         if session_id is not None:
+            # A cancelled managed launch can still be writing labels for this session.
+            await _join_move_writes(session_id)
             if unreturned.terminal_pending:
                 # Otherwise the flag stays set for a session that no longer exists.
                 _publish_terminal_pending(session_id, False)
@@ -1320,7 +1326,7 @@ def register_core_routes(
         requested_host_id: str | None = None,
         caller_slice_keyed: bool = False,
         held_runner_id: str | None = None,
-        before_start: Callable[[], Awaitable[None]] | None = None,
+        before_start: Callable[[], Awaitable[bool | None]] | None = None,
         stopped_session_id: str | None = None,
     ) -> None:
         """
@@ -1366,8 +1372,8 @@ def register_core_routes(
             until the sandbox binds; see :func:`_run_managed_launch`.
         :param before_start: Run once the launch is visible to message
             handling (startup label and tracker entry) and before it starts,
-            e.g. a move detaching the old host. If it raises, the launch never
-            starts and the error propagates; the caller withdraws it.
+            e.g. a move detaching the old host. A role that lost its bind
+            returns False to withdraw the launch.
         :raises OmnigentError: If managed hosts aren't configured or the
             provider isn't offered.
         """
@@ -1453,9 +1459,8 @@ def register_core_routes(
             await _settled_write(
                 session_id, conversation_store.set_labels, session_id, managed_labels
             )
-        if getattr(request.app.state, "startup_inputs", None) is not None:
-            from omnigent.server.startup_inputs import STARTUP_LABEL
-
+        startup = getattr(request.app.state, "startup_inputs", None)
+        if startup is not None:
             await _settled_write(
                 session_id, conversation_store.set_labels, session_id, {STARTUP_LABEL: "pending"}
             )
@@ -1470,7 +1475,23 @@ def register_core_routes(
             provider=sandbox_provider or sandbox_config.default.provider,
         )
         if before_start is not None:
-            await before_start()
+            if held_runner_id is not None:
+                await before_start()
+            else:
+                # Let the bind settle before a cancelled create rolls back its session.
+                try:
+                    bound = await await_joined(before_start())
+                except (Exception, asyncio.CancelledError):
+                    managed_launches.finish(session_id)
+                    raise
+                if bound is False:
+                    managed_launches.finish(session_id)
+                    _publish_sandbox_status(session_id, "ready")
+                    if startup is not None:
+                        await _settled_write(
+                            session_id, conversation_store.delete_label, session_id, STARTUP_LABEL
+                        )
+                    return
         launch = _run_managed_launch(
             session_id=session_id,
             # On auth-disabled servers user_id is None; the sandbox
@@ -1501,7 +1522,7 @@ def register_core_routes(
             host_store=host_store_for_managed,
             sandbox_config=sandbox_config,
             tracker=managed_launches,
-            startup=getattr(request.app.state, "startup_inputs", None),
+            startup=startup,
             held_runner_id=held_runner_id,
             sandbox_profiles=profile_catalog,
         )
@@ -1627,11 +1648,14 @@ def register_core_routes(
             f"{MANAGED_REPO_LABEL_KEY}."
         )
 
-    # Store writes a move started, per session, until they land; a rollback
-    # waits for them so a write that outlives its cancelled request isn't missed.
+    # Managed launches and moves share these writes until they settle.
     _move_writes: dict[str, set[asyncio.Future[Any]]] = {}
     # Rollbacks finishing after their request was cancelled.
     _detached_rollbacks: set[asyncio.Task[None]] = set()
+
+    async def _join_move_writes(session_id: str) -> None:
+        if writes := _move_writes.get(session_id):
+            await asyncio.gather(*writes, return_exceptions=True)
 
     async def _settled_write(
         session_id: str, call: Callable[..., Any], *args: Any, **kwargs: Any
@@ -2598,6 +2622,9 @@ def register_core_routes(
             launch_host_id = resolved_body.host_id
             try:
                 if resolved_body.host_type == "managed" and resp.runner_id is None:
+                    bind_role = (
+                        getattr(request.state, "bind_role_session", None) if role_session else None
+                    )
                     await _schedule_managed_launch(
                         request,
                         session_id=resp.id,
@@ -2609,18 +2636,21 @@ def register_core_routes(
                         caller_slice_keyed=(
                             role_session is not None and role_session.caller_slice_keyed
                         ),
+                        before_start=functools.partial(bind_role, resp.id) if bind_role else None,
                         stopped_session_id=role_session.stopped_session_id
                         if role_session
                         else None,
                     )
+            except (Exception, asyncio.CancelledError):
+                if role_session is not None:
+                    await _finish_undo(unreturned)
+                raise
             finally:
-                # Push the new session to this user's other open tabs (see the
-                # multipart path above for the rationale) once its managed labels
-                # are written, so a tab that lists it on this push sees the row the
-                # create returns. Still pushed when the managed guard fails: the
-                # owned row stays visible either way (see the grant above).
-                _announce_session_added(user_id, resp.id)
-                session_triggers.notify("session.created", resp.id, occurrence="created")
+                # Announce after managed labels are written. Public creates keep their
+                # owned row even when the managed guard fails.
+                if role_session is None or unreturned.session_id is not None:
+                    _announce_session_added(user_id, resp.id)
+                    session_triggers.notify("session.created", resp.id, occurrence="created")
 
         except IdentitySessionTaken as taken:
             await _accept_initial_input(
@@ -2871,14 +2901,22 @@ def register_core_routes(
 
         inherited_runner_id: str | None = None
         parent_conv = None
+        factory = getattr(request.app.state, "factory", None)
         if parsed_metadata.parent_session_id is not None:
-            parent_conv, inherited_runner_id = await _authorize_bundled_parent_and_inherit_runner(
-                parsed_metadata.parent_session_id,
-                user_id=user_id,
-                permission_store=permission_store,
-                conversation_store=conversation_store,
-                runner_router=runner_router,
-            )
+            from omnigent.factory.runtime import capture_parent_project
+
+            with capture_parent_project(request):
+                (
+                    parent_conv,
+                    inherited_runner_id,
+                ) = await _authorize_bundled_parent_and_inherit_runner(
+                    parsed_metadata.parent_session_id,
+                    user_id=user_id,
+                    permission_store=permission_store,
+                    conversation_store=conversation_store,
+                    runner_router=runner_router,
+                    reuse_authorized_parent=factory is not None and factory.may_be_enabled(),
+                )
 
         sandbox_profile = await prepare_profile(
             request,
@@ -2995,12 +3033,28 @@ def register_core_routes(
 
         from omnigent.server.routes.sandbox_inference import prepare_create_inference
 
+        # Join the agent row to the inference read. Spec I/O waits for the live Factory gate.
+        inference_parent = None
+        parent_agent = None
+        if (
+            parent_conv is not None
+            and _factory_parent_harness_match(parent_conv, _spec_harness(spec)) == "needs-spec"
+            and parsed_metadata.terminal_launch_args is None
+            and _spec_leaves_permission_mode_open(spec)
+            and factory is not None
+            and factory.may_be_enabled()
+        ):
+            inference_parent, parent_agent = await asyncio.to_thread(
+                conversation_store.get_parent_launch_context, parent_conv
+            )
+
         inference_snapshot, inference_model = await prepare_create_inference(
             request,
             parsed_metadata,
             spec,
             user_id,
             conversation_store,
+            parent=inference_parent,
             model_override=parsed_metadata.model_override,
         )
         from omnigent.models.model_catalog import spec_harness
@@ -3103,6 +3157,10 @@ def register_core_routes(
                         created_by=user_id,
                         agent_store=agent_store,
                         parent=parent_conv,
+                        parent_agent=parent_agent,
+                        agent_cache=agent_cache,
+                        request=request,
+                        project=project_resolution.project,
                     )
                 )
                 try:
@@ -7352,8 +7410,7 @@ def register_core_routes(
         except BaseException as exc:
 
             async def roll_back() -> None:
-                # Writes the cancelled request left running land before the undo.
-                await asyncio.gather(*_move_writes.get(session_id, ()), return_exceptions=True)
+                await _join_move_writes(session_id)
                 await _roll_back_sandbox_move(
                     request,
                     session_id,

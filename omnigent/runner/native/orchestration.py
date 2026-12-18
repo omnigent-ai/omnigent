@@ -148,6 +148,7 @@ _OMNIGENT_PACKAGE_DIR = Path(__file__).resolve().parent.parent.parent
 _NATIVE_TERMINAL_START_FAILED_CODE = "native_terminal_start_failed"
 _NATIVE_TERMINAL_LIFECYCLE_ERROR_CODES = {
     ErrorCode.SESSION_AGENT_MISSING,
+    ErrorCode.SUB_AGENT_UNRESOLVED,
     ErrorCode.WORKSPACE_MISSING,
 }
 
@@ -9541,6 +9542,12 @@ def _native_terminal_start_error_payload(
                     f"Error ID: {error_id}."
                 ),
             }
+        if lifecycle_code == ErrorCode.SUB_AGENT_UNRESOLVED:
+            return {
+                "code": ErrorCode.SUB_AGENT_UNRESOLVED,
+                "error_id": error_id,
+                "message": f"{exc} Error ID: {error_id}.",
+            }
         return {
             "code": ErrorCode.SESSION_AGENT_MISSING,
             "error_id": error_id,
@@ -11250,6 +11257,18 @@ async def _auto_create_claude_terminal(
         if cancelled is not None:
             raise cancelled from seed_error
         raise
+    try:
+        from omnigent.harnesses.claude_native.mcp_controls import record_mcp_launch_context
+
+        record_mcp_launch_context(bridge_dir, cwd=launch_cwd, env=launch_env)
+    except OSError:
+        # Only the /mcp panel's enable/disable state depends on it.
+        _logger.warning(
+            "Could not record Claude's MCP launch context: session=%s",
+            session_id,
+            exc_info=True,
+            extra={"session_id": session_id},
+        )
     _logger.info(
         "Claude terminal tmux launch requested: session=%s command=%s args_count=%d "
         "env_keys=%s cwd=%s scrollback=%d",
@@ -12823,9 +12842,8 @@ def _resolve_sub_agent_spec_entry(parent_entry: Any, sub_agent_name: str) -> Res
     parent_spec = _unwrap_resolved_spec(parent_entry)
     child_spec = _find_spec_by_name(parent_spec, sub_agent_name)
     if child_spec is None:
-        # Callers in runtime/workflow.py keep the parent spec on a lookup
-        # miss, which boots the child as a clone of the parent. Unsafe, but
-        # pre-existing and out of scope here — tracked separately.
+        # Runner callers refuse the miss (SUB_AGENT_UNRESOLVED) unless the
+        # session is a native transcript mirror that keeps its owner's spec.
         _logger.warning(
             "Sub-agent %r not found under spec %r; no workdir resolved",
             sub_agent_name,

@@ -8,12 +8,14 @@ fenced block it can't close, marked as data rather than the owner's instructions
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterable, Mapping
 
 from omnigent.factory.board_scan import SYSTEM_ACTOR
 from omnigent.factory.instructions import fenced_data
 from omnigent.factory.ticket_store import (
     BATCH_TEXT_MAX_BYTES,
+    TICKET_OWNER_PAYLOAD_KEY,
     Ticket,
     TicketEvent,
     TicketValueTooLargeError,
@@ -209,6 +211,10 @@ def _digest_body(events: list[TicketEvent], names: Mapping[str, str], limit: int
     for event in events:
         lines = lines_by_ticket.setdefault(event.ticket_id, [])
         header = _sender_header(event, names)
+        if TICKET_OWNER_PAYLOAD_KEY in event.payload:
+            owner = event.payload[TICKET_OWNER_PAYLOAD_KEY]
+            if owner is None or isinstance(owner, str):
+                header += f" [Ticket owner at event: {json.dumps(owner, ensure_ascii=False)}]"
         if last_header.get(event.ticket_id) != header:
             lines.append(header)
             last_header[event.ticket_id] = header

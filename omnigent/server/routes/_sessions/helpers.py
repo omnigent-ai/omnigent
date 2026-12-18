@@ -100,6 +100,7 @@ from omnigent.native.native_coding_agents import (
     native_coding_agent_for_wrapper_label,
 )
 from omnigent.native.permission_modes import (
+    SPEC_PERMISSION_MODE_KEYS,
     created_session_launch_args,
     inherited_permission_mode,
     without_codex_permission_args,
@@ -12170,21 +12171,16 @@ def _require_declared_subagent(
     """
     Reject a ``sub_agent_name`` the parent's spec does not declare.
 
-    ``POST /v1/sessions`` persists ``sub_agent_name`` verbatim, and no
-    downstream spec-swap site rejects an unresolvable one: each warns and
-    runs the session against the PARENT spec instead. An undeclared name
-    would therefore be stored once and answered by the parent for the
-    session's whole life, with a warning as the only sign. This gate rejects
-    it up front, before any row is persisted, mirroring normal dispatch
-    (``tool_dispatch`` rejects an undeclared ``agent``) and the
-    ``AGENTSPEC.md`` contract that unlisted names are rejected.
+    ``POST /v1/sessions`` persists ``sub_agent_name`` verbatim. The runner
+    refuses an unresolvable name with ``sub_agent_unresolved`` on every
+    turn, so this gate rejects it up front instead, before any row is
+    persisted, mirroring normal dispatch (``tool_dispatch`` rejects an
+    undeclared ``agent``) and the ``AGENTSPEC.md`` contract that unlisted
+    names are rejected.
 
-    It narrows, but does not bound, what can reach the downstream fallback.
     The check runs only when the bundle LOADS and the name is positively
     absent: with no agent cache, or on any load failure, it returns without
-    adjudicating, so a never-declared name still reaches a swap site by
-    either route. What the gate guarantees is one direction only — a name
-    this check REJECTED never gets persisted.
+    adjudicating and leaves the refusal to the runner.
 
     :param agent: The parent agent row whose bundle declares the
         sub-agents.
@@ -12203,9 +12199,8 @@ def _require_declared_subagent(
             agent.id, agent.bundle_location, expand_env=agent.operator_authored
         ).spec
     except Exception:  # noqa: BLE001
-        # Can't load the bundle -> can't prove the name is undeclared.
-        # Leave it to the runner, which warns and runs the session on the
-        # parent spec, rather than rejecting a create we cannot adjudicate.
+        # Can't load the bundle -> can't prove the name is undeclared. Leave
+        # it to the runner, which refuses an undeclared sub-agent on its turns.
         return
     if _find_spec_by_name(parent_spec, sub_agent_name) is None:
         raise OmnigentError(
@@ -12241,10 +12236,6 @@ def _session_model_and_context_window(
     return model, window
 
 
-# Spec keys that declare a native session's own approval stance.
-_SPEC_PERMISSION_KEYS = ("permission_mode", "exec_mode", "yolo")
-
-
 def _session_live_permission_mode(conv: Conversation) -> tuple[str, str] | None:
     """
     The harness and permission mode a Claude Code session is running in now.
@@ -12259,12 +12250,14 @@ def _session_live_permission_mode(conv: Conversation) -> tuple[str, str] | None:
     """
     from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
 
+    mode = conv.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
+    mode = mode or claude_launch_permission_mode(list(conv.terminal_launch_args or []))
+    if not mode:
+        return None
     native_agent = _native_coding_agent_for_session(conv)
     if native_agent is None or native_agent.harness != _CLAUDE_NATIVE_HARNESS:
         return None
-    mode = conv.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
-    mode = mode or claude_launch_permission_mode(list(conv.terminal_launch_args or []))
-    return (_CLAUDE_NATIVE_HARNESS, mode) if mode else None
+    return _CLAUDE_NATIVE_HARNESS, mode
 
 
 def _inherited_parent_permission_launch_args(
@@ -12284,7 +12277,7 @@ def _inherited_parent_permission_launch_args(
     if parent is None or harness is None:
         return None
     if spec is not None and _spec_harness(spec) == harness:
-        if any(spec.executor.config.get(key) is not None for key in _SPEC_PERMISSION_KEYS):
+        if any(spec.executor.config.get(key) is not None for key in SPEC_PERMISSION_MODE_KEYS):
             return None
     live = _session_live_permission_mode(parent)
     if live is None:
@@ -12965,6 +12958,7 @@ async def _authorize_bundled_parent_and_inherit_runner(
     permission_store: PermissionStore | None,
     conversation_store: ConversationStore,
     runner_router: RunnerRouter | None,
+    reuse_authorized_parent: bool = False,
 ) -> tuple[Conversation | None, str | None]:
     """
     Authorize a bundled create's parent link and resolve runner affinity.
@@ -12985,22 +12979,24 @@ async def _authorize_bundled_parent_and_inherit_runner(
     :param conversation_store: Store for the parent-conversation read.
     :param runner_router: Router for the runner-ownership check;
         ``None`` skips it.
+    :param reuse_authorized_parent: Reuse the row read for this access check.
     :returns: The authorized parent and inherited runner id. The runner id
         is ``None`` when absent or ownership disallows inheritance.
     :raises OmnigentError: 403/404 when the caller may not access the
         parent session.
     """
-    await _require_access(
+    parent_conv = await _require_access(
         user_id,
         parent_session_id,
         LEVEL_READ,
         permission_store,
         conversation_store,
+        read_conversation=reuse_authorized_parent,
     )
-    parent_conv = await asyncio.to_thread(
-        conversation_store.get_conversation,
-        parent_session_id,
-    )
+    if parent_conv is None:
+        parent_conv = await asyncio.to_thread(
+            conversation_store.get_conversation, parent_session_id
+        )
     if parent_conv is None:
         return None, None
     inherited_runner_id = await _inheritable_parent_runner_id(

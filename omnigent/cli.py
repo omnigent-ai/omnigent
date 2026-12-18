@@ -7448,6 +7448,10 @@ class _SessionImportResult:
     http_status: int | None = None
     # Latest items left out because the history was over the import cap.
     trimmed_item_count: int = 0
+    # An uncounted amount of later history was left out (a read budget stopped early).
+    later_history_omitted: bool = False
+    # An uncounted amount of earlier history was left out (read from the transcript's end).
+    earlier_history_omitted: bool = False
     # Only the history from the last compaction onward was sent, because the
     # whole session was rejected as too large.
     trimmed: bool = False
@@ -7624,6 +7628,10 @@ def _echo_import_failure(prefix: str, outcome: _SessionImportResult) -> None:
 
 def _trimmed_note(result: _SessionImportResult) -> str:
     """`` (later N left out: too long to import in full)`` for a trimmed import."""
+    if result.earlier_history_omitted:
+        return " (earlier history left out: too long to import in full)"
+    if result.later_history_omitted:
+        return " (later history left out: too long to import in full)"
     if result.trimmed_item_count <= 0:
         return ""
     return f" (later {result.trimmed_item_count:,} left out: too long to import in full)"
@@ -7641,10 +7649,13 @@ def _unreadable_session_message(harness: str, session_id: str, exc: BaseExceptio
     The exception text can hold local paths and parser internals, so only its kind is
     named.
     """
-    from omnigent.session_import.models import IMPORT_SOURCE_LABELS
+    from omnigent.session_import.models import IMPORT_SOURCE_LABELS, SessionReadBudgetError
 
     label = IMPORT_SOURCE_LABELS.get(harness, harness)
-    if isinstance(exc, UnicodeDecodeError):
+    if isinstance(exc, SessionReadBudgetError):
+        # The file reads fine; the budget ends the read before any history.
+        reason = "its history starts past how much of a transcript this import reads"
+    elif isinstance(exc, UnicodeDecodeError):
         reason = "its transcript isn't valid UTF-8"
     elif isinstance(exc, (FileNotFoundError, PermissionError)):
         reason = f"its transcript file couldn't be opened ({type(exc).__name__})"
@@ -7780,7 +7791,11 @@ def import_session_command(
         list_recent_sessions_across_harnesses,
         load_local_session,
     )
-    from omnigent.session_import.models import IMPORT_SOURCE_LABELS, SessionImportEmptyError
+    from omnigent.session_import.models import (
+        IMPORT_SOURCE_LABELS,
+        SessionImportEmptyError,
+        SessionReadBudgetError,
+    )
 
     if (source_session_id is None) == (recent_session_count is None):
         raise click.UsageError("Provide exactly one of --session or --last.")
@@ -7877,7 +7892,9 @@ def import_session_command(
                 "load_error",
                 message=_unreadable_session_message(current_source, sid, exc),
                 raw_exc=exc,
-                retryable=isinstance(exc, OSError) and not isinstance(exc, UnicodeDecodeError),
+                # A read the budget ended gives the same result on a retry.
+                retryable=isinstance(exc, OSError)
+                and not isinstance(exc, (UnicodeDecodeError, SessionReadBudgetError)),
             )
 
         payload: dict[str, object] = {
@@ -7912,17 +7929,24 @@ def import_session_command(
             )
 
         trimmed = imported.trimmed
+        trimmed_item_count = imported.trimmed_item_count
+        earlier_history_omitted = imported.earlier_history_omitted
         try:
             response = _post(imported.items)
             # A deployment's request-size cap can sit below the server's own limits.
-            suffix = (
-                from_last_compaction(imported.items)
-                if _import_rejected_as_too_large(response)
-                else None
-            )
+            suffix: tuple[NewConversationItem, ...] | None = None
+            if _import_rejected_as_too_large(response):
+                # A compaction the item cap cut off is found in the full history instead.
+                if imported.resend_items is not None:
+                    suffix = imported.resend_items
+                    trimmed_item_count = imported.resend_trimmed_item_count
+                else:
+                    suffix = from_last_compaction(imported.items)
             if suffix is not None:
                 response = _post(suffix)
                 trimmed = True
+                # The resend starts at a compaction, which stands in for what came before it.
+                earlier_history_omitted = False
         except httpx.RequestError as exc:
             # A dropped or failed connection is transient: report it as such, not as a
             # stale host.
@@ -8007,7 +8031,9 @@ def import_session_command(
             "imported",
             item_count=item_count,
             link=conversation_url(base_url, session_id),
-            trimmed_item_count=imported.trimmed_item_count,
+            trimmed_item_count=trimmed_item_count,
+            later_history_omitted=imported.later_history_omitted,
+            earlier_history_omitted=earlier_history_omitted,
             trimmed=trimmed,
         )
 

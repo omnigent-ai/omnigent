@@ -300,6 +300,7 @@ from omnigent.util.tunnel_limits import (
 from omnigent.version import VERSION
 
 if TYPE_CHECKING:
+    from omnigent.harnesses.cursor_native.main import CursorModelOption
     from omnigent.host.chrome_browser_host import ChromeBrowserHost
     from omnigent.host.chrome_profile_setup import ChromeProfileSetup, SetupOutcome
     from omnigent.host.chrome_sign_in_copy import SignInCopier
@@ -316,6 +317,9 @@ _FS_READER_CACHE_SIZE = 8
 _LEGACY_SERVER_CREATE_BUDGET_S = 140.0
 
 _logger = logging.getLogger(__name__)
+
+# How long one ``cursor-agent models`` listing serves New Chat pickers on this host.
+_CURSOR_MODEL_CATALOG_TTL_S = 60.0
 _T = TypeVar("_T")
 
 
@@ -1739,6 +1743,10 @@ class HostProcess:
         # lifetime. A tunnel reconnect retains successful or in-flight work;
         # a completed failed attempt may be retried.
         self._model_options_prewarm_task: asyncio.Task[bool] | None = None
+        # One ``cursor-agent models`` run serves every picker open at once, and a
+        # good listing is reused briefly; failures are never kept.
+        self._cursor_model_catalog_task: asyncio.Task[list[CursorModelOption]] | None = None
+        self._cursor_model_catalog: tuple[float, list[CursorModelOption]] | None = None
         # Discovery belongs to the daemon so connection retries share one
         # in-flight probe and registration waits for bounded discovery.
         self._capability_init_task: asyncio.Task[None] | None = None
@@ -5278,6 +5286,69 @@ class HostProcess:
         routable = list(config.routable_models) if config is not None else []
         return ModelOptionsResult(models=rows, routable_models=routable)
 
+    async def _cursor_cli_model_catalog(
+        self, list_models: Callable[[], list[CursorModelOption]]
+    ) -> list[CursorModelOption]:
+        """Return this host's Cursor catalog, sharing one ``cursor-agent models`` run.
+
+        Concurrent requests wait on the same run, and a successful listing is reused for
+        :data:`_CURSOR_MODEL_CATALOG_TTL_S`. A failed run raises to every waiter and isn't kept,
+        so the next open tries again, e.g. right after ``cursor-agent login``.
+
+        :param list_models: Runs the CLI and returns its model options.
+        :returns: The model options, e.g. ``[{"id": "composer-2.5", ...}]``.
+        """
+        cached = self._cursor_model_catalog
+        if cached is not None and time.monotonic() < cached[0]:
+            return cached[1]
+        task = self._cursor_model_catalog_task
+        if task is None or task.done():
+            task = asyncio.ensure_future(asyncio.to_thread(list_models))
+            self._cursor_model_catalog_task = task
+        # Shielded: one caller giving up must not cancel the run the others wait on.
+        options = await asyncio.shield(task)
+        if self._cursor_model_catalog_task is task:
+            self._cursor_model_catalog = (time.monotonic() + _CURSOR_MODEL_CATALOG_TTL_S, options)
+        return options
+
+    async def _cursor_model_options_result(
+        self,
+        request_id: str,
+        with_source: Callable[[list[dict[str, object]]], list[dict[str, object]]],
+    ) -> HostModelOptionsResultFrame:
+        """Preview the Cursor picker by running ``cursor-agent models`` on this host.
+
+        Same discovery and base ids as the in-session picker; a pick is a valid ``--model``."""
+        from omnigent.harnesses.cursor_native.main import list_cursor_cli_model_options
+
+        def failed(error: str) -> HostModelOptionsResultFrame:
+            return HostModelOptionsResultFrame(request_id=request_id, status="failed", error=error)
+
+        try:
+            options = await self._cursor_cli_model_catalog(list_cursor_cli_model_options)
+        except click.ClickException as exc:
+            # A missing optional CLI is an expected picker result, not a host fault.
+            return failed(str(exc))
+        except subprocess.TimeoutExpired:
+            _logger.warning("Cursor model catalog timed out", exc_info=True)
+            return failed("cursor-agent models timed out on this host")
+        except subprocess.CalledProcessError as exc:
+            _logger.warning("Cursor model catalog unavailable", exc_info=True)
+            return failed(
+                f"cursor-agent models exited with status {exc.returncode}; "
+                "if Cursor is signed out on this host, run 'cursor-agent login'"
+            )
+        except Exception:
+            _logger.warning("Cursor model catalog unavailable", exc_info=True)
+            return failed("failed to resolve Cursor model options")
+        models: list[dict[str, object]] = [dict(option) for option in options]
+        return HostModelOptionsResultFrame(
+            request_id=request_id,
+            status="ok",
+            models=with_source(models),
+            routable_models=[option["id"] for option in options],
+        )
+
     async def _handle_model_options(
         self,
         frame: HostModelOptionsFrame,
@@ -5361,6 +5432,9 @@ class HostProcess:
                 status="ok",
                 models=with_source(devin_models),
             )
+
+        if harness == "cursor-native":
+            return await self._cursor_model_options_result(frame.request_id, with_source)
 
         if is_claude_sdk_harness_name(harness):
             # SDK-mode Claude is a pass-through client with no model catalog

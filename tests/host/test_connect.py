@@ -1022,14 +1022,191 @@ async def test_handle_model_options_rejects_unsupported_harness() -> None:
     host = _make_host_process()
 
     result = await host._handle_model_options(
-        HostModelOptionsFrame(request_id="req_models", harness="cursor-native"),
+        HostModelOptionsFrame(request_id="req_models", harness="kiro-native"),
     )
 
     assert result == HostModelOptionsResultFrame(
         request_id="req_models",
         status="failed",
-        error="model options are unsupported for harness 'cursor-native'",
+        error="model options are unsupported for harness 'kiro-native'",
     )
+
+
+_CURSOR_MODELS_STDOUT = (
+    "Available models\n\n"
+    + "\n".join(
+        (
+            "auto - Auto (default)",
+            "gpt-5.3-codex-high - Codex 5.3 High",
+            "claude-opus-5-5-high - Claude Opus 5.5 High",
+            "claude-opus-5-5-max - Claude Opus 5.5 Max",
+            "composer-2.5 - Composer 2.5 (current)",
+        )
+    )
+    + "\n"
+)
+
+
+async def test_handle_model_options_lists_cursor_models_from_host_cli(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cursor's launch picker runs ``cursor-agent models`` on the host, off its event loop."""
+    from omnigent.harnesses.cursor_native import main as cursor_native
+
+    monkeypatch.setattr(
+        cursor_native, "resolve_cursor_executable", lambda **_: "/opt/cursor-agent"
+    )
+    loop_thread = threading.get_ident()
+    calls: list[tuple[list[str], int]] = []
+
+    def run(argv: list[str], **_kwargs: object) -> SimpleNamespace:
+        calls.append((argv, threading.get_ident()))
+        return SimpleNamespace(stdout=_CURSOR_MODELS_STDOUT)
+
+    monkeypatch.setattr(cursor_native, "subprocess", SimpleNamespace(run=run))
+    host = _make_host_process()
+
+    result = await host._handle_model_options(
+        HostModelOptionsFrame(request_id="req_cursor", harness="cursor-native"),
+    )
+
+    # Variant rows collapse onto their base model; default and current flags survive.
+    assert (result.request_id, result.status) == ("req_cursor", "ok")
+    assert [
+        (m["id"], m["displayName"], m["isDefault"], m["isCurrent"]) for m in result.models
+    ] == [
+        ("auto", "Auto", True, False),
+        ("gpt-5.3-codex", "Codex 5.3", False, False),
+        ("claude-opus-5-5", "Claude Opus 5.5", False, False),
+        ("composer-2.5", "Composer 2.5", False, True),
+    ]
+    assert {m["source"]["name"] for m in result.models} == {"cursor-agent"}
+    assert result.routable_models == [m["id"] for m in result.models]
+    # The blocking CLI call must not stall the host tunnel's receive loop.
+    assert [(argv, thread != loop_thread) for argv, thread in calls] == [
+        (["/opt/cursor-agent", "models"], True)
+    ]
+
+
+async def test_cursor_model_pickers_share_one_cli_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pickers opened together, or shortly after, share one ``cursor-agent models`` run.
+
+    The listing takes seconds, so several tabs or users opening New Chat on one
+    host must not each start the CLI.
+    """
+    from omnigent.harnesses.cursor_native import main as cursor_native
+
+    monkeypatch.setattr(
+        cursor_native, "resolve_cursor_executable", lambda **_: "/opt/cursor-agent"
+    )
+    runs: list[object] = []
+    release = threading.Event()
+
+    def _run(*args: object, **kwargs: object) -> SimpleNamespace:
+        del args, kwargs
+        runs.append(None)
+        release.wait(5)
+        return SimpleNamespace(stdout=_CURSOR_MODELS_STDOUT)
+
+    monkeypatch.setattr(cursor_native, "subprocess", SimpleNamespace(run=_run))
+    host = _make_host_process()
+
+    def ask(request_id: str) -> Any:
+        return host._handle_model_options(
+            HostModelOptionsFrame(request_id=request_id, harness="cursor-native")
+        )
+
+    first = asyncio.ensure_future(ask("req_a"))
+    second = asyncio.ensure_future(ask("req_b"))
+    await asyncio.sleep(0.05)
+    release.set()
+    together = await asyncio.gather(first, second)
+    later = await ask("req_c")
+
+    assert len(runs) == 1
+    assert [result.request_id for result in (*together, later)] == ["req_a", "req_b", "req_c"]
+    assert {result.status for result in (*together, later)} == {"ok"}
+    assert together[0].models == together[1].models == later.models
+
+
+async def test_handle_model_options_missing_cursor_cli_is_quiet(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A host without cursor-agent answers with install guidance, not a host-log warning."""
+    from omnigent.harnesses.cursor_native import main as cursor_native
+
+    monkeypatch.setattr(cursor_native, "resolve_cli_binary", lambda *_args, **_kwargs: None)
+    run = Mock(side_effect=AssertionError("a missing CLI must not spawn a subprocess"))
+    monkeypatch.setattr(cursor_native, "subprocess", SimpleNamespace(run=run))
+    host = _make_host_process()
+
+    with caplog.at_level(logging.WARNING, logger="omnigent.host.connect"):
+        result = await host._handle_model_options(
+            HostModelOptionsFrame(request_id="req_cursor", harness="cursor-native"),
+        )
+
+    assert result.status == "failed"
+    assert result.models == []
+    assert result.error is not None
+    assert "requires the 'cursor-agent' CLI" in result.error
+    run.assert_not_called()
+    assert not caplog.records
+
+
+@pytest.mark.parametrize(
+    ("outcome", "error"),
+    [
+        pytest.param(
+            # What a signed-out cursor-agent does: exit 1 with an auth error.
+            subprocess.CalledProcessError(1, "cursor-agent", stderr="Authentication required."),
+            "cursor-agent models exited with status 1; "
+            "if Cursor is signed out on this host, run 'cursor-agent login'",
+            id="signed-out",
+        ),
+        pytest.param(
+            subprocess.TimeoutExpired("cursor-agent", 10),
+            "cursor-agent models timed out on this host",
+            id="timeout",
+        ),
+        pytest.param(
+            SimpleNamespace(stdout="Available models\n\n"),
+            "failed to resolve Cursor model options",
+            id="empty-listing",
+        ),
+    ],
+)
+async def test_handle_model_options_cursor_probe_failure_is_failed_and_not_cached(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    outcome: object,
+    error: str,
+) -> None:
+    """A failed or empty Cursor listing is a failed lookup, and the next request re-probes."""
+    from omnigent.harnesses.cursor_native import main as cursor_native
+
+    monkeypatch.setattr(
+        cursor_native, "resolve_cursor_executable", lambda **_: "/opt/cursor-agent"
+    )
+    run = Mock(side_effect=[outcome, SimpleNamespace(stdout=_CURSOR_MODELS_STDOUT)])
+    monkeypatch.setattr(cursor_native, "subprocess", SimpleNamespace(run=run))
+    host = _make_host_process()
+
+    with caplog.at_level(logging.WARNING, logger="omnigent.host.connect"):
+        first = await host._handle_model_options(
+            HostModelOptionsFrame(request_id="first", harness="cursor-native"),
+        )
+    second = await host._handle_model_options(
+        HostModelOptionsFrame(request_id="second", harness="cursor-native"),
+    )
+
+    assert first == HostModelOptionsResultFrame(request_id="first", status="failed", error=error)
+    record = next(r for r in caplog.records if r.message.startswith("Cursor model catalog"))
+    assert record.exc_info is not None
+    assert second.status == "ok"
+    assert [model["id"] for model in second.models][:2] == ["auto", "gpt-5.3-codex"]
 
 
 async def test_handle_model_options_reports_the_endpoints_wider_catalog(

@@ -558,7 +558,9 @@ the header menu), and each place is a separate entry point.
 - `fork`: fork the whole session or from a message; the fork keeps images and
   their files, elapsed "worked for" time, and can switch agent or host.
   For a native target, the fork dialog also offers model, reasoning effort,
-  and permission mode pickers. Forking onto a new sandbox lists the sandbox's
+  and permission mode pickers; with a model picker (including Cursor) the
+  Model row lists the chosen host's models, and an untouched Model row sends
+  no override, so a failed or missing catalog cannot pin a model. Forking onto a new sandbox lists the sandbox's
   models as New Chat does. A long model list from several creators (Pi)
   shows creator headings; it has no search or collapsible groups.
   Closing the dialog mid-clone keeps the clone running: a toast reports it
@@ -843,6 +845,33 @@ the header menu), and each place is a separate entry point.
   Spaces list or a `?space=` link, which shows it in that session again.
 
 ## How to get to it (user POV)
+
+  With the server's `space_owner_cache` feature on as well, a published space's
+  live records push to the panel over `WS /v1/spaces/{app_id}/updates`: the panel
+  subscribes with its revision and the collections it shows, gets a snapshot of
+  each collection's first records, and then receives a coalesced `changed` frame
+  for each burst of writes, scoped shared or viewer, with a snapshot frame again
+  for a collection with too many changes for one frame. Writes the panel sends
+  itself push back without a re-read. Sockets reconnect (4409, with the space's
+  routing key) when the serving process changes or at a lifetime bound, close
+  with 4404 while the feature is off or the space is gone, and close with
+  `revoked` then 4403 when the viewer's access ends; 4429 refuses a socket past
+  the viewer's or the space's cap, where the panel falls back to re-reading on
+  its own. A subscribe naming a revision a republish replaced closes with 4412,
+  naming that revision; the panel subscribes again once it shows the published
+  one. With the feature off, sockets are refused at connect and the panel
+  polls its collections as before.
+  To drive it, run the server with `OMNIGENT_FEATURES` including `spaces` and
+  `space_owner_cache`. For one server with exclusive storage access set
+  `owner_cache_single_process=True`. Custom providers can return true from
+  `writers_publish()` once legacy writes drain and all commits reach the owner.
+  Without that guarantee the server closes with 4404 and clients keep polling.
+  Show a published space beside a session and watch its `updates`
+  socket in the browser's network panel while records change; publish another
+  revision to see the panel reconnect and resubscribe with it. The socket cases
+  in `tests/server/routes/test_spaces_owner_cache.py` and
+  `web/src/spaces/host/spacePushSocket.test.ts` drive each close code without a
+  browser.
 
 - For an opted-in Factory project on a ticket-capable server, open
   `/projects/<project-name>`. An owned project takes precedence; otherwise the
@@ -1971,6 +2000,11 @@ feature overrides cannot enable unavailable ticket routes.
   `tests/server/integration/test_sessions_permissions.py::test_fork_switch_denies_session_scoped_target_without_access`.
   These exercise authenticated routes and stores; the single-user browser
   recipe cannot prove cross-user access rules.
+- **`fork`, model row for a native target:**
+  `web/src/shell/ForkSessionDialog.test.tsx` ("Cursor target") covers the
+  host-resolved Cursor model row next to the mode: an explicit pick is sent as
+  the fork's model override; a failed lookup with only the mode touched sends
+  no model.
 - **`clone`:**
   `tests/e2e_ui/sessions/test_clone_session.py::test_clone_session_copies_transcript_and_navigates`,
   `tests/e2e_ui/fork_session/test_typed_workspace_enables_clone.py::test_typed_tilde_workspace_enables_clone`

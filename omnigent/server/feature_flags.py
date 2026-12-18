@@ -21,10 +21,15 @@ FEATURES_ENV_VAR = "OMNIGENT_FEATURES"
 _REMOVED_HARNESS_INSTALL_ENV_VAR = "OMNIGENT_HARNESS_INSTALL_ENABLED"
 # Retired features; leftover names or ``-name`` kill switches are ignored with a warning.
 # ``gadgets`` was renamed to ``spaces``; the old name never enables anything. Panes always have
-# sharp corners, so ``floating_panes`` no longer does anything. ``sidebar_saved_views`` was
-# removed with its never-wired sidebar code.
+# sharp corners, so ``floating_panes`` no longer does anything.
 _RETIRED_FEATURES = frozenset(
-    {"custom_agents_settings_ui", "floating_panes", "gadgets", "sidebar_saved_views"}
+    {
+        "custom_agents_settings_ui",
+        "floating_panes",
+        "gadgets",
+        "sidebar_saved_views",
+        "sidebar_windowed_rows",
+    }
 )
 
 
@@ -64,7 +69,6 @@ class Feature(StrEnum):
     SESSION_TIMERS = "session_timers"
     SESSION_LOOPS = "session_loops"
     SPLITTABLE_TERMINAL_VIEW_UI = "splittable_terminal_view_ui"
-    SIDEBAR_WINDOWED_ROWS = "sidebar_windowed_rows"
     SIDEBAR_OWNER_FILTER_ALL_DEFAULT = "sidebar_owner_filter_all_default"
     CHAT_COMPOSER_CODEMIRROR = "chat_composer_codemirror"
     WORKFLOWS = "workflows"
@@ -85,6 +89,7 @@ class Feature(StrEnum):
     CHROME_BROWSER_AGENT_TOOLS = "chrome_browser_agent_tools"
     SPACES = "spaces"
     SPACE_SHARING = "space_sharing"
+    SPACE_OWNER_CACHE = "space_owner_cache"
     SHARED_SESSION_UPDATES_SOCKET = "shared_session_updates_socket"
     REDUCED_UI_POLLING = "reduced_ui_polling"
     PULL_REQUESTS_V2 = "pull_requests_v2"
@@ -94,6 +99,7 @@ class Feature(StrEnum):
     FACTORY_OUTBOX_ELECTION = "factory_outbox_election"
     FACTORY_FORWARDED_TURN_CAPS = "factory_forwarded_turn_caps"
     FACTORY_OWNER_HANDOFFS = "factory_owner_handoffs"
+    FACTORY_HOME_IDEAS = "factory_home_ideas"
     TERMINAL_THEME_COLORS = "terminal_theme_colors"
     TERMINAL_FILE_UPLOAD = "terminal_file_upload"
     WORKING_COPY_SNAPSHOT = "working_copy_snapshot"
@@ -474,12 +480,6 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         default_enabled=True,
     ),
     FeatureDefinition(
-        feature=Feature.SIDEBAR_WINDOWED_ROWS,
-        description="Mount only the sidebar session rows near the viewport",
-        owner="web",
-        review_by_release="0.24.0",
-    ),
-    FeatureDefinition(
         feature=Feature.SIDEBAR_OWNER_FILTER_ALL_DEFAULT,
         description="Default the sidebar owner filter to All when no choice is saved",
         owner="web",
@@ -573,6 +573,18 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.27.0",
     ),
     FeatureDefinition(
+        feature=Feature.SPACE_OWNER_CACHE,
+        description=(
+            "Owner-side space cache: the process that owns a space serves its data from memory, "
+            "requests carry a space routing key, and a non-owner refuses with wrong_replica. "
+            'Off keeps every space request on the uncached path. Read "Before enabling" in '
+            "omnigent/spaces/ownership.py first"
+        ),
+        owner="server",
+        review_by_release="0.27.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
         feature=Feature.SPACE_SHARING,
         description=(
             "Sharing spaces and their templates with people and groups. Off refuses new grants "
@@ -588,6 +600,12 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description="Run the ⌘K command palette on the fuzzy-matching QuickPick list",
         owner="web",
         review_by_release="0.24.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.FACTORY_HOME_IDEAS,
+        description="Show Agent Factory starter cards on the New session homepage",
+        owner="web",
+        review_by_release="0.29.0",
     ),
     FeatureDefinition(
         feature=Feature.FLOATING_COMPOSER,

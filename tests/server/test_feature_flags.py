@@ -62,7 +62,6 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "automations_v2": True,
         "automation_run_history_chart": False,
         "splittable_terminal_view_ui": False,
-        "sidebar_windowed_rows": False,
         "sidebar_owner_filter_all_default": False,
         "chat_composer_codemirror": False,
         "workflows": True,
@@ -79,6 +78,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "workspace_direct_access": False,
         "workspace_api_server_access": False,
         "floating_composer": False,
+        "factory_home_ideas": False,
         "chrome_browser": False,
         "chrome_browser_agent_tools": False,
         "shared_session_updates_socket": False,
@@ -223,6 +223,8 @@ def test_default_off_features_can_also_be_explicitly_disabled(feature: str) -> N
         "-gadgets",
         "sidebar_saved_views",
         "-sidebar_saved_views",
+        "sidebar_windowed_rows",
+        "-sidebar_windowed_rows",
     ],
 )
 def test_retired_feature_is_ignored_with_warning(
