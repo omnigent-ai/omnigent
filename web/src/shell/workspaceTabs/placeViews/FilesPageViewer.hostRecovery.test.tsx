@@ -165,10 +165,13 @@ describe("FilesPageViewer while the session's host is down", () => {
     expect(await screen.findByText("Agent is asleep")).toBeInTheDocument();
     expect(screen.queryByText(/Couldn’t open a\.ts/)).toBeNull();
     // ...and before any read, rather than a spinner that never ends.
+    const readsOfB = readsOf("b.ts");
     view.rerender(viewer("b.ts"));
     expect(screen.getByText("Agent is asleep")).toBeInTheDocument();
     expect(screen.queryByLabelText("Loading b.ts")).toBeNull();
-    expect(readsOf("b.ts")).not.toHaveBeenCalled();
+    // A read would be fetching as soon as the query is enabled.
+    expect(client.isFetching({ queryKey: ["file-content", SESSION, "b.ts"] })).toBe(0);
+    expect(readsOfB).not.toHaveBeenCalled();
 
     // Back online, the failed read's retry spins, then the file shows.
     view.rerender(viewer("a.ts"));
@@ -176,6 +179,8 @@ describe("FilesPageViewer while the session's host is down", () => {
     await poll(ONLINE);
     expect(await screen.findByLabelText("Loading a.ts")).toBeInTheDocument();
     expect(screen.queryByText(/Couldn’t open a\.ts/)).toBeNull();
+    // The spinner shows before the read reaches the network; answer it once it has.
+    await waitFor(() => expect(readsOf("a.ts")).toHaveBeenCalledTimes(2));
     await answer();
     expect(await screen.findByTestId("editor")).toHaveTextContent("hello");
     expect(readsOf("a.ts")).toHaveBeenCalledTimes(2);

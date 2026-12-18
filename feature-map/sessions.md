@@ -1510,10 +1510,11 @@ and send a follow-up after its parent runner is replaced.
 the classic file viewer of a session whose host is stopped. A resuming sandbox
 shows its progress and a host that can't be woken from here shows **Agent is
 asleep**, in place of the failed read or a spinner that never ends; the classic
-viewer shows them as a banner over an empty content area. Once the host is back
-the file loads. An open file (in a mounted viewer, even a hidden tab) whose read
-failed before the session's liveness was known, for example on page load, is
-read once more when it turns out online; a missing file keeps its error
+viewer shows them as a banner without the stale file error under it (its diff
+view keeps its own placeholder). Once the host is back the file loads. An open
+file (in a mounted viewer, even a hidden tab) whose read failed before the
+session's liveness was known, for example on page load, is read once more when
+it turns out online; a missing file keeps its error
 (`web/src/shell/workspaceTabs/placeViews/FilesPageViewer.hostRecovery.test.tsx`,
 `web/src/shell/FileViewer.hostRecovery.test.tsx`,
 `web/src/hooks/useFileContent.hostRecovery.test.tsx`).
