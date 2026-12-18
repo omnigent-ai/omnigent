@@ -74,6 +74,23 @@ def rate_limited_response(retry_after_s: int, *, limit_name: str = "control") ->
     )
 
 
+def server_error_response(status: int = 500, reason: str = "Internal Server Error") -> bytes:
+    """Build a plain server error, for a door that fails requests instead of limiting them.
+
+    :param status: The status code, e.g. ``500``.
+    :param reason: The reason phrase, e.g. ``"Internal Server Error"``.
+    :returns: The full HTTP response bytes.
+    """
+    body = json.dumps({"error": {"code": "internal_error", "message": reason}}).encode()
+    return (
+        f"HTTP/1.1 {status} {reason}\r\n".encode()
+        + b"content-type: application/json\r\n"
+        + f"content-length: {len(body)}\r\n".encode()
+        + b"connection: close\r\n\r\n"
+        + body
+    )
+
+
 class RequestRateLimiter:
     """TCP front door for a server that can answer chosen requests with 429.
 
@@ -87,13 +104,21 @@ class RequestRateLimiter:
     :param backend_port: Server port, e.g. ``18501``.
     :param retry_after_s: ``Retry-After`` on each 429, e.g. ``3``.
     :param window_s: How long the limit lasts from the first refused request, e.g. ``20.0``.
+    :param response: What to answer refused requests with instead of the 429, e.g.
+        :func:`server_error_response`.
     """
 
     def __init__(
-        self, backend_host: str, backend_port: int, *, retry_after_s: int, window_s: float
+        self,
+        backend_host: str,
+        backend_port: int,
+        *,
+        retry_after_s: int,
+        window_s: float,
+        response: bytes | None = None,
     ) -> None:
         self._backend = (backend_host, backend_port)
-        self._response = rate_limited_response(retry_after_s)
+        self._response = response if response is not None else rate_limited_response(retry_after_s)
         self._window_s = window_s
         self._matcher: Callable[[DoorRequest], bool] | None = None
         self._first_limited_at: float | None = None

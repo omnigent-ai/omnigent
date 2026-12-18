@@ -136,6 +136,7 @@ from omnigent.runner.identity import (
     token_bound_runner_id,
 )
 from omnigent.runtime.harnesses.paths import HARNESS_TMP_PARENT_ENV_VAR
+from omnigent.session_import.errors import SESSION_READ_FAILURE_REASONS, SessionReadFailure
 from omnigent.util.tunnel_limits import TUNNEL_AUTH_RETRY_BASE_ENV_VAR
 from tests._helpers.polling import poll_until_async
 from tests._helpers.providers import isolate_provider_resolution
@@ -1021,14 +1022,191 @@ async def test_handle_model_options_rejects_unsupported_harness() -> None:
     host = _make_host_process()
 
     result = await host._handle_model_options(
-        HostModelOptionsFrame(request_id="req_models", harness="cursor-native"),
+        HostModelOptionsFrame(request_id="req_models", harness="kiro-native"),
     )
 
     assert result == HostModelOptionsResultFrame(
         request_id="req_models",
         status="failed",
-        error="model options are unsupported for harness 'cursor-native'",
+        error="model options are unsupported for harness 'kiro-native'",
     )
+
+
+_CURSOR_MODELS_STDOUT = (
+    "Available models\n\n"
+    + "\n".join(
+        (
+            "auto - Auto (default)",
+            "gpt-5.3-codex-high - Codex 5.3 High",
+            "claude-opus-5-5-high - Claude Opus 5.5 High",
+            "claude-opus-5-5-max - Claude Opus 5.5 Max",
+            "composer-2.5 - Composer 2.5 (current)",
+        )
+    )
+    + "\n"
+)
+
+
+async def test_handle_model_options_lists_cursor_models_from_host_cli(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cursor's launch picker runs ``cursor-agent models`` on the host, off its event loop."""
+    from omnigent.harnesses.cursor_native import main as cursor_native
+
+    monkeypatch.setattr(
+        cursor_native, "resolve_cursor_executable", lambda **_: "/opt/cursor-agent"
+    )
+    loop_thread = threading.get_ident()
+    calls: list[tuple[list[str], int]] = []
+
+    def run(argv: list[str], **_kwargs: object) -> SimpleNamespace:
+        calls.append((argv, threading.get_ident()))
+        return SimpleNamespace(stdout=_CURSOR_MODELS_STDOUT)
+
+    monkeypatch.setattr(cursor_native, "subprocess", SimpleNamespace(run=run))
+    host = _make_host_process()
+
+    result = await host._handle_model_options(
+        HostModelOptionsFrame(request_id="req_cursor", harness="cursor-native"),
+    )
+
+    # Variant rows collapse onto their base model; default and current flags survive.
+    assert (result.request_id, result.status) == ("req_cursor", "ok")
+    assert [
+        (m["id"], m["displayName"], m["isDefault"], m["isCurrent"]) for m in result.models
+    ] == [
+        ("auto", "Auto", True, False),
+        ("gpt-5.3-codex", "Codex 5.3", False, False),
+        ("claude-opus-5-5", "Claude Opus 5.5", False, False),
+        ("composer-2.5", "Composer 2.5", False, True),
+    ]
+    assert {m["source"]["name"] for m in result.models} == {"cursor-agent"}
+    assert result.routable_models == [m["id"] for m in result.models]
+    # The blocking CLI call must not stall the host tunnel's receive loop.
+    assert [(argv, thread != loop_thread) for argv, thread in calls] == [
+        (["/opt/cursor-agent", "models"], True)
+    ]
+
+
+async def test_cursor_model_pickers_share_one_cli_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pickers opened together, or shortly after, share one ``cursor-agent models`` run.
+
+    The listing takes seconds, so several tabs or users opening New Chat on one
+    host must not each start the CLI.
+    """
+    from omnigent.harnesses.cursor_native import main as cursor_native
+
+    monkeypatch.setattr(
+        cursor_native, "resolve_cursor_executable", lambda **_: "/opt/cursor-agent"
+    )
+    runs: list[object] = []
+    release = threading.Event()
+
+    def _run(*args: object, **kwargs: object) -> SimpleNamespace:
+        del args, kwargs
+        runs.append(None)
+        release.wait(5)
+        return SimpleNamespace(stdout=_CURSOR_MODELS_STDOUT)
+
+    monkeypatch.setattr(cursor_native, "subprocess", SimpleNamespace(run=_run))
+    host = _make_host_process()
+
+    def ask(request_id: str) -> Any:
+        return host._handle_model_options(
+            HostModelOptionsFrame(request_id=request_id, harness="cursor-native")
+        )
+
+    first = asyncio.ensure_future(ask("req_a"))
+    second = asyncio.ensure_future(ask("req_b"))
+    await asyncio.sleep(0.05)
+    release.set()
+    together = await asyncio.gather(first, second)
+    later = await ask("req_c")
+
+    assert len(runs) == 1
+    assert [result.request_id for result in (*together, later)] == ["req_a", "req_b", "req_c"]
+    assert {result.status for result in (*together, later)} == {"ok"}
+    assert together[0].models == together[1].models == later.models
+
+
+async def test_handle_model_options_missing_cursor_cli_is_quiet(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A host without cursor-agent answers with install guidance, not a host-log warning."""
+    from omnigent.harnesses.cursor_native import main as cursor_native
+
+    monkeypatch.setattr(cursor_native, "resolve_cli_binary", lambda *_args, **_kwargs: None)
+    run = Mock(side_effect=AssertionError("a missing CLI must not spawn a subprocess"))
+    monkeypatch.setattr(cursor_native, "subprocess", SimpleNamespace(run=run))
+    host = _make_host_process()
+
+    with caplog.at_level(logging.WARNING, logger="omnigent.host.connect"):
+        result = await host._handle_model_options(
+            HostModelOptionsFrame(request_id="req_cursor", harness="cursor-native"),
+        )
+
+    assert result.status == "failed"
+    assert result.models == []
+    assert result.error is not None
+    assert "requires the 'cursor-agent' CLI" in result.error
+    run.assert_not_called()
+    assert not caplog.records
+
+
+@pytest.mark.parametrize(
+    ("outcome", "error"),
+    [
+        pytest.param(
+            # What a signed-out cursor-agent does: exit 1 with an auth error.
+            subprocess.CalledProcessError(1, "cursor-agent", stderr="Authentication required."),
+            "cursor-agent models exited with status 1; "
+            "if Cursor is signed out on this host, run 'cursor-agent login'",
+            id="signed-out",
+        ),
+        pytest.param(
+            subprocess.TimeoutExpired("cursor-agent", 10),
+            "cursor-agent models timed out on this host",
+            id="timeout",
+        ),
+        pytest.param(
+            SimpleNamespace(stdout="Available models\n\n"),
+            "failed to resolve Cursor model options",
+            id="empty-listing",
+        ),
+    ],
+)
+async def test_handle_model_options_cursor_probe_failure_is_failed_and_not_cached(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    outcome: object,
+    error: str,
+) -> None:
+    """A failed or empty Cursor listing is a failed lookup, and the next request re-probes."""
+    from omnigent.harnesses.cursor_native import main as cursor_native
+
+    monkeypatch.setattr(
+        cursor_native, "resolve_cursor_executable", lambda **_: "/opt/cursor-agent"
+    )
+    run = Mock(side_effect=[outcome, SimpleNamespace(stdout=_CURSOR_MODELS_STDOUT)])
+    monkeypatch.setattr(cursor_native, "subprocess", SimpleNamespace(run=run))
+    host = _make_host_process()
+
+    with caplog.at_level(logging.WARNING, logger="omnigent.host.connect"):
+        first = await host._handle_model_options(
+            HostModelOptionsFrame(request_id="first", harness="cursor-native"),
+        )
+    second = await host._handle_model_options(
+        HostModelOptionsFrame(request_id="second", harness="cursor-native"),
+    )
+
+    assert first == HostModelOptionsResultFrame(request_id="first", status="failed", error=error)
+    record = next(r for r in caplog.records if r.message.startswith("Cursor model catalog"))
+    assert record.exc_info is not None
+    assert second.status == "ok"
+    assert [model["id"] for model in second.models][:2] == ["auto", "gpt-5.3-codex"]
 
 
 async def test_handle_model_options_reports_the_endpoints_wider_catalog(
@@ -2871,7 +3049,7 @@ async def test_handle_launch_configured_harness_proceeds_to_spawn(
     )
     try:
         with patch("omnigent.host.connect.subprocess.Popen", side_effect=_fake_popen):
-            result = await asyncio.wait_for(host._handle_launch(frame), timeout=2.0)
+            result = await asyncio.wait_for(host._handle_launch(frame), timeout=budget(2.0))
 
         assert result.status == "launched", (
             f"Configured harness must launch, got {result.status!r}: {result.error}"
@@ -6865,17 +7043,23 @@ def test_build_runner_env_allowlists_host_env_and_strips_secrets(tmp_path: Path)
     base = {
         "PATH": "/usr/bin:/bin",
         "HOME": "/home/alice",
+        "TMPDIR": "/tmp/alice",
+        "TEMP": r"C:\Users\alice\temp",
+        "TMP": r"C:\Users\alice\temp",
         "LANG": "en_US.UTF-8",
         "LC_CTYPE": "UTF-8",
         "DATABRICKS_CONFIG_PROFILE": "ambient",
         "DATABRICKS_CONFIG_FILE": "/tmp/databrickscfg",
         "DATABRICKS_AUTH_STORAGE": "plaintext",
+        "GENIE_HOME": "/home/alice/.genie-work",
         "ANTHROPIC_API_KEY": "sk-harness",
         "IS_SANDBOX": "1",
         "DATABRICKS_TOKEN": "dapi-secret",
         "AWS_SECRET_ACCESS_KEY": "aws-secret",
         "SOME_RANDOM_VAR": "x",
         "OMNIGENT_CLAUDE_SDK_NO_SANDBOX": "1",
+        "OMNIGENT_CLAUDE_CONFIG_EDIT_GUARD_ENABLED": "0",
+        "OMNIGENT_GOOSE_APPROVAL_GUARD": "0",
         "OMNIGENT_CLAUDE_CODE_ENTRYPOINT": "gateway-client",
         "KUBECONFIG": "/home/alice/.kube/config",
         "SSH_AUTH_SOCK": "/private/tmp/com.apple.launchd.7Qk/Listeners",
@@ -6913,6 +7097,10 @@ def test_build_runner_env_allowlists_host_env_and_strips_secrets(tmp_path: Path)
     # Process essentials + the locale family pass through.
     assert env["PATH"] == "/usr/bin:/bin"
     assert env["HOME"] == "/home/alice"
+    # The temp dirs pass on every platform, so a runner's terminal dirs sit
+    # where its host's orphan sweep looks.
+    assert env["TMPDIR"] == "/tmp/alice"
+    assert env["TEMP"] == env["TMP"] == r"C:\Users\alice\temp"
     assert env["LANG"] == "en_US.UTF-8"
     assert env["LC_CTYPE"] == "UTF-8"
     # Databricks config selectors are allowlisted ambient passthrough —
@@ -6923,6 +7111,8 @@ def test_build_runner_env_allowlists_host_env_and_strips_secrets(tmp_path: Path)
     # falls back to the ~/.databrickscfg default and can read a different token
     # store than the host/daemon, failing to mint a token (runner tunnel 401).
     assert env["DATABRICKS_AUTH_STORAGE"] == "plaintext"
+    # Genie reads its sign-in from this home; the runner must copy the same one.
+    assert env["GENIE_HOME"] == "/home/alice/.genie-work"
     assert env["OMNIGENT_DEBUG_LOG_CLIENT_SECRET_COMMAND"] == "credential-helper --format raw"
     # Harness credentials forward — they exist FOR the runner's
     # harnesses (laptop: exported keys; managed sandbox: the
@@ -6937,6 +7127,8 @@ def test_build_runner_env_allowlists_host_env_and_strips_secrets(tmp_path: Path)
     # must reach the runner without also forcing
     # ``OMNIGENT_RUNNER_ENV_PASSTHROUGH=OMNIGENT_CLAUDE_SDK_NO_SANDBOX``.
     assert env["OMNIGENT_CLAUDE_SDK_NO_SANDBOX"] == "1"
+    assert env["OMNIGENT_CLAUDE_CONFIG_EDIT_GUARD_ENABLED"] == "0"
+    assert env["OMNIGENT_GOOSE_APPROVAL_GUARD"] == "0"
     # The claude-sdk harness sends this as the Claude CLI entrypoint.
     assert env["OMNIGENT_CLAUDE_CODE_ENTRYPOINT"] == "gateway-client"
     # The executor must read the same MCP sign-in status file the host lists.
@@ -13223,7 +13415,8 @@ async def test_handle_import_local_reports_unreadable_sessions_as_failed(
         {
             "external_session_id": "corrupt",
             "source": "claude",
-            "reason": "This session's transcript could not be read.",
+            "reason": SESSION_READ_FAILURE_REASONS[SessionReadFailure.UNSUPPORTED_FORMAT],
+            "read_failure": SessionReadFailure.UNSUPPORTED_FORMAT,
         }
     ]
 
@@ -13582,30 +13775,49 @@ async def test_dispatch_fs_write_op_routes_github_set_preference(
 
 @pytest.mark.parametrize(
     ("params", "on"),
-    [({}, True), ({"github_read_budget": True}, True), ({"github_read_budget": False}, False)],
-    ids=["older-server", "on", "off"],
+    [
+        ({}, (True, False)),
+        ({"github_read_budget": True}, (True, False)),
+        ({"github_read_budget": False, "github_etag_reads": True}, (False, False)),
+        ({"github_read_budget": True, "github_etag_reads": True}, (True, True)),
+    ],
+    ids=["older-server", "on", "off", "etag-reads-on"],
 )
 def test_host_reads_github_under_the_servers_read_budget_stamp(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, params: dict[str, object], on: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    params: dict[str, object],
+    on: tuple[bool, bool],
 ) -> None:
     from omnigent.host.frames import HostFsWriteFrame
-    from omnigent.runner import github_resource, pr_resource
+    from omnigent.runner import github_etag_reads, github_resource, pr_resource
 
     monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
     monkeypatch.setattr(github_resource, "_pr_token", lambda *_a: None)
-    seen: list[bool] = []
+    seen: list[tuple[bool, bool]] = []
 
-    def gh(*_args: object, **_kwargs: object) -> tuple[int, str, str]:
-        seen.append(pr_resource.github_read_budget_on())
+    # Only the gh process is faked, so the real ``_gh`` and everything above it run.
+    def gh_process(_argv: list[str], **_kwargs: object) -> tuple[int, str, str]:
+        seen.append((pr_resource.github_read_budget_on(), github_etag_reads.enabled()))
         return 0, "{}", ""
 
-    monkeypatch.setattr(github_resource, "_gh", gh)
+    monkeypatch.setattr(github_resource, "_run", gh_process)
     host = _make_host_process()
     stamped = {
         "pr_url": "https://github.com/example/one/pull/42",
         "server_tracked": True,
         **params,
     }
+    github_etag_reads.forget_all()
+    kept = github_etag_reads.Pass(
+        ("https://github.com/example/one/pull/42", ""),
+        github_etag_reads.generation(),
+        None,
+        {},
+        None,
+    )
+    github_etag_reads.keep(kept, {"number": 42}, "a" * 40)
+    assert github_etag_reads._kept
     try:
         # The write first, so it can't take the stamp the read leaves behind for later work.
         written = host._handle_fs_write(
@@ -13618,6 +13830,8 @@ def test_host_reads_github_under_the_servers_read_budget_stamp(
             )
         )
         write_seen, seen[:] = list(seen), []
+        # The write may change the PR in ways no ETag probe sees, so nothing kept outlives it.
+        assert not github_etag_reads._kept
         served = host._handle_fs_request(
             HostFsRequestFrame(
                 request_id="merge-options",

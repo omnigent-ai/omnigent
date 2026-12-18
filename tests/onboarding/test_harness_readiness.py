@@ -538,6 +538,7 @@ def test_configured_harness_map_covers_all_spellings(
         "codex",
         "codex-native",
         "native-codex",
+        "genie",
         "openai-agents",
         "openai-agents-sdk",
         "open-responses",
@@ -666,10 +667,12 @@ def test_configured_harness_map_gates_only_cli_harnesses(
     # this group — it is now auth-aware like the other native CLI harnesses, so
     # its missing binary surfaces as ``"binary-missing"`` too. Pi is also here —
     # it reports the credential axis (no CLI login; its credential is a provider).
+    # Genie is binary-gated like codex (but with the genie binary, not codex's).
     for missing in (
         "codex",
         "codex-native",
         "native-codex",
+        "genie",
         "claude-native",
         "native-claude",
         "opencode-native",
@@ -740,8 +743,9 @@ def test_configured_harness_map_all_true_with_clis(
     (token-gated) by a ``GH_TOKEN``, antigravity-native (binary + credential
     gated) by a detected Gemini OAuth credential, kimi (binary + credential
     gated) by a detected ``kimi login`` credential or a Kimi API key in
-    ``~/.kimi-code/config.toml``, and the generic ACP harness (config-gated) by
-    a registered agent — so nothing is reported unconfigured.
+    ``~/.kimi-code/config.toml``, genie (binary + onboarding gated) by its own
+    onboarding, and the generic ACP harness (config-gated) by a registered agent
+    — so nothing is reported unconfigured.
     """
     import omnigent.onboarding.gemini_auth as _ga
     import omnigent.onboarding.kimi_auth as _ka
@@ -762,6 +766,8 @@ def test_configured_harness_map_all_true_with_clis(
     monkeypatch.setattr(
         "omnigent.onboarding.harness_readiness._family_provider_configured", lambda _h: True
     )
+    # genie (binary + onboarding gated) reads its own config.
+    monkeypatch.setattr("omnigent.onboarding.harness_install.genie_onboarded", lambda: True)
     # Supply a real entry so generic and per-slug ACP readiness are true.
     from omnigent.onboarding.acp_auth import AcpAgentEntry
 
@@ -870,6 +876,120 @@ def test_configured_harness_map_probes_codex_readiness_once(
     assert result["codex"] == "needs-auth"
     assert result["codex-native"] == "needs-auth"
     assert result["native-codex"] == "needs-auth"
+
+
+def test_genie_readiness_never_shares_the_codex_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A missing genie binary must not mark Codex unavailable, or vice versa.
+
+    The readiness map caches every codex-family spelling under one key probed
+    with whichever spelling it meets first, so genie must stay out of it.
+    """
+    from omnigent.onboarding import harness_readiness
+
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.main._codex_auth_unavailable_reason",
+        lambda: None,
+    )
+    monkeypatch.setattr(
+        harness_readiness,
+        "_binary_availability_reason",
+        lambda key: "binary-missing" if key == "genie" else True,
+    )
+
+    result = configured_harness_map()
+
+    assert harness_readiness._is_codex_family_harness("genie") is False
+    assert result["genie"] == "binary-missing"
+    assert result["codex"] is True
+    assert result["codex-native"] is True
+
+
+@pytest.mark.parametrize(
+    ("genie_config", "expected"),
+    [
+        (None, "needs-auth"),
+        ("[features]\nweb_search = false\n", "needs-auth"),
+        ('model_provider = "databricks"\n', True),
+        ("model_provider = [not toml\n", "needs-auth"),
+    ],
+    ids=["no-config", "not-onboarded", "onboarded", "unreadable"],
+)
+def test_genie_picker_readiness_follows_genie_onboarding(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    genie_config: str | None,
+    expected: object,
+) -> None:
+    """An installed genie reads ready once its own onboarding chose a provider.
+
+    An Omnigent provider does not count: genie never uses one.
+    """
+    import yaml
+
+    from omnigent.onboarding import harness_readiness
+
+    monkeypatch.setattr(harness_readiness, "_binary_availability_reason", lambda key: True)
+    (tmp_path / "config.yaml").write_text(
+        yaml.safe_dump(
+            {"providers": {"dbx": {"kind": "databricks", "default": True, "profile": "dbx"}}}
+        )
+    )
+    genie_home = tmp_path / "genie-home"
+    genie_home.mkdir()
+    if genie_config is not None:
+        (genie_home / "config.toml").write_text(genie_config)
+    monkeypatch.setenv("GENIE_HOME", str(genie_home))
+
+    assert configured_harness_map()["genie"] == expected
+
+
+@pytest.mark.parametrize(("override", "expected"), [(False, "binary-missing"), (True, True)])
+def test_genie_readiness_honors_the_genie_path_override(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, override: bool, expected: object
+) -> None:
+    """A genie selected with ``OMNIGENT_GENIE_PATH`` off ``PATH`` reads ready."""
+    genie = tmp_path / "opt" / "genie"
+    genie.parent.mkdir()
+    genie.write_text("#!/bin/sh\n")
+    genie.chmod(0o755)
+    empty_path = tmp_path / "empty-path"
+    empty_path.mkdir()
+    monkeypatch.setenv("PATH", str(empty_path))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
+    monkeypatch.delenv("HARNESS_GENIE_PATH", raising=False)
+    if override:
+        monkeypatch.setenv("OMNIGENT_GENIE_PATH", str(genie))
+    else:
+        monkeypatch.delenv("OMNIGENT_GENIE_PATH", raising=False)
+    genie_home = tmp_path / "genie-home"
+    genie_home.mkdir()
+    (genie_home / "config.toml").write_text('model_provider = "databricks"\n')
+    monkeypatch.setenv("GENIE_HOME", str(genie_home))
+
+    assert configured_harness_map()["genie"] == expected
+
+
+@pytest.mark.parametrize(("installed", "expected"), [(False, False), (True, True)])
+def test_genie_quick_probe_agrees_with_picker_map(
+    monkeypatch: pytest.MonkeyPatch, installed: bool, expected: bool
+) -> None:
+    """``harness_is_configured`` gates genie on its binary, like the picker map.
+
+    The host's readiness loop re-probes unavailable harnesses with
+    ``harness_is_configured``; if it said True while the map said
+    "binary-missing", every tick looked like a fresh install and forced a
+    full readiness refresh.
+    """
+    from omnigent.onboarding import harness_readiness
+
+    monkeypatch.setattr(
+        harness_readiness,
+        "_binary_availability_reason",
+        lambda key: True if installed else "binary-missing",
+    )
+
+    assert harness_readiness.harness_is_configured("genie") is expected
 
 
 def test_configured_harness_map_runs_independent_probes_concurrently(

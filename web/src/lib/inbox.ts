@@ -1,13 +1,11 @@
-// Pure helpers for the Inbox page (`/inbox`): turn session rows,
-// their snapshot `pending_elicitations` payloads, and their read-state
-// into render-ready items. Kept free of React/store imports so the
-// assembly logic is unit-testable in isolation.
+// Pure helpers for the Inbox page: turn session rows, their pending elicitations
+// and comments into render-ready items, free of React so they test in isolation.
 
 import type { Comment } from "@/hooks/useComments";
 import type { Conversation } from "@/hooks/useConversations";
 import type { ElicitationRequest } from "./events";
 import { parseEvent } from "./sse";
-import { isConversationMuted, showsUnreadFor } from "./sessionMute";
+import { isConversationMuted } from "./sessionMute";
 
 /** One pending approval prompt, paired with the session that owns it. */
 export interface InboxItem {
@@ -62,41 +60,6 @@ export function collectInboxItems(sources: InboxSource[]): InboxItem[] {
     }
   }
   return items;
-}
-
-/** A session whose agent output the viewer hasn't opened yet (the sidebar's unread dot). */
-export interface UnreadInboxItem {
-  row: Conversation;
-  /** `"error"` when the unseen turn failed, otherwise `"done"`. */
-  kind: "done" | "error";
-}
-
-/**
- * Collect sessions with unseen agent output, newest first.
- *
- * `isUnseen` is the sidebar dot's predicate (injected to keep this module
- * free of the read-state store), so both surfaces agree on what's unread.
- * Rows with pending approvals are skipped — they're already listed as
- * approval items, and one session shouldn't appear twice. Muted sessions are
- * skipped too, matching their hidden sidebar dot; their approvals still list.
- * `skipSessionIds` names sessions another card already lists, such as an
- * interrupted run.
- */
-export function collectUnreadInboxItems(
-  rows: Conversation[],
-  isUnseen: (id: string, updatedAt: number, status: string | undefined) => boolean,
-  skipSessionIds: ReadonlySet<string> = new Set(),
-): UnreadInboxItem[] {
-  return rows
-    .filter(
-      (row) =>
-        !row.archived &&
-        !skipSessionIds.has(row.id) &&
-        (row.pending_elicitations_count ?? 0) === 0 &&
-        showsUnreadFor(row, isUnseen(row.id, row.updated_at, row.status)),
-    )
-    .sort((a, b) => b.updated_at - a.updated_at)
-    .map((row) => ({ row, kind: row.status === "failed" ? "error" : "done" }));
 }
 
 /** Server-owned label: epoch seconds when a host or runner disconnect interrupted the run. */

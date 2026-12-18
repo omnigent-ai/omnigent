@@ -7,8 +7,12 @@ supply one, so these tests use the shared policy app with a route-only client.
 
 from __future__ import annotations
 
+import asyncio
+import threading
+import time
 from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import httpx
@@ -152,6 +156,37 @@ async def test_create_duplicate_policy_name(policy_client: httpx.AsyncClient) ->
     await policy_client.post("/v1/policies", json=_policy_payload(name="dup"))
     resp = await policy_client.post("/v1/policies", json=_policy_payload(name="dup"))
     assert resp.status_code == 409
+
+
+async def test_concurrent_creates_of_one_name_get_one_default_policy_and_conflicts(
+    policy_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Same-name default-policy creates in flight together are written one at a time."""
+    in_flight = peak = 0
+    counter = threading.Lock()
+    real_create = SqlAlchemyPolicyStore.create_default
+
+    def slow_create(self: SqlAlchemyPolicyStore, *args: Any, **kwargs: Any) -> Any:
+        nonlocal in_flight, peak
+        with counter:
+            in_flight += 1
+            peak = max(peak, in_flight)
+        try:
+            time.sleep(0.2)
+            return real_create(self, *args, **kwargs)
+        finally:
+            with counter:
+                in_flight -= 1
+
+    monkeypatch.setattr(SqlAlchemyPolicyStore, "create_default", slow_create)
+    responses = await asyncio.gather(
+        *(policy_client.post("/v1/policies", json=_policy_payload(name="same")) for _ in range(3))
+    )
+
+    assert sorted(r.status_code for r in responses) == [200, 409, 409]
+    assert peak == 1
+    listed = await policy_client.get("/v1/policies")
+    assert [p["name"] for p in listed.json()["data"] if p["name"] == "same"] == ["same"]
 
 
 async def test_create_policy_unregistered_python_handler(policy_client: httpx.AsyncClient) -> None:

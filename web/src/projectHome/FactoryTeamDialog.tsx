@@ -204,6 +204,7 @@ export function FactoryTeamEditor({
   initialSelection = LEAD_IDENTITY_ID,
   reviewWorkflow,
   rulesRefusal = false,
+  routingStatus,
   onSelectionChange,
 }: {
   projectId: string;
@@ -217,6 +218,8 @@ export function FactoryTeamEditor({
   reviewWorkflow: boolean;
   /** Turns identity-route denials into the durable Rules refusal state. */
   rulesRefusal?: boolean;
+  /** Shown at the top of Routing, above the router and reviewer choices. */
+  routingStatus?: ReactNode;
   onSelectionChange?: (selection: string, replace?: boolean) => void;
 }) {
   const root = useRef<HTMLDivElement>(null);
@@ -407,6 +410,7 @@ export function FactoryTeamEditor({
               <p className="text-sm text-muted-foreground">
                 Who receives the board’s routed events, and who reviews changes.
               </p>
+              {routingStatus}
               <RoutingChoices
                 projectId={projectId}
                 identities={all}
@@ -993,11 +997,21 @@ function IdentityPane({
     typeof overrides.permission_mode === "string" &&
     APPROVAL_SKIPPING_MODES.has(overrides.permission_mode);
   const tooLarge = instructionsTooLong(instructions);
+  // The agent the role itself was given — the copy of the project's default,
+  // whose id the role derives — is no choice at all, so it reads as the
+  // project's default; an explicitly chosen agent — the stored one when it
+  // isn't the role's copy, or a new pick in this form — is custom.
+  const fromProjectDefault =
+    identity.agent_is_role_copy === true && agentId === identityAgentId(identity);
+  const ownerSetKeys =
+    identity.owner_set?.filter(
+      (key) => !(key === "agent_id" && identity.agent_is_role_copy === true),
+    ) ?? [];
   const customSettings =
-    agentId !== null ||
+    (agentId !== null && !fromProjectDefault) ||
     Object.keys(submittedOverrides).length > 0 ||
     // Settings only the owner sees count for others; the owner's own draft speaks for itself.
-    (!access.owner && (identity.owner_set?.length ?? 0) > 0);
+    (!access.owner && ownerSetKeys.length > 0);
   const save = useMutation({
     mutationKey,
     mutationFn: (change: IdentityEdit) => updateIdentity(projectId, identity.id, change),
@@ -1101,8 +1115,18 @@ function IdentityPane({
             projectId={projectId}
             overrides={overrides}
             agentId={agentId}
+            agentChanged={agentId !== identityAgentId(identity)}
             agentSelectionSupported={agentSelectionSupported}
             ownerSet={identity.owner_set}
+            permission={
+              !access.owner ||
+              (overrides.harness === identity.session_overrides.harness &&
+                overrides.host_id === identity.session_overrides.host_id &&
+                overrides.model === identity.session_overrides.model &&
+                overrides.cost_control === identity.session_overrides.cost_control)
+                ? identity
+                : undefined
+            }
             onAgentChange={(next) => {
               setAgentId(next);
               setSaved(null);
@@ -1601,8 +1625,9 @@ function ReviewerChoices({
     <fieldset className="flex flex-col gap-2" disabled={!canManage || busy}>
       <legend className="mb-1">Reviews changes</legend>
       <p className="text-muted-foreground">
-        Any selected role may approve changes. Tickets entering review go to the first role. Choose
-        up to {FACTORY_REVIEWERS_MAX}; additional reviewers must be roles created by a person.
+        Any selected role may approve changes. Tickets entering review go to every selected role.
+        Choose up to {FACTORY_REVIEWERS_MAX}; additional reviewers must be roles created by a
+        person.
       </p>
       {identityIds.length === 0 ? (
         <ReviewerEmptyState reviewWorkflow={reviewWorkflow} />

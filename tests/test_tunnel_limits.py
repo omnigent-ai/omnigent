@@ -23,11 +23,14 @@ import httpx
 import pytest
 import uvicorn
 import uvicorn.server
+from uvicorn.importer import import_from_string
+from uvicorn.protocols.websockets.websockets_impl import WebSocketProtocol
 
 from omnigent.server.graceful_shutdown import SERVER_GRACEFUL_SHUTDOWN_TIMEOUT_S
 from omnigent.util.tunnel_limits import (
     RUNNER_TUNNEL_MAX_MESSAGE_BYTES,
     RUNNER_TUNNEL_SILENCE_TIMEOUT_S,
+    SERVER_WS_PROTOCOL,
     TUNNEL_KEEPALIVE_PING_INTERVAL_S,
     TUNNEL_KEEPALIVE_PING_TIMEOUT_S,
     uvicorn_tunnel_kwargs,
@@ -103,12 +106,14 @@ def test_uvicorn_tunnel_kwargs_name_real_uvicorn_options() -> None:
     """
     kwargs = uvicorn_tunnel_kwargs()
     assert kwargs == {
+        "ws": SERVER_WS_PROTOCOL,
         "ws_max_size": RUNNER_TUNNEL_MAX_MESSAGE_BYTES,
         "ws_ping_interval": TUNNEL_KEEPALIVE_PING_INTERVAL_S,
         "ws_ping_timeout": TUNNEL_KEEPALIVE_PING_TIMEOUT_S,
         "timeout_keep_alive": 75,
     }
     config = uvicorn.Config("omnigent.server.app:create_app", factory=True, **kwargs)
+    assert issubclass(import_from_string(config.ws), WebSocketProtocol)
     assert config.ws_max_size == RUNNER_TUNNEL_MAX_MESSAGE_BYTES
     assert config.ws_ping_interval == TUNNEL_KEEPALIVE_PING_INTERVAL_S
     assert config.ws_ping_timeout == TUNNEL_KEEPALIVE_PING_TIMEOUT_S
