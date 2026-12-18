@@ -280,8 +280,14 @@ _RELAY_INFO = "It's for your information. No reply is needed."
 _UUID = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b")
 # Short or full commit hashes; 32-hex ticket and session ids don't count.
 _SHA_LIKE = re.compile(r"\b(?=[0-9a-f]*[0-9])(?=[0-9a-f]*[a-f])(?:[0-9a-f]{7,12}|[0-9a-f]{40})\b")
-# A negated clause, up to its punctuation, so "not ready for re-review" isn't a review ask.
-_NEGATED_CLAUSE = re.compile(r"\b(?:not|never|no need to|\w+n't)\b[^.;,!?\n]*", re.IGNORECASE)
+# A negation earlier in a review ask's own clause, so "not ready for re-review" isn't one.
+_NEGATION = re.compile(
+    r"\b(?:not|never|cannot|no need|no (?:further |more |another )?(?:re-?)?review|"
+    r"\w*n['\u2019]t)\b",
+    re.IGNORECASE,
+)
+# Clauses end at punctuation or a joining word: "didn't stop, and it's ready" holds two.
+_CLAUSE_BREAK = re.compile(r"[.;,!?:\n]|\b(?:and|but|or|so|then)\b", re.IGNORECASE)
 _REVIEW_ASK = re.compile(
     r"\b(?:please (?:re-?)?review|ready for (?:another |a )?(?:re-?)?review|"
     r"(?:can|could) you (?:re-?)?review|review (?:it |this )?again|re-?review please|"
@@ -320,6 +326,18 @@ def _is_acknowledgement_only(text: str) -> bool:
     return not re.search(r"[\w?]", _FILLER.sub(" ", _ACKNOWLEDGEMENT.sub(" ", text)))
 
 
+def _asks_for_review(text: str) -> bool:
+    """True when *text* holds a review ask that no negation in its own clause governs."""
+    for ask in _REVIEW_ASK.finditer(text):
+        start = ask.end() - len(ask.group().lstrip(".!?;,:\n \t"))
+        clause_start = 0
+        for boundary in _CLAUSE_BREAK.finditer(text, 0, start):
+            clause_start = boundary.end()
+        if not _NEGATION.search(text, clause_start, start):
+            return True
+    return False
+
+
 def relay_ask(
     text: str, *, author: RelayAuthor, reviewed: Iterable[str] = (), mentioned: bool = False
 ) -> RelayAsk:
@@ -334,7 +352,7 @@ def relay_ask(
         if mentioned or _CHANGE_ASK.search(_NOT_BLOCKING.sub("", text)):
             return "address"
         return "info" if _is_acknowledgement_only(text) else "read"
-    if mentioned or _REVIEW_ASK.search(_NEGATED_CLAUSE.sub("", text)):
+    if mentioned or _asks_for_review(text):
         return "review"
     signed = [sha.lower() for sha in reviewed if _SHA_LIKE.fullmatch(sha.lower())]
     unreviewed = any(
