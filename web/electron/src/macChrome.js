@@ -28,6 +28,9 @@ const KILL_GRACE_MS = 3000;
 // A managed sign-in closes its first tab before its new profile's window opens.
 const SIGN_IN_GRACE_MS = 2000;
 const PROFILE_DIRECTORY_RE = /^(Default|Profile [1-9][0-9]{0,3})$/;
+// Chrome's "Preload pages" off: no speculation-rules prefetch or prerender, which the
+// agent's request holds never see, so a page can't use them to reach the Mac's localhost.
+const NETWORK_PREDICTION_NEVER = 2;
 const DEFAULT_PROFILE_DIRECTORY = "Default";
 // A shell's foreign HOME keeps Chrome from its login keychain and navigation then hangs.
 const CHROME_PATH_ENV = "/usr/bin:/bin:/usr/sbin:/sbin";
@@ -182,6 +185,29 @@ function isRealDirectory(file) {
   } catch {
     return false;
   }
+}
+
+/**
+ * Turn off Chrome's preloading in a profile directory before Chrome starts on it; Chrome
+ * keeps the rest of its Preferences as they were.
+ */
+function disableNetworkPrediction(profileDir, profileDirectory) {
+  const directory = path.join(profileDir, profileDirectory);
+  if (!fs.existsSync(directory)) fs.mkdirSync(directory, { mode: 0o700 });
+  if (!isRealDirectory(directory)) {
+    throw new MacChromeError("unsafe_path", `Refusing Chrome profile directory ${directory}`);
+  }
+  const file = path.join(directory, "Preferences");
+  if (fs.existsSync(file) && fs.lstatSync(file).isSymbolicLink()) {
+    throw new MacChromeError("unsafe_path", `Refusing Chrome preferences file ${file}`);
+  }
+  const preferences = readJson(file);
+  const net = preferences.net && typeof preferences.net === "object" ? preferences.net : {};
+  if (net.network_prediction_options === NETWORK_PREDICTION_NEVER) return;
+  writeJson(file, {
+    ...preferences,
+    net: { ...net, network_prediction_options: NETWORK_PREDICTION_NEVER },
+  });
 }
 
 /**
@@ -613,11 +639,17 @@ class MacChrome extends EventEmitter {
       ensureSafeDirectory(this.userDataPath, [...this.paths.parts, "profile"]);
       await this.stopLeftover();
       if (generation !== this.launchGeneration) return;
+      const profileDirectory = this.profileDirectory();
+      // Every launch, headed sign-in too: a profile a sign-in created gets it before it runs headless.
+      disableNetworkPrediction(this.paths.profile, DEFAULT_PROFILE_DIRECTORY);
+      if (profileDirectory !== DEFAULT_PROFILE_DIRECTORY) {
+        disableNetworkPrediction(this.paths.profile, profileDirectory);
+      }
       handle = this.launcher({
         executablePath: this.executablePath,
         args: chromeLaunchArgs({
           profileDir: this.paths.profile,
-          profileDirectory: this.profileDirectory(),
+          profileDirectory,
           headedStartUrl: this.headedStartUrl,
         }),
         env: chromeEnvironment(this.userInfo()),

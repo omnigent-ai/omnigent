@@ -457,4 +457,47 @@ describe("macChromeCdp — session edge cases", () => {
     assert.throws(() => connection.adoptSession("GONE", "P2"), new RegExp(PAGE_SESSION_GONE_ERROR));
     connection.close();
   });
+
+  it("never brings back a session that ended, however many ended since", async () => {
+    const { connection, chrome } = pipePair();
+    const popup = connection.adoptSession("POPUP", "P1");
+    void popup.detach();
+    assert.throws(
+      () => connection.adoptSession("POPUP", "P1"),
+      new RegExp(PAGE_SESSION_GONE_ERROR),
+    );
+    chrome.send({ method: "Target.detachedFromTarget", params: { sessionId: "EARLY" } });
+    for (let i = 0; i < 200; i++) {
+      chrome.send({ method: "Target.detachedFromTarget", params: { sessionId: `OTHER${i}` } });
+    }
+    await tick();
+    assert.throws(
+      () => connection.adoptSession("EARLY", "P2"),
+      new RegExp(PAGE_SESSION_GONE_ERROR),
+    );
+    const attached = connection.attachToTarget("P3");
+    await tick();
+    chrome.send({ method: "Target.detachedFromTarget", params: { sessionId: "LATE" } });
+    chrome.send({ id: chrome.sent().at(-1).id, result: { sessionId: "LATE" } });
+    await assert.rejects(attached, new RegExp(PAGE_SESSION_GONE_ERROR));
+    connection.close();
+  });
+
+  it("won't adopt one of a page's frames or workers as a page", async () => {
+    const { connection, chrome } = await attachedSession();
+    chrome.send({
+      method: "Target.attachedToTarget",
+      params: { sessionId: "FRAME" },
+      sessionId: "S1",
+    });
+    await tick();
+    assert.throws(() => connection.adoptSession("FRAME", "F1"), /frames or workers/);
+    chrome.send({ method: "Target.detachedFromTarget", params: { sessionId: "FRAME" } });
+    await tick();
+    assert.throws(
+      () => connection.adoptSession("FRAME", "F1"),
+      new RegExp(PAGE_SESSION_GONE_ERROR),
+    );
+    connection.close();
+  });
 });

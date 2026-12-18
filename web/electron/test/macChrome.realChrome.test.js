@@ -5,6 +5,7 @@
 const { describe, it, after } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
+const http = require("node:http");
 const os = require("node:os");
 const path = require("node:path");
 const { spawn } = require("node:child_process");
@@ -76,6 +77,49 @@ describe(
         `launch ${launchMs} ms; Runtime.evaluate round trip ${perCommandMs.toFixed(2)} ms`,
       );
       assert.ok(perCommandMs < 20, `round trip ${perCommandMs} ms`);
+    });
+
+    it("never runs a page's speculation rules: no prefetch or prerender Chrome's request holds can't see", async () => {
+      const hits = [];
+      const site = http.createServer((request, response) => {
+        hits.push(request.url);
+        response.setHeader("content-type", "text/html");
+        response.end(
+          request.url === "/"
+            ? `<script type="speculationrules">${JSON.stringify({
+                prefetch: [{ source: "list", urls: ["/prefetched"] }],
+                prerender: [{ source: "list", urls: ["/prerendered"] }],
+              })}</script><a href="/prefetched">a</a><a href="/prerendered">b</a>`
+            : "speculated",
+        );
+      });
+      await new Promise((resolve) => {
+        site.listen(0, "127.0.0.1", resolve);
+      });
+      try {
+        const connection = await owner.ensure();
+        const { targetInfos } = await connection.send("Target.getTargets");
+        const tab = targetInfos.find((target) => target.type === "page");
+        const page = await connection.attachToTarget(tab.targetId);
+        await page.sendCommand("Page.enable");
+        const loaded = new Promise((resolve) => {
+          page.on("message", (_event, method) => {
+            if (method === "Page.loadEventFired") resolve();
+          });
+        });
+        await page.sendCommand("Page.navigate", {
+          url: `http://127.0.0.1:${site.address().port}/`,
+        });
+        await loaded;
+        await sleep(3000);
+        assert.deepEqual(
+          hits.filter((url) => url !== "/favicon.ico"),
+          ["/"],
+        );
+        await page.detach();
+      } finally {
+        site.close();
+      }
     });
 
     it("opens a page, not the profile picker, when the profile has a second, signed-out profile", async () => {

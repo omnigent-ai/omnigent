@@ -172,6 +172,34 @@ describe("macChrome — launch", () => {
     assert.ok(fake.launches()[1].argv.includes("--profile-directory=Profile 2"));
   });
 
+  it("turns off Chrome's preloading before every launch, keeping its other preferences", async () => {
+    const fake = fakeChrome();
+    const owner = makeOwner(fake);
+    const read = (name) =>
+      JSON.parse(fs.readFileSync(path.join(owner.paths.profile, name, "Preferences"), "utf8"));
+    await owner.ensure();
+    assert.equal(read("Default").net.network_prediction_options, 2, "even on a new profile");
+    await owner.stop();
+    fs.mkdirSync(path.join(owner.paths.profile, "Profile 1"));
+    fs.writeFileSync(
+      path.join(owner.paths.profile, "Profile 1", "Preferences"),
+      JSON.stringify({ net: { network_prediction_options: 0, other: 1 }, homepage: "x" }),
+    );
+    owner.recordProfileDirectory("Profile 1");
+    await owner.ensure();
+    assert.deepEqual(read("Profile 1"), {
+      net: { network_prediction_options: 2, other: 1 },
+      homepage: "x",
+    });
+    await owner.stop();
+    const elsewhere = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "mac-chrome-prefs-")), "p");
+    fs.writeFileSync(elsewhere, "{}");
+    fs.rmSync(path.join(owner.paths.profile, "Profile 1", "Preferences"));
+    fs.symlinkSync(elsewhere, path.join(owner.paths.profile, "Profile 1", "Preferences"));
+    await assert.rejects(owner.ensure(), { reason: "unsafe_path" });
+    assert.equal(fs.readFileSync(elsewhere, "utf8"), "{}");
+  });
+
   it("refuses a profile path through a symlink", async () => {
     const fake = fakeChrome();
     const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), "mac-chrome-elsewhere-"));
@@ -678,7 +706,7 @@ describe("macChrome — sign-in window and reset", () => {
     const owner = makeOwner(fake);
     await owner.ensure();
     const { pid } = owner.status();
-    fs.mkdirSync(path.join(owner.paths.profile, "Default"));
+    fs.mkdirSync(path.join(owner.paths.profile, "Default"), { recursive: true });
     fs.writeFileSync(path.join(owner.paths.profile, "Default", "Cookies"), "secret");
     owner.recordProfileDirectory("Default");
     await owner.reset();
