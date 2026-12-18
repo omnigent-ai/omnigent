@@ -764,13 +764,37 @@ describe("a role's session settings", () => {
       effective_permission_mode: "plan",
       available_permission_modes: ["plan", "acceptEdits"],
     });
-    const recorded = serve({ owned: true, identities: [LEAD, cold, codex, writer] });
+    const routed = identity({
+      agent_id: "ag_codex",
+      session_overrides: { cost_control: "on", permission_mode: "plan" },
+      saved_permission_mode: "plan",
+      effective_harness: null,
+      effective_permission_mode: null,
+      available_permission_modes: [],
+    });
+    const recorded = serve({
+      owned: true,
+      identities: [
+        LEAD,
+        cold,
+        codex,
+        writer,
+        { ...routed, id: "planner", name: "Planner" },
+        { ...routed, id: "editor", name: "Editor" },
+      ],
+    });
     renderHome();
     const dialog = await openTeam();
 
     // The Lead runs the project's default agent, which the project doesn't set here.
     expect(within(dialog).getByRole("combobox", { name: "Permission mode" })).toBeDisabled();
 
+    const codexModes = [
+      "Project / agent default",
+      "Read Only",
+      "Ask for approval",
+      "Approve for me",
+    ];
     pick(dialog, "Reviewer");
     expect(within(dialog).getByRole("combobox", { name: "Permission mode" })).toBeDisabled();
     expect(within(dialog).getByRole("alert")).toHaveTextContent(
@@ -781,12 +805,7 @@ describe("a role's session settings", () => {
     expect(within(dialog).getByRole("combobox", { name: "Permission mode" })).toHaveTextContent(
       "Project / agent default",
     );
-    expect(await optionsOf(dialog, "Permission mode")).toEqual([
-      "Project / agent default",
-      "Read Only",
-      "Ask for approval",
-      "Approve for me",
-    ]);
+    expect(await optionsOf(dialog, "Permission mode")).toEqual(codexModes);
     expect(within(dialog).queryByRole("alert")).not.toBeInTheDocument();
     expect(
       within(dialog).queryByRole("button", { name: "Remove permission_mode" }),
@@ -802,12 +821,7 @@ describe("a role's session settings", () => {
 
     pick(dialog, "Designer");
     expect(dialog).toHaveTextContent("Harness: codex-native");
-    expect(await optionsOf(dialog, "Permission mode")).toEqual([
-      "Project / agent default",
-      "Read Only",
-      "Ask for approval",
-      "Approve for me",
-    ]);
+    expect(await optionsOf(dialog, "Permission mode")).toEqual(codexModes);
     expect(within(dialog).getByText(/workspace: "\/work\/design"/)).toBeInTheDocument();
 
     // Moving to Claude Code drops the Codex mode, and its list ends at Auto.
@@ -844,6 +858,33 @@ describe("a role's session settings", () => {
     await waitFor(() => expect(writes(recorded)).toHaveLength(3));
     expect(JSON.parse(writes(recorded)[2].body!)).toMatchObject({ agent_id: null });
     await within(dialog).findByTestId("factory-team-saved");
+
+    async function saveCodexMode(settings: Record<string, string>) {
+      const priorWrites = writes(recorded).length;
+      expect(within(dialog).getByRole("combobox", { name: "Permission mode" })).toBeEnabled();
+      expect(dialog).toHaveTextContent('permission_mode: "plan"');
+      expect(dialog).not.toHaveTextContent("Effective permission mode: Unavailable");
+      expect(await optionsOf(dialog, "Permission mode")).toEqual(codexModes);
+      await pickOption(dialog, "Permission mode", "Read Only");
+      fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+      await within(dialog).findByTestId("factory-team-saved");
+      expect(writes(recorded)).toHaveLength(priorWrites + 1);
+      expect(JSON.parse(writes(recorded)[priorWrites].body!)).toEqual({
+        session_overrides: { ...settings, permission_mode: "read-only" },
+      });
+    }
+
+    pick(dialog, "Planner");
+    expect(within(dialog).getByRole("combobox", { name: "Permission mode" })).toBeDisabled();
+    await pickOption(dialog, "Cost control", "Off");
+    await saveCodexMode({ cost_control: "off" });
+
+    pick(dialog, "Editor");
+    expect(within(dialog).getByRole("combobox", { name: "Permission mode" })).toBeDisabled();
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Model" }), {
+      target: { value: "new-model" },
+    });
+    await saveCodexMode({ cost_control: "on", model: "new-model" });
 
     pick(dialog, "Writer");
     await pickOption(dialog, "Agent", "Codex");
