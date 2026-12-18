@@ -12,10 +12,16 @@ same way, so a revalidation that read only REST can answer in the same terms:
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Mapping
 from typing import Any, Literal
 
 CiState = Literal["passing", "pending", "failing"]
+
+# The required status checks one pull request may name, and a check name's length.
+MAX_REQUIRED_CHECKS = 50
+MAX_CHECK_NAME_CHARACTERS = 255
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 
 # The first state any item has decides the head.
 _PRECEDENCE: tuple[CiState, ...] = ("failing", "pending", "passing")
@@ -132,3 +138,8 @@ def ruleset_required_checks(rules: object) -> list[str] | None:
             if isinstance(context, str) and context not in names:
                 names.append(context)
     return names
+
+
+def valid_check_name(name: str) -> bool:
+    """Whether ``name`` can name a required check: 1 to 255 characters, none a control one."""
+    return 0 < len(name) <= MAX_CHECK_NAME_CHARACTERS and _CONTROL.search(name) is None

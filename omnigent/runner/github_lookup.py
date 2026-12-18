@@ -1,13 +1,14 @@
 """Reading pull requests by URL, beyond the ones a session links, for its owner's lists.
 
 A read for a list or a chat link runs as gh's active account on the URL's host, never the
-account saved for a repository, since a URL may name any repository. A revalidation by the
-web's pull request metadata client (``pull_request_revalidate``) instead reads each URL as
-the account its repository is read as everywhere else: the account saved for that
-repository, else the active one. Its answers are recorded per login and replace those of a
-full read, so they must come from the same account. The host must be one the user set up
-for GitHub, checked without running ``gh``: with an enterprise token in the environment,
-``gh`` treats every host as signed in and would send that token to any host a URL names.
+account saved for a repository, since a URL may name any repository. A call the web's pull
+request metadata client marks, a revalidation (``pull_request_revalidate``) or a cold fill
+(``pull_request_cold_fill``), instead reads each URL as the account its repository is read
+as everywhere else: the account saved for that repository, else the active one. Its
+answers are recorded per login and replace those of a full read, so they must come from the
+same account. The host must be one the user set up for GitHub, checked without running
+``gh``: with an enterprise token in the environment, ``gh`` treats every host as signed in
+and would send that token to any host a URL names.
 
 What GitHub answers is untrusted. Each answer keeps the URL that was asked about unless
 GitHub's names the same pull request, and a client shows titles as plain text. A failure
@@ -51,6 +52,20 @@ def _query(
 
     :param token: The account to read as; by default gh's active one.
     """
+    data = query_response(root, host, query, variables, token=token).get("data")
+    if not isinstance(data, dict):
+        raise PullRequestError(_UNREADABLE)
+    return data
+
+
+def query_response(
+    root: str, host: str, query: str, variables: dict[str, Any], *, token: str | None = None
+) -> dict[str, Any]:
+    """One read-only GraphQL query on ``host``: GitHub's whole answer, ``errors`` included.
+
+    :param token: The account to read as; by default gh's active one.
+    :raises PullRequestError: When the answer isn't a JSON object.
+    """
     deadline = time.monotonic() + github._PR_EDIT_REQUEST_SECONDS
     if (outer := github._gh_deadline.get()) is not None:
         deadline = min(deadline, outer)
@@ -67,10 +82,9 @@ def _query(
         response = json.loads(output)
     except ValueError as exc:
         raise PullRequestError(_UNREADABLE) from exc
-    data = response.get("data") if isinstance(response, dict) else None
-    if not isinstance(data, dict):
+    if not isinstance(response, dict):
         raise PullRequestError(_UNREADABLE)
-    return data
+    return response
 
 
 def _answered_url(reference: PullRequestRef, answered: Any) -> str:
@@ -94,12 +108,12 @@ def _text(value: Any) -> str:
     return value if isinstance(value, str) else ""
 
 
-_STATS_FIELDS = """url additions deletions changedFiles updatedAt
+STATS_FIELDS = """url additions deletions changedFiles updatedAt
   headRefOid baseRefOid state isDraft
   commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } }"""
 
 
-def _stats_entry(reference: PullRequestRef, node: dict[str, Any]) -> dict[str, Any]:
+def stats_entry(reference: PullRequestRef, node: dict[str, Any]) -> dict[str, Any]:
     commits = node.get("commits")
     nodes = commits.get("nodes") if isinstance(commits, dict) else None
     last = nodes[-1] if isinstance(nodes, list) and nodes else None
@@ -143,6 +157,29 @@ def list_references(pr_urls: list[str]) -> list[PullRequestRef]:
     return list({reference.url: _reference(reference.url) for reference in parsed}.values())
 
 
+def aliased_query(
+    references: list[PullRequestRef], fields: str, *, viewer: bool
+) -> tuple[str, dict[str, Any]]:
+    """One query reading ``fields`` of each pull request, under the aliases ``p0``, ``p1``...
+
+    :param viewer: Also read ``viewer { login }``, the account the query ran as.
+    :returns: The query and its variables.
+    """
+    declared: list[str] = []
+    parts: list[str] = []
+    variables: dict[str, Any] = {}
+    for index, reference in enumerate(references):
+        owner, name = reference.repository.split("/", 1)
+        declared.append(f"$o{index}: String!, $n{index}: String!, $k{index}: Int!")
+        parts.append(
+            f"p{index}: repository(owner: $o{index}, name: $n{index}) "
+            f"{{ pullRequest(number: $k{index}) {{ {fields} }} }}"
+        )
+        variables |= {f"o{index}": owner, f"n{index}": name, f"k{index}": reference.number}
+    selection = " ".join(["viewer { login }", *parts] if viewer else parts)
+    return f"query({', '.join(declared)}) {{ {selection} }}", variables
+
+
 _CI_FIELDS = "commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } }"
 
 
@@ -156,25 +193,14 @@ def ci_rollups(
     :returns: By URL, ``(state, head)``; a pull request GitHub didn't answer for is left out.
     :raises PullRequestError: When GitHub's answer can't be read.
     """
-    declared: list[str] = []
-    parts: list[str] = []
-    variables: dict[str, Any] = {}
-    for index, reference in enumerate(references):
-        owner, name = reference.repository.split("/", 1)
-        declared.append(f"$o{index}: String!, $n{index}: String!, $k{index}: Int!")
-        parts.append(
-            f"p{index}: repository(owner: $o{index}, name: $n{index}) "
-            f"{{ pullRequest(number: $k{index}) {{ {_CI_FIELDS} }} }}"
-        )
-        variables |= {f"o{index}": owner, f"n{index}": name, f"k{index}": reference.number}
-    query = f"query({', '.join(declared)}) {{ {' '.join(parts)} }}"
+    query, variables = aliased_query(references, _CI_FIELDS, viewer=False)
     data = _query(root, references[0].host, query, variables, token=token)
     rollups: dict[str, tuple[str | None, str | None]] = {}
     for index, reference in enumerate(references):
         repository = data.get(f"p{index}")
         node = repository.get("pullRequest") if isinstance(repository, dict) else None
         if isinstance(node, dict):
-            entry = _stats_entry(reference, node)
+            entry = stats_entry(reference, node)
             rollups[reference.url] = (entry["ci"], entry["ci_head_sha"])
     return rollups
 
@@ -192,25 +218,14 @@ def pull_request_list_stats(root: str, *, pr_urls: list[str]) -> dict[str, Any]:
         or when GitHub's answer can't be read.
     """
     references = list_references(pr_urls)
-    declared: list[str] = []
-    parts: list[str] = []
-    variables: dict[str, Any] = {}
-    for index, reference in enumerate(references):
-        owner, name = reference.repository.split("/", 1)
-        declared.append(f"$o{index}: String!, $n{index}: String!, $k{index}: Int!")
-        parts.append(
-            f"p{index}: repository(owner: $o{index}, name: $n{index}) "
-            f"{{ pullRequest(number: $k{index}) {{ {_STATS_FIELDS} }} }}"
-        )
-        variables |= {f"o{index}": owner, f"n{index}": name, f"k{index}": reference.number}
-    query = f"query({', '.join(declared)}) {{ viewer {{ login }} {' '.join(parts)} }}"
+    query, variables = aliased_query(references, STATS_FIELDS, viewer=True)
     data = _query(root, references[0].host, query, variables)
     entries = []
     for index, reference in enumerate(references):
         repository = data.get(f"p{index}")
         node = repository.get("pullRequest") if isinstance(repository, dict) else None
         if isinstance(node, dict):
-            entries.append(_stats_entry(reference, node))
+            entries.append(stats_entry(reference, node))
     viewer = data.get("viewer")
     login = viewer.get("login") if isinstance(viewer, dict) else None
     return {"object": "list", "reader": login if isinstance(login, str) else None, "data": entries}
