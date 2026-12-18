@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 from collections.abc import AsyncIterator
 from typing import Any
@@ -20,6 +21,7 @@ from omnigent.runner.identity import (
 from omnigent.server.auth import LEVEL_EDIT
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.routes import sessions as sessions_routes
+from omnigent.server.routes.sessions import routes_browser
 from omnigent.stores.conversation_store import CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
@@ -211,6 +213,34 @@ async def test_the_binding_route_is_not_found_while_chrome_browser_is_off(
     assert (await auth_client.get(path, headers=_OWNER)).status_code == 404
     put = await auth_client.put(path, json={"device_id": "device-1"}, headers=_OWNER)
     assert put.status_code == 404
+
+
+@pytest.mark.parametrize(
+    "agent_headers",
+    [
+        pytest.param({ORCHESTRATION_SOURCE_HEADER: "SESSION"}, id="orchestration-source"),
+        pytest.param({RUNNER_TUNNEL_TOKEN_HEADER: _RUNNER_TOKEN}, id="runner-token"),
+    ],
+)
+async def test_an_agent_acting_as_the_owner_cannot_change_the_binding(
+    auth_client: httpx.AsyncClient, session_id: str, agent_headers: dict[str, str]
+) -> None:
+    await _bind(auth_client, session_id, "device-1")
+    headers = {
+        **_OWNER,
+        **{
+            name: session_id if value == "SESSION" else value
+            for name, value in agent_headers.items()
+        },
+    }
+    path = _binding_path(session_id)
+
+    for device_id in (None, "device-2"):
+        put = await auth_client.put(path, json={"device_id": device_id}, headers=headers)
+        assert put.status_code == 403, put.text
+    # Reading it is harmless.
+    read = await auth_client.get(path, headers=headers)
+    assert (read.status_code, read.json()) == (200, {"device_id": "device-1"})
 
 
 @pytest.mark.parametrize("device_id", ["", "-leading-dash", "has space", "x" * 129])
@@ -457,6 +487,35 @@ async def test_unbinding_or_rebinding_revokes_a_pending_action(
     # The refusals took no lease, so the embedded browser can still run it.
     embedded = await _claim(auth_client, session, event["action_id"], headers=_EDITOR)
     assert embedded["claimed"] is True
+
+
+@pytest.mark.parametrize("new_binding", [None, "device-2"])
+async def test_a_revocation_during_the_owner_lookup_refuses_the_old_device(
+    auth_client: httpx.AsyncClient,
+    bound_action: tuple[str, dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch,
+    new_binding: str | None,
+) -> None:
+    session, event = bound_action
+    paused = threading.Event()
+    release = threading.Event()
+    owner_check = routes_browser.is_session_owner
+
+    def paused_owner_check(*args: Any, **kwargs: Any) -> bool:
+        paused.set()
+        assert release.wait(5)
+        return owner_check(*args, **kwargs)
+
+    monkeypatch.setattr(routes_browser, "is_session_owner", paused_owner_check)
+    claim = asyncio.create_task(_claim(auth_client, session, event["action_id"], body=_MAC_CHROME))
+    try:
+        assert await asyncio.to_thread(paused.wait, 5)
+        # The owner's unbind or rebind commits and returns while the claim is paused.
+        await _bind(auth_client, session, new_binding)
+    finally:
+        release.set()
+    assert await asyncio.wait_for(claim, 5) == {"claimed": False, "refused": "binding_changed"}
+    assert sessions_routes._browser_action_claims == {}
 
 
 @pytest.mark.parametrize("features", [(), (Feature.CHROME_BROWSER_AGENT_TOOLS,)])

@@ -338,15 +338,14 @@ def register_browser_routes(
     ) -> dict[str, Any] | None:
         """Why this ``mac_chrome`` claim can't take the lease; ``None`` when it may.
 
-        The checks after the last await run in the same tick as the caller's lease,
-        so the action and its binding can't change between them.
+        The live binding is the last thing read: the checks after it run in the same
+        tick as the caller's lease, so an unbind or rebind that finished before the
+        read always refuses the old device.
         """
         if not _mac_chrome_on(request):
             return {"claimed": False, "refused": "turned_off"}
         conversation = await asyncio.to_thread(
-            conversation_store.get_conversation,
-            session_id,
-            label_keys=(CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,),
+            conversation_store.get_conversation, session_id, label_keys=()
         )
         # The Mac Chrome is signed in as its owner, so editors and admins can't claim.
         if conversation is None or not await asyncio.to_thread(
@@ -357,6 +356,14 @@ def register_browser_routes(
             permission_store=permission_store,
         ):
             return {"claimed": False, "refused": "not_owner"}
+        live_binding = (
+            await asyncio.to_thread(
+                conversation_store.get_labels,
+                session_id,
+                (CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,),
+            )
+        ).get(CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY)
+        # No await from here to the caller's lease.
         if _browser_action_owners.get(action_id) != session_id:
             return {"claimed": False}
         mac_action = _browser_action_mac_chrome.get(action_id)
@@ -367,7 +374,7 @@ def register_browser_routes(
         if claim.device_id != mac_action.bound_device:
             return {"claimed": False, "refused": "wrong_device"}
         # An unbind or rebind since the action was issued revokes the old device.
-        if conversation.labels.get(CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY) != claim.device_id:
+        if live_binding != claim.device_id:
             return {"claimed": False, "refused": "binding_changed"}
         return None
 

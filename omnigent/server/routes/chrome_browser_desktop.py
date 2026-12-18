@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import LEVEL_OWNER, AuthProvider
+from omnigent.server.routes._agent_origin import is_agent_connection
 from omnigent.server.routes._auth_helpers import is_session_owner, require_access, require_user
 from omnigent.server.routes.chrome_browser_setup import require_chrome_browser
 from omnigent.stores import ConversationStore
@@ -90,6 +91,12 @@ def create_chrome_browser_desktop_router(
     ) -> ChromeBrowserDesktopBinding:
         """Bind this session's Chrome browser to one desktop device, or unbind it with ``null``."""
         await owned_binding(request, session_id)
+        # The owner picks the device; an agent acting as them could steer its actions away.
+        if is_agent_connection(request):
+            raise OmnigentError(
+                "Agents can't change the desktop a session's Chrome browser runs on",
+                code=ErrorCode.FORBIDDEN,
+            )
         if body.device_id is None:
             await asyncio.to_thread(
                 conversation_store.delete_label,
