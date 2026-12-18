@@ -280,7 +280,7 @@ describe("macChromeViewerIpc", () => {
     const harness = ipcHarness(owner);
     const { tabsFor } = harness.host;
     let headed = false;
-    owner.status = () => ({ state: "running", headed });
+    Object.defineProperty(owner, "signingIn", { get: () => headed });
     // The sign-in window opens while this attach is reaching Chrome.
     harness.host.tabsFor = async (...args) => {
       const reached = await tabsFor(...args);
@@ -298,7 +298,7 @@ describe("macChromeViewerIpc", () => {
     const owner = fakeChromeOwner();
     const harness = ipcHarness(owner);
     let headed = false;
-    owner.status = () => ({ state: "running", headed });
+    Object.defineProperty(owner, "signingIn", { get: () => headed });
     const { tabsFor } = harness.host;
     harness.host.tabsFor = async (...args) => {
       const reached = await tabsFor(...args);
@@ -383,6 +383,6 @@ describe("macChromeViewerIpc", () => {
     assert.deepEqual(await harness.invoke(CHANNELS.reset), { status: "ok" });
     assert.equal(port.posted.at(-1).code, VIEWER_CLOSE.failed);
     assert.equal(fs.existsSync(owner.paths.profile), false);
-    assert.equal(owner.status().state, "stopped");
+    assert.equal(owner.connection, null);
   });
 });

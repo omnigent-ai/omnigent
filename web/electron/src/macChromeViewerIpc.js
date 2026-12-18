@@ -127,7 +127,7 @@ function registerMacChromeViewerIpc(
   };
 
   // Neither viewers nor agents may reach the sign-in window, however they got there.
-  const signingIn = (owner) => Boolean(signInOf(owner).running) || owner.status?.().headed === true;
+  const signingIn = (owner) => Boolean(signInOf(owner).running) || owner.signingIn === true;
 
   // A window that navigates, crashes or closes drops its viewers, as their port can't reach it.
   const closeWithSender = (sender, viewer) => {
