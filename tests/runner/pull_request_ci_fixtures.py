@@ -2,7 +2,12 @@
 
 Written to GitHub's documented shapes for ``commits/<sha>/check-runs``, ``commits/<sha>/status``
 and GraphQL's ``StatusState``, not recorded from GitHub. Each case names the base branch's
-required checks and the GraphQL state, or ``None`` where GraphQL has no rollup.
+required checks and the GraphQL state, or ``None`` where GraphQL has no rollup. A case marked
+``graphql_estimated`` is our reading of GitHub's docs, not an answer seen from GitHub.
+
+The rerun cases (two runs of one name and app) and the duplicate-status case can't come from
+the real endpoints, which already list the latest run per name and app and the latest status
+per context; they only exercise the rollup's own latest-per-name rule.
 """
 
 from __future__ import annotations
@@ -43,6 +48,8 @@ class CiCase:
     check_runs: list[dict[str, Any]] = field(default_factory=list)
     statuses: list[dict[str, Any]] = field(default_factory=list)
     required: list[str] = field(default_factory=list)
+    # The GraphQL state is an estimate from GitHub's docs, not one seen from GitHub.
+    graphql_estimated: bool = False
 
 
 CI_CASES: list[CiCase] = [
@@ -54,7 +61,12 @@ CI_CASES: list[CiCase] = [
     ),
     CiCase("a failure fails", "FAILURE", [run("build"), run("test", conclusion="failure")]),
     *(
-        CiCase(f"{conclusion} fails", "FAILURE", [run("build", conclusion=conclusion)])
+        CiCase(
+            f"{conclusion} fails",
+            "FAILURE",
+            [run("build", conclusion=conclusion)],
+            graphql_estimated=conclusion == "action_required",
+        )
         for conclusion in ("timed_out", "cancelled", "action_required", "startup_failure")
     ),
     CiCase(
@@ -65,7 +77,12 @@ CI_CASES: list[CiCase] = [
     CiCase(
         "a queued check is pending", "PENDING", [run("test", status="queued", conclusion=None)]
     ),
-    CiCase("a stale check is pending", "PENDING", [run("test", conclusion="stale")]),
+    CiCase(
+        "a stale check is pending",
+        "PENDING",
+        [run("test", conclusion="stale")],
+        graphql_estimated=True,
+    ),
     CiCase(
         "a rerun that passed replaces the failure",
         "SUCCESS",

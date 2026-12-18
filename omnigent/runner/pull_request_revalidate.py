@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import contextvars
 import json
+import re
 import threading
 import time
 from collections import deque
@@ -65,9 +66,23 @@ _PULL_JQ = (
     'if type == "object" then {number, state, merged, draft, title, updated_at, additions,'
     " deletions, changed_files, html_url, user: {login: .user.login},"
     " head: {sha: .head.sha}, base: {sha: .base.sha, ref: .base.ref},"
-    " labels: [.labels[]? | {name}], requested_reviewers: [.requested_reviewers[]? | {login}],"
-    " requested_teams: [.requested_teams[]? | {slug}]} else empty end"
+    " labels: [.labels[:10][]? | {name, color}], label_count: (.labels | length),"
+    " requested_reviewers: [.requested_reviewers[:20][]? | {login}],"
+    " requested_teams: [.requested_teams[:20][]? | {slug}],"
+    " reviewer_count: (.requested_reviewers | length), team_count: (.requested_teams | length)}"
+    " else empty end"
 )
+# Caps on what a pull request's row carries, whatever GitHub sends; the projection applies
+# them too, so a long list never crosses the pipe.
+MAX_TITLE_CHARACTERS = 512
+MAX_REVIEWERS = 20
+MAX_LABELS = 10
+MAX_LABEL_CHARACTERS = 100
+# A user's login, or an app's, which REST names with ``[bot]``.
+_ACTOR = re.compile(rf"{metadata._LOGIN.pattern}(?:\[bot\])?")
+# A team reviewer, as ``org/team``.
+TEAM = re.compile(rf"{metadata._LOGIN.pattern}/[A-Za-z0-9][A-Za-z0-9._-]{{0,99}}")
+_LABEL_COLOR = re.compile(r"[0-9a-fA-F]{6}")
 _REVIEWS_JQ = (
     'if type == "array" then [.[] | {id, state, submitted_at, user: {login: .user.login}}]'
     " else empty end"
@@ -118,29 +133,34 @@ def request_slot(
 ) -> Iterator[None]:
     """Hold a slot for one GitHub request as ``account``, or raise :class:`Deferred`.
 
-    The request counts toward the minute's cap of its ``kind`` (``rest`` or ``graphql``) when
-    it gets its slot, and the slot waits for the account's and the host's concurrency caps,
-    at most until ``deadline``. Nothing is kept for an account once its minute has passed.
+    The slot waits for the account's and the host's concurrency caps, at most until
+    ``deadline``. The minute's cap of its ``kind`` (``rest`` or ``graphql``) is checked under
+    the same lock before and after every wait, and the request counts toward it when it gets
+    its slot, so waiters never overshoot it. Nothing is kept for an account once its minute
+    has passed.
     """
     per_minute = caps[
         "rest_requests_per_minute" if kind == "rest" else "graphql_queries_per_minute"
     ]
     window_key = (*account, kind)
     with _slots:
-        now = time.monotonic()
-        window = _sent.setdefault(window_key, deque())
-        while window and now - window[0] >= _WINDOW_SECONDS:
-            window.popleft()
-        if len(window) >= per_minute:
-            raise Deferred
-        while (
-            _in_flight.get(account, 0) >= caps["concurrent_requests"]
-            or _in_flight.get(_ALL_ACCOUNTS, 0) >= caps["gh_processes"]
-        ):
-            remaining = deadline - time.monotonic()
+        while True:
+            # Checked again after every wait: requests that got slots meanwhile were counted.
+            now = time.monotonic()
+            window = _sent.setdefault(window_key, deque())
+            while window and now - window[0] >= _WINDOW_SECONDS:
+                window.popleft()
+            if len(window) >= per_minute:
+                raise Deferred
+            if (
+                _in_flight.get(account, 0) < caps["concurrent_requests"]
+                and _in_flight.get(_ALL_ACCOUNTS, 0) < caps["gh_processes"]
+            ):
+                break
+            remaining = deadline - now
             if remaining <= 0 or not _slots.wait(remaining):
                 raise Deferred
-        window.append(time.monotonic())
+        window.append(now)
         for key in (account, _ALL_ACCOUNTS):
             _in_flight[key] = _in_flight.get(key, 0) + 1
     try:
@@ -268,17 +288,49 @@ def _names(items: object, key: str) -> list[str]:
     ]
 
 
+def _logins(items: object, pattern: re.Pattern[str], limit: int) -> list[str]:
+    logins = [login for login in _names(items, "login") if pattern.fullmatch(login)]
+    return logins[:limit]
+
+
+def _labels(items: object) -> list[dict[str, str | None]]:
+    labels: list[dict[str, str | None]] = []
+    for label in items if isinstance(items, list) else []:
+        name = _text(label.get("name")) if isinstance(label, dict) else None
+        if name is None or not 0 < len(name) <= MAX_LABEL_CHARACTERS:
+            continue
+        color = _text(label.get("color"))
+        labels.append(
+            {"name": name, "color": color if color and _LABEL_COLOR.fullmatch(color) else None}
+        )
+    return labels[:MAX_LABELS]
+
+
+def _teams(reference: PullRequestRef, items: object) -> list[str]:
+    """Requested teams as ``org/team``: a team reviewer belongs to the repository's owner."""
+    owner = reference.repository.split("/", 1)[0]
+    teams = [f"{owner}/{slug}" for slug in _names(items, "slug")]
+    return [team for team in teams if TEAM.fullmatch(team)][:MAX_REVIEWERS]
+
+
+def _length(value: object, items: object) -> int:
+    count = _count(value)
+    return count if count is not None else len(items) if isinstance(items, list) else 0
+
+
 def _pull_fields(reference: PullRequestRef, body: dict[str, Any]) -> dict[str, Any]:
     head = body.get("head") if isinstance(body.get("head"), dict) else {}
     base = body.get("base") if isinstance(body.get("base"), dict) else {}
     user = body.get("user") if isinstance(body.get("user"), dict) else {}
     state = _text(body.get("state"))
+    reviewers, teams = body.get("requested_reviewers"), body.get("requested_teams")
+    login = _text(user.get("login"))
     return {
         "url": github_lookup._answered_url(reference, body.get("html_url")),
-        "title": _text(body.get("title")) or "",
+        "title": (_text(body.get("title")) or "")[:MAX_TITLE_CHARACTERS],
         "state": "MERGED" if body.get("merged") is True else (state or "").upper() or None,
         "is_draft": body.get("draft") is True,
-        "author": _text(user.get("login")),
+        "author": login if login is not None and _ACTOR.fullmatch(login) else None,
         "additions": _count(body.get("additions")),
         "deletions": _count(body.get("deletions")),
         "changed_files": _count(body.get("changed_files")),
@@ -286,9 +338,14 @@ def _pull_fields(reference: PullRequestRef, body: dict[str, Any]) -> dict[str, A
         "head_sha": _sha(head.get("sha")),
         "base_sha": _sha(base.get("sha")),
         "base_ref": _text(base.get("ref")),
-        "labels": _names(body.get("labels"), "name"),
-        "requested_reviewers": _names(body.get("requested_reviewers"), "login"),
-        "requested_teams": _names(body.get("requested_teams"), "slug"),
+        "labels": _labels(body.get("labels")),
+        "labels_truncated": _length(body.get("label_count"), body.get("labels")) > MAX_LABELS,
+        "requested_reviewers": _logins(reviewers, metadata._LOGIN, MAX_REVIEWERS),
+        "requested_teams": _teams(reference, teams),
+        "reviewers_truncated": max(
+            _length(body.get("reviewer_count"), reviewers), _length(body.get("team_count"), teams)
+        )
+        > MAX_REVIEWERS,
     }
 
 
