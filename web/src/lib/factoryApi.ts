@@ -1795,7 +1795,9 @@ export function startIdentitySession(
   projectId: string,
   identityId: string,
 ): Promise<IdentitySessionStart> {
-  return request(identityPath(projectId, identityId, "/session"), { method: "POST" });
+  // Before a routing refusal, Start only makes idempotent repairs to stale sessions and
+  // role agents. A resend repeats them harmlessly, just like a second click.
+  return request(identityPath(projectId, identityId, "/session"), { method: "POST" }, true);
 }
 
 export function stopIdentitySession(
