@@ -659,6 +659,24 @@ async def test_a_host_owned_chrome_rules_out_mac_chrome_only_while_agents_drive_
         assert chrome.connections
 
 
+@pytest.mark.parametrize("answer", [True, False])
+async def test_an_old_chrome_browser_answer_is_not_read_again(
+    monkeypatch: pytest.MonkeyPatch, answer: bool
+) -> None:
+    from omnigent.runner import journal_tools
+
+    monkeypatch.delenv(chrome_browser.CHROME_BROWSER_CDP_URL_ENV, raising=False)
+    monkeypatch.delenv(CHROME_BROWSER_STATE_FILE_ENV, raising=False)
+    requests: list[str] = []
+    async with _info_client({"chrome_browser": True}, requests) as client:
+        assert await mac_chrome_eligible(client, _spec()) is True
+        record_chrome_browser_answer(client, answer)
+        # An hour after the last stamp, far past any recheck, the stamped answer stands.
+        journal_tools._server_features[client].fetched_at -= 3600
+        assert await mac_chrome_eligible(client, _spec()) is answer
+    assert requests == ["/v1/info"]
+
+
 async def test_a_live_flip_of_chrome_browser_reaches_the_stamp_through_the_servers_messages(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

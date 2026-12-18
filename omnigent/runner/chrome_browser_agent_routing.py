@@ -137,13 +137,14 @@ async def mac_chrome_eligible(
         return False
     if agent_spec is None or agent_network_restricted(agent_spec):
         return False
-    # A failed read counts as off, like the host Chrome's flags.
+    # Read once per connection; a failed read counts as off and is retried after
+    # _FAILED_READ_RETRY_S. A successful answer, on or off, is never re-read here: the
+    # server's stamps keep it current, so nothing polls ``/v1/info`` for it.
     return await server_features_all_on(
         server_client,
         (Feature.CHROME_BROWSER.value,),
         keep_last_on_failure=False,
         retry_failed_after_s=_FAILED_READ_RETRY_S,
-        recheck_on_after_s=_LIVE_RECHECK_S,
     )
 
 
