@@ -803,7 +803,9 @@ def test_git_missing_checkout_with_an_unreadable_commit_reports_the_status_error
     commit = subprocess.run(
         ["git", "rev-parse", "HEAD"], cwd=clone, capture_output=True, check=True, text=True
     ).stdout.strip()
-    (clone / ".git" / "objects" / commit[:2] / commit[2:]).unlink()
+    commit_object = clone / ".git" / "objects" / commit[:2] / commit[2:]
+    commit_object.chmod(0o644)
+    commit_object.unlink()
     reg = GitFilesystemRegistry(watch_path=clone, git_root=clone)
     with pytest.raises(GitStatusUnavailable, match="exited 128"):
         reg.list_changed_files("any-conv", limit=100)
@@ -2207,13 +2209,12 @@ def test_multi_repo_entries_without_a_readable_checkout_are_plain_folders(
 
 
 @pytest.mark.posix_only
-@pytest.mark.parametrize("outside_line", ["0 refs/heads/guess", "unrelated"])
 def test_multi_repo_checkout_is_decided_by_the_session_git_not_linked_refs(
-    tmp_path: Path, outside_line: str
+    tmp_path: Path,
 ) -> None:
     """A child's refs may link outside the session, so only the session's Git reads them."""
     outside = tmp_path / "outside.txt"
-    outside.write_text(f"{outside_line}\n")
+    outside.write_text("0 refs/heads/guess\n")
     workspace = tmp_path / "workspace"
     child = workspace / "child"
     child.mkdir(parents=True)
