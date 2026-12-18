@@ -1,3 +1,4 @@
+// Project-file links get their project's routing key; other links are left as written.
 import { expect, it } from "vitest";
 import { withProjectSliceKey } from "./projectUrl";
 import { SLICE_KEY_PARAM } from "./routingKey";

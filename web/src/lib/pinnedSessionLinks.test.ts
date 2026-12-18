@@ -46,6 +46,20 @@ describe("pinned session links", () => {
     expect(isPinned([keyed], url(file))).toBe(true);
     expect(isPinned([url(file)], url(`${file}?${SLICE_KEY_PARAM}=other`))).toBe(false);
     expect(isPinned([url(other)], url(`${other}?${SLICE_KEY_PARAM}=project`))).toBe(false);
+
+    // The key can come before other parameters; pinning and unpinning still find one pin.
+    const download = url(`${file}?download=1`);
+    const keyFirst = url(`${file}?${SLICE_KEY_PARAM}=project&download=1`);
+    const { result } = renderHook(() => usePinnedSessionLinks("session-a"));
+    act(() => {
+      pinSessionLink("session-a", download);
+      pinSessionLink("session-a", keyFirst);
+    });
+    expect(result.current.map((pin) => pin.target)).toEqual([download.target]);
+    act(() => {
+      unpinSessionLink("session-a", keyFirst);
+    });
+    expect(result.current).toEqual([]);
   });
 
   it("keeps pins per session in pin order and drops an unpinned one", () => {
