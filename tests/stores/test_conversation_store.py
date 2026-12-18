@@ -7095,6 +7095,50 @@ def test_fork_keeps_its_copy_when_a_committed_publish_then_fails(
     assert head == 1
 
 
+def test_fork_discards_a_page_whose_commit_then_fails_so_a_retry_copies_once(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A page that commits and then reports failure is still discarded before the id is freed."""
+    import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
+
+    monkeypatch.setattr(store_mod, "_FORK_COPY_CHUNK_SIZE", 2)
+    source = conversation_store.create_conversation()
+    conversation_store.append(source.id, [_user_message(f"item {index}") for index in range(5)])
+    fork_id = "bd" * 16
+    staged: list[bool] = []
+    raised: list[bool] = []
+
+    def note_page(conn, cursor, statement, parameters, context, executemany) -> None:
+        if statement.lstrip().startswith("INSERT INTO conversation_items "):
+            staged.append(True)
+
+    def fail_after_page_commit(session: Session) -> None:
+        # The first page has committed; the connection then fails.
+        if staged and not raised:
+            raised.append(True)
+            raise RuntimeError("connection close fails")
+
+    engine = conversation_store._conv_engine
+    event.listen(engine, "before_cursor_execute", note_page)
+    event.listen(Session, "after_commit", fail_after_page_commit)
+    try:
+        with pytest.raises(RuntimeError, match="connection close fails"):
+            conversation_store.fork_conversation(source.id, conversation_id=fork_id)
+    finally:
+        event.remove(engine, "before_cursor_execute", note_page)
+        event.remove(Session, "after_commit", fail_after_page_commit)
+
+    assert raised
+    assert _stored_positions(conversation_store, fork_id) == []
+    assert _search_rows(conversation_store, [fork_id]) in (0, None)
+
+    conversation_store.fork_conversation(source.id, conversation_id=fork_id)
+
+    assert _stored_positions(conversation_store, fork_id) == list(range(5))
+    assert _search_rows(conversation_store, [fork_id]) in (5, None)
+
+
 def test_fork_with_paging_off_does_not_look_up_stale_compaction_anchors(
     conversation_store: SqlAlchemyConversationStore,
     monkeypatch: pytest.MonkeyPatch,

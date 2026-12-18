@@ -9715,6 +9715,14 @@ class SqlAlchemyConversationStore(ConversationStore):
             return prepared_item_rows, fts_rows
 
         def insert_ap(session: Session) -> SqlConversation:
+            new_conv = SqlConversation(**new_conv_values)
+            session.add(new_conv)
+            if whole_copy_rows:
+                # Flush the parent conversation before the item copies so the
+                # parent-before-items write order holds regardless of autoflush.
+                session.flush()
+                insert_item_chunk(session, whole_copy_rows, whole_copy_fts_rows)
+            # Checked after the copy, so the source stays locked only until this commits.
             if (
                 # Locked, so the source's delete cannot remove it and its marker
                 # between these two reads.
@@ -9734,13 +9742,6 @@ class SqlAlchemyConversationStore(ConversationStore):
                 is not None
             ):
                 raise LookupError(f"conversation not found: {source_conversation_id!r}")
-            new_conv = SqlConversation(**new_conv_values)
-            session.add(new_conv)
-            if whole_copy_rows:
-                # Flush the parent conversation before the item copies so the
-                # parent-before-items write order holds regardless of autoflush.
-                session.flush()
-                insert_item_chunk(session, whole_copy_rows, whole_copy_fts_rows)
             if fork_labels:
                 _upsert_labels(session, new_conv_id, fork_labels, now)
             # Every statement has run; a failure from here on may follow a commit.
@@ -9870,15 +9871,22 @@ class SqlAlchemyConversationStore(ConversationStore):
                     item_rows, chunk_fts_rows = prepare_chunk(
                         read_sess, source_items, copied_count
                     )
-                search_ranges = run_write_transaction(
-                    self._conv_session_immediate,
-                    "insert_fork_item_chunk",
-                    lambda session, rows=item_rows, fts=chunk_fts_rows: insert_item_chunk(
-                        session, rows, fts
-                    ),
-                )
+                # Recorded before the commit: a commit that succeeds and then reports a
+                # failure still leaves these rows for cleanup to find.
                 staged_item_keys.append([(row["id"], row["created_at"]) for row in item_rows])
-                staged_search_ranges.extend(search_ranges)
+
+                def stage_chunk(
+                    session: Session,
+                    rows: list[dict[str, Any]] = item_rows,
+                    fts: list[tuple[str, str, str]] = chunk_fts_rows,
+                ) -> None:
+                    # Each attempt's ranges; a rolled-back attempt's match nothing
+                    # under this conversation id.
+                    staged_search_ranges.extend(insert_item_chunk(session, rows, fts))
+
+                run_write_transaction(
+                    self._conv_session_immediate, "insert_fork_item_chunk", stage_chunk
+                )
                 copied_count += len(source_items)
                 if next_after is None:
                     break
