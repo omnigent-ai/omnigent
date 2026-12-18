@@ -1554,10 +1554,9 @@ async def _pi_native_launch_config(
                 f"Invalid model_override for session {session_id!r}: {exc}"
             ) from exc
     reasoning_effort = snapshot.get("reasoning_effort")
-    # The snapshot's ``context_window`` is already the effective window; accept an
-    # explicit ``effective_context_window`` too. Only a positive int is
-    # meaningful, so anything else leaves the harness default.
-    raw_context_window = snapshot.get("effective_context_window", snapshot.get("context_window"))
+    # The snapshot's ``context_window`` is already the effective window; only a
+    # positive int is meaningful, so anything else leaves the harness default.
+    raw_context_window = snapshot.get("context_window")
     context_window = (
         raw_context_window
         if isinstance(raw_context_window, int)
@@ -4953,10 +4952,22 @@ async def _auto_create_qwen_terminal(
     # absent or zero window leaves qwen on its own model default.
     qwen_env: dict[str, str] = {}
     if launch_config.context_window:
-        settings_path = write_qwen_system_settings(
-            bridge_dir, context_window=launch_config.context_window
-        )
-        qwen_env[QWEN_SYSTEM_SETTINGS_ENV_VAR] = str(settings_path)
+        try:
+            settings_path = write_qwen_system_settings(
+                bridge_dir,
+                context_window=launch_config.context_window,
+                inherited_path=os.environ.get(QWEN_SYSTEM_SETTINGS_ENV_VAR),
+            )
+        except (RuntimeError, OSError, ValueError):
+            # Keep any inherited settings file rather than launch without it.
+            _logger.warning(
+                "qwen-native: could not write the context-window settings for "
+                "session %s; Qwen Code keeps its own default.",
+                session_id,
+                exc_info=True,
+            )
+        else:
+            qwen_env[QWEN_SYSTEM_SETTINGS_ENV_VAR] = str(settings_path)
 
     # The dual-output + input-file flags wire qwen to the bridge; any user
     # ``terminal_launch_args`` (e.g. ``-m <model>``) precede them. Approval stays

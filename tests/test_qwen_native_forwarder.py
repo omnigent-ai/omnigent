@@ -785,8 +785,42 @@ async def test_post_external_session_status_shape() -> None:
     _, body = client.posts[0]
     assert body == {
         "type": "external_session_status",
-        "data": {"status": "idle", "response_id": "qwen:r1", "output": "answer"},
+        "data": {
+            "status": "idle",
+            "response_id": "qwen:r1",
+            "turn_completed": True,
+            "output": "answer",
+        },
     }
+
+
+async def test_thinking_only_turn_end_confirms_an_empty_output(tmp_path: Path) -> None:
+    """The server backfills an unconfirmed idle edge from the store's last line.
+
+    A turn that ends on thinking alone must say so, or the parent still sees an
+    earlier assistant line as this turn's result.
+    """
+    events = tmp_path / "out.ndjson"
+    events.write_bytes(
+        _ev_bytes(_asst_ev("a1", [{"type": "text", "text": "Now hook it into X:"}]))
+        + _ev_bytes(
+            _asst_ev("a2", [{"type": "tool_use", "id": "t1", "name": "shell"}], "tool_use")
+        )
+        + _ev_bytes(_message_stop_ev("stop-tool"))
+        + _ev_bytes(_asst_ev("a3", [{"type": "thinking", "thinking": "Wait for the gate."}]))
+        + _ev_bytes(_message_stop_ev("stop-final"))
+    )
+    actions, _, _, _ = _read_new_forward_events(events, 0, set(), _AGENT, "")
+    client = _RecordingClient()
+
+    await fwd._post_external_session_status(  # type: ignore[arg-type]
+        client, session_id="conv_1", terminal=actions[-1]
+    )
+
+    _, body = client.posts[0]
+    assert body["data"]["status"] == "idle"
+    assert body["data"]["turn_completed"] is True
+    assert body["data"]["output"] == ""
 
 
 async def test_partial_batch_failure_retries_only_terminal_with_buffered_output(

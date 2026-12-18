@@ -40,7 +40,7 @@ import time
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from omnigent._platform import stable_user_id
 from omnigent.util.json_types import JsonObject as _JsonObject
@@ -586,25 +586,42 @@ def qwen_system_settings_path(bridge_dir: Path) -> Path:
     return bridge_dir / _QWEN_SETTINGS_FILE
 
 
-def write_qwen_system_settings(bridge_dir: Path, *, context_window: int) -> Path:
+def write_qwen_system_settings(
+    bridge_dir: Path, *, context_window: int, inherited_path: str | None
+) -> Path:
     """Write a Qwen Code system-settings file conveying the agent's context window.
 
     Qwen Code reads ``model.generationConfig.contextWindowSize`` from its merged
-    settings and falls back to the model's own ``tokenLimit`` when it is unset.
-    Omnigent writes the configured window into the *System* scope (highest merge
-    precedence) and points qwen at it with ``QWEN_CODE_SYSTEM_SETTINGS_PATH``, so
-    the configured value wins over the default without touching the user's
-    ``~/.qwen`` auth/settings or dropping a file in the workspace. The file lives
-    in the bridge dir, like the ``--mcp-config`` file.
+    settings. The *System* scope wins that merge, and ``QWEN_CODE_SYSTEM_SETTINGS_PATH``
+    selects it. A deployment may already own that file (CI uses it for its model
+    providers), so the window is merged into a copy of the inherited settings
+    rather than replacing them. The copy lives in the owner-only bridge dir.
 
     :param context_window: Positive context-window size in tokens.
+    :param inherited_path: The ``QWEN_CODE_SYSTEM_SETTINGS_PATH`` the launch would
+        otherwise inherit, or ``None``.
     :returns: Path to the written settings file.
+    :raises RuntimeError: If the bridge dir fails owner-only validation.
+    :raises OSError: If the inherited settings file cannot be read.
+    :raises ValueError: If the inherited settings are not a JSON object.
     """
-    _ensure_dir(bridge_dir)
+    _ensure_secure_bridge_dir(bridge_dir)
+    settings: dict[str, Any] = {}
+    if inherited_path:
+        loaded = json.loads(Path(inherited_path).read_text(encoding="utf-8"))
+        if not isinstance(loaded, dict):
+            raise ValueError(f"{inherited_path} is not a JSON object")
+        settings = loaded
+    model = settings.get("model")
+    model = dict(model) if isinstance(model, dict) else {}
+    generation = model.get("generationConfig")
+    generation = dict(generation) if isinstance(generation, dict) else {}
+    generation["contextWindowSize"] = int(context_window)
+    model["generationConfig"] = generation
+    settings = {**settings, "model": model}
     path = qwen_system_settings_path(bridge_dir)
-    payload = {"model": {"generationConfig": {"contextWindowSize": int(context_window)}}}
     tmp = path.with_name(f"{_QWEN_SETTINGS_FILE}.{secrets.token_hex(8)}.tmp")
-    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp.write_text(json.dumps(settings, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     os.replace(tmp, path)
     return path
 

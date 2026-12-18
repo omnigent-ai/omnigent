@@ -424,12 +424,20 @@ async def _post_conversation_item(
 async def _post_external_session_status(
     client: httpx.AsyncClient, *, session_id: str, terminal: _TerminalStatus
 ) -> None:
-    """POST one authoritative qwen terminal edge."""
+    """POST one authoritative qwen terminal edge.
+
+    Qwen's turn-end records are confirmed completions, so an idle edge sends its
+    own output (empty for a thinking-only turn) instead of letting the server
+    backfill an earlier assistant line from the store.
+    """
     data: dict[str, object] = {
         "status": terminal.status,
         "response_id": terminal.response_id,
     }
-    if terminal.output is not None:
+    if terminal.status == "idle":
+        data["turn_completed"] = True
+        data["output"] = terminal.output or ""
+    elif terminal.output is not None:
         data["output"] = terminal.output
     resp = await client.post(
         f"/v1/sessions/{session_id}/events",
