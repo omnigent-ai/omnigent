@@ -594,7 +594,7 @@ def rest_create_session(
     :param terminal_launch_args: Pass-through CLI args, e.g. :func:`bypass_args`.
     :returns: The new session id.
     """
-    agents = httpx.get(f"{base_url}/v1/agents", timeout=30)
+    agents = httpx.get(f"{base_url}/v1/agents", params={"limit": 100}, timeout=30)
     agents.raise_for_status()
     agent_id = next((a["id"] for a in agents.json()["data"] if a["name"] == agent_name), None)
     assert agent_id is not None, f"{agent_name!r} is not registered on the rig server"
