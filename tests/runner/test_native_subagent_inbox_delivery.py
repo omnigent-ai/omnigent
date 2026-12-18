@@ -24,6 +24,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
+from omnigent.harnesses.codex_native.side_chat import SIDE_CHAT_DISPLAY_NAME
 from omnigent.runner import app as runner_app
 from omnigent.runner import create_runner_app, subagent_work
 from omnigent.spec.types import AgentSpec, ExecutorSpec
@@ -308,19 +309,32 @@ async def _post_native_idle(
     return resp.status_code, items
 
 
+_PARENT_WAKE_CASES = [
+    ("codex-native", None, None, False, True),
+    ("codex-native", "codex-native-ui", None, False, True),
+    ("codex-native", "codex-native-ui", "running", False, True),
+    ("codex-native", "codex-native-ui-subagent", None, False, True),
+    ("codex-native", "codex-native-ui-subagent", "delivering", False, False),
+    ("codex-native", "codex-native-ui-subagent", "running", False, False),
+    ("codex-native", "codex-native-ui-subagent", "waiting", False, False),
+    ("codex-native", "codex-native-ui-subagent", None, True, False),
+    ("claude-native", None, None, False, True),
+    ("claude-native", "codex-native-ui", None, False, True),
+    ("claude-native", "codex-native-ui-subagent", None, False, True),
+    ("antigravity-native", "antigravity-native-ui", None, False, True),
+    ("antigravity-native", "antigravity-native-ui-subagent", None, False, False),
+]
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("origin", ["dispatch", "snapshot", "init-envelope", "restart"])
 @pytest.mark.parametrize(
-    ("parent_harness", "wrapper", "expects_wake"),
+    ("origin", "parent_harness", "wrapper", "parent_turn", "side_chat", "expects_wake"),
     [
-        ("codex-native", None, True),
-        ("codex-native", "codex-native-ui", True),
-        ("codex-native", "codex-native-ui-subagent", False),
-        ("claude-native", None, True),
-        ("claude-native", "codex-native-ui", True),
-        ("claude-native", "codex-native-ui-subagent", False),
-        ("antigravity-native", "antigravity-native-ui", True),
-        ("antigravity-native", "antigravity-native-ui-subagent", False),
+        (origin, *case)
+        for origin in ("dispatch", "snapshot", "init-envelope", "restart")
+        for case in _PARENT_WAKE_CASES
+        # Restart recovery delivers while the parent registers, before it reports a turn.
+        if origin != "restart" or case[2] is None
     ],
 )
 async def test_parent_wake_follows_child_ownership(
@@ -329,13 +343,21 @@ async def test_parent_wake_follows_child_ownership(
     parent_harness: str,
     origin: str,
     wrapper: str | None,
+    parent_turn: str | None,
+    side_chat: bool,
     expects_wake: bool,
 ) -> None:
-    """Completion wakes follow child ownership across each registration path."""
+    """Completion wakes follow child ownership and the parent's turn across each registration path.
+
+    Codex adds a Codex-owned child's result to a running parent turn but starts no
+    turn for an idle parent, so only the idle parent needs the inbox wake.
+    """
     monkeypatch.setattr(runner_app, "_launch_native_terminal", AsyncMock(return_value=True))
     labels = {subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY: DISPATCH_ID}
     if wrapper is not None:
         labels[WRAPPER_LABEL_KEY] = wrapper
+    if side_chat:
+        labels["omnigent.codex_native.agent_nickname"] = SIDE_CHAT_DISPLAY_NAME
     child_body = _child_snapshot(sub_agent_name="reviewer", parent_session_id=PARENT_SESSION_ID)
     child_body["labels"] = labels
 
@@ -421,7 +443,16 @@ async def test_parent_wake_follows_child_ownership(
                 agent="reviewer",
                 title="review",
                 wrapper_label=wrapper,
+                side_chat=side_chat,
             )
+        if parent_turn == "delivering":
+            app.state.active_turns[PARENT_SESSION_ID] = None
+        elif parent_turn is not None:
+            response = await client.post(
+                f"/v1/sessions/{PARENT_SESSION_ID}/events",
+                json={"type": "external_session_status", "data": {"status": parent_turn}},
+            )
+            assert response.status_code == 204, response.text
         # The duplicate idle must not deliver or wake a second time.
         for _ in range(2):
             response = await client.post(
@@ -434,6 +465,7 @@ async def test_parent_wake_follows_child_ownership(
             assert response.status_code == 204, response.text
         # Yield to the scheduled wake POST, which completes against the in-memory client.
         await asyncio.sleep(0)
+        app.state.active_turns.pop(PARENT_SESSION_ID, None)
 
     entry = subagent_work.get_subagent_work(CHILD_SESSION_ID)
     assert entry is not None
@@ -1264,6 +1296,7 @@ def _wake_candidate(
     wrapper_label: str | None,
     completed_at: float | None,
     status: str = "completed",
+    side_chat: bool = False,
 ) -> subagent_work._SubagentWorkEntry:
     return subagent_work._SubagentWorkEntry(
         parent_session_id=PARENT_SESSION_ID,
@@ -1272,22 +1305,24 @@ def _wake_candidate(
         agent="reviewer",
         title="review",
         wrapper_label=wrapper_label,
+        side_chat=side_chat,
         completed_at=completed_at,
         status=status,
     )
 
 
 @pytest.mark.parametrize(
-    ("wrapper", "status", "expects_wake"),
+    ("wrapper", "status", "parent_turn_active", "expects_wake"),
     [
-        ("codex-native-ui-subagent", "completed", False),
-        ("antigravity-native-ui-subagent", "completed", False),
-        ("antigravity-native-ui-subagent", "failed", True),
-        ("antigravity-native-ui-subagent", "cancelled", True),
+        ("codex-native-ui-subagent", "completed", False, True),
+        ("codex-native-ui-subagent", "completed", True, False),
+        ("antigravity-native-ui-subagent", "completed", False, False),
+        ("antigravity-native-ui-subagent", "failed", False, True),
+        ("antigravity-native-ui-subagent", "cancelled", False, True),
     ],
 )
 def test_stranded_wake_rescue_follows_native_child_outcome(
-    wrapper: str, status: str, expects_wake: bool
+    wrapper: str, status: str, parent_turn_active: bool, expects_wake: bool
 ) -> None:
     """A native completion must not shadow an independent child's stranded wake."""
     independent = _wake_candidate(
@@ -1297,20 +1332,38 @@ def test_stranded_wake_rescue_follows_native_child_outcome(
         "conv_native", wrapper_label=wrapper, status=status, completed_at=200.0
     )
 
-    picked = subagent_work.latest_wake_eligible_subagent_work([independent, native_child])
+    picked = subagent_work.latest_wake_eligible_subagent_work(
+        [independent, native_child], parent_turn_active=parent_turn_active
+    )
 
     assert picked is (native_child if expects_wake else independent)
 
 
-def test_stranded_wake_rescue_has_nothing_for_a_codex_only_parent() -> None:
-    """A parent whose only entries are Codex-owned threads owes no inbox wake."""
+@pytest.mark.parametrize(
+    ("side_chat", "parent_turn_active"), [(True, False), (True, True), (False, True)]
+)
+def test_stranded_wake_rescue_skips_side_chats_and_running_codex_parents(
+    side_chat: bool, parent_turn_active: bool
+) -> None:
+    """Side chats, and Codex-owned results for a running parent turn, owe no inbox wake."""
     entries = [
         _wake_candidate(
-            "conv_thread_a", wrapper_label="codex-native-ui-subagent", completed_at=100.0
+            "conv_thread_a",
+            wrapper_label="codex-native-ui-subagent",
+            completed_at=100.0,
+            side_chat=side_chat,
         ),
         _wake_candidate(
-            "conv_thread_b", wrapper_label="codex-native-ui-subagent", completed_at=200.0
+            "conv_thread_b",
+            wrapper_label="codex-native-ui-subagent",
+            completed_at=200.0,
+            side_chat=side_chat,
         ),
     ]
 
-    assert subagent_work.latest_wake_eligible_subagent_work(entries) is None
+    assert (
+        subagent_work.latest_wake_eligible_subagent_work(
+            entries, parent_turn_active=parent_turn_active
+        )
+        is None
+    )
