@@ -8695,6 +8695,7 @@ async def _forward_native_terminal_message(
     factory_capped_input: bool = False,
     name_sender: bool = False,
     sender: str | None = None,
+    sender_context_enabled: bool | None = None,
 ) -> str | None:
     """
     Forward one Omnigent web-chat message to the native terminal harness.
@@ -8721,8 +8722,10 @@ async def _forward_native_terminal_message(
     :param input_delivery: Queued input identifiers and original enqueue time.
     :param agent_revision: Effective spec revision used to invalidate runner caches.
     :param native_shell_authorized: Owner authorization for this shell delivery.
-    :param name_sender: Add the sender beside the typed text, for Claude Code only.
+    :param name_sender: Add the sender beside the typed text for a supported native harness.
     :param sender: Stored author of the message, e.g. ``"alice@example.com"``.
+    :param sender_context_enabled: Trusted Codex sender-context gate, or ``None`` for
+        another native harness.
     :returns: The original delivery attempt when the runner acknowledges a duplicate.
     :raises HTTPException: 502 when the runner or harness rejects
         the injection request.
@@ -8737,11 +8740,19 @@ async def _forward_native_terminal_message(
     )
     if factory_capped_input:
         event["factory_capped_input"] = True
-    if name_sender and isinstance(event.get("content"), list):
-        from omnigent.server.message_sender import claude_native_content_with_sender
+    if (name_sender or sender_context_enabled is not None) and isinstance(
+        event.get("content"), list
+    ):
+        from omnigent.server.message_sender import runner_message_content
 
-        # Claude Code types the content as sent; the sender rides beside it for one turn.
-        event["content"] = claude_native_content_with_sender(event["content"], sender)
+        # The native CLI gets the typed content unchanged and one framework-owned notice.
+        event["content"] = runner_message_content(
+            event["content"],
+            sender,
+            harness,
+            sender_context_enabled=sender_context_enabled,
+            include_sender_notice=name_sender,
+        )
     log_input_event(
         _logger,
         "native_input_forward_started",
@@ -10762,9 +10773,19 @@ async def _dispatch_session_event_to_runner_impl(
                 ),
                 input_delivery=input_delivery,
                 agent_revision=agent_revision,
-                # Native sender handling stays on its existing prompt-hook path.
-                name_sender=sender_context and native_harness == "claude-native",
-                sender=created_by,
+                # Supported native harnesses bind the notice to their prompt hook.
+                name_sender=sender_context
+                and (
+                    native_harness == "claude-native"
+                    or (native_harness == "codex-native" and notice_sender is not None)
+                ),
+                sender=notice_sender if native_harness == "codex-native" else created_by,
+                sender_context_enabled=(
+                    True
+                    if native_harness == "codex-native"
+                    and (sender_context if sdk_sender_context is None else sdk_sender_context)
+                    else None
+                ),
                 native_shell_authorized=native_shell_authorized,
                 factory_capped_input=(
                     startup_input is not None

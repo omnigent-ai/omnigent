@@ -8,7 +8,11 @@ from typing import Any
 from omnigent.entities import Conversation
 from omnigent.factory.mentions import person_display_name
 from omnigent.harness_aliases import canonicalize_harness
-from omnigent.inner.native_attachments import framework_text_notice_block
+from omnigent.inner.native_attachments import (
+    SENDER_CONTEXT_METADATA_KEY,
+    framework_notice_block,
+    framework_text_notice_block,
+)
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.runtime.prompt import names_sender, sender_context_enabled, sender_notice
 from omnigent.server.routes._auth_helpers import attribution_user
@@ -17,7 +21,7 @@ from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 # Harnesses whose executors read framework notices: OpenAI Agents as system
 # context, the Claude SDK and Claude Code through their prompt-hook context.
 # Others would drop the block or reject it, so they get the message as typed.
-_NOTICE_HARNESSES = frozenset({"openai-agents", "claude-sdk", "claude-native"})
+_NOTICE_HARNESSES = frozenset({"openai-agents", "claude-sdk", "claude-native", "codex-native"})
 
 
 def _notice_harness(harness: str | None) -> str | None:
@@ -79,6 +83,16 @@ def _is_harness_command(content: list[dict[str, Any]], harness: str | None) -> b
             or text.startswith("!")
             or is_passthrough_slash_command(text)
         )
+    if harness == "codex-native":
+        from omnigent.harnesses.codex_native.shell_input import shell_command_from_content
+        from omnigent.harnesses.codex_native.side_chat import is_side_chat_command
+        from omnigent.inner.codex_goal_command import goal_objective_from_content
+
+        return (
+            is_side_chat_command(text)
+            or shell_command_from_content(content) is not None
+            or goal_objective_from_content(content) is not None
+        )
     return False
 
 
@@ -94,7 +108,12 @@ def claude_native_content_with_sender(
 
 
 def runner_message_content(
-    content: list[dict[str, Any]], sender: str | None, harness: str | None
+    content: list[dict[str, Any]],
+    sender: str | None,
+    harness: str | None,
+    *,
+    sender_context_enabled: bool | None = None,
+    include_sender_notice: bool = True,
 ) -> list[dict[str, Any]]:
     """Name the sender beside the message for the harness that runs it.
 
@@ -103,13 +122,16 @@ def runner_message_content(
     and harness commands get the message exactly as typed.
     """
     harness = _notice_harness(harness)
-    if (
-        harness not in _NOTICE_HARNESSES
-        or not names_sender(content, sender)
-        or _is_harness_command(content, harness)
-    ):
+    if harness not in _NOTICE_HARNESSES or _is_harness_command(content, harness):
         return content
-    return [*content, framework_text_notice_block(sender_notice(sender))]
+    result = list(content)
+    if sender_context_enabled is not None:
+        result.append(
+            framework_notice_block({SENDER_CONTEXT_METADATA_KEY: sender_context_enabled})
+        )
+    if include_sender_notice and names_sender(content, sender):
+        result.append(framework_text_notice_block(sender_notice(sender)))
+    return result
 
 
 async def session_sender_context(app: Any, conversation: Any) -> bool:

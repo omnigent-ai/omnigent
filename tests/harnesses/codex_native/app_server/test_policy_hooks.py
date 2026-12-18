@@ -18,6 +18,9 @@ from omnigent.harnesses.codex_native.app_server import (
     trust_native_policy_hooks,
 )
 from omnigent.harnesses.codex_native.hook import _EVALUATE_POLICY_TIMEOUT_S
+from omnigent.harnesses.codex_native.sender_context import (
+    CODEX_SENDER_CONTEXT_PROTOCOL_FILE,
+)
 from tests.harnesses.codex_native.app_server._support import (
     _CWD,
     _OUR_COMMAND,
@@ -364,6 +367,7 @@ async def test_old_codex_skips_policy_hook_and_records_reason(
     try:
         # Hook was NOT registered: codex < 0.129 can never trust it.
         assert not (codex_home / "hooks.json").exists()
+        assert not (bridge_dir / CODEX_SENDER_CONTEXT_PROTOCOL_FILE).exists()
         # Reason is recorded so the caller can surface a web-UI notice.
         assert server.policy_hook_disabled_reason is not None
         assert "0.128.0" in server.policy_hook_disabled_reason
@@ -395,7 +399,9 @@ async def test_supported_codex_registers_hook_and_enforces(
     await server.start()
     try:
         # Hook registered for a supported codex.
-        assert (codex_home / "hooks.json").exists()
+        hooks = (codex_home / "hooks.json").read_text()
+        assert "submit-context" in hooks
+        assert (bridge_dir / CODEX_SENDER_CONTEXT_PROTOCOL_FILE).exists()
         # None == enforcement active (no degrade reason).
         assert server.policy_hook_disabled_reason is None
     finally:
@@ -425,7 +431,9 @@ async def test_unknown_codex_version_treated_as_supported(
     server = _test_app_server(tmp_path, codex_home, bridge_dir, workspace)
     await server.start()
     try:
-        assert (codex_home / "hooks.json").exists()
+        hooks = (codex_home / "hooks.json").read_text()
+        assert "submit-context" not in hooks
+        assert not (bridge_dir / CODEX_SENDER_CONTEXT_PROTOCOL_FILE).exists()
         assert server.policy_hook_disabled_reason is None
     finally:
         await server.close()

@@ -406,11 +406,14 @@ def side_chat_question_from_content(content: object) -> str | None:
     :raises OmnigentError: A ``/side`` command includes unsupported attachments.
     """
     question = side_chat_question_from_text(side_chat_text_from_content(content).lstrip())
+    from omnigent.inner.native_attachments import FRAMEWORK_NOTICE_BLOCK_TYPE
+
     if (
         question is not None
         and isinstance(content, list)
         and any(
-            not isinstance(block, dict) or block.get("type") not in {"text", "input_text"}
+            not isinstance(block, dict)
+            or block.get("type") not in {"text", "input_text", FRAMEWORK_NOTICE_BLOCK_TYPE}
             for block in content
         )
     ):

@@ -264,9 +264,16 @@ def build_codex_native_spawn_env(
         harness executor.
     """
     resolved_bridge_id = bridge_id or conversation_id
+    from omnigent.harnesses.codex_native.sender_context import (
+        CODEX_SENDER_CONTEXT_KEY_ENV_VAR,
+        sender_context_key_for_runner,
+    )
+
+    bridge_dir = bridge_dir_for_bridge_id(resolved_bridge_id)
     return {
-        CODEX_NATIVE_BRIDGE_DIR_ENV_VAR: str(bridge_dir_for_bridge_id(resolved_bridge_id)),
+        CODEX_NATIVE_BRIDGE_DIR_ENV_VAR: str(bridge_dir),
         CODEX_NATIVE_REQUEST_SESSION_ID_ENV_VAR: conversation_id,
+        CODEX_SENDER_CONTEXT_KEY_ENV_VAR: sender_context_key_for_runner(bridge_dir),
     }
 
 

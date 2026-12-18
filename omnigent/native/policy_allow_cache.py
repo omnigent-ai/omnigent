@@ -148,6 +148,12 @@ def generation(bridge_dir: Path) -> str | None:
     return current
 
 
+def allow_window_open(bridge_dir: Path) -> bool:
+    """Report whether the shell guard would skip prompt policy evaluation now."""
+    allow_until, _generation, _mutations = _read_state(bridge_dir)
+    return not _revoked(bridge_dir) and allow_until > int(time.time())
+
+
 def record(
     bridge_dir: Path,
     generation_before: str | None,

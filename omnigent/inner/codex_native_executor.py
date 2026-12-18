@@ -61,6 +61,18 @@ from omnigent.harnesses.codex_native.bridge import (
     reconcile_shell_command_state,
     record_acknowledged_turn_id,
 )
+from omnigent.harnesses.codex_native.sender_context import (
+    CODEX_SENDER_CONTEXT_KEY_ENV_VAR,
+    SenderContextUnavailable,
+    disable_sender_context,
+    sender_context_sentinel_needed,
+)
+from omnigent.harnesses.codex_native.sender_context import (
+    add_record as add_sender_context_record,
+)
+from omnigent.harnesses.codex_native.sender_context import (
+    remove_record as remove_sender_context_record,
+)
 from omnigent.harnesses.codex_native.shell_input import (
     native_shell_command_is_authorized,
 )
@@ -87,6 +99,7 @@ from omnigent.inner.executor import (
 )
 from omnigent.inner.native_attachments import (
     FRAMEWORK_NOTICE_BLOCK_TYPE,
+    SENDER_CONTEXT_METADATA_KEY,
     attachment_reference_line,
     codex_resize_metadata_path,
     materialize_attachment,
@@ -615,6 +628,76 @@ async def _native_delivery_request_once(
     return response
 
 
+async def _native_delivery_with_sender_context(
+    client: CodexAppServerClient,
+    method: Literal["thread/shellCommand", "turn/start", "turn/steer"],
+    params: dict[str, object],
+    state: CodexNativeBridgeState,
+    *,
+    bridge_dir: Path,
+    input_items: list[dict[str, object]],
+    sender_context: str | None,
+) -> CodexMessage | None:
+    """Deliver one prompt while exposing only a correlated, signed sender notice."""
+    record_id: str | None = None
+    signing_key = os.environ.get(CODEX_SENDER_CONTEXT_KEY_ENV_VAR, "")
+    needs_record = sender_context is not None or (
+        bool(signing_key) and await asyncio.to_thread(sender_context_sentinel_needed, bridge_dir)
+    )
+    if signing_key and needs_record:
+        try:
+            record_id = await asyncio.to_thread(
+                add_sender_context_record,
+                bridge_dir,
+                thread_id=state.thread_id,
+                turn_id=state.active_turn_id,
+                input_items=input_items,
+                sender=sender_context or "",
+                signing_key=signing_key,
+            )
+        except (OSError, SenderContextUnavailable):
+            # Never submit while an older matching record could still be consumed.
+            # If the poison marker cannot be persisted, delivery must fail closed.
+            try:
+                await asyncio.to_thread(disable_sender_context, bridge_dir)
+            except OSError as exc:
+                raise _CodexNativeInputUndelivered(
+                    CodexStartupFailure(
+                        message="Codex sender proof could not be disabled before delivery.",
+                        code="codex_sender_context_unavailable",
+                        title="Message not delivered",
+                        remediation="Send the message again.",
+                    ),
+                    preserve_session=True,
+                ) from exc
+            if sender_context:
+                _logger.warning(
+                    "Codex sender context omitted because its proof could not be established",
+                    exc_info=True,
+                )
+    try:
+        return await _native_delivery_request(
+            client,
+            method,
+            params,
+            state,
+            bridge_dir=bridge_dir,
+        )
+    except BaseException:
+        if record_id is not None:
+            try:
+                await asyncio.to_thread(remove_sender_context_record, bridge_dir, record_id)
+            except (OSError, SenderContextUnavailable):
+                try:
+                    await asyncio.to_thread(disable_sender_context, bridge_dir)
+                except OSError:
+                    _logger.warning(
+                        "Codex sender proof cleanup and poison writes both failed",
+                        exc_info=True,
+                    )
+        raise
+
+
 async def _start_codex_turn(
     client: CodexAppServerClient,
     *,
@@ -622,6 +705,7 @@ async def _start_codex_turn(
     state: CodexNativeBridgeState,
     input_items: list[dict[str, object]],
     settings_overrides: Mapping[str, object],
+    sender_context: str | None = None,
 ) -> NativeTurnAcceptance | None:
     """Apply optional settings and start one Codex turn on an idle thread."""
     settings_overrides = dict(settings_overrides)
@@ -678,7 +762,9 @@ async def _start_codex_turn(
     acknowledged = asyncio.Event()
     _TURN_STARTS_IN_FLIGHT[bridge_dir] = acknowledged
     try:
-        turn_id = await _request_codex_turn_start(client, bridge_dir, state, input_items)
+        turn_id = await _request_codex_turn_start(
+            client, bridge_dir, state, input_items, sender_context=sender_context
+        )
     finally:
         acknowledged.set()
         if _TURN_STARTS_IN_FLIGHT.get(bridge_dir) is acknowledged:
@@ -697,6 +783,8 @@ async def _request_codex_turn_start(
     bridge_dir: Path,
     state: CodexNativeBridgeState,
     input_items: list[dict[str, object]],
+    *,
+    sender_context: str | None = None,
 ) -> str | None:
     """
     Send ``turn/start`` and record the turn id Codex acknowledges.
@@ -707,7 +795,7 @@ async def _request_codex_turn_start(
     :param input_items: Codex input items, e.g. ``[{"type": "text", "text": "hi"}]``.
     :returns: The acknowledged turn id, e.g. ``"turn_123"``, or ``None`` without one.
     """
-    response = await _native_delivery_request(
+    response = await _native_delivery_with_sender_context(
         client,
         "turn/start",
         {
@@ -722,6 +810,8 @@ async def _request_codex_turn_start(
         },
         state,
         bridge_dir=bridge_dir,
+        input_items=input_items,
+        sender_context=sender_context,
     )
     result = _json_object(response.get("result")) if response is not None else None
     turn = _json_object(result.get("turn")) if result is not None else None
@@ -744,10 +834,11 @@ async def _steer_codex_turn(
     bridge_dir: Path,
     state: CodexNativeBridgeState,
     input_items: list[dict[str, object]],
+    sender_context: str | None = None,
 ) -> NativeTurnAcceptance | None:
     """Steer one bridge-recorded active Codex turn."""
     assert state.active_turn_id is not None
-    response = await _native_delivery_request(
+    response = await _native_delivery_with_sender_context(
         client,
         "turn/steer",
         {
@@ -757,6 +848,8 @@ async def _steer_codex_turn(
         },
         state,
         bridge_dir=bridge_dir,
+        input_items=input_items,
+        sender_context=sender_context,
     )
     result = _json_object(response.get("result")) if response is not None else None
     turn_id = result.get("turnId") if result is not None else None
@@ -928,6 +1021,7 @@ async def _inject_codex_turn(
     state: CodexNativeBridgeState,
     input_items: list[dict[str, object]],
     settings_overrides: Mapping[str, object],
+    sender_context: str | None = None,
 ) -> NativeTurnAcceptance | None:
     """Retain input while a standalone shell or explicitly refused compaction settles."""
     state = await _wait_for_shell_completion(client, bridge_dir, state)
@@ -938,6 +1032,7 @@ async def _inject_codex_turn(
             state=state,
             input_items=input_items,
             settings_overrides=settings_overrides,
+            sender_context=sender_context,
         )
     except CodexAppServerResponseError as error:
         if state.active_turn_id is None or not is_compaction_steer_refusal(error):
@@ -950,6 +1045,7 @@ async def _inject_codex_turn(
             state=recovered_state,
             input_items=input_items,
             settings_overrides=settings_overrides,
+            sender_context=sender_context,
         )
     except (CodexAppServerResponseError, _CodexNativeInputUndelivered):
         raise
@@ -1015,6 +1111,7 @@ async def _inject_codex_turn_once(
     state: CodexNativeBridgeState,
     input_items: list[dict[str, object]],
     settings_overrides: Mapping[str, object],
+    sender_context: str | None = None,
 ) -> NativeTurnAcceptance | None:
     """Steer an active turn or start one, recovering one proven stale steer."""
     if state.active_turn_id is None:
@@ -1024,6 +1121,7 @@ async def _inject_codex_turn_once(
             state=state,
             input_items=input_items,
             settings_overrides=settings_overrides,
+            sender_context=sender_context,
         )
 
     expected_turn_id = state.active_turn_id
@@ -1033,6 +1131,7 @@ async def _inject_codex_turn_once(
             bridge_dir=bridge_dir,
             state=state,
             input_items=input_items,
+            sender_context=sender_context,
         )
     except CodexAppServerResponseError as error:
         if not is_stale_active_turn_error(error):
@@ -1055,6 +1154,7 @@ async def _inject_codex_turn_once(
             bridge_dir=bridge_dir,
             state=recovered_state,
             input_items=input_items,
+            sender_context=sender_context,
         )
     _logger.info("Codex native reconciled completed stale turn: turn_id=%s", expected_turn_id)
     return await _start_codex_turn(
@@ -1063,6 +1163,7 @@ async def _inject_codex_turn_once(
         state=recovered_state,
         input_items=input_items,
         settings_overrides=settings_overrides,
+        sender_context=sender_context,
     )
 
 
@@ -1115,6 +1216,7 @@ class CodexNativeExecutor(Executor):
             # Keep goal setup in run_turn so a refused live message cannot replay it.
             return False
         input_items = _content_to_input_items(content, self._bridge_dir)
+        sender_context = _written_framework_context(content)
         if not input_items:
             return False
         # Serialized against run_turn so the read-decide-RPC-write below
@@ -1144,6 +1246,7 @@ class CodexNativeExecutor(Executor):
                         state=state,
                         input_items=input_items,
                         settings_overrides={},
+                        sender_context=sender_context,
                     )
             except Exception as exc:
                 ambiguous = isinstance(exc, InjectionDeliveryAmbiguous)
@@ -1281,6 +1384,7 @@ class CodexNativeExecutor(Executor):
         del tools, system_prompt
         settings_overrides = _model_effort_overrides(config)
         latest_user_content = _latest_user_content(messages)
+        sender_context = _written_framework_context(latest_user_content)
         try:
             side_question = side_chat.side_chat_question_from_content(latest_user_content)
         except OmnigentError as exc:
@@ -1487,6 +1591,7 @@ class CodexNativeExecutor(Executor):
                                 state=state,
                                 input_items=input_items,
                                 settings_overrides=settings_overrides,
+                                sender_context=sender_context,
                             )
                     except Exception as exc:
                         settings_update_failed = isinstance(exc, _CodexNativeSettingsUpdateFailed)
@@ -1685,6 +1790,29 @@ def _latest_user_content(messages: list[Message]) -> object:
         if message.get("role") == "user":
             return message.get("content")
     return None
+
+
+def _written_framework_context(content: object) -> str | None:
+    """Return trusted sender context, or ``None`` when its project gate is off."""
+    if not isinstance(content, list):
+        return None
+    enabled = any(
+        isinstance(block, dict)
+        and block.get("type") == FRAMEWORK_NOTICE_BLOCK_TYPE
+        and isinstance((metadata := block.get("source_metadata")), dict)
+        and metadata.get(SENDER_CONTEXT_METADATA_KEY) is True
+        for block in content
+    )
+    if not enabled:
+        return None
+    return "\n\n".join(
+        context
+        for block in content
+        if isinstance(block, dict)
+        and block.get("type") == FRAMEWORK_NOTICE_BLOCK_TYPE
+        and isinstance((context := block.get("context")), str)
+        and context
+    )
 
 
 def _content_to_input_items(content: object, bridge_dir: Path) -> list[dict[str, object]]:

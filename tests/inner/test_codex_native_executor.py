@@ -35,6 +35,14 @@ from omnigent.harnesses.codex_native.bridge import (
     write_bridge_startup_timeout,
     write_bridge_state,
 )
+from omnigent.harnesses.codex_native.sender_context import (
+    CODEX_SENDER_CONTEXT_KEY_ENV_VAR,
+    SenderContextUnavailable,
+    add_record,
+    configure_protocol,
+    sender_context_public_key,
+    take_context,
+)
 from omnigent.harnesses.codex_native.shell_input import native_shell_authorization
 from omnigent.inner.codex_native_executor import CodexNativeExecutor
 from omnigent.inner.executor import (
@@ -46,7 +54,12 @@ from omnigent.inner.executor import (
     TextChunk,
     TurnComplete,
 )
-from omnigent.inner.native_attachments import attachment_cache_dir
+from omnigent.inner.native_attachments import (
+    SENDER_CONTEXT_METADATA_KEY,
+    attachment_cache_dir,
+    framework_notice_block,
+    framework_text_notice_block,
+)
 from omnigent.native.input_diagnostics import input_delivery_scope
 
 # A 1x1 transparent PNG, base64-encoded — a real decodable image small
@@ -56,6 +69,307 @@ _PNG_B64 = (
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC"
 )
 _PNG_DATA_URI = f"data:image/png;base64,{_PNG_B64}"
+
+
+@pytest.mark.parametrize("active_turn_id", [None, "turn-active"], ids=["start", "steer"])
+async def test_sender_context_is_carried_separately_on_start_and_steer(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, active_turn_id: str | None
+) -> None:
+    _FakeCodexNativeClient.requests = []
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.app_server.CodexAppServerClient",
+        _FakeCodexNativeClient,
+    )
+    monkeypatch.setenv(CODEX_SENDER_CONTEXT_KEY_ENV_VAR, "runner-secret")
+    captured: list[dict[str, object]] = []
+
+    def add_record(_path: Path, **kwargs: object) -> str:
+        captured.append(kwargs)
+        return "record-1"
+
+    monkeypatch.setattr(codex_native_executor, "add_sender_context_record", add_record)
+    _start_state(tmp_path)
+    state = read_bridge_state(tmp_path)
+    assert state is not None
+    if active_turn_id is not None:
+        write_bridge_state(tmp_path, replace(state, active_turn_id=active_turn_id))
+    content = [
+        {"type": "input_text", "text": "hello"},
+        framework_notice_block({SENDER_CONTEXT_METADATA_KEY: True}),
+        framework_text_notice_block("Message sender: Alice"),
+    ]
+    executor = CodexNativeExecutor(bridge_dir=tmp_path)
+
+    if active_turn_id is None:
+        events = [
+            event
+            async for event in executor.run_turn([{"role": "user", "content": content}], [], "")
+        ]
+        assert [type(event) for event in events] == [TurnComplete]
+    else:
+        assert await executor.enqueue_session_message("main", content) is True
+
+    assert len(captured) == 1
+    assert captured[0]["thread_id"] == "thread_123"
+    assert captured[0]["turn_id"] == active_turn_id
+    assert captured[0]["input_items"] == [{"type": "text", "text": "hello"}]
+    assert captured[0]["sender"] == "Message sender: Alice"
+
+
+async def test_side_command_never_queues_parent_sender_context(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _FakeCodexNativeClient.requests = []
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.app_server.CodexAppServerClient",
+        _FakeCodexNativeClient,
+    )
+    monkeypatch.setattr(
+        codex_native_executor,
+        "add_sender_context_record",
+        lambda *_args, **_kwargs: pytest.fail("/side must not bind parent sender context"),
+    )
+    monkeypatch.setenv(CODEX_SENDER_CONTEXT_KEY_ENV_VAR, "runner-secret")
+    _start_state(tmp_path)
+    content = [
+        {"type": "input_text", "text": "/side inspect this"},
+        framework_text_notice_block("Message sender: Alice"),
+    ]
+
+    events = [
+        event
+        async for event in CodexNativeExecutor(bridge_dir=tmp_path).run_turn(
+            [{"role": "user", "content": content}], [], ""
+        )
+    ]
+
+    assert [type(event) for event in events] == [TurnComplete]
+    requests = codex_native_executor.side_chat.peek_side_chat_requests(tmp_path)
+    assert [request.question for request in requests] == ["inspect this"]
+
+
+async def test_senderless_prompt_queues_a_fail_closed_sentinel(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _FakeCodexNativeClient.requests = []
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.app_server.CodexAppServerClient",
+        _FakeCodexNativeClient,
+    )
+    monkeypatch.setenv(CODEX_SENDER_CONTEXT_KEY_ENV_VAR, "runner-secret")
+    captured: list[dict[str, object]] = []
+
+    def add_record(_path: Path, **kwargs: object) -> str:
+        captured.append(kwargs)
+        return "record-1"
+
+    monkeypatch.setattr(codex_native_executor, "add_sender_context_record", add_record)
+    _start_state(tmp_path)
+
+    events = [
+        event
+        async for event in CodexNativeExecutor(bridge_dir=tmp_path).run_turn(
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "same"},
+                        framework_notice_block({SENDER_CONTEXT_METADATA_KEY: True}),
+                    ],
+                }
+            ],
+            [],
+            "",
+        )
+    ]
+
+    assert [type(event) for event in events] == [TurnComplete]
+    assert len(captured) == 1
+    assert captured[0]["sender"] == ""
+
+
+async def test_sender_notice_without_trusted_gate_marker_skips_queue_io(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _FakeCodexNativeClient.requests = []
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.app_server.CodexAppServerClient",
+        _FakeCodexNativeClient,
+    )
+    monkeypatch.setenv(CODEX_SENDER_CONTEXT_KEY_ENV_VAR, "runner-secret")
+    monkeypatch.setattr(
+        codex_native_executor,
+        "add_sender_context_record",
+        lambda *_args, **_kwargs: pytest.fail("an unmarked sender notice must fail closed"),
+    )
+    _start_state(tmp_path)
+
+    events = [
+        event
+        async for event in CodexNativeExecutor(bridge_dir=tmp_path).run_turn(
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "same"},
+                        framework_text_notice_block("Message sender: Alice"),
+                    ],
+                }
+            ],
+            [],
+            "",
+        )
+    ]
+
+    assert [type(event) for event in events] == [TurnComplete]
+
+
+async def test_failed_senderless_sentinel_poison_blocks_stale_attribution(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _FakeCodexNativeClient.requests = []
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.app_server.CodexAppServerClient",
+        _FakeCodexNativeClient,
+    )
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.sender_context.terminal_input_is_clean",
+        lambda _path, _public_key: True,
+    )
+    signing_key = "runner-secret"
+    monkeypatch.setenv(CODEX_SENDER_CONTEXT_KEY_ENV_VAR, signing_key)
+    configure_protocol(tmp_path, supported=True)
+    _start_state(tmp_path)
+    payload = {
+        "hook_event_name": "UserPromptSubmit",
+        "session_id": "thread_123",
+        "turn_id": "turn-started",
+        "prompt": "same",
+    }
+    record = {
+        "thread_id": "thread_123",
+        "turn_id": None,
+        "input_items": [{"type": "text", "text": "same"}],
+        "sender": "Message sender: stale",
+        "signing_key": signing_key,
+    }
+
+    add_record(tmp_path, **record)
+    assert (
+        take_context(tmp_path, payload, public_key=sender_context_public_key(signing_key))
+        == "Message sender: stale"
+    )
+    add_record(tmp_path, **record)
+    monkeypatch.setattr(
+        codex_native_executor,
+        "add_sender_context_record",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            SenderContextUnavailable("sentinel write failed")
+        ),
+    )
+
+    events = [
+        event
+        async for event in CodexNativeExecutor(bridge_dir=tmp_path).run_turn(
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "same"},
+                        framework_notice_block({SENDER_CONTEXT_METADATA_KEY: True}),
+                    ],
+                }
+            ],
+            [],
+            "",
+        )
+    ]
+
+    assert [type(event) for event in events] == [TurnComplete]
+    assert (
+        take_context(tmp_path, payload, public_key=sender_context_public_key(signing_key)) is None
+    )
+
+
+async def test_sender_context_double_write_failure_stops_delivery(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv(CODEX_SENDER_CONTEXT_KEY_ENV_VAR, "runner-secret")
+    monkeypatch.setattr(
+        codex_native_executor,
+        "add_sender_context_record",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("queue unavailable")),
+    )
+    monkeypatch.setattr(
+        codex_native_executor,
+        "disable_sender_context",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("poison unavailable")),
+    )
+    monkeypatch.setattr(
+        codex_native_executor,
+        "_native_delivery_request",
+        lambda *_args, **_kwargs: pytest.fail("an unpoisoned delivery must not be submitted"),
+    )
+    _start_state(tmp_path)
+    state = read_bridge_state(tmp_path)
+    assert state is not None
+
+    with pytest.raises(
+        codex_native_executor._CodexNativeInputUndelivered,
+        match="could not be disabled before delivery",
+    ):
+        await codex_native_executor._native_delivery_with_sender_context(
+            object(),
+            "turn/start",
+            {},
+            state,
+            bridge_dir=tmp_path,
+            input_items=[{"type": "text", "text": "same"}],
+            sender_context="",
+        )
+
+
+async def test_failed_record_removal_poisons_future_attribution(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv(CODEX_SENDER_CONTEXT_KEY_ENV_VAR, "runner-secret")
+    monkeypatch.setattr(
+        codex_native_executor,
+        "add_sender_context_record",
+        lambda *_args, **_kwargs: "record-1",
+    )
+    monkeypatch.setattr(
+        codex_native_executor,
+        "remove_sender_context_record",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(SenderContextUnavailable("remove failed")),
+    )
+    poisoned: list[Path] = []
+    monkeypatch.setattr(
+        codex_native_executor,
+        "disable_sender_context",
+        lambda path: poisoned.append(path),
+    )
+
+    async def delivery_fails(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("delivery failed")
+
+    monkeypatch.setattr(codex_native_executor, "_native_delivery_request", delivery_fails)
+    _start_state(tmp_path)
+    state = read_bridge_state(tmp_path)
+    assert state is not None
+
+    with pytest.raises(RuntimeError, match="delivery failed"):
+        await codex_native_executor._native_delivery_with_sender_context(
+            object(),
+            "turn/start",
+            {},
+            state,
+            bridge_dir=tmp_path,
+            input_items=[{"type": "text", "text": "same"}],
+            sender_context="Message sender: Alice",
+        )
+
+    assert poisoned == [tmp_path]
 
 
 class _FakeCodexNativeClient:
@@ -2417,6 +2731,16 @@ def test_resize_notice_is_encoded_in_model_visible_image_path(
         "omnigent.harnesses.codex_native.app_server.CodexAppServerClient",
         _FakeCodexNativeClient,
     )
+    monkeypatch.setenv(CODEX_SENDER_CONTEXT_KEY_ENV_VAR, "runner-secret")
+
+    def sender_proof_fails(*_args: object, **_kwargs: object) -> str:
+        raise SenderContextUnavailable("proof failed")
+
+    monkeypatch.setattr(
+        codex_native_executor,
+        "add_sender_context_record",
+        sender_proof_fails,
+    )
     _start_state(tmp_path)
     executor = CodexNativeExecutor(bridge_dir=tmp_path)
 
@@ -2432,6 +2756,8 @@ def test_resize_notice_is_encoded_in_model_visible_image_path(
                             "source_metadata": {"width": 4600, "height": 3400},
                         },
                         {"type": "input_text", "text": "inspect this"},
+                        framework_notice_block({SENDER_CONTEXT_METADATA_KEY: True}),
+                        framework_text_notice_block("Message sender: Alice"),
                     ],
                 },
             ],

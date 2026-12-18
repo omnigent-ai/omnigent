@@ -5514,6 +5514,24 @@ async def _launch_codex_native_tui(
         if terminal_registry is not None
         else None
     )
+    if registry_instance is not None and registry_instance.running:
+        from omnigent.harnesses.codex_native.sender_context import (
+            sender_context_key_for_runner,
+            write_tmux_target,
+        )
+
+        try:
+            write_tmux_target(
+                bridge_dir,
+                registry_instance.socket_path,
+                registry_instance.tmux_target,
+                signing_key=sender_context_key_for_runner(bridge_dir),
+            )
+        except OSError:
+            _logger.warning(
+                "Codex sender context disabled: tmux proof setup failed",
+                exc_info=True,
+            )
     # ``terminal_instance`` arms discovery's exit-detection race
     # (:func:`_wait_for_codex_thread_or_terminal_exit`), which fails a launch
     # the instant its TUI exits instead of waiting out the full thread-start
@@ -11894,11 +11912,21 @@ async def _resolve_native_spawn_env(
             builder(session_id, bridge_id=labels.get(provider.bridge_id_label_key))
         )
         if agent.key == "codex" and provider.bridge_id_label_key not in labels:
-            from omnigent.harnesses.codex_native.bridge import CODEX_NATIVE_BRIDGE_DIR_ENV_VAR
+            from omnigent.harnesses.codex_native.bridge import (
+                CODEX_NATIVE_BRIDGE_DIR_ENV_VAR,
+            )
+            from omnigent.harnesses.codex_native.sender_context import (
+                CODEX_SENDER_CONTEXT_KEY_ENV_VAR,
+                sender_context_key_for_runner,
+            )
 
             # When the label is unavailable, keep the executor on the directory
             # this runner launched into.
-            env[CODEX_NATIVE_BRIDGE_DIR_ENV_VAR] = str(codex_native_bridge_dir(session_id))
+            fallback_bridge_dir = codex_native_bridge_dir(session_id)
+            env[CODEX_NATIVE_BRIDGE_DIR_ENV_VAR] = str(fallback_bridge_dir)
+            env[CODEX_SENDER_CONTEXT_KEY_ENV_VAR] = sender_context_key_for_runner(
+                fallback_bridge_dir
+            )
         return env
 
     return _typed_spawn_env(builder(session_id))

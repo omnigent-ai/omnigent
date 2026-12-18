@@ -1556,6 +1556,312 @@ def test_route_turn_is_not_registered_for_a_session_that_cannot_route(
     assert any("evaluate-policy" in command for command in on_commands)
 
 
+def test_sender_context_hook_is_registered_only_with_proven_support(tmp_path: Path) -> None:
+    from omnigent.harnesses.codex_native.app_server import _codex_policy_hooks_settings
+
+    unsupported = _codex_policy_hooks_settings(tmp_path, sys.executable)
+    unsupported_commands = [
+        hook["command"]
+        for entry in unsupported["hooks"]["UserPromptSubmit"]
+        for hook in entry["hooks"]
+    ]
+    assert not any("submit-context" in command for command in unsupported_commands)
+
+    supported = _codex_policy_hooks_settings(
+        tmp_path,
+        sys.executable,
+        sender_context_public_key="pinned-public-key",
+    )
+    supported_commands = [
+        hook["command"]
+        for entry in supported["hooks"]["UserPromptSubmit"]
+        for hook in entry["hooks"]
+    ]
+    assert sum("submit-context" in command for command in supported_commands) == 1
+    assert any("--public-key pinned-public-key" in command for command in supported_commands)
+
+    routed = _codex_policy_hooks_settings(
+        tmp_path,
+        sys.executable,
+        turn_routing=True,
+        sender_context_public_key="pinned-public-key",
+    )
+    routed_commands = [
+        hook["command"] for entry in routed["hooks"]["UserPromptSubmit"] for hook in entry["hooks"]
+    ]
+    assert len(routed_commands) == 1
+    assert "submit-context" in routed_commands[0]
+    assert "--turn-routing" in routed_commands[0]
+
+
+def test_sender_context_hook_keeps_senderless_allow_cache_shell_fast_path(tmp_path: Path) -> None:
+    from omnigent.harnesses.codex_native import sender_context
+    from omnigent.harnesses.codex_native.app_server import _codex_policy_hooks_settings
+
+    generation = policy_allow_cache.generation(tmp_path)
+    policy_allow_cache.record(
+        tmp_path,
+        generation,
+        {"result": "POLICY_ACTION_ALLOW", "allow_cache_seconds": 60},
+        time.time(),
+    )
+    settings = _codex_policy_hooks_settings(
+        tmp_path,
+        "/definitely-missing-python",
+        sender_context_public_key="pinned-public-key",
+    )
+    command = settings["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
+    payload = json.dumps({"hook_event_name": "UserPromptSubmit", "prompt": "hello"})
+
+    clean = subprocess.run(command, shell=True, input=payload, text=True, capture_output=True)
+    assert clean.returncode == 0
+    assert clean.stdout == ""
+
+    (tmp_path / sender_context.CODEX_SENDER_CONTEXT_QUEUE_FILE).write_text("{}")
+    attributed = subprocess.run(command, shell=True, input=payload, text=True, capture_output=True)
+    assert attributed.returncode != 0
+
+
+def test_sender_context_hook_returns_additional_context(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from omnigent.harnesses.codex_native import sender_context
+
+    monkeypatch.setattr(
+        sender_context,
+        "take_context",
+        lambda bridge_dir, payload, *, public_key: (
+            "Message sender: Alice"
+            if bridge_dir == tmp_path
+            and payload["turn_id"] == "turn-1"
+            and public_key == "pinned-public-key"
+            else None
+        ),
+    )
+    monkeypatch.setattr(
+        sys,
+        "stdin",
+        io.StringIO(
+            json.dumps(
+                {
+                    "hook_event_name": "UserPromptSubmit",
+                    "session_id": "thread-1",
+                    "turn_id": "turn-1",
+                    "prompt": "hello",
+                }
+            )
+        ),
+    )
+
+    assert (
+        codex_native_hook.main(
+            [
+                "sender-context",
+                "--bridge-dir",
+                str(tmp_path),
+                "--public-key",
+                "pinned-public-key",
+            ]
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out) == {
+        "hookSpecificOutput": {
+            "hookEventName": "UserPromptSubmit",
+            "additionalContext": "Message sender: Alice",
+        }
+    }
+
+
+def test_submit_context_suppresses_blocked_sender_across_routed_replay(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A blocked record is consumed, so a delayed replay cannot taint another prompt."""
+    from omnigent.harnesses.codex_native import sender_context
+
+    signing_key = "runner-secret"
+    public_key = sender_context.sender_context_public_key(signing_key)
+    monkeypatch.setattr(sender_context, "terminal_input_is_clean", lambda *_args: True)
+    sender_context.configure_protocol(tmp_path, supported=True)
+    routed_original = False
+
+    def allow_policy(_argv: list[str]) -> int:
+        return 0
+
+    def route_once(_argv: list[str]) -> int:
+        nonlocal routed_original
+        payload = json.loads(sys.stdin.read())
+        if payload["prompt"] == "original" and not routed_original:
+            routed_original = True
+            sys.stdout.write(json.dumps({"decision": "block", "reason": "replay"}))
+        return 0
+
+    monkeypatch.setattr(codex_native_hook, "_main_evaluate_policy", allow_policy)
+    monkeypatch.setattr(codex_native_hook, "_main_route_turn", route_once)
+
+    def submit(prompt: str) -> dict[str, object]:
+        monkeypatch.setattr(
+            sys,
+            "stdin",
+            io.StringIO(
+                json.dumps(
+                    {
+                        "hook_event_name": "UserPromptSubmit",
+                        "session_id": "thread-1",
+                        "turn_id": f"turn-{prompt}",
+                        "prompt": prompt,
+                    }
+                )
+            ),
+        )
+        assert (
+            codex_native_hook.main(
+                [
+                    "submit-context",
+                    "--bridge-dir",
+                    str(tmp_path),
+                    "--public-key",
+                    public_key,
+                    "--turn-routing",
+                ]
+            )
+            == 0
+        )
+        rendered = capsys.readouterr().out
+        return json.loads(rendered) if rendered else {}
+
+    def queue(prompt: str, sender: str) -> None:
+        sender_context.add_record(
+            tmp_path,
+            thread_id="thread-1",
+            turn_id=f"turn-{prompt}",
+            input_items=[{"type": "text", "text": prompt}],
+            sender=sender,
+            signing_key=signing_key,
+        )
+
+    queue("original", "Message sender: Alice")
+    assert submit("original") == {"decision": "block", "reason": "replay"}
+    assert not (tmp_path / sender_context.CODEX_SENDER_CONTEXT_QUEUE_FILE).exists()
+
+    queue("unrelated", "Message sender: Bob")
+    unrelated = submit("unrelated")
+    assert unrelated["hookSpecificOutput"]["additionalContext"] == "Message sender: Bob"
+
+    # The runner replay is unauthored, so it deliberately queues an empty sentinel.
+    queue("original", "")
+    assert submit("original") == {}
+
+
+def test_submit_context_preserves_open_policy_cache_fast_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from omnigent.harnesses.codex_native import sender_context
+    from omnigent.native import policy_allow_cache
+
+    generation = policy_allow_cache.generation(tmp_path)
+    policy_allow_cache.record(
+        tmp_path,
+        generation,
+        {"result": "POLICY_ACTION_ALLOW", "allow_cache_seconds": 60},
+        time.time(),
+    )
+    monkeypatch.setattr(
+        codex_native_hook,
+        "_main_evaluate_policy",
+        lambda _argv: pytest.fail("an open allow window must skip the policy POST"),
+    )
+    monkeypatch.setattr(
+        sender_context,
+        "take_context",
+        lambda *_args, **_kwargs: "Message sender: Alice",
+    )
+    monkeypatch.setattr(
+        sys,
+        "stdin",
+        io.StringIO(
+            json.dumps(
+                {
+                    "hook_event_name": "UserPromptSubmit",
+                    "session_id": "thread-1",
+                    "turn_id": "turn-1",
+                    "prompt": "hello",
+                }
+            )
+        ),
+    )
+
+    assert (
+        codex_native_hook.main(
+            [
+                "submit-context",
+                "--bridge-dir",
+                str(tmp_path),
+                "--public-key",
+                "pinned-public-key",
+            ]
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out)["hookSpecificOutput"]["additionalContext"] == (
+        "Message sender: Alice"
+    )
+
+
+def test_submit_context_consumes_sender_record_when_a_phase_raises(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.harnesses.codex_native import sender_context
+
+    monkeypatch.setattr(codex_native_hook, "_main_evaluate_policy", lambda _argv: 0)
+    monkeypatch.setattr(
+        codex_native_hook,
+        "_main_route_turn",
+        lambda _argv: (_ for _ in ()).throw(RuntimeError("routing crashed")),
+    )
+    consumed: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        sender_context,
+        "take_context",
+        lambda _bridge_dir, payload, *, public_key: consumed.append(payload),
+    )
+    monkeypatch.setattr(
+        sys,
+        "stdin",
+        io.StringIO(
+            json.dumps(
+                {
+                    "hook_event_name": "UserPromptSubmit",
+                    "session_id": "thread-1",
+                    "turn_id": "turn-1",
+                    "prompt": "hello",
+                }
+            )
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="routing crashed"):
+        codex_native_hook.main(
+            [
+                "submit-context",
+                "--bridge-dir",
+                str(tmp_path),
+                "--public-key",
+                "pinned-public-key",
+                "--turn-routing",
+            ]
+        )
+
+    assert [payload["prompt"] for payload in consumed] == ["hello"]
+
+
 def test_the_turn_router_advertisement_is_the_switch_for_the_hook(tmp_path: Path) -> None:
     """The runner only advertises for a session that launched with routing on."""
     import os
