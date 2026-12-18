@@ -1223,7 +1223,7 @@ _BROAD_SYSTEM_ROOTS = frozenset(
         Path("/home"),
     }
 )
-_OS_PLATFORM_SYMLINKS = frozenset({Path("/var"), Path("/tmp"), Path("/etc")})
+_OS_PLATFORM_SYMLINKS = frozenset({Path("/var"), Path("/tmp"), Path("/etc"), Path("/home")})
 
 
 def _find_symlink_rotation_root(path: Path) -> Path | None:

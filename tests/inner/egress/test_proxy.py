@@ -1808,24 +1808,50 @@ async def test_connect_enforces_rules_on_http2_for_path_restricted_host(
     proxy_port = await proxy.start_tcp()
 
     try:
-        headers, body, _trailers = await asyncio.wait_for(
+        from tests._helpers.egress_h2 import h2_client_multi_stream_exchange
+
+        # With INITIAL_WINDOW_SIZE=0, the 403 error body must stay buffered until
+        # client credit reopens, deliver complete body + END_STREAM, and leave the
+        # tunnel usable for a subsequent stream.
+        results = await asyncio.wait_for(
             asyncio.to_thread(
-                _h2_client_exchange,
-                proxy_port,
-                f"{host}:443",
-                host,
-                bundle_path,
-                [
-                    (":method", "POST"),
-                    (":scheme", "https"),
-                    (":authority", host),
-                    (":path", "/denied/secret"),
-                ],
+                lambda: h2_client_multi_stream_exchange(
+                    proxy_port,
+                    f"{host}:443",
+                    host,
+                    bundle_path,
+                    [
+                        (
+                            [
+                                (":method", "POST"),
+                                (":scheme", "https"),
+                                (":authority", host),
+                                (":path", "/denied/secret"),
+                            ],
+                            b"",
+                        ),
+                        (
+                            [
+                                (":method", "GET"),
+                                (":scheme", "https"),
+                                (":authority", host),
+                                (":path", "/denied/second"),
+                            ],
+                            b"",
+                        ),
+                    ],
+                    sequential=True,
+                    initial_window_size=0,
+                    reopen_window_after_headers=True,
+                )
             ),
             timeout=15,
         )
-        assert headers[":status"] == "403"
-        assert b"denied by policy" in body
+        (h1, b1, _), (h2_resp, b2, _) = results
+        assert h1[":status"] == "403"
+        assert b"denied by policy" in b1
+        assert h2_resp[":status"] == "403"
+        assert b"denied by policy" in b2
     finally:
         await proxy.stop()
 

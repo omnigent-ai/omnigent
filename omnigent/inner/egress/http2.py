@@ -504,6 +504,7 @@ async def forward_http2_tunnel(
     initial_data: bytes,
     rules: list[EgressRule],
     open_upstream: UpstreamOpener,
+    open_http1_upstream: UpstreamOpener | None = None,
     rewrite_auth: AuthHeaderRewriter,
 ) -> None:
     """Terminate inbound HTTP/2, enforce L7 rules per stream, and relay upstream."""
@@ -650,10 +651,20 @@ async def forward_http2_tunnel(
         is_grpc: bool,
     ) -> None:
         headers, body = build_h2_error_response(status, message, is_grpc=is_grpc)
-        with contextlib.suppress(h2.exceptions.H2Error):
+        try:
             client_h2.send_headers(stream_id, headers, end_stream=body is None)
-            if body is not None:
-                client_h2.send_data(stream_id, body, end_stream=True)
+        except h2.exceptions.H2Error:
+            await flush_client()
+            return
+        if body is not None:
+            state = _OutboundStreamState(
+                pending_data=bytearray(body),
+                end_stream_pending=True,
+            )
+            u2c_states[stream_id] = state
+            _flush_outbound_stream(client_h2, stream_id, state, ack_h2=None, ack_stream_id=0)
+            if state.ended:
+                u2c_states.pop(stream_id, None)
         await flush_client()
 
     async def _upstream_read_loop(conn: _UpstreamH2Conn) -> None:
@@ -881,7 +892,7 @@ async def forward_http2_tunnel(
             if conn is not None:
                 reader, writer = conn
             else:
-                reader, writer = await open_upstream()
+                reader, writer = await (open_http1_upstream or open_upstream)()
             req = pending_stream.request
             expected_cl = pending_stream.content_length
             use_chunked_req = not pending_stream.ended_on_headers and expected_cl is None

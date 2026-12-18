@@ -212,6 +212,7 @@ def h2_client_exchange(
         resp_trailers: dict[str, str] = {}
         resp_body = bytearray()
         done = False
+        stream_ended = False
         while not done:
             data = tls.recv(65536)
             if not data:
@@ -242,18 +243,17 @@ def h2_client_exchange(
                     if reset_code_out is not None:
                         reset_code_out.append(int(event.error_code))
                     done = True
-                elif isinstance(
-                    event,
-                    (
-                        h2.events.StreamEnded,
-                        h2.events.ConnectionTerminated,
-                    ),
-                ):
+                elif isinstance(event, h2.events.StreamEnded):
+                    stream_ended = True
+                    done = True
+                elif isinstance(event, h2.events.ConnectionTerminated):
                     done = True
             _pump_outbound()
             out = conn.data_to_send()
             if out:
                 tls.sendall(out)
+        if reset_code_out is None:
+            assert stream_ended, "HTTP/2 stream closed without END_STREAM"
         return resp_headers, bytes(resp_body), resp_trailers
 
 
@@ -265,6 +265,8 @@ def h2_client_multi_stream_exchange(
     requests: Sequence[tuple[list[tuple[str, str]], bytes]],
     *,
     sequential: bool = False,
+    initial_window_size: int | None = None,
+    reopen_window_after_headers: bool = False,
 ) -> list[tuple[dict[str, str], bytes, dict[str, str]]]:
     """Send multiple requests over one persistent HTTP/2 CONNECT MITM tunnel."""
     with _open_tls_connect_tunnel(
@@ -274,6 +276,11 @@ def h2_client_multi_stream_exchange(
             config=h2.config.H2Configuration(client_side=True, header_encoding="utf-8")
         )
         conn.initiate_connection()
+        if initial_window_size is not None:
+            conn.update_settings(
+                {h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: initial_window_size}
+            )
+        window_reopened = False
         results: list[tuple[dict[str, str], bytes, dict[str, str]]] = []
         batches: Sequence[Sequence[tuple[list[tuple[str, str]], bytes]]] = (
             [[req] for req in requests] if sequential else [requests]
@@ -333,6 +340,11 @@ def h2_client_multi_stream_exchange(
                 for event in conn.receive_data(data):
                     if isinstance(event, h2.events.ResponseReceived):
                         headers_by_sid[event.stream_id] = dict(event.headers)
+                        if reopen_window_after_headers and not window_reopened:
+                            window_reopened = True
+                            conn.update_settings(
+                                {h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: 65535}
+                            )
                     elif isinstance(event, h2.events.DataReceived):
                         bodies_by_sid[event.stream_id].extend(event.data)
                         if event.flow_controlled_length > 0:
@@ -343,15 +355,20 @@ def h2_client_multi_stream_exchange(
                         trailers_by_sid[event.stream_id] = dict(event.headers)
                     elif isinstance(event, h2.events.WindowUpdated):
                         _pump_batch(pending_out, remaining)
-                    elif isinstance(event, (h2.events.StreamEnded, h2.events.StreamReset)):
+                    elif isinstance(event, h2.events.StreamEnded):
                         remaining.discard(event.stream_id)
                         pending_out.pop(event.stream_id, None)
+                    elif isinstance(event, h2.events.StreamReset):
+                        raise AssertionError(
+                            f"unexpected RST_STREAM({event.error_code}) on sid {event.stream_id}"
+                        )
                     elif isinstance(event, h2.events.ConnectionTerminated):
                         remaining.clear()
                 _pump_batch(pending_out, remaining)
                 out = conn.data_to_send()
                 if out:
                     tls.sendall(out)
+            assert not remaining, f"streams closed without END_STREAM: {sorted(remaining)}"
             results.extend(
                 (headers_by_sid[sid], bytes(bodies_by_sid[sid]), trailers_by_sid[sid])
                 for sid in stream_order

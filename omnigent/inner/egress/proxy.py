@@ -940,9 +940,11 @@ class EgressProxy:
     ) -> None:
         """Terminate inbound HTTP/2, inspect every stream, and relay allowed streams."""
 
-        async def _open_h2_upstream() -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        async def _open_tunnel_upstream(
+            *, alpn_h2: bool
+        ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
             pinned_ip = await self._assert_destination_allowed(host, port)
-            ssl_ctx = await self._get_upstream_ssl_context(host, port, alpn_h2=True)
+            ssl_ctx = await self._get_upstream_ssl_context(host, port, alpn_h2=alpn_h2)
             connect_host = pinned_ip or host
             return await asyncio.wait_for(
                 _open_upstream(host, connect_host, port, ssl_ctx),
@@ -956,7 +958,8 @@ class EgressProxy:
             port=port,
             initial_data=initial_data,
             rules=self._rules,
-            open_upstream=_open_h2_upstream,
+            open_upstream=lambda: _open_tunnel_upstream(alpn_h2=True),
+            open_http1_upstream=lambda: _open_tunnel_upstream(alpn_h2=False),
             rewrite_auth=self._rewrite_h2_authorization_async,
         )
 

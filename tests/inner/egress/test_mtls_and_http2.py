@@ -545,6 +545,20 @@ def test_mtls_source_and_ca_protection_rejects_overlapping_grants(tmp_path: Path
             rot_policy,
             cwd=workspace,
         )
+    # Platform root aliases (/var, /tmp, /etc, /home) above a non-rotating cert must not
+    # be misclassified as broad rotation roots.
+    from omnigent.inner.sandbox import _OS_PLATFORM_SYMLINKS
+
+    assert Path("/home") in _OS_PLATFORM_SYMLINKS
+    if Path("/tmp").is_symlink() and str(cert_path).startswith("/private/tmp/"):
+        aliased = Path("/tmp") / cert_path.relative_to("/private/tmp")
+        canonical_alias, boundary_alias = protect_rotating_credential_source(
+            CredentialSourceSpec(kind="file", path=str(aliased)),
+            rot_policy,
+            cwd=workspace,
+        )
+        assert canonical_alias == cert_path.resolve()
+        assert boundary_alias == cert_path.resolve()
 
 
 def test_mtls_context_provider_fails_closed_on_missing_or_corrupt_files(tmp_path: Path) -> None:
@@ -1905,6 +1919,7 @@ async def test_proxy_h2_client_falls_back_to_http1_only_upstream_and_pins_fallba
     async def _http1_only_upstream(
         reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
+        assert writer.get_extra_info("ssl_object").selected_alpn_protocol() in ("http/1.1", None)
         cn = peer_common_name(writer.get_extra_info("peercert")) or "none"
         raw_head = await reader.readuntil(b"\r\n\r\n")
         head_lines = raw_head.decode("latin-1").splitlines()
@@ -1956,7 +1971,11 @@ async def test_proxy_h2_client_falls_back_to_http1_only_upstream_and_pins_fallba
                 + body
             )
         elif req_path == "/api/v1/early-reject":
-            # Reply immediately with a final 401 before reading the large upload body.
+            # Reply immediately with a final 401 before reading the large upload body,
+            # then enable dual ALPN so the next fallback redial on this tunnel hits
+            # an upstream that also offers h2.
+            nonlocal offer_dual_alpn
+            offer_dual_alpn = True
             body = b"EARLY_DENIED"
             writer.write(
                 b"HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain\r\nContent-Length: "
@@ -2010,13 +2029,34 @@ async def test_proxy_h2_client_falls_back_to_http1_only_upstream_and_pins_fallba
         await writer.drain()
         writer.close()
 
-    srv_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    srv_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-    srv_ctx.load_cert_chain(certfile=str(srv_cert), keyfile=str(srv_key))
-    srv_ctx.load_verify_locations(cafile=str(up_ca_path))
-    srv_ctx.verify_mode = ssl.CERT_REQUIRED
-    srv_ctx.set_alpn_protocols(["http/1.1"])
-    upstream = await asyncio.start_server(_http1_only_upstream, "127.0.0.1", 0, ssl=srv_ctx)
+    # Support switching the upstream server ALPN offer to ["h2", "http/1.1"] after
+    # a downstream connection has already entered HTTP/1.1 fallback, proving fallback
+    # redials still offer only http/1.1 and never write HTTP/1.1 bytes over h2.
+    srv_ctx_h1 = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    srv_ctx_h1.minimum_version = ssl.TLSVersion.TLSv1_2
+    srv_ctx_h1.load_cert_chain(certfile=str(srv_cert), keyfile=str(srv_key))
+    srv_ctx_h1.load_verify_locations(cafile=str(up_ca_path))
+    srv_ctx_h1.verify_mode = ssl.CERT_REQUIRED
+    srv_ctx_h1.set_alpn_protocols(["http/1.1"])
+
+    srv_ctx_dual = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    srv_ctx_dual.minimum_version = ssl.TLSVersion.TLSv1_2
+    srv_ctx_dual.load_cert_chain(certfile=str(srv_cert), keyfile=str(srv_key))
+    srv_ctx_dual.load_verify_locations(cafile=str(up_ca_path))
+    srv_ctx_dual.verify_mode = ssl.CERT_REQUIRED
+    srv_ctx_dual.set_alpn_protocols(["h2", "http/1.1"])
+
+    offer_dual_alpn = False
+    dual_alpn_handshakes = 0
+
+    def _switch_alpn(ssl_sock: ssl.SSLSocket, _name: str, _ctx: ssl.SSLContext) -> None:
+        nonlocal dual_alpn_handshakes
+        if offer_dual_alpn:
+            dual_alpn_handshakes += 1
+            ssl_sock.context = srv_ctx_dual
+
+    srv_ctx_h1.sni_callback = _switch_alpn
+    upstream = await asyncio.start_server(_http1_only_upstream, "127.0.0.1", 0, ssl=srv_ctx_h1)
     upstream_port = upstream.sockets[0].getsockname()[1]
 
     # Omit ca_file so the mTLS provider relies on the proxy's pinned fallback CA.
@@ -2203,6 +2243,7 @@ async def test_proxy_h2_client_falls_back_to_http1_only_upstream_and_pins_fallba
         assert body_401 == b"EARLY_DENIED"
         assert hdrs_after_401[":status"] == "200"
         assert body_after_401 == b"H1_OK:h1-client-v2"
+        assert dual_alpn_handshakes == 1
     finally:
         await proxy.stop()
         upstream.close()
