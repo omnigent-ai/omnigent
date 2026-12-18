@@ -638,6 +638,33 @@ function ConnectingText({ className }: { className?: string }) {
   );
 }
 
+export function ConnectHostDialog({
+  open,
+  onOpenChange,
+  serverUrl,
+  onSshConnected,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  serverUrl: string;
+  onSshConnected?: (hostId: string) => void;
+}) {
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-lg" data-testid="connect-host-dialog">
+        <DialogHeader>
+          <DialogTitle>Connect a host</DialogTitle>
+        </DialogHeader>
+        <ConnectHostInstructions
+          serverUrl={serverUrl}
+          label="Run this on the machine you want to use, then pick it from the host menu:"
+          onSshConnected={onSshConnected}
+        />
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 export function ConnectHostInstructions({
   serverUrl,
   label,
@@ -9131,21 +9158,15 @@ function NewChatLandingContent({
 
       {/* Connect-host instructions, reachable from the host dropdown even when
           no hosts are online — the zero-host escape hatch. */}
-      <Dialog open={connectOpen} onOpenChange={setConnectOpen}>
-        <DialogContent className="sm:max-w-lg" data-testid="connect-host-dialog">
-          <DialogHeader>
-            <DialogTitle>Connect a host</DialogTitle>
-          </DialogHeader>
-          <ConnectHostInstructions
-            serverUrl={serverUrl}
-            label="Run this on the machine you want to use, then pick it from the host menu:"
-            onSshConnected={(hostId) => {
-              setConnectOpen(false);
-              selectHost(hostId);
-            }}
-          />
-        </DialogContent>
-      </Dialog>
+      <ConnectHostDialog
+        open={connectOpen}
+        onOpenChange={setConnectOpen}
+        serverUrl={serverUrl}
+        onSshConnected={(hostId) => {
+          setConnectOpen(false);
+          selectHost(hostId);
+        }}
+      />
 
       {fixTarget ? (
         <HarnessFixDialog
