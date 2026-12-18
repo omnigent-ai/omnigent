@@ -1041,8 +1041,9 @@ def test_latest_message_ranking_reads_only_the_covering_index(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
     """Ranking messages per conversation must scan only the covering
-    ``(workspace_id, conversation_id, type, position)`` index, so item payloads
-    are read for the top-N rows alone rather than every message row."""
+    ``(workspace_id, conversation_id, type, position)`` index, and payloads must
+    be read by exact key for the top-N rows alone, never by scanning every item
+    of the conversations or the workspace."""
     engine = conversation_store._conv_engine
     if engine.dialect.name != "sqlite":
         pytest.skip("asserts the SQLite query plan")
@@ -1069,6 +1070,13 @@ def test_latest_message_ranking_reads_only_the_covering_index(
     assert any(
         "COVERING INDEX ix_conversation_items_conv_type_position" in step for step in plan
     ), plan
+    payload_reads = [
+        step for step in plan if "conversation_items" in step and "COVERING INDEX" not in step
+    ]
+    assert payload_reads == [
+        "SEARCH conversation_items USING INDEX ix_conversation_items_conv_type_position "
+        "(workspace_id=? AND conversation_id=? AND type=? AND position=?)"
+    ], plan
 
 
 def test_update_title(conversation_store: SqlAlchemyConversationStore) -> None:

@@ -1410,16 +1410,17 @@ def _latest_message_items_query(
 
     Ranks only ``(conversation_id, position)``, which
     ``ix_conversation_items_conv_type_position`` covers, so the window scan never
-    touches item payloads. It then joins the top-N keys back on
-    ``(workspace_id, conversation_id, position)`` to load the projected columns
-    for just those rows. The heavy ``search_text`` column is omitted because the
+    touches item payloads. It then loads the projected columns for just the
+    top-N ``(conversation_id, position)`` keys, each by an exact index lookup.
+    A join, or an ``ORDER BY``, lets SQLite drive from a wider index instead and
+    read every item of the conversations, or of the workspace. Rows come
+    unordered. The heavy ``search_text`` column is omitted because the
     message-preview caller never reads it.
 
     :param conversation_ids: Conversation ids to fetch messages for,
         e.g. ``["conv_child1", "conv_child2"]``.
     :param per_conversation_limit: Maximum message rows per conversation, e.g. ``10``.
-    :returns: Select of the columns :func:`_to_item` needs, ordered by
-        conversation id and then newest message first.
+    :returns: Select of the columns :func:`_to_item` needs, in no set order.
     """
     workspace_id = current_workspace_id()
     message_type = encode_item_type("message")
@@ -1441,31 +1442,25 @@ def _latest_message_items_query(
         )
         .subquery("ranked_positions")
     )
-    return (
-        select(
-            SqlConversationItem.conversation_id,
-            SqlConversationItem.id,
-            SqlConversationItem.response_id,
-            SqlConversationItem.created_at,
-            SqlConversationItem.status,
-            SqlConversationItem.position,
-            SqlConversationItem.type,
-            SqlConversationItem.data,
-            SqlConversationItem.created_by,
-        )
-        .join(
-            ranked_positions,
-            and_(
-                SqlConversationItem.conversation_id == ranked_positions.c.conversation_id,
-                SqlConversationItem.position == ranked_positions.c.position,
-            ),
-        )
-        .where(
-            ranked_positions.c.row_num <= per_conversation_limit,
-            SqlConversationItem.workspace_id == workspace_id,
-            SqlConversationItem.type == message_type,
-        )
-        .order_by(SqlConversationItem.conversation_id, SqlConversationItem.position.desc())
+    newest_positions = select(
+        ranked_positions.c.conversation_id, ranked_positions.c.position
+    ).where(ranked_positions.c.row_num <= per_conversation_limit)
+    return select(
+        SqlConversationItem.conversation_id,
+        SqlConversationItem.id,
+        SqlConversationItem.response_id,
+        SqlConversationItem.created_at,
+        SqlConversationItem.status,
+        SqlConversationItem.position,
+        SqlConversationItem.type,
+        SqlConversationItem.data,
+        SqlConversationItem.created_by,
+    ).where(
+        SqlConversationItem.workspace_id == workspace_id,
+        SqlConversationItem.type == message_type,
+        tuple_(SqlConversationItem.conversation_id, SqlConversationItem.position).in_(
+            newest_positions
+        ),
     )
 
 
@@ -5008,6 +5003,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             rows = session.execute(
                 _latest_message_items_query(unique_ids, per_conversation_limit)
             ).all()
+        rows = sorted(rows, key=lambda row: row.position, reverse=True)
         decoded = self._decode_item_data_batch([row.data for row in rows])
         for row, data_json in zip(rows, decoded, strict=True):
             result[row.conversation_id].append(_to_item(row, data_json))  # type: ignore[arg-type]
