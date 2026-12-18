@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time
+import uuid
 from collections.abc import Callable
+from contextvars import ContextVar
 from pathlib import Path
 
 import pytest
@@ -35,6 +37,7 @@ from omnigent.host.frames import (
 )
 from omnigent.runner.chrome_browser_profile import ChromeBrowserProfileSetup
 from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_LOCAL
+from omnigent.server.chrome_browser_profile_setup import ChromeBrowserProfileSetupSource
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.routes._host_launch import HostLaunchTarget, resolve_host_launch
 from omnigent.server.routes.host_tunnel import create_host_tunnel_router
@@ -107,7 +110,7 @@ def _build_host_api_app(
     db_uri: str,
     *,
     harness_install: bool | Callable[[], bool] | None = None,
-    chrome_profile_setup: ChromeBrowserProfileSetup | None = None,
+    chrome_profile_setup: ChromeBrowserProfileSetupSource = None,
 ) -> tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore]:
     """Build one replica's app over *db_uri*.
 
@@ -552,6 +555,57 @@ async def test_a_prefix_setting_reaches_older_hosts_as_equivalent_regexes(
         assert frame.profile_setup["needs_setup_patterns"] == [
             r"https://sso\.example\.com/signin.*"
         ]
+
+
+async def test_profile_setup_is_resolved_in_each_host_connections_workspace(db_uri: str) -> None:
+    workspace = ContextVar("workspace", default="outside-request")
+    setting = ChromeBrowserProfileSetup(setup_start_url="https://sso.example.com/start")
+    settings = {"enabled": setting, "disabled": None}
+    calls: list[str] = []
+
+    def profile_setup() -> ChromeBrowserProfileSetup | None:
+        current = workspace.get()
+        calls.append(current)
+        if current == "error":
+            raise RuntimeError("flag unavailable")
+        return settings[current]
+
+    app, registry, _hosts, _conversations = _build_host_api_app(
+        db_uri, chrome_profile_setup=profile_setup
+    )
+    assert calls == []
+    workspaces: dict[str, str] = {}
+
+    class WorkspaceContext:
+        def __init__(self, app):
+            self.app = app
+
+        async def __call__(self, scope, receive, send):
+            token = workspace.set(workspaces[scope["path"]])
+            try:
+                await self.app(scope, receive, send)
+            finally:
+                workspace.reset(token)
+
+    app.add_middleware(WorkspaceContext)
+    for index, current in enumerate(("enabled", "disabled", "error", "enabled")):
+        host_id = str(uuid.uuid4())
+        workspaces[f"/v1/hosts/{host_id}/tunnel"] = current
+        comm = await _connect_host(
+            app,
+            registry,
+            host_id=host_id,
+            name=f"profile-host-{index}",
+            capabilities=[CAP_CHROME_PROFILE_SETUP],
+        )
+        if current == "enabled" and settings[current] is not None:
+            frame = decode_host_frame((await comm.receive_output(timeout=1))["text"])
+            assert isinstance(frame, HostChromeProfileSetupSettingsFrame)
+            assert frame.profile_setup == setting.to_json_object()
+        else:
+            assert await comm.receive_nothing(timeout=0.2)
+        assert calls == ["enabled", "disabled", "error", "enabled"][: index + 1]
+        settings["enabled"] = None
 
 
 async def test_hosts_api_surfaces_gateway_inference(

@@ -104,6 +104,10 @@ from omnigent.runner.transports.ws_tunnel.frames import (
     encode_frame,
 )
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
+from omnigent.server.chrome_browser_profile_setup import (
+    ChromeBrowserProfileSetupSource,
+    resolve_chrome_browser_profile_setup,
+)
 from omnigent.server.feature_flags import HarnessInstallGate, harness_install_enabled
 from omnigent.server.host_registry import (
     HostConnection,
@@ -116,7 +120,6 @@ from omnigent.server.tunnel_handshake import receive_tunnel_hello
 from omnigent.stores.host_store import HostNameConflictError, HostStore
 
 if TYPE_CHECKING:
-    from omnigent.runner.chrome_browser_profile import ChromeBrowserProfileSetup
     from omnigent.server.managed_hosts import ManagedSandboxDeployment
 
 _logger = logging.getLogger(__name__)
@@ -188,7 +191,7 @@ def create_host_tunnel_router(
     runner_exit_reports: RunnerExitReports | None = None,
     harness_install: HarnessInstallGate = False,
     sandbox_config: ManagedSandboxDeployment | None = None,
-    chrome_profile_setup: ChromeBrowserProfileSetup | None = None,
+    chrome_profile_setup: ChromeBrowserProfileSetupSource = None,
 ) -> APIRouter:
     """Build the router hosting the ``/hosts/{id}/tunnel`` WS endpoint.
 
@@ -238,7 +241,8 @@ def create_host_tunnel_router(
         hosts. Missing providers keep their existing token expiry.
     :param chrome_profile_setup: The Chrome browser profile setup sent once on
         connect to hosts advertising ``CAP_CHROME_PROFILE_SETUP``. ``None``
-        sends nothing, so hosts fall back to their own environment.
+        sends nothing, so hosts fall back to their own environment. A callable
+        is resolved in each connection's request scope.
     :returns: A FastAPI router with the host tunnel endpoint.
     """
     from omnigent.server.auth import local_single_user_enabled
@@ -517,22 +521,22 @@ def create_host_tunnel_router(
             # started learns the host's gateway backing here, so a server
             # restart converges as soon as each host reconnects.
             host_registry.record_gateway_inference(host_id, frame.gateway_inference)
+            profile_setup = resolve_chrome_browser_profile_setup(chrome_profile_setup)
             if (
-                chrome_profile_setup is not None
+                profile_setup is not None
                 and CAP_CHROME_PROFILE_SETUP in frame.capabilities
                 # A setting with only copy_sign_in_domains is invalid to an older host,
                 # which would then drop its own setting for it.
                 and (
-                    chrome_profile_setup.guides_sign_in
-                    or CAP_CHROME_COPY_SIGN_INS in frame.capabilities
+                    profile_setup.guides_sign_in or CAP_CHROME_COPY_SIGN_INS in frame.capabilities
                 )
             ):
                 # Queued ahead of any launch, so every runner the host spawns gets it.
                 # A host that predates `*_match` reads every pattern as a regex.
                 sent_setup = (
-                    chrome_profile_setup
+                    profile_setup
                     if CAP_CHROME_PROFILE_SETUP_CONFIG in frame.capabilities
-                    else chrome_profile_setup.regex_only()
+                    else profile_setup.regex_only()
                 )
                 conn.enqueue(
                     encode_host_frame(
