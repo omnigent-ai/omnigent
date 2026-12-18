@@ -154,11 +154,15 @@ from omnigent.server.host_registry import (
 )
 from omnigent.server.journal_markers import record_todo_markers
 from omnigent.server.launch_resolver import (  # noqa: F401
+    AUTO_HARNESS_SENTINEL,
     _derive_terminal_launch_args_from_spec,
     _spec_config_flag_explicitly_disabled,
     _spec_config_flag_explicitly_enabled,
     _spec_harness,
     _validate_terminal_launch_args,
+    _validated_spec_smart_routing_harness,
+    canonical_harness_override,
+    require_harness_override_executor,
 )
 from omnigent.server.managed_hosts import (
     MANAGED_SANDBOX_LABEL_NAMESPACE,
@@ -2635,27 +2639,9 @@ def _validated_harness_override(value: str | None, agent: Agent) -> str | None:
     """
     if value is None:
         return None
-    from omnigent.harness_aliases import canonicalize_harness
     from omnigent.runtime import get_agent_cache
-    from omnigent.spec._omnigent_compat import (
-        OMNIGENT_EXECUTOR_TYPE,
-        OMNIGENT_HARNESSES,
-    )
 
-    canonical = canonicalize_harness(value) or value
-    if canonical not in OMNIGENT_HARNESSES:
-        raise OmnigentError(
-            f"invalid harness_override: must be one of "
-            f"{sorted(OMNIGENT_HARNESSES)}, got {value!r}",
-            code=ErrorCode.INVALID_INPUT,
-        )
-    # The runner owns ACP configuration; the server only validates its syntax.
-    namespaced_acp = value.startswith("acp:")
-    if namespaced_acp and not re.fullmatch(r"acp:[a-z0-9]+(?:-[a-z0-9]+)*", value):
-        raise OmnigentError(
-            f"invalid harness_override: invalid ACP agent identifier {value!r}",
-            code=ErrorCode.INVALID_INPUT,
-        )
+    canonical = canonical_harness_override(value)
     try:
         loaded = get_agent_cache().load(
             agent.id, agent.bundle_location, expand_env=agent.operator_authored
@@ -2666,15 +2652,8 @@ def _validated_harness_override(value: str | None, agent: Agent) -> str | None:
             f"agent {agent.name!r} failed to load: {exc}",
             code=ErrorCode.INVALID_INPUT,
         ) from exc
-    executor_type = loaded.spec.executor.type
-    if executor_type != OMNIGENT_EXECUTOR_TYPE:
-        raise OmnigentError(
-            f"harness_override only applies to executor.type "
-            f"{OMNIGENT_EXECUTOR_TYPE!r} agents; agent {agent.name!r} "
-            f"declares executor.type {executor_type!r}",
-            code=ErrorCode.INVALID_INPUT,
-        )
-    return value if namespaced_acp else canonical
+    require_harness_override_executor(agent, loaded.spec)
+    return canonical
 
 
 def _validated_harness_override_executor_type(agent: Agent) -> None:
@@ -2688,7 +2667,6 @@ def _validated_harness_override_executor_type(agent: Agent) -> None:
         omnigent executor type or the bundle cannot be loaded.
     """
     from omnigent.runtime import get_agent_cache
-    from omnigent.spec._omnigent_compat import OMNIGENT_EXECUTOR_TYPE
 
     try:
         loaded = get_agent_cache().load(
@@ -2700,61 +2678,7 @@ def _validated_harness_override_executor_type(agent: Agent) -> None:
             f"agent {agent.name!r} failed to load: {exc}",
             code=ErrorCode.INVALID_INPUT,
         ) from exc
-    executor_type = loaded.spec.executor.type
-    if executor_type != OMNIGENT_EXECUTOR_TYPE:
-        raise OmnigentError(
-            f"harness_override 'auto' only applies to executor.type "
-            f"{OMNIGENT_EXECUTOR_TYPE!r} agents; agent {agent.name!r} "
-            f"declares executor.type {executor_type!r}",
-            code=ErrorCode.INVALID_INPUT,
-        )
-
-
-#: ``executor.config`` key by which a spec hands its brain harness to Smart
-#: Routing. ``auto`` is the only accepted value.
-SMART_ROUTING_HARNESS_CONFIG_KEY = "smart_routing_harness"
-
-#: The ``harness_override`` sentinel meaning "the router picks the harness".
-AUTO_HARNESS_SENTINEL = "auto"
-
-
-def _validated_spec_smart_routing_harness(spec: AgentSpec) -> str | None:
-    """
-    Read a spec's opt-in for routing its own brain harness.
-
-    A spec that pins ``executor.config.harness`` also pins the family every
-    sub-agent is routed within, so a cross-family sub-agent cannot stay on its
-    declared harness. ``smart_routing_harness: auto`` lets such a spec keep its
-    pin for a normal session and hand the harness to the router when Smart
-    Routing is on.
-
-    Validated on the same rules as :func:`_validated_harness_override`: the
-    value must be the ``"auto"`` sentinel, and only an ``executor.type:
-    omnigent`` spec has a swappable brain harness to give away.
-
-    :param spec: The bound agent's parsed spec.
-    :returns: ``"auto"`` when the spec opts in, else ``None``.
-    :raises OmnigentError: ``invalid_input`` for any other value, or for the
-        key on a non-omnigent executor type.
-    """
-    from omnigent.spec._omnigent_compat import OMNIGENT_EXECUTOR_TYPE
-
-    value = spec.executor.config.get(SMART_ROUTING_HARNESS_CONFIG_KEY)
-    if value is None:
-        return None
-    key = f"executor.config.{SMART_ROUTING_HARNESS_CONFIG_KEY}"
-    if value != AUTO_HARNESS_SENTINEL:
-        raise OmnigentError(
-            f"invalid {key}: must be {AUTO_HARNESS_SENTINEL!r}, got {value!r}",
-            code=ErrorCode.INVALID_INPUT,
-        )
-    if spec.executor.type != OMNIGENT_EXECUTOR_TYPE:
-        raise OmnigentError(
-            f"{key} only applies to executor.type {OMNIGENT_EXECUTOR_TYPE!r} "
-            f"agents; this spec declares executor.type {spec.executor.type!r}",
-            code=ErrorCode.INVALID_INPUT,
-        )
-    return AUTO_HARNESS_SENTINEL
+    require_harness_override_executor(agent, loaded.spec, auto=True)
 
 
 def _utc_day(epoch_seconds: int) -> str:

@@ -37,7 +37,10 @@ identity/share pages. Only project owners can edit work rules inline under
   loaded explicitly, with no per-row requests. Unloaded names use IDs. Full role
   instructions stay in Team.
 - `role-placement`: In Team → Edit team (or a role's No session entry) →
-  Agent & model, human Managers choose the project's
+  Agent & model, Team shows the effective harness and permission mode when
+  available. The owner can pick a supported mode, inherit the default, or
+  remove an unsupported mode with **Remove permission_mode**.
+  Human Managers choose the project's
   placement or another active role's placement on an owner-owned host, and an
   authorized project, role or server agent. Server agents load in pages of at most
   100 with an explicit Load more agents control. Role-derived placements and agents

@@ -190,6 +190,7 @@ from omnigent.server.feature_flags import Feature
 from omnigent.server.host_registry import HostConnection, HostRegistry, RunnerExitReports
 from omnigent.server.launch_resolver import (
     _derive_terminal_launch_args_from_spec,
+    _spec_routes_its_own_harness,
     resolve_launch_harness,
 )
 from omnigent.server.launcher_executor import run_launcher_call
@@ -444,7 +445,6 @@ from omnigent.server.routes._sessions.helpers import (
     _validated_cost_control_mode_override,
     _validated_harness_override,
     _validated_harness_override_executor_type,
-    _validated_spec_smart_routing_harness,
     _validated_subagent_routing_override,
     _wait_for_managed_runner_tunnel,
     _wait_for_runner_client,
@@ -13955,40 +13955,6 @@ def _fixed_native_routing_harness(
     return harness if harness in AUTO_NATIVE_ROUTING_HARNESSES else None
 
 
-def _spec_routes_its_own_harness(
-    body: SessionCreateInput,
-    spec: AgentSpec | None,
-) -> bool:
-    """Whether this create must hand the brain harness to the router.
-
-    A spec pinning ``executor.config.harness`` also pins the family its
-    sub-agents are routed within, so a two-headed agent loses the head that
-    lives in the other family. ``smart_routing_harness: auto`` opts the spec out
-    of its own pin for a Smart Routing session, taking the same ``"auto"``
-    sentinel path the brain-harness picker offers by hand.
-
-    Off unless Smart Routing is on for this create, so a spec carrying the key
-    behaves exactly as before with routing off. Deliberately narrow otherwise:
-    a client's explicit ``harness_override`` or ``model_override`` is the user's
-    own pick and outranks the spec, and a child / named sub-agent create is
-    routed by the spawn and turn paths (which read the parent's routing state),
-    not here.
-
-    :param body: The validated create request.
-    :param spec: The selected launch spec.
-    :returns: ``True`` when ``harness_override`` must become ``"auto"``.
-    :raises OmnigentError: ``invalid_input`` when the spec's opt-in value is
-        not the ``"auto"`` sentinel, or sits on a non-omnigent executor type.
-    """
-    if body.cost_control_mode_override != "on":
-        return False
-    if body.harness_override is not None or body.model_override is not None:
-        return False
-    if body.parent_session_id is not None or body.sub_agent_name is not None:
-        return False
-    return spec is not None and _validated_spec_smart_routing_harness(spec) is not None
-
-
 def _spawn_pins_its_harness(
     body: SessionCreateInput,
     agent: Agent,
@@ -14704,7 +14670,12 @@ async def _create_session_from_existing_agent(
     # harness is not decided until the first message, so there is no single
     # harness whose model could be routed here.
     _spec_auto_brain = not _native_smart_routing and _spec_routes_its_own_harness(
-        body, selection_spec
+        selection_spec,
+        cost_control_mode_override=body.cost_control_mode_override,
+        harness_override=body.harness_override,
+        model_override=body.model_override,
+        parent_session_id=body.parent_session_id,
+        sub_agent_name=body.sub_agent_name,
     )
     _fixed_native_harness = (
         None
@@ -15116,17 +15087,19 @@ async def _create_session_from_existing_agent(
                 "permission_mode can't be combined with terminal_launch_args or sub_agent_name",
                 code=ErrorCode.INVALID_INPUT,
             )
-        try:
-            permission_launch_args = created_session_launch_args(
+        if approval_required:
+            from omnigent.factory.role_launch import role_create_permission_args
+
+            permission_launch_args = role_create_permission_args(
                 selected_harness, body.permission_mode
             )
-        except ValueError as exc:
-            raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
-
-    if approval_required and body.permission_mode is not None:
-        from omnigent.factory.role_launch import role_permission_args
-
-        permission_launch_args = role_permission_args(selected_harness, body.permission_mode)
+        else:
+            try:
+                permission_launch_args = created_session_launch_args(
+                    selected_harness, body.permission_mode
+                )
+            except ValueError as exc:
+                raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
 
     # Native-terminal pass-through args.
     #

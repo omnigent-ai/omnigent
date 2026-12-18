@@ -298,13 +298,17 @@ class _Tool:
     run: _Run | None
 
 
-def _in_thread(action: Callable[..., Any], *names: str, **fixed: Any) -> _Run:
+def _in_thread(
+    action: Callable[..., Any], *names: str, with_launch_request: bool = False, **fixed: Any
+) -> _Run:
     """Run *action* (``factory, caller, *args, **kwargs``) off the event loop, passing
     the arguments named in *names* positionally and the rest as keywords."""
 
     async def run(call: _Call, arguments: BaseModel) -> Any:
         values = arguments.model_dump(exclude_unset=True)
         positional = [values.pop(name) for name in names]
+        if with_launch_request:
+            values["launch_request"] = call.request
         for name in _PAGING:
             if name in type(arguments).model_fields:
                 values[name] = getattr(arguments, name)
@@ -342,7 +346,9 @@ def _receipted(action: Callable[..., Any], *names: str) -> _Run:
 async def _update_identity(call: _Call, arguments: BaseModel) -> Any:
     """Update an identity, then carry a changed name or persona into its running sessions."""
     assert isinstance(arguments, _IdentityUpdate)
-    updated = await _in_thread(identities.update_identity, "identity_id")(call, arguments)
+    updated = await _in_thread(
+        identities.update_identity, "identity_id", with_launch_request=True
+    )(call, arguments)
     edited = arguments.model_fields_set
     if call.request is not None and ("name" in edited or "instructions" in edited):
         # The store accepts other spellings of an id; sessions carry its stored form.
@@ -727,7 +733,7 @@ TOOLS: tuple[_Tool, ...] = (
         "shown only when the owner is the one asking; owner_set lists which are set. Read "
         "it before adding one, to reuse a suitable role." + _SCOPE,
         _IdentityPage,
-        _in_thread(identities.list_identities),
+        _in_thread(identities.list_identities, with_launch_request=True),
     ),
     _Tool(
         "identity_create",
@@ -736,7 +742,7 @@ TOOLS: tuple[_Tool, ...] = (
         "reserved. Only the owner in person sets the agent reference and overrides that "
         "choose what runs as the owner." + _SCOPE,
         IdentityCreate,
-        _in_thread(identities.create_identity),
+        _in_thread(identities.create_identity, with_launch_request=True),
     ),
     _Tool(
         "identity_update",

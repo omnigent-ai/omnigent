@@ -1503,6 +1503,10 @@ export interface ProjectIdentity {
   agent_is_role_copy?: boolean;
   /** The role's own saved permission mode; null when it inherits one. */
   saved_permission_mode?: string | null;
+  /** Resolved for the next launch. Older servers omit these fields. */
+  effective_harness?: string | null;
+  effective_permission_mode?: string | null;
+  available_permission_modes?: string[];
   retired: { retired_at: number; reason: string } | null;
 }
 
