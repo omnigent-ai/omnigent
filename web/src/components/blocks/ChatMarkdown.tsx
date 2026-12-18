@@ -61,6 +61,7 @@ import { VideoPlayer, type VideoPlayerProps } from "@/components/VideoPlayer";
 import { isRemoteVideoUrl, isVideoFile } from "@/lib/video";
 import { useThrottledValue } from "@/hooks/useThrottledValue";
 import { withBasePath } from "@/lib/basePath";
+import { projectFileLinkWithoutSliceKey, withProjectSliceKey } from "@/lib/projectUrl";
 import { copyText } from "@/lib/clipboard";
 import { absoluteWorkspacePath } from "@/lib/composerContext";
 import { followLinkWithPopupFallback } from "@/lib/openLinkInApp";
@@ -485,7 +486,10 @@ export function WorkspaceFileLink({
   ...props
 }: WithHastNode<React.ComponentPropsWithoutRef<"a">>) {
   const marked = (props as Record<string, unknown>)[WORKSPACE_FILE_LINK_ATTR];
-  const path = typeof marked === "string" ? marked : "";
+  // Bare project URLs also arrive marked as workspace paths.
+  const target = typeof marked === "string" ? marked : href;
+  const projectHref = target ? projectFileLinkWithoutSliceKey(target, "navigation") : null;
+  const path = typeof marked === "string" && projectHref === null ? marked : "";
   const {
     open: openWorkspaceFile,
     unopenable,
@@ -524,10 +528,13 @@ export function WorkspaceFileLink({
     // `/c/<id>`) under the deployment base path; no-op for external URLs, `#`
     // fragments, and at the origin root. The router basename does not reach raw
     // markdown anchors, so they are prefixed here.
-    const rebased = typeof href === "string" ? withBasePath(href) : href;
+    const destination = projectHref ?? href;
+    const rebased = typeof destination === "string" ? withBasePath(destination) : destination;
+    const download = props.download != null && props.download !== false;
     // Streamdown renders external links with target="_blank"; those need the
     // popup fallback so a click still works where new tabs can't open.
-    const blankHref = props.target === "_blank" && typeof rebased === "string" ? rebased : null;
+    const blankHref =
+      !download && props.target === "_blank" && typeof rebased === "string" ? rebased : null;
     const pullRequest = githubPullRequest(rebased);
     const video = typeof href === "string" && isRemoteVideoUrl(href) ? href : null;
     const linkTitle = title ?? (pullRequest || video ? rebased : undefined);
@@ -545,7 +552,7 @@ export function WorkspaceFileLink({
     );
     const link = (
       <a
-        href={rebased}
+        href={download && rebased ? withProjectSliceKey(rebased) : rebased}
         className={cn(STREAMDOWN_LINK_CLASS, className)}
         title={linkTitle}
         data-streamdown="link"
@@ -1057,10 +1064,12 @@ function ZoomableMarkdownImage({
   [WORKSPACE_IMAGE_ATTR]: workspacePath,
   ...props
 }: WithHastNode<React.ComponentProps<"img">> & { [WORKSPACE_IMAGE_ATTR]?: string }) {
-  if (workspacePath) {
+  const source = workspacePath ?? src;
+  const keyedSrc = typeof source === "string" ? withProjectSliceKey(source) : undefined;
+  if (workspacePath && keyedSrc === workspacePath) {
     return <WorkspaceMarkdownImage path={workspacePath} alt={alt ?? ""} />;
   }
-  const resolvedSrc = typeof src === "string" ? src : undefined;
+  const resolvedSrc = keyedSrc && keyedSrc !== source ? withBasePath(keyedSrc) : keyedSrc;
   return <ZoomableImage {...props} src={resolvedSrc} alt={alt ?? ""} />;
 }
 

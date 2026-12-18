@@ -38,7 +38,7 @@ import {
 } from "@/lib/factoryApi";
 import { Link, useSearchParams } from "@/lib/routing";
 import { ApiError } from "@/lib/sessionsApi";
-import { projectLinkName, safeProjectLinkUrl } from "@/lib/projectLinkUrl";
+import { projectLinkHref, projectLinkName } from "@/lib/projectLinkUrl";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -426,7 +426,7 @@ export function ProjectFileRow({
   if (file.ticket_id) ticketSearch.set("ticket", file.ticket_id);
   const isLink = file.type === "link";
   const name = isLink ? projectLinkName(file.link_url, file.title) : file.title || file.filename;
-  const destination = isLink ? safeProjectLinkUrl(file.link_url) : null;
+  const destination = isLink ? projectLinkHref(file.link_url) : null;
   return (
     <li className="flex items-center gap-3 p-3">
       {destination ? (

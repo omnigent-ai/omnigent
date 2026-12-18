@@ -8,6 +8,7 @@ import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import userEvent from "@testing-library/user-event";
 import { readProjectFileDraft, saveProjectFileDraft } from "./projectFileDrafts";
+import { SLICE_KEY_PARAM } from "@/lib/routingKey";
 import { factoryKeys } from "@/lib/factoryApi";
 import { FileViewer, PROJECT_COMMENT_LINK_MAX_PAGES } from "@/shell/FileViewer";
 import { ProjectFilesView } from "./ProjectFilesView";
@@ -968,8 +969,10 @@ describe("Factory files", () => {
     );
   });
 
+  const savedFileUrl = `${window.location.origin}/v1/projects/project/files/other/content`;
   it.each([
     ["https://example.com/doc", 1],
+    [savedFileUrl, 1],
     ["javascript:alert(1)", 1],
     ["javascript:alert(1)", 2],
   ] as const)(
@@ -978,7 +981,8 @@ describe("Factory files", () => {
       const state = await serve();
       Object.assign(state.file, {
         type: "link",
-        link_url: destination,
+        link_url:
+          destination === savedFileUrl ? `${destination}?${SLICE_KEY_PARAM}=project` : destination,
         description: "Keep description",
         content_type: "application/x.omnigent-link",
       });
@@ -996,13 +1000,17 @@ describe("Factory files", () => {
         />,
       );
       if (level === 1) {
+        if (destination === savedFileUrl) {
+          const rowLink = await screen.findByRole("link", { name: "Open link: Design notes" });
+          expect(rowLink).toHaveAttribute("href", destination);
+        }
         fireEvent.click(await screen.findByRole("button", { name: /Design notes/ }));
         await screen.findByText("Keep description");
         expect(screen.queryByRole("button", { name: "Edit link" })).toBeNull();
         expect(screen.queryByRole("button", { name: /Actions for/ })).toBeNull();
-        expect(!!screen.queryByRole("link", { name: /Open link/ })).toBe(
-          destination.startsWith("https:"),
-        );
+        const openLink = screen.queryByRole("link", { name: /Open link/ });
+        if (destination.startsWith("javascript:")) expect(openLink).toBeNull();
+        else expect(openLink).toHaveAttribute("href", destination);
         expect(state.requests.some((r) => /\/(content|comments)$/.test(r.url.pathname))).toBe(
           false,
         );
@@ -1498,11 +1506,13 @@ describe("Factory files", () => {
         const copied = new URL(await navigator.clipboard.readText());
         expect.soft(copied.pathname).toBe(`${deploymentBase}${prefix}/projects/project`);
         expect(copied.searchParams.get("artifact")).toBe("file");
+        expect(copied.searchParams.has(SLICE_KEY_PARAM)).toBe(false);
         fireEvent.click(within(toolbar()).getByRole("button", { name: "Open in new tab" }));
         const openedViewer = new URL(opened.pop()!);
         expect.soft(openedViewer.pathname).toBe(`${deploymentBase}${prefix}/projects/project`);
         expect(openedViewer.searchParams.get("artifact")).toBe("file");
         expect(openedViewer.searchParams.get("full")).toBe("1");
+        expect(openedViewer.searchParams.has(SLICE_KEY_PARAM)).toBe(false);
         fireEvent.click(await preview().findByText("Relative notes"));
         expect(paths).toEqual([]);
         expect(screen.getByTestId("url")).toHaveTextContent("comment=linked");
@@ -1637,6 +1647,7 @@ describe("Factory files", () => {
         expect(commentReads.every((r) => r.url.searchParams.get("limit") === "50")).toBe(true);
         const copiedComment = await copyReview();
         expect(new URL(copiedComment).searchParams.get("comment")).toBe("linked");
+        expect(new URL(copiedComment).searchParams.has(SLICE_KEY_PARAM)).toBe(false);
         await mode("Preview", toolbar());
         fireEvent.click(await preview().findByRole("link", { name: "Related notes" }));
         expect(

@@ -6,6 +6,7 @@ import { ImageLightboxProvider } from "@/components/ImageLightbox";
 import { FileViewerContext } from "@/shell/FileViewerContext";
 import type { FileContentResponse } from "@/hooks/useFileContent";
 import type * as workspaceFiles from "@/hooks/useWorkspaceChangedFiles";
+import { SLICE_KEY_PARAM } from "@/lib/routingKey";
 import { captureDownloads } from "@/test/downloadTestHelpers";
 import { BlockRenderer } from "./BlockRenderer";
 import { FilePathAwareMessageResponse } from "./ChatMarkdown";
@@ -123,6 +124,15 @@ function renderMarkdown(
 }
 
 describe("assistant workspace markdown images", () => {
+  it("keys project images but leaves Markdown links unkeyed", async () => {
+    const content = "/v1/projects/project/files/file/content";
+    const keyed = `${content}?${SLICE_KEY_PARAM}=project`;
+    renderMarkdown(`![Screenshot](${content}) [Download](${content}) [Old link](${keyed})`);
+    expect(await screen.findByRole("img", { name: "Screenshot" })).toHaveAttribute("src", keyed);
+    expect(screen.getByRole("link", { name: "Download" })).toHaveAttribute("href", content);
+    expect(screen.getByRole("link", { name: "Old link" })).toHaveAttribute("href", content);
+  });
+
   it.each([false, true])(
     "loads an authenticated blob in streaming=%s replies",
     async (streaming) => {
