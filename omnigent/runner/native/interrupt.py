@@ -219,7 +219,7 @@ _UNIFORM_INTERRUPT: dict[str, _UniformInterrupt] = {
         "inject_interrupt",
         "qwen_native_interrupt_failed",
         "qwen-native interrupt",
-        (RuntimeError,),
+        (RuntimeError, OSError),
         True,
     ),
     "devin": _UniformInterrupt(

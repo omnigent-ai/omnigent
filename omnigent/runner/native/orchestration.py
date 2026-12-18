@@ -4790,16 +4790,16 @@ def _configured_context_window(agent_spec: AgentSpec | ResolvedSpec | None) -> i
 
 
 def _qwen_settings_env_inherited(agent_os_env: OSEnvSpec | None) -> dict[str, str] | None:
-    """Return the Qwen settings variables the launched Qwen process would inherit.
+    """Return the Qwen settings variables an unsandboxed Qwen process would inherit.
 
     With no sandbox spec, or ``type: none``, the terminal copies the runner's whole
-    environment. An active sandbox passes a parent variable only when
-    ``env_passthrough`` names it (see :func:`omnigent.inner.os_env.build_helper_env`),
-    but may still hide the file it names; that settings file is not copied out.
+    environment, so the host's settings are the child's. An active sandbox hides
+    host files the host can't enumerate (``/etc/qwen-code`` included), so the
+    launch leaves its Qwen settings alone rather than copy host files out.
 
     :param agent_os_env: The agent's os_env, or ``None`` when it declares none.
     :returns: e.g. ``{"QWEN_CODE_SYSTEM_SETTINGS_PATH": "/etc/ci/settings.json"}``, or
-        ``None`` when the launch must leave Qwen's own settings alone.
+        ``None`` under an active sandbox.
     """
     from omnigent.harnesses.qwen_native.bridge import (
         QWEN_SYSTEM_DEFAULTS_ENV_VAR,
@@ -4807,16 +4807,13 @@ def _qwen_settings_env_inherited(agent_os_env: OSEnvSpec | None) -> dict[str, st
     )
 
     sandbox = agent_os_env.sandbox if agent_os_env is not None else None
-    unsandboxed = sandbox is None or sandbox.type == "none"
-    passthrough = set((sandbox.env_passthrough or []) if sandbox is not None else [])
-    inherited = {
+    if sandbox is not None and sandbox.type != "none":
+        return None
+    return {
         name: os.environ[name]
         for name in (QWEN_SYSTEM_SETTINGS_ENV_VAR, QWEN_SYSTEM_DEFAULTS_ENV_VAR)
-        if os.environ.get(name) and (unsandboxed or name in passthrough)
+        if os.environ.get(name)
     }
-    if not unsandboxed and QWEN_SYSTEM_SETTINGS_ENV_VAR in inherited:
-        return None
-    return inherited
 
 
 async def _auto_create_qwen_terminal(
@@ -4981,6 +4978,12 @@ async def _auto_create_qwen_terminal(
     qwen_env: dict[str, str] = {}
     context_window = _configured_context_window(agent_spec)
     inherited_settings = _qwen_settings_env_inherited(agent_os_env)
+    if context_window and inherited_settings is None:
+        _logger.debug(
+            "qwen-native: session %s runs sandboxed; leaving Qwen's own settings and "
+            "context window in place.",
+            session_id,
+        )
     if context_window and inherited_settings is not None:
         try:
             qwen_env.update(
