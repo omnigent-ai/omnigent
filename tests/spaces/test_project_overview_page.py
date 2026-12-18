@@ -84,47 +84,36 @@ def _run(
     return {step["label"]: step for step in json.loads(result.stdout)}
 
 
-def test_a_populated_board_shows_counts_sections_and_review_tickets(tmp_path: Path) -> None:
-    items = [
-        _ticket("in_progress", "Sample task one", needsInput=True),
-        _ticket("review", "Sample in review"),
-        _ticket("done", "Sample shipped", updatedAgoSeconds=3600),
-    ]
-    seen = _run(tmp_path, _seed(items))["first"]
-    assert seen["tiles"] == ["0 Open", "1 Working", "1 Review", "1 Done"]
-    for expected in (
-        "Needs you",
-        "Sample task one",
-        "Question open",
-        "Sample in review",
-        "Sample shipped",
-    ):
-        assert expected in seen["text"], expected
-    assert not seen["skeleton"]
-    assert seen["timers"] == 1  # the next refresh is armed
-
-
-def test_sections_hold_their_own_tickets_and_show_more_and_fewer_work(tmp_path: Path) -> None:
+def test_a_populated_board_holds_each_ticket_in_its_section_and_show_more_and_fewer_work(
+    tmp_path: Path,
+) -> None:
     items = [
         _ticket("in_progress", f"Work {n}", updatedAgoSeconds=100 * (n + 1)) for n in range(8)
     ]
     items[0]["needsInput"] = True  # also matches "In progress", which skips what is already shown
     items += [
+        _ticket(
+            "review", "Sample in review", updatedAgoSeconds=150
+        ),  # Factory's default Review stage
         _ticket("open", "Open question", needsInput=True, updatedAgoSeconds=50),
         _ticket("open", "Open plain", updatedAgoSeconds=60),
         _ticket("done", "Recent done", updatedAgoSeconds=3600),
         _ticket("done", "Old done", updatedAgoSeconds=86400 * 30),
     ]
-    seen = _run(tmp_path, _seed(items), [{"click": "Show 1 more"}, {"click": "Show fewer"}])
-    needs, progress, opened, shipped = seen["first"]["sectionTexts"]
-    assert "Work 0" in needs and "Open question" in needs
+    seen = _run(tmp_path, _seed(items), [{"click": "Show 2 more"}, {"click": "Show fewer"}])
+    first = seen["first"]
+    assert first["tiles"] == ["2 Open", "8 Working", "1 Review", "2 Done"]
+    assert not first["skeleton"] and first["timers"] == 1  # loaded; the next refresh is armed
+    needs, progress, opened, shipped = first["sectionTexts"]
+    assert "Work 0" in needs and "Open question" in needs and "Question open" in needs
     assert "Work 0" not in progress and "Work 1" in progress  # shown above, so skipped here
-    assert "Show 1 more" in progress  # seven match; six are shown
+    assert "Sample in review" in progress  # the Review stage counts as in progress
+    assert "Show 2 more" in progress  # eight match; six are shown
     assert "Open question" not in opened and "Open plain" in opened
     assert "Recent done" in shipped and "Old done" not in shipped
     more, fewer = seen["click#0"], seen["click#1"]
-    assert more["rows"] == seen["first"]["rows"] + 1 and "Show fewer" in more["text"]
-    assert "Show 1 more" in fewer["text"] and fewer["rows"] == seen["first"]["rows"]
+    assert more["rows"] == first["rows"] + 2 and "Show fewer" in more["text"]
+    assert "Show 2 more" in fewer["text"] and fewer["rows"] == first["rows"]
 
 
 def test_the_page_says_so_while_connecting_and_recovers_when_the_host_answers(
@@ -370,6 +359,24 @@ def test_a_read_interrupted_by_hiding_is_dropped_and_retried_with_the_last_board
     assert "Sample shipped" in final["text"] and "Couldn't" not in final["text"]
     assert final["reads"] >= hidden["reads"] + 5, "showing the page started a fresh whole read"
     assert final["timers"] == 1
+
+    # Hidden and shown again while stage reads are pending: the read that overlapped the hide is
+    # dropped once it settles, and a fresh whole read starts by itself, with no timer fired.
+    quick = _run(
+        tmp_path,
+        _seed(items),
+        [{"host": {"latencyMs": 300}}, "fire", {"wait": 400}, "hide", "show", {"wait": 2500}],
+    )
+    pending = quick["show#4"]
+    assert pending["text"] == quick["first"]["text"] and "Couldn't" not in pending["text"]
+    settled = quick["wait#5"]
+    # The dropped read starts four requests (five if a stage read began before the hide); the
+    # fresh whole read is five more.
+    assert settled["reads"] >= quick["first"]["reads"] + 9, (
+        "the dropped read and a fresh whole one"
+    )
+    assert "Sample shipped" in settled["text"] and "Couldn't" not in settled["text"]
+    assert not settled["skeleton"] and settled["timers"] == 1
 
 
 def test_a_transient_failure_after_a_good_board_keeps_it_with_a_notice_that_clears(

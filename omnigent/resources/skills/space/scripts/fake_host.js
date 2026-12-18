@@ -44,6 +44,7 @@
     ticketConsent: 'granted',
     holdNext: null,
     pendingByMethod: table(),
+    counted: table(), // request id -> method, while it counts as pending
     peakByMethod: table(),
   };
 
@@ -468,6 +469,14 @@
     }
   }
 
+  // A request stops counting as pending exactly once: when it is answered or when it is cancelled.
+  function settle(id) {
+    var method = state.counted[id];
+    if (method === undefined) return;
+    delete state.counted[id];
+    state.pendingByMethod[method] -= 1;
+  }
+
   function run(message) {
     if (state.cancelled[message.id]) return;
     var outcome = dispatch(message);
@@ -478,7 +487,7 @@
       code: outcome.failed ? outcome.error.code : null,
     });
     if (state.cancelled[message.id]) return;
-    state.pendingByMethod[message.method] -= 1;
+    settle(message.id);
     reply(message.id, outcome);
   }
 
@@ -487,11 +496,13 @@
     if (!message || message.v !== 1) return;
     if (message.kind === 'cancel') {
       state.cancelled[message.id] = true;
+      settle(message.id);
       state.held = state.held.filter(function (item) { return item.id !== message.id; });
       return;
     }
     if (message.kind !== 'request') return;
     state.received.push({ at: now(), method: message.method });
+    state.counted[message.id] = message.method;
     state.pendingByMethod[message.method] = (state.pendingByMethod[message.method] || 0) + 1;
     state.peakByMethod[message.method] = Math.max(
       state.peakByMethod[message.method] || 0, state.pendingByMethod[message.method]);
