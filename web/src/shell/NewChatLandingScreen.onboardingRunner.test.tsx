@@ -1,6 +1,6 @@
 // The new-session picker preselects the runner picked in desktop onboarding
 // (resolved by useOnboardingRunnerHost), ahead of the remembered host.
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type * as SandboxModelOptionsModule from "@/hooks/useSandboxModelOptions";
 
 vi.mock("@/hooks/useSandboxModelOptions", async (importOriginal) => ({
@@ -43,6 +43,9 @@ import type { AvailableAgent } from "@/hooks/useAvailableAgents";
 import { useAvailableAgents } from "@/hooks/useAvailableAgents";
 import { useOnboardingRunnerHost } from "@/hooks/useOnboardingRunnerHost";
 import { readLastHostChoice, writeLastHostChoice } from "@/lib/hostPreferences";
+import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
+import type { ServerInfo } from "@/lib/capabilities";
+import { ComposerPresentationContext, type ComposerPresentation } from "./composerPresentation";
 import { NewChatLandingScreen, resetLandingDraft } from "./NewChatDialog";
 
 let searchParams = new URLSearchParams();
@@ -61,6 +64,7 @@ vi.mock("@/lib/identity", () => ({
   resolveIdentity: vi.fn(async () => null),
 }));
 vi.mock("@/hooks/useHosts", () => ({
+  useHostFileMentions: () => null,
   useHosts: vi.fn(),
   useHostModelOptions: vi.fn(() => ({ data: [] })),
   useInstallHarness: vi.fn(() => ({ mutate: vi.fn(), isPending: false })),
@@ -105,6 +109,14 @@ function renderLanding() {
 }
 
 const chip = () => screen.getByTestId("new-chat-landing-host-chip");
+
+const FLOATING_PANEL: ComposerPresentation = {
+  kind: "floating",
+  launch: vi.fn(),
+  onFilePicker: vi.fn(),
+  openAppPage: vi.fn(),
+  subscribeShown: () => () => {},
+};
 
 beforeEach(() => {
   vi.mocked(useHosts).mockReturnValue({
@@ -171,5 +183,43 @@ describe("NewChatLandingScreen onboarding runner", () => {
     await act(async () => {});
     expect(chip().getAttribute("aria-label")).not.toContain("remembered-box");
     expect(chip().getAttribute("aria-label")).not.toContain("onboarding-box");
+  });
+
+  it("in the floating panel, skips an offline onboarding host that isn't this Mac, and doesn't remember it", async () => {
+    // The shell says this Mac never hosted, so the panel offers only online hosts.
+    const shell = window as unknown as { omnigentDesktop?: unknown };
+    shell.omnigentDesktop = {
+      kind: "electron",
+      getHostIdentity: async () => ({ cliInstalled: false, hostId: null }),
+    };
+    onTestFinished(() => {
+      delete shell.omnigentDesktop;
+    });
+    vi.mocked(useHosts).mockReturnValue({
+      data: [
+        { host_id: "host_1", name: "remembered-box", owner: "me", status: "online" } as Host,
+        { host_id: "host_2", name: "onboarding-box", owner: "me", status: "offline" } as Host,
+      ],
+    } as ReturnType<typeof useHosts>);
+    vi.mocked(useOnboardingRunnerHost).mockReturnValue({ pending: false, hostId: "host_2" });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const info = {
+      managed_sandboxes_enabled: false,
+      smart_routing_sources: { external: false, oss: false },
+      features: {},
+    } as unknown as ServerInfo;
+    render(<NewChatLandingScreen />, {
+      wrapper: ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={client}>
+          <CapabilitiesProvider info={info}>
+            <ComposerPresentationContext.Provider value={FLOATING_PANEL}>
+              {children}
+            </ComposerPresentationContext.Provider>
+          </CapabilitiesProvider>
+        </QueryClientProvider>
+      ),
+    });
+    await waitFor(() => expect(chip().getAttribute("aria-label")).toContain("remembered-box"));
+    expect(readLastHostChoice()).toBe("host_1");
   });
 });

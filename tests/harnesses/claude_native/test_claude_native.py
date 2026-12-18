@@ -401,6 +401,7 @@ def test_claude_terminal_request_launcher_plugin_wraps(tmp_path, monkeypatch) ->
     """
 
     from omnigent.claude_launcher import ClaudeLauncher
+    from omnigent.harnesses.claude_native import bridge as claude_native_bridge
 
     class _IsaacLauncher(ClaudeLauncher):
         def launch(self, command, args):
@@ -410,10 +411,11 @@ def test_claude_terminal_request_launcher_plugin_wraps(tmp_path, monkeypatch) ->
     monkeypatch.setattr(importlib.metadata, "entry_points", lambda *, group: [entry_point])
     monkeypatch.setenv("OMNIGENT_CLAUDE_LAUNCHER", "isaac")
     monkeypatch.chdir(tmp_path)
+    bridge_dir = _test_bridge_dir(tmp_path, monkeypatch)
     body = claude_native._claude_terminal_request(
         ("--resume", "s", "--append-system-prompt", "Review like a staff engineer."),
         command="claude",
-        bridge_dir=_test_bridge_dir(tmp_path, monkeypatch),
+        bridge_dir=bridge_dir,
         append_system_prompt="Claude Code is running in the session terminal.",
     )
     spec = body["spec"]
@@ -421,15 +423,17 @@ def test_claude_terminal_request_launcher_plugin_wraps(tmp_path, monkeypatch) ->
     # Claude's argv is now passed through isaac after the ``--`` separator.
     assert spec["args"][0] == "--"
     assert spec["args"][1:3] == ["--resume", "s"]
-    # Omnigent's prompt joins the caller's flag, so the launch carries the caller's prompt once.
+    # A resumed launch keeps the caller's flag as is; Omnigent's prompt rides SessionStart.
     prompt_values = [
         spec["args"][index + 1]
         for index, arg in enumerate(spec["args"])
         if arg == "--append-system-prompt"
     ]
-    assert prompt_values == [
-        "Claude Code is running in the session terminal.\n\nReview like a staff engineer."
-    ]
+    assert prompt_values == ["Review like a staff engineer."]
+    startup_context = bridge_dir / claude_native_bridge.CLAUDE_STARTUP_CONTEXT_FILE
+    assert startup_context.read_text(encoding="utf-8") == (
+        "Claude Code is running in the session terminal."
+    )
     # The bridge MCP + hook injection still rides along.
     assert "--mcp-config" in spec["args"]
     assert "--settings" in spec["args"]
@@ -1069,6 +1073,102 @@ def test_ucode_config_refreshes_live_models_and_builds_picker_options(
         },
     ]
 
+    # The fable filter works on a copy, so the remembered discovery keeps every family.
+    (remembered,) = [catalog for _, catalog in claude_native._live_claude_discovery.values()]
+    assert "fable" in remembered.families
+
+    # Opting in to fable between picker resolutions shows it from the reused discovery.
+    from omnigent.onboarding.provider_config import ProviderEntry
+
+    workspace_state.fable_enabled = True
+    entry = ProviderEntry(name="test", kind="databricks", profile="test-profile")
+    with claude_native.reusing_live_claude_discovery(300.0):
+        shown = claude_native._native_claude_config_from_entry(entry)
+    assert len(calls) == 2
+    assert shown is not None
+    assert shown.env["ANTHROPIC_DEFAULT_FABLE_MODEL"] == "system.ai.claude-fable-5"
+    assert "system.ai.claude-fable-5" in shown.routable_models
+
+
+def test_live_claude_catalog_reuses_a_recent_discovery_only_where_allowed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Resolutions discover live; the picker's scope reuses a recent success, never a failure."""
+    monkeypatch.setattr(
+        "omnigent.runtime.credentials.databricks.resolve_databricks_workspace",
+        lambda profile: SimpleNamespace(host="https://example.com", token="token"),
+    )
+    answers: list[DatabricksClaudeCatalog | Exception] = [
+        DatabricksClaudeCatalog(
+            families={"opus": "catalog-opus-a"}, model_ids=("catalog-opus-a",)
+        ),
+        DatabricksClaudeCatalog(
+            families={"opus": "catalog-opus-b"}, model_ids=("catalog-opus-b",)
+        ),
+        OSError("model listing unavailable"),
+    ]
+
+    def _discover(host: str, token: str) -> DatabricksClaudeCatalog:
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(
+        "omnigent.models.databricks_model_discovery.discover_databricks_claude_catalog",
+        _discover,
+    )
+    key = ("test-profile", "https://example.com")
+
+    first = claude_native._live_claude_catalog(*key)
+    with claude_native.reusing_live_claude_discovery(300.0):
+        assert claude_native._live_claude_catalog(*key) is first
+    assert len(answers) == 2
+
+    # Outside the picker's scope every resolution discovers, refreshing what it reuses.
+    newer = claude_native._live_claude_catalog(*key)
+    assert newer.families == {"opus": "catalog-opus-b"}
+    with claude_native.reusing_live_claude_discovery(300.0):
+        assert claude_native._live_claude_catalog(*key) is newer
+
+    remembered_at, _ = claude_native._live_claude_discovery[key]
+    claude_native._live_claude_discovery[key] = (remembered_at - 301.0, newer)
+    with claude_native.reusing_live_claude_discovery(300.0), pytest.raises(OSError):
+        claude_native._live_claude_catalog(*key)
+    assert claude_native._live_claude_discovery[key] == (remembered_at - 301.0, newer)
+
+
+def test_live_claude_catalog_keeps_each_profile_and_workspace_apart(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A reused discovery never answers for another profile's workspace."""
+    hosts = {"profile-a": "https://a.example.com", "profile-b": "https://b.example.com"}
+    monkeypatch.setattr(
+        "omnigent.runtime.credentials.databricks.resolve_databricks_workspace",
+        lambda profile: SimpleNamespace(host=hosts[profile], token=f"token-{profile}"),
+    )
+    discovered: list[str] = []
+
+    def _discover(host: str, token: str) -> DatabricksClaudeCatalog:
+        discovered.append(host)
+        model = f"catalog-opus-{host.removeprefix('https://')[0]}"
+        return DatabricksClaudeCatalog(families={"opus": model}, model_ids=(model,))
+
+    monkeypatch.setattr(
+        "omnigent.models.databricks_model_discovery.discover_databricks_claude_catalog",
+        _discover,
+    )
+
+    with claude_native.reusing_live_claude_discovery(300.0):
+        first_a = claude_native._live_claude_catalog("profile-a", hosts["profile-a"])
+        first_b = claude_native._live_claude_catalog("profile-b", hosts["profile-b"])
+        again_a = claude_native._live_claude_catalog("profile-a", hosts["profile-a"])
+
+    assert first_a.families == {"opus": "catalog-opus-a"}
+    assert first_b.families == {"opus": "catalog-opus-b"}
+    assert again_a is first_a
+    assert discovered == [hosts["profile-a"], hosts["profile-b"]]
+
 
 def test_claude_native_static_model_options_list_nothing(
     monkeypatch: pytest.MonkeyPatch,
@@ -1402,6 +1502,71 @@ def test_ucode_config_retains_live_fable_when_opted_in(
 
     assert config is not None
     assert config.env["ANTHROPIC_DEFAULT_FABLE_MODEL"] == "system.ai.claude-fable-5"
+
+    # Opting out, then back in, between picker resolutions shows Fable again.
+    from omnigent.onboarding.provider_config import ProviderEntry
+
+    entry = ProviderEntry(name="test", kind="databricks", profile="test-profile")
+    workspace_state.fable_enabled = False
+    with _picker_scope():
+        hidden = claude_native._native_claude_config_from_entry(entry)
+    workspace_state.fable_enabled = True
+    with _picker_scope():
+        shown = claude_native._native_claude_config_from_entry(entry)
+
+    assert hidden is not None and shown is not None
+    assert "ANTHROPIC_DEFAULT_FABLE_MODEL" not in hidden.env
+    assert "system.ai.claude-fable-5" not in hidden.routable_models
+    assert shown.env["ANTHROPIC_DEFAULT_FABLE_MODEL"] == "system.ai.claude-fable-5"
+    assert "system.ai.claude-fable-5" in shown.routable_models
+
+
+def _picker_scope() -> contextlib.AbstractContextManager[object]:
+    """The host picker's discovery-reuse scope, or a plain resolution before it existed."""
+    scope = getattr(claude_native, "reusing_live_claude_discovery", None)
+    return scope(300.0) if scope is not None else contextlib.nullcontext()
+
+
+def test_picker_resolutions_keep_each_profiles_workspace_models_apart(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A picker resolution answers with its own profile's current workspace models."""
+    from omnigent.onboarding.provider_config import ProviderEntry
+
+    # The staged workspace state, with working per-workspace listings in place of
+    # its failing discovery.
+    _stage_cached_models_fallback(monkeypatch)
+    hosts = {"profile-a": "https://a.example.com", "profile-b": "https://b.example.com"}
+    monkeypatch.setattr(
+        "omnigent.onboarding.databricks_config.get_workspace_url_for_profile", hosts.get
+    )
+    monkeypatch.setattr(
+        "omnigent.runtime.credentials.databricks.resolve_databricks_workspace",
+        lambda profile: SimpleNamespace(host=hosts[profile], token=f"token-{profile}"),
+    )
+
+    def _discover(host: str, token: str) -> DatabricksClaudeCatalog:
+        model = f"system.ai.claude-opus-{host.removeprefix('https://').split('.')[0]}"
+        return DatabricksClaudeCatalog(families={"opus": model}, model_ids=(model,))
+
+    monkeypatch.setattr(
+        "omnigent.models.databricks_model_discovery.discover_databricks_claude_catalog",
+        _discover,
+    )
+
+    def _opus(profile: str) -> str:
+        entry = ProviderEntry(name=profile, kind="databricks", profile=profile)
+        config = claude_native._native_claude_config_from_entry(entry)
+        assert config is not None
+        return config.env["ANTHROPIC_DEFAULT_OPUS_MODEL"]
+
+    with _picker_scope():
+        assert _opus("profile-a") == "system.ai.claude-opus-a"
+        assert _opus("profile-b") == "system.ai.claude-opus-b"
+        assert _opus("profile-a") == "system.ai.claude-opus-a"
+        # The same profile signed in to another workspace gets that workspace's models.
+        hosts["profile-a"] = "https://c.example.com"
+        assert _opus("profile-a") == "system.ai.claude-opus-c"
 
 
 def test_ucode_config_uses_cached_models_when_live_refresh_fails(
@@ -4478,6 +4643,120 @@ async def test_attach_with_reconnect_retries_after_websocket_exception(
     )
 
 
+def _runner_not_connected() -> ConnectionClosedError:
+    """The close the terminal-attach route sends while the session's runner is offline."""
+    return ConnectionClosedError(Close(1013, "session runner is not connected"), None)
+
+
+@pytest.mark.asyncio
+async def test_attach_with_reconnect_backs_off_to_a_minute_while_the_runner_is_offline(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Repeated 1013 closes wait longer each time, up to a minute, and are reported once.
+
+    The loop used to redial every 5 s and print a reconnect line each time, for as long as
+    a CLI stayed open against an offline runner.
+    """
+    sleeps: list[float] = []
+
+    async def record_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr(claude_native, "_sleep", record_sleep)
+    attach = _ScriptedAttach(script=[*(_runner_not_connected() for _ in range(9)), True])
+
+    await claude_native._attach_with_reconnect(
+        attach=attach,
+        attach_url="wss://example.com/attach",
+        headers={},
+        recover=lambda: _noop_async(),
+    )
+
+    steps = [0.5, 1, 2, 4, 8, 16, 32, 60, 60]
+    assert len(sleeps) == len(steps), sleeps
+    # Jittered over half to all of each step, so waiting CLIs don't redial together.
+    jittered = zip(sleeps, steps, strict=True)
+    assert all(step / 2 <= slept < step for slept, step in jittered), sleeps
+    err = capsys.readouterr().err
+    assert err.count("Claude session unavailable (session runner is not connected)") == 1, err
+    assert "reconnecting..." not in err
+
+
+@pytest.mark.asyncio
+async def test_attach_with_reconnect_starts_over_after_a_healthy_attach(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Once an attach has stayed up, the next offline runner waits briefly again."""
+    now = [0.0]
+    sleeps: list[float] = []
+
+    async def record_sleep(delay: float) -> None:
+        sleeps.append(delay)
+        now[0] += delay
+
+    async def attach(attach_url: str, *, headers: dict[str, str]) -> bool:
+        calls.append(attach_url)
+        if len(calls) == 5:
+            return True
+        if len(calls) == 4:
+            now[0] += 600  # the runner came back, and this attach stayed up ten minutes
+        raise _runner_not_connected()
+
+    calls: list[str] = []
+    monkeypatch.setattr(claude_native, "_sleep", record_sleep)
+    monkeypatch.setattr(claude_native, "_attach_clock", lambda: now[0])
+
+    await claude_native._attach_with_reconnect(
+        attach=attach,
+        attach_url="wss://example.com/attach",
+        headers={},
+        recover=lambda: _noop_async(),
+    )
+
+    assert len(sleeps) == 4, sleeps
+    assert 0.25 <= sleeps[0] <= 0.5 and 0.5 <= sleeps[1] <= 1 and 1 <= sleeps[2] <= 2, sleeps
+    assert 0.25 <= sleeps[3] <= 0.5, sleeps
+    # One notice per offline spell.
+    assert capsys.readouterr().err.count("session unavailable") == 2
+
+
+@pytest.mark.asyncio
+async def test_attach_with_reconnect_keeps_the_backoff_after_a_slow_failed_handshake(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A handshake that times out after 10 s attached nothing, so the backoff isn't reset."""
+    now = [0.0]
+    sleeps: list[float] = []
+
+    async def record_sleep(delay: float) -> None:
+        sleeps.append(delay)
+        now[0] += delay
+
+    async def attach(attach_url: str, *, headers: dict[str, str]) -> bool:
+        calls.append(attach_url)
+        if len(calls) == 5:
+            return True
+        if len(calls) == 4:
+            now[0] += 10
+            raise TimeoutError("timed out during opening handshake")
+        raise _runner_not_connected()
+
+    calls: list[str] = []
+    monkeypatch.setattr(claude_native, "_sleep", record_sleep)
+    monkeypatch.setattr(claude_native, "_attach_clock", lambda: now[0])
+
+    await claude_native._attach_with_reconnect(
+        attach=attach,
+        attach_url="wss://example.com/attach",
+        headers={},
+        recover=lambda: _noop_async(),
+    )
+
+    # Three refusals left the next step at 4 s; the failed handshake waits that, not 0.5 s.
+    assert len(sleeps) == 4, sleeps
+    assert sleeps[3] == 4, sleeps
+
+
 @pytest.mark.asyncio
 async def test_attach_with_reconnect_uses_session_name_in_clean_close_message(
     monkeypatch: pytest.MonkeyPatch,
@@ -5170,6 +5449,8 @@ class _FakeTerminalServer:
 
     accept_count: int = 0
     close_codes: list[int | None] = field(default_factory=list)
+    close_after: asyncio.Event | None = None
+    output_frames: tuple[bytes, ...] = ()
     release_event: asyncio.Event = field(default_factory=asyncio.Event)
     port: int = 0
 
@@ -5210,9 +5491,13 @@ async def _run_fake_ws_server(state: _FakeTerminalServer) -> Any:
         # a 1.0s probe before driving more behavior).
         with contextlib.suppress(asyncio.TimeoutError, ConnectionClosedError):
             await asyncio.wait_for(ws.recv(), timeout=1.0)
+        for frame in state.output_frames:
+            await ws.send(frame)
         if attempt < len(state.close_codes):
             code = state.close_codes[attempt]
             if code is not None:
+                if state.close_after is not None:
+                    await state.close_after.wait()
                 await ws.close(code=code, reason="bounce")
                 return
         # No scripted close → hold open until released.
@@ -5574,6 +5859,7 @@ class _AttachWSStub:
         :param output_frames: Binary terminal output frames to emit
             before blocking forever, e.g. ``[b"tail"]``.
         """
+        self.close_code: int | None = None
         self.close_calls: list[tuple[int, str]] = []
         self.sent: list[str | bytes] = []
         self._output_frames = list(output_frames or [])
@@ -5614,6 +5900,7 @@ class _AttachWSStub:
         :param reason: WebSocket close reason.
         :returns: None.
         """
+        self.close_code = code
         self.close_calls.append((code, reason))
 
 
@@ -5714,6 +6001,134 @@ async def test_attach_local_terminal_closes_ws_when_terminal_probe_reports_gone(
         if stdout_w != -1:
             os.close(stdout_w)
         os.close(stdout_r)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("close_code", [WS_CLOSE_TERMINAL_DETACHED, 1013])
+async def test_attach_local_terminal_drains_output_before_relay_close(close_code: int) -> None:
+    """A peer close while stdout is blocked must preserve the buffered tail and close code."""
+    probing = asyncio.Event()
+    watcher_done = asyncio.Event()
+    state = _FakeTerminalServer(
+        close_codes=[close_code], close_after=probing, output_frames=(b"x" * (512 * 1024), b"tail")
+    )
+    server = await _run_fake_ws_server(state)
+
+    async def probe() -> bool:
+        if not probing.is_set():
+            watcher = asyncio.current_task()
+            assert watcher is not None
+            watcher.add_done_callback(lambda _: watcher_done.set())
+            probing.set()
+        return False
+
+    stdin_r, stdin_w = os.pipe()
+    stdout_r, stdout_w = os.pipe()
+    attach = asyncio.create_task(
+        claude_native.attach_local_terminal(
+            f"ws://127.0.0.1:{state.port}/attach",
+            headers={},
+            stdin_fd=stdin_r,
+            stdout_fd=stdout_w,
+            terminal_gone_probe=probe,
+            terminal_gone_watch_interval_s=0.01,
+        )
+    )
+    try:
+        with os.fdopen(stdout_r, "rb") as stdout:
+            with os.fdopen(stdout_w, "wb"):
+                # The first frame fills the pipe. Leave the tail queued until the watcher exits.
+                await asyncio.wait_for(watcher_done.wait(), timeout=budget(2))
+                output = asyncio.create_task(asyncio.to_thread(stdout.read))
+                with pytest.raises(ConnectionClosedError) as closed:
+                    await asyncio.wait_for(attach, timeout=budget(2))
+                assert closed.value.rcvd is not None and closed.value.rcvd.code == close_code
+            assert await output == b"".join(state.output_frames)
+    finally:
+        attach.cancel()
+        await asyncio.gather(attach, return_exceptions=True)
+        os.close(stdin_r)
+        os.close(stdin_w)
+        probing.set()
+        server.close()
+        await server.wait_closed()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("swallow_all_cancels", [False, True])
+async def test_attach_local_terminal_propagates_relay_close_during_offline_probe(
+    monkeypatch: pytest.MonkeyPatch,
+    swallow_all_cancels: bool,
+) -> None:
+    """A 503 probe that consumes cancellation must not block or outlive reconnect."""
+    probing = asyncio.Event()
+    release_probe = asyncio.Event()
+    get_calls = 0
+    watcher: asyncio.Task[Any] | None = None
+    state = _FakeTerminalServer(close_codes=[1011], close_after=probing)
+    server = await _run_fake_ws_server(state)
+
+    async def offline_get(client: httpx.AsyncClient, path: str) -> httpx.Response:
+        """Model AnyIO consuming the attach cancellation during TCP connect."""
+        nonlocal get_calls, watcher
+        get_calls += 1
+        if not probing.is_set():
+            watcher = asyncio.current_task()
+            probing.set()
+            cancellations = 0
+            while not release_probe.is_set():
+                try:
+                    await release_probe.wait()
+                except asyncio.CancelledError:
+                    cancellations += 1
+                    if cancellations > 1 and not swallow_all_cancels:
+                        raise
+        return httpx.Response(503)
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", offline_get)
+
+    async def probe() -> bool:
+        """Use the same terminal status check as the reconnect loop."""
+        return await claude_native._is_terminal_resource_gone(
+            base_url="http://127.0.0.1", headers={}, session_id="session", terminal_id="term"
+        )
+
+    stdin_r, stdin_w = os.pipe()
+    attach = asyncio.create_task(
+        claude_native.attach_local_terminal(
+            f"ws://127.0.0.1:{state.port}/attach",
+            headers={},
+            stdin_fd=stdin_r,
+            terminal_gone_probe=probe,
+            terminal_gone_watch_interval_s=0.01,
+        )
+    )
+    try:
+        done, _ = await asyncio.wait({attach}, timeout=budget(2))
+        assert attach in done, "relay closed but attach is still waiting for the watcher"
+        with pytest.raises(ConnectionClosedError) as closed:
+            attach.result()
+        assert closed.value.rcvd is not None and closed.value.rcvd.code == 1011
+        assert watcher is not None
+        release_probe.set()
+        await asyncio.wait({watcher}, timeout=budget(1))
+        if swallow_all_cancels:
+            assert watcher.done(), "watcher kept polling after attach returned"
+            watcher.result()
+            assert get_calls == 1
+        else:
+            assert watcher.cancelled()
+    finally:
+        release_probe.set()
+        if watcher is not None:
+            watcher.cancel()
+        attach.cancel()
+        await asyncio.gather(attach, return_exceptions=True)
+        os.close(stdin_r)
+        os.close(stdin_w)
+        probing.set()
+        server.close()
+        await server.wait_closed()
 
 
 @pytest.mark.asyncio
@@ -10407,6 +10822,56 @@ def test_provider_config_for_native_claude_attributes_a_unity_gateway(
     ]
 
 
+@pytest.mark.parametrize(
+    ("window", "inherited", "expected"),
+    [(None, None, None), (250_000, None, "250000"), (250_000, "90000", None)],
+)
+def test_auto_compact_window_yields_to_an_explicit_launch_env(
+    window: int | None,
+    inherited: str | None,
+    expected: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A role's window applies unless the launch env sets one; no window keeps Claude's own."""
+    monkeypatch.delenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW", raising=False)
+    if inherited is not None:
+        monkeypatch.setenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW", inherited)
+    window_kwargs = {} if window is None else {"auto_compact_window": window}
+    terminal_env = claude_native.build_native_claude_terminal_env(None, **window_kwargs)
+    assert terminal_env.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW") == expected
+
+
+def test_a_legacy_window_label_without_the_identity_binding_sets_no_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An ordinary session's copied window label never reaches Claude's environment."""
+    from omnigent.stores.conversation_store import (
+        AUTO_COMPACT_WINDOW_LABEL_KEY,
+        auto_compact_window_from_labels,
+    )
+
+    monkeypatch.delenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW", raising=False)
+    legacy = {AUTO_COMPACT_WINDOW_LABEL_KEY: "120000"}
+    window = auto_compact_window_from_labels(legacy)
+    terminal_env = claude_native.build_native_claude_terminal_env(None, auto_compact_window=window)
+    assert "CLAUDE_CODE_AUTO_COMPACT_WINDOW" not in terminal_env
+
+
+def test_the_terminal_ensure_request_window_reaches_the_claude_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A recreated terminal gets the window the server sent with its ensure, if valid."""
+    from omnigent.runner.resource_routes import _requested_auto_compact_window
+
+    monkeypatch.delenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW", raising=False)
+    terminal_env = claude_native.build_native_claude_terminal_env(
+        None, auto_compact_window=_requested_auto_compact_window({"auto_compact_window": 120_000})
+    )
+    assert terminal_env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "120000"
+    assert _requested_auto_compact_window({"auto_compact_window": 999}) is None
+    assert _requested_auto_compact_window({"auto_compact_window": True}) is None
+
+
 def test_bedrock_config_for_native_claude_static_key(monkeypatch: pytest.MonkeyPatch) -> None:
     """A ``bedrock`` provider sets the Bedrock env trio and no apiKeyHelper.
 
@@ -10919,6 +11384,60 @@ class _capture_warnings:
         return False
 
 
+@pytest.mark.parametrize("history_kind", ["ordinary", "compacted_api", "compacted_native"])
+@pytest.mark.parametrize("is_meta", [None, False, True])
+def test_claude_transcript_records_preserve_hidden_user_context(
+    tmp_path: Path, history_kind: str, is_meta: bool | None
+) -> None:
+    """Replayed context stays available to Claude without becoming a user bubble."""
+    from omnigent.harnesses.claude_native.bridge import read_transcript_items_since
+
+    # Plain text: the reader drops an all-<system-reminder> message on its own.
+    reminder = "Codebase and user instructions"
+    messages: list[dict[str, Any]] = [
+        {
+            "type": "message",
+            "role": "user",
+            "content": (
+                reminder
+                if history_kind == "compacted_native"
+                else [{"type": "input_text", "text": reminder}]
+            ),
+            **({"is_meta": is_meta} if is_meta is not None else {}),
+        },
+        {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "Continue the task"}],
+        },
+    ]
+    items = (
+        messages
+        if history_kind == "ordinary"
+        else [{"type": "compaction", "compacted_messages": messages}]
+    )
+    records = claude_native._claude_transcript_records_from_session_items(
+        items,
+        session_id="conv_test",
+        external_session_id="02857840-6362-408f-b41f-309e396ed7c6",
+        cwd=tmp_path,
+        bridge_dir=tmp_path / "bridge",
+    )
+    user_records = [record for record in records if record["type"] == "user"]
+    assert len(user_records) == 2
+    assert user_records[0]["message"] == {"role": "user", "content": reminder}
+    transcript_path = tmp_path / "session.jsonl"
+    transcript_path.write_text(
+        "".join(json.dumps(record) + "\n" for record in records), encoding="utf-8"
+    )
+    _, _, replayed = read_transcript_items_since(transcript_path, 0, agent_name="claude-native-ui")
+    assert [item.data["content"][0]["text"] for item in replayed] == (
+        ["Continue the task"] if is_meta else [reminder, "Continue the task"]
+    )
+    assert user_records[0].get("isMeta", False) is bool(is_meta)
+    assert "isMeta" not in user_records[1]
+
+
 def test_claude_transcript_records_handles_compaction_item() -> None:
     """Compaction items replace prior records with compacted_messages."""
     items: list[dict[str, Any]] = [
@@ -11261,7 +11780,7 @@ def test_transcript_records_fence_copied_history_that_reaches_the_model(
 
     if copied_item.get("is_meta") is True:
         expected = [
-            ("Use the parent's skill to run the checks.", False),
+            ("Use the parent's skill to run the checks.", True),
             ("Inherited history is reference only.", True),
             ("Hi", False),
         ]

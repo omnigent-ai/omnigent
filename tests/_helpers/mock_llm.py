@@ -1,6 +1,16 @@
 """Mock-provider readiness and captured request inspection, shared by process and browser tests."""
 
+from pathlib import Path
+
 import httpx
+
+
+def mock_llm_url(log_path: Path) -> str | None:
+    """Read the complete startup announcement, or return None while the server boots."""
+    for line in log_path.read_text().splitlines(keepends=True):
+        if line.startswith("MOCK_LLM_PORT=") and line.endswith("\n"):
+            return f"http://127.0.0.1:{int(line.removeprefix('MOCK_LLM_PORT='))}"
+    return None
 
 
 def mock_llm_answers(base_url: str) -> bool:
@@ -45,6 +55,12 @@ def captured_tool_result(requests: list[dict], call_id: str) -> str:
     ``function_call_output`` item, so every harness reports it. Returns the
     result's own text verbatim — the runner's JSON — not a re-encoded copy.
     """
+    found = find_captured_tool_result(requests, call_id)
+    return f"no captured tool result for {call_id!r}" if found is None else found
+
+
+def find_captured_tool_result(requests: list[dict], call_id: str) -> str | None:
+    """Like :func:`captured_tool_result`, but ``None`` when the call has no result yet."""
     for request in reversed(requests):
         if not isinstance(request, dict):
             continue
@@ -67,7 +83,7 @@ def captured_tool_result(requests: list[dict], call_id: str) -> str:
                 and entry.get("call_id") == call_id
             ):
                 return tool_result_text(entry.get("output"), error=None)
-    return f"no captured tool result for {call_id!r}"
+    return None
 
 
 def tool_result_text(payload: object, *, error: object) -> str:

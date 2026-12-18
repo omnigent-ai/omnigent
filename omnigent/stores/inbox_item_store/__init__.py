@@ -10,6 +10,15 @@ from omnigent.entities import InboxItem
 
 # Items one session may post.
 INBOX_ITEMS_PER_SESSION = 10
+# Starts the duplicate key of a card the server posts itself, such as an owner notice
+# credited to the Lead. The session's cap never refuses one, though it counts toward it;
+# its one-key-per-topic duplicate rule keeps it from flooding.
+SERVER_CARD_KEY_PREFIX = "server:"
+
+
+def is_server_card_key(dedupe_key: str) -> bool:
+    """Whether *dedupe_key* marks a card the server posted, not the session's agent."""
+    return dedupe_key.startswith(SERVER_CARD_KEY_PREFIX)
 
 
 class DuplicateInboxItemError(Exception):
@@ -58,6 +67,14 @@ class NewInboxItem:
     expires_at: int | None = None
 
 
+@dataclasses.dataclass(frozen=True)
+class InboxItemCreateResult:
+    """Created item and whether its transaction retired an existing key holder."""
+
+    item: InboxItem
+    replaced_expired: bool
+
+
 class InboxItemStore(ABC):
     """Abstract base for Inbox item persistence. Every method is scoped to one owner."""
 
@@ -85,11 +102,11 @@ class InboxItemStore(ABC):
         :param dedupe_key: A versioned key, e.g. ``"v1:3f2a..."``.
         """
 
-    @abstractmethod
     def create(self, item: NewInboxItem, *, retire_item_id: str | None = None) -> InboxItem:
         """Insert *item* as an unread item, in one transaction with its admission checks.
 
-        Each session may hold :data:`INBOX_ITEMS_PER_SESSION` items. The count
+        Each session may hold :data:`INBOX_ITEMS_PER_SESSION` items; a server card
+        (:func:`is_server_card_key`) counts but is never refused. The count
         and the insert share one write transaction, which serializes them on
         SQLite; on databases with concurrent writers, posts racing for the last
         place can each commit, so the cap is a bound, not an exact limit.
@@ -102,6 +119,17 @@ class InboxItemStore(ABC):
         :raises DuplicateInboxItemError: If another item already holds the key.
         :raises InboxSessionCapError: If the session already holds its maximum.
         :raises InboxItemTooLargeError: If a text field is too large to store.
+        """
+        return self.create_with_result(item, retire_item_id=retire_item_id).item
+
+    @abstractmethod
+    def create_with_result(
+        self, item: NewInboxItem, *, retire_item_id: str | None = None
+    ) -> InboxItemCreateResult:
+        """Like :meth:`create`, also returning the committed retirement outcome.
+
+        A concurrent expired holder may be retired even when *retire_item_id* is
+        absent. The result describes the successful write, not that preflight hint.
         """
 
     @abstractmethod
@@ -123,6 +151,24 @@ class InboxItemStore(ABC):
         :param limit: Page size.
         :returns: The page and the cursor for the next page, or ``None`` at the end.
         """
+
+    def list_for_user_with_unread_count(
+        self,
+        user_id: str,
+        *,
+        statuses: frozenset[str] | None = None,
+        created_after: int | None = None,
+        after: tuple[int, str] | None = None,
+        limit: int = 50,
+    ) -> tuple[list[InboxItem], tuple[int, str] | None, int | None]:
+        """Like :meth:`list_for_user`, with the owner's unread total if the reads prove it.
+
+        Return ``None`` for the total when a separate :meth:`count_unread` is needed.
+        """
+        items, cursor = self.list_for_user(
+            user_id, statuses=statuses, created_after=created_after, after=after, limit=limit
+        )
+        return items, cursor, None
 
     @abstractmethod
     def count_unread(self, user_id: str, *, limit: int) -> int:

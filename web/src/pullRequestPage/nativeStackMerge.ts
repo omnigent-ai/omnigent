@@ -20,7 +20,7 @@ export interface NativeStackMergeHandoff {
 
 export const MERGE_ON_GITHUB = {
   label: "Merge on GitHub",
-  paletteLabel: "Merge Pull Request on GitHub",
+  paletteLabel: "Merge pull request on GitHub",
   keywords: ["merge", "stack", "github", "pull request", "pr"],
 } as const;
 

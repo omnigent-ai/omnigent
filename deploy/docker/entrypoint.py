@@ -46,6 +46,7 @@ if TYPE_CHECKING:
 
     from omnigent.server.managed_hosts import ManagedSandboxDeployment
     from omnigent.stores.artifact_store import ArtifactStore
+    from omnigent.stores.memory_store import MemoryStore
 
 logging.basicConfig(level=logging.INFO, stream=sys.stderr, force=True)
 logger = logging.getLogger("omnigent-docker")
@@ -275,6 +276,8 @@ def log_capabilities(
     sandbox_config: ManagedSandboxDeployment | None,
     github_config: object | None,
     github_store: object | None,
+    *,
+    memory_store: MemoryStore | None = None,
 ) -> None:
     """
     Log the same flags ``/v1/info`` exposes, so a missing ``sandbox:``
@@ -290,13 +293,15 @@ def log_capabilities(
     :param sandbox_config: The resolved sandbox deployment, or ``None``.
     :param github_config: The GitHub App config, or ``None``.
     :param github_store: The GitHub connection store, or ``None``.
+    :param memory_store: The constructed memory store, or ``None``.
     """
     managed = sandbox_config is not None and sandbox_config.managed_launch_supported
     logger.info(
-        "Capabilities: managed_sandboxes=%s provider=%s github_app=%s",
+        "Capabilities: managed_sandboxes=%s provider=%s github_app=%s memory_store=%s",
         managed,
         sandbox_config.default.provider if managed and sandbox_config else None,
         github_config is not None and github_store is not None,
+        type(memory_store).__name__ if memory_store is not None else None,
     )
 
 
@@ -332,7 +337,7 @@ def build_app(resolved_config: _ResolvedConfig | None = None) -> _BuiltApp:
     )
     from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
     from omnigent.stores.host_store import HostStore
-    from omnigent.stores.memory_store.sqlalchemy_store import SqlAlchemyMemoryStore
+    from omnigent.stores.memory_store import create_memory_store
     from omnigent.stores.permission_store.sqlalchemy_store import (
         SqlAlchemyPermissionStore,
     )
@@ -353,7 +358,7 @@ def build_app(resolved_config: _ResolvedConfig | None = None) -> _BuiltApp:
     policy_store = SqlAlchemyPolicyStore(database_url)
     scheduled_task_store = SqlAlchemyScheduledTaskStore(database_url)
     project_store = SqlAlchemyProjectStore(database_url)
-    memory_store = SqlAlchemyMemoryStore(database_url)
+    memory_store = create_memory_store(None, database_url, cfg.get("memory"))
     # Fail startup loud on a malformed `sandbox:` section (an operator
     # typo should not surface as a runtime 502 on the first managed
     # session); the startup catch-all below logs it.
@@ -495,7 +500,7 @@ def build_app(resolved_config: _ResolvedConfig | None = None) -> _BuiltApp:
         databricks_store=databricks_store,
     )
 
-    log_capabilities(sandbox_config, github_config, github_store)
+    log_capabilities(sandbox_config, github_config, github_store, memory_store=memory_store)
 
     return _BuiltApp(app=app, host=resolved_config.host, port=resolved_config.port)
 

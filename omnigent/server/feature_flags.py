@@ -2,8 +2,8 @@
 
 Release feature defaults can be overridden by comma-separated names in
 ``OMNIGENT_FEATURES``; prefix a name with ``-`` to disable it. Values are
-resolved once when an application, route factory or runner resource registry
-is built, giving each one an immutable snapshot.
+returned as immutable snapshots. Application and registry instances may retain
+one, while launch-time gates resolve a fresh snapshot for each launch.
 """
 
 from __future__ import annotations
@@ -19,18 +19,29 @@ _logger = logging.getLogger(__name__)
 
 FEATURES_ENV_VAR = "OMNIGENT_FEATURES"
 _REMOVED_HARNESS_INSTALL_ENV_VAR = "OMNIGENT_HARNESS_INSTALL_ENABLED"
-# Features made unconditional; leftover names or ``-name`` kill switches are ignored.
-# ``gadgets`` was renamed to ``spaces``; the old name never enables anything.
-_RETIRED_FEATURES = frozenset({"custom_agents_settings_ui", "gadgets"})
+# Retired features; leftover names or ``-name`` kill switches are ignored with a warning.
+# ``gadgets`` was renamed to ``spaces``; the old name never enables anything. Panes always have
+# sharp corners, so ``floating_panes`` no longer does anything.
+_RETIRED_FEATURES = frozenset(
+    {
+        "custom_agents_settings_ui",
+        "floating_panes",
+        "gadgets",
+        "sidebar_saved_views",
+        "sidebar_windowed_rows",
+    }
+)
 
 
 class Feature(StrEnum):
     """Canonical release-feature keys accepted by ``OMNIGENT_FEATURES``."""
 
     SANDBOX_PROFILES = "sandbox_profiles"
+    DAYTONA_SNAPSHOT_REACTIVATION = "daytona_snapshot_reactivation"
     SESSION_ORCHESTRATION = "session_orchestration"
     SCRIPTED_SESSIONS = "scripted_sessions"
     SIBLING_SESSIONS = "sibling_sessions"
+    SIBLING_ROOM_PRECHECK = "sibling_room_precheck"
     PEER_SESSION_MESSAGING = "peer_session_messaging"
     CODEX_PLAN_AT_LAUNCH = "codex_plan_at_launch"
     USAGE_PAGE = "usage_page"
@@ -42,19 +53,23 @@ class Feature(StrEnum):
     IMPORT_REVIEW = "import_review"
     SIDEBAR_GROUPING_UI = "sidebar_grouping_ui"
     CLAUDE_OSC_STATUS = "claude_osc_status"
+    CLAUDE_EMPTY_STDIN_SHELL = "claude_empty_stdin_shell"
     WORKSPACE_CONTENT_SEARCH = "workspace_content_search"
     GRID_SESSIONS_DISPLAY_UI = "grid_sessions_display_ui"
     AUTOMATIONS = "automations"
     AUTOMATIONS_V2 = "automations_v2"
+    SESSION_TRIGGERS = "session_triggers"
     ONE_TIME_AUTOMATIONS = "one_time_automations"
     AUTOMATION_RETRIES = "automation_retries"
+    AUTOMATION_DEFERRED_STARTS = "automation_deferred_starts"
     AUTOMATION_OVERLAP_MODE = "automation_overlap_mode"
     AUTOMATION_OVERLAP_QUEUE = "automation_overlap_queue"
+    AUTOMATION_POLICIES = "automation_policies"
     AUTOMATION_RUN_HISTORY_CHART = "automation_run_history_chart"
     SESSION_TIMERS = "session_timers"
     SESSION_LOOPS = "session_loops"
     SPLITTABLE_TERMINAL_VIEW_UI = "splittable_terminal_view_ui"
-    SIDEBAR_WINDOWED_ROWS = "sidebar_windowed_rows"
+    SIDEBAR_OWNER_FILTER_ALL_DEFAULT = "sidebar_owner_filter_all_default"
     CHAT_COMPOSER_CODEMIRROR = "chat_composer_codemirror"
     WORKFLOWS = "workflows"
     SESSION_OVERVIEW = "session_overview"
@@ -70,12 +85,36 @@ class Feature(StrEnum):
     QUICK_PICK_PALETTE = "quick_pick_palette"
     FLOATING_COMPOSER = "floating_composer"
     WORKSPACE_SIDEBAR_V2 = "workspace_sidebar_v2"
-    SIDEBAR_SAVED_VIEWS = "sidebar_saved_views"
-    FLOATING_PANES = "floating_panes"
+    CHROME_BROWSER = "chrome_browser"
+    CHROME_BROWSER_AGENT_TOOLS = "chrome_browser_agent_tools"
     SPACES = "spaces"
+    SPACE_SHARING = "space_sharing"
+    SPACE_OWNER_CACHE = "space_owner_cache"
     SHARED_SESSION_UPDATES_SOCKET = "shared_session_updates_socket"
+    REDUCED_UI_POLLING = "reduced_ui_polling"
     PULL_REQUESTS_V2 = "pull_requests_v2"
+    PULL_REQUEST_OPEN_IN_OMNIGENT = "pull_request_open_in_omnigent"
     FACTORY = "factory"
+    FACTORY_DIGEST_WRITES = "factory_digest_writes"
+    FACTORY_OUTBOX_ELECTION = "factory_outbox_election"
+    FACTORY_FORWARDED_TURN_CAPS = "factory_forwarded_turn_caps"
+    FACTORY_OWNER_HANDOFFS = "factory_owner_handoffs"
+    FACTORY_HOME_IDEAS = "factory_home_ideas"
+    TERMINAL_THEME_COLORS = "terminal_theme_colors"
+    TERMINAL_FILE_UPLOAD = "terminal_file_upload"
+    WORKING_COPY_SNAPSHOT = "working_copy_snapshot"
+    COMPARISON_PATCH_DIFFS = "comparison_patch_diffs"
+    GITHUB_READ_BUDGET = "github_read_budget"
+    GITHUB_ETAG_READS = "github_etag_reads"
+    HOST_SAVED_INPUT_SCAN = "host_saved_input_scan"
+    SERVING_CAPACITY = "serving_capacity"
+    SAVED_MESSAGE_DELIVERY = "saved_message_delivery"
+    TRANSIENT_ERROR_RETRIES = "transient_error_retries"
+    SCHEDULED_RUN_SANDBOX_CLEANUP = "scheduled_run_sandbox_cleanup"
+    INBOX_SUBAGENT_READ_ONLY = "inbox_subagent_read_only"
+    IMPORT_PROGRESS = "import_progress"
+    IMPORT_CONCURRENT_SAVES = "import_concurrent_saves"
+    IMPORT_SKIP_KNOWN = "import_skip_known"
 
 
 class FeatureIntent(StrEnum):
@@ -101,6 +140,47 @@ class FeatureDefinition:
 
 
 FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
+    FeatureDefinition(
+        feature=Feature.DAYTONA_SNAPSHOT_REACTIVATION,
+        description="Check and reactivate registered Daytona snapshots before sandbox creation",
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.HOST_SAVED_INPUT_SCAN,
+        description=(
+            "Turning this off pauses saved-input delivery through the host path, "
+            "including newly saved inputs, until it is turned back on"
+        ),
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
+        default_enabled=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.SERVING_CAPACITY,
+        description=(
+            "Share identical in-flight polling reads and let automations wait "
+            "for a reconnecting host"
+        ),
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.SAVED_MESSAGE_DELIVERY,
+        description=(
+            "Use the newer saved-message delivery: bounded recovery, receipts, retries "
+            "and session-status handling"
+        ),
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
     FeatureDefinition(
         feature=Feature.CODEX_PLAN_AT_LAUNCH,
         description="Start Codex in Plan mode with host compatibility checks",
@@ -137,6 +217,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="server",
         review_by_release="0.24.0",
         default_enabled=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.SIBLING_ROOM_PRECHECK,
+        description=(
+            "Refuse a create into a full session family before storing the session, with "
+            "the error the family join gives"
+        ),
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
+        follows=Feature.SERVING_CAPACITY,
     ),
     FeatureDefinition(
         feature=Feature.PEER_SESSION_MESSAGING,
@@ -192,6 +283,20 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         frontend_visible=False,
     ),
     FeatureDefinition(
+        feature=Feature.AUTOMATION_DEFERRED_STARTS,
+        description=(
+            "Defer an automation run whose runner a rate limit kept from connecting while "
+            "its host reported it alive: it starts again after a growing, jittered wait, "
+            "for up to 30 minutes, with or without retries. Safe beside older database "
+            "schedulers: one that claims a deferred run cancels it past max_retries or "
+            "starts it at once, as it does any retry, and never runs it twice"
+        ),
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
+        follows=Feature.SERVING_CAPACITY,
+    ),
+    FeatureDefinition(
         feature=Feature.AUTOMATION_OVERLAP_MODE,
         description=(
             "Save an overlap_mode other than allow on automations, so a scheduled run is "
@@ -218,6 +323,22 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         frontend_visible=False,
     ),
     FeatureDefinition(
+        feature=Feature.AUTOMATION_POLICIES,
+        description=(
+            "Save policies on automations, which every session a run starts is given "
+            "before its prompt is sent. Servers that have it are safe in any on/off mix: "
+            "off, they do no policy reads or writes at run start or launch, an automation "
+            "that has policies "
+            "fails its runs, and its sessions cannot launch others, until it is back on "
+            "or the policies are removed. A process from before it starts those sessions "
+            "without the policies, so turn it on once a rolling upgrade has replaced "
+            "every older process"
+        ),
+        owner="server",
+        review_by_release="0.33.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
         feature=Feature.AUTOMATION_RUN_HISTORY_CHART,
         description=(
             "Chart of an automation's runs per day by outcome, with its success rate, "
@@ -240,6 +361,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
             "only once every server sharing the database runs a release that reads them; an "
             "older one fails to decode the rows. Turning it off stops new timers, not "
             "existing ones"
+        ),
+        owner="server",
+        review_by_release="0.26.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.SESSION_TRIGGERS,
+        description=(
+            "Automations that run on Omnigent session and project events; needs "
+            "automations_v2. Turn it on only once every server on the database runs a "
+            "release with it, and off, with the event automations paused, before a rollback"
         ),
         owner="server",
         review_by_release="0.26.0",
@@ -329,6 +461,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         default_enabled=True,
     ),
     FeatureDefinition(
+        feature=Feature.CLAUDE_EMPTY_STDIN_SHELL,
+        description=(
+            "Run Claude's Bash commands through a packaged wrapper with empty stdin, "
+            "so a command that reads input ends at once"
+        ),
+        owner="runner",
+        review_by_release="0.33.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
         feature=Feature.WORKSPACE_CONTENT_SEARCH,
         description="Search workspace file contents through the session runner",
         owner="web",
@@ -337,10 +480,10 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         default_enabled=True,
     ),
     FeatureDefinition(
-        feature=Feature.SIDEBAR_WINDOWED_ROWS,
-        description="Mount only the sidebar session rows near the viewport",
+        feature=Feature.SIDEBAR_OWNER_FILTER_ALL_DEFAULT,
+        description="Default the sidebar owner filter to All when no choice is saved",
         owner="web",
-        review_by_release="0.24.0",
+        review_by_release="0.33.0",
     ),
     FeatureDefinition(
         feature=Feature.CHAT_COMPOSER_CODEMIRROR,
@@ -352,7 +495,8 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         feature=Feature.WORKFLOWS,
         description="Workflows and session journals across the API, UI and agent tools",
         owner="server",
-        review_by_release="0.24.0",
+        review_by_release="0.25.0",
+        default_enabled=True,
     ),
     FeatureDefinition(
         feature=Feature.SESSION_OVERVIEW,
@@ -429,10 +573,39 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.27.0",
     ),
     FeatureDefinition(
+        feature=Feature.SPACE_OWNER_CACHE,
+        description=(
+            "Owner-side space cache: the process that owns a space serves its data from memory, "
+            "requests carry a space routing key, and a non-owner refuses with wrong_replica. "
+            'Off keeps every space request on the uncached path. Read "Before enabling" in '
+            "omnigent/spaces/ownership.py first"
+        ),
+        owner="server",
+        review_by_release="0.27.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.SPACE_SHARING,
+        description=(
+            "Sharing spaces and their templates with people and groups. Off refuses new grants "
+            "and hides template links; existing grants, listing and revoking still work"
+        ),
+        owner="server",
+        review_by_release="0.33.0",
+        frontend_visible=False,
+        default_enabled=True,
+    ),
+    FeatureDefinition(
         feature=Feature.QUICK_PICK_PALETTE,
         description="Run the ⌘K command palette on the fuzzy-matching QuickPick list",
         owner="web",
         review_by_release="0.24.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.FACTORY_HOME_IDEAS,
+        description="Show Agent Factory starter cards on the New session homepage",
+        owner="web",
+        review_by_release="0.29.0",
     ),
     FeatureDefinition(
         feature=Feature.FLOATING_COMPOSER,
@@ -447,17 +620,26 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.26.0",
     ),
     FeatureDefinition(
-        feature=Feature.SIDEBAR_SAVED_VIEWS,
-        description="Filter the sidebar's sessions by their pull request, and save views",
-        owner="web",
+        feature=Feature.CHROME_BROWSER,
+        description="Show a Chrome running on the session's host live in the workspace",
+        owner="server",
         review_by_release="0.28.0",
     ),
     FeatureDefinition(
-        feature=Feature.FLOATING_PANES,
-        description="Float the session's panes as rounded cards on the sidebar's color",
+        feature=Feature.CHROME_BROWSER_AGENT_TOOLS,
+        description=(
+            "With chrome_browser on, agents' browser tools drive the session host's own "
+            "Chrome instead of the desktop app's embedded browser"
+        ),
+        owner="server",
+        review_by_release="0.30.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.REDUCED_UI_POLLING,
+        description="Pause hidden-tab polls and slow healthy sidebar polling during live updates",
         owner="web",
-        review_by_release="0.27.0",
-        follows=Feature.WORKSPACE_SIDEBAR_V2,
+        review_by_release="0.32.0",
+        default_enabled=True,
     ),
     FeatureDefinition(
         feature=Feature.SHARED_SESSION_UPDATES_SOCKET,
@@ -472,10 +654,167 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.29.0",
     ),
     FeatureDefinition(
+        feature=Feature.PULL_REQUEST_OPEN_IN_OMNIGENT,
+        description="Open a pull request link in the chat's workspace sidebar on a plain click",
+        owner="web",
+        review_by_release="0.29.0",
+        follows=Feature.PULL_REQUESTS_V2,
+    ),
+    FeatureDefinition(
+        feature=Feature.FACTORY_DIGEST_WRITES,
+        description=(
+            "Reserve ticket digests by default when Factory is enabled. Opt out while any "
+            "reader sharing the database predates the compatible reader floor"
+        ),
+        owner="server",
+        review_by_release="0.30.0",
+        frontend_visible=False,
+        follows=Feature.FACTORY,
+    ),
+    FeatureDefinition(
+        feature=Feature.FACTORY_OUTBOX_ELECTION,
+        description="Elect a timed notification scanner where replicas can save remote turns",
+        owner="server",
+        review_by_release="0.30.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.FACTORY_OWNER_HANDOFFS,
+        description=(
+            "Allow ticket ownership handoffs only after every writer sharing the database "
+            "preserves independent owners; retain that writer floor during rollback"
+        ),
+        owner="server",
+        review_by_release="0.30.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.FACTORY_FORWARDED_TURN_CAPS,
+        description=(
+            "Cap Slack-forwarded Factory turns at Editor until their own end events. "
+            "Read for the whole deployment, with no user"
+        ),
+        owner="server",
+        review_by_release="0.30.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
         feature=Feature.FACTORY,
         description="Factory projects (beta): ticket boards, sharing and the project Lead",
         owner="server",
         review_by_release="0.30.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.TERMINAL_THEME_COLORS,
+        description="Color terminal panes from the active theme, including custom themes",
+        owner="web",
+        review_by_release="0.30.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.TERMINAL_FILE_UPLOAD,
+        description="Take files pasted or dropped on a terminal instead of losing them",
+        owner="web",
+        review_by_release="0.30.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.WORKING_COPY_SNAPSHOT,
+        description=(
+            "Capture each checkout's uncommitted work as a commit in a host-private Git store, "
+            "and serve the Diffs page's working-copy comparisons from it"
+        ),
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.SCHEDULED_RUN_SANDBOX_CLEANUP,
+        description=(
+            "Before a new-session managed scheduled run provisions its sandbox, tear down the "
+            "sandboxes of the task's earlier idle runs, within a bounded per-fire budget"
+        ),
+        owner="server",
+        review_by_release="0.28.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.TRANSIENT_ERROR_RETRIES,
+        description=(
+            "In the CLI's and host's SDK client, also ride out 502, 503, 504, a reset or a read "
+            "timeout on reads and idempotent writes, within the 429 retry budget"
+        ),
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.COMPARISON_PATCH_DIFFS,
+        description=(
+            "Show the Changes review's diffs from the host's patch of the comparison, "
+            "reading whole files only to expand them"
+        ),
+        owner="web",
+        review_by_release="0.33.0",
+        default_enabled=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.GITHUB_READ_BUDGET,
+        description=(
+            "Spend less of the host's GitHub API budget: slower pull request polls, fewer "
+            "repeat reads, and a pause until GitHub's rate limit resets"
+        ),
+        owner="server",
+        review_by_release="0.33.0",
+        default_enabled=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.GITHUB_ETAG_READS,
+        description=(
+            "Before reading a pull request with GraphQL, ask GitHub's REST API with ETags "
+            "whether it changed, and reuse the last read while it hasn't"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.INBOX_SUBAGENT_READ_ONLY,
+        description=(
+            "Read each mirrored sub-agent's session in the Inbox, so its approvals can't be "
+            "answered there while the sub-agent is read-only"
+        ),
+        owner="web",
+        review_by_release="0.33.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.IMPORT_PROGRESS,
+        description=(
+            "Local session imports ask their host for progress frames and a heartbeat every "
+            "10 s, and the server streams them as progress lines"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.IMPORT_CONCURRENT_SAVES,
+        description=(
+            "Local session imports save several sessions at once, up to the deployment's "
+            "import_save_concurrency"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.IMPORT_SKIP_KNOWN,
+        description=(
+            "A re-run of an interrupted local import probes the sessions it remembers and has "
+            "the host skip those the store still has"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
     ),
 )
 
@@ -493,6 +832,26 @@ class FeatureFlags:
     def enabled(self, feature: Feature) -> bool:
         """Return whether *feature* is enabled in this snapshot."""
         return feature in self.enabled_features
+
+    def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+        """Resolve a flag for an explicit identity, independent of the current request.
+
+        Providers overriding ``enabled`` must also implement this method; an
+        ambient-only provider cannot safely evaluate another user's flag.
+        """
+        del user_id  # Static snapshots apply to every identity.
+        if type(self).enabled is not FeatureFlags.enabled:
+            return False
+        return self.enabled(feature)
+
+    def may_be_enabled(self, feature: Feature) -> bool:
+        """Whether an unknown identity might enable a feature, without resolving it."""
+        if (
+            type(self).enabled is not FeatureFlags.enabled
+            or type(self).enabled_for is not FeatureFlags.enabled_for
+        ):
+            return True
+        return self.enabled(feature)
 
     def intent(self, feature: Feature) -> FeatureIntent:
         """Return what the deployment asked for *feature*, apart from its resolved value."""
@@ -517,6 +876,108 @@ HarnessInstallGate = DeploymentGate
 McpDisabledServersGate = DeploymentGate
 
 
+# The flags this process serves with, read live, so what it sends runners can carry
+# its current answers; unset outside a server.
+_serving_feature_flags: Callable[[], FeatureFlags] | None = None
+
+
+def serve_feature_flags(current: Callable[[], FeatureFlags]) -> None:
+    """Record where this server's flags are read, for :func:`host_chrome_agent_tools_stamp`."""
+    global _serving_feature_flags
+    _serving_feature_flags = current
+
+
+def host_chrome_agent_tools_stamp() -> bool | None:
+    """
+    Whether agents' browser tools may drive the session host's Chrome, right now.
+
+    Stamped on what a server sends a runner, so a connected runner hears the feature
+    turned on without asking. ``None`` outside a server; a failing provider is off.
+    """
+    current = _serving_feature_flags
+    if current is None:
+        return None
+    try:
+        flags = current()
+        return flags.enabled(Feature.CHROME_BROWSER) and flags.enabled(
+            Feature.CHROME_BROWSER_AGENT_TOOLS
+        )
+    except Exception:  # a live provider fails closed
+        _logger.warning("Couldn't read the host Chrome agent flags; stamping off", exc_info=True)
+        return False
+
+
+def github_read_budget_stamp() -> bool | None:
+    """
+    Whether ``github_read_budget`` is on right now, stamped on the GitHub reads a server
+    forwards to a runner or host. ``None`` outside a server; a failing provider answers the
+    flag's default, on.
+    """
+    current = _serving_feature_flags
+    if current is None:
+        return None
+    try:
+        return current().enabled(Feature.GITHUB_READ_BUDGET)
+    except Exception:  # the default is the safe side: it only removes reads
+        _logger.warning("Couldn't read github_read_budget; stamping on", exc_info=True)
+        return True
+
+
+def github_etag_reads_stamp() -> bool | None:
+    """
+    Whether ``github_etag_reads`` is on right now, stamped beside ``github_read_budget``.
+    ``None`` outside a server; a failing provider stamps off, the flag's default.
+    """
+    current = _serving_feature_flags
+    if current is None:
+        return None
+    try:
+        return current().enabled(Feature.GITHUB_ETAG_READS)
+    except Exception:  # off is the safe side: it adds no calls
+        _logger.warning("Couldn't read github_etag_reads; stamping off", exc_info=True)
+        return False
+
+
+def _import_feature_enabled(feature: Feature) -> bool:
+    """A local-import gate's live value; off outside a server, and when the provider fails."""
+    current = _serving_feature_flags
+    if current is None:
+        return False
+    try:
+        return current().enabled(feature)
+    except Exception:  # every import gate is off unless it is known to be on
+        _logger.warning("Couldn't read %s; treating it as off", feature.value, exc_info=True)
+        return False
+
+
+def import_progress_enabled() -> bool:
+    """
+    Whether a local import asks its host for progress frames and heartbeats, right now.
+
+    Read on each import request, and again as the host's frames arrive, so turning it
+    off stops the heartbeats of imports already running.
+    """
+    return _import_feature_enabled(Feature.IMPORT_PROGRESS)
+
+
+def import_concurrent_saves_enabled() -> bool:
+    """
+    Whether a local import may save several sessions at once, right now.
+
+    Read per request and at each admission of a concurrent save, so turning it off admits
+    no new overlap while the saves already running finish.
+    """
+    return _import_feature_enabled(Feature.IMPORT_CONCURRENT_SAVES)
+
+
+def import_skip_known_enabled() -> bool:
+    """
+    Whether a re-run of an interrupted local import probes its remembered sessions and has
+    the host skip the ones the store still has. Read before any probe, so off costs no reads.
+    """
+    return _import_feature_enabled(Feature.IMPORT_SKIP_KNOWN)
+
+
 def deployment_gate_enabled(gate: DeploymentGate, name: str) -> bool:
     """Resolve a deployment gate for the current request; a failing gate is off."""
     try:
@@ -533,6 +994,11 @@ def factory_enabled(features: FeatureFlags) -> bool:
     read, so call this inside the scope of the user it is for.
     """
     return deployment_gate_enabled(lambda: features.enabled(Feature.FACTORY), "factory")
+
+
+def factory_may_be_enabled(features: FeatureFlags) -> bool:
+    """Whether Factory could be on for any identity in this deployment, failing closed."""
+    return deployment_gate_enabled(lambda: features.may_be_enabled(Feature.FACTORY), "factory")
 
 
 def harness_install_enabled(gate: HarnessInstallGate) -> bool:

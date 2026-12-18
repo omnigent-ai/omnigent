@@ -188,6 +188,70 @@ async def test_mirror_rebinds_without_independent_terminal_or_success_status(
     recovered.assert_not_awaited()
 
 
+_UNRESOLVED_DETAIL = (
+    "Sub-agent 'renamed_worker' is not declared in its parent agent 'polly': it was "
+    "renamed, removed or never declared. Restore its definition or dispatch a declared sub-agent."
+)
+
+
+@pytest.mark.asyncio
+async def test_interrupted_child_refused_at_recovery_fails_to_its_parent(
+    recovery_tree: Any,
+) -> None:
+    """An interrupted child whose sub-agent was removed ends failed, not left waiting.
+
+    The runner refuses to resume it, so recovery tells the parent's runner,
+    whose work entry for the child would otherwise stay open, and only then
+    records the child's terminal failure. A lost first notification keeps the
+    child interrupted, so the next recovery delivers it again.
+    """
+    from omnigent.server.routes._sessions.common import _session_status_cache
+    from omnigent.server.routes._sessions.helpers import _last_task_error_from_labels
+
+    store, parent, child, relay, _recovered, initializer = recovery_tree
+    interrupted = child()
+    events = []
+    inits = []
+    runner_accepts_edges = False
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/events"):
+            events.append((request.url.path, json.loads(request.content)))
+            return httpx.Response(200 if runner_accepts_edges else 503)
+        inits.append(json.loads(request.content)["session_id"])
+        return httpx.Response(
+            410, json={"error": "sub_agent_unresolved", "detail": _UNRESOLVED_DETAIL}
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), base_url="http://runner"
+    ) as client:
+        await restore_active_children(parent, client, store, initializer)
+        # The runner never took the edge: nothing is recorded as delivered.
+        assert len(events) == 1
+        assert _session_status_cache.get(interrupted.id) != "failed"
+        assert _last_task_error_from_labels(store.get_conversation(interrupted.id).labels) is None
+
+        runner_accepts_edges = True
+        await restore_active_children(parent, client, store, initializer)
+        # Delivered: a later reconnect neither re-initializes the child nor tells it again.
+        await restore_active_children(parent, client, store, initializer)
+
+    assert inits == [interrupted.id, interrupted.id]
+    assert len(events) == 2
+    for path, edge in events:
+        assert path == f"/v1/sessions/{interrupted.id}/events"
+        assert edge["type"] == "external_session_status"
+        assert edge["data"]["status"] == "failed"
+        assert edge["data"]["output"] == _UNRESOLVED_DETAIL
+    assert _session_status_cache.get(interrupted.id) == "failed"
+    row = store.get_conversation(interrupted.id)
+    error = _last_task_error_from_labels(row.labels)
+    assert error is not None and error["code"] == "sub_agent_unresolved"
+    assert "renamed_worker" in error["message"] and "polly" in error["message"]
+    relay.assert_not_called()
+
+
 @pytest.mark.asyncio
 async def test_failed_child_init_does_not_recover_its_descendants_or_block_siblings(
     recovery_tree: Any,
@@ -1029,3 +1093,115 @@ async def test_rebinding_joins_old_initialization_without_blocking_siblings(
             await asyncio.gather(old, return_exceptions=True)
             if destination is not None:
                 await asyncio.gather(destination, return_exceptions=True)
+
+
+def _running_child_on_parents_runner(store: Any, parent: Conversation) -> Conversation:
+    row = store.create_conversation(
+        kind="sub_agent",
+        parent_conversation_id=parent.id,
+        agent_id=parent.agent_id,
+        runner_id=parent.runner_id,
+    )
+    store.set_session_live_status(row.id, "running")
+    return store.get_conversation(row.id)
+
+
+def _create_notify(client: httpx.AsyncClient, row: Conversation) -> Any:
+    # The create's own session-init request, as the create route sends it.
+    return client.post("/v1/sessions", json={"session_id": row.id, "agent_id": row.agent_id})
+
+
+def _resumes(bodies: list[dict[str, Any]]) -> list[bool]:
+    return [bool(body.get("session_init", {}).get("resume_interrupted_turn")) for body in bodies]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("setup", ["finished", "in_flight"])
+async def test_restore_leaves_a_child_its_current_tunnel_set_up(
+    recovery_tree: Any, monkeypatch: pytest.MonkeyPatch, setup: str
+) -> None:
+    # A sub-agent created on the parent's current tunnel is live there: its running turn
+    # was not interrupted, so recovering the parent must not set it up again to resume it.
+    store, parent, _, _, _, _ = recovery_tree
+    tunnel = SimpleNamespace(generation=1)
+    initializer = RunnerSessionInitializer(Mock(get=lambda _: tunnel), server_version="test")
+    row = _running_child_on_parents_runner(store, parent)
+    sent, release, joined = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    bodies = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        sent.set()
+        await release.wait()
+        return httpx.Response(201)
+
+    join = initializer.initialized_on
+
+    async def joining(conversation: Conversation, generation: int) -> bool:
+        joined.set()
+        return await join(conversation, generation)
+
+    monkeypatch.setattr(initializer, "initialized_on", joining)
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), base_url="http://runner"
+    ) as client:
+        created = asyncio.create_task(initializer.record(row, client, _create_notify(client, row)))
+        await asyncio.wait_for(sent.wait(), 5)
+        if setup == "finished":
+            release.set()
+            await created
+        restore = asyncio.create_task(restore_active_children(parent, client, store, initializer))
+        await asyncio.wait_for(joined.wait(), 5)
+        if setup == "in_flight":
+            assert not restore.done()
+            release.set()
+        await asyncio.wait_for(restore, 5)
+        await created
+
+    assert _resumes(bodies) == [False]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "history", ["reconnected", "moved_away_and_back", "failed_to_start", "notify_failed"]
+)
+async def test_restore_resumes_a_child_its_current_tunnel_has_not_set_up(
+    recovery_tree: Any, history: str
+) -> None:
+    # The child has no live turn on this tunnel: the runner reconnected mid-turn (a new
+    # tunnel), the child ran on another runner since this tunnel set it up, its turn
+    # failed to start after the setup, or the create's notify itself failed. Recovery sets
+    # it up to resume, as before.
+    store, parent, _, _, _, _ = recovery_tree
+    tunnel = SimpleNamespace(generation=1)
+    initializer = RunnerSessionInitializer(Mock(get=lambda _: tunnel), server_version="test")
+    row = _running_child_on_parents_runner(store, parent)
+    bodies = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        if history == "notify_failed" and len(bodies) == 1:
+            return httpx.Response(503)
+        return httpx.Response(201)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), base_url="http://runner"
+    ) as client:
+        await initializer.record(row, client, _create_notify(client, row))
+        if history == "reconnected":
+            tunnel.generation = 2
+        elif history == "moved_away_and_back":
+            store.replace_runner_id(row.id, "elsewhere")
+        elif history == "failed_to_start":
+            store.set_session_live_status(row.id, "failed")
+            store.set_labels(
+                row.id,
+                {
+                    "omnigent.last_task_error_code": "runner_failed_to_start",
+                    "omnigent.last_task_error_message": "The terminal did not start",
+                },
+            )
+        await restore_active_children(parent, client, store, initializer)
+
+    assert _resumes(bodies) == [False, True]
+    assert store.get_conversation(row.id).runner_id == parent.runner_id
