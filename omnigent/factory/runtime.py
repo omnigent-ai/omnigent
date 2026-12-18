@@ -236,11 +236,7 @@ class TicketActivityChange:
 
 @dataclass(frozen=True)
 class TicketActivityHint:
-    """Tickets whose activity may have moved; a hint for open updates sockets to reread.
-
-    Unlike :class:`TicketActivityChange`, it carries no events and reaches no automation
-    or notification listener, so a write that only needs open panels refreshed (a stage
-    edit, a board-scan reminder, a delete) can send it without new automation matching.
+    """Post-commit activity hint for open updates sockets, never ticket-event listeners.
 
     :param ticket_ids: The tickets, or ``None`` for every ticket of the project.
     """

@@ -827,6 +827,8 @@ async def test_cleanup_keeps_committed_batches(
         await board.request("POST", "/" + ticket + "/comments", text="History")
     store = board.factory.tickets
     batches = 0
+    hints: list[Any] = []
+    stop = board.factory.on_ticket_activity(hints.append)
 
     def interrupted(_conn: Any, _cursor: Any, sql: str, *_args: Any) -> None:
         nonlocal batches
@@ -847,7 +849,10 @@ async def test_cleanup_keeps_committed_batches(
                 await board.request("POST", ":delete-all")
         finally:
             sa.event.remove(store._engine, "before_cursor_execute", interrupted)
+            stop()
     assert len(store.list_events(board.project, ticket).items) == 2
+    # The committed batch still reaches open panels: one whole-project hint.
+    assert [(hint.project_id, hint.ticket_ids) for hint in hints] == [(board.project, None)]
     assert (await board.request("POST", ":delete-all")) == {
         "deleted": 1,
         "removed_rows": 3,

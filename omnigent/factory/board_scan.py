@@ -284,12 +284,15 @@ class BoardScan:
 
     async def _append_reminder(self, ticket: Ticket, **fields: Any) -> bool:
         """Append a reminder off the event loop and, once saved, wake open panels on it."""
-        saved = await asyncio.to_thread(
-            self._runtime.tickets.append_scan_reminder, ticket, **fields
-        )
-        if saved:
-            self._runtime.ticket_activity_hinted(ticket.project_id, (ticket.id,))
-        return saved
+
+        def append() -> bool:
+            saved = self._runtime.tickets.append_scan_reminder(ticket, **fields)
+            if saved:
+                # On the worker too: the hint takes the runtime's thread lock.
+                self._runtime.ticket_activity_hinted(ticket.project_id, (ticket.id,))
+            return saved
+
+        return await asyncio.to_thread(append)
 
     def _open(self) -> bool:
         return self._enabled() and self._runtime.background_enabled() and self._digest_writes()
