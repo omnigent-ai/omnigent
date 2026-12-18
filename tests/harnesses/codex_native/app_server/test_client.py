@@ -61,6 +61,49 @@ def test_is_no_active_turn_error(code: int, message: str | None, expected: bool)
     assert app_server.is_no_active_turn_error(error) is expected
 
 
+@pytest.mark.parametrize(
+    ("code", "message", "turn_kind", "expected"),
+    [
+        (-32600, "cannot steer a compact turn", "compact", True),
+        (-32600, "cannot steer a compact turn", "review", False),
+        (-32600, "cannot steer a compact turn", None, False),
+        (-32603, "cannot steer a compact turn", "compact", False),
+        (-32600, "cannot steer a review turn", "compact", False),
+        (
+            -32603,
+            "failed to submit turn input: ActiveTurnNotSteerable { turn_kind: Compact }",
+            None,
+            True,
+        ),
+        (
+            -32600,
+            "failed to submit turn input: ActiveTurnNotSteerable { turn_kind: Compact }",
+            None,
+            False,
+        ),
+        (
+            -32603,
+            "failed to submit turn input: ActiveTurnNotSteerable { turn_kind: Review }",
+            None,
+            False,
+        ),
+        (-32603, "ActiveTurnNotSteerable { turn_kind: Compact }", None, False),
+        (-32603, "failed to submit turn input: other internal error", None, False),
+        (-32603, None, None, False),
+    ],
+)
+def test_is_compaction_steer_refusal(
+    code: int, message: str | None, turn_kind: str | None, expected: bool
+) -> None:
+    error: dict[str, object] = {"code": code, "message": message}
+    if turn_kind is not None:
+        error["data"] = {"codexErrorInfo": {"activeTurnNotSteerable": {"turnKind": turn_kind}}}
+    assert app_server.is_compaction_steer_refusal(CodexAppServerResponseError(error)) is expected
+    assert app_server.is_compaction_start_refusal(CodexAppServerResponseError(error)) is (
+        expected and code == -32603
+    )
+
+
 @pytest.mark.parametrize("method", ["turn/start", "turn/steer"])
 async def test_rejected_request_traceback_identifies_rpc(method: str) -> None:
     """RPC errors keep their structured payload and add only request identity."""
