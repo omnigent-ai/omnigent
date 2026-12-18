@@ -547,6 +547,32 @@ class MainActivityTest {
     }
 
     @Test
+    fun `a Databricks workspace session keeps the pill hidden once its page has the picker`() {
+        val activity = launch()
+        val webView = activity.webView()
+        val origin = "https://databricks.com"
+        val page = URI("$origin/omnigent?o=42")
+        val configuration =
+            DatabricksOAuthConfiguration("client", URI("https://login.databricks.com/redirect"))
+        activity.setDeclared(
+            "workspaceSession",
+            DatabricksWebSession(page, emptyList(), setOf(origin), configuration, "42"),
+        )
+        activity.setDeclared("pinnedOrigin", origin)
+
+        webView.webViewClient.onPageStarted(webView, page.toString(), null)
+        activity.invoke("onServerPickerRequested")
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(7))
+
+        assertEquals(View.GONE, activity.switchButton().visibility)
+        val script = shadowOf(webView).lastEvaluatedJavascript.orEmpty()
+        assertTrue(script.contains("\"canSignOut\":true"))
+        for (action in DatabricksAuthDebugMenu.ACTIONS) {
+            assertTrue(script.contains("{\"id\":${action.id},\"label\":\"${action.label}\"}"))
+        }
+    }
+
+    @Test
     fun `picker debug faults this connection didn't offer are ignored`() {
         val activity = launch()
         val fault = 20_102 // OIDC "Clear Refresh Token" in debug builds.
