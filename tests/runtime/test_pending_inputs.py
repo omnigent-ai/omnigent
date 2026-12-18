@@ -685,13 +685,9 @@ def test_resend_whose_mirror_a_retained_message_took_is_not_declared_lost(
 def test_retention_checks_do_not_renormalize_message_text(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Eviction runs on every snapshot, so it reads the cached shell flag only."""
+    """Recording and eviction run on the event loop, so neither scans the whole body."""
     now = [1000.0]
     monkeypatch.setattr(pending_inputs, "_now", lambda: now[0])
-    for text in ("a" * 10_000, "!ls"):
-        pid = pending_inputs.record("conv_a", [_text_block(text)])
-        pending_inputs.mark_delivery_stage("conv_a", pid, "forward_accepted")
-    now[0] += pending_inputs._TTL_S + 1
     calls = []
     original = pending_inputs._shell_command_text
     monkeypatch.setattr(
@@ -699,6 +695,10 @@ def test_retention_checks_do_not_renormalize_message_text(
         "_shell_command_text",
         lambda content: calls.append(1) or original(content),
     )
+    for text in ("a" * 10_000, "!ls"):
+        pid = pending_inputs.record("conv_a", [_text_block(text)])
+        pending_inputs.mark_delivery_stage("conv_a", pid, "forward_accepted")
+    now[0] += pending_inputs._TTL_S + 1
     assert pending_inputs.snapshot_for("conv_a") == []
     assert not pending_inputs.has_pending("conv_a")
     assert calls == []

@@ -370,7 +370,7 @@ class _Entry:
     is_shell: bool = field(init=False, default=False)
 
     def __post_init__(self) -> None:
-        self.is_shell = bool(_shell_command_text(self.content))
+        self.is_shell = _is_shell_input(self.content)
 
 
 # Per-conversation mapping conversation_id → {pending_id: entry}. The
@@ -1044,7 +1044,7 @@ def restore(conversation_id: str, drained: DrainedInput) -> None:
             drained.created_at
             if drained.created_at is not None
             and (
-                _shell_command_text(drained.content)
+                _is_shell_input(drained.content)
                 or (
                     drained.last_delivery_stage in _ACCEPTED_STAGES
                     and not drained.interrupted
@@ -1480,6 +1480,38 @@ def _strip_generated_markers(text: str, count: int) -> str:
             break
         text = stripped
     return text
+
+
+_NON_SPACE_RE = re.compile(r"\S")
+
+
+def _is_shell_input(content: list[dict[str, Any]]) -> bool:
+    """
+    Whether :func:`_shell_command_text` would find a command, without copying the body.
+
+    Reads only up to the first non-space character after the ``!`` prefix, so
+    the send path does no work proportional to a long message's size.
+    """
+    seen_bang = False
+    for block in content:
+        if not isinstance(block, dict) or block.get("type") not in {
+            "input_text",
+            "text",
+            "output_text",
+        }:
+            continue
+        text = block.get("text")
+        if not isinstance(text, str):
+            continue
+        pos = 0
+        while (found := _NON_SPACE_RE.search(text, pos)) is not None:
+            if seen_bang:
+                return True
+            if found.group() != "!":
+                return False
+            seen_bang = True
+            pos = found.end()
+    return False
 
 
 def _shell_command_text(content: list[dict[str, Any]]) -> str:
