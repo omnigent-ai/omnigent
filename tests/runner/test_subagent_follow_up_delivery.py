@@ -173,11 +173,10 @@ def _build_app(
 
     async def resolve(agent_id: str, session_id: str | None = None) -> AgentSpec:
         del agent_id, session_id
-        return AgentSpec(
-            spec_version=1,
-            name="worker",
-            executor=ExecutorSpec(type="omnigent", config={"harness": harness_name}),
-        )
+        executor = ExecutorSpec(type="omnigent", config={"harness": harness_name})
+        # The child session names this sub-agent, so the parent spec declares it.
+        researcher = AgentSpec(spec_version=1, name="researcher", executor=executor)
+        return AgentSpec(spec_version=1, name="worker", executor=executor, sub_agents=[researcher])
 
     app = create_runner_app(
         process_manager=_FakeProcessManager(harness),  # type: ignore[arg-type]
