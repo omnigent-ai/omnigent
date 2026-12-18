@@ -72,6 +72,7 @@ export interface FactorySettings {
   review_stage?: string | null;
   permission_level: number;
   work_rules?: FactoryWorkRules | null;
+  work_rules_fingerprint?: string;
   /** Invalid stored configuration; omitted by older servers and when rules are valid. */
   work_rules_error?: string;
   /** Returned only to the project owner; absence does not mean no readers. */
@@ -962,8 +963,30 @@ export async function setFactoryKpis(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ kpis, base_revision: baseRevision }),
   });
+  return readFactoryFormResponse(res);
+}
+
+export async function updateWorkRules(
+  projectId: string,
+  rules: FactoryWorkRules,
+  fingerprint: string | undefined,
+): Promise<FactorySettings> {
+  const res = await authenticatedFetch(projectPath(projectId, "/factory/settings"), {
+    method: "PATCH",
+    headers: {
+      "Content-Type": "application/json",
+      ...(fingerprint ? { "If-Match": `"${fingerprint}"` } : {}),
+    },
+    body: JSON.stringify({ work_rules: rules }),
+    // Replaying the entire registry later could overwrite a newer edit.
+    retryRateLimited: false,
+  });
+  return readFactoryFormResponse(res);
+}
+
+async function readFactoryFormResponse<T>(res: Response): Promise<T> {
   if (!res.ok) {
-    // KPI form validation uses FastAPI's structured detail rather than an error envelope.
+    // Form validation uses FastAPI's structured detail.
     if (res.status === 422) {
       const body = (await res
         .clone()
@@ -981,7 +1004,7 @@ export async function setFactoryKpis(
     }
     throw await apiErrorFromResponse(res);
   }
-  return (await res.json()) as FactoryKpis;
+  return (await res.json()) as T;
 }
 
 /** The owner's opt-in state; an off or unavailable Factory project reads as absent. */
@@ -1471,8 +1494,19 @@ export interface ProjectIdentity {
    * and the owner's agents see their values; everyone else gets these names only.
    */
   owner_set?: string[];
+  /**
+   * Whether the role's agent is the one the role was given — the copy of the
+   * project's default made at creation, whose id the role itself derives —
+   * rather than one its owner chose. Absent on older servers, where a set
+   * agent is always a choice.
+   */
+  agent_is_role_copy?: boolean;
   /** The role's own saved permission mode; null when it inherits one. */
   saved_permission_mode?: string | null;
+  /** Resolved for the next launch. Older servers omit these fields. */
+  effective_harness?: string | null;
+  effective_permission_mode?: string | null;
+  available_permission_modes?: string[];
   retired: { retired_at: number; reason: string } | null;
 }
 

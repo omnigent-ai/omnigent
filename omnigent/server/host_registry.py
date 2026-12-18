@@ -668,9 +668,12 @@ class HostConnection:
     # per-request queue the /imports/local handler drains (vs a single future).
     # Each item is a ("session" | "progress" | "done", dict) tuple, or a terminal
     # ("disconnected", {}) the registry pushes when this connection goes away.
-    pending_import_local: dict[str, asyncio.Queue[tuple[str, dict[str, Any]]]] = field(
+    pending_import_local: dict[str, asyncio.Queue[tuple[str, Mapping[str, Any]]]] = field(
         default_factory=dict,
     )
+    # Imports on this host that asked for progress frames. The receive path stops them
+    # when import_progress turns off, so a live turn-off reaches imports already running.
+    pending_import_progress: set[str] = field(default_factory=set)
 
     def enqueue(self, data: str, *, app_ping_ts: int | None = None) -> None:
         """Queue a frame on the socket loop, retaining local timing metadata."""
