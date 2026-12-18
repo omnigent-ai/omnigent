@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import json
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
@@ -16,7 +15,7 @@ from fastapi import APIRouter, FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 
-from omnigent.entities import Conversation, ResolvedAccess, ScheduledTask
+from omnigent.entities import Conversation, ResolvedAccess, ScheduledTask, SessionPermission
 from omnigent.errors import OmnigentError
 from omnigent.server.auth import (
     LEVEL_COMMENT,
@@ -40,7 +39,7 @@ from omnigent.server.routes.comments import create_comments_router
 from omnigent.server.routes.scheduled_task_permissions import (
     register_scheduled_task_permissions_routes,
 )
-from omnigent.server.routes.sessions import routes_items, routes_resources
+from omnigent.server.routes.sessions import routes_resources
 from omnigent.server.routes.sessions.routes_permissions import register_permissions_routes
 from omnigent.server.session_orchestration import require_owned_session
 from omnigent.server.session_sharing import (
@@ -56,13 +55,6 @@ from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissi
 
 def test_comment_level_does_not_satisfy_owner():
     assert not level_satisfies(LEVEL_COMMENT, LEVEL_OWNER)
-
-
-def test_resource_browse_owner_check_uses_permission_ranks():
-    source = inspect.getsource(routes_resources.register_resources_routes)
-
-    assert "return level_satisfies(level, LEVEL_OWNER)" in source
-    assert "level >= LEVEL_OWNER" not in source
 
 
 @pytest.mark.parametrize(
@@ -235,13 +227,30 @@ def test_displayed_level_ranks_comment_below_public_edit() -> None:
     assert resolved_level(access) == LEVEL_COMMENT
 
 
-def test_session_list_and_orphan_settling_rank_levels() -> None:
-    # Both checks are inline in large route builders; the behavior they guard is covered above.
-    list_item = inspect.getsource(orchestration._build_session_list_item)
-    assert "max(level, project_level, key=level_rank)" in list_item
-    items = inspect.getsource(routes_items.register_items_routes)
-    assert "level_satisfies(displayed_level, LEVEL_OWNER)" in items
-    assert "displayed_level >= LEVEL_OWNER" not in items
+@pytest.mark.parametrize(
+    "project_level,listed_level",
+    [(None, LEVEL_COMMENT), (LEVEL_READ, LEVEL_COMMENT), (LEVEL_EDIT, LEVEL_EDIT)],
+)
+def test_session_list_item_ranks_direct_and_project_levels(
+    project_level: int | None, listed_level: int
+) -> None:
+    # A raw max() would keep the direct comment grant (5) over a project Edit grant.
+    conversation = Conversation(
+        id="conv_a", created_at=100, updated_at=200, root_conversation_id="conv_a", agent_id="ag"
+    )
+    item = orchestration._build_session_list_item(
+        conversation,
+        agent_names_by_id={},
+        grants=[SessionPermission("commenter@example.com", "conv_a", LEVEL_COMMENT)],
+        user_id="commenter@example.com",
+        user_is_admin=False,
+        permissions_enabled=True,
+        pending_count=0,
+        child_session_ids=[],
+        comments_fingerprint=None,
+        project_level=project_level,
+    )
+    assert item.permission_level == listed_level
 
 
 @pytest.mark.parametrize("comment_sharing", [False, True])
