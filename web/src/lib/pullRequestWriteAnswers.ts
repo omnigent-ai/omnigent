@@ -359,7 +359,7 @@ export function parseReviewDiscardAnswer(data: unknown): { review_id: string } |
     : null;
 }
 
-/** What Check Again read of one comment: there (with its text), gone, or not knowable. */
+/** What Check again read of one comment: there (with its text), gone, or not knowable. */
 export type CommentState =
   { state: "present"; body: string } | { state: "absent" } | { state: "unreadable" };
 

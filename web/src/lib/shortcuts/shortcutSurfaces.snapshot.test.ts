@@ -45,6 +45,7 @@ const EVERYTHING_SUPPORTED: ShortcutPageContext = {
   contentSearch: true,
   grids: true,
   splitTerminal: true,
+  panesView: false,
   siblingSessions: true,
   desktopCommands: true,
   alwaysSteer: false,

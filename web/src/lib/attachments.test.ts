@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from "vitest";
 import {
   ATTACHMENT_SIZE_LIMITS_MB,
@@ -5,6 +6,7 @@ import {
   attachmentFilename,
   attachmentKey,
   classifyAttachment,
+  factoryFileAccept,
   validateAttachments,
 } from "./attachments";
 
@@ -139,6 +141,16 @@ describe("attachmentAccept", () => {
     expect(attachmentAccept({ extensions: [".gz"], all_types: false })?.split(",")).toContain(
       ".tsv",
     );
+  });
+});
+
+describe("factoryFileAccept", () => {
+  it("names supported text and code extensions with unreliable browser MIME types", () => {
+    const accepted = factoryFileAccept().split(",");
+    expect(accepted).toContain(".tsv");
+    expect(accepted).toContain(".ts");
+    expect(accepted).toContain(".sh");
+    expect(accepted).not.toContain(".zip");
   });
 });
 

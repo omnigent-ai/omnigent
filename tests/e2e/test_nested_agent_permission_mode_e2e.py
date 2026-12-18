@@ -95,6 +95,18 @@ def _user_text(request: dict) -> str:
     return "\n".join(texts)
 
 
+def _advertised_tools(request: dict) -> str:
+    """The tools a captured model request advertised, for a failure message."""
+    tools = [tool for tool in request.get("tools", []) if isinstance(tool, dict)]
+    names = [
+        f"{tool.get('name')}({len(tool.get('tools', []))})"
+        if tool.get("type") == "namespace"
+        else str(tool.get("name") or tool.get("type"))
+        for tool in tools
+    ]
+    return f"{len(tools)} tools: {', '.join(names[:20])}"
+
+
 def _tool_call(harness: str, name: str, arguments: dict, call_id: str) -> dict:
     """A scripted model call of Omnigent tool *name*, named as *harness* lists it."""
     call = {"name": name, "arguments": json.dumps(arguments), "call_id": call_id}
@@ -152,6 +164,7 @@ def test_nested_agent_runs_unattended_like_its_creator(
             "OMNIGENT_CODEX_NATIVE_STATE_DIR": native_state,
             "OMNIGENT_DISABLE_CATALOG_LOOKUP": "1",
             "OMNIGENT_NO_UPDATE_CHECK": "1",
+            "OMNIGENT_HARNESS_STDERR_ENABLED": "1",
             "OMNIGENT_AUTH_PROVIDER": "header",
             "OMNIGENT_LOCAL_SINGLE_USER": "1",
             "PI_OFFLINE": "1",
@@ -217,7 +230,20 @@ def test_nested_agent_runs_unattended_like_its_creator(
                             send_user_text(client, session_id=session_id, text=marker)
                         return False
 
-                    poll_until(ready, timeout_s=120)
+                    try:
+                        poll_until(ready, timeout_s=120)
+                    except AssertionError as error:
+                        # Name what the model saw: a request without the Omnigent
+                        # namespace and the CLI's MCP startup state.
+                        matching = [r for r in get_mock_requests(mock) if marker in _user_text(r)]
+                        advertised = _advertised_tools(matching[-1]) if matching else "no request"
+                        snapshot = session(session_id)
+                        raise AssertionError(
+                            f"{error}; {len(matching)} model requests carried {marker!r}; "
+                            f"last request advertised {advertised}; "
+                            f"status {snapshot['status']!r}; "
+                            f"mcp_startup {json.dumps(snapshot.get('mcp_startup'))[:400]}"
+                        ) from error
 
                 # A saved workflow's run, launched in the mode picked in the Run dialog.
                 metadata = {

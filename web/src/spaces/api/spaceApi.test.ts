@@ -1,18 +1,27 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type * as IdentityModule from "@/lib/identity";
+import { SLICE_KEY_HEADER } from "@/lib/routingKey";
 import { ApiError } from "@/lib/sessionsApi";
 
 import {
+  createSpaceFromTemplate,
   createSpaceRevision,
+  getSpaceRevision,
+  getSpaceTemplate,
+  listSpaceTemplateShares,
   SpaceApiError,
   getSpace,
   getSpaceContent,
   getSpaceShelf,
+  getSessionSpaceChoices,
   getSessionSpaces,
   listSpaceComments,
   listSpaces,
   listSharedSpaces,
+  callSpaceRpc,
+  spaceRoutingKey,
+  type SpaceRpcRequest,
 } from "./spaceApi";
 
 const fetchMock = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>();
@@ -198,6 +207,48 @@ describe("space API", () => {
     expect(beside.map((space) => space.id)).toEqual(["a", "b"]);
   });
 
+  it("reads every page of a session's choices, marking the shown and hidden spaces", async () => {
+    fetchMock
+      .mockResolvedValueOnce(
+        json({ items: [{ ...WIRE_SPACE, id: "a", shown: true }], next_cursor: "p1" }),
+      )
+      .mockResolvedValueOnce(
+        json({ items: [{ ...WIRE_SPACE, id: "b", shown: false }], next_cursor: null }),
+      );
+
+    const choices = await getSessionSpaceChoices("conv_1");
+
+    expect(fetchMock.mock.calls.map((call) => call[0])).toEqual([
+      "/v1/spaces/sessions/conv_1/choices?limit=20",
+      "/v1/spaces/sessions/conv_1/choices?limit=20&cursor=p1",
+    ]);
+    expect(choices.map(({ id, shown }) => ({ id, shown }))).toEqual([
+      { id: "a", shown: true },
+      { id: "b", shown: false },
+    ]);
+  });
+
+  it("falls back to the spaces shown beside a session when the server has no choices", async () => {
+    fetchMock
+      .mockResolvedValueOnce(json({ error: { code: "NOT_FOUND", message: "no route" } }, 404))
+      .mockResolvedValueOnce(json({ items: [{ ...WIRE_SPACE, id: "a" }], next_cursor: null }));
+
+    const choices = await getSessionSpaceChoices("conv_1");
+
+    expect(fetchMock.mock.calls.map((call) => call[0])).toEqual([
+      "/v1/spaces/sessions/conv_1/choices?limit=20",
+      "/v1/spaces/sessions/conv_1?limit=20",
+    ]);
+    expect(choices.map(({ id, shown }) => ({ id, shown }))).toEqual([{ id: "a", shown: true }]);
+  });
+
+  it("passes any other failure on the choices through", async () => {
+    fetchMock.mockResolvedValueOnce(json({ error: { code: "INTERNAL", message: "down" } }, 500));
+
+    await expect(getSessionSpaceChoices("conv_1")).rejects.toMatchObject({ status: 500 });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
   it("reads comments past a short page and sorts them by time", async () => {
     const comment = (id: string, createdAt: number) => ({
       id,
@@ -272,5 +323,230 @@ describe("per-viewer collections", () => {
     await expect(createSpaceRevision("board", revision)).rejects.toThrow(
       "doesn’t support per-viewer collections",
     );
+  });
+});
+
+describe("space templates", () => {
+  it("makes a space from a template with the name and sample-data choice it is given", async () => {
+    fetchMock.mockResolvedValueOnce(json(WIRE_SPACE, 201));
+
+    await createSpaceFromTemplate("tpl-1", { name: "My board", sampleData: false });
+
+    expect(fetchMock.mock.calls[0][0]).toBe("/v1/spaces/templates/tpl-1/use");
+    expect(fetchMock.mock.calls[0][1]?.method).toBe("POST");
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({
+      name: "My board",
+      sample_data: false,
+    });
+  });
+
+  it("leaves the name and sample-data choice out when none is given", async () => {
+    fetchMock.mockResolvedValueOnce(json(WIRE_SPACE, 201));
+
+    await createSpaceFromTemplate("tpl-1");
+
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({});
+  });
+
+  it("keeps how each template is shared, and drops a share with no template ID", async () => {
+    fetchMock.mockResolvedValueOnce(
+      json({
+        items: [
+          { template_id: "mine", name: "Mine", owner_email: "me@example.com", shared_via: "owner" },
+          {
+            template_id: "theirs",
+            name: "Theirs",
+            owner_email: "amy@example.com",
+            shared_via: "user",
+          },
+          { name: "No ID", owner_email: "amy@example.com", shared_via: "owner" },
+        ],
+        next_cursor: null,
+      }),
+    );
+
+    const shares = await listSpaceTemplateShares();
+
+    expect(shares).toEqual([
+      { id: "mine", name: "Mine", owner_email: "me@example.com", shared_via: "owner" },
+      { id: "theirs", name: "Theirs", owner_email: "amy@example.com", shared_via: "user" },
+    ]);
+  });
+
+  it("lists a share from an older server without how it is shared", async () => {
+    fetchMock.mockResolvedValueOnce(
+      json({
+        items: [{ template_id: "t", name: "T", owner_email: "amy@example.com" }],
+        next_cursor: null,
+      }),
+    );
+
+    expect(await listSpaceTemplateShares()).toEqual([
+      { id: "t", name: "T", owner_email: "amy@example.com" },
+    ]);
+  });
+});
+
+describe("a template draft", () => {
+  it("reads the pending revision the server names, and none from an older server", async () => {
+    fetchMock.mockResolvedValueOnce(json({ ...WIRE_SPACE, pending_revision_id: "rev-2" }));
+    expect((await getSpace("app-1")).pending_revision_id).toBe("rev-2");
+
+    fetchMock.mockResolvedValueOnce(json({ ...WIRE_SPACE, pending_revision_id: null }));
+    expect((await getSpace("app-1")).pending_revision_id).toBeNull();
+
+    fetchMock.mockResolvedValueOnce(json(WIRE_SPACE));
+    expect((await getSpace("app-1")).pending_revision_id).toBeUndefined();
+  });
+
+  it("reads a template's page and sample records for its preview", async () => {
+    fetchMock.mockResolvedValueOnce(
+      json({
+        template_id: "tpl-1",
+        name: "Onboarding course",
+        owner_email: "alice@example.com",
+        revision: {
+          id: "rev-1",
+          capabilities: ["data.read"],
+          collections: { lessons: {} },
+          default_records: { lessons: 1 },
+          html: "<p>Lessons</p>",
+          sdk_version: 1,
+          collection_defaults: {
+            lessons: [{ id: "lesson-1", value: { title: "Sample lesson" } }, { value: {} }],
+          },
+        },
+      }),
+    );
+
+    const template = await getSpaceTemplate("tpl-1");
+
+    expect(template.html).toBe("<p>Lessons</p>");
+    expect(template.sdk_version).toBe(1);
+    expect(template.collection_defaults).toEqual({
+      lessons: [{ id: "lesson-1", value: { title: "Sample lesson" } }],
+    });
+  });
+
+  it("reads no page from an older server's template", async () => {
+    fetchMock.mockResolvedValueOnce(
+      json({
+        template_id: "tpl-1",
+        name: "Onboarding course",
+        owner_email: "alice@example.com",
+        revision: { id: "rev-1", capabilities: [], collections: {}, default_records: {} },
+      }),
+    );
+
+    const template = await getSpaceTemplate("tpl-1");
+
+    expect(template.html).toBeNull();
+    expect(template.collection_defaults).toEqual({});
+  });
+
+  it("reads a pending revision's page and sample records to preview it", async () => {
+    fetchMock.mockResolvedValueOnce(
+      json({
+        revision_id: "rev-2",
+        html: "<p>Draft</p>",
+        sdk_version: 1,
+        capabilities: ["data.read"],
+        collection_defaults: { lessons: [{ id: "lesson-1", value: { title: "Made up" } }] },
+      }),
+    );
+
+    const revision = await getSpaceRevision("app-1", "rev-2");
+
+    expect(fetchMock.mock.calls[0][0]).toBe("/v1/spaces/app-1/revisions/rev-2");
+    expect(revision).toEqual({
+      revision_id: "rev-2",
+      html: "<p>Draft</p>",
+      sdk_version: 1,
+      capabilities: ["data.read"],
+      collection_defaults: { lessons: [{ id: "lesson-1", value: { title: "Made up" } }] },
+    });
+  });
+});
+
+describe("owner routing", () => {
+  const KEY = "0123456789abcdef0123456789abcdef";
+  const OWNER = "fedcba9876543210fedcba9876543210";
+  const RPC: SpaceRpcRequest = {
+    protocol: 1,
+    request_id: "r1",
+    revision_id: "rev-1",
+    method: "data.v1.list",
+    params: { collection: "cards" },
+  };
+  const sentKey = (call: number): string | null =>
+    new Headers(fetchMock.mock.calls[call]?.[1]?.headers).get(SLICE_KEY_HEADER);
+
+  it("captures the key a space response names and sends it on later requests for that space", async () => {
+    fetchMock.mockResolvedValueOnce(json({ ...WIRE_SPACE, id: "owned-1", routing_key: KEY }));
+    await getSpace("owned-1");
+    expect(spaceRoutingKey("owned-1")).toBe(KEY);
+
+    fetchMock.mockResolvedValueOnce(json({ result: { items: [], next_cursor: null } }));
+    await callSpaceRpc("owned-1", RPC);
+    expect(sentKey(1)).toBe(KEY);
+  });
+
+  it("sends no key for a space whose responses named none", async () => {
+    fetchMock.mockResolvedValueOnce(json({ result: { items: [], next_cursor: null } }));
+    await callSpaceRpc("unkeyed-1", RPC);
+    expect(sentKey(0)).toBeNull();
+    expect(spaceRoutingKey("unkeyed-1")).toBeUndefined();
+  });
+
+  it("retries once with the key a wrong_replica refusal names, and keeps it", async () => {
+    fetchMock.mockResolvedValueOnce(json({ ...WIRE_SPACE, id: "moved-1", routing_key: KEY }));
+    await getSpace("moved-1");
+    fetchMock.mockResolvedValueOnce(
+      json(
+        {
+          error: {
+            code: "wrong_replica",
+            message: "Not this replica.",
+            details: { routing_key: OWNER },
+          },
+        },
+        400,
+      ),
+    );
+    fetchMock.mockResolvedValueOnce(json({ result: { items: [], next_cursor: null } }));
+
+    await expect(callSpaceRpc("moved-1", RPC)).resolves.toEqual({ items: [], next_cursor: null });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(sentKey(2)).toBe(OWNER);
+    expect(spaceRoutingKey("moved-1")).toBe(OWNER);
+  });
+
+  it("gives up after one wrong_replica retry rather than looping", async () => {
+    // Each refusal names a different key, so only the single-retry limit can stop the loop.
+    const OTHER = "11111111111111111111111111111111";
+    const refusal = (key: string) =>
+      json(
+        {
+          error: {
+            code: "wrong_replica",
+            message: "Not this replica.",
+            details: { routing_key: key },
+          },
+        },
+        400,
+      );
+    fetchMock.mockImplementationOnce(async () => refusal(OWNER));
+    fetchMock.mockImplementationOnce(async () => refusal(OTHER));
+    await expect(callSpaceRpc("loop-1", RPC)).rejects.toMatchObject({ code: "wrong_replica" });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(spaceRoutingKey("loop-1")).toBe(OWNER);
+  });
+
+  it("does not retry a refusal that names no key", async () => {
+    fetchMock.mockResolvedValueOnce(
+      json({ error: { code: "wrong_replica", message: "Not this replica." } }, 400),
+    );
+    await expect(callSpaceRpc("plain-1", RPC)).rejects.toMatchObject({ code: "wrong_replica" });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });

@@ -99,7 +99,7 @@ it.each(["keyboard", "palette", "group"])(
 it("the global Pull Requests list offers no sub-agent switch, command or Agent grouping", async () => {
   const user = userEvent.setup();
   renderList({ subAgentPullRequests: false });
-  await user.click(screen.getByRole("button", { name: "Display Options" }));
+  await user.click(screen.getByRole("button", { name: "Display options" }));
   expect(screen.queryByRole("switch", { name: "Include sub-agent pull requests" })).toBeNull();
   await user.click(screen.getByRole("combobox", { name: "Group by" }));
   expect(await screen.findByRole("option", { name: /^Author$/ })).toBeInTheDocument();
@@ -117,7 +117,7 @@ it("the global Pull Requests list offers no sub-agent switch, command or Agent g
 it("a session's list offers the sub-agent switch, its command and Agent grouping", async () => {
   const user = userEvent.setup();
   renderList({ subAgentPullRequests: true });
-  await user.click(screen.getByRole("button", { name: "Display Options" }));
+  await user.click(screen.getByRole("button", { name: "Display options" }));
   expect(
     screen.getByRole("switch", { name: "Include sub-agent pull requests" }),
   ).toBeInTheDocument();
@@ -213,7 +213,7 @@ const paletteCommandById = (id: string) =>
     .flatMap((group) => group.commands)
     .find((candidate) => candidate.id === id);
 
-describe("a finished group's Remove All", () => {
+describe("a finished group's Remove all", () => {
   const closedFromChild = () => {
     fixture.rows = [
       row({ number: 1, state: "merged" }),
@@ -228,10 +228,10 @@ describe("a finished group's Remove All", () => {
     screen.getByRole("button", { name: new RegExp(`^${title} group`) });
   const removeAllOf = (title: string) =>
     within(toggleOf(title).closest(".pr-list-group-header") as HTMLElement).getByRole("button", {
-      name: "Remove All",
+      name: "Remove all",
     });
 
-  /** Tab from the group's toggle to its Remove All, which shows `tooltip` on focus. */
+  /** Tab from the group's toggle to its Remove all, which shows `tooltip` on focus. */
   async function tabToRemoveAll(
     user: ReturnType<typeof userEvent.setup>,
     title: string,
@@ -464,7 +464,7 @@ describe("a finished group's Remove All", () => {
       expect(onUnlink).not.toHaveBeenCalled();
     });
 
-    it("gives Remove All back once the removal settles", () => {
+    it("gives Remove all back once the removal settles", () => {
       closedFromChild();
       const props: Partial<PullRequestListPageProps> = {
         ownsSessionTree: true,
@@ -528,6 +528,20 @@ vi.mock("@/lib/clipboard", async (importOriginal) => ({
     if (clipboard.refuse) throw new Error("Refused");
     clipboard.copied.push(text);
   },
+}));
+
+// The rows' read-ahead, off unless a test hands the list a controller to watch.
+const rowReadAhead = vi.hoisted(() => ({
+  controller: null as null | {
+    pointerEnter: (url: string) => void;
+    pointerLeave: (url: string) => void;
+    focus: (url: string | null) => void;
+    endAll: () => void;
+  },
+}));
+vi.mock("@/pullRequestList/usePullRequestRowReadAhead", () => ({
+  usePullRequestRowReadAhead: ({ hostAvailable }: { hostAvailable: boolean }) =>
+    hostAvailable ? rowReadAhead.controller : null,
 }));
 
 vi.mock("@/shell/usePullRequestListEntries", () => ({
@@ -1043,8 +1057,8 @@ describe("PullRequestListPage", () => {
       "aria-expanded",
       "true",
     );
-    // Only finished groups offer Remove All.
-    const removeAll = screen.getAllByRole("button", { name: "Remove All" });
+    // Only finished groups offer Remove all.
+    const removeAll = screen.getAllByRole("button", { name: "Remove all" });
     expect(removeAll).toHaveLength(2);
     expect(
       within(rowNamed("Retry uploads")).getByRole("img", { name: "Review Requested" }),
@@ -1101,7 +1115,7 @@ describe("PullRequestListPage", () => {
     expect(screen.getByText("Some links didn’t load.")).toBeVisible();
     expect(screen.queryByRole("grid")).toBeNull();
     expect(screen.queryByRole("searchbox", { name: "Filter pull requests" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Display Options" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Display options" })).toBeNull();
     expect(screen.queryByRole("navigation", { name: "Status" })).toBeNull();
     const commands = Object.values(usePaletteCommandsStore.getState().groups).flatMap(
       (group) => group.commands,
@@ -1290,7 +1304,7 @@ describe("PullRequestListPage", () => {
     expect(grid).toHaveAttribute("aria-multiselectable", "false");
     expect(screen.queryAllByRole("checkbox")).toHaveLength(0);
     expect(rowNamed("Retry uploads")).not.toHaveAttribute("aria-selected");
-    expect(screen.queryByRole("button", { name: "Remove All" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Remove all" })).toBeNull();
     expect(within(rowNamed("Try a new layout")).getByText("From branch")).toHaveAttribute(
       "title",
       "Found from a session’s branch",
@@ -1361,7 +1375,7 @@ describe("PullRequestListPage", () => {
     const { onUnlink } = renderList({ managesSessionLinks: false, selectionActions });
     const grid = screen.getByRole("grid", { name: "Pull requests" });
     expect(grid).toHaveAttribute("aria-multiselectable", "true");
-    expect(screen.queryByRole("button", { name: "Remove All" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Remove all" })).toBeNull();
 
     // Click one row's checkbox, then Shift-click another: the range between them, as shown
     // (open ones first), is selected.
@@ -1527,7 +1541,7 @@ describe("PullRequestListPage", () => {
     const { grid } = renderList();
     expect(grid).toHaveAttribute("aria-multiselectable", "true");
     expect(rowNamed("Retry uploads")).toHaveAttribute("aria-selected", "false");
-    expect(screen.getByRole("checkbox", { name: "Select All" })).toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: "Select all" })).toBeInTheDocument();
     expect(within(rowNamed("Try a new layout")).getByText("From branch")).toHaveAttribute(
       "title",
       "Found from the session’s branch",
@@ -1544,6 +1558,59 @@ describe("PullRequestListPage", () => {
     expect(rowNamed("Try a new layout")).toHaveClass("active");
     await user.keyboard("k{Enter}");
     expect(onSelect).toHaveBeenLastCalledWith("https://github.com/acme/app/pull/1", "here");
+  });
+
+  describe("reading rows ahead", () => {
+    const controller = {
+      pointerEnter: vi.fn(),
+      pointerLeave: vi.fn(),
+      focus: vi.fn(),
+      endAll: vi.fn(),
+    };
+    beforeEach(() => {
+      for (const method of Object.values(controller)) method.mockClear();
+      rowReadAhead.controller = controller;
+    });
+    afterEach(() => {
+      rowReadAhead.controller = null;
+    });
+
+    it("rests the keyboard on the active row only while the list has focus", async () => {
+      const user = userEvent.setup();
+      const { grid } = renderList();
+      expect(controller.focus).not.toHaveBeenCalledWith(expect.any(String));
+      act(() => grid.focus());
+      expect(controller.focus).toHaveBeenLastCalledWith("https://github.com/acme/app/pull/1");
+      await user.keyboard("j");
+      expect(controller.focus).toHaveBeenLastCalledWith("https://github.com/acme/app/pull/3");
+      act(() => grid.blur());
+      expect(controller.focus).toHaveBeenLastCalledWith(null);
+    });
+
+    it("leaves the keyboard off a row that becomes active while focus is outside the list", () => {
+      const props = { selectedUrl: "https://github.com/acme/app/pull/1" };
+      const view = renderList(props);
+      // Stepping to another PR beside the list moves its active row, with focus elsewhere.
+      props.selectedUrl = "https://github.com/acme/app/pull/3";
+      view.rerender();
+      expect(rowNamed("Try a new layout")).toHaveClass("active");
+      expect(controller.focus).not.toHaveBeenCalledWith("https://github.com/acme/app/pull/3");
+      expect(controller.focus).not.toHaveBeenCalledWith("https://github.com/acme/app/pull/1");
+    });
+
+    it("picks up a pointer still on its row once the host can answer again", () => {
+      const props = { hostOffline: false };
+      const view = renderList(props);
+      const url = "https://github.com/acme/app/pull/1";
+      fireEvent.pointerOver(rowFor(url));
+      expect(controller.pointerEnter).toHaveBeenCalledTimes(1);
+      props.hostOffline = true;
+      view.rerender();
+      props.hostOffline = false;
+      view.rerender();
+      expect(controller.pointerEnter).toHaveBeenCalledTimes(2);
+      expect(controller.pointerEnter).toHaveBeenLastCalledWith(url);
+    });
   });
 
   it("filters from / and clears the filter, then leaves the field, with Escape", async () => {
@@ -1567,8 +1634,8 @@ describe("PullRequestListPage", () => {
     // The controls stay, so the filter that hides every row can be changed or cleared.
     expect(filter).toBeEnabled();
     expect(screen.getByRole("navigation", { name: "Status" })).toBeVisible();
-    expect(screen.getByRole("button", { name: "Display Options" })).toBeVisible();
-    await user.click(screen.getByRole("button", { name: "Clear Filters" }));
+    expect(screen.getByRole("button", { name: "Display options" })).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Clear filters" }));
     expect(screen.getByText("Retry uploads")).toBeVisible();
   });
 
@@ -1593,7 +1660,7 @@ describe("PullRequestListPage", () => {
     const user = userEvent.setup();
     const { onUnlink } = renderList();
     const merged = screen.getByRole("button", { name: "Merged group (1)" }).parentElement!;
-    await user.click(within(merged).getByRole("button", { name: "Remove All" }));
+    await user.click(within(merged).getByRole("button", { name: "Remove all" }));
     expect(onUnlink).toHaveBeenCalledWith(["https://github.com/acme/app/pull/2"]);
   });
 
@@ -1601,7 +1668,7 @@ describe("PullRequestListPage", () => {
     fixture.canUnlink = false;
     const user = userEvent.setup();
     renderList({ onUnlink: undefined });
-    expect(screen.queryByRole("button", { name: "Remove All" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Remove all" })).toBeNull();
     await user.click(within(rowNamed("Retry uploads")).getByRole("checkbox"));
     const remove = within(
       screen.getByRole("toolbar", { name: "Selected pull requests" }),
@@ -1815,7 +1882,7 @@ describe("PullRequestListPage", () => {
       "aria-sort",
       "ascending",
     );
-    await user.click(screen.getByRole("button", { name: "Display Options" }));
+    await user.click(screen.getByRole("button", { name: "Display options" }));
     expect(screen.getByRole("combobox", { name: "Order by" })).toHaveTextContent("Status");
     const direction = screen.getByRole("button", { name: "Ascending" });
     const before = titles();
@@ -1853,10 +1920,10 @@ describe("PullRequestListPage", () => {
     expect(numbers()).toEqual([3, 1, 2]);
     // No status groups split the search's order.
     expect(within(view.grid).queryByRole("button", { name: /^(Open|Merged) group/ })).toBeNull();
-    await user.click(screen.getByRole("button", { name: "Display Options" }));
+    await user.click(screen.getByRole("button", { name: "Display options" }));
     expect(screen.getByRole("combobox", { name: "Order by" })).toHaveTextContent("Search order");
     // Nothing to reset: the search's order is this list's default.
-    expect(screen.queryByRole("button", { name: "Reset to Default" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Reset to default" })).toBeNull();
     await user.keyboard("{Escape}");
     // Picking Last updated orders by it, still ungrouped as the list showed.
     await user.click(screen.getByRole("button", { name: "Updated" }));
@@ -2081,7 +2148,7 @@ describe("PullRequestListPage's repository filters", () => {
   it("narrows to a repository picked in the Filter menu, shown as a chip until it's removed", async () => {
     const user = userEvent.setup();
     renderList({ filtersByRepository: true });
-    await user.click(screen.getByRole("button", { name: "Add Filter" }));
+    await user.click(screen.getByRole("button", { name: "Add filter" }));
     await user.type(await screen.findByRole("searchbox", { name: "Filter by" }), "docs");
     await user.click(screen.getByRole("menuitemcheckbox", { name: /acme\/docs/ }));
     await user.keyboard("{Escape}");
@@ -2091,7 +2158,7 @@ describe("PullRequestListPage's repository filters", () => {
     expect(within(chips).getByRole("button", { name: "Repository is acme/docs" })).toBeVisible();
     // The chips share the state tabs' row, right after them.
     expect(screen.getByRole("navigation", { name: "Status" }).nextElementSibling).toBe(chips);
-    await user.click(within(chips).getByRole("button", { name: "Remove Repository Filter" }));
+    await user.click(within(chips).getByRole("button", { name: "Remove Repository filter" }));
     expect(screen.getByText("Retry uploads")).toBeVisible();
     expect(screen.queryByRole("group", { name: "Active filters" })).toBeNull();
   });
@@ -2099,7 +2166,7 @@ describe("PullRequestListPage's repository filters", () => {
   it("keeps a picked repository's chip when its rows go, and clears it from the empty view", async () => {
     const user = userEvent.setup();
     const list = renderList({ filtersByRepository: true });
-    await user.click(screen.getByRole("button", { name: "Add Filter" }));
+    await user.click(screen.getByRole("button", { name: "Add filter" }));
     await user.type(await screen.findByRole("searchbox", { name: "Filter by" }), "docs");
     await user.click(screen.getByRole("menuitemcheckbox", { name: /acme\/docs/ }));
     await user.keyboard("{Escape}");
@@ -2108,7 +2175,7 @@ describe("PullRequestListPage's repository filters", () => {
     list.rerender();
     expect(screen.getByRole("button", { name: "Repository is acme/docs" })).toBeVisible();
     expect(screen.getByText("No pull requests match")).toBeVisible();
-    await user.click(screen.getByRole("button", { name: "Clear Filters" }));
+    await user.click(screen.getByRole("button", { name: "Clear filters" }));
     expect(screen.getByText("Retry uploads")).toBeVisible();
     expect(screen.queryByRole("group", { name: "Active filters" })).toBeNull();
   });
@@ -2116,7 +2183,7 @@ describe("PullRequestListPage's repository filters", () => {
   it("clears a picked repository with Escape, after the status chip", async () => {
     const user = userEvent.setup();
     const list = renderList({ filtersByRepository: true });
-    await user.click(screen.getByRole("button", { name: "Add Filter" }));
+    await user.click(screen.getByRole("button", { name: "Add filter" }));
     await user.type(await screen.findByRole("searchbox", { name: "Filter by" }), "docs");
     await user.click(screen.getByRole("menuitemcheckbox", { name: /acme\/docs/ }));
     await user.keyboard("{Escape}");
@@ -2137,9 +2204,9 @@ describe("PullRequestListPage's repository filters", () => {
     const user = userEvent.setup();
     const hiding = exclusion(["acme/noise"]);
     renderList({ repositoryExclusion: hiding });
-    await user.click(screen.getByRole("button", { name: "Add Filter" }));
+    await user.click(screen.getByRole("button", { name: "Add filter" }));
     await screen.findByRole("searchbox", { name: "Filter by" });
-    // Without the Repository filter, Exclude Repository is the only category.
+    // Without the Repository filter, Exclude repository is the only category.
     expect(screen.queryByRole("menuitem", { name: /^Repository/ })).toBeNull();
     await user.keyboard("{ArrowDown}{ArrowRight}");
     const options = await screen.findAllByRole("menuitemcheckbox");
@@ -2160,7 +2227,7 @@ describe("PullRequestListPage's repository filters", () => {
     renderList({ repositoryExclusion: hiding, emptyState: <p>No reviews waiting on you</p> });
     expect(screen.getByText("No reviews waiting on you")).toBeVisible();
     const chip = screen.getByRole("button", { name: "Repository is not acme/noise" });
-    await user.click(screen.getByRole("button", { name: "Show All Hidden Repositories" }));
+    await user.click(screen.getByRole("button", { name: "Show all hidden repositories" }));
     expect(hiding.clear).toHaveBeenCalled();
     await user.click(chip);
     expect(await screen.findByRole("menuitemcheckbox", { name: /acme\/noise/ })).toHaveAttribute(
@@ -2221,12 +2288,12 @@ describe("PullRequestListPage's repository filters", () => {
     renderList({ managesSessionLinks: false, selectionActions: () => [] });
     fireEvent.click(within(rowNamed("Sketch the importer")).getByRole("checkbox"));
     await user.click(screen.getByRole("button", { name: "More actions for Open" }));
-    await user.click(await screen.findByRole("menuitem", { name: "Select All in Group" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Select all in group" }));
     expect(selectedCount()).toBe("4 selected");
     fireEvent.contextMenu(screen.getByRole("button", { name: /^Open group/ }));
-    await user.click(await screen.findByRole("menuitem", { name: "Deselect All in Group" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Deselect all in group" }));
     expect(selectedCount()).toBe("1 selected");
-    act(() => paletteCommand("Select All Pull Requests in Open (3)")!.run());
+    act(() => paletteCommand("Select all pull requests in Open (3)")!.run());
     expect(selectedCount()).toBe("4 selected");
   });
 
@@ -2237,7 +2304,7 @@ describe("PullRequestListPage's repository filters", () => {
       row({ number: 5, title: "Sketch the importer", state: "draft" }),
     ];
     renderList({ managesSessionLinks: false, selectionActions: () => [] });
-    const listed = paletteCommand("Select All Pull Requests in Open (3)")!;
+    const listed = paletteCommand("Select all pull requests in Open (3)")!;
     fireEvent.change(screen.getByPlaceholderText("Filter by title, number, author, or branch"), {
       target: { value: "layout" },
     });
@@ -2271,9 +2338,9 @@ describe("PullRequestListPage's repository filters", () => {
             ]
           : [],
     });
-    const select = paletteCommand("Select All Pull Requests in Open (1)")!;
+    const select = paletteCommand("Select all pull requests in Open (1)")!;
     const probe = paletteCommand("Probe status")!;
-    await user.click(screen.getByRole("button", { name: "Display Options" }));
+    await user.click(screen.getByRole("button", { name: "Display options" }));
     await user.click(screen.getByRole("combobox", { name: "Group by" }));
     await user.click(await screen.findByRole("option", { name: /^Author$/ }));
     expect(screen.getByRole("button", { name: "open group (1)" })).toBeVisible();
@@ -2283,7 +2350,7 @@ describe("PullRequestListPage's repository filters", () => {
     expect(reached).toEqual([null]);
   });
 
-  it("holds Select All in a collapsed group, saying why where the keyboard reaches it", async () => {
+  it("holds Select all in a collapsed group, saying why where the keyboard reaches it", async () => {
     const user = userEvent.setup();
     // A second group, so the list shows its headers.
     fixture.rows = [
@@ -2293,10 +2360,10 @@ describe("PullRequestListPage's repository filters", () => {
     renderList({ managesSessionLinks: false, selectionActions: () => [] });
     await user.click(screen.getByRole("button", { name: /^Open group/ }));
     await user.click(screen.getByRole("button", { name: "More actions for Open" }));
-    const item = await screen.findByRole("menuitem", { name: "Select All in Group" });
+    const item = await screen.findByRole("menuitem", { name: "Select all in group" });
     expect(item).toHaveAttribute("aria-disabled", "true");
     expect(item).toHaveAccessibleDescription("Expand the group first.");
-    expect(paletteCommand("Select All Pull Requests in Open (3)")?.availability).toMatchObject({
+    expect(paletteCommand("Select all pull requests in Open (3)")?.availability).toMatchObject({
       reason: "Expand the group first.",
     });
   });
@@ -2321,9 +2388,9 @@ describe("PullRequestListPage's repository filters", () => {
     const linkLabels = [
       "Open acme/app on github.com",
       "Open acme/app on github.example.com",
-      "Copy Repository Name",
-      "Copy Link to acme/app on github.com",
-      "Copy Link to acme/app on github.example.com",
+      "Copy repository name",
+      "Copy link to acme/app on github.com",
+      "Copy link to acme/app on github.example.com",
     ];
     await user.click(screen.getByRole("button", { name: "More actions for acme/app" }));
     const more = await screen.findByRole("menu");
@@ -2331,7 +2398,7 @@ describe("PullRequestListPage's repository filters", () => {
       within(more)
         .getAllByRole("menuitem")
         .map((item) => item.textContent),
-    ).toEqual(["Select All in Group", ...linkLabels]);
+    ).toEqual(["Select all in group", ...linkLabels]);
     await user.click(
       within(more).getByRole("menuitem", { name: "Open acme/app on github.example.com" }),
     );
@@ -2346,17 +2413,17 @@ describe("PullRequestListPage's repository filters", () => {
       within(menu)
         .getAllByRole("menuitem")
         .map((item) => item.textContent),
-    ).toEqual(["Select All in Group", ...linkLabels]);
+    ).toEqual(["Select all in group", ...linkLabels]);
     await user.click(
-      within(menu).getByRole("menuitem", { name: "Copy Link to acme/app on github.example.com" }),
+      within(menu).getByRole("menuitem", { name: "Copy link to acme/app on github.example.com" }),
     );
     await vi.waitFor(() =>
       expect(clipboard.copied).toEqual(["https://github.example.com/acme/app"]),
     );
     // One host: the header says GitHub, in ⌘K too.
     expect(paletteCommand("Open acme/docs on GitHub")).toBeDefined();
-    expect(paletteCommand("Copy Link to acme/docs on GitHub")).toBeDefined();
-    expect(paletteCommand("Copy Repository Name of acme/docs")).toBeDefined();
+    expect(paletteCommand("Copy link to acme/docs on GitHub")).toBeDefined();
+    expect(paletteCommand("Copy repository name of acme/docs")).toBeDefined();
     expect(paletteCommand("Open acme/app on github.example.com")).toBeDefined();
   });
 
@@ -2377,17 +2444,34 @@ describe("PullRequestListPage's repository filters", () => {
     const repositoryCommands = () =>
       Object.values(usePaletteCommandsStore.getState().groups)
         .flatMap((group) => group.commands)
-        .filter((command) => /Repository|Link to/.test(command.label));
+        .filter((command) =>
+          ["open-repository:", "copy-repository-name", "copy-repository-link:"].some((id) =>
+            command.id.includes(id),
+          ),
+        );
     renderList({ managesSessionLinks: false, selectionActions: () => [] });
-    expect(await headerItems("Open")).toEqual(["Select All in Group"]);
-    expect(await headerItems("Draft")).toEqual(["Select All in Group"]);
+    expect(await headerItems("Open")).toEqual(["Select all in group"]);
+    expect(await headerItems("Draft")).toEqual(["Select all in group"]);
     expect(repositoryCommands()).toEqual([]);
     cleanup();
 
     renderList({ managesSessionLinks: false, selectionActions: () => [] }, { grouping: "author" });
-    expect(await headerItems("alice")).toEqual(["Select All in Group"]);
-    expect(await headerItems("Unknown author")).toEqual(["Select All in Group"]);
+    expect(await headerItems("alice")).toEqual(["Select all in group"]);
+    expect(await headerItems("Unknown author")).toEqual(["Select all in group"]);
     expect(repositoryCommands()).toEqual([]);
+    cleanup();
+
+    // The same match finds them where a repository header does offer them.
+    fixture.rows = [
+      ...fixture.rows,
+      row({ number: 5, title: "Write docs", repository: "acme/docs" }),
+    ];
+    renderList(
+      { managesSessionLinks: false, selectionActions: () => [] },
+      { grouping: "repository" },
+    );
+    expect(await headerItems("acme/app")).toContain("Copy repository name");
+    expect(repositoryCommands()).not.toEqual([]);
   });
 
   it("filters to an author from their header, apart from the same login on another host", async () => {
@@ -2408,7 +2492,7 @@ describe("PullRequestListPage's repository filters", () => {
       { grouping: "author" },
     );
     const items = [
-      "Select All in Group",
+      "Select all in group",
       "Filter to @alice on github.com",
       "Filter to @alice on github.example.com",
     ];
@@ -2420,8 +2504,8 @@ describe("PullRequestListPage's repository filters", () => {
         .map((item) => item.textContent),
     ).toEqual(items);
     await user.keyboard("{Escape}");
-    expect(paletteCommand("Filter Pull Requests to @alice on github.com")).toBeDefined();
-    expect(paletteCommand("Filter Pull Requests to @github-actions")).toBeDefined();
+    expect(paletteCommand("Filter pull requests to @alice on github.com")).toBeDefined();
+    expect(paletteCommand("Filter pull requests to @github-actions")).toBeDefined();
     // A login can't tell a person from an app, so nothing links to a guessed profile.
     const openProfile = /Open @/;
     expect(
@@ -2434,7 +2518,7 @@ describe("PullRequestListPage's repository filters", () => {
       within(await screen.findByRole("menu"))
         .getAllByRole("menuitem")
         .map((item) => item.textContent),
-    ).toEqual(["Select All in Group", "Filter to @github-actions"]);
+    ).toEqual(["Select all in group", "Filter to @github-actions"]);
     await user.keyboard("{Escape}");
     fireEvent.contextMenu(rowNamed("Write docs"));
     expect(
@@ -2482,7 +2566,7 @@ describe("PullRequestListPage's repository filters", () => {
       within(await screen.findByRole("menu"))
         .getAllByRole("menuitem")
         .map((item) => item.textContent),
-    ).toEqual(["Select All in Group", "Filter to @alice"]);
+    ).toEqual(["Select all in group", "Filter to @alice"]);
     await user.keyboard("{Escape}");
     const openAuthor = /^Open @|^Open github-actions/;
     expect(
@@ -2510,7 +2594,7 @@ describe("PullRequestListPage's repository filters", () => {
     );
     await user.click(screen.getByRole("button", { name: "alice group (1)" }));
     await user.click(screen.getByRole("button", { name: "More actions for alice" }));
-    expect(await screen.findByRole("menuitem", { name: "Select All in Group" })).toHaveAttribute(
+    expect(await screen.findByRole("menuitem", { name: "Select all in group" })).toHaveAttribute(
       "aria-disabled",
       "true",
     );
@@ -2524,7 +2608,7 @@ describe("PullRequestListPage's repository filters", () => {
       within(unknown)
         .getAllByRole("menuitem")
         .map((item) => item.textContent),
-    ).toEqual(["Select All in Group"]);
+    ).toEqual(["Select all in group"]);
   });
 
   it("keeps a collapsed repository header's links while it holds what acts on its rows", async () => {
@@ -2539,14 +2623,14 @@ describe("PullRequestListPage's repository filters", () => {
     );
     await user.click(screen.getByRole("button", { name: /^acme\/docs group/ }));
     await user.click(screen.getByRole("button", { name: "More actions for acme/docs" }));
-    expect(await screen.findByRole("menuitem", { name: "Select All in Group" })).toHaveAttribute(
+    expect(await screen.findByRole("menuitem", { name: "Select all in group" })).toHaveAttribute(
       "aria-disabled",
       "true",
     );
     for (const name of [
-      "Open Repository on GitHub",
-      "Copy Repository Name",
-      "Copy Repository Link",
+      "Open repository on GitHub",
+      "Copy repository name",
+      "Copy repository link",
     ]) {
       expect(screen.getByRole("menuitem", { name })).not.toHaveAttribute("aria-disabled");
     }
@@ -2572,7 +2656,7 @@ describe("PullRequestListPage's repository filters", () => {
     expect(run).toHaveBeenCalled();
   });
 
-  it("offers Add Filter and a repository picker in ⌘K", () => {
+  it("offers Add filter and a repository picker in ⌘K", () => {
     renderList({ filtersByRepository: true });
     const commands = Object.values(usePaletteCommandsStore.getState().groups).flatMap(
       (group) => group.commands,
@@ -2603,7 +2687,7 @@ describe("PullRequestListPage's field filters", () => {
   it("narrows by a label and a base branch together, each a chip that changes in place", async () => {
     const user = userEvent.setup();
     renderList({ filtersByRepository: true });
-    await user.click(screen.getByRole("button", { name: "Add Filter" }));
+    await user.click(screen.getByRole("button", { name: "Add filter" }));
     await user.type(await screen.findByRole("searchbox", { name: "Filter by" }), "bug");
     // Typing lists the label to require once: Exclude Label keeps to its own submenu.
     const bug = await screen.findByRole("menuitemcheckbox", { name: "Label bug" });
@@ -2612,10 +2696,10 @@ describe("PullRequestListPage's field filters", () => {
     await user.click(bug);
     await user.keyboard("{Escape}");
     expect(screen.queryByText("Try a new layout")).toBeNull();
-    await user.click(screen.getByRole("button", { name: "Add Filter" }));
+    await user.click(screen.getByRole("button", { name: "Add filter" }));
     await user.type(await screen.findByRole("searchbox", { name: "Filter by" }), "main");
     // Among the rows labelled bug, one is on main.
-    const main = await screen.findByRole("menuitemcheckbox", { name: "Base Branch main" });
+    const main = await screen.findByRole("menuitemcheckbox", { name: "Base branch main" });
     expect(main).toHaveTextContent("1");
     await user.click(main);
     await user.keyboard("{Escape}");
@@ -2623,7 +2707,7 @@ describe("PullRequestListPage's field filters", () => {
     expect(screen.queryByText("Ship docs")).toBeNull();
     const chips = screen.getByRole("group", { name: "Active filters" });
     expect(within(chips).getByRole("button", { name: "Label is bug" })).toBeVisible();
-    expect(within(chips).getByRole("button", { name: "Base Branch is main" })).toBeVisible();
+    expect(within(chips).getByRole("button", { name: "Base branch is main" })).toBeVisible();
     // Label is not bug: the rows without it, still on main.
     await user.click(
       within(chips).getByRole("button", { name: "Label is, change how it matches" }),
@@ -2632,7 +2716,7 @@ describe("PullRequestListPage's field filters", () => {
     expect(screen.getByText("Try a new layout")).toBeVisible();
     expect(screen.queryByText("Retry uploads")).toBeNull();
     // ⌘K clears every chip at once.
-    act(() => paletteCommand("Clear Pull Request Filters")?.run());
+    act(() => paletteCommand("Clear pull request filters")?.run());
     expect(screen.queryByRole("group", { name: "Active filters" })).toBeNull();
     expect(screen.getByText("Retry uploads")).toBeVisible();
   });
@@ -2640,7 +2724,7 @@ describe("PullRequestListPage's field filters", () => {
   it("opens a field from ⌘K for the keyboard, small or searchable, and gives focus back", async () => {
     const user = userEvent.setup();
     renderList({ filtersByRepository: true });
-    const filterButton = screen.getByRole("button", { name: "Add Filter" });
+    const filterButton = screen.getByRole("button", { name: "Add filter" });
     // Two labels: the search takes focus, the arrows pick one, Enter checks it.
     act(() => paletteCommand("Filter by Label…")?.run());
     const search = await screen.findByRole("searchbox", { name: "Search Label" });
@@ -2660,12 +2744,12 @@ describe("PullRequestListPage's field filters", () => {
     fixture.rows.forEach((listRow, index) =>
       fixture.prs.set(listRow.url, { labels: [], base_ref: `release/${index}`, reviewers: [] }),
     );
-    act(() => paletteCommand("Clear Pull Request Filters")?.run());
-    act(() => paletteCommand("Filter by Base Branch…")?.run());
-    const branches = await screen.findByRole("searchbox", { name: "Search Base Branch" });
+    act(() => paletteCommand("Clear pull request filters")?.run());
+    act(() => paletteCommand("Filter by Base branch…")?.run());
+    const branches = await screen.findByRole("searchbox", { name: "Search Base branch" });
     await waitFor(() => expect(branches).toHaveFocus());
     await user.keyboard("release/7{ArrowDown}{Enter}");
-    expect(screen.getByRole("button", { name: "Base Branch is release/7" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Base branch is release/7" })).toBeVisible();
     await user.keyboard("{Escape}");
     await waitFor(() => expect(filterButton).toHaveFocus());
   });
@@ -2673,11 +2757,11 @@ describe("PullRequestListPage's field filters", () => {
   it("keeps a chip, and the focus on its operator, as the keyboard changes how it matches", async () => {
     const user = userEvent.setup();
     renderList({ filtersByRepository: true });
-    act(() => paletteCommand("Filter by Base Branch…")?.run());
+    act(() => paletteCommand("Filter by Base branch…")?.run());
     await user.keyboard("main{ArrowDown}{Enter}{Escape}");
     const chips = screen.getByRole("group", { name: "Active filters" });
     const operator = within(chips).getByRole("button", {
-      name: "Base Branch is, change how it matches",
+      name: "Base branch is, change how it matches",
     });
     operator.focus();
     await user.keyboard("{Enter}");
@@ -2689,11 +2773,11 @@ describe("PullRequestListPage's field filters", () => {
     await user.keyboard("{ArrowDown}{Enter}");
     expect(operator).toBeInTheDocument();
     expect(operator).toHaveFocus();
-    expect(operator).toHaveAccessibleName("Base Branch is not, change how it matches");
+    expect(operator).toHaveAccessibleName("Base branch is not, change how it matches");
     expect(screen.getByText("Ship docs")).toBeVisible();
-    // Base Branch's menu shows main checked, and unchecking it takes the chip away: no
+    // Base branch's menu shows main checked, and unchecking it takes the chip away: no
     // second chip asks for main beside the one leaving it out.
-    act(() => paletteCommand("Filter by Base Branch…")?.run());
+    act(() => paletteCommand("Filter by Base branch…")?.run());
     const main = await screen.findByRole("menuitemcheckbox", { name: /main/ });
     expect(main).toHaveAttribute("aria-checked", "true");
     await user.keyboard("main{ArrowDown}{Enter}{Escape}");
@@ -2717,14 +2801,14 @@ describe("PullRequestListPage's field filters", () => {
     renderList({ filtersByRepository: true });
     expect(paletteCommand("Filter by Label…")).toBeDefined();
     expect(paletteCommand("Exclude Label…")).toBeDefined();
-    expect(paletteCommand("Filter by Base Branch…")).toBeDefined();
+    expect(paletteCommand("Filter by Base branch…")).toBeDefined();
     // These reads report no assignees, as an older desktop app's don't.
     expect(paletteCommand("Filter by Assignee…")).toBeUndefined();
     act(() => paletteCommand("Filter by Label…")?.run());
     expect(await screen.findByRole("menuitemcheckbox", { name: /docs/ })).toBeVisible();
     const user = userEvent.setup();
     await user.keyboard("{Escape}");
-    await user.click(screen.getByRole("button", { name: "Add Filter" }));
+    await user.click(screen.getByRole("button", { name: "Add filter" }));
     const assignee = await screen.findByRole("menuitem", { name: /Assignee/ });
     expect(assignee).toHaveAttribute("aria-disabled", "true");
   });
@@ -2818,14 +2902,14 @@ describe("PullRequestListPage with stacks", () => {
     expect(localStorage.getItem("omnigent:pull-requests-collapsed-stacks")).toContain(prUrl(100));
   });
 
-  it("leaves a folded stack's hidden rows out of its group's Select All", async () => {
+  it("leaves a folded stack's hidden rows out of its group's Select all", async () => {
     const user = userEvent.setup();
     stackedRows();
     fixture.rows = [...fixture.rows, row({ number: 9, state: "draft" })];
     renderList({ stacks: { foldScope: "user-1" }, selectionActions: () => [] });
     await user.click(screen.getByRole("button", { name: "Collapse the stack under #100" }));
     const select = commands().find((command) => command.id.endsWith(".select-group"));
-    expect(select?.label).toBe("Select All Pull Requests in Open (2)");
+    expect(select?.label).toBe("Select all pull requests in Open (2)");
     act(() => select!.run());
     expect(
       document.querySelector('[aria-label="Selected pull requests"] .pr-list-selection-count'),
@@ -2933,7 +3017,7 @@ describe("PullRequestListPage with stacks", () => {
     stackedRows();
     renderList({ stacks: { foldScope: "user-1" } });
     fireEvent.contextMenu(rowFor(prUrl(100)));
-    await user.click(await screen.findByRole("menuitem", { name: "Collapse Stack" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Collapse stack" }));
     await vi.waitFor(() => expect(rowFor(prUrl(101))).toBeNull());
     expect(treegrid()).toHaveFocus();
     expect(activeNumber()).toBe(100);
@@ -2993,7 +3077,7 @@ describe("PullRequestListPage's open and copy actions on a selection", () => {
   /** Choose `name` from the bar's More menu, as a click does. */
   async function fromMoreMenu(name: string) {
     const user = userEvent.setup();
-    await user.click(within(bar()).getByRole("button", { name: "More Actions" }));
+    await user.click(within(bar()).getByRole("button", { name: "More actions" }));
     await user.click(await screen.findByRole("menuitem", { name }));
   }
   const paletteLabels = () =>
@@ -3032,31 +3116,31 @@ describe("PullRequestListPage's open and copy actions on a selection", () => {
     select("Retry uploads");
     select("Try a new layout");
     // The bar keeps its room for what changes the PRs: these sit in its More menu.
-    expect(within(bar()).queryByRole("button", { name: "Copy Links" })).toBeNull();
-    await user.click(within(bar()).getByRole("button", { name: "More Actions" }));
+    expect(within(bar()).queryByRole("button", { name: "Copy links" })).toBeNull();
+    await user.click(within(bar()).getByRole("button", { name: "More actions" }));
     const more = await screen.findByRole("menu");
     expect(
       within(more)
         .getAllByRole("menuitem")
         .map((item) => item.textContent),
-    ).toEqual(["Open on GitHub", "Copy Links", "Copy Branch Names"]);
+    ).toEqual(["Open on GitHub", "Copy links", "Copy branch names"]);
     await user.keyboard("{Escape}");
     expect(paletteLabels()).toEqual(
       expect.arrayContaining([
-        "Open 2 Pull Requests on GitHub",
-        "Copy Links to 2 Pull Requests",
-        "Copy Branch Names of 2 Pull Requests",
+        "Open 2 pull requests on GitHub",
+        "Copy links to 2 pull requests",
+        "Copy branch names of 2 pull requests",
       ]),
     );
     // A checked row's menu nests them as a single row's are: its one open alone, then Copy ›.
     fireEvent.contextMenu(rowNamed("Try a new layout"));
     const menu = await screen.findByRole("menu");
-    expect(topLevelItems(menu)).toEqual(["Open 2 Pull Requests on GitHub", "Copy"]);
+    expect(topLevelItems(menu)).toEqual(["Open 2 pull requests on GitHub", "Copy"]);
     within(menu).getByRole("menuitem", { name: "Copy" }).focus();
     await user.keyboard("{ArrowRight}");
     const copies = (await screen.findAllByRole("menu")).at(-1)!;
-    expect(topLevelItems(copies)).toEqual(["Links", "Branch Names"]);
-    within(copies).getByRole("menuitem", { name: "Branch Names" }).focus();
+    expect(topLevelItems(copies)).toEqual(["Links", "Branch names"]);
+    within(copies).getByRole("menuitem", { name: "Branch names" }).focus();
     await user.keyboard("{Enter}");
     await vi.waitFor(() => expect(clipboard.copied).toEqual(["ada/change-1\nada/change-3"]));
     expect(toast.success).toHaveBeenCalledWith("Copied 2 branch names");
@@ -3084,7 +3168,7 @@ describe("PullRequestListPage's open and copy actions on a selection", () => {
     fireEvent.contextMenu(rowNamed("Try a new layout"));
     expect(topLevelItems(await screen.findByRole("menu"))).toEqual([
       "Close 2 Pull Requests",
-      "Open 2 Pull Requests on GitHub",
+      "Open 2 pull requests on GitHub",
       "Copy",
     ]);
   });
@@ -3098,15 +3182,15 @@ describe("PullRequestListPage's open and copy actions on a selection", () => {
     });
     select("Try a new layout");
     select("Retry uploads");
-    expect(paletteCommand("Open 2 Pull Requests in Workspace Sidebar")).toBeDefined();
+    expect(paletteCommand("Open 2 pull requests in workspace sidebar")).toBeDefined();
     fireEvent.contextMenu(rowNamed("Try a new layout"));
     const menu = await screen.findByRole("menu");
     expect(topLevelItems(menu)).toEqual(["Open", "Copy"]);
     within(menu).getByRole("menuitem", { name: "Open" }).focus();
     await user.keyboard("{ArrowRight}");
     const opens = (await screen.findAllByRole("menu")).at(-1)!;
-    expect(topLevelItems(opens)).toEqual(["In Workspace Sidebar", "On GitHub"]);
-    within(opens).getByRole("menuitem", { name: "In Workspace Sidebar" }).focus();
+    expect(topLevelItems(opens)).toEqual(["In workspace sidebar", "On GitHub"]);
+    within(opens).getByRole("menuitem", { name: "In workspace sidebar" }).focus();
     await user.keyboard("{Enter}");
     await vi.waitFor(() =>
       expect(onSelect.mock.calls).toEqual([
@@ -3127,16 +3211,16 @@ describe("PullRequestListPage's open and copy actions on a selection", () => {
       opensInWorkspace: true,
     });
     act(() => paletteCommand("Select all pull requests (21)")!.run());
-    const command = paletteCommand("Open 21 Pull Requests in Workspace Sidebar")!;
+    const command = paletteCommand("Open 21 pull requests in workspace sidebar")!;
     expect(command.availability).toEqual(
       expect.objectContaining({
         available: false,
         reason: "Select 20 or fewer to open them in the sidebar.",
       }),
     );
-    await user.click(within(bar()).getByRole("button", { name: "More Actions" }));
+    await user.click(within(bar()).getByRole("button", { name: "More actions" }));
     expect(
-      await screen.findByRole("menuitem", { name: /^Open in Workspace Sidebar/ }),
+      await screen.findByRole("menuitem", { name: /^Open in workspace sidebar/ }),
     ).toHaveAttribute("aria-disabled", "true");
     await user.keyboard("{Escape}");
     fireEvent.contextMenu(rowNamed("Change 2"));
@@ -3144,7 +3228,7 @@ describe("PullRequestListPage's open and copy actions on a selection", () => {
     within(menu).getByRole("menuitem", { name: "Open" }).focus();
     await user.keyboard("{ArrowRight}");
     const opens = (await screen.findAllByRole("menu")).at(-1)!;
-    const inSidebar = within(opens).getByRole("menuitem", { name: /^In Workspace Sidebar/ });
+    const inSidebar = within(opens).getByRole("menuitem", { name: /^In workspace sidebar/ });
     expect(inSidebar).toHaveAttribute("aria-disabled", "true");
     // The row's menu says why, as the bar's More menu and ⌘K do.
     expect(inSidebar).toHaveAccessibleDescription(
@@ -3160,23 +3244,23 @@ describe("PullRequestListPage's open and copy actions on a selection", () => {
     renderList({ managesSessionLinks: false, selectionActions: () => [] });
     select("Try a new layout");
     select("Retry uploads");
-    await fromMoreMenu("Copy Links");
+    await fromMoreMenu("Copy links");
     await vi.waitFor(() => expect(clipboard.copied).toEqual([`${urlOf(1)}\n${urlOf(3)}`]));
     expect(toast.success).toHaveBeenCalledWith("Copied 2 links");
     clipboard.refuse = true;
-    await fromMoreMenu("Copy Links");
+    await fromMoreMenu("Copy links");
     await vi.waitFor(() => expect(toast.error).toHaveBeenCalledWith("Couldn’t copy the links"));
     expect(toast.success).toHaveBeenCalledTimes(1);
   });
 
-  it("says under Copy Branch Names why it can't run while no branch is known, and copies nothing", async () => {
+  it("says under Copy branch names why it can't run while no branch is known, and copies nothing", async () => {
     for (const listed of fixture.rows) listed.headRef = null;
     const user = userEvent.setup();
     renderList({ managesSessionLinks: false, selectionActions: () => [] });
     select("Try a new layout");
     select("Retry uploads");
-    await user.click(within(bar()).getByRole("button", { name: "More Actions" }));
-    const branches = await screen.findByRole("menuitem", { name: "Copy Branch Names (0 of 2)" });
+    await user.click(within(bar()).getByRole("button", { name: "More actions" }));
+    const branches = await screen.findByRole("menuitem", { name: "Copy branch names (0 of 2)" });
     // Disabled items take neither focus nor hover, so the reason shows as their description.
     expect(branches).toHaveAttribute("aria-disabled", "true");
     expect(branches).toHaveAccessibleDescription("Their branches aren’t known yet.");
@@ -3192,7 +3276,7 @@ describe("PullRequestListPage's open and copy actions on a selection", () => {
     select("Retry uploads");
     select("Try a new layout");
     const user = userEvent.setup();
-    await user.click(within(bar()).getByRole("button", { name: "More Actions" }));
+    await user.click(within(bar()).getByRole("button", { name: "More actions" }));
     const item = await screen.findByRole("menuitem", { name: "Open on GitHub" });
     fireEvent.click(item);
     // Nothing waits for later: a browser allows pop-ups only during the click.
@@ -3267,7 +3351,7 @@ describe("PullRequestListPage's open and copy actions on a selection", () => {
       action: { label: string; onClick: (event: { preventDefault: () => void }) => void };
       cancel: { label: string; onClick: () => void };
     };
-    expect([action.label, cancel.label]).toEqual(["Open the Rest", "Copy Their Links"]);
+    expect([action.label, cancel.label]).toEqual(["Open the rest", "Copy their links"]);
 
     vi.restoreAllMocks();
     vi.spyOn(toast, "success");
@@ -3390,7 +3474,7 @@ describe("a list with rows its search found that it hasn't loaded yet", () => {
     expect(screen.queryByTestId("pull-request-list-more")).toBeNull();
     expect(screen.getByText("Searching 50 of at least 60 loaded")).toBeInTheDocument();
     expect(pages.inView).not.toHaveBeenCalledWith(true);
-    await user.click(screen.getByRole("button", { name: "Load 50 More to Search" }));
+    await user.click(screen.getByRole("button", { name: "Load 50 more to search" }));
     expect(pages.loadMore).toHaveBeenCalledTimes(1);
     expect(screen.getByRole("grid", { name: "Pull requests" })).toHaveAttribute(
       "aria-rowcount",
@@ -3439,7 +3523,7 @@ describe("a list with rows its search found that it hasn't loaded yet", () => {
     act(() => grid.focus());
     const user = userEvent.setup();
     await user.keyboard("x");
-    await user.click(screen.getByRole("button", { name: "Select All 3 Loaded" }));
+    await user.click(screen.getByRole("button", { name: "Select all 3 loaded" }));
     expect(selectedCount()).toBe("3 selected");
     for (const loaded of fixture.rows) {
       expect(within(rowFor(loaded.url)).getByRole("checkbox")).toBeChecked();

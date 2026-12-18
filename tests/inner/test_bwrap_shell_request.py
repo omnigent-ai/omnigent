@@ -32,6 +32,21 @@ from tests._helpers.polling import poll_until_async
 pytestmark = pytest.mark.skipif(
     not sys.platform.startswith("linux"), reason="Linux anonymous descriptor wiring"
 )
+# Reusable shell requests need these APIs; request_launcher declines without them.
+_requires_pidfd_and_memfd = pytest.mark.skipif(
+    not (
+        hasattr(os, "pidfd_open")
+        and hasattr(os, "memfd_create")
+        and hasattr(signal, "pidfd_send_signal")
+    ),
+    reason="CPython lacks pidfd_open, memfd_create or pidfd_send_signal",
+)
+
+
+@pytest.fixture(autouse=True)
+def _private_os(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Keep OS patches local so other threads' closes and waits run normally.
+    monkeypatch.setattr(shell_request, "os", SimpleNamespace(**vars(os)))
 
 
 def _policy(cwd: Path) -> SandboxPolicy:
@@ -60,6 +75,7 @@ def _policy(cwd: Path) -> SandboxPolicy:
         "memfd",
     ],
 )
+@_requires_pidfd_and_memfd
 def test_unsupported_launchers_are_rejected_before_any_shell_spawn(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, unsupported: str
 ) -> None:
@@ -116,6 +132,7 @@ def test_unsupported_launchers_are_rejected_before_any_shell_spawn(
             os.fstat(descriptor)
 
 
+@_requires_pidfd_and_memfd
 def test_launcher_probe_uses_the_selected_executable_and_rechecks_replacements(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, launch_case: _LaunchCase
 ) -> None:
@@ -279,6 +296,7 @@ def _launch(case: _LaunchCase, cwd: Path) -> BwrapRequestResult:
 
 
 @pytest.mark.parametrize("symlinked_import", [False, True])
+@_requires_pidfd_and_memfd
 def test_launch_delivers_private_config_and_preserves_the_relay_until_owner_completion(
     launch_case: _LaunchCase,
     tmp_path: Path,
@@ -327,6 +345,7 @@ def test_launch_delivers_private_config_and_preserves_the_relay_until_owner_comp
         "launcher-pidfd",
     ],
 )
+@_requires_pidfd_and_memfd
 def test_launch_failures_preserve_admission_and_retire_resources_without_retry(
     launch_case: _LaunchCase, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
@@ -428,6 +447,7 @@ def test_launch_failures_preserve_admission_and_retire_resources_without_retry(
 
 
 @pytest.mark.parametrize("phase", ["before-launch", "after-spawn", "during-receive"])
+@_requires_pidfd_and_memfd
 def test_cancelled_request_never_reaches_spawn(
     launch_case: _LaunchCase, tmp_path: Path, phase: str
 ) -> None:
@@ -475,6 +495,7 @@ def test_cancelled_request_never_reaches_spawn(
                 os.fstat(descriptor)
 
 
+@_requires_pidfd_and_memfd
 def test_startup_cancellation_retires_the_unadmitted_launcher_promptly(
     launch_case: _LaunchCase, tmp_path: Path
 ) -> None:
