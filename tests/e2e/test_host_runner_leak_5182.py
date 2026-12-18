@@ -172,7 +172,7 @@ def test_relaunch_reaps_the_superseded_runner(
             },
             timeout=90.0,
         )
-        create.raise_for_status()
+        assert create.is_success, create.text
         session_id = create.json()["id"]
 
         gen1_id, gen1_pid = _wait_for(

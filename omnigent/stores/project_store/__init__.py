@@ -26,6 +26,8 @@ from omnigent.entities import Project
 #: ``projects.config`` key reserved for the Factory module's per-project settings.
 #: Generic config writes ignore a client-supplied value and keep the stored one.
 FACTORY_CONFIG_KEY = "factory"
+#: Server-owned conversion marker, outside the seal for legacy sharing maintenance.
+FACTORY_APPROVAL_HISTORY_KEY = "factory_approval_history"
 
 
 class ProjectOrderPreference(TypedDict):

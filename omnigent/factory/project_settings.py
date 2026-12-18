@@ -106,7 +106,7 @@ from omnigent.factory.work_rules import (
     work_rules_fingerprint,
 )
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE
-from omnigent.stores.project_store import FACTORY_CONFIG_KEY
+from omnigent.stores.project_store import FACTORY_APPROVAL_HISTORY_KEY, FACTORY_CONFIG_KEY
 from omnigent.stores.project_store.access import GRANTABLE_LEVELS
 from omnigent.stores.project_store.factory_seal import (
     PLAIN_SETTINGS_KEYS,
@@ -459,6 +459,13 @@ def advance_approval_authority_generation(
 ) -> None:
     """Fence existing grants within an already project-locked share transaction."""
     config = decode_config(row.config)
+    stored = config.get(FACTORY_CONFIG_KEY)
+    if not isinstance(stored, dict):
+        return
+    if FACTORY_APPROVAL_HISTORY_KEY not in config and not has_approval_policy_format(
+        stored.get(WORK_RULES_SETTING)
+    ):
+        return
     settings = factory_settings(config)
     document = settings.get(WORK_RULES_SETTING)
     if not has_approval_policy_format(document):
@@ -789,6 +796,14 @@ class SqlAlchemyFactorySettingsStore:
                                     f"Approver {member_id} needs current project "
                                     "Edit access or higher"
                                 )
+                    if (
+                        isinstance(current_rules, ApprovalWorkRules)
+                        and config.get(FACTORY_APPROVAL_HISTORY_KEY) is not True
+                    ):
+                        converted = converted.model_copy(
+                            update={"policy_lineage": uuid.uuid4().hex}
+                        )
+                    config[FACTORY_APPROVAL_HISTORY_KEY] = True
                     checked[WORK_RULES_SETTING] = converted.document()
                 check_work_rules_change(settings, checked[WORK_RULES_SETTING])
             if EXTRA_REVIEWERS_SETTING not in checked:

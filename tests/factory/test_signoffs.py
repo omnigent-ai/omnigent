@@ -117,10 +117,15 @@ def _explicit_approval_policy(board: tuple[FactoryRuntime, str], *, scoped: bool
 
 def test_configured_grants_require_real_humans_and_survive_only_current_generations(
     board: tuple[FactoryRuntime, str],
+    db_uri: str,
 ) -> None:
-    from omnigent.db.db_models import SqlUser
+    from omnigent.db.db_models import SqlProject, SqlUser
     from omnigent.errors import ErrorCode
     from omnigent.factory.approval_actions import ticket_approval_action
+    from omnigent.factory.project_settings import factory_settings
+    from omnigent.factory.work_rules import work_rules_fingerprint
+    from omnigent.stores.project_store import FACTORY_APPROVAL_HISTORY_KEY
+    from omnigent.stores.project_store.sqlalchemy_store import decode_config, encode_config
 
     _explicit_approval_policy(board)
     factory, project = board
@@ -146,6 +151,38 @@ def test_configured_grants_require_real_humans_and_survive_only_current_generati
     with factory.tickets._session_immediate("rotate_approval_credential") as session:
         session.get(SqlUser, (0, EDITOR)).account_generation = uuid.uuid4().hex
     assert ticket_approval_action(factory, editor, ticket)["satisfied"]
+    marker_store = SqlAlchemyProjectStore(db_uri)
+    preserved = marker_store.update(
+        project, user_id=OWNER, config={FACTORY_APPROVAL_HISTORY_KEY: False}
+    )
+    assert preserved.config[FACTORY_APPROVAL_HISTORY_KEY] is True
+    before_rules = factory_settings(factory.project(project).config)["work_rules"]
+    with factory.tickets._session_immediate("remove_approval_history_metadata") as session:
+        row = session.get(SqlProject, (0, project))
+        config = decode_config(row.config)
+        config.pop(FACTORY_APPROVAL_HISTORY_KEY)
+        row.config = encode_config(config)
+    forged = marker_store.update(
+        project, user_id=OWNER, config={FACTORY_APPROVAL_HISTORY_KEY: True}
+    )
+    assert FACTORY_APPROVAL_HISTORY_KEY not in forged.config
+    with pytest.raises(OmnigentError, match="Approval history is unavailable"):
+        ticket_approval_action(factory, editor, ticket)
+    current_settings = factory_settings(factory.project(project).config)
+    repaired = factory.settings.update(
+        project,
+        actor_user_id=OWNER,
+        changes={"work_rules": current_settings["work_rules"]},
+        expected_work_rules=work_rules_fingerprint(current_settings),
+    )
+    repaired_settings = factory_settings(repaired.config)
+    assert repaired.config[FACTORY_APPROVAL_HISTORY_KEY] is True
+    assert repaired_settings["work_rules"]["policy_lineage"] != before_rules["policy_lineage"]
+    stale = ticket_approval_action(factory, editor, ticket)
+    assert not stale["satisfied"]
+    assert ticket_approval_action(
+        factory, editor, ticket, action="approve", key="legal-review", snapshot=stale["snapshot"]
+    )["satisfied"]
     factory.access_provider.revoke(owner.project, EDITOR, actor=OWNER)
     factory.access_provider.grant(owner.project, EDITOR, LEVEL_EDIT, actor=OWNER)
     current = ticket_approval_action(factory, _caller(board, EDITOR), ticket)

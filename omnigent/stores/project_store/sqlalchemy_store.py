@@ -51,7 +51,12 @@ from omnigent.db.utils import (
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL
-from omnigent.stores.project_store import FACTORY_CONFIG_KEY, ProjectOrderPreference, ProjectStore
+from omnigent.stores.project_store import (
+    FACTORY_APPROVAL_HISTORY_KEY,
+    FACTORY_CONFIG_KEY,
+    ProjectOrderPreference,
+    ProjectStore,
+)
 from omnigent.stores.project_store.access import MAX_LEVELS_BATCH, ProjectAccessProvider
 from omnigent.stores.project_store.factory_seal import (
     plain_config_length,
@@ -416,10 +421,14 @@ def decode_config(raw: str | None) -> dict[str, Any]:
 
 
 def _without_factory(config: dict[str, Any] | None) -> dict[str, Any] | None:
-    """*config* without the reserved Factory namespace, which only the Factory module writes."""
-    if not config or FACTORY_CONFIG_KEY not in config:
+    """Remove client-supplied Factory settings and conversion history."""
+    if not config:
         return config
-    return {key: value for key, value in config.items() if key != FACTORY_CONFIG_KEY}
+    return {
+        key: value
+        for key, value in config.items()
+        if key not in (FACTORY_CONFIG_KEY, FACTORY_APPROVAL_HISTORY_KEY)
+    }
 
 
 def owner_page_statement(
@@ -894,6 +903,11 @@ class SqlAlchemyProjectStore(ProjectStore):
                     if stored_factory is None
                     else {**client_config, FACTORY_CONFIG_KEY: stored_factory}
                 )
+                if FACTORY_APPROVAL_HISTORY_KEY in stored_config:
+                    full_config = {
+                        **full_config,
+                        FACTORY_APPROVAL_HISTORY_KEY: stored_config[FACTORY_APPROVAL_HISTORY_KEY],
+                    }
                 encoded_config = encode_config(full_config, seal=False)
                 if row.config != encoded_config:
                     row.config = encoded_config

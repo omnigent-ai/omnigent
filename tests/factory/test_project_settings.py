@@ -125,7 +125,10 @@ def test_generic_config_writes_keep_the_factory_namespace(
     """The project store ignores a client's ``factory`` key and keeps the stored one."""
     project_id = uuid.uuid4().hex
     created = projects.create(
-        project_id, "Board", OWNER, config={"model": "m1", "factory": {"enabled": True}}
+        project_id,
+        "Board",
+        OWNER,
+        config={"model": "m1", "factory": {"enabled": True}, "factory_approval_history": True},
     )
     assert created.config == {"model": "m1"}
     settings.update(project_id, actor_user_id=OWNER, changes={"enabled": True, "mandate": "M"})

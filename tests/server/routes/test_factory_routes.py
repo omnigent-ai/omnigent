@@ -187,6 +187,16 @@ async def test_explicit_ticket_sign_off_routes(
         expected_work_rules=work_rules_fingerprint(factory_settings(current.config)),
         confirm_approval_conversion=True,
     )
+    stored_config = _stored_config(db_uri, project)
+    assert stored_config["factory_approval_history"] is True
+    stored_policy = stored_config["factory"]
+    assert set(stored_policy) <= {
+        "enabled",
+        "files_deleting",
+        SEALED_SETTINGS_KEY,
+        "sealed_length",
+    }
+    assert SEALED_SETTINGS_KEY in stored_policy and "work_rules" not in stored_policy
     configured = await client.get(action, headers=AS_BOB)
     assert configured.status_code == 200, configured.text
     assert configured.json()["requirements"][0]["status"] == "pending"
@@ -671,7 +681,7 @@ async def test_end_stages_and_outcomes_round_trip_and_an_edit_leaving_them_out_k
 
 @pytest.mark.asyncio
 async def test_manager_shares_but_cannot_grant_to_or_revoke_the_owner(
-    server: Any, db_uri: str
+    server: Any, db_uri: str, key_service: _CountingKeyService
 ) -> None:
     client, _, _ = await server("factory")
     project_id = await _project(client, db_uri)
@@ -689,6 +699,27 @@ async def test_manager_shares_but_cannot_grant_to_or_revoke_the_owner(
             assert response.status_code == 400, response.text
         assert (await client.delete(f"{url}/{ALICE}", headers=headers)).status_code == 400
     assert (await client.delete(f"{url}/carol@example.com", headers=AS_BOB)).status_code == 204
+
+    assert (
+        await client.put(f"{url}/carol@example.com", json={"level": "editor"}, headers=AS_ALICE)
+    ).status_code == 200
+    clear_opened_settings_cache()
+    key_service.reset()
+    key_service.fail_decrypt = True
+    try:
+        # Neither owner revocation nor self-leave needs legacy encrypted policy.
+        assert (
+            await client.delete(f"{url}/carol@example.com", headers=AS_ALICE)
+        ).status_code == 204
+        assert (await client.delete(f"{url}/{BOB}", headers=AS_BOB)).status_code == 204
+    finally:
+        key_service.fail_decrypt = False
+    assert key_service.decrypts == 0
+    with Session(get_or_create_engine(db_uri)) as session:
+        from omnigent.db.db_models import SqlProjectShare
+
+        assert session.get(SqlProjectShare, (0, project_id, "carol@example.com")) is None
+        assert session.get(SqlProjectShare, (0, project_id, BOB)) is None
 
 
 @pytest.mark.asyncio

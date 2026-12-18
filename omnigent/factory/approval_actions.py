@@ -39,6 +39,7 @@ from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.ticket_store import Ticket, TicketChange, TicketEvent
 from omnigent.factory.work_rules import ApprovalWorkRules, project_work_rules
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
+from omnigent.stores.project_store import FACTORY_APPROVAL_HISTORY_KEY
 
 
 def _conflict(message: str) -> OmnigentError:
@@ -46,7 +47,12 @@ def _conflict(message: str) -> OmnigentError:
 
 
 def _rules(project: Project) -> ApprovalWorkRules:
-    rules = project_work_rules(factory_settings(project.config))
+    settings = factory_settings(project.config)
+    if project.config.get(FACTORY_APPROVAL_HISTORY_KEY) is not True:
+        raise _conflict(
+            "Approval history is unavailable; ask the owner to review and save the policy"
+        )
+    rules = project_work_rules(settings)
     if not isinstance(rules, ApprovalWorkRules):
         raise _conflict("Approval policy is unavailable; ask the owner to repair it")
     if min(rules.semantic_revision, rules.authority_generation) < 1:
