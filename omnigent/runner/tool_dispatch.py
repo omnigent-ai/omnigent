@@ -6606,9 +6606,7 @@ class _ParsedTitle:
     title: str | None
 
 
-def _parse_session_title(
-    raw_title: str | None, conversation_id: str | None = None
-) -> _ParsedTitle:
+def _parse_session_title(raw_title: str | None, conversation_id: str | None) -> _ParsedTitle:
     """
     Split a child-session title into agent + instance label.
 
@@ -6624,7 +6622,8 @@ def _parse_session_title(
         ``"researcher:auth"`` or ``"ui:claude-native-ui:1"``; may be
         ``None``.
     :param conversation_id: The row's own id, which the legacy closed marker
-        ends with, so the suffix is stripped for display.
+        ends with, so the suffix is stripped for display. Required, so a caller
+        can't silently skip the stripping; ``None`` only when the id is unknown.
     :returns: The parsed agent/title pair.
     """
     display_title = title_without_closed_marker(raw_title, conversation_id=conversation_id)
