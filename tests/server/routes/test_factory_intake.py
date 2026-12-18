@@ -14,6 +14,7 @@ import sqlalchemy as sa
 from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import SqlProjectTicketEvent, current_workspace_id
+from omnigent.factory.board_reads import NOT_A_BOARD_READER
 from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore, factory_settings
 from omnigent.factory.stages import project_stages
@@ -128,6 +129,10 @@ def _change_stage_after_admission(board: Board) -> Iterator[None]:
         ("mcp", "owner", "target-off"),
         ("provider", "owner", "source-off"),
         ("http", "owner", "unlinked"),
+        ("mcp", "owner", "unlinked"),
+        ("provider", "owner", "unlinked"),
+        ("mcp", "owner", "unshared-unlinked"),
+        ("provider", "owner", "unshared-unlinked"),
     ],
 )
 async def test_cross_board_intake_contract(
@@ -146,7 +151,7 @@ async def test_cross_board_intake_contract(
         LEVEL_READ
         if gate == "viewer"
         else None
-        if gate == "unshared"
+        if gate in ("unshared", "unshared-unlinked")
         else LEVEL_MANAGE
         if actor == "fallback"
         else LEVEL_EDIT,
@@ -179,7 +184,7 @@ async def test_cross_board_intake_contract(
             actor_user_id=BOB if gate == "target-off" else ALICE,
             changes={"enabled": False},
         )
-    elif gate == "unlinked":
+    if gate in ("unlinked", "unshared-unlinked"):
         # The target no longer lists the source project as a board reader.
         board.factory.settings.update(
             board.target, actor_user_id=BOB, changes={"board_readers": []}
@@ -192,6 +197,11 @@ async def test_cross_board_intake_contract(
             failed, problem = await _file(board, source, headers, transport, person)
         assert failed, problem
         assert not any(is_write_statement(sql) for sql in statements)
+        # A caller who can see both projects learns what's missing; anyone else, nothing.
+        explained = NOT_A_BOARD_READER in json.dumps(problem)
+        assert explained is (gate == "unlinked"), problem
+        if gate == "unshared-unlinked":
+            assert "Project not found" in json.dumps(problem), problem
         if gate == "global-off":
             assert statements == []
         elif gate in {"target-off", "source-off"}:
