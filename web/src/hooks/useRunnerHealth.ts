@@ -67,6 +67,7 @@ export function onRunnerHealthPolled(listener: PollListener): () => void {
 
 type HostHealthListener = (hostHealth: ReadonlyMap<string, boolean | null>) => void;
 const hostHealthListeners = new Set<HostHealthListener>();
+let latestHostHealth: ReadonlyMap<string, boolean | null> = new Map();
 
 /**
  * Hear every session's host liveness, stream and poll merged, each time the app's map
@@ -79,9 +80,21 @@ export function onHostHealth(listener: HostHealthListener): () => void {
   };
 }
 
+/** The app's latest merged host map, for a reader whose moment came after it last changed. */
+export function readHostHealth(): ReadonlyMap<string, boolean | null> {
+  return latestHostHealth;
+}
+
 /** Called by `RunnerHealthProvider` with its merged host map. */
 export function publishHostHealth(hostHealth: ReadonlyMap<string, boolean | null>): void {
-  for (const listener of hostHealthListeners) listener(hostHealth);
+  latestHostHealth = hostHealth;
+  for (const listener of hostHealthListeners) {
+    try {
+      listener(hostHealth);
+    } catch (err) {
+      console.warn("[runner-health] host health listener failed", err);
+    }
+  }
 }
 
 /** A throwing listener mustn't hide the poll from the others or read as a failed poll. */

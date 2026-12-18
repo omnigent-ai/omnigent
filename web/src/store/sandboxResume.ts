@@ -11,6 +11,7 @@ import { useConversationEntryValue } from "@/hooks/useConversationEntryState";
 import {
   onHostHealth,
   onRunnerHealthPolled,
+  readHostHealth,
   refreshRunnerHealth,
   type SessionLiveness,
 } from "@/hooks/useRunnerHealth";
@@ -143,23 +144,28 @@ async function requestResume(sessionId: string): Promise<void> {
     await retrySession(sessionId);
     const current = useSandboxResumeStore.getState().bySession[sessionId];
     dispatch(sessionId, { type: "request_succeeded", attempt, now: Date.now() });
-    if (current?.phase === "requesting" && current.attempt === attempt) refreshRunnerHealth();
+    if (current?.phase === "requesting" && current.attempt === attempt) {
+      refreshRunnerHealth();
+      // The answer is when liveness starts to count; one seen meanwhile may not change again.
+      if (readHostHealth().get(sessionId) === true) dispatch(sessionId, { type: "host_online" });
+    }
   } catch (error) {
+    const reason = error instanceof Error && error.message ? error.message : undefined;
     dispatch(sessionId, {
       type: "request_failed",
       attempt,
-      message:
-        error instanceof Error && error.message
-          ? `Couldn't resume the sandbox: ${error.message}`
-          : "Couldn't resume the sandbox. Try again.",
+      message: reason
+        ? `Couldn't resume the sandbox: ${reason}`
+        : "Couldn't resume the sandbox. Try again.",
+      reason,
     });
   }
 }
 
 /**
  * Resume for a surface that shows its own failure, such as the terminal's Resume. It settles
- * when its attempt leaves `requesting`, and rejects unless the server answered it; the shared
- * toast says why.
+ * when its attempt leaves `requesting`: it resolves once the server answers, and otherwise
+ * rejects with why, such as the server's reason or a launch waiting on the user.
  */
 export function resumeSandboxOrThrow(sessionId: string): Promise<void> {
   void resumeSandbox(sessionId);
@@ -169,7 +175,9 @@ export function resumeSandboxOrThrow(sessionId: string): Promise<void> {
       const state = useSandboxResumeStore.getState().bySession[sessionId];
       if (state?.phase === "requesting" && state.attempt === attempt) return false;
       if (state?.phase === "awaiting_online" && state.attempt === attempt) resolve();
-      else reject(new Error());
+      else if (state?.phase === "failed") reject(new Error(state.reason ?? state.message));
+      // Cleared quietly: the launch waits on the user, as its banner says.
+      else reject(new Error("The sandbox's launch is waiting for you."));
       return true;
     };
     if (settle()) return;

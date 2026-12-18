@@ -1064,13 +1064,13 @@ it("wakes an asleep cell's sandbox for its own file links, with the full-screen 
   act(() => requestSandboxWake("second"));
   await waitFor(() => expect(retrySession).toHaveBeenCalledExactlyOnceWith("second"));
   expect(screen.getByText("Host for second (starting)")).toBeInTheDocument();
-  // The read-only cell, also the other cell here, stays asleep.
+  // The read-only first cell doesn't wake.
   expect(screen.getByText("Host for first (status only)")).toBeInTheDocument();
   // A second view action joins the resume already on its way.
   act(() => requestSandboxWake("second"));
   expect(retrySession).toHaveBeenCalledOnce();
 
-  // The cell's launch waits on the user, which its own entry reports; the open chat is another.
+  // action_required on this cell's registry entry, not the open chat's, ends its resume.
   act(() =>
     conversationRegistry
       .acquire("second")

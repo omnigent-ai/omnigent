@@ -36,13 +36,14 @@ interface ActiveResume {
 export type SandboxResumeState =
   | ({ phase: "requesting" } & ActiveResume)
   | ({ phase: "awaiting_online" } & ActiveResume)
-  | { phase: "failed"; attempt: number; message: string };
+  /** `reason`: the server's own words when it refused the request, for a surface's inline error. */
+  | { phase: "failed"; attempt: number; message: string; reason?: string };
 
 export type SandboxResumeEvent =
   /** `attempt` is unique for the app's lifetime, since an attempt's state can be cleared while its request is out. */
   | { type: "start"; attempt: number; now: number; launch: SandboxStatus | null }
   | { type: "request_succeeded"; attempt: number; now: number }
-  | { type: "request_failed"; attempt: number; message: string }
+  | { type: "request_failed"; attempt: number; message: string; reason?: string }
   | { type: "host_online" }
   | { type: "launch"; launch: SandboxStatus | null; now: number }
   | { type: "offline_poll" }
@@ -154,7 +155,12 @@ export function reduceSandboxResume(
       return { ...state, phase: "awaiting_online", progressAt: event.now };
     case "request_failed":
       if (state?.phase !== "requesting" || state.attempt !== event.attempt) return state;
-      return { phase: "failed", attempt: state.attempt, message: event.message };
+      return {
+        phase: "failed",
+        attempt: state.attempt,
+        message: event.message,
+        reason: event.reason,
+      };
     case "host_online":
       // Liveness read before the server answered may still describe the sandbox
       // that stopped, so only an answered resume ends on it. A sandbox that
@@ -184,7 +190,7 @@ export function reduceSandboxResume(
       };
     }
     case "offline_poll": {
-      // Counts once the server answers, and from zero again whenever a launch reports progress.
+      // Only after the answer, and while no launch reports progress.
       if (state?.phase !== "awaiting_online" || state.launchInProgress) return state;
       const offlinePolls = state.offlinePolls + 1;
       if (offlinePolls < SANDBOX_RESUME_OFFLINE_POLLS) return { ...state, offlinePolls };
