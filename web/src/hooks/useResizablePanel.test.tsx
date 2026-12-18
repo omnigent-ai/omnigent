@@ -3,8 +3,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readPanelSizePreference } from "@/lib/panelSizePreferences";
 import { setInnerWidth } from "./resizeHookTestHelpers";
 import {
-  HANDLE_COARSE_GUTTER_PX,
-  HANDLE_FINE_GUTTER_PX,
   HANDLE_INWARD_SLIVER_PX,
   HANDLE_OUTWARD_SLIVER_PX,
   resetSharedWidthStoreForTesting,
@@ -48,12 +46,6 @@ function installMatchMedia(): void {
     },
     dispatchEvent: () => false,
   })) as typeof window.matchMedia;
-}
-
-function setCoarseMatch(matches: boolean): void {
-  coarsePointer = matches;
-  const event = { matches } as MediaQueryListEvent;
-  for (const listener of coarseChangeListeners) listener(event);
 }
 
 function setDesktopMatch(matches: boolean): void {
@@ -387,37 +379,37 @@ describe("useResizablePanel persistence", () => {
   });
 
   it.each([
-    ["fine", false, HANDLE_FINE_GUTTER_PX, 24],
-    ["coarse", true, HANDLE_COARSE_GUTTER_PX, 26],
-  ] as const)("returns the budgeted %s seam gutter", (_, coarse, gutter, target) => {
+    ["fine", false],
+    ["coarse", true],
+  ] as const)("returns a zero-width seam handle for a %s pointer", (_, coarse) => {
     coarsePointer = coarse;
     const { result } = renderHook(() => useResizablePanel(true));
     const style = result.current.handleProps.style;
-    const inset = (gutter - 4) / 2;
 
     expect(style).toMatchObject({
       touchAction: "none",
       boxSizing: "content-box",
-      paddingInlineStart: HANDLE_OUTWARD_SLIVER_PX + inset,
-      paddingInlineEnd: HANDLE_INWARD_SLIVER_PX + inset,
+      paddingInlineStart: HANDLE_OUTWARD_SLIVER_PX - 2,
+      paddingInlineEnd: HANDLE_INWARD_SLIVER_PX - 2,
       marginInlineStart: -HANDLE_OUTWARD_SLIVER_PX,
       marginInlineEnd: -HANDLE_INWARD_SLIVER_PX,
       backgroundClip: "content-box",
     });
-    expect(4 + Number(style.paddingInlineStart) + Number(style.paddingInlineEnd)).toBe(target);
+    expect(4 + Number(style.paddingInlineStart) + Number(style.paddingInlineEnd)).toBe(14);
     // The transcript scrollbar thumb occupies the 6–12px band from this seam;
     // keep the handle out of that band so touch-scroll starts remain available.
     expect(-Number(style.marginInlineStart)).toBeLessThanOrEqual(6);
     // FilesPanel's toolbar uses px-2 (8px); do not annex beyond that gutter
     // into its search control or other panel-side interactive content.
     expect(-Number(style.marginInlineEnd)).toBeLessThanOrEqual(8);
+    // Panes are flush: the handle takes no layout width.
     expect(
       4 +
         Number(style.paddingInlineStart) +
         Number(style.paddingInlineEnd) +
         Number(style.marginInlineStart) +
         Number(style.marginInlineEnd),
-    ).toBe(gutter);
+    ).toBe(0);
   });
 
   it("exposes separator value semantics that track keyboard resizing", () => {
@@ -437,17 +429,6 @@ describe("useResizablePanel persistence", () => {
       } as unknown as React.KeyboardEvent),
     );
     expect(result.current.handleProps["aria-valuenow"]).toBe(980);
-  });
-
-  it("updates the gutter when an attached coarse pointer changes", () => {
-    const { result } = renderHook(() => useResizablePanel(true));
-    expect(result.current.handleProps.style.marginInlineStart).toBe(-HANDLE_OUTWARD_SLIVER_PX);
-    expect(result.current.handleProps.style.paddingInlineStart).toBe(9);
-
-    act(() => setCoarseMatch(true));
-
-    expect(result.current.handleProps.style.marginInlineStart).toBe(-HANDLE_OUTWARD_SLIVER_PX);
-    expect(result.current.handleProps.style.paddingInlineStart).toBe(10);
   });
 
   it("notifies multiple mounted subscribers from the shared width store", () => {

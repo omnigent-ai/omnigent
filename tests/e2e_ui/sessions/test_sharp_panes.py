@@ -184,10 +184,12 @@ def test_a_narrow_desktop_window_always_shows_one_way_to_collapse_the_sidebar(
         assert reading["header"] == 1 or reading["collapseShown"], (width, reading)
         return reading
 
-    handed_off = [width for width in range(800, 1201, 4) if read(width)["header"] == 0]
+    # Below the chat's comfort minimum the chat cedes width so the sidebar stays usable,
+    # so the scan starts where even that leaves the sidebar too narrow for its own button.
+    handed_off = [width for width in range(640, 1201, 4) if read(width)["header"] == 0]
     assert handed_off, readings
     # The narrowest windows squeeze the sidebar past its button, so the header's toggle is needed.
-    assert readings[800]["header"] == 1, readings[800]
+    assert readings[640]["header"] == 1, readings[640]
     # Around the first width the sidebar takes over, pixel by pixel.
     for width in range(handed_off[0] - 6, handed_off[0] + 2):
         read(width)

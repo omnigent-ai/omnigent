@@ -244,16 +244,16 @@ describe("useResizableInlinePanel persistence", () => {
 describe("useResizableInlinePanel width in a wider window", () => {
   it("gives the default width the panel takes once the window grows by it", () => {
     const { result } = renderHook(() => useResizableInlinePanel(SESSION));
-    // 900px wide: 522px more (a 512px panel and its 10px gutter) makes 1422px,
-    // whose default is 0.36 * 1422 = 512, so the chat keeps its 900px.
+    // 900px wide: 506px more makes 1406px, whose default is 0.36 * 1406 = 506,
+    // so the chat keeps its 900px.
     setInnerWidth(900);
     act(() => window.dispatchEvent(new Event("resize")));
-    expect(result.current.widthInWiderWindow()).toBe(522);
-    // The default stays in its [420, 600] band; the gutter comes on top.
+    expect(result.current.widthInWiderWindow()).toBe(506);
+    // The default stays in its [420, 600] band.
     setInnerWidth(2000);
-    expect(result.current.widthInWiderWindow()).toBe(610);
+    expect(result.current.widthInWiderWindow()).toBe(600);
     setInnerWidth(600);
-    expect(result.current.widthInWiderWindow()).toBe(430);
+    expect(result.current.widthInWiderWindow()).toBe(420);
   });
 
   it("renders the reported width on every open of a window that grows and shrinks back", () => {
@@ -265,10 +265,9 @@ describe("useResizableInlinePanel width in a wider window", () => {
     resizeTo(960);
     for (let open = 0; open < 2; open += 1) {
       const reported = result.current.widthInWiderWindow();
-      expect(reported).toBe(556);
+      expect(reported).toBe(540);
       resizeTo(960 + reported);
-      // The rest of the growth is the 10px gutter beside the panel.
-      expect(result.current.panelWidth).toBe(reported - 10);
+      expect(result.current.panelWidth).toBe(reported);
       resizeTo(960);
       expect(result.current.panelWidth).toBe(420);
     }
@@ -280,8 +279,8 @@ describe("useResizableInlinePanel width in a wider window", () => {
 
     setInnerWidth(1000);
     act(() => window.dispatchEvent(new Event("resize")));
-    expect(result.current.panelWidth).toBe(508);
-    expect(result.current.widthInWiderWindow()).toBe(630);
+    expect(result.current.panelWidth).toBe(520);
+    expect(result.current.widthInWiderWindow()).toBe(620);
   });
 });
 
@@ -294,9 +293,9 @@ describe("useResizableInlinePanel reserved width (sidebar)", () => {
     );
     const preferred = nudgeWiderOnce(result);
     rerender({ reserved: 750 });
-    // The Canvas floor is caller-supplied, so it stays hard: 1440 - 750 - 12 - 380.
-    expect(result.current.panelWidth).toBe(298);
-    expect(result.current.preferredContentWidth).toBe(preferred + 380 + 12);
+    // The Canvas floor is caller-supplied, so it stays hard: 1440 - 750 - 380.
+    expect(result.current.panelWidth).toBe(310);
+    expect(result.current.preferredContentWidth).toBe(preferred + 380);
     expect(readSessionWorkspaceState(SESSION).widthPx).toBe(preferred);
     rerender({ reserved: 0 });
     expect(result.current.panelWidth).toBe(preferred);
@@ -307,7 +306,7 @@ describe("useResizableInlinePanel reserved width (sidebar)", () => {
   // preferred width, so collapsing the sidebar gives the width straight back.
   it("caps at the sidebar-aware ceiling and restores the preference when it collapses", () => {
     setInnerWidth(1400);
-    // Drag the panel out to its sidebar-collapsed ceiling: 1400 - 480 - 12 = 908.
+    // Drag the panel out to its sidebar-collapsed ceiling: 1400 - 480 = 920.
     const collapsed = renderHook(() =>
       useResizableInlinePanel(SESSION, undefined, /* reservedPx */ 0),
     );
@@ -319,20 +318,20 @@ describe("useResizableInlinePanel reserved width (sidebar)", () => {
       );
       collapsed.result.current.handleProps.onPointerUp(pointerEvent(handle.element));
     });
-    expect(collapsed.result.current.panelWidth).toBe(908);
-    expect(readSessionWorkspaceState(SESSION).widthPx).toBe(908);
+    expect(collapsed.result.current.panelWidth).toBe(920);
+    expect(readSessionWorkspaceState(SESSION).widthPx).toBe(920);
     collapsed.unmount();
 
-    // Sidebar open (320px): the ceiling drops to 1400 - 320 - 480 - 12 = 588, so
+    // Sidebar open (320px): the ceiling drops to 1400 - 320 - 480 = 600, so
     // the rendered width is squeezed but the saved preference is untouched.
     const open = renderHook(() => useResizableInlinePanel(SESSION, undefined, 320));
-    expect(open.result.current.panelWidth).toBe(588);
-    expect(readSessionWorkspaceState(SESSION).widthPx).toBe(908);
+    expect(open.result.current.panelWidth).toBe(600);
+    expect(readSessionWorkspaceState(SESSION).widthPx).toBe(920);
     open.unmount();
 
     // Collapsing restores the full preferred width.
     const reopened = renderHook(() => useResizableInlinePanel(SESSION, undefined, 0));
-    expect(reopened.result.current.panelWidth).toBe(908);
+    expect(reopened.result.current.panelWidth).toBe(920);
     reopened.unmount();
   });
 
@@ -348,8 +347,8 @@ describe("useResizableInlinePanel reserved width (sidebar)", () => {
         } as React.KeyboardEvent);
       }
     });
-    // 1400 - 320 sidebar - 12px gutter - panel >= 480 for the chat.
-    expect(1400 - 320 - result.current.panelWidth - 12).toBeGreaterThanOrEqual(480);
+    // 1400 - 320 sidebar - panel >= 480 for the chat.
+    expect(1400 - 320 - result.current.panelWidth).toBeGreaterThanOrEqual(480);
     unmount();
   });
 
@@ -778,14 +777,15 @@ describe("useResizableInlinePanel pointer drag", () => {
     expect(result.current.panelWidth).toBe(800);
   });
 
-  it("returns a 24px fine-pointer target without annexing the transcript", () => {
+  it("returns a zero-width 14px target without annexing the transcript", () => {
     const { result } = renderHook(() => useResizableInlinePanel(SESSION));
 
+    // 4 + 6 + 4 padding = 14px of hit area; the margins cancel all of it.
     expect(result.current.handleProps.style).toMatchObject({
       touchAction: "none",
       boxSizing: "content-box",
-      paddingLeft: 9,
-      paddingRight: 11,
+      paddingLeft: 4,
+      paddingRight: 6,
       marginLeft: -6,
       marginRight: -8,
       backgroundClip: "content-box",
@@ -799,46 +799,11 @@ describe("useResizableInlinePanel pointer drag", () => {
       role: "separator",
       "aria-valuenow": 600,
       "aria-valuemin": 240,
-      "aria-valuemax": 1508,
+      "aria-valuemax": 1520,
     });
 
     expect(nudgeWiderOnce(result)).toBe(620);
     expect(result.current.handleProps["aria-valuenow"]).toBe(620);
-  });
-
-  it("reacts to coarse-pointer changes with a tightly bounded 26px target", () => {
-    const originalMatchMedia = window.matchMedia;
-    let coarse = false;
-    let onChange: ((event: MediaQueryListEvent) => void) | undefined;
-    window.matchMedia = ((query: string) => ({
-      get matches() {
-        return query === "(any-pointer: coarse)" ? coarse : false;
-      },
-      media: query,
-      onchange: null,
-      addListener: () => {},
-      removeListener: () => {},
-      addEventListener: (_type: string, listener: (event: MediaQueryListEvent) => void) => {
-        if (query === "(any-pointer: coarse)") onChange = listener;
-      },
-      removeEventListener: () => {},
-      dispatchEvent: () => false,
-    })) as typeof window.matchMedia;
-
-    try {
-      const { result } = renderHook(() => useResizableInlinePanel(SESSION));
-      coarse = true;
-      act(() => onChange?.({ matches: true } as MediaQueryListEvent));
-
-      expect(result.current.handleProps.style).toMatchObject({
-        paddingLeft: 10,
-        paddingRight: 12,
-        marginLeft: -6,
-        marginRight: -8,
-      });
-    } finally {
-      window.matchMedia = originalMatchMedia;
-    }
   });
 
   it("caps the chat-side sliver before the transcript scrollbar thumb", () => {
